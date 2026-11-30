@@ -9,29 +9,35 @@
 //! fills it: not a write, not compaction, not recovery, not a warm-up. Nothing removes from it
 //! either, except a hit whose record no longer decodes.
 //!
-//! WHY NOTHING HAS TO BE INVALIDATED. The key is `(store, shard, slab, offset, length)`. A slab id
-//! is never handed out twice by a store, and a slab's bytes never change at an address once an
-//! append returned it, so the key names immutable bytes for the life of the store: a rewrite
-//! produces a NEW address, and the old key can no longer be built by a reader. `store` is the
-//! process-wide [`BlockStore::store_id`](super::BlockStore::store_id), which keeps two stores that
-//! serve the same shard ids -- the raft replica's and the server's -- from naming each other's
-//! blocks. The cache does not survive the process: the disk tier is emptied when the cache opens
-//! and when it closes, so an address reused after a restart (a torn tail truncated at open) can
-//! never meet an entry from before it.
+//! WHY NOTHING HAS TO BE INVALIDATED. The key is `store:shard:slab:offset:length`. A slab id is
+//! never handed out twice by a store, and a slab's bytes never change at an address once an append
+//! returned it, so the key names immutable bytes for the life of the store: a rewrite produces a
+//! NEW address, and the old key can no longer be built by a reader. `store` is the process-wide
+//! [`BlockStore::store_id`](super::BlockStore::store_id), which keeps two stores that serve the
+//! same shard ids -- the raft replica's and the server's -- from naming each other's blocks. The
+//! cache does not survive the process: the disk tier is emptied when the cache opens and when it
+//! closes, so an address reused after a restart (a torn tail truncated at open) can never meet an
+//! entry from before it.
 //!
 //! WHAT IS CACHED IS THE RECORD AS IT SITS IN THE SLAB -- header, checksum and compressed payload --
 //! and a hit decodes it exactly as a disk read does. A hit is therefore checked by the same CRC as
 //! a disk read, and a hit that fails it is removed and the read goes to the slab.
 //!
+//! TWO TIERS. Memory is a segmented LRU of 256 segments with hot, warm and cold lists
+//! ([`super::page_cache_slru`]). What a put evicts from memory goes to the disk tier, when there is
+//! one; a lookup that misses memory looks there, and a disk hit is put back into memory.
+//!
 //! OFF BY DEFAULT. `TS_PAGE_CACHE_ENABLED=true` turns it on, with 1 GiB of memory, no PMEM and
 //! 10 GiB of disk under `TS_PAGE_CACHE_DIR`; `TS_PAGE_CACHE_MEMORY_BYTES`, `TS_PAGE_CACHE_PMEM_BYTES`
-//! and `TS_PAGE_CACHE_SSD_BYTES` change the sizes. Every tier evicts by segmented LRU.
+//! and `TS_PAGE_CACHE_SSD_BYTES` change the sizes.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use matrixcache::{CacheKey, CacheOptions, CacheReplacementPolicy, MultiLayerCache};
 
+use super::page_cache_slru::SlruTier;
 use crate::types::ShardId;
 
 /// The memory tier when the cache is on and nothing sizes it: 1 GiB.
@@ -40,9 +46,6 @@ pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
 pub const DEFAULT_PMEM_BYTES: usize = 0;
 /// The disk tier: 10 GiB.
 pub const DEFAULT_SSD_BYTES: usize = 10 << 30;
-
-/// The namespace every page key is filed under. No other key in a page cache has another.
-const PAGE_NAMESPACE: &str = "page";
 
 /// How the page cache is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,11 +92,33 @@ impl PageCacheConfig {
     }
 }
 
+/// A page's key: `store:shard:slab:offset:length`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PageKey(Arc<str>);
+
+impl PageKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The disk tier's spelling of the same key.
+    fn disk_key(&self) -> CacheKey {
+        CacheKey {
+            shard_id: 0,
+            record_key: Arc::clone(&self.0),
+            namespace: std::borrow::Cow::Borrowed("page"),
+            selector: std::borrow::Cow::Borrowed(""),
+        }
+    }
+}
+
 /// What the page cache has done since it opened.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PageCacheStats {
     pub lookups: u64,
     pub hits: u64,
+    /// Hits served by the disk tier (also counted in `hits`).
+    pub disk_hits: u64,
     pub fills: u64,
     /// Hits whose record did not decode: removed, and the read went to the slab.
     pub corrupt_hits: u64,
@@ -108,12 +133,14 @@ impl PageCacheStats {
 
 #[derive(Debug)]
 pub struct PageCache {
-    /// `Some` until the cache closes; taken on drop so the tier's files are closed before its
+    memory: SlruTier,
+    /// The disk tier, when it has a capacity; taken on drop so its files are closed before its
     /// directory is emptied.
-    cache: Option<MultiLayerCache>,
+    disk: Option<MultiLayerCache>,
     dir: PathBuf,
     lookups: AtomicU64,
     hits: AtomicU64,
+    disk_hits: AtomicU64,
     fills: AtomicU64,
     corrupt_hits: AtomicU64,
 }
@@ -121,91 +148,137 @@ pub struct PageCache {
 impl PageCache {
     /// The cache `config` describes, or `None` when it is off. The disk tier's directory is
     /// emptied first: nothing in it survives a restart.
-    pub fn open(config: &PageCacheConfig) -> Result<Option<std::sync::Arc<Self>>, String> {
+    pub fn open(config: &PageCacheConfig) -> Result<Option<Arc<Self>>, String> {
+        Self::open_with(config, true)
+    }
+
+    fn open_with(config: &PageCacheConfig, maintainer: bool) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled {
             return Ok(None);
         }
         clear_dir(&config.dir).map_err(|error| {
             format!("could not empty the page cache directory {}: {error}", config.dir.display())
         })?;
-        let mut options = CacheOptions::default();
-        options.dram_capacity = config.memory_bytes;
-        options.pmem_capacity = config.pmem_bytes;
-        options.ssd_capacity = config.ssd_bytes;
-        options.ssd_paths = vec![config.dir.join("ssd")];
-        options.pmem_paths = if config.pmem_bytes > 0 { vec![config.dir.join("pmem")] } else { Vec::new() };
-        options.auto_recover_on_start = false;
-        let slru = CacheReplacementPolicy::Slru.as_config_name().to_string();
-        options.cache_dram_replacement_policy = slru.clone();
-        options.cache_pmem_replacement_policy = slru.clone();
-        options.cache_ssd_replacement_policy = slru;
-        let cache = MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())?;
-        Ok(Some(std::sync::Arc::new(Self {
-            cache: Some(cache),
+        let disk = if config.ssd_bytes > 0 {
+            let mut options = CacheOptions::default();
+            options.dram_capacity = 0;
+            options.pmem_capacity = 0;
+            options.ssd_capacity = config.ssd_bytes;
+            options.ssd_paths = vec![config.dir.join("ssd")];
+            options.pmem_paths = Vec::new();
+            options.auto_recover_on_start = false;
+            let slru = CacheReplacementPolicy::Slru.as_config_name().to_string();
+            options.cache_dram_replacement_policy = slru.clone();
+            options.cache_pmem_replacement_policy = slru.clone();
+            options.cache_ssd_replacement_policy = slru;
+            let disk = MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())?;
+            disk.set_ssd_instance_only(true);
+            Some(disk)
+        } else {
+            None
+        };
+        Ok(Some(Arc::new(Self {
+            memory: SlruTier::new(config.memory_bytes, maintainer),
+            disk,
             dir: config.dir.clone(),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
+            disk_hits: AtomicU64::new(0),
             fills: AtomicU64::new(0),
             corrupt_hits: AtomicU64::new(0),
         })))
     }
 
-    fn cache(&self) -> &MultiLayerCache {
-        self.cache.as_ref().expect("the page cache is open until it drops")
+    /// An enabled, memory-only page cache of 16 MiB under `dir`, for tests.
+    #[cfg(test)]
+    pub(crate) fn for_test(dir: &Path) -> Arc<Self> {
+        Self::open_with(
+            &PageCacheConfig { enabled: true, memory_bytes: 16 << 20, pmem_bytes: 0, ssd_bytes: 0, dir: dir.to_path_buf() },
+            false,
+        )
+        .expect("open a test page cache")
+        .expect("an enabled page cache is built")
     }
 
     /// The key of the block at `(slab, offset, length)` of store `store` serving `shard`.
-    pub fn key(store: usize, shard: ShardId, slab: u64, offset: u64, length: u64) -> CacheKey {
-        CacheKey {
-            shard_id: shard,
-            record_key: std::sync::Arc::from(format!("{store}:{slab}")),
-            namespace: std::borrow::Cow::Borrowed(PAGE_NAMESPACE),
-            selector: std::borrow::Cow::Owned(format!("{offset}:{length}")),
-        }
+    pub fn key(store: usize, shard: ShardId, slab: u64, offset: u64, length: u64) -> PageKey {
+        PageKey(Arc::from(format!("{store}:{shard}:{slab}:{offset}:{length}")))
     }
 
-    /// The raw record cached under `key`, counted as a lookup.
-    pub(crate) fn get(&self, key: &CacheKey) -> Option<Vec<u8>> {
+    /// The raw record cached under `key`, counted as a lookup. Memory first, then disk; a disk hit
+    /// is put back into memory.
+    pub(crate) fn get(&self, key: &PageKey) -> Option<Arc<[u8]>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        let found = self.cache().get(key).ok().flatten();
-        if found.is_some() {
+        if let Some(record) = self.memory.get(key.as_str()) {
             self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(record);
         }
-        found
+        let disk = self.disk.as_ref()?;
+        let record: Arc<[u8]> = disk.get(&key.disk_key()).ok().flatten()?.into();
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.disk_hits.fetch_add(1, Ordering::Relaxed);
+        self.spill(self.memory.put(Arc::clone(&key.0), Arc::clone(&record)));
+        Some(record)
+    }
+
+    /// Whether `key` is cached in either tier, without counting a lookup or touching its recency.
+    pub(crate) fn contains(&self, key: &PageKey) -> bool {
+        self.memory.peek(key.as_str()) || self.disk.as_ref().is_some_and(|disk| disk.peek(&key.disk_key()))
     }
 
     /// Caches the raw record a slab read returned. The only fill.
-    pub(crate) fn put(&self, key: CacheKey, record: Vec<u8>) {
-        if self.cache().put(key, record).is_ok() {
-            self.fills.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn put(&self, key: PageKey, record: Vec<u8>) {
+        self.fills.fetch_add(1, Ordering::Relaxed);
+        self.spill(self.memory.put(key.0, Arc::from(record)));
+    }
+
+    /// Hands what a memory put evicted to the disk tier.
+    fn spill(&self, evicted: Vec<(Arc<str>, Arc<[u8]>)>) {
+        let Some(disk) = self.disk.as_ref() else { return };
+        for (key, record) in evicted {
+            let _ = disk.put(PageKey(key).disk_key(), record.to_vec());
         }
     }
 
     /// Removes a hit whose record did not decode. The only removal.
-    pub(crate) fn remove_corrupt(&self, key: &CacheKey) {
+    pub(crate) fn remove_corrupt(&self, key: &PageKey) {
         self.corrupt_hits.fetch_add(1, Ordering::Relaxed);
-        let _ = self.cache().invalidate(key);
+        self.memory.remove(key.as_str());
+        if let Some(disk) = self.disk.as_ref() {
+            let _ = disk.invalidate(&key.disk_key());
+        }
+    }
+
+    /// Bytes the memory tier holds, keys and values.
+    pub fn memory_used(&self) -> usize {
+        self.memory.used()
     }
 
     pub fn stats(&self) -> PageCacheStats {
         PageCacheStats {
             lookups: self.lookups.load(Ordering::Relaxed),
             hits: self.hits.load(Ordering::Relaxed),
+            disk_hits: self.disk_hits.load(Ordering::Relaxed),
             fills: self.fills.load(Ordering::Relaxed),
             corrupt_hits: self.corrupt_hits.load(Ordering::Relaxed),
         }
     }
 
-    /// The cache underneath, for tests that check its configuration.
-    pub fn inner_for_test(&self) -> &MultiLayerCache {
-        self.cache()
+    #[cfg(test)]
+    fn disk_for_test(&self) -> Option<&MultiLayerCache> {
+        self.disk.as_ref()
+    }
+
+    #[cfg(test)]
+    fn memory_segments_for_test(&self) -> usize {
+        self.memory.segment_count()
     }
 }
 
 impl Drop for PageCache {
-    /// Closes the tiers, then empties the disk tier's directory: nothing survives a stop.
+    /// Closes the disk tier, then empties its directory: nothing survives a stop.
     fn drop(&mut self) {
-        drop(self.cache.take());
+        drop(self.disk.take());
         let _ = clear_dir(&self.dir);
     }
 }
@@ -225,8 +298,8 @@ mod tests {
     use super::*;
     use matrixcache::CacheTier;
 
-    fn config(dir: &Path) -> PageCacheConfig {
-        PageCacheConfig { enabled: true, memory_bytes: 4 << 20, pmem_bytes: 0, ssd_bytes: 0, dir: dir.to_path_buf() }
+    fn config(dir: &Path, memory_bytes: usize, ssd_bytes: usize) -> PageCacheConfig {
+        PageCacheConfig { enabled: true, memory_bytes, pmem_bytes: 0, ssd_bytes, dir: dir.to_path_buf() }
     }
 
     /// OFF BY DEFAULT, AND THE DEFAULT SIZES ARE 1 GiB MEMORY, NO PMEM, 10 GiB DISK.
@@ -241,14 +314,30 @@ mod tests {
         assert!(PageCache::open(&config).unwrap().is_none(), "an off cache must not be built");
     }
 
-    /// EVERY TIER EVICTS BY SEGMENTED LRU.
+    /// MEMORY IS THE 256-SEGMENT SEGMENTED LRU; THE DISK TIER EVICTS BY SEGMENTED LRU TOO.
     #[test]
     fn every_page_cache_tier_evicts_by_segmented_lru() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = PageCache::open(&config(dir.path())).unwrap().unwrap();
-        for tier in [CacheTier::Memory, CacheTier::Pmem, CacheTier::Ssd] {
-            assert_eq!(cache.inner_for_test().replacement_policy_for_tier(tier), CacheReplacementPolicy::Slru, "{tier:?}");
-        }
+        let cache = PageCache::open_with(&config(dir.path(), 4 << 20, 8 << 20), false).unwrap().unwrap();
+        assert_eq!(cache.memory_segments_for_test(), 256);
+        let disk = cache.disk_for_test().expect("a disk tier with a capacity");
+        assert_eq!(disk.replacement_policy_for_tier(CacheTier::Ssd), CacheReplacementPolicy::Slru);
+    }
+
+    /// WHAT A PUT EVICTS FROM MEMORY IS SERVED FROM DISK, AND A DISK HIT RETURNS TO MEMORY.
+    #[test]
+    fn a_page_evicted_from_memory_is_served_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        // 255 bytes of memory: one segment, so the second page pushes the first out.
+        let cache = PageCache::open_with(&config(dir.path(), 255, 1 << 20), false).unwrap().unwrap();
+        let first = PageCache::key(1, 1, 1, 0, 200);
+        let second = PageCache::key(1, 1, 1, 200, 200);
+        cache.put(first.clone(), vec![1u8; 200]);
+        cache.put(second.clone(), vec![2u8; 200]);
+        assert!(cache.memory_used() <= 255);
+        assert_eq!(cache.get(&first).as_deref(), Some(&[1u8; 200][..]), "the evicted page was lost");
+        let stats = cache.stats();
+        assert_eq!((stats.lookups, stats.hits, stats.disk_hits), (1, 1, 1), "{stats:?}");
     }
 
     /// THE DISK TIER'S DIRECTORY IS EMPTIED WHEN THE CACHE OPENS AND WHEN IT CLOSES.
@@ -257,8 +346,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("left-from-before");
         std::fs::write(&left, b"stale").unwrap();
-        let cache = PageCache::open(&config(dir.path())).unwrap().unwrap();
+        let cache = PageCache::open_with(&config(dir.path(), 1 << 20, 1 << 20), false).unwrap().unwrap();
         assert!(!left.exists(), "a file from before the open survived it");
+        cache.put(PageCache::key(1, 1, 1, 0, 1), vec![1]);
         std::fs::write(dir.path().join("written-while-open"), b"x").unwrap();
         drop(cache);
         let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();

@@ -768,6 +768,13 @@ jobs:
             block_store::page_cache::tests::every_page_cache_tier_evicts_by_segmented_lru \
             block_store::page_cache::tests::the_page_cache_directory_is_emptied_at_open_and_at_close \
             block_store::page_cache::tests::a_page_key_names_the_store_the_shard_and_the_position \
+            block_store::page_cache::tests::a_page_evicted_from_memory_is_served_from_disk \
+            block_store::page_cache_slru::tests::the_tier_has_two_hundred_fifty_six_segments_and_one_below_that_many_bytes \
+            block_store::page_cache_slru::tests::a_new_entry_is_hot_and_lookups_step_its_flag_without_moving_it \
+            block_store::page_cache_slru::tests::the_maintainer_moves_hot_tails_by_their_flag_and_resets_it \
+            block_store::page_cache_slru::tests::a_put_over_the_share_evicts_cold_first_and_saves_an_active_cold_entry \
+            block_store::page_cache_slru::tests::the_maintainer_drops_cold_entries_over_the_share \
+            block_store::page_cache_slru::tests::a_replaced_key_is_charged_once \
             block_store::read::read_entry_point_counting::every_read_entry_point_charges_one_read
           do
             log="/tmp/page-cache/${t##*::}.log"

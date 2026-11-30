@@ -29,6 +29,7 @@ mod append;
 #[path = "block_store/block_store_read.rs"]
 mod read;
 pub mod page_cache;
+mod page_cache_slru;
 #[path = "block_store/block_store_gc.rs"]
 mod gc;
 mod read_retention;

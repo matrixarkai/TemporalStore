@@ -226,7 +226,11 @@ fn main() {
     // ONE PAGE CACHE FOR THE PROCESS, OFF UNLESS `TS_PAGE_CACHE_ENABLED` TURNS IT ON. It caches
     // the blocks client reads fetch from slabs and nothing else; the raft replica's store is
     // handed the same cache below.
-    let page_cache = match cache_tiers::open_page_cache(std::path::Path::new(&cache_dir)) {
+    let page_cache = match temporalstore_rust::block_store::page_cache::PageCacheConfig::from_env(
+        std::path::Path::new(&cache_dir).join("page-cache"),
+    )
+    .and_then(|config| temporalstore_rust::block_store::page_cache::PageCache::open(&config))
+    {
         Ok(page_cache) => page_cache,
         Err(message) => {
             error!(%message, "could not open the page cache");

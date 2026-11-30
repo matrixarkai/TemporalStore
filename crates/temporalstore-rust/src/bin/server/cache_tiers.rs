@@ -98,15 +98,6 @@ pub(super) fn engine_cache_options(
     Ok(options)
 }
 
-/// The process's page cache, from `TS_PAGE_CACHE_*`, its disk tier under `<cache_dir>/page-cache`
-/// unless `TS_PAGE_CACHE_DIR` names another. `None` when it is off, which is the default.
-pub(super) fn open_page_cache(
-    cache_dir: &Path,
-) -> Result<Option<std::sync::Arc<temporalstore_rust::block_store::page_cache::PageCache>>, String> {
-    use temporalstore_rust::block_store::page_cache::{PageCache, PageCacheConfig};
-    PageCache::open(&PageCacheConfig::from_env(cache_dir.join("page-cache"))?)
-}
-
 fn byte_count(value: Option<&str>, name: &str) -> Result<Option<usize>, String> {
     value
         .map(|value| {
