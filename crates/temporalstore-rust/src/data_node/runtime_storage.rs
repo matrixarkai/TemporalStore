@@ -306,10 +306,17 @@ impl DataNodeRuntime {
         if self.inner.engine.periodic_wal_reclaim_is_pinned(shard_id) {
             return None;
         }
+        let plan_started = std::time::Instant::now();
         let plan = self.inner.engine.storage_wal_reclaim_plan(
             shard_id, options.follower_replay_cursors.clone(), options.raft_snapshot_refs.clone(),
         );
-        let report = self.inner.engine.apply_storage_wal_reclaim(plan);
+        super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_plan", plan_started);
+        // WHOLE SEALED PIECES ONLY. The page stage runs every round, and the full pass rewrites
+        // the active piece every time (scan, copy the survivors, fsync, rename): that rewrite was
+        // the stage's longest round. Explicit reclaim and the dump paths keep the full pass.
+        let apply_started = std::time::Instant::now();
+        let report = self.inner.engine.apply_storage_wal_reclaim_whole_sealed_pieces(plan);
+        super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_apply", apply_started);
         let unchanged = report.wal_records_removed == 0 && report.wal_segments_dropped == 0;
         let mut memo = self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned");
         // Failed collection must retry. Reader release must also cause a fresh decision.
