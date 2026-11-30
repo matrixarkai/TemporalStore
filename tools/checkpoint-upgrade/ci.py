@@ -170,8 +170,23 @@ def run(command, log, env, timeout):
     if log.stat().st_size > 32 << 20:
         failure = "phase output exceeded its bound"
     if failure or code:
+        # The phase's own message is in its log, which is kept as an artifact and not shown in the
+        # job output; without these lines a failed check names only the log file.
+        print(f"--- last lines of {log.name} ---", log_tail(log), f"--- end of {log.name} ---",
+              sep="\n", flush=True)
         raise RuntimeError(f"{failure or 'phase failed'}: exit={code}, log={log.name}")
     return log.read_text()
+
+
+def log_tail(log, lines=40, max_bytes=16 << 10):
+    """The last `lines` lines of `log`, read from at most its last `max_bytes` bytes."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, 2) - max_bytes))
+            raw = stream.read()
+    except OSError as error:
+        return f"(log unreadable: {error})"
+    return "\n".join(raw.decode("utf-8", "replace").splitlines()[-lines:])
 
 
 def clean_env():

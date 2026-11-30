@@ -229,6 +229,37 @@ class SourceChecks(unittest.TestCase):
                         ci.run(["not-started"], log, {"CARGO_TARGET_DIR": temporary}, 5)
                 terminate.assert_called_once_with(process)
 
+    def test_a_failed_phase_prints_the_tail_of_its_log(self):
+        import contextlib
+        import io
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        with TemporaryDirectory() as temporary:
+            log = Path(temporary) / "phase.log"
+            process = Mock(pid=7)
+            process.poll.return_value = 1
+            process.wait.return_value = 1
+
+            def start(*_args, **kwargs):
+                rows = [b"line %d" % n for n in range(100)] + [b"check failed: the reason"]
+                kwargs["stdout"].write(b"\n".join(rows) + b"\n")
+                kwargs["stdout"].flush()
+                return process
+            printed = io.StringIO()
+            with patch.object(ci.subprocess, "Popen", side_effect=start), \
+                    patch.object(owned_children, "children", return_value=[]), \
+                    patch.object(owned_children, "terminate"), \
+                    patch.object(ci.shutil, "disk_usage") as disk, \
+                    contextlib.redirect_stdout(printed):
+                disk.return_value.free = 1 << 30
+                with self.assertRaises(RuntimeError):
+                    ci.run(["not-started"], log, {"CARGO_TARGET_DIR": temporary}, 5)
+            shown = printed.getvalue()
+            self.assertIn("check failed: the reason", shown)
+            self.assertIn("line 99", shown)
+            # Only the tail: forty lines back from the end reaches line 61, not line 50.
+            self.assertNotIn("line 50\n", shown)
+
     def test_surviving_adopted_child_fails_the_phase(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import Mock
