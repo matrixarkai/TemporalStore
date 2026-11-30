@@ -2222,6 +2222,47 @@ impl TemporalEngine {
             blocker_reasons.push("slot_generation_without_durable_dump".to_string());
         }
 
+        self.finish_wal_reclaim_plan(
+            shard_id,
+            current_wal_sequence,
+            current_index_log_sequence,
+            durable_wal_frontier,
+            durable_index_log_frontier,
+            &manifests,
+            &follower_replay_cursors,
+            &raft_snapshot_refs,
+            missing_bucket_generations,
+            blocker_reasons,
+            covered_bucket_count,
+            clean_bucket_count,
+            bucket_summaries.len(),
+            retained_manifest_ids,
+        )
+    }
+
+    /// THE PART OF THE RECLAIM PLAN AFTER THE FRONTIERS ARE KNOWN: the recovery anchor on the WAL
+    /// frontier, the reader-cursor clamp, the safety verdict and the plan itself. Shared by the
+    /// whole plan, which derives the frontiers from the dirty buckets' listings and their manifests,
+    /// and by [`Self::storage_wal_reclaim_plan_from_claims`], which derives them from the dirty
+    /// buckets' first-dirty claims -- so the two can differ only in the frontiers they hand in.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_wal_reclaim_plan(
+        &self,
+        shard_id: ShardId,
+        current_wal_sequence: u64,
+        current_index_log_sequence: u64,
+        mut durable_wal_frontier: u64,
+        mut durable_index_log_frontier: u64,
+        manifests: &[std::sync::Arc<BucketDumpManifest>],
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+        missing_bucket_generations: Vec<u32>,
+        mut blocker_reasons: Vec<String>,
+        covered_bucket_count: usize,
+        clean_bucket_count: usize,
+        bucket_summaries_len: usize,
+        retained_manifest_ids: BTreeSet<String>,
+    ) -> StorageWalReclaimPlan {
         if durable_wal_frontier == u64::MAX {
             durable_wal_frontier = current_wal_sequence;
         }
@@ -2283,7 +2324,7 @@ impl TemporalEngine {
         // it, or the lowest manifest sequence does not describe what is actually on disk. These
         // stay absolute -- there is no safe partial answer to a frontier that is wrong.
         let generations_durable = missing_bucket_generations.is_empty()
-            && covered_bucket_count.saturating_add(clean_bucket_count) == bucket_summaries.len() + clean_bucket_count
+            && covered_bucket_count.saturating_add(clean_bucket_count) == bucket_summaries_len + clean_bucket_count
             && durable_wal_frontier > 0
             && (current_index_log_sequence == 0 || durable_index_log_frontier > 0);
 
@@ -2362,6 +2403,81 @@ impl TemporalEngine {
             retained_manifest_ids: retained_manifest_ids.into_iter().collect(),
             blocker_reasons,
         }
+    }
+
+    /// THE RECLAIM PLAN FROM THE DIRTY BUCKETS' OWN CLAIMS, without listing a block or a manifest's
+    /// digests. `None` means "the claims cannot answer", and the caller takes the whole plan.
+    ///
+    /// THE FRONTIER IS NEVER ABOVE THE WHOLE PLAN'S. For a dirty bucket the whole plan takes either a
+    /// manifest that matches the bucket's CURRENT generation -- written after the bucket's first undumped
+    /// write, so its sequence is at least that write's claim -- or, with none matching, `claim - 1`.
+    /// Taking `claim - 1` for every dirty bucket is therefore the same floor or a lower one, which keeps
+    /// more of the log, never less. Clean buckets contribute nothing in either plan.
+    ///
+    /// A CLAIM OF 0 IS UNKNOWN, NEVER "NOTHING TO RETAIN". A bucket replayed after a restart carries a
+    /// WAL claim and no index claim, a write that appended nothing (bulk ingest, a disabled log) stamps
+    /// none, and a bucket dirtied only through batch outcomes may have none. Any such bucket -- or a WAL
+    /// claim of 1 or less, which `periodic_wal_reclaim_is_pinned` also reads as unknown -- sends the round
+    /// to the whole plan, which knows how to block on it.
+    ///
+    /// The claims are set only while 0, right after the append that dirties the bucket and under the
+    /// same shard write hold, and are zeroed only by a successful dump clear or a fresh load from an
+    /// image. One `append_delta` writes one index-log record, so an index claim is the sequence of the
+    /// bucket's first record since its last clear.
+    pub(crate) fn storage_wal_reclaim_plan_from_claims(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    ) -> Option<StorageWalReclaimPlan> {
+        let current_wal_sequence = self
+            .write_ahead_log_store()
+            .stats_without_rescan(shard_id)
+            .last_sequence;
+        let current_index_log_sequence = self
+            .index_log_store
+            .stats_without_rescan(shard_id)
+            .last_sequence;
+        let (claims, bucket_node_count) = self.shards.with_state(shard_id, |shard| {
+            shard.map(|shard| {
+                (
+                    crate::engine::storage_reporting::dirty_bucket_claims(shard),
+                    shard.bucket_index.bucket_map.len(),
+                )
+            })
+        })?;
+        // No bucket at all is the whole plan's own refusal case (`no_slot_generations_to_anchor_reclaim`).
+        if bucket_node_count == 0 {
+            return None;
+        }
+        let mut durable_wal_frontier = u64::MAX;
+        let mut durable_index_log_frontier = u64::MAX;
+        for &(wal_claim, index_log_claim) in claims.values() {
+            if wal_claim <= 1 || index_log_claim == 0 {
+                return None;
+            }
+            durable_wal_frontier = durable_wal_frontier.min(wal_claim - 1);
+            durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim - 1);
+        }
+        let manifests =
+            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
+        let dirty = claims.len();
+        Some(self.finish_wal_reclaim_plan(
+            shard_id,
+            current_wal_sequence,
+            current_index_log_sequence,
+            durable_wal_frontier,
+            durable_index_log_frontier,
+            &manifests,
+            follower_replay_cursors,
+            raft_snapshot_refs,
+            Vec::new(),
+            Vec::new(),
+            dirty,
+            bucket_node_count.saturating_sub(dirty),
+            dirty,
+            BTreeSet::new(),
+        ))
     }
 
     /// Compute and install the block-retention floor, immediately before a truncation.
@@ -2671,11 +2787,22 @@ impl TemporalEngine {
         let report = self.storage_index_gc_report_inner(
             || {
                 let wal_plan_started = std::time::Instant::now();
-                let wal_plan = self.storage_wal_reclaim_plan(
-                    shard_id,
-                    follower_replay_cursors,
-                    raft_snapshot_refs,
-                );
+                // From the dirty buckets' claims when they can answer, which lists no block and keeps
+                // the round independent of the shard's size, and from the whole plan when any claim is
+                // unknown.
+                let wal_plan = self
+                    .storage_wal_reclaim_plan_from_claims(
+                        shard_id,
+                        &follower_replay_cursors,
+                        &raft_snapshot_refs,
+                    )
+                    .unwrap_or_else(|| {
+                        self.storage_wal_reclaim_plan(
+                            shard_id,
+                            follower_replay_cursors,
+                            raft_snapshot_refs,
+                        )
+                    });
                 wal_plan_time.set(wal_plan_started.elapsed());
                 std::borrow::Cow::Owned(wal_plan)
             },
