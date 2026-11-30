@@ -14,7 +14,9 @@
 //! Replay is the other source of a claim-0 dirty bucket: a replayed owner whose claim is unknown
 //! stays dirty at claim 0, and only a dump clears it, so the trigger dumps those as well.
 //!
-//! Planted fault: `TS_PLANT_NO_UNCLAIMED_TRIGGER` removes the trigger, which must turn this red.
+//! Planted faults, each of which must turn this red: `TS_PLANT_NO_UNCLAIMED_TRIGGER` removes the
+//! trigger, and `TS_PLANT_RANK_ONLY_WITH_DIRTY_OBJECTS` ranks dirty buckets only when an object is
+//! dirty, which leaves a bucket re-filed by the move out of every plan.
 #![allow(clippy::all)]
 use super::*;
 

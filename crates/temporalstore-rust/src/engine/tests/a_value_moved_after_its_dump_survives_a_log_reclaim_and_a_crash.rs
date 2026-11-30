@@ -6,14 +6,13 @@
 //! A dump that does not move leaves its buckets clean while the image it published still names
 //! each value by its log record. The periodic move then writes those values into blocks, drops
 //! their log registrations and re-files the buckets dirty, but writes no log record, so the
-//! buckets carry no log claim at all. Nothing then holds those records by registration or by
-//! claim; the only thing that does is the retention floor, which reads every retained dump image.
+//! buckets carry no log claim at all. Nothing holds those records by registration or by claim.
 //!
-//! Here the log is reclaimed in that state, the process dies before any dump and before the
-//! move's block writes reach disk, and the reopen must read every key from its log record.
-//!
-//! Planted fault: `TS_PLANT_NO_PERSISTED_FLOOR` drops the retained images from the floor, which
-//! must turn this red.
+//! What protects them is the reclaim plan: a dirty bucket that cannot name its claim refuses the
+//! whole reclaim (`slot_generation_without_durable_dump`), so no record goes until a dump covers
+//! the bucket. Here the reclaim is asked for in that state and must refuse for that reason; then
+//! the process dies before any dump and before the move's block writes reach disk, and the reopen
+//! must read every key from its log record.
 #![allow(clippy::all)]
 use super::*;
 
@@ -100,9 +99,13 @@ fn a_value_moved_after_its_dump_is_read_back_after_a_log_reclaim_and_a_crash() {
 
     let plan = engine.storage_wal_reclaim_plan(1, [], []);
     let report = engine.apply_storage_wal_reclaim(plan);
-    println!("reclaim applied {} removed {} records, log bytes {} -> {}",
-        report.applied, report.wal_records_removed, report.wal_bytes_before, report.wal_bytes_after);
-    assert!(report.applied, "the reclaim did not run, so nothing was tested: {:?}", report.plan.blocker_reasons);
+    println!("reclaim applied {} removed {} records, blockers {:?}",
+        report.applied, report.wal_records_removed, report.plan.blocker_reasons);
+    assert!(!report.applied && report.wal_records_removed == 0,
+        "the reclaim ran with a bucket dirty at claim 0: {:?}", report.plan.blocker_reasons);
+    assert!(report.plan.blocker_reasons.iter().any(|reason| reason == "slot_generation_without_durable_dump"),
+        "the reclaim refused for another reason, so the unclaimed bucket was not what held it: {:?}",
+        report.plan.blocker_reasons);
 
     // The crash: no dump, no sync; the block bytes the move wrote are lost.
     drop(engine);

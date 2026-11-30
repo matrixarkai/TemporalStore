@@ -997,8 +997,9 @@ fn record_pressure_phases(
         // 0, and only a dump clears it. The gate's thresholds are zeroed so the plan cannot delay
         // the dump, and the capped dump takes a cap's worth of dirty buckets each round (claimed
         // buckets rank ahead of unclaimed ones) until none is left without a claim.
-        let unclaimed_dirty = pressure.dirty_bucket_count > 0
-            && self.inner.engine.has_dirty_bucket_without_wal_claim(shard_id);
+        // Asked of the bucket nodes, not of the round's dirty count: a bucket re-filed by the move
+        // holds no dirty object, and the count is read from the plan.
+        let unclaimed_dirty = self.inner.engine.has_dirty_bucket_without_wal_claim(shard_id);
         #[cfg(test)]
         let unclaimed_dirty = unclaimed_dirty && std::env::var_os("TS_PLANT_NO_UNCLAIMED_TRIGGER").is_none();
         let dump_pressure = gate_pressure || unclaimed_dirty;
