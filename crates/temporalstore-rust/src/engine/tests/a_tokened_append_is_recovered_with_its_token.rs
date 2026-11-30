@@ -218,6 +218,21 @@ fn a_key_deleted_after_its_token_was_filed_is_not_given_the_ring_back_by_replay(
     assert_eq!((1, 1, 0, false), receipt(&send(&restarted, &key, vec![adds(3)], Some(9))));
 }
 
+/// THE SAME SEQUENCE WITHOUT A TOKEN: the control that says whether the token's log item is what
+/// leaves the reload unable to name a dirty block, or whether any append then delete does.
+#[test]
+fn a_key_deleted_after_a_tokenless_append_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = engine_in(dir.path(), "cache", true);
+    let key = key_for(4);
+    live.flush_shard_index(1);
+    assert!(!receipt(&send(&live, &key, vec![adds(3)], None)).3);
+    assert!(live.execute(ExecuteRequest { shard_id: 1, command: Command::FeatureDelete { key: key.clone() } }).status.ok);
+    drop(live);
+    let restarted = engine_in(dir.path(), "cache-b", true);
+    assert_eq!(None, ring_tokens(&restarted, &key));
+}
+
 #[test]
 fn a_tokenless_append_logs_no_item_and_a_tokened_one_logs_exactly_one_whose_size_is_measured() {
     let key = key_for(3);
