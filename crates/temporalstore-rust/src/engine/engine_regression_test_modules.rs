@@ -714,3 +714,5 @@ mod a_shard_whose_dumps_cannot_be_listed_does_not_open;
 mod a_command_on_an_unlimited_engine_takes_no_quota_lock;
 #[path = "tests/a_command_reads_its_config_without_a_lock.rs"]
 mod a_command_reads_its_config_without_a_lock;
+#[path = "tests/a_value_moved_after_its_dump_survives_a_log_reclaim_and_a_crash.rs"]
+mod a_value_moved_after_its_dump_survives_a_log_reclaim_and_a_crash;

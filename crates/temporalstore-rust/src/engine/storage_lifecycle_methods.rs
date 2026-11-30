@@ -2145,6 +2145,8 @@ impl TemporalEngine {
     pub(crate) fn refresh_wal_retention_floor(&self, shard_id: ShardId) -> Result<(), ()> {
         let revision = self.wal_store.manifest_floor_revision(shard_id);
         let persisted = self.persisted_images_wal_floor(shard_id)?;
+        #[cfg(test)]
+        let persisted = persisted.filter(|_| std::env::var_os("TS_PLANT_NO_PERSISTED_FLOOR").is_none());
         let registered =
             super::block_in_wal::min_registered_sequence(&self.block_store, shard_id, &self.wal_store);
         self.wal_store.replace_manifest_floor_if_current(

@@ -3818,6 +3818,26 @@ impl TemporalEngine {
 
     /// The oldest first-dirty WAL sequence any dirty bucket holds, as last published by a write;
     /// `None` when no bucket is dirty. No guard, no walk.
+    /// Whether some dirty bucket names no write-ahead log claim (claim 0): a bucket re-filed
+    /// without a log record, which the byte and record gates cannot see. The dirty set is ordered
+    /// by claim, so this reads its first element under the read guard.
+    pub(crate) fn has_dirty_bucket_without_wal_claim(&self, shard_id: ShardId) -> bool {
+        self.shards.with_state(shard_id, |state| {
+            state.is_some_and(|shard| {
+                shard.bucket_index.bucket_map.dirty_buckets_by_claim().first()
+                    .is_some_and(|(claim, _)| *claim == 0)
+            })
+        })
+    }
+
+    /// A dump that moves nothing, then the clear a completing dump runs: the image names the
+    /// log records and the buckets go clean.
+    #[cfg(test)]
+    pub(crate) fn dump_without_moving_for_test(&self, shard_id: ShardId, buckets: impl IntoIterator<Item = u32>) {
+        let manifest = self.create_bucket_dump_manifest(shard_id, buckets).expect("dump");
+        self.clear_dumped_bucket_dirty_state(shard_id, &manifest);
+    }
+
     pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
         match self.shards.gauges(shard_id).oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
