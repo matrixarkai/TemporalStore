@@ -1837,6 +1837,11 @@ pub(super) fn compact_feature_block_addresses(
 ) -> Result<(), Status> {
     let unique_addresses = super::storage_reporting::unique_timestamped_kv_block_addresses(series);
     let mut rewritten = HashMap::<ElementEntry, ElementEntry>::new();
+    // ONE WRITE FOR THE SERIES. Every block of the series that moves is read first and kept here;
+    // the block store then gets all of them in one call (one writer lock, one `write` per stretch
+    // between slab rolls, at most one sync), and only then do the points name their new addresses.
+    // A failed write moves none of this series' blocks.
+    let mut pending: Vec<(ElementEntry, Vec<u8>, bool)> = Vec::new();
     for old_address in unique_addresses {
         if !rewrite_stats.should_relocate(&old_address) {
             continue;
@@ -1861,19 +1866,30 @@ pub(super) fn compact_feature_block_addresses(
         if round_is_loading() {
             continue;
         }
-        let new_address = block_store
-            .append_block_of_object_for_shard(
-                shard_id,
-                &bytes,
-                Some({
-                    #[cfg(test)]
-                    ShardGuardHeldForTest::note_block_copy();
-                    stable_block_object_id(shard_id, model_id, object_key)
-                }),
+        #[cfg(test)]
+        ShardGuardHeldForTest::note_block_copy();
+        pending.push((old_address, bytes, cold_block));
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let object_id = Some(stable_block_object_id(shard_id, model_id, object_key));
+    let parts: Vec<crate::block_store::BlockAppendRecord<'_>> = pending
+        .iter()
+        .map(|(old_address, bytes, _)| {
+            (
+                bytes.as_slice(),
+                object_id,
                 Some(routing_bucket),
                 old_address.block_id().unwrap_or_default() as u32,
             )
-            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        })
+        .collect();
+    let addresses = block_store
+        .append_blocks_of_objects_for_shard(shard_id, &parts)
+        .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+    drop(parts);
+    for ((old_address, _, cold_block), new_address) in pending.into_iter().zip(addresses) {
         rewrite_stats.moved.push(MovedBlock {
             model_id: model_id.to_string(),
             object_key: object_key.to_string(),
@@ -1883,9 +1899,6 @@ pub(super) fn compact_feature_block_addresses(
         });
         rewritten.insert(old_address, new_address);
         rewrite_stats.record(model_id, cold_block);
-    }
-    if rewritten.is_empty() {
-        return Ok(());
     }
     for (_, address) in series.points_mut() {
         #[cfg(test)]
@@ -2109,6 +2122,52 @@ mod compaction_selection_tests {
         });
         FEATURE_ADDRESS_REMAP_VISITS.with(|visits| assert_eq!(visits.get(), 0));
         assert_eq!(engine.block_store.stats().writes, writes);
+    }
+
+    /// A SERIES MOVES ALL ITS BLOCKS IN ONE WRITE. Eight appends give the series several blocks;
+    /// a round that moves all of them must reach the slab once, not once per block, and every point
+    /// must then name a block the round wrote.
+    #[test]
+    fn a_series_moves_its_blocks_in_one_write() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"),
+            root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        for batch in 0..8 {
+            assert!(engine.execute_durable(ExecuteRequest {
+                shard_id: 1,
+                command: Command::FeatureAppend {
+                    key: "series".into(),
+                    points: (batch * 128..(batch + 1) * 128).map(|timestamp_ms| FeaturePoint {
+                        timestamp_ms, value: format!("value-{timestamp_ms}").into_bytes(),
+                    }).collect(),
+                },
+            }).status.ok);
+        }
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            let (start, end) = state.routing_range();
+            let route = super::super::hashing::block_routing_bucket("series", start, end);
+            let mut stats = CompactionRewriteStats::for_round(u64::MAX, u64::MAX, usize::MAX);
+            let series = state.features_mut().get_mut("series").unwrap();
+            let _ = crate::block_store::take_owned_slab_writes_for_test();
+            compact_feature_block_addresses(
+                &engine.block_store, &engine.cache.for_shard(1), 1, "feature", "series", series, &mut stats, route,
+            ).unwrap();
+            let writes = crate::block_store::take_owned_slab_writes_for_test();
+            assert!(
+                stats.rewritten_block_refs >= 2,
+                "the fixture must give the series several blocks, or one write per block is one write: {}",
+                stats.rewritten_block_refs
+            );
+            assert_eq!(writes, 1, "a series of {} blocks reached the slab {writes} times", stats.rewritten_block_refs);
+            let moved_to = stats.moved.iter().map(|moved| moved.new.clone()).collect::<std::collections::HashSet<_>>();
+            for (_, address) in series.points_mut() {
+                assert!(moved_to.contains(address), "a point still names a block the round did not write");
+            }
+        });
     }
 
     fn address_on(block_slab_id: u64, length: u64) -> ElementEntry {
