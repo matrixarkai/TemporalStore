@@ -2235,6 +2235,23 @@ impl TemporalEngine {
         &self,
         plan: StorageWalReclaimPlan,
     ) -> StorageWalReclaimReport {
+        self.apply_storage_wal_reclaim_in(plan, false)
+    }
+
+    /// [`Self::apply_storage_wal_reclaim`] that only unlinks whole sealed log pieces below the
+    /// floor and never rewrites the active piece. For the periodic page stage.
+    pub(crate) fn apply_storage_wal_reclaim_whole_sealed_pieces(
+        &self,
+        plan: StorageWalReclaimPlan,
+    ) -> StorageWalReclaimReport {
+        self.apply_storage_wal_reclaim_in(plan, true)
+    }
+
+    fn apply_storage_wal_reclaim_in(
+        &self,
+        plan: StorageWalReclaimPlan,
+        whole_sealed_pieces_only: bool,
+    ) -> StorageWalReclaimReport {
         if !plan.safe_to_reclaim {
             return StorageWalReclaimReport {
                 plan,
@@ -2247,6 +2264,7 @@ impl TemporalEngine {
         self.checkpoint_publications.with_wal_reclaim_publication(shard_id, || {
             self.apply_storage_wal_reclaim_under_publication(
                 pending.take().expect("reclaim plan consumed once"),
+                whole_sealed_pieces_only,
             )
         }).unwrap_or_else(|| {
             let mut plan = pending.expect("closed publication did not consume the plan");
@@ -2257,7 +2275,7 @@ impl TemporalEngine {
     }
 
     fn apply_storage_wal_reclaim_under_publication(
-        &self, mut plan: StorageWalReclaimPlan,
+        &self, mut plan: StorageWalReclaimPlan, whole_sealed_pieces_only: bool,
     ) -> StorageWalReclaimReport {
         let revision = self.wal_store.manifest_floor_revision(plan.shard_id);
         let manifests = match list_bucket_dump_manifests_shared_at(&self.index_dir, plan.shard_id) {
@@ -2338,10 +2356,15 @@ impl TemporalEngine {
         }
         #[cfg(test)]
         planning_order_tests::before_wal_reclaim_truncate();
-        let wal_gc = self
-            .write_ahead_log_store()
-            .gc_before_sequence(plan.shard_id, plan.retain_from_wal_sequence, &durable_index)
-            .ok();
+        let store = self.write_ahead_log_store();
+        let wal_gc = if whole_sealed_pieces_only {
+            store.gc_whole_sealed_pieces_before_sequence(
+                plan.shard_id, plan.retain_from_wal_sequence, &durable_index,
+            )
+        } else {
+            store.gc_before_sequence(plan.shard_id, plan.retain_from_wal_sequence, &durable_index)
+        }
+        .ok();
         StorageWalReclaimReport {
             applied: wal_gc.is_some(),
             wal_records_removed: wal_gc
