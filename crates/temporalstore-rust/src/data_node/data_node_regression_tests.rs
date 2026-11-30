@@ -20,6 +20,8 @@ mod exported_storage_terms;
 mod evict_live;
 #[path = "tests/loop_report.rs"]
 mod loop_report;
+#[path = "tests/one_maintenance_actor_per_shard.rs"]
+mod one_maintenance_actor_per_shard;
 #[path = "tests/evict_dump_drop.rs"]
 mod evict_dump_drop;
 #[path = "tests/the_wal_reclaim_stage_waits_for_the_byte_gate.rs"]
