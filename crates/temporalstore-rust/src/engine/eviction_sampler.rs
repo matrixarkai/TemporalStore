@@ -162,11 +162,15 @@ pub(crate) struct EvictionSamplerConfig {
     pub(crate) scan_turns: usize,
 }
 
+/// SIXTEEN SAMPLES PER WANTED VICTIM, A POOL OF SIXTEEN, ONE SCAN TURN. With the shipped batch of
+/// ten that is 160 buckets looked at per turn, and the pool keeps the sixteen coldest seen so far
+/// between passes. It was 5 and 64: fewer buckets looked at per victim and a pool that kept four
+/// times as many candidates, with no measurement behind either number.
 impl Default for EvictionSamplerConfig {
     fn default() -> Self {
         Self {
-            samples: 5,
-            pool_size: 64,
+            samples: 16,
+            pool_size: 16,
             scan_turns: 1,
         }
     }
@@ -786,6 +790,25 @@ mod tests {
         assert!(
             !second.victims.contains(&1),
             "a bucket that turned hot must not be evicted on a stale reading"
+        );
+    }
+
+    /// THE SHIPPED SAMPLER: sixteen samples per wanted victim, a pool of sixteen, one scan turn, so
+    /// a pass at the shipped batch of ten looks at 160 buckets.
+    #[test]
+    fn the_shipped_sampler_takes_sixteen_samples_into_a_pool_of_sixteen() {
+        let shipped = EvictionSamplerConfig::default();
+        assert_eq!(
+            (shipped.samples, shipped.pool_size, shipped.scan_turns),
+            (16, 16, 1),
+            "the shipped sampler moved"
+        );
+        let batch = crate::engine::reports::DEFAULT_EVICTION_BATCH_LIMIT;
+        assert_eq!(batch, 10, "the shipped eviction batch moved");
+        assert_eq!(
+            shipped.samples * batch * shipped.scan_turns,
+            160,
+            "a shipped pass no longer looks at 160 buckets"
         );
     }
 
