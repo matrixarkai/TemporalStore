@@ -769,6 +769,15 @@ jobs:
             block_store::block_cache::tests::the_block_cache_directory_is_emptied_at_open_and_at_close \
             block_store::block_cache::tests::a_block_key_names_the_store_the_shard_and_the_position \
             block_store::block_cache::tests::a_block_evicted_from_memory_is_served_from_disk \
+            block_store::block_cache::tests::a_written_block_is_read_from_the_device_and_promoted \
+            block_store::block_cache_disk::tests::a_held_block_is_served_from_memory_and_a_written_one_from_the_device \
+            block_store::block_cache_disk::tests::an_evicted_entry_leaves_the_device \
+            block_store::block_cache_disk::tests::a_deleted_block_is_gone_from_both \
+            block_store::block_cache_arc::tests::a_key_seen_twice_moves_from_the_fetch_list_to_the_active_list \
+            block_store::block_cache_arc::tests::a_tail_is_the_oldest_keys_first \
+            block_store::block_cache_arc::tests::a_fetch_list_holding_c_keys_drops_its_oldest_for_a_new_one \
+            block_store::block_cache_arc::tests::a_fetch_ghost_hit_lands_the_key_in_the_active_list \
+            block_store::block_cache_arc::tests::a_deleted_key_leaves_the_tails \
             block_store::block_cache_slru::tests::the_tier_has_two_hundred_fifty_six_segments_and_one_below_that_many_bytes \
             block_store::block_cache_slru::tests::a_new_entry_is_hot_and_lookups_step_its_flag_without_moving_it \
             block_store::block_cache_slru::tests::the_maintainer_moves_hot_tails_by_their_flag_and_resets_it \
