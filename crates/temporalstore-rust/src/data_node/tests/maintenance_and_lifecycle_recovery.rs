@@ -4513,15 +4513,58 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
              max(1 MiB floor, last image) = {dump_at} before the rounds, or the stage has nothing to do"
         );
     }
-    for _ in 0..3 {
-        runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    // What each round did, kept for the failure message: which stages ran and what they dumped.
+    let mut rounds = Vec::new();
+    for round in 0..3 {
+        let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        let dumped = report
+            .lifecycle_report
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.dump_manifest.as_ref())
+            .map(|manifest| manifest.bucket_ids.len());
+        rounds.push(format!(
+            "round {round}: ran={:?} skipped={:?} dumped_buckets={dumped:?}",
+            report.executed_stages, report.skipped_stages
+        ));
     }
     let runtime_engine = runtime.engine();
     let after = index_log_records(&runtime_engine, 1);
-    assert!(
-        after < before,
-        "the periodic loop must reclaim index-log records: {before} before, {after} after"
-    );
+    if after >= before {
+        // WHY THE COLLECTOR DECLINED, in the message itself, so a red run names the cause.
+        // The same inputs the periodic collector decides from, read without changing anything:
+        // the write-ahead plan's retain floor and verdict, and the log's gate summary against
+        // that floor. The collector needs safe && removable > 0 && removable bytes >= the byte
+        // threshold && removable share >= the usage trigger.
+        let wal_plan = runtime_engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+        let gate = runtime_engine
+            .index_log_store()
+            .gate_summary(1, wal_plan.retain_from_index_log_sequence);
+        let cycle = StorageManagerCycleRequest::default();
+        let usage_bp = if gate.records == 0 {
+            0
+        } else {
+            (gate.removable_records as u64).saturating_mul(10_000) / gate.records as u64
+        };
+        panic!(
+            "the periodic loop must reclaim index-log records: {before} before, {after} after\n\
+             {}\n\
+             wal_plan: safe_to_reclaim={} retain_from_index_log_sequence={} blockers={:?}\n\
+             index log: last_sequence={} image_bytes={}\n\
+             gate: {gate:?}\n\
+             triggers: removable_bytes {} vs threshold {} -> {}; usage {usage_bp}bp vs {}bp -> {}",
+            rounds.join("\n"),
+            wal_plan.safe_to_reclaim,
+            wal_plan.retain_from_index_log_sequence,
+            wal_plan.blocker_reasons,
+            runtime_engine.index_log_store().last_sequence_unflushed(1),
+            runtime_engine.latest_bucket_dump_image_bytes(1),
+            gate.removable_bytes,
+            cycle.index_gc_index_log_bytes_threshold,
+            gate.removable_bytes >= cycle.index_gc_index_log_bytes_threshold,
+            cycle.index_gc_usage_ratio_trigger_basis_points,
+            usage_bp >= cycle.index_gc_usage_ratio_trigger_basis_points,
+        );
+    }
 
     // CONTROL: the same rounds with the stage switched off must reclaim NOTHING. Without it,
     // "the log shrank" could be the dump, the prune or the roll-forward, and the assertion above
