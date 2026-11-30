@@ -273,3 +273,41 @@ fn a_tokenless_append_logs_no_item_and_a_tokened_one_logs_exactly_one_whose_size
     // entry, and nothing else.
     assert!(cost > items[0].value.as_ref().unwrap().len() && cost <= key.len() + 64, "+{cost} bytes");
 }
+
+/// THE SAME REPLAY ARM FOR ANOTHER SERIES KIND. Whole-series removals of a feature and of the five
+/// `context_*` kinds are installed by one arm, so the reload has to hold for a context series too:
+/// an index entry written, the key deleted, the shard reopened from the log.
+#[test]
+fn a_deleted_context_index_series_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = engine_in(dir.path(), "cache", true);
+    live.flush_shard_index(1);
+    let written = live.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::ContextWriteIndexRef {
+            tenant_hash: 7,
+            index_name: "topic".to_string(),
+            index_value_hash: 11,
+            scope_hash: 0,
+            event_time_ms: 1_000,
+            index_ref: crate::command_protocol_types::ContextIndexRef {
+                primary_node_hash: 3,
+                primary_event_time_ms: 1_000,
+                event_id_hash: 5,
+            },
+        },
+    });
+    assert!(written.status.ok, "{:?}", written.status);
+    let CommandResponse::ContextObjectKey { object_key } = written.response else {
+        panic!("a context index write answers its object key, got {:?}", written.response);
+    };
+    assert!(live.shards.with_state(1, |state| state.unwrap().context_indexes().contains_key(object_key.as_str())),
+        "the fixture wrote no context index series");
+    let deleted = live.execute(ExecuteRequest { shard_id: 1, command: Command::CommonDelete { key: object_key.clone() } });
+    assert!(deleted.status.ok, "{:?}", deleted.status);
+    drop(live);
+    // `engine_in` asserts the load and the config: a refused reload fails here with the load status.
+    let restarted = engine_in(dir.path(), "cache-b", true);
+    assert!(!restarted.shards.with_state(1, |state| state.unwrap().context_indexes().contains_key(object_key.as_str())),
+        "the deleted context index series came back on reload");
+}
