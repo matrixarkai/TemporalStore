@@ -18,19 +18,24 @@ const MEMBERS: usize = 3_000;
 enum Kind {
     Set,
     Zset,
+    List,
 }
+
+const KINDS: [Kind; 3] = [Kind::Set, Kind::Zset, Kind::List];
 
 impl Kind {
     fn key(self) -> &'static str {
         match self {
             Kind::Set => "wide-set",
             Kind::Zset => "wide-zset",
+            Kind::List => "wide-list",
         }
     }
     fn name(self) -> &'static str {
         match self {
             Kind::Set => "set",
             Kind::Zset => "zset",
+            Kind::List => "list",
         }
     }
 }
@@ -55,6 +60,7 @@ fn write_members(engine: &TemporalEngine, kind: Kind, members: std::ops::Range<u
         let command = match kind {
             Kind::Set => Command::SetAdd { key: kind.key().into(), member: member(index) },
             Kind::Zset => Command::ZSetAdd { key: kind.key().into(), member: member(index), score: index as f64 },
+            Kind::List => Command::ListPush { key: kind.key().into(), member: member(index), left: false },
         };
         let response = engine.execute_durable(ExecuteRequest { shard_id: SHARD, command });
         assert!(response.status.ok, "{kind:?} {index}: {:?}", response.status);
@@ -84,6 +90,18 @@ fn members_read(engine: &TemporalEngine, kind: Kind, upto: usize) -> Vec<Vec<u8>
                     members
                 }
                 other => panic!("set members: {other:?}"),
+            }
+        }
+        Kind::List => {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::ListRange { key: kind.key().into(), start: 0, stop: -1 },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+            match response.response {
+                // Pushed in index order on the right, so the range is already in member order.
+                CommandResponse::Members { members } => members,
+                other => panic!("list range: {other:?}"),
             }
         }
         Kind::Zset => (0..upto)
@@ -130,7 +148,7 @@ fn blocks_released_under(kind: Kind) -> u64 {
 
 #[test]
 fn a_wide_set_or_zset_releases_every_block_reads_while_released_and_reloads_the_exact_index() {
-    for kind in [Kind::Set, Kind::Zset] {
+    for kind in KINDS {
         let root = tempfile::tempdir().unwrap();
         let engine = engine_at(root.path());
         write_members(&engine, kind, 0..MEMBERS);
@@ -159,7 +177,7 @@ fn a_wide_set_or_zset_releases_every_block_reads_while_released_and_reloads_the_
 
 #[test]
 fn a_write_while_a_set_or_zset_bucket_is_released_lands_and_keeps_every_member() {
-    for kind in [Kind::Set, Kind::Zset] {
+    for kind in KINDS {
         let root = tempfile::tempdir().unwrap();
         let engine = engine_at(root.path());
         write_members(&engine, kind, 0..MEMBERS);
@@ -175,7 +193,7 @@ fn a_write_while_a_set_or_zset_bucket_is_released_lands_and_keeps_every_member()
 
 #[test]
 fn a_released_set_or_zset_bucket_survives_the_process_ending_and_a_reopen() {
-    for kind in [Kind::Set, Kind::Zset] {
+    for kind in KINDS {
         let root = tempfile::tempdir().unwrap();
         {
             let engine = engine_at(root.path());

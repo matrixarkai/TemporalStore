@@ -3198,7 +3198,11 @@ fn released_block_identity_owned(
 ///
 /// SET AND ZSET JOINED NEXT, on the same two terms: both maps are durable, a member listing reads
 /// `shard.sets` / `shard.zsets` and no block, and their whole-object form is answered from the same
-/// maps. List is still out until its own reads are.
+/// maps.
+///
+/// LIST JOINED LAST: a range read takes its window of addresses from `shard.lists` and reads those
+/// blocks by address, never through the bucket index, and its whole-object form is the map's
+/// distinct addresses like the others.
 fn released_model_kind_is_addressable(kind: &str) -> bool {
     RELEASABLE_MODEL_KINDS.contains(&kind)
 }
@@ -3300,7 +3304,7 @@ pub(super) fn released_bucket_block_address(
 /// read path asks. A whole-object delete names a key and no kind at all, so settling the released
 /// side of it means asking each releasable kind whether this key is one of its blocks. Same list,
 /// same reasons, stated once.
-pub(super) const RELEASABLE_MODEL_KINDS: [&str; 5] = ["string", "context_node", "hash", "set", "zset"];
+pub(super) const RELEASABLE_MODEL_KINDS: [&str; 6] = ["string", "context_node", "hash", "set", "zset", "list"];
 
 /// Blocks released, per releasable kind, in `RELEASABLE_MODEL_KINDS` order. Process-wide and
 /// monotonic, so a run can show which kinds an eviction actually gave back.
@@ -3360,6 +3364,11 @@ pub(super) fn container_element_addresses(
         "zset" => Some(
             shard.bucket_index.zsets.get(object_key)
                 .map(|members| members.values().map(|(_biased, address)| address.clone()).collect())
+                .unwrap_or_default(),
+        ),
+        "list" => Some(
+            shard.bucket_index.lists.get(object_key)
+                .map(|elements| elements.values().cloned().collect())
                 .unwrap_or_default(),
         ),
         _ => None,
@@ -10621,8 +10630,8 @@ mod release_refusal_guards {
         );
     }
 
-    /// TERM: `released_model_kind_is_addressable`. A `list` block stands for an unaddressable kind
-    /// since `hash`, `set` and `zset` became releasable. What follows was written about the hash and still states why
+    /// TERM: `released_model_kind_is_addressable`. A `feature` block stands for an unaddressable
+    /// kind since `hash`, `set`, `zset` and `list` became releasable. What follows was written about the hash and still states why
     /// a kind read whole without a point lookup is held out.
     ///
     /// A `hash` block is derivable by the model walk
@@ -10641,7 +10650,7 @@ mod release_refusal_guards {
         shard
             .bucket_index.hashes
             .insert_element_for_test(&key, std::sync::Arc::from("field"), held.clone());
-        install_block(&mut shard, 7, &key, block(&key, "list", Some("field"), held));
+        install_block(&mut shard, 7, &key, block(&key, "feature", Some("field"), held));
 
         let outcome = release_bucket_blocks(&mut shard, &[7]);
 
@@ -10745,9 +10754,9 @@ mod release_refusal_guards {
     }
 
     /// The allow-list itself, on a NUMBER. Widening it to every kind -- which is what deleting
-    /// the term amounts to -- changes 5 to 8. It was 2 until `hash`, `set` and `zset` joined.
+    /// the term amounts to -- changes 6 to 8. It was 2 until the four container kinds joined.
     #[test]
-    fn exactly_five_of_the_probed_model_kinds_are_releasable() {
+    fn exactly_six_of_the_probed_model_kinds_are_releasable() {
         let probes = [
             "string",
             "context_node",
@@ -10764,8 +10773,8 @@ mod release_refusal_guards {
             .count();
         assert_eq!(
             admitted,
-            5,
-            "expected 5 releasable kinds of {} probed, got {}: {:?}",
+            6,
+            "expected 6 releasable kinds of {} probed, got {}: {:?}",
             probes.len(),
             admitted,
             probes
@@ -10778,7 +10787,8 @@ mod release_refusal_guards {
         assert!(released_model_kind_is_addressable("hash"));
         assert!(released_model_kind_is_addressable("set"));
         assert!(released_model_kind_is_addressable("zset"));
-        assert!(!released_model_kind_is_addressable("list"));
+        assert!(released_model_kind_is_addressable("list"));
+        assert!(!released_model_kind_is_addressable("feature"));
     }
 
     /// The resident set is compared with what the model maps derive at VERIFY time, not per
@@ -10826,7 +10836,7 @@ mod release_refusal_guards {
         shard
             .bucket_index.hashes
             .insert_element_for_test(&kind_key, std::sync::Arc::from("field"), held.clone());
-        install_block(&mut shard, 4, &kind_key, block(&kind_key, "list", Some("field"), held));
+        install_block(&mut shard, 4, &kind_key, block(&kind_key, "feature", Some("field"), held));
         shard.set_string_address(std::sync::Arc::from(disagreement_key.as_str()), &address(5, 4_096));
 
         let candidates = [1u32, 2, 3, 4, 5];
