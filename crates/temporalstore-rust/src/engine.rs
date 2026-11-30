@@ -3800,6 +3800,28 @@ impl TemporalEngine {
     /// says so, but it also cannot move when a bucket is released -- the node is exactly what a
     /// release keeps. The per-block entries are what grows with the corpus and what a release
     /// frees, so this is the number to gate on and to assert against.
+    /// Dirty bucket nodes in the shard, as last published by a write. No guard, no walk.
+    pub fn dirty_bucket_count(&self, shard_id: ShardId) -> u64 {
+        self.shards.gauges(shard_id).dirty_buckets.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The bucket index's resident bytes, as last published by a write. No guard, no walk.
+    pub fn bucket_index_resident_bytes_gauge(&self, shard_id: ShardId) -> u64 {
+        self.shards
+            .gauges(shard_id)
+            .bucket_index_resident_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The oldest first-dirty WAL sequence any dirty bucket holds, as last published by a write;
+    /// `None` when no bucket is dirty. No guard, no walk.
+    pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
+        match self.shards.gauges(shard_id).oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            claim => Some(claim),
+        }
+    }
+
     pub fn bucket_index_resident_bytes(&self, shard_id: ShardId) -> u64 {
         let before = crate::engine::storage_bucket_internals::bucket_index_resident_bytes_visits();
         self.shards.with_shard(shard_id, |shard, visited| {

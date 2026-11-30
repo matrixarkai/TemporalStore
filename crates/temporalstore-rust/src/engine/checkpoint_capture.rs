@@ -42,6 +42,8 @@ impl CapturedBuckets {
         BucketMap {
             nodes: self.nodes.finish(),
             dirty,
+            // Derived from the captured flags on first read, like `dirty` when it is not carried.
+            dirty_by_claim: Default::default(),
             // Match BucketMap::clone: copied buffers can have different capacity.
             resident_block_heap: std::sync::OnceLock::new(),
         }

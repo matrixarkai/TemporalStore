@@ -2651,8 +2651,46 @@ pub fn reset_bucket_node_scan_visits() {
 pub(super) struct BucketMap {
     nodes: BTreeMap<u32, BucketNode>,
     dirty: std::sync::OnceLock<BTreeSet<u32>>,
+    /// THE SAME DIRTY BUCKETS, ORDERED BY THEIR CLAIM: `(first_dirty_wal_sequence, routing_bucket)`.
+    ///
+    /// The oldest undumped write of the shard is the first entry, so the floor the log may be
+    /// reclaimed to, and the oldest buckets a dump should take first, are read off the front
+    /// instead of by visiting every dirty bucket. Kept exactly as `dirty` is kept: the map
+    /// maintains it where a node's flag or claim changes, and an operation that cannot say what
+    /// it did throws it away to be derived again on the next read.
+    dirty_by_claim: DirtyOrderCache,
     // Process-local accounting follows guarded mutations; bulk mutable access invalidates it.
     resident_block_heap: std::sync::OnceLock<u64>,
+}
+
+/// A dirty order: a cache DERIVED from the nodes' dirty flags and claims, which `BucketMap` keeps
+/// beside them.
+///
+/// ITS `Debug` PRINTS A CONSTANT, AND ONLY ITS. A checkpoint capture rebuilds the order lazily while
+/// a clone carries it filled, so two equal maps would print it differently. Every other field of
+/// the map keeps its derived `Debug`, so a field added later is still compared wherever a printed
+/// map is. The order cannot disagree with the nodes it is derived from without the dirty-set door
+/// guard seeing it: that guard compares it with a walk of the flags after every door.
+#[derive(Default, Clone)]
+pub(super) struct DirtyOrderCache(std::sync::OnceLock<BTreeSet<(u64, u32)>>);
+
+impl std::ops::Deref for DirtyOrderCache {
+    type Target = std::sync::OnceLock<BTreeSet<(u64, u32)>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DirtyOrderCache {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for DirtyOrderCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<derived from the nodes>")
+    }
 }
 
 impl Clone for BucketMap {
@@ -2660,6 +2698,7 @@ impl Clone for BucketMap {
         Self {
             nodes: self.nodes.clone(),
             dirty: self.dirty.clone(),
+            dirty_by_claim: self.dirty_by_claim.clone(),
             // Cloned vectors may have less capacity than their source buffers.
             resident_block_heap: std::sync::OnceLock::new(),
         }
@@ -2722,16 +2761,31 @@ impl BucketMap {
         })
     }
 
+    /// THE DIRTY BUCKETS BY CLAIM, oldest first. The set when it is held; otherwise one walk, kept.
+    pub(super) fn dirty_buckets_by_claim(&self) -> &BTreeSet<(u64, u32)> {
+        self.dirty_by_claim.get_or_init(|| {
+            count_bucket_node_scan_visits(self.nodes.len() as u64);
+            derive_dirty_by_claim(&self.nodes)
+        })
+    }
+
+    /// The oldest claim any dirty bucket holds, and its bucket. `None` when nothing is dirty.
+    pub(super) fn oldest_dirty_claim(&self) -> Option<(u64, u32)> {
+        self.dirty_buckets_by_claim().first().copied()
+    }
+
     pub(super) fn get_mut(&mut self, routing_bucket: &u32) -> Option<BucketMut<'_>> {
         let node = self.nodes.get_mut(routing_bucket)?;
         let was_block_heap = self.resident_block_heap.get()
             .map(|_| node.block_index.resident_heap_bytes()).unwrap_or_default();
         Some(BucketMut {
             was_dirty: node.dirty(),
+            was_claim: node.first_dirty_wal_sequence,
             routing_bucket: *routing_bucket,
             was_block_heap,
             node,
             dirty: &mut self.dirty,
+            dirty_by_claim: &mut self.dirty_by_claim,
             resident_block_heap: &mut self.resident_block_heap,
         })
     }
@@ -2762,8 +2816,17 @@ impl BucketMap {
 
     pub(super) fn insert(&mut self, routing_bucket: u32, node: BucketNode) -> Option<BucketNode> {
         let now_dirty = node.dirty();
+        let now_claim = node.first_dirty_wal_sequence;
         let block_heap = node.block_index.resident_heap_bytes();
         let replaced = self.nodes.insert(routing_bucket, node);
+        if let Some(order) = self.dirty_by_claim.get_mut() {
+            if let Some(old) = replaced.as_ref().filter(|old| old.dirty()) {
+                order.remove(&(old.first_dirty_wal_sequence, routing_bucket));
+            }
+            if now_dirty {
+                order.insert((now_claim, routing_bucket));
+            }
+        }
         if let Some(bytes) = self.resident_block_heap.get_mut() {
             *bytes = bytes.saturating_sub(replaced.as_ref()
                 .map(|node| node.block_index.resident_heap_bytes()).unwrap_or_default())
@@ -2781,6 +2844,11 @@ impl BucketMap {
 
     pub(super) fn remove(&mut self, routing_bucket: &u32) -> Option<BucketNode> {
         let removed = self.nodes.remove(routing_bucket);
+        if let (Some(order), Some(old)) = (self.dirty_by_claim.get_mut(), removed.as_ref()) {
+            if old.dirty() {
+                order.remove(&(old.first_dirty_wal_sequence, *routing_bucket));
+            }
+        }
         if let Some(bytes) = self.resident_block_heap.get_mut() {
             *bytes = bytes.saturating_sub(removed.as_ref()
                 .map(|node| node.block_index.resident_heap_bytes()).unwrap_or_default());
@@ -2794,6 +2862,7 @@ impl BucketMap {
     pub(super) fn clear(&mut self) {
         self.nodes.clear();
         self.dirty = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::from(0);
     }
 
@@ -2803,6 +2872,7 @@ impl BucketMap {
         &mut self,
     ) -> std::collections::btree_map::ValuesMut<'_, u32, BucketNode> {
         self.dirty = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         self.nodes.values_mut()
     }
@@ -2812,12 +2882,20 @@ impl BucketMap {
         &mut self,
     ) -> std::collections::btree_map::IterMut<'_, u32, BucketNode> {
         self.dirty = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         self.nodes.iter_mut()
     }
 
+    /// The maintained order (filled if absent) and the order a walk of the flags derives now.
+    #[cfg(test)]
+    pub(super) fn dirty_by_claim_maintained_and_derived(&self) -> (BTreeSet<(u64, u32)>, BTreeSet<(u64, u32)>) {
+        (self.dirty_buckets_by_claim().clone(), derive_dirty_by_claim(&self.nodes))
+    }
+
     pub(super) fn retain(&mut self, keep: impl FnMut(&u32, &mut BucketNode) -> bool) {
         self.dirty = std::sync::OnceLock::new();
+        self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         self.nodes.retain(keep);
     }
@@ -2849,6 +2927,21 @@ impl<'a> IntoIterator for &'a BucketMap {
     }
 }
 
+/// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
+pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, BucketNode>) -> BTreeSet<(u64, u32)> {
+    nodes
+        .iter()
+        .filter(|(_routing_bucket, node)| node.dirty())
+        .map(|(routing_bucket, node)| (node.first_dirty_wal_sequence, *routing_bucket))
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A planted fault for the guard: a bucket cleaned under a borrow keeps its entry in the order.
+    pub(super) static KEEP_STALE_DIRTY_CLAIM_ON_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A bucket node borrowed for writing, which tells the map what it did to the dirty flag.
 ///
 /// The comparison is made when the borrow ends, so it sees the net effect of however many
@@ -2857,10 +2950,12 @@ impl<'a> IntoIterator for &'a BucketMap {
 pub(super) struct BucketMut<'a> {
     node: &'a mut BucketNode,
     dirty: &'a mut std::sync::OnceLock<BTreeSet<u32>>,
+    dirty_by_claim: &'a mut std::sync::OnceLock<BTreeSet<(u64, u32)>>,
     resident_block_heap: &'a mut std::sync::OnceLock<u64>,
     was_block_heap: u64,
     routing_bucket: u32,
     was_dirty: bool,
+    was_claim: u64,
 }
 
 impl std::ops::Deref for BucketMut<'_> {
@@ -2883,6 +2978,23 @@ impl Drop for BucketMut<'_> {
                 .saturating_add(self.node.block_index.resident_heap_bytes());
         }
         let now_dirty = self.node.dirty();
+        let now_claim = self.node.first_dirty_wal_sequence;
+        // The order moves when the flag OR the claim moved: a dirty bucket whose claim was set or
+        // reset under the same borrow is filed under its new claim.
+        if (now_dirty, now_claim) != (self.was_dirty, self.was_claim) {
+            if let Some(order) = self.dirty_by_claim.get_mut() {
+                #[cfg(test)]
+                let keep_stale = KEEP_STALE_DIRTY_CLAIM_ON_CLEAR.with(|keep| keep.get()) && !now_dirty;
+                #[cfg(not(test))]
+                let keep_stale = false;
+                if self.was_dirty && !keep_stale {
+                    order.remove(&(self.was_claim, self.routing_bucket));
+                }
+                if now_dirty {
+                    order.insert((now_claim, self.routing_bucket));
+                }
+            }
+        }
         if now_dirty == self.was_dirty {
             return;
         }

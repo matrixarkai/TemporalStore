@@ -48,6 +48,14 @@ fn assert_exact(map: &BucketMap, after: &str) {
         by_walk(map),
         "the dirty set disagrees with the flags after {after}"
     );
+    // THE ORDER BY CLAIM IS THE SAME SET, KEPT AT THE SAME DOORS.
+    let (maintained, derived) = map.dirty_by_claim_maintained_and_derived();
+    assert_eq!(maintained, derived, "the dirty order by claim disagrees with the flags after {after}");
+    assert_eq!(
+        maintained.iter().map(|(_claim, bucket)| *bucket).collect::<std::collections::BTreeSet<_>>(),
+        by_walk(map),
+        "the order by claim names other buckets than the flags after {after}"
+    );
 }
 
 /// A map of ten buckets, the even ones dirty, with the set HELD so the doors have to maintain it.
@@ -259,4 +267,54 @@ fn discarding_the_set_makes_the_next_read_walk_every_node() {
     crate::engine::reset_bucket_node_scan_visits();
     let _ = map.dirty_buckets();
     assert_eq!(crate::engine::bucket_node_scan_visits(), 2_000);
+}
+
+/// A bucket's claim moves while it stays dirty, and the order files it under the new claim; the
+/// oldest claim is read off the front without visiting the other buckets.
+#[test]
+fn the_dirty_order_follows_a_claim_that_moves_while_the_bucket_stays_dirty() {
+    let mut map = BucketMap::default();
+    for (routing_bucket, claim) in [(1u32, 30u64), (2, 10), (3, 20)] {
+        let mut node = node(routing_bucket, true);
+        node.first_dirty_wal_sequence = claim;
+        map.insert(routing_bucket, node);
+    }
+    assert_eq!(map.oldest_dirty_claim(), Some((10, 2)));
+    assert_exact(&map, "the build");
+    {
+        let mut bucket = map.get_mut(&2).expect("bucket 2");
+        bucket.first_dirty_wal_sequence = 40;
+    }
+    assert_exact(&map, "a claim moved under a borrow while dirty");
+    assert_eq!(map.oldest_dirty_claim(), Some((20, 3)));
+    {
+        let mut bucket = map.get_mut(&3).expect("bucket 3");
+        bucket.set_dirty(false);
+    }
+    assert_exact(&map, "a dirty bucket cleaned");
+    assert_eq!(map.oldest_dirty_claim(), Some((30, 1)));
+    map.remove(&1);
+    assert_exact(&map, "a dirty bucket removed");
+    assert_eq!(map.oldest_dirty_claim(), Some((40, 2)));
+}
+
+/// THE PLANTED FAULT: a cleaned bucket that keeps its entry. The guard must see it.
+#[test]
+fn a_cleaned_bucket_left_in_the_dirty_order_is_seen() {
+    let mut map = BucketMap::default();
+    for routing_bucket in 0..4u32 {
+        let mut node = node(routing_bucket, true);
+        node.first_dirty_wal_sequence = u64::from(routing_bucket) + 1;
+        map.insert(routing_bucket, node);
+    }
+    let _ = map.dirty_buckets_by_claim();
+    crate::engine::state::KEEP_STALE_DIRTY_CLAIM_ON_CLEAR.with(|keep| keep.set(true));
+    {
+        let mut bucket = map.get_mut(&0).expect("bucket 0");
+        bucket.set_dirty(false);
+    }
+    crate::engine::state::KEEP_STALE_DIRTY_CLAIM_ON_CLEAR.with(|keep| keep.set(false));
+    let (maintained, derived) = map.dirty_by_claim_maintained_and_derived();
+    assert_ne!(maintained, derived, "a stale entry left by the fault was not visible to the comparison");
+    assert_eq!(map.oldest_dirty_claim(), Some((1, 0)), "the stale entry is what the front reports under the fault");
 }

@@ -533,7 +533,9 @@ fn owner_install_identity(installer: &str, facade: &str, registry: &str) -> Resu
     {
         return Err("engine must retire the replaced owner and its scrape cache");
     }
-    if facade != "self.owners.replace(shard_id,state)" {
+    // The facade publishes the incoming state's gauges under the same ID, then forwards it. The
+    // publish only reads the state; the forward is still the one place the state is installed.
+    if facade != "self.publish(shard_id,&state);self.owners.replace(shard_id,state)" {
         return Err("facade must forward the stamped state and shard ID");
     }
     let store = "entries.insert(shard_id,replacement);";
