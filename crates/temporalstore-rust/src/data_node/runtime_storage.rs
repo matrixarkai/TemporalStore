@@ -1976,6 +1976,39 @@ fn record_pressure_phases(
                 warm_cache: false,
             };
             let lifecycle_started = std::time::Instant::now();
+            // A LOOP ROUND BUILDS NO LIFECYCLE PLAN HERE, AND DOES NO MANIFEST WORK.
+            //
+            // With no dump to make, the lifecycle apply here only rolled interrupted installs
+            // forward and pruned manifests, inside a whole-shard plan and report that nothing on a
+            // loop round reads. Both now run in the reclaim_wal stage right after its dump (the
+            // only event that makes a manifest prunable), taking the compaction pass lock with
+            // `try_lock` and skipping a busy round. So a loop round's index stage goes straight to
+            // the collection. A detailed round (`run_storage_manager_once`, the cycle endpoint)
+            // still applies the lifecycle, because its caller asked for the report.
+            if !detailed_report {
+                // The same `reclaim_index.<phase>` rows the detailed path writes. A loop round's
+                // `lifecycle_apply` does nothing now and stays only so the row set is the same.
+                record_index_stage_phase(&self.inner, "lifecycle_apply", lifecycle_started.elapsed());
+                // The collector reads the round's report for the commit-before-truncate check: the
+                // reclaim_wal stage's dump, if it wrote one this round, is what committed buckets.
+                let (index_gc, index_gc_timing) = self.inner.engine.apply_periodic_index_gc_timed(
+                    index_gc_request,
+                    lifecycle_report.as_ref(),
+                    options.index_gc_max_entries_per_round,
+                );
+                record_index_stage_phase(&self.inner, "gc_plan", index_gc_timing.lifecycle_plan);
+                record_index_stage_phase(&self.inner, "wal_plan", index_gc_timing.wal_plan);
+                record_index_stage_phase(&self.inner, "collect", index_gc_timing.collect);
+                if index_gc.applied {
+                    tracing::debug!(
+                        shard_id,
+                        index_log_records_removed = index_gc.records_removed,
+                        "storage manager reclaimed index-log records"
+                    );
+                }
+                #[cfg(test)]
+                INDEX_STAGE_PLANLESS_ROUNDS.with(|cell| cell.set(cell.get() + 1));
+            } else {
             let response = self.apply_storage_lifecycle_with_report_details(
                 index_gc_request.clone(), detailed_report,
             );
@@ -2028,6 +2061,7 @@ fn record_pressure_phases(
                 }
             }
             lifecycle_report = Some(stage_report);
+            }
             self.inner
                 .stats
                 .lock()
@@ -3345,6 +3379,13 @@ mod index_log_forces_dump_guards {
         assert!(index_log_forces_dump(FLOOR, FLOOR, 0));
         assert!(!index_log_forces_dump(FLOOR - 1, FLOOR, FLOOR / 2));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Loop rounds (non-detailed) whose reclaim_index stage rolled installs forward, pruned and
+    /// collected without applying the lifecycle, so a test can tell which branch ran.
+    static INDEX_STAGE_PLANLESS_ROUNDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
