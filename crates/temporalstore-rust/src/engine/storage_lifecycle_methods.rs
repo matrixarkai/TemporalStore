@@ -254,7 +254,7 @@ pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
 
 // WHICH SOURCE A RECLAIM PLAN'S FRONTIER CAME FROM, on the calling thread: the frontier the last
 // dump recorded, or a pass over the dirty buckets' claims. Per thread, because a test reads the
-// plans its own engine built while other tests build theirs.
+// plans its own engine built while other tests run in parallel.
 #[cfg(test)]
 thread_local! {
     static DUMPED_FRONTIER_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
