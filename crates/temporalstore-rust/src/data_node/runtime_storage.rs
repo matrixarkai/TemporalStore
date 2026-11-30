@@ -107,6 +107,90 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// Ticks a counter-gated slot waits after a run that made no progress, unless new work arrives
+/// first: 10 ticks, 300 ms at the default tick.
+pub(crate) const SLOT_BACKOFF_TICKS: u32 = 10;
+
+/// Whether a counter-gated slot's run moved anything: a dump for the write-ahead-log slot, a freed
+/// bucket or a cache invalidation for the memory slot. A run that did not progress backs off
+/// (`SLOT_BACKOFF_TICKS`, or until new work arrives).
+fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> bool {
+    match slot {
+        HeavySlot::WalReclaim => report.wal_reclaim_round.dumped,
+        HeavySlot::Memory => {
+            report.executed_stages.iter().any(|stage| stage == "reclaim_memory")
+                || report.eviction.as_ref().is_some_and(|eviction| {
+                    eviction.bucket_index_buckets_released > 0 || eviction.dropped_object_count > 0
+                })
+        }
+        HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => true,
+    }
+}
+
+/// How the tick decides whether a heavy slot runs (see `slot_gate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotGate {
+    /// Every input is a counter: run exactly when this says there is work.
+    Counter(bool),
+    /// Some input is not a counter yet: run when the slot's period is due.
+    Period,
+}
+
+/// The tick loop's pacing: sleep one `tick`, then run one tick, until stopped. The delay is taken
+/// AFTER each tick ends, so the next tick starts at least one `tick` after the last one finished.
+/// A tick that overran is followed by a full sleep, never by a tick back to back (and never by a
+/// run of catch-up ticks).
+fn run_tick_loop(stop: &std::sync::atomic::AtomicBool, tick: Duration, mut tick_once: impl FnMut()) {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(tick);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        tick_once();
+    }
+}
+
+#[cfg(test)]
+mod tick_loop_pacing_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    /// ONE SLOW TICK IS FOLLOWED BY A FULL SLEEP, NOT BY A TICK BACK TO BACK. The first tick takes
+    /// 200 ms against a 30 ms tick; the next must start at least 30 ms after the first ENDED.
+    /// Pacing from the tick's start would find the 30 ms long spent and start the next tick at
+    /// once. Planted fault: sleeping only `tick - elapsed` (fixed rate) starts the second tick
+    /// within a millisecond of the first's end and turns this red.
+    #[test]
+    fn a_slow_tick_is_followed_by_a_full_tick_of_sleep() {
+        let tick = Duration::from_millis(30);
+        let stop = AtomicBool::new(false);
+        let mut spans: Vec<(Instant, Instant)> = Vec::new();
+        run_tick_loop(&stop, tick, || {
+            let started = Instant::now();
+            if spans.is_empty() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            spans.push((started, Instant::now()));
+            if spans.len() == 3 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(spans.len(), 3, "the loop must stop after the third tick");
+        assert!(
+            spans[0].1 - spans[0].0 >= Duration::from_millis(200),
+            "CONTROL: the first tick must be the slow one"
+        );
+        for pair in spans.windows(2) {
+            let gap = pair[1].0 - pair[0].1;
+            assert!(
+                gap >= tick,
+                "a tick started {gap:?} after the previous one ended; the loop must sleep a full {tick:?}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod purge_report_tests {
     use super::*;
@@ -2222,57 +2306,9 @@ fn record_pressure_phases(
         // them would pull the floor out from under anyone diffing two points in time.
         // The per-bucket gauges are a BOUNDED, resumable slice: the cursor says where the last round
         // stopped, so the cost of a round is the buckets it reads and not the size of the shard.
-        let bucket_sweep = (options.enable_metrics_reap
-            && options.reap_metrics_max_buckets_per_round > 0)
-            .then(|| {
-                let after = self
-                    .inner
-                    .reap_cursors
-                    .lock()
-                    .expect("reap cursor lock poisoned")
-                    .get(&shard_id)
-                    .copied()
-                    .flatten();
-                let sweep = self.inner.engine.bucket_gauge_sweep(
-                    shard_id,
-                    after,
-                    options.reap_metrics_max_buckets_per_round,
-                );
-                self.inner
-                    .reap_cursors
-                    .lock()
-                    .expect("reap cursor lock poisoned")
-                    .insert(shard_id, sweep.next_after);
-                sweep
-            })
-            .unwrap_or_default();
-        let metrics_reap = options.enable_metrics_reap.then(|| {
-            let durability_barriers: std::collections::BTreeMap<String, u64> =
-                crate::durability_metrics::snapshot()
-                    .into_iter()
-                    .map(|(site, count)| (site.to_string(), count))
-                    .collect();
-            StorageMetricsReapReport {
-                durability_barriers_total: durability_barriers.values().copied().sum(),
-                durability_barriers,
-                // From the cache the append path keeps. `stats` answers the last sequence by
-                // scanning the active piece, and the loop reaps every round.
-                wal: self
-                    .inner
-                    .engine
-                    .write_ahead_log_store()
-                    .stats_without_rescan(shard_id),
-                undumped_wal_records: pressure.undumped_wal_records,
-                wal_bytes: pressure.wal_bytes,
-                index_log_bytes: pressure.index_log_bytes,
-                cache_memory_bytes: pressure.cache_memory_bytes,
-                bucket_index_resident_bytes: pressure.bucket_index_resident_bytes,
-                cache_memory_pressure_threshold_bytes: options.cache_memory_bytes_pressure,
-                bucket_gauges: bucket_sweep.gauges,
-                bucket_sweep_next_after: bucket_sweep.next_after,
-                buckets_total: bucket_sweep.buckets_total,
-            }
-        });
+        let metrics_reap = options
+            .enable_metrics_reap
+            .then(|| self.metrics_reap_step(shard_id, &options));
         if metrics_reap.is_some() {
             executed_stages.push("reap_metrics".to_string());
         } else {
@@ -2439,11 +2475,11 @@ fn record_pressure_phases(
         }
     }
 
-    /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, and at
-    /// most one heavy stage per shard per tick, each heavy stage falling due once per `period`
-    /// and the five spread across the period (see `round_budget`). Where
-    /// `start_storage_manager_scheduler_for_all_shards` runs every stage to completion in one
-    /// round every interval, a request here can wait behind at most ONE stage, not all of them.
+    /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, then
+    /// every heavy slot that has work, in stage order: a slot runs when its `period` comes round
+    /// (the five are spread across the period, see `round_budget`), when its last step said
+    /// `More`, or when a counter the write path keeps says it has work now. Bounded stages run one
+    /// capped step per tick, so a request waits behind steps, not behind whole stages.
     pub fn start_storage_manager_tick_scheduler_for_all_shards(
         &self,
         tick: Duration,
@@ -2457,7 +2493,7 @@ fn record_pressure_phases(
         let handle = thread::spawn(move || {
             let mut states: std::collections::HashMap<ShardId, ShardRoundState> =
                 std::collections::HashMap::new();
-            while !scheduler_stop.load(Ordering::Relaxed) {
+            run_tick_loop(&scheduler_stop, tick, || {
                 let started = std::time::Instant::now();
                 let shard_ids = runtime.inner.engine.loaded_shard_ids();
                 states.retain(|shard_id, _| shard_ids.contains(shard_id));
@@ -2470,12 +2506,7 @@ fn record_pressure_phases(
                         .or_insert_with(|| ShardRoundState::new(started, period));
                     runtime.run_storage_manager_tick(shard_id, &options, state, period);
                 }
-                // The next tick is one `tick` after this one STARTED, not after it ended, so a
-                // tick that did a stage does not push the cheap work of every other shard back.
-                if let Some(rest) = tick.checked_sub(started.elapsed()) {
-                    thread::sleep(rest);
-                }
-            }
+            });
         });
         StorageLifecycleScheduler {
             stop,
@@ -2495,9 +2526,9 @@ fn record_pressure_phases(
         options: &StorageManagerOptions,
         state: &mut ShardRoundState,
         period: Duration,
-    ) -> Option<(HeavySlot, StorageManagerLoopReport)> {
+    ) -> Vec<(HeavySlot, StorageManagerLoopReport)> {
         if self.inner.engine.shard_is_recovering(shard_id) {
-            return None;
+            return Vec::new();
         }
         if options.enable_prepare {
             if let Err(error) = self.inner.engine.block_store().prepare_next_slab_for_shard(
@@ -2532,9 +2563,172 @@ fn record_pressure_phases(
             stats.storage_manager_expire_runs += 1;
             stats.expired_records_removed += removed as u64;
         }
-        let slot = state.due_slot(std::time::Instant::now())?;
+        let mut ran = Vec::new();
+        // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
+        // memory, pages, index, compaction. A slot runs when its period is due, when its last step
+        // said `More`, or when an O(1) counter says it has work now; a slot with no work costs
+        // nothing between its periods.
+        for slot in HeavySlot::ALL {
+            let now = std::time::Instant::now();
+            let gate = self.slot_gate(shard_id, options, slot);
+            let run = match gate {
+                // A slot whose every input is a counter runs exactly when the counter says so: no
+                // period, as every stage in the design runs each round behind its own threshold.
+                // One exception keeps a held stage from repeating its work every tick: a run that
+                // made no progress (a dump the gate declined, an eviction that freed nothing) backs
+                // off for at most `SLOT_BACKOFF_TICKS` ticks, ending early on the first tick new
+                // work arrives (its work stamp moves). Never for the whole period.
+                SlotGate::Counter(has_work) => {
+                    has_work && !state.backing_off(slot, self.slot_work_stamp(shard_id, slot))
+                }
+                // A slot with an input that is not yet a counter keeps its period (and its `More`).
+                SlotGate::Period => state.is_due(slot, now),
+            };
+            if !run {
+                continue;
+            }
+            let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
+            if matches!(gate, SlotGate::Counter(_)) {
+                if slot_made_progress(slot, &report) {
+                    state.clear_backoff(slot);
+                } else {
+                    state.start_backoff(slot, SLOT_BACKOFF_TICKS, self.slot_work_stamp(shard_id, slot));
+                    self.inner
+                        .stats
+                        .lock()
+                        .expect("runtime stats lock poisoned")
+                        .storage_manager_slot_backoffs += 1;
+                }
+            }
+            ran.push((slot, report));
+        }
+        // THE METRICS REAP RUNS ON EVERY TICK AND LAST, after every heavy slot: it reads only
+        // counters and one bounded slice of buckets, so it needs no slot of its own. Its report
+        // rides on the last slot that ran; on a tick where none ran it still advances its cursor.
+        if options.enable_metrics_reap {
+            let reap = self.metrics_reap_step(shard_id, options);
+            if let Some((_, report)) = ran.last_mut() {
+                report.metrics_reap = Some(reap);
+            }
+        }
+        ran
+    }
+
+    /// How a slot decides whether it runs this tick, read without a plan, a pressure snapshot or
+    /// a shard guard.
+    ///
+    /// MEMORY is counter-gated when its inputs are all counters: eviction compares the bucket
+    /// index's resident bytes (an atomic the write path publishes) with `index_resident_limit_bytes`,
+    /// and does nothing at all with no limit configured, which is the shipped default (the same
+    /// early return as an eviction with no memory limit). It runs on EVERY tick the gauge is over
+    /// the limit, each run capped at `eviction_count_limit` buckets (100). It falls back to its
+    /// period when an input is not a counter yet: the wide pressure arm
+    /// (`eviction_memory_pressure_threshold`), a cache-invalidation threshold, or a cache budget the
+    /// control plane has assigned this shard.
+    ///
+    /// The write-ahead-log slot keeps its period until a capped dump costs only the buckets it
+    /// captures (re-running it on a counter would chain whole-image dumps). The index slot keeps
+    /// its period until its forced dump has moved into the write-ahead-log slot's capped dump. Page
+    /// collection and compaction keep theirs until their own caps land.
+    pub(crate) fn slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions, slot: HeavySlot) -> SlotGate {
+        match slot {
+            HeavySlot::Memory => {
+                let wide_arm = options.enable_evict && options.eviction_memory_pressure_threshold > 0;
+                let cache_threshold =
+                    options.enable_memory_reclaim && options.cache_memory_bytes_pressure != u64::MAX;
+                if wide_arm || cache_threshold || (options.enable_evict && self.inner.has_cache_budget(shard_id)) {
+                    return SlotGate::Period;
+                }
+                SlotGate::Counter(
+                    options.enable_evict
+                        && options.index_resident_limit_bytes > 0
+                        && self.inner.engine.bucket_index_resident_bytes_gauge(shard_id)
+                            > options.index_resident_limit_bytes,
+                )
+            }
+            HeavySlot::WalReclaim => self.wal_slot_gate(shard_id, options),
+            // KEPT ON THEIR PERIOD, each behind a cap or a counter that has not landed yet:
+            // page collection until its log truncation drops only whole sealed pieces (its in-stage
+            // truncation stalled writers for seconds), index collection until its forced dump and
+            // its prune / roll-forward reasons stop needing the lifecycle plan, and compaction until
+            // a round is capped by the objects and blocks it scans.
+            HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => SlotGate::Period,
+        }
+    }
+
+    /// THE WRITE-AHEAD-LOG SLOT'S GATE, FROM COUNTERS: the stage's own `dump_pressure` test,
+    /// answered without the pressure snapshot. The undumped log starts at the shard's oldest dirty
+    /// claim (an atomic the write path publishes); its bytes are what the log appended above that
+    /// sequence (the log writer's byte marks, read under the log writer's mutex, not the shard
+    /// guard); its records run from the claim to the last sequence. No dirty bucket means nothing
+    /// is undumped. When the log's byte marks do not reach the claim (a log opened over an older
+    /// tail), the counters cannot answer and the slot keeps its period.
+    pub(crate) fn wal_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> SlotGate {
+        if !options.enable_wal_reclaim {
+            return SlotGate::Counter(false);
+        }
+        let engine = &self.inner.engine;
+        let dirty = engine.dirty_bucket_count(shard_id);
+        if dirty >= options.dirty_bucket_pressure.max(1) as u64 {
+            return SlotGate::Counter(true);
+        }
+        // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE SLOT, as it opens the stage: it adds nothing to
+        // the undumped bytes or records below, and left alone it holds the log's reclaim frontier.
+        // The dirty set is ordered by claim, so its published front reads 0 exactly when some dirty
+        // bucket has claim 0: two atomics, no guard.
+        if dirty > 0 && engine.oldest_dirty_claim(shard_id).is_none() {
+            return SlotGate::Counter(true);
+        }
+        let Some((records, bytes)) = self.undumped_wal_from_counters(shard_id) else {
+            return SlotGate::Period;
+        };
+        let wal_bytes_pressure =
+            options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
+        SlotGate::Counter(records >= options.min_undumped_wal_records.max(1) || wal_bytes_pressure)
+    }
+
+    /// What a counter-gated slot's work looks like now, from the same counters as its gate: the
+    /// log's last sequence for the write-ahead-log slot (a new write moves it) and the resident
+    /// bytes for the memory slot. A backoff ends early when this moves.
+    pub(crate) fn slot_work_stamp(&self, shard_id: ShardId, slot: HeavySlot) -> u64 {
+        let engine = &self.inner.engine;
+        match slot {
+            HeavySlot::WalReclaim => engine.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence,
+            HeavySlot::Memory => engine.bucket_index_resident_bytes_gauge(shard_id),
+            HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => 0,
+        }
+    }
+
+    /// The shard's undumped log as `(records, bytes)`, from counters only: the oldest dirty claim
+    /// (an atomic the write path publishes) and the log writer's byte marks above it. `(0, 0)` when
+    /// no bucket is dirty; `None` when the byte marks do not reach the claim, which only the
+    /// claims-based plan can answer.
+    pub(crate) fn undumped_wal_from_counters(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        let engine = &self.inner.engine;
+        let Some(claim) = engine.oldest_dirty_claim(shard_id) else {
+            return Some((0, 0));
+        };
+        let wal = engine.write_ahead_log_store();
+        let bytes = wal.appended_len_since_sequence(shard_id, claim)?;
+        let records = wal
+            .stats_without_rescan(shard_id)
+            .last_sequence
+            .saturating_add(1)
+            .saturating_sub(claim);
+        Some((records, bytes))
+    }
+
+    /// One step of one heavy slot, and its next due time.
+    fn run_storage_manager_slot_step(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        state: &mut ShardRoundState,
+        period: Duration,
+        slot: HeavySlot,
+    ) -> StorageManagerLoopReport {
         if slot == HeavySlot::Compaction {
-            return Some((slot, self.run_compaction_step(shard_id, options, state, period)));
+            return self.run_compaction_step(shard_id, options, state, period);
         }
         let started = std::time::Instant::now();
         let mut resume = false;
@@ -2559,7 +2753,74 @@ fn record_pressure_phases(
         } else {
             state.finished(slot, std::time::Instant::now(), period);
         }
-        Some((slot, report))
+        report
+    }
+
+    /// One metrics reap: the shard's gauges and one bounded, resumable slice of per-bucket gauges.
+    ///
+    /// Every figure is read from a counter the write path keeps: no lifecycle plan, no pressure
+    /// snapshot, no walk of the shard. That is what lets the tick loop run it on every tick, after
+    /// the heavy slot, instead of once per period inside the memory slot. The per-bucket slice is
+    /// at most `reap_metrics_max_buckets_per_round` buckets from the cursor where the last reap
+    /// stopped.
+    ///
+    /// The durability counters are a snapshot, not a reset: `durability_metrics` documents them as
+    /// process-wide and monotonic, and tests reset them to isolate a window, so a background reap
+    /// clearing them would pull the floor out from under anyone diffing two points in time.
+    pub(crate) fn metrics_reap_step(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+    ) -> StorageMetricsReapReport {
+        let engine = &self.inner.engine;
+        let bucket_sweep = if options.reap_metrics_max_buckets_per_round > 0 {
+            let after = self
+                .inner
+                .reap_cursors
+                .lock()
+                .expect("reap cursor lock poisoned")
+                .get(&shard_id)
+                .copied()
+                .flatten();
+            let sweep = engine.bucket_gauge_sweep(
+                shard_id,
+                after,
+                options.reap_metrics_max_buckets_per_round,
+            );
+            self.inner
+                .reap_cursors
+                .lock()
+                .expect("reap cursor lock poisoned")
+                .insert(shard_id, sweep.next_after);
+            sweep
+        } else {
+            Default::default()
+        };
+        let durability_barriers: std::collections::BTreeMap<String, u64> =
+            crate::durability_metrics::snapshot()
+                .into_iter()
+                .map(|(site, count)| (site.to_string(), count))
+                .collect();
+        let wal_store = engine.write_ahead_log_store();
+        let undumped = self.undumped_wal_from_counters(shard_id).unwrap_or((0, 0));
+        StorageMetricsReapReport {
+            durability_barriers_total: durability_barriers.values().copied().sum(),
+            durability_barriers,
+            // From the cache the append path keeps. `stats` answers the last sequence by
+            // scanning the active piece.
+            wal: wal_store.stats_without_rescan(shard_id),
+            // From counters; a log whose byte marks do not reach the oldest claim reports 0
+            // here rather than take the shard guard to count the claims.
+            undumped_wal_records: undumped.0,
+            wal_bytes: undumped.1,
+            index_log_bytes: engine.index_log_store().log_len_bytes_unflushed(shard_id),
+            cache_memory_bytes: engine.cache().pressure_snapshot().memory_bytes,
+            bucket_index_resident_bytes: engine.bucket_index_resident_bytes_gauge(shard_id),
+            cache_memory_pressure_threshold_bytes: options.cache_memory_bytes_pressure,
+            bucket_gauges: bucket_sweep.gauges,
+            bucket_sweep_next_after: bucket_sweep.next_after,
+            buckets_total: bucket_sweep.buckets_total,
+        }
     }
 
     /// A round that outlasts the interval means the loop never idles: the next round starts the
@@ -3900,7 +4161,7 @@ mod maintenance_expiry_budget_routes {
         let writes = engine.write_ahead_log_store().stats(1).writes;
         let period = Duration::from_secs(3600);
         let mut state = ShardRoundState::new(std::time::Instant::now(), period);
-        assert!(runtime.run_storage_manager_tick(1, &options(), &mut state, period).is_none());
+        assert!(runtime.run_storage_manager_tick(1, &options(), &mut state, period).is_empty());
         assert_eq!(runtime.stats().storage_manager_expire_runs, 1);
         assert_eq!(runtime.stats().expired_records_removed, 0);
         assert_eq!(engine.write_ahead_log_store().stats(1).writes, writes);

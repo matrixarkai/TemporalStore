@@ -114,3 +114,53 @@ fn a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage() {
     let metrics = crate::data_node::data_node_storage_lifecycle_metrics(&stats);
     assert_eq!(metrics.get("storage_manager_wal_stage_dump_forced_unclaimed_dirty_count").copied(), Some(rounds as u64));
 }
+
+/// THE WRITE-AHEAD-LOG SLOT OPENS ON THE NEXT TICK FOR A DIRTY BUCKET WITH NO LOG CLAIM. Its byte
+/// and record gates cannot see such a bucket and the dirty-count gate ships shut, so the slot must
+/// read the claim itself, from the published gauges and without the shard guard, or the stage's
+/// own trigger never runs. Planted fault: dropping the claim-0 arm from the slot gate leaves the
+/// tick without a write-ahead-log step.
+#[test]
+fn a_dirty_bucket_with_no_log_claim_opens_the_wal_slot_on_the_next_tick() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    use crate::engine::shard_guard;
+    let _on = crate::engine::value_once_in_test(true);
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        open(dir.path()),
+        DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
+    );
+    let engine = &runtime.inner.engine;
+    for item in 0..KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("unclaimed-{item:04}"), value: vec![5; 256] },
+        });
+        assert!(response.status.ok, "write {item}: {:?}", response.status);
+    }
+    engine.dump_without_moving_for_test(1, 0..=LAST_BUCKET);
+    assert_eq!(engine.materialize_periodic_resident_blocks(1, CAP), CAP, "the bounded move did not move a cap's worth");
+    let options = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
+    // NON-VACUITY: a claim-0 bucket is dirty, and none of the slot's other gates is open.
+    assert!(engine.has_dirty_bucket_without_wal_claim(1), "CONTROL: the move left no bucket dirty without a log claim");
+    assert!(engine.dirty_bucket_count(1) < options.dirty_bucket_pressure as u64, "CONTROL: the dirty-count gate is open");
+    assert_eq!(runtime.undumped_wal_from_counters(1), Some((0, 0)), "CONTROL: the byte and record gates see undumped log");
+
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let decided = runtime.wal_slot_gate(1, &options);
+    shard_guard::set_hold_probe(false);
+    assert!(shard_guard::hold_report().0.is_empty(), "the write-ahead-log slot decision took the shard lock");
+    assert!(matches!(decided, crate::data_node::runtime_storage::SlotGate::Counter(true)), "a claim-0 dirty bucket left the slot gate shut: {decided:?}");
+
+    let mut fresh = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(1, &options, &mut fresh, period);
+    let (_, report) = ran
+        .iter()
+        .find(|(slot, _)| *slot == HeavySlot::WalReclaim)
+        .expect("a claim-0 dirty bucket did not open the write-ahead-log slot on a tick no period was due");
+    assert!(report.wal_reclaim_round.dumped, "the slot ran for the claim-0 bucket and did not dump");
+    assert!(runtime.stats().storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty >= 1,
+        "the dump was not the one the unclaimed trigger forces");
+}

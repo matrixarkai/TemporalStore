@@ -202,7 +202,8 @@ pub(crate) fn options_for_slot(
             options.enable_memory_reclaim = base.enable_memory_reclaim;
             options.enable_evict = base.enable_evict;
             options.index_resident_limit_bytes = base.index_resident_limit_bytes;
-            options.enable_metrics_reap = base.enable_metrics_reap;
+            // The metrics reap is not a slot's stage: the tick runs it on every tick, after the
+            // heavy slot (`run_storage_manager_tick`).
         }
         HeavySlot::PageGc => options.enable_block_gc = base.enable_block_gc,
         HeavySlot::IndexGc => options.enable_index_gc = base.enable_index_gc,
@@ -216,6 +217,10 @@ pub(crate) fn options_for_slot(
 /// What the tick scheduler remembers about one shard between ticks.
 pub(crate) struct ShardRoundState {
     next_due: [Instant; HeavySlot::ALL.len()],
+    /// A counter-gated slot whose last run made no progress backs off: `(ticks left, work stamp)`.
+    /// It runs again once its work stamp moves (new work arrived) or the ticks run out, whichever is
+    /// first (see `run_storage_manager_tick`).
+    backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -232,8 +237,34 @@ impl ShardRoundState {
         }
         Self {
             next_due,
+            backoff: [None; HeavySlot::ALL.len()],
             cursors: StageCursors::default(),
         }
+    }
+
+    /// Whether `slot` is still backing off this tick. Spends one tick of the backoff; ends it early
+    /// when `stamp` (the slot's work stamp now) differs from the one recorded when it began.
+    pub(crate) fn backing_off(&mut self, slot: HeavySlot, stamp: u64) -> bool {
+        let entry = &mut self.backoff[slot.ordinal()];
+        match *entry {
+            Some((left, recorded)) if left > 0 && recorded == stamp => {
+                *entry = Some((left - 1, recorded));
+                true
+            }
+            _ => {
+                *entry = None;
+                false
+            }
+        }
+    }
+
+    /// Start a backoff of `ticks` for `slot`, recording its work stamp.
+    pub(crate) fn start_backoff(&mut self, slot: HeavySlot, ticks: u32, stamp: u64) {
+        self.backoff[slot.ordinal()] = Some((ticks, stamp));
+    }
+
+    pub(crate) fn clear_backoff(&mut self, slot: HeavySlot) {
+        self.backoff[slot.ordinal()] = None;
     }
 
     /// The most overdue slot, if any is due. One per tick.
@@ -242,6 +273,11 @@ impl ShardRoundState {
             .into_iter()
             .filter(|slot| self.next_due[slot.ordinal()] <= now)
             .min_by_key(|slot| self.next_due[slot.ordinal()])
+    }
+
+    /// Whether `slot`'s period has come round, or its last step said `More`.
+    pub(crate) fn is_due(&self, slot: HeavySlot, now: Instant) -> bool {
+        self.next_due[slot.ordinal()] <= now
     }
 
     /// The slot ran a step and has more to do: it stays due, so the next tick resumes it.
@@ -330,7 +366,8 @@ mod tests {
             ];
             let count = on.iter().filter(|flag| **flag).count();
             let expected = match slot {
-                HeavySlot::Memory => 1 + base.enable_evict as usize + 1,
+                // Memory reclaim and eviction; the metrics reap runs on every tick, not in a slot.
+                HeavySlot::Memory => 1 + base.enable_evict as usize,
                 // A bounded stage: no legacy flag is on for it.
                 HeavySlot::Compaction => 0,
                 _ => 1,
@@ -381,10 +418,13 @@ mod tests {
         }
     }
 
-    /// A tick runs the cheap work and at most ONE heavy stage, and over the five ticks the five
-    /// slots fall due in, each stage runs exactly once and only the stages of its own slot.
+    /// A tick runs every slot that has work, in the stage order (write-ahead log, memory, pages,
+    /// index, compaction), each slot running only its own stages. With every slot overdue, ONE
+    /// tick runs all five, in that order; the next tick, with every period just restarted, runs
+    /// none. Planted fault: running only the most overdue slot per tick (the old driver) leaves
+    /// four of the five for later ticks and turns this red.
     #[test]
-    fn a_tick_runs_one_heavy_slot_and_each_slot_runs_only_its_own_stages() {
+    fn a_tick_runs_every_due_slot_in_stage_order_and_each_runs_only_its_own_stages() {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         for index in 0..16 {
@@ -405,15 +445,19 @@ mod tests {
                 max_background_queue_depth: 2,
             },
         );
-        let options = StorageManagerOptions::default();
+        // The memory and write-ahead-log slots have no period: they run when their counters are
+        // over their thresholds, so a resident limit and a log gate below the fixture's give both
+        // work on this tick too.
+        let options = StorageManagerOptions {
+            index_resident_limit_bytes: 1,
+            min_undumped_wal_bytes: 1,
+            ..StorageManagerOptions::default()
+        };
         let period = Duration::from_secs(600);
         // Every slot already overdue.
         let mut state = ShardRoundState::new(Instant::now() - period * 2, period);
         let mut seen = Vec::new();
-        for _ in 0..HeavySlot::ALL.len() {
-            let (slot, report) = runtime
-                .run_storage_manager_tick(1, &options, &mut state, period)
-                .expect("an overdue slot must run on the tick");
+        for (slot, report) in runtime.run_storage_manager_tick(1, &options, &mut state, period) {
             let allowed: &[&str] = match slot {
                 HeavySlot::WalReclaim => &["reclaim_wal"],
                 HeavySlot::Memory => &["reclaim_memory", "evict", "reap_metrics"],
@@ -428,16 +472,20 @@ mod tests {
                     report.executed_stages
                 );
             }
-            assert!(!seen.contains(&slot), "{slot:?} ran twice in five ticks");
+            assert!(!seen.contains(&slot), "{slot:?} ran twice in one tick");
             seen.push(slot);
         }
-        assert_eq!(seen.len(), HeavySlot::ALL.len());
-        assert!(
-            runtime
-                .run_storage_manager_tick(1, &options, &mut state, period)
-                .is_none(),
-            "every slot just ran, so the next tick has only the cheap work"
-        );
+        assert_eq!(seen, HeavySlot::ALL.to_vec(), "one tick must run every overdue slot, in stage order");
+        // The next tick: every slot on a period just ran, so none of them runs again. The
+        // counter-gated slots may: the memory slot is still over its one-byte limit.
+        let next: Vec<HeavySlot> = runtime
+            .run_storage_manager_tick(1, &options, &mut state, period)
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect();
+        for slot in [HeavySlot::PageGc, HeavySlot::IndexGc, HeavySlot::Compaction] {
+            assert!(!next.contains(&slot), "{slot:?} ran again on the next tick: {next:?}");
+        }
     }
 
     #[test]
@@ -451,5 +499,24 @@ mod tests {
         let late = StageBudget::new(Duration::ZERO, 100);
         assert!(late.exhausted(), "time is spent");
         assert_eq!(late.time_left(), Duration::ZERO);
+    }
+
+    /// A BACKOFF IS BOUNDED TWO WAYS: it ends after its ticks run out, and it ends at once when the
+    /// slot's work stamp moves (new work arrived). Neither waits for the slot's period.
+    #[test]
+    fn a_backoff_ends_after_its_ticks_or_at_new_work() {
+        let period = Duration::from_secs(600);
+        let mut state = ShardRoundState::new(Instant::now(), period);
+        state.start_backoff(HeavySlot::WalReclaim, 3, 7);
+        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
+        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
+        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
+        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "the backoff outlived its ticks");
+        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "an ended backoff came back");
+
+        state.start_backoff(HeavySlot::Memory, 3, 100);
+        assert!(state.backing_off(HeavySlot::Memory, 100));
+        assert!(!state.backing_off(HeavySlot::Memory, 101), "new work did not end the backoff");
+        assert!(!state.backing_off(HeavySlot::WalReclaim, 0), "one slot's backoff held another");
     }
 }

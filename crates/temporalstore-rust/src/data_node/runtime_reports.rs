@@ -84,6 +84,7 @@ impl DataNodeRuntime {
             storage_manager_stage_skips: stats.storage_manager_stage_skips,
             storage_manager_stage_skip_reasons: stats.storage_manager_stage_skip_reasons.clone(),
             storage_manager_overrun_rounds: stats.storage_manager_overrun_rounds,
+            storage_manager_slot_backoffs: stats.storage_manager_slot_backoffs,
             storage_manager_retention_owners_configured: stats
                 .storage_manager_retention_owners_configured,
             storage_manager_round_us_total: stats.storage_manager_round_us_total,

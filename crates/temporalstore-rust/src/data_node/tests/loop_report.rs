@@ -1967,9 +1967,9 @@ fn a_quiet_tick_cycle_walks_no_live_block_at_any_scale() {
             crate::engine::reset_live_block_scan_sites();
             let mut state = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
             let mut ticks = 0;
-            while runtime
+            while !runtime
                 .run_storage_manager_tick(1, &options, &mut state, period)
-                .is_some()
+                .is_empty()
             {
                 ticks += 1;
                 assert!(ticks <= 20, "a cycle ran more than its five slots");
@@ -1998,6 +1998,63 @@ fn a_quiet_tick_cycle_walks_no_live_block_at_any_scale() {
             cycle(),
             0,
             "{keys} keys: a quiet loop walked live blocks on the cycle after it went quiet"
+        );
+    }
+}
+
+/// THE METRICS REAP RUNS ON EVERY TICK AND LAST, NOT ONCE A PERIOD INSIDE THE MEMORY SLOT. On a
+/// tick with no heavy slot due, the reap still reads its next slice: the per-bucket cursor moves on
+/// every such tick. On a tick where every slot is due, the reap runs ONCE, after all of them: its
+/// report rides on the last slot (compaction), no earlier slot carries one, and the memory slot no
+/// longer runs it as one of its own stages. Planted fault: reaping only when a slot ran leaves the
+/// cursor where it was on a tick with no slot due, which turns this red.
+#[test]
+fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 2_000);
+    // Nothing over any counter threshold: the idle ticks below have no slot to run.
+    let quiet = StorageManagerOptions {
+        reap_metrics_max_buckets_per_round: 50,
+        ..StorageManagerOptions::default()
+    };
+    // The memory and write-ahead-log slots have no period; gates below the fixture's resident bytes
+    // and undumped log give both work on the overdue tick, so every slot runs there.
+    let options = StorageManagerOptions {
+        index_resident_limit_bytes: 1,
+        min_undumped_wal_bytes: 1,
+        ..quiet.clone()
+    };
+    let cursor = || {
+        runtime.inner.reap_cursors.lock().unwrap().get(&1).copied().flatten()
+    };
+    // A fresh state's first slot falls due a sixth of a period from now: nothing is due yet.
+    let mut idle = ShardRoundState::new(std::time::Instant::now(), period);
+    let before = cursor();
+    assert!(
+        runtime.run_storage_manager_tick(1, &quiet, &mut idle, period).is_empty(),
+        "control: a slot was due on the first tick"
+    );
+    let first = cursor();
+    assert_ne!(first, before, "a tick with no slot due did not reap");
+    assert!(runtime.run_storage_manager_tick(1, &quiet, &mut idle, period).is_empty());
+    assert_ne!(cursor(), first, "the next idle tick did not move the reap on");
+
+    let mut due = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+    let ran = runtime.run_storage_manager_tick(1, &options, &mut due, period);
+    let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(slots, HeavySlot::ALL.to_vec(), "every overdue slot runs on the tick, in stage order");
+    let (last, earlier) = ran.split_last().unwrap();
+    assert!(last.1.metrics_reap.is_some(), "the reap did not ride on the last slot");
+    for (slot, report) in earlier {
+        assert!(report.metrics_reap.is_none(), "{slot:?} carried a reap: the reap runs once, last");
+    }
+    for (slot, report) in &ran {
+        assert!(
+            !report.executed_stages.iter().any(|stage| stage == "reap_metrics"),
+            "{slot:?} ran the reap as its own stage: {:?}",
+            report.executed_stages
         );
     }
 }
@@ -2087,7 +2144,7 @@ fn which_sites_hold_the_shard_guard_during_tick_cycles() {
         let started = std::time::Instant::now();
         let mut state = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
         let mut ticks = 0;
-        while runtime.run_storage_manager_tick(1, &options, &mut state, period).is_some() {
+        while !runtime.run_storage_manager_tick(1, &options, &mut state, period).is_empty() {
             ticks += 1;
             if ticks > 40 {
                 break;
@@ -2290,4 +2347,158 @@ fn an_index_round_with_work_reports_each_of_its_phases() {
         assert_eq!(row.rounds_executed, 1, "phase {phase} should have run once: {row:?}");
         assert!(row.max_us <= row.total_us, "phase {phase}: max exceeds total: {row:?}");
     }
+}
+
+/// EVICTION RUNS ON EVERY TICK ITS GAUGE IS OVER THE LIMIT, AND ON NO OTHER: the memory slot has no
+/// period. Over its limit it runs on a tick where its period is not due; under its limit it does not
+/// run on a tick where its period is overdue (while the other slots, still on their periods, do).
+/// Deciding takes no shard lock: the gate reads the resident-bytes atomic. Planted fault: gating
+/// memory on its period again turns the first assertion red.
+#[test]
+fn the_memory_slot_runs_on_its_resident_gauge_not_its_period() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    use crate::engine::shard_guard;
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 300);
+    let resident = runtime.engine().bucket_index_resident_bytes_gauge(1);
+    assert!(resident > 1, "CONTROL: the fixture must hold resident index bytes");
+
+    let over = StorageManagerOptions {
+        index_resident_limit_bytes: resident / 2,
+        ..StorageManagerOptions::default()
+    };
+    // A fresh state's first slot falls due a sixth of a period from now: no period is due.
+    let mut fresh = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(1, &over, &mut fresh, period);
+    let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(slots, vec![HeavySlot::Memory], "over its limit, only memory runs on a tick no period is due");
+    assert!(
+        ran[0].1.executed_stages.iter().any(|stage| stage == "evict"),
+        "the memory slot ran without evicting: {:?}",
+        ran[0].1.executed_stages
+    );
+
+    let under = StorageManagerOptions {
+        index_resident_limit_bytes: resident.saturating_mul(1_000).max(1),
+        ..StorageManagerOptions::default()
+    };
+    let mut overdue = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+    assert!(
+        overdue.is_due(HeavySlot::Memory, std::time::Instant::now()),
+        "CONTROL: the memory slot's old period must be overdue, or not running proves nothing"
+    );
+    let ran = runtime.run_storage_manager_tick(1, &under, &mut overdue, period);
+    let slots: Vec<HeavySlot> = ran.iter().map(|(slot, _)| *slot).collect();
+    assert!(!slots.contains(&HeavySlot::Memory), "under its limit, memory ran on its period: {slots:?}");
+
+    // The idle decision: no shard lock, and its cost per tick.
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let started = std::time::Instant::now();
+    for _ in 0..10_000 {
+        let _ = runtime.slot_gate(1, &under, HeavySlot::Memory);
+    }
+    let per_call_ns = started.elapsed().as_nanos() / 10_000;
+    shard_guard::set_hold_probe(false);
+    let (holds, _) = shard_guard::hold_report();
+    assert!(holds.is_empty(), "the memory gate took the shard lock: {holds:?}");
+    eprintln!("MEMORY_GATE_IDLE_NS_PER_TICK={per_call_ns}");
+}
+
+/// THE WRITE-AHEAD-LOG SLOT RUNS ON THE FIRST TICK ITS UNDUMPED BYTES REACH THE GATE, AND NOT BEFORE:
+/// no period. Below the gate it does not run on a tick where no period is due either way; at the gate
+/// it runs on that same kind of tick and dumps. The figures come from counters (the oldest dirty
+/// claim and the log's byte marks), and the control reads them so the gate is set exactly at them.
+/// Planted fault: gating the slot on its period again leaves the second tick without a dump.
+#[test]
+fn the_wal_slot_runs_on_the_first_tick_its_undumped_bytes_reach_the_gate() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 300);
+    let (records, bytes) = runtime
+        .undumped_wal_from_counters(1)
+        .expect("CONTROL: the log's byte marks must reach the oldest dirty claim");
+    assert!(records > 0 && bytes > 0, "CONTROL: the fixture must leave undumped log ({records}, {bytes})");
+
+    let held = StorageManagerOptions { min_undumped_wal_bytes: bytes + 1, ..StorageManagerOptions::default() };
+    let mut fresh = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(1, &held, &mut fresh, period);
+    assert!(
+        !ran.iter().any(|(slot, _)| *slot == HeavySlot::WalReclaim),
+        "below its gate the write-ahead-log slot ran"
+    );
+
+    let open = StorageManagerOptions { min_undumped_wal_bytes: bytes, ..StorageManagerOptions::default() };
+    let ran = runtime.run_storage_manager_tick(1, &open, &mut fresh, period);
+    let wal = ran.iter().find(|(slot, _)| *slot == HeavySlot::WalReclaim);
+    let (_, report) = wal.expect("at its gate the write-ahead-log slot did not run on a tick no period was due");
+    assert!(report.wal_reclaim_round.dumped, "the slot ran at its gate and did not dump: {:?}", report.executed_stages);
+    let dumped = report
+        .lifecycle_report
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.dump_manifest.as_ref())
+        .map(|manifest| manifest.bucket_ids.len())
+        .unwrap_or(0);
+    eprintln!("WAL_GATE dump buckets={dumped} cap={}", open.max_dump_buckets_per_round);
+}
+
+/// EVERY SLOT'S IDLE DECISION TAKES NO SHARD LOCK. On a shard with nothing over any threshold, each
+/// of the five gates (and the undumped-log figures the write-ahead-log gate and the metrics reap
+/// read) is answered with the hold probe on, and the probe records nothing. The cost per decision is
+/// printed. A gate that built a plan, a pressure snapshot or a listing would record a hold here.
+#[test]
+fn every_slot_decides_an_idle_tick_without_the_shard_lock() {
+    use crate::data_node::round_budget::HeavySlot;
+    use crate::engine::shard_guard;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 300);
+    let options = StorageManagerOptions::default();
+    assert!(
+        runtime.engine().oldest_dirty_claim(1).is_some(),
+        "CONTROL: the fixture must have a dirty claim, so the log gate reads its byte marks"
+    );
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let started = std::time::Instant::now();
+    const CALLS: u32 = 10_000;
+    for _ in 0..CALLS {
+        for slot in HeavySlot::ALL {
+            let _ = runtime.slot_gate(1, &options, slot);
+        }
+        let _ = runtime.undumped_wal_from_counters(1);
+    }
+    let per_tick_ns = started.elapsed().as_nanos() / u128::from(CALLS);
+    shard_guard::set_hold_probe(false);
+    let (holds, _) = shard_guard::hold_report();
+    assert!(holds.is_empty(), "an idle slot decision took the shard lock: {holds:?}");
+    eprintln!("ALL_GATES_IDLE_NS_PER_TICK={per_tick_ns}");
+}
+
+/// EVICTION'S PER-RUN CAP HOLDS ON A COUNTER-GATED RUN: with the gauge far over a tiny limit, one run
+/// releases at most `eviction_count_limit` buckets.
+#[test]
+fn a_counter_gated_eviction_run_stays_within_its_count_limit() {
+    use crate::data_node::round_budget::{HeavySlot, ShardRoundState};
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 300);
+    let options = StorageManagerOptions {
+        index_resident_limit_bytes: 1,
+        eviction_count_limit: 3,
+        ..StorageManagerOptions::default()
+    };
+    let mut fresh = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(1, &options, &mut fresh, period);
+    let (_, report) = ran
+        .iter()
+        .find(|(slot, _)| *slot == HeavySlot::Memory)
+        .expect("the memory slot did not run over its limit");
+    let eviction = report.eviction.as_ref().expect("the memory slot ran no eviction");
+    assert!(
+        eviction.bucket_index_buckets_released <= 3,
+        "one run released {} buckets against a count limit of 3",
+        eviction.bucket_index_buckets_released
+    );
 }

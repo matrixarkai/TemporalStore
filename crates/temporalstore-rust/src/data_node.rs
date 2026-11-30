@@ -258,6 +258,9 @@ pub struct DataNodeRuntimeStats {
     /// Rounds that took longer than the loop interval, so the loop never idled.
     #[serde(default)]
     pub storage_manager_overrun_rounds: u64,
+    /// Counter-gated slot runs that made no progress and started a backoff.
+    #[serde(default)]
+    pub storage_manager_slot_backoffs: u64,
     /// How many of the loop's retention-owner inputs (shared-store cursors, snapshot refs, a
     /// checkpoint floor, an install floor) were non-empty on the last round. A gauge, not a
     /// counter: 0 means the loop was told of no owner, so nothing but the live set and the retained
@@ -2403,6 +2406,17 @@ struct DataNodeRuntimeInner {
 }
 
 impl DataNodeRuntimeInner {
+    /// Whether the control plane has assigned this shard a cache budget. Reads the heartbeat
+    /// under its own mutex; takes no shard lock.
+    fn has_cache_budget(&self, shard_id: ShardId) -> bool {
+        self.meta_heartbeat
+            .lock()
+            .expect("meta heartbeat lock poisoned")
+            .cache_budgets
+            .iter()
+            .any(|budget| budget.shard_id == shard_id)
+    }
+
     fn reclaim_cache_budget(
         &self,
         shard_id: ShardId,
@@ -2474,6 +2488,7 @@ struct MutableRuntimeStats {
     storage_manager_stage_skips: u64,
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     storage_manager_overrun_rounds: u64,
+    storage_manager_slot_backoffs: u64,
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,
