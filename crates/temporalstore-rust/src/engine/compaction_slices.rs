@@ -249,6 +249,29 @@ struct OffGuardPublish {
     capture: state::checkpoint_capture::ShardCheckpointCapture,
     anchor: u64,
     publication: checkpoint_publication::CheckpointPublication,
+    /// Log-resident container blocks this pass moved, with the placement the live shard held
+    /// when they were chosen. Left out of the image; given up by the live shard only once the
+    /// image is durable, and only if the placement is still that one.
+    retire_containers: Vec<ContainerRetirement>,
+    /// Registrations nothing durable needs once the image is written: the same rule, and the
+    /// same re-check, as the containers.
+    retire_registrations: Vec<crate::engine::block_in_wal::RegistrationRetirement>,
+}
+
+/// A log-resident container block a finish retires: its owner, its element, its folded key and
+/// the placement the live shard held when the finish chose it (`None` when it held none).
+struct ContainerRetirement {
+    object_id: u64,
+    element_name: String,
+    key: u64,
+    placement: Option<(u64, u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after a finish's image is durable and before the live shard gives up its retirements.
+    pub(super) static BEFORE_RETIRE_AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1072,11 +1095,12 @@ impl TemporalEngine {
                 phase_timing("finish_guarded", shard_id, std::time::Instant::now());
                 return Ok(SliceStep::FinishWithoutImage(Box::new(pass)));
             }
-            // THE IMAGE IS CUT OUTSIDE THE SHARD GUARD when nothing in the finish needs the guard past
-            // the capture: no log-resident block to retire. Under the guard the finish only completes
-            // the index, refreshes the flags and captures; the barrier, the serialize and the durable
-            // write run after the guard is released (see `publish_off_guard`).
-            if moved.is_ok() && self.finish_can_publish_off_guard(shard_id, &pass) {
+            // THE IMAGE IS CUT OUTSIDE THE SHARD GUARD, log-resident blocks or not. Under the guard the
+            // finish only completes the index, chooses the registrations it will retire and captures;
+            // the barrier, the serialize and the durable write run after the guard is released, and
+            // the retirements are applied in a short second hold once the image is durable (see
+            // `publish_off_guard` and `retire_after_publish`).
+            if moved.is_ok() {
                 let started = std::time::Instant::now();
                 note_whole_shard_finish(shard, visited);
                 return Ok(match self.prepare_off_guard_publish(
@@ -1094,14 +1118,15 @@ impl TemporalEngine {
             }
             let result = match moved {
                 Err(err) => Err(self.fail_pass(shard_id, shard, &mut pass, err)),
+                // Every successful pass took the off-guard finish above; this arm cannot be reached.
+                // It answers an error rather than panicking inside the shard guard.
                 Ok(()) => {
-                    let started = std::time::Instant::now();
-                    note_whole_shard_finish(shard, visited);
-                    let finished = self
-                        .finish_pass(shard_id, shard, &mut pass, start_routing_bucket, end_routing_bucket)
-                        .map(|()| SliceProgress::Done);
-                    phase_timing("finish", shard_id, started);
-                    finished
+                    debug_assert!(false, "a successful pass reached the guarded finish");
+                    self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+                    Err(Status::error(
+                        "compaction_finish_unreachable",
+                        "a successful pass reached the guarded finish",
+                    ))
                 }
             };
             pass_summary(shard_id, &pass, result.is_ok());
@@ -1243,9 +1268,66 @@ impl TemporalEngine {
         // NO FLAG REFRESH UNDER THE GUARD: the image's flags are refreshed on the captured copy, after
         // the guard is released (see `publish_off_guard`). The live shard keeps its pending set, and
         // the next pending refresh on the write path covers the buckets the slices touched.
+        // THE RETIREMENTS ARE CHOSEN HERE, against the placements the live shard holds now, and
+        // applied to nothing yet. The image leaves them out (`publish_off_guard`); the live shard
+        // gives them up only once that image is durable (`retire_after_publish`), because until then
+        // the log record is the only durable copy of the block.
+        let retire_containers = pass
+            .retired_container_wal_blocks
+            .iter()
+            .filter_map(|(object_id, element_name)| {
+                let key = crate::engine::block_in_wal::wal_resident_key(
+                    *object_id,
+                    Some(element_name.as_str()),
+                );
+                let placement = shard
+                    .wal_resident_blocks
+                    .get(&key)
+                    .map(|placement| (placement.log_id, placement.sequence));
+                (placement == pass.wal_placements_seen.get(&key).copied()).then(|| ContainerRetirement {
+                    object_id: *object_id,
+                    element_name: element_name.clone(),
+                    key,
+                    placement,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut retire_registrations = Vec::new();
+        if crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id) {
+            let retained_objects = super::recovery_sweep_compact::retained_objects_outside_slab(
+                shard,
+                shard_id,
+                pass.target_block_slab_id,
+            );
+            retire_registrations = crate::engine::block_in_wal::unreferenced_registrations(
+                &self.block_store,
+                shard_id,
+                &self.wal_store,
+                &retained_objects,
+            );
+            retire_registrations.extend(crate::engine::block_in_wal::unreferenced_physical_registrations(
+                &self.block_store,
+                shard_id,
+                &self.wal_store,
+                shard,
+                true,
+            ));
+        }
+        retire_registrations.retain(|retirement| {
+            shard.wal_resident_blocks.get(&retirement.folded_key).is_some_and(|placement| {
+                placement.log_id == retirement.log_id && placement.sequence == retirement.sequence
+            })
+        });
         let publication = self.checkpoint_publications.capture(shard_id);
         let capture = shard.capture_for_checkpoint();
-        Ok(OffGuardPublish { pass, capture, anchor, publication })
+        Ok(OffGuardPublish {
+            pass,
+            capture,
+            anchor,
+            publication,
+            retire_containers,
+            retire_registrations,
+        })
     }
 
     /// The unguarded half: sync the blocks the capture names, make the last relocation records
@@ -1254,7 +1336,14 @@ impl TemporalEngine {
     /// and the pass's slab pin is then KEPT: that newer image may have been captured before some of
     /// this pass's moves, so the old slabs can still be named by the durable index.
     fn publish_off_guard(&self, shard_id: ShardId, publish: OffGuardPublish) -> (SlicedPass, Result<(), Status>) {
-        let OffGuardPublish { mut pass, capture, anchor, publication } = publish;
+        let OffGuardPublish {
+            mut pass,
+            capture,
+            anchor,
+            publication,
+            retire_containers,
+            retire_registrations,
+        } = publish;
         #[cfg(test)]
         if let Some(hook) = OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take()) {
             hook(self, &pass);
@@ -1272,6 +1361,15 @@ impl TemporalEngine {
         let publish_started = std::time::Instant::now();
         let mut snapshot = capture.finish();
         snapshot.applied_wal_sequence = Some(anchor);
+        // The image names these blocks where the pass moved them, not in the log: a load from it
+        // must not look for them there once the log has let the records go.
+        for key in retire_containers
+            .iter()
+            .map(|retirement| retirement.key)
+            .chain(retire_registrations.iter().map(|retirement| retirement.folded_key))
+        {
+            snapshot.wal_resident_blocks.remove(&key);
+        }
         // Preserve the guarded finish's complete flag and TTL refresh on the owned capture.
         // Pending write-path flags alone do not certify a checkpoint's expiry rollups.
         let flags_started = std::time::Instant::now();
@@ -1301,6 +1399,7 @@ impl TemporalEngine {
             Ok(Some(())) => {
                 pass.image_published = true;
                 self.clear_unpublished_compaction(shard_id);
+                self.retire_after_publish(shard_id, retire_containers, retire_registrations);
             }
         }
         phase_timing("finish_publish", shard_id, publish_started);
@@ -1313,6 +1412,59 @@ impl TemporalEngine {
                 .mark_write_window_at_compaction(pass.bytes_written_before_relocation);
         }
         (pass, Ok(()))
+    }
+
+    /// The third step of an off-guard finish, run once its image is durable: the live shard gives up
+    /// each retirement whose placement is still the one the finish chose it at. A placement a writer
+    /// replaced since names a newer record, past the image's anchor, which replay registers again;
+    /// it is left alone. One short write hold, sized by the retirements, not by the shard.
+    fn retire_after_publish(
+        &self,
+        shard_id: ShardId,
+        containers: Vec<ContainerRetirement>,
+        mut registrations: Vec<crate::engine::block_in_wal::RegistrationRetirement>,
+    ) {
+        if containers.is_empty() && registrations.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RETIRE_AFTER_PUBLISH.with(|cell| cell.borrow_mut().take()) {
+            hook(self);
+        }
+        self.shards.with_state_mut_capped(shard_id, "compaction_retire", |shard, visited| {
+            let Some(shard) = shard else {
+                return;
+            };
+            visited.add((containers.len() + registrations.len()) as u64);
+            for retirement in &containers {
+                let now = shard
+                    .wal_resident_blocks
+                    .get(&retirement.key)
+                    .map(|placement| (placement.log_id, placement.sequence));
+                if now == retirement.placement {
+                    shard.wal_resident_blocks.remove(&retirement.key);
+                    crate::engine::block_in_wal::deregister(
+                        &self.block_store,
+                        shard_id,
+                        retirement.object_id,
+                        Some(retirement.element_name.as_str()),
+                    );
+                }
+            }
+            registrations.retain(|retirement| {
+                shard.wal_resident_blocks.get(&retirement.folded_key).is_some_and(|placement| {
+                    placement.log_id == retirement.log_id && placement.sequence == retirement.sequence
+                })
+            });
+            for retirement in &registrations {
+                shard.wal_resident_blocks.remove(&retirement.folded_key);
+            }
+            crate::engine::block_in_wal::retire_unchanged_registrations(
+                &self.block_store,
+                shard_id,
+                &registrations,
+            );
+        });
     }
 
     /// Validate, name the keys, roll or resume the slab, pin. `None` when no block sits on a drain
@@ -1668,51 +1820,6 @@ impl TemporalEngine {
         }
     }
 
-    /// Every slice is done: complete the index, fsync, publish, release the pin and the anchor.
-    fn finish_pass(
-        &self,
-        shard_id: ShardId,
-        shard: &mut ShardState,
-        pass: &mut SlicedPass,
-        start_routing_bucket: u32,
-        end_routing_bucket: u32,
-    ) -> Result<(), Status> {
-        // Blocks written between slices may be missing from the bucket index; complete it before the
-        // image is cut, as the setup did before anything moved. A confirmed-authoritative index is
-        // kept complete by every write, so the walk is only owed when it is not.
-        if !self.bucket_index_is_confirmed_authoritative(shard) {
-            storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
-                shard_id, shard, start_routing_bucket, end_routing_bucket,
-            );
-        }
-        let barrier_started = std::time::Instant::now();
-        if let Err(barrier) = self.compaction_barrier() {
-            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
-            return Err(Status::error(
-                "block_compaction_failed",
-                format!(
-                    "durability barrier failed before publishing the compacted base index: {barrier}"
-                ),
-            ));
-        }
-        phase_timing("finish_barrier", shard_id, barrier_started);
-        // The barrier just synced every block, so the last records follow it with no second sync.
-        self.flush_relocation_records(shard_id, pass, false);
-        if let Err(publish) = self.publish_pass(shard_id, shard, pass) {
-            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
-            return Err(publish);
-        }
-        self.compaction_rounds
-            .write()
-            .expect("compaction round lock poisoned")
-            .remove(&shard_id);
-        if pass.rewritten_block_refs > 0 {
-            self.block_store
-                .mark_write_window_at_compaction(pass.bytes_written_before_relocation);
-        }
-        Ok(())
-    }
-
     /// Publish the index the pass has built and release the pin. The registrations retired are the
     /// ones no writer has replaced since a slice saw them.
     fn publish_pass(
@@ -1992,6 +2099,74 @@ mod off_guard_finish_tests {
         recovered.shards.with_state(1, |state| {
             assert_eq!(state.unwrap().expires_at_ms().get("key-0"), Some(&deadline));
         });
+    }
+
+    /// A SHARD WITH REGISTRATIONS FINISHES OFF THE GUARD. It used to finish entirely under the
+    /// shard write guard (store-wide barrier, record fsync, serialize, image write), and that was
+    /// every finish of a shard holding a log-resident block. The off-guard publish now runs for it:
+    /// its hook fires, a write to the shard completes while the image is still to be written, and
+    /// every value reads back after a restart.
+    #[test]
+    fn a_registered_shard_finishes_off_the_guard() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        assert!(engine.registration_count_for_test(1) > 0, "the shard must hold registrations");
+        let reached = Arc::new(AtomicBool::new(false));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let hook_reached = Arc::clone(&reached);
+        let hook_wrote = Arc::clone(&wrote);
+        OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(move |this, _| {
+            hook_reached.store(true, Ordering::Release);
+            let writer = this.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _placement = crate::engine::value_once_in_test(false);
+                put(&writer, 1, "written-during-the-finish", b"while-the-image-waits");
+                let _ = done_tx.send(());
+            });
+            hook_wrote.store(done_rx.recv_timeout(Duration::from_secs(5)).is_ok(), Ordering::Release);
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take());
+        assert!(reached.load(Ordering::Acquire), "a registered shard did not take the off-guard finish");
+        assert!(wrote.load(Ordering::Acquire), "a write waited on the finish: the shard guard was held");
+        let summary = PASS_SUMMARY.with(|cell| cell.borrow().clone().unwrap());
+        assert!(summary.contains("image_published=true"), "{summary}");
+        let recovered = reopen(root.path(), engine, false);
+        let response = recovered.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: "written-during-the-finish".into() },
+        });
+        assert_eq!(
+            response.response,
+            CommandResponse::Bytes { value: Some(b"while-the-image-waits".to_vec()) }
+        );
+    }
+
+    /// A VALUE REPLACED BETWEEN THE DURABLE IMAGE AND THE RETIREMENT KEEPS ITS NEW VALUE. The finish
+    /// chose its retirements against the placements it saw; a write after that names a newer record,
+    /// which the re-check must leave registered, and which replay must give back after a restart.
+    #[test]
+    fn a_value_replaced_before_the_retirement_reads_back_new() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        BEFORE_RETIRE_AFTER_PUBLISH.with(|cell| *cell.borrow_mut() = Some(Box::new(move |this| {
+            hook_fired.store(true, Ordering::Release);
+            put(this, 1, "key-0", b"later");
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        BEFORE_RETIRE_AFTER_PUBLISH.with(|cell| cell.borrow_mut().take());
+        assert!(
+            fired.load(Ordering::Acquire),
+            "the finish retired nothing, so this fixture does not reach the re-check"
+        );
+        reopen(root.path(), engine, true);
     }
 }
 
