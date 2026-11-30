@@ -3668,6 +3668,28 @@ impl LocalIndexLogStore {
         Ok(sequence)
     }
 
+    /// THE SHARD'S SLABS, recorded as one meta record: replaces the slab list, bumps
+    /// `slab_version` and stamps it on every entry, and carries every other meta field forward.
+    /// Durable before this returns.
+    ///
+    /// LOCK ORDER: called by a slab roll while it holds that shard's block writer, so the order is
+    /// block writer -> meta lock -> index stream lock. Nothing here takes a block writer.
+    pub fn set_slabs(
+        &self,
+        shard_id: ShardId,
+        slabs: Vec<SlabCatalogEntry>,
+    ) -> Result<u64, IndexLogError> {
+        let (_, sequence) = self.on_meta_update(shard_id, |meta| {
+            meta.slab_version += 1;
+            let version = meta.slab_version;
+            meta.slabs = slabs;
+            for entry in &mut meta.slabs {
+                entry.version = version;
+            }
+        })?;
+        Ok(sequence)
+    }
+
     /// The dumped frontier as
     /// `(wal_sequence, index_sequence)`, or `None` when no dump has been recorded. Read from the
     /// cache, seeded from the log's last meta record the first time it is asked.

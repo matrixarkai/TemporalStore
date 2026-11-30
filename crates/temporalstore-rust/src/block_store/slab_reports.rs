@@ -107,6 +107,40 @@ impl BlockStore {
             .collect()
     }
 
+    /// The slabs one shard owns, as the durable entries its index-log meta records.
+    pub(super) fn shard_slab_catalog(&self, shard_id: u64) -> Vec<crate::index_log::SlabCatalogEntry> {
+        self.catalog()
+            .slabs
+            .values()
+            .filter(|slab| slab.owner_shard_id == Some(shard_id))
+            .map(|slab| crate::index_log::SlabCatalogEntry {
+                block_slab_id: slab.block_slab_id,
+                state: slab_state_to_catalog_state(slab.state),
+                physical_bytes: slab.physical_bytes,
+                logical_bytes: slab.logical_bytes,
+                created_unix_ms: slab.created_unix_ms,
+                updated_unix_ms: slab.updated_unix_ms,
+                first_block_id: slab.first_block_id,
+                last_block_id: slab.last_block_id,
+                version: 0,
+            })
+            .collect()
+    }
+
+    /// Records each shard's slab list through `recorder` whenever one of its slabs changes. A
+    /// second call replaces the first, for every clone of this store.
+    pub(crate) fn set_slab_meta_sink(
+        &self,
+        recorder: impl Fn(u64, Vec<crate::index_log::SlabCatalogEntry>) -> Result<(), String>
+            + Send + Sync + 'static,
+    ) {
+        *self.slab_meta_sink.0.write().expect("slab meta sink poisoned") = Some(Arc::new(recorder));
+    }
+
+    pub(super) fn record_shard_slabs(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        self.slab_meta_sink.record(shard_id, self.shard_slab_catalog(shard_id))
+    }
+
     /// MANIFEST-CONFORMANCE FOLD recovery: seed the slab catalog from a folded `SlabCatalogEntry` snapshot
     /// recovered from the index-log MetaItem. Applied on load AFTER the block store has already
     /// reconciled from durable blocks (reconcile stays authoritative for on-disk physical bytes

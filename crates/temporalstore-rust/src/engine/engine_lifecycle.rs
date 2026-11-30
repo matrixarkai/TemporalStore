@@ -625,6 +625,12 @@ impl TemporalEngine {
         let index_dir = index_dir.into();
         let wal_store = LocalWriteAheadLogStore::new(index_dir.join("wals"));
         let index_log_store = LocalIndexLogStore::new(index_dir.join("indexlogs"));
+        {
+            let log = index_log_store.clone();
+            block_store.set_slab_meta_sink(move |shard_id, slabs| {
+                log.set_slabs(shard_id, slabs).map(|_| ()).map_err(|error| format!("{error:?}"))
+            });
+        }
         let engine = Self {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),

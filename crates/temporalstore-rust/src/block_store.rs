@@ -1932,8 +1932,40 @@ pub struct BlockStoreRollReport {
     pub new_block_slab_id: u64,
 }
 
+/// Where a shard's slab list goes each time one of its slabs changes: the engine points it at the
+/// shard's index-log meta. Empty for a store with no engine, which then records nothing.
+type SlabMetaRecorder =
+    Arc<dyn Fn(u64, Vec<crate::index_log::SlabCatalogEntry>) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct SlabMetaSink(Arc<std::sync::RwLock<Option<SlabMetaRecorder>>>);
+
+impl std::fmt::Debug for SlabMetaSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SlabMetaSink")
+    }
+}
+
+impl SlabMetaSink {
+    fn record(
+        &self,
+        shard_id: u64,
+        slabs: Vec<crate::index_log::SlabCatalogEntry>,
+    ) -> Result<(), BlockStoreError> {
+        let recorder = self.0.read().expect("slab meta sink poisoned").clone();
+        match recorder {
+            Some(recorder) => recorder(shard_id, slabs).map_err(|error| {
+                std::io::Error::other(format!("shard {shard_id} slab record: {error}")).into()
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockStore {
+    /// Shared by every clone, so the latest engine built on this store is the one recorded to.
+    slab_meta_sink: SlabMetaSink,
     inner: Arc<BlockStoreCatalog>,
     owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
     write_accounting: Arc<AppendAccounting>,
@@ -2543,6 +2575,7 @@ impl BlockStore {
         let write_accounting = Arc::new(AppendAccounting::default());
         write_accounting.attach_directory(&owned_directory);
         Self {
+            slab_meta_sink: SlabMetaSink::default(),
             identity: identity.0,
             read_view,
             owned_directory: owned_directory.clone(),
