@@ -2513,6 +2513,6 @@ fn idle_tick_and_tally_publish_cost() {
          publish_wall_us={publish_us} publish_hold_max_ns={hold_max_ns} publish_hold_total_ns={hold_total_ns} \
          tally_publishes={} listing_reads={}",
         after.storage_manager_slab_tally_publishes - before.storage_manager_slab_tally_publishes,
-        after.storage_manager_page_listing_reads - before.storage_manager_page_listing_reads,
+        after.storage_manager_slab_listing_reads - before.storage_manager_slab_listing_reads,
     );
 }

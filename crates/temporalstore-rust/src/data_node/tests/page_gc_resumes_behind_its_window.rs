@@ -264,17 +264,17 @@ fn compaction_starts_a_pass_on_the_tick_its_slab_gate_opens() {
 /// due and collects. On a mostly-live store, after its log has been retired and with nothing in
 /// quarantine past its grace, the slot does not run on a tick where the old period was overdue, and
 /// deciding takes no shard lock (the tally republish is the only guarded read, at most once a
-/// second, and it happened on an earlier tick). Planted fault: gating page collection on its period
+/// second, and it happened on an earlier tick). Planted fault: gating slab collection on its period
 /// again leaves the first tick without a page step.
 #[test]
-fn page_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lock() {
+fn slab_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lock() {
     use crate::engine::shard_guard;
     let options = StorageManagerOptions::default();
     let period = Duration::from_secs(600);
 
     let stale = seeded();
     stale.engine().publish_block_slab_live_bytes();
-    assert!(stale.page_slot_gate(SHARD, &options), "CONTROL: the stale fixture must give page collection work");
+    assert!(stale.slab_collection_slot_gate(SHARD, &options), "CONTROL: the stale fixture must give slab collection work");
     let mut fresh = ShardRoundState::new(Instant::now(), period);
     let ran = stale.run_storage_manager_tick(SHARD, &options, &mut fresh, period);
     let page = ran.iter().find(|(slot, _)| *slot == HeavySlot::PageGc);
@@ -287,16 +287,16 @@ fn page_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lo
     // Let the store reach quiet: a few ticks retire what log the seeding left behind.
     let mut state = ShardRoundState::new(Instant::now(), period);
     for _ in 0..20 {
-        if !live.page_slot_gate(SHARD, &options) {
+        if !live.slab_collection_slot_gate(SHARD, &options) {
             break;
         }
         live.run_storage_manager_tick(SHARD, &options, &mut state, period);
     }
-    assert!(!live.page_slot_gate(SHARD, &options), "CONTROL: the mostly-live store never went quiet");
+    assert!(!live.slab_collection_slot_gate(SHARD, &options), "CONTROL: the mostly-live store never went quiet");
 
     shard_guard::reset_holds();
     shard_guard::set_hold_probe(true);
-    let decided = live.page_slot_gate(SHARD, &options);
+    let decided = live.slab_collection_slot_gate(SHARD, &options);
     shard_guard::set_hold_probe(false);
     let (holds, _) = shard_guard::hold_report();
     assert!(!decided);
@@ -307,7 +307,7 @@ fn page_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lo
     let ran = live.run_storage_manager_tick(SHARD, &options, &mut overdue, period);
     assert!(
         !ran.iter().any(|(slot, _)| *slot == HeavySlot::PageGc),
-        "an idle store ran page collection on its old period"
+        "an idle store ran slab collection on its old period"
     );
 }
 
@@ -326,7 +326,7 @@ fn a_closed_slab_gate_reopens_within_a_second_of_live_bytes_falling() {
     let _ = runtime.engine().block_store().roll_slab_for_shard(SHARD);
     let mut state = ShardRoundState::new(Instant::now(), period);
     runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
-    assert!(!runtime.page_slab_gate(&options), "CONTROL: the mostly-live store must start with the gate closed");
+    assert!(!runtime.slab_live_fraction_gate(&options), "CONTROL: the mostly-live store must start with the gate closed");
 
     let engine = runtime.engine();
     for index in 0..2000 {
@@ -338,7 +338,7 @@ fn a_closed_slab_gate_reopens_within_a_second_of_live_bytes_falling() {
     let _ = engine.block_store().roll_slab_for_shard(SHARD);
     let fell_at = Instant::now();
     assert!(
-        !runtime.page_slab_gate(&options),
+        !runtime.slab_live_fraction_gate(&options),
         "CONTROL: right after the fall the published tally must still read the old live bytes"
     );
 
@@ -351,7 +351,7 @@ fn a_closed_slab_gate_reopens_within_a_second_of_live_bytes_falling() {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    let opened_after = opened_after.expect("page collection never started after live bytes fell");
+    let opened_after = opened_after.expect("slab collection never started after live bytes fell");
     eprintln!("SLAB_GATE_REOPENED_AFTER_MS={}", opened_after.as_millis());
     assert!(
         opened_after <= Duration::from_millis(1_100),

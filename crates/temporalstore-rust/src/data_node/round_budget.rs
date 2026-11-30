@@ -223,10 +223,10 @@ pub(crate) struct ShardRoundState {
     backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
     /// When this shard's tick last republished the per-slab live tally the slab gate reads.
     pub(crate) last_slab_tally_publish: Option<Instant>,
-    /// Page collection's filesystem-read inputs (quarantine past grace, a covered sealed log
-    /// piece) as last read, and when. Re-read at most once a second, and after a page round
+    /// Slab collection's filesystem-read inputs (quarantine past grace, a covered sealed log
+    /// piece) as last read, and when. Re-read at most once a second, and after a slab-collection round
     /// that changed something.
-    pub(crate) page_listing_inputs: Option<(Instant, bool)>,
+    pub(crate) slab_listing_inputs: Option<(Instant, bool)>,
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -245,7 +245,7 @@ impl ShardRoundState {
             next_due,
             backoff: [None; HeavySlot::ALL.len()],
             last_slab_tally_publish: None,
-            page_listing_inputs: None,
+            slab_listing_inputs: None,
             cursors: StageCursors::default(),
         }
     }
@@ -499,7 +499,7 @@ mod tests {
             .collect();
         // The next tick: every slot still on a period just ran, so none of them runs again. The
         // counter-gated slots (log, memory, compaction) may, while their counters stay over.
-        // Page collection is counter-gated too; only index collection is still on a period.
+        // Slab collection is counter-gated too; only index collection is still on a period.
         assert!(!next.contains(&HeavySlot::IndexGc), "IndexGc ran again on the next tick: {next:?}");
     }
 
