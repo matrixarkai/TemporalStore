@@ -38,7 +38,7 @@ impl SingleNodeMeta {
         next: MetaEntityState,
         at_ms: u64,
     ) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(server) = state.servers.get_mut(&request.endpoint) else {
             return AckResponse {
                 status: Status::error("not_found", "server not found"),
@@ -144,7 +144,7 @@ impl SingleNodeMeta {
                 status: Status::error("bad_request", "namespace and table_name are required"),
             };
         }
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let key = table_key(&request.namespace, &request.table_name);
         let Some(existing) = state.tables.get(&key).map(|table| table.info.state) else {
             return AckResponse {

@@ -1766,6 +1766,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "fastcdc",
+ "futures-util",
  "hex",
  "matrixcache",
  "matrixobject-client",

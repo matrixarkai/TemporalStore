@@ -5,6 +5,8 @@
 
 use super::*;
 
+const MAX_CACHED_TABLE_PLACEMENTS: usize = 64;
+
 /// One round of the simple failure detector, in the shape the metrics recorder
 /// takes.
 ///
@@ -126,23 +128,44 @@ impl SingleNodeMeta {
                 unchanged: true,
             };
         }
-        let shards = build_shards(&state, &table.info, &request.client_location);
-        // A shard that is serving but holds fewer servers than the table asks
-        // for is under-replicated, and the answer goes out saying so without
-        // anything noticing. A shard with no primary is out of service on
-        // purpose and is not short, it is stopped.
-        let short = shards
-            .iter()
-            .filter(|shard| {
-                shard.primary.is_some()
-                    && (shard.replicas.len() as u64) < table.info.replica_count
-            })
-            .count();
-        self.metrics.record_placement(short);
+        let key = (table.info.table_id, request.client_location);
+        let cached = {
+            let mut cache = self.topology_cache.lock().expect("topology cache lock poisoned");
+            // Caller-provided locations must not make the cache unbounded.
+            if let Some(entry) = cache.get(&key) {
+                Some(entry.clone())
+            } else if cache.len() < MAX_CACHED_TABLE_PLACEMENTS {
+                Some(cache.entry(key.clone()).or_default().clone())
+            } else {
+                None
+            }
+        };
+        let build = || {
+            let shards = build_shards(&state, &table.info, &key.1);
+            let under_replicated = shards
+                .iter()
+                .filter(|shard| {
+                    shard.primary.is_some()
+                        && (shard.replicas.len() as u64) < table.info.replica_count
+                })
+                .count();
+            CachedTableTopology {
+                shards: shards.into(),
+                under_replicated,
+            }
+        };
+        // Cold requests for the same placement share one build. Independent
+        // tables and locations can build without waiting on the cache lock.
+        let placement = match cached {
+            Some(entry) => entry.get_or_init(build).clone(),
+            None => build(),
+        };
+        drop(state);
+        self.metrics.record_placement(placement.under_replicated);
         TableTopologyResponse {
             status: Status::ok(),
             table: Some(table_info),
-            shards,
+            shards: placement.shards.to_vec(),
             unchanged: false,
         }
     }
@@ -585,7 +608,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_finish_load(&self, request: LoadFinishRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.load_finish_total.fetch_add(1, Ordering::Relaxed);
         if !request.status.ok {
             return AckResponse {

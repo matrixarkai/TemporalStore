@@ -121,7 +121,7 @@ impl SingleNodeMeta {
             Ok(state) => state,
             Err(status) => return AckResponse { status },
         };
-        let mut live = self.inner.write().expect("meta lock poisoned");
+        let mut live = self.write_topology_state();
         // A mute is a live control on THIS metaserver, not part of the data
         // being restored, so restoring data does not lift it. Read under the
         // same lock the install takes, so a mute arriving alongside cannot be

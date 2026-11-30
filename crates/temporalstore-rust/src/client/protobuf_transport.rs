@@ -4,6 +4,7 @@
 use super::*;
 use crate::sdk::v1;
 use bytes::Bytes;
+use futures_util::{stream, StreamExt};
 use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
 use prost::Message;
 use tonic::client::Grpc;
@@ -11,6 +12,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Channel, Endpoint};
 
 const MESSAGE_LIMIT: usize = 40 * 1024 * 1024;
+const MAX_CONCURRENT_SHARD_BATCHES: usize = 8;
 
 // Embedded protobuf messages and byte strings use the same wire type. Keep
 // the command serialized so relays can forward the original nested message.
@@ -303,8 +305,7 @@ impl TemporalStoreTable {
             responses: vec![Bytes::new(); commands.len()],
             ..Default::default()
         };
-        let mut response_bytes = 0usize;
-        for group in groups {
+        let shard_batches = stream::iter(groups).map(|group| async move {
             let result = if let Some(route) = &group.route {
                 self.execute_protobuf_shard_batch(route, &group, commands, trace_id)
                     .await
@@ -317,6 +318,18 @@ impl TemporalStoreTable {
                     ..Default::default()
                 })
             };
+            (group, result)
+        });
+        let shard_batches = shard_batches.buffered(MAX_CONCURRENT_SHARD_BATCHES);
+        futures_util::pin_mut!(shard_batches);
+        let mut response_bytes = 0usize;
+        let mut reply_too_large = false;
+        while let Some((group, result)) = shard_batches.next().await {
+            // Drain every dispatched shard even when the aggregate reply cannot
+            // fit, so the reply size does not determine which writes execute.
+            if reply_too_large {
+                continue;
+            }
             let (status, responses) = match result {
                 Ok(result) => {
                     reply.topology_version = reply.topology_version.max(result.topology_version);
@@ -359,15 +372,18 @@ impl TemporalStoreTable {
                 });
                 response_bytes += response.len() + 8;
                 if response_bytes > response_limit.saturating_sub(1024) {
-                    reply.status = Some(protobuf_status(
-                        "resource_exhausted",
-                        "batch reply exceeds message limit after executing commands",
-                    ));
+                    reply_too_large = true;
                     reply.responses.clear();
-                    return Ok(reply);
+                    break;
                 }
                 reply.responses[index] = response;
             }
+        }
+        if reply_too_large {
+            reply.status = Some(protobuf_status(
+                "resource_exhausted",
+                "batch reply exceeds message limit after executing commands",
+            ));
         }
         Ok(reply)
     }
@@ -556,6 +572,7 @@ mod tests {
 
     struct CheckedEcho {
         batches: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, usize)>>>,
+        rendezvous: std::sync::Arc<(std::sync::Mutex<Option<u8>>, std::sync::Condvar)>,
     }
 
     impl TemporalStoreSdkExecutor for CheckedEcho {
@@ -591,6 +608,20 @@ mod tests {
             request: BatchExecuteRequest,
             load_version: u64,
         ) -> BatchExecuteResponse {
+            let (arrivals, ready) = &*self.rendezvous;
+            let mut arrivals = arrivals.lock().unwrap();
+            if let Some(count) = arrivals.as_mut() {
+                *count += 1;
+                ready.notify_all();
+                let (_arrivals, timeout) = ready
+                    .wait_timeout_while(arrivals, std::time::Duration::from_secs(2), |arrivals| {
+                        *arrivals == Some(1)
+                    })
+                    .unwrap();
+                assert!(!timeout.timed_out(), "shard batches must overlap");
+            } else {
+                drop(arrivals);
+            }
             self.batches.lock().unwrap().push((
                 request.shard_id,
                 load_version,
@@ -621,11 +652,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rendezvous = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let worker = tokio::spawn(
             Server::builder()
                 .add_service(
                     v1::temporal_store_service_server::TemporalStoreServiceServer::new(
-                        TemporalStoreTonicAdapter::new(CheckedEcho { batches: batches.clone() }),
+                        TemporalStoreTonicAdapter::new(CheckedEcho {
+                            batches: batches.clone(),
+                            rendezvous: rendezvous.clone(),
+                        }),
                     ),
                 )
                 .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
@@ -749,12 +784,27 @@ mod tests {
             .execute_routed_protobuf_batch(&commands, &mixed, 0, usize::MAX, true)
             .await
             .is_err());
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second_listener.local_addr().unwrap().to_string();
+        let second_worker = tokio::spawn(
+            Server::builder()
+                .add_service(
+                    v1::temporal_store_service_server::TemporalStoreServiceServer::new(
+                        TemporalStoreTonicAdapter::new(CheckedEcho {
+                            batches: batches.clone(),
+                            rendezvous: rendezvous.clone(),
+                        }),
+                    ),
+                )
+                .serve_with_incoming(TcpIncoming::from_listener(second_listener, true, None).unwrap()),
+        );
         {
             let mut routes = client.inner.grpc_routes.write().unwrap();
             let routes = routes.get_mut("kvcache/model").unwrap();
             let mut second = routes.shards[&75].clone();
             second.shard_id = 76;
             second.load_version = 23;
+            second.address = second_address;
             assert!(routes.shards.insert(76, second).is_none());
             routes.refreshed_at = Some(std::time::Instant::now());
         }
@@ -765,10 +815,12 @@ mod tests {
             commands[0].clone(), commands[1].clone(),
         ];
         let routing = [routing[0], routing[1], routing[0], routing[1]];
+        *rendezvous.0.lock().unwrap() = Some(0);
         let reply = table
             .execute_routed_protobuf_batch(&both, &routing, 0, usize::MAX, false)
             .await
             .unwrap();
+        assert_eq!(rendezvous.0.lock().unwrap().take(), Some(2));
         assert!(reply.status.unwrap().ok);
         let count_by_position: Vec<_> = reply.responses.into_iter().map(|response| {
             let response = v1::CommandResponse::decode(response).unwrap();
@@ -776,7 +828,19 @@ mod tests {
             response.count
         }).collect();
         assert_eq!(count_by_position, [73, 42, 73, 42]);
-        assert_eq!(batches.lock().unwrap().as_slice(), &[(75, 17, 2), (76, 23, 2)]);
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 2), (76, 23, 2)]);
+
+        let oversized = table
+            .execute_routed_protobuf_batch(&both, &routing, 0, 1024, false)
+            .await
+            .unwrap();
+        assert_eq!(oversized.status.unwrap().code, "resource_exhausted");
+        assert!(oversized.responses.is_empty());
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 2), (76, 23, 2)]);
 
         {
             let mut routes = client.inner.grpc_routes.write().unwrap();
@@ -803,6 +867,7 @@ mod tests {
         })
         .await
         .unwrap();
+        second_worker.abort();
         worker.abort();
     }
 

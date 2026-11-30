@@ -35,7 +35,7 @@ impl SingleNodeMeta {
                 status: Status::error("bad_request", err),
             };
         }
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.table_create_total.fetch_add(1, Ordering::Relaxed);
         // Creating a table into a namespace that is not serving would reopen
         // exactly the hole a namespace freeze exists to close.
@@ -128,7 +128,7 @@ impl SingleNodeMeta {
                 status: Status::error("bad_request", "namespace and table_name are required"),
             };
         }
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let key = table_key(&request.namespace, &request.table_name);
         let Some(current_state) = state.tables.get(&key).map(|table| table.info.state) else {
             return AckResponse {
@@ -208,7 +208,7 @@ impl SingleNodeMeta {
             };
         }
 
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let key = table_key(&request.namespace, &request.table_name);
         let Some(existing) = state.tables.get(&key).map(|table| table.info.clone()) else {
             return AckResponse {

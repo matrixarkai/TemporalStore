@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -2002,6 +2002,7 @@ pub struct MetaSnapshotFileResponse {
 #[derive(Debug, Clone)]
 pub struct SingleNodeMeta {
     inner: Arc<RwLock<MetaState>>,
+    topology_cache: Arc<Mutex<TableTopologyCache>>,
     boot_time_ms: u64,
     mutation_log: Option<LocalMetaMutationLog>,
     /// When set, a resource the metaserver convicted cannot register its way
@@ -2023,6 +2024,14 @@ pub struct SingleNodeMeta {
     counters: Arc<MetaCounters>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedTableTopology {
+    shards: Arc<[TableShard]>,
+    under_replicated: usize,
+}
+
+type TableTopologyCache = HashMap<(u64, String), Arc<OnceLock<CachedTableTopology>>>;
+
 impl Default for SingleNodeMeta {
     fn default() -> Self {
         Self {
@@ -2030,6 +2039,7 @@ impl Default for SingleNodeMeta {
                 next_table_id: 1,
                 ..MetaState::default()
             })),
+            topology_cache: Arc::default(),
             boot_time_ms: now_ms(),
             mutation_log: None,
             forbid_self_clearing_conviction: false,
@@ -2041,6 +2051,21 @@ impl Default for SingleNodeMeta {
 }
 
 impl SingleNodeMeta {
+    fn write_topology_state(&self) -> std::sync::RwLockWriteGuard<'_, MetaState> {
+        let state = self.inner.write().expect("meta lock poisoned");
+        // Placement also reads live load, which can change without advancing
+        // the table's protocol version. Invalidate before changing any inputs.
+        self.invalidate_topology_cache();
+        state
+    }
+
+    fn invalidate_topology_cache(&self) {
+        self.topology_cache
+            .lock()
+            .expect("topology cache lock poisoned")
+            .clear();
+    }
+
     /// Set the conviction lock on a meta that already exists.
     ///
     /// The builder cannot reach a raft node's meta: those are constructed inside
@@ -2078,7 +2103,7 @@ impl SingleNodeMeta {
     }
 
     fn apply_register(&self, request: RegisterShardRequest) -> RegisterShardResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.register_shard_total.fetch_add(1, Ordering::Relaxed);
         let latest_snapshot = state
             .shards
@@ -2148,7 +2173,7 @@ impl SingleNodeMeta {
         request: ShardStateRequest,
         next: MetaEntityState,
     ) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(shard) = state.shards.get_mut(&request.shard_id) else {
             return AckResponse {
                 status: Status::error("shard_not_found", "shard is not registered"),
@@ -2184,7 +2209,7 @@ impl SingleNodeMeta {
     }
 
     pub(crate) fn apply_drop_shard(&self, request: ShardStateRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         if state.shards.remove(&request.shard_id).is_none() {
             return AckResponse {
                 status: Status::error("shard_not_found", "shard is not registered"),
@@ -2456,7 +2481,7 @@ impl SingleNodeMeta {
     }
 
     pub(crate) fn apply_pin_shard(&self, request: ShardPinRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(shard) = state.shards.get_mut(&request.shard_id) else {
             return AckResponse {
                 status: Status::error("shard_not_found", "shard is not registered"),
@@ -5659,6 +5684,49 @@ mod tests {
             old_topology_version: 0,
             client_location: String::new(),
         }
+    }
+
+    #[test]
+    fn topology_reuses_placement_until_metadata_changes() {
+        let meta = counted_meta();
+        let first = meta.get_table_topology(topology_request());
+        let key = (first.table.as_ref().unwrap().table_id, String::new());
+        let cached = meta.topology_cache.lock().unwrap()[&key].clone();
+
+        let repeated = meta.get_table_topology(topology_request());
+        assert_eq!(first.shards, repeated.shards);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &meta.topology_cache.lock().unwrap()[&key],
+        ));
+
+        let mut heartbeat = ServerHeartbeatRequest {
+            server_addr: "node-a".into(),
+            boot_time_ms: 1,
+            binary_version: String::new(),
+            shard_loads: Vec::new(),
+            shard_stat_loads: Vec::new(),
+            runtime_load: ServerRuntimeLoad::default(),
+            shard_states: Vec::new(),
+        };
+        heartbeat.runtime_load.dump_runs = 1;
+        assert!(meta.server_heartbeat(heartbeat.clone()).status.ok);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &meta.topology_cache.lock().unwrap()[&key],
+        ));
+        heartbeat.runtime_load.queue_depth = 1;
+        assert!(meta.server_heartbeat(heartbeat).status.ok);
+        assert!(meta.topology_cache.lock().unwrap().is_empty());
+        assert!(meta.get_table_topology(topology_request()).status.ok);
+
+        let request = AddNamespaceRequest { namespace: "ns".into() };
+        assert!(meta.freeze_namespace(request).status.ok);
+        assert!(meta.topology_cache.lock().unwrap().is_empty());
+        assert_eq!(
+            meta.get_table_topology(topology_request()).status.code,
+            "resource_frozen",
+        );
     }
 
     #[test]

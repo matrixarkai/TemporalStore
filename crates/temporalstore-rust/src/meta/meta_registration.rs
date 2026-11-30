@@ -52,7 +52,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_register_server(&self, request: RegisterServerRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.server_register_total.fetch_add(1, Ordering::Relaxed);
         if let Some(existing) = state.servers.get(&request.server_addr) {
             let now = now_ms();
@@ -187,7 +187,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_update_server(&self, request: UpdateServerRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(server) = state.servers.get(&request.server_addr) else {
             return AckResponse {
                 status: Status::error("server_not_found", "server not found"),
@@ -307,6 +307,20 @@ impl SingleNodeMeta {
         }
         server.shard_loads = request.shard_loads;
         server.shard_stat_loads = request.shard_stat_loads;
+        let previous_load = &server.runtime_load;
+        let next_load = &request.runtime_load;
+        // Compare the load fields that affect placement. Telemetry counters
+        // can advance on every heartbeat without changing the published routes.
+        let load_changed = previous_load.degraded_reasons.is_empty()
+            != next_load.degraded_reasons.is_empty()
+            || previous_load.queue_depth != next_load.queue_depth
+            || previous_load.background_queue_depth != next_load.background_queue_depth
+            || previous_load.running_shard_count != next_load.running_shard_count
+            || previous_load.dirty_object_count != next_load.dirty_object_count
+            || previous_load.dirty_shard_count != next_load.dirty_shard_count
+            || server.load_key_count != load_key_count
+            || server.load_memory_bytes != load_memory_bytes
+            || server.worst_shard_state_penalty != worst_shard_state_penalty;
         server.runtime_load = request.runtime_load;
         // Sticky: once a server has been seen reporting shard states, a later
         // empty report is real information (it dropped everything) rather than
@@ -339,6 +353,9 @@ impl SingleNodeMeta {
         } else {
             None
         };
+        if load_changed || rebooted || server.shard_states != request.shard_states {
+            self.invalidate_topology_cache();
+        }
         server.shard_states = request.shard_states;
         // Summarised so the read path does not have to walk the lists. Folded
         // above, before the lock, over the same values these fields now hold.
@@ -580,7 +597,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_add_namespace(&self, request: AddNamespaceRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.namespace_create_total.fetch_add(1, Ordering::Relaxed);
         let namespace = request.namespace;
         let created = !state.namespaces.contains_key(&namespace);
@@ -643,7 +660,7 @@ impl SingleNodeMeta {
         // readers blocked. That is affordable here and nowhere else: the only
         // callers are freeze, unfreeze and drop of a namespace -- operator
         // actions, never a background loop and never per-request.
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(current) = state.namespaces.get(&request.namespace).copied() else {
             return AckResponse {
                 status: Status::error("namespace_not_found", "namespace not found"),
@@ -678,7 +695,7 @@ impl SingleNodeMeta {
         next: MetaEntityState,
         at_ms: u64,
     ) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         Self::apply_namespace_state_locked(&mut state, &request, next, at_ms)
     }
 
