@@ -986,9 +986,23 @@ fn record_pressure_phases(
         // dirty bucket, because `dirty_bucket_pressure` shipped at 1.
         let wal_bytes_pressure = options.min_undumped_wal_bytes > 0
             && pressure.wal_bytes >= options.min_undumped_wal_bytes;
-        let dump_pressure = pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1)
+        let gate_pressure = pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1)
             || pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1)
             || wal_bytes_pressure;
+        // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE DUMP TOO. The periodic value move re-files a
+        // bucket dirty without writing a log record, so its claim is 0 and it adds nothing to the
+        // undumped bytes or records above. Left alone it never reaches the gate, and a dirty bucket
+        // holds the reclaim frontier at its manifest's sequence, so the log stops being trimmed.
+        // Replay is the other source: a replayed owner whose claim is unknown stays dirty at claim
+        // 0, and only a dump clears it. The gate's thresholds are zeroed so the plan cannot delay
+        // the dump, and the capped dump takes a cap's worth of dirty buckets each round (claimed
+        // buckets rank ahead of unclaimed ones) until none is left without a claim.
+        // Asked of the bucket nodes, not of the round's dirty count: a bucket re-filed by the move
+        // holds no dirty object, and the count is read from the plan.
+        let unclaimed_dirty = self.inner.engine.has_dirty_bucket_without_wal_claim(shard_id);
+        #[cfg(test)]
+        let unclaimed_dirty = unclaimed_dirty && std::env::var_os("TS_PLANT_NO_UNCLAIMED_TRIGGER").is_none();
+        let dump_pressure = gate_pressure || unclaimed_dirty;
         let cache_pressure = pressure.cache_memory_bytes
             >= options.cache_memory_bytes_pressure.max(1)
             || pressure.cache_disk_bytes >= options.cache_disk_bytes_pressure.max(1);
@@ -1015,8 +1029,10 @@ fn record_pressure_phases(
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: options.max_dump_buckets_per_round,
-                min_undumped_wal_records: options.min_undumped_wal_records,
-                min_undumped_wal_bytes: options.min_undumped_wal_bytes,
+                // Opened only for an unclaimed bucket: thresholds of zero, which the plan's own gate
+                // (`dump_gate_delays`) reads as "never wait".
+                min_undumped_wal_records: if gate_pressure { options.min_undumped_wal_records } else { 0 },
+                min_undumped_wal_bytes: if gate_pressure { options.min_undumped_wal_bytes } else { 0 },
                 purge_delayed_destroy: false,
                 purge_delayed_destroy_slab_ids: None,
                 prune_bucket_dump_manifests: false,
@@ -1044,6 +1060,9 @@ fn record_pressure_phases(
                     .expect("runtime stats lock poisoned");
                 stats.dump_runs += 1;
                 stats.storage_manager_reclaim_wal_runs += 1;
+                if !gate_pressure {
+                    stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty += 1;
+                }
                 let dump_us = dump_started.elapsed().as_micros() as u64;
                 stats.storage_manager_dump_buckets = stats
                     .storage_manager_dump_buckets

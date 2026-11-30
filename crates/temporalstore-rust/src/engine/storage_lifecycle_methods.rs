@@ -586,7 +586,16 @@ impl TemporalEngine {
         // selected above -- which are exactly the buckets `dirty_claims` names.
         let latest_bucket_dump_manifest =
             latest_bucket_dump_manifest_shared_at(&self.index_dir, request.shard_id);
-        let dirty_buckets = if shard_has_dirty_objects && bucket_summaries.is_none() {
+        // RANKED FROM THE CLAIMS WHENEVER THE SHARD WAS NOT LISTED, dirty objects or not. A bucket
+        // node can be dirty while no object is: the periodic value move re-files a bucket without
+        // dirtying an object. Gating the ranking on dirty objects left such a bucket out of every
+        // plan, so no dump could select it, and a dirty bucket refuses the log reclaim
+        // (`slot_generation_without_durable_dump`) until a dump covers it.
+        #[cfg(test)]
+        let rank_without_dirty_objects = std::env::var_os("TS_PLANT_RANK_ONLY_WITH_DIRTY_OBJECTS").is_none();
+        #[cfg(not(test))]
+        let rank_without_dirty_objects = true;
+        let dirty_buckets = if bucket_summaries.is_none() && (rank_without_dirty_objects || shard_has_dirty_objects) {
             oldest_dirty_bucket_claims(&dirty_claims, latest_bucket_dump_manifest.as_deref())
         } else {
             oldest_dirty_buckets(dirty_bucket_source, &dirty_claims)
