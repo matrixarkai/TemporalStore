@@ -746,8 +746,7 @@ pub(super) fn recover_owned_writers(
             let owner = match fs::read(entry.path()) {
                 Ok(reservation) => slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?,
                 Err(error) => {
-                    // owner: resolved by the per-shard layout
-                    let HeaderName::Owner(owner) = read_header_name(&slab_path_of(root, None, id), id) else {
+                    let HeaderName::Owner(owner) = read_header_name(&super::slab_ids::locate_slab_file(root, id), id) else {
                         return Err(error.into());
                     };
                     failed.entry(owner).or_insert_with(|| format!(
@@ -1018,7 +1017,7 @@ impl BlockStore {
         let result = writer.roll_registered(&self.read_view.root, shard_id, id, lease.fork(), |header| {
             drop(batch.write_candidate(self, &ticket, header)?);
             batch.execute(self, &ticket)?;
-            durable_namespace::sync_names(&self.read_view.root, true, false)?;
+            durable_namespace::sync_names_for(&self.read_view.root, [Some(shard_id)], true, false)?;
             let file = OpenOptions::new().read(true).append(true).open(slab_path_of(&self.read_view.root, Some(shard_id), id))?;
             let mut inner = self.catalog();
             set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Active);
@@ -2563,7 +2562,7 @@ mod tests {
     }
 
     fn zero_slab_file(root: &Path, id: u64) {
-        let path = slab_path(root, id);
+        let path = crate::block_store::slab_ids::locate_slab_file(root, id);
         let len = fs::metadata(&path).unwrap().len() as usize;
         fs::write(&path, vec![0; len]).unwrap();
     }

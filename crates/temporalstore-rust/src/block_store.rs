@@ -3553,7 +3553,7 @@ impl BlockStore {
             if let Some(&id) = purged.first() {
                 slab_operations::phase("before_purge_directory_sync", id);
             }
-            durable_namespace::sync_names(&root, !restored.is_empty(), true)?;
+            durable_namespace::sync_names_for(&root, batch.plan_owners(), !restored.is_empty(), true)?;
             let mut inner = self.catalog();
             for (id, state) in transitions { set_slab_state(&mut inner.slabs, id, state); }
             batch.commit(&mut inner, &tickets)?;
@@ -3813,7 +3813,7 @@ impl BlockStore {
                     continue;
                 }
             }
-            let bytes = LocalSlabBackend::new(&root)
+            let bytes = LocalSlabBackend::with_owners(&root, &self.read_view.owners)
                 .read_all(block_slab_id, &mut tally)?
                 .into_bytes_charged_to_the_process_only();
             #[cfg(test)]
@@ -3843,7 +3843,7 @@ impl BlockStore {
         let mut reports = Vec::new();
         for block_slab_id in self.bound_slab_ids_at(&root)? {
             let _incarnation = self.slab_read_guard(block_slab_id)?;
-            let bytes = LocalSlabBackend::new(&root)
+            let bytes = LocalSlabBackend::with_owners(&root, &self.read_view.owners)
                 .read_all(block_slab_id, &mut tally)?
                 .into_bytes_charged_to_the_process_only();
             let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;
@@ -3889,7 +3889,7 @@ impl BlockStore {
         let mut corrupt = Vec::new();
         for block_slab_id in self.bound_slab_ids_at(&root)? {
             let _incarnation = self.slab_read_guard(block_slab_id)?;
-            let bytes = LocalSlabBackend::new(&root)
+            let bytes = LocalSlabBackend::with_owners(&root, &self.read_view.owners)
                 .read_all(block_slab_id, &mut tally)?
                 .into_bytes_charged_to_the_process_only();
             let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;

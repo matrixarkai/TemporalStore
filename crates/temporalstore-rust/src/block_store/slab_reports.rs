@@ -236,7 +236,7 @@ impl BlockStore {
             let mut reports = Vec::new();
             for id in self.bound_slab_ids_at(&root)? {
                 let _incarnation = self.slab_read_guard(id)?;
-                let bytes = LocalSlabBackend::new(&root)
+                let bytes = LocalSlabBackend::with_owners(&root, &self.read_view.owners)
                     .read_all(id, &mut tally)?
                     .into_bytes_charged_to_the_process_only();
                 reports.push(inspect_slab(&bytes, id, owned_writer::has_owned_format(&root, id)?));

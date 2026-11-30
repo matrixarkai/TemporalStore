@@ -154,8 +154,7 @@ pub(super) fn rebuild_slab_manifest_of(
     let latest = slab_ids.iter().copied().max().unwrap_or_default();
     let owned_formats = owned_writer::owned_format_ids(root)?;
     for block_slab_id in slab_ids {
-        // owner: resolved by the per-shard layout
-        let path = slab_path_of(root, None, block_slab_id);
+        let path = super::slab_ids::locate_slab_file(root, block_slab_id);
         let bytes = read_block_store_file(&path, tally)?
             .into_bytes_charged_to_the_process_only();
         let owned_format = owned_formats.contains(&block_slab_id);
@@ -350,8 +349,7 @@ fn reconcile_with_reports(
             for (slot, block_slab_id) in inspected.iter_mut().zip(batch.iter()) {
                 let owned_format = owned_formats.contains(block_slab_id);
                 scope.spawn(move || {
-                    // owner: resolved by the per-shard layout
-                    let path = slab_path_of(root, None, *block_slab_id);
+                    let path = super::slab_ids::locate_slab_file(root, *block_slab_id);
                     // A TALLY PER WORKER, because this read happens on a thread this scope
                     // SPAWNED. The tally publishes into the process counter when it drops at the
                     // end of this closure, which is the only reason a worker's bytes reach the

@@ -56,7 +56,7 @@ impl BlockStore {
         // without the mutex that writers, rolls and collection hold -- a read no longer waits
         // behind them, and they no longer wait behind a read's disk and decompression time.
         let mut tally = BlockStoreReadTally::start();
-        let read = LocalSlabBackend::new(&self.read_view.root).read_range(
+        let read = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_range(
             address.block_slab_id(),
             address.offset(),
             address.length(),
@@ -94,7 +94,7 @@ impl BlockStore {
         if address.length() < BLOCK_RECORD_HEADER_LEN as u64 {
             return None;
         }
-        let backend = LocalSlabBackend::new(&self.read_view.root);
+        let backend = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
         let slab_id = address.block_slab_id();
         let end = address.offset().checked_add(address.length())?;
         if backend.len(slab_id).ok()? < end {
@@ -124,7 +124,7 @@ impl BlockStore {
         self.ensure_slab_present(block_slab_id)?;
         let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
-        let read = LocalSlabBackend::new(&self.read_view.root).read_range_at_most(
+        let read = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_range_at_most(
             block_slab_id,
             offset,
             size,
@@ -148,7 +148,7 @@ impl BlockStore {
         // answer a logical range. It used to be charged the length of the slice handed back --
         // the same number `logical_bytes_read` gets, which is the field that means that.
         let read =
-            LocalSlabBackend::new(&self.read_view.root).read_all(block_slab_id, &mut tally)?;
+            LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_all(block_slab_id, &mut tally)?;
         let slab = read.charge(&self.read_view.counters);
         let owned_format = owned_writer::has_owned_format(&self.read_view.root, block_slab_id)?;
         let range = logical_range_from_slab(&slab, block_slab_id, offset, size, owned_format)?;
@@ -174,7 +174,7 @@ impl BlockStore {
         let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
         let read =
-            LocalSlabBackend::new(&self.read_view.root).read_all(block_slab_id, &mut tally)?;
+            LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_all(block_slab_id, &mut tally)?;
         let bytes = read.charge(&self.read_view.counters);
         #[cfg(test)]
         crate::snapshot_probe::note_slab_read(bytes.len() as u64);

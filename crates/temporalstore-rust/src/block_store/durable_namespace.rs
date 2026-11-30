@@ -525,6 +525,43 @@ pub(super) fn sync_names(
     Ok(())
 }
 
+/// `sync_names`, plus the directory of every shard in `owners` when names changed: a slab named
+/// into or out of a shard's directory is durable only once that directory is synced.
+pub(super) fn sync_names_for(
+    root: &Path,
+    owners: impl IntoIterator<Item = Option<u64>>,
+    root_changed: bool,
+    trash_changed: bool,
+) -> Result<(), BlockStoreError> {
+    sync_names(root, root_changed, trash_changed)?;
+    if root_changed {
+        let shards = owners.into_iter().flatten().collect::<BTreeSet<_>>();
+        for shard in shards {
+            let dir = super::paths::shard_dir(root, shard);
+            if dir.try_exists()? {
+                sync_dir(&dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `sync_names` over every shard directory, for recovery at open, where any shard's names may
+/// have changed.
+pub(super) fn sync_names_all(
+    root: &Path,
+    root_changed: bool,
+    trash_changed: bool,
+) -> Result<(), BlockStoreError> {
+    sync_names(root, root_changed, trash_changed)?;
+    if root_changed {
+        for dir in super::paths::shard_dirs(root)? {
+            sync_dir(&dir)?;
+        }
+    }
+    Ok(())
+}
+
 fn hard_link(from: &Path, to: &Path) -> Result<(), BlockStoreError> {
     #[cfg(test)]
     COUNTS.with(|counts| {
@@ -620,6 +657,14 @@ fn ensure_alias(
         remove_alias(root, plan.id, token, &temp)?;
     }
     hard_link(&anchor, &temp)?;
+    // The first slab of a shard creates the shard's directory, made durable in the root before
+    // any slab is named inside it.
+    if let Some(parent) = path.parent() {
+        if !parent.try_exists()? {
+            fs::create_dir_all(parent)?;
+            sync_dir(root)?;
+        }
+    }
     fs::rename(&temp, path)?;
     Ok(true)
 }
@@ -806,8 +851,7 @@ fn migrate(
                         "legacy root and quarantine have ambiguous incarnation authority",
                     ));
                 };
-                // owner: resolved by the per-shard layout
-                require_alias(root, id, token, &slab_path_of(root, None, id))?;
+                require_alias(root, id, token, &super::slab_ids::locate_slab_file(root, id))?;
             }
             legacy_paths.push((id, name, entry.path()));
         }
@@ -817,8 +861,7 @@ fn migrate(
         *counts.entry(*id).or_default() += 1;
     }
     for &id in &roots {
-        // owner: resolved by the per-shard layout
-        let token = migrate_anchor(root, id, &slab_path_of(root, None, id))?;
+        let token = migrate_anchor(root, id, &super::slab_ids::locate_slab_file(root, id))?;
         catalog.current.insert(id, Binding::Root { token });
     }
     for (id, name, path) in legacy_paths {
@@ -897,8 +940,7 @@ fn verify_committed(root: &Path, catalog: &Catalog) -> Result<(bool, bool), Bloc
     // `Catalog::binds_root`.
     for (&id, binding) in &catalog.current {
         if let Binding::Root { token } = binding {
-            // owner: resolved by the per-shard layout
-            root_changed |= ensure_committed_alias(root, id, token, &slab_path_of(root, None, id))?;
+            root_changed |= ensure_committed_alias(root, id, token, &super::slab_ids::locate_slab_file(root, id))?;
         }
     }
     for entry in catalog.history.values() {
@@ -943,8 +985,7 @@ fn rebuild_from_anchors(
     let mut catalog = Catalog::default();
     let roots = slab_ids_at(root)?;
     for &id in &roots {
-        // owner: resolved by the per-shard layout
-        match proven(id, &slab_path_of(root, None, id))? {
+        match proven(id, &super::slab_ids::locate_slab_file(root, id))? {
             Some(token) => {
                 catalog.current.insert(id, Binding::Root { token });
             }
@@ -1147,7 +1188,7 @@ pub(super) fn open(
     let (a, b) = verify_committed(root, &catalog)?;
     root_changed |= a;
     trash_changed |= b;
-    sync_names(root, root_changed, trash_changed)?;
+    sync_names_all(root, root_changed, trash_changed)?;
     if legacy || !plans.is_empty() {
         slab_manifest::persist_slab_manifest_with_identity(root, &slabs, &catalog, stats)?;
     }
@@ -1161,6 +1202,13 @@ pub(super) fn open(
 pub(super) struct Batch {
     pub plans: BTreeMap<u64, Intent>,
     owners: BTreeMap<u64, slab_operations::Completion>,
+}
+
+impl Batch {
+    /// The owning shard of each slab this batch names, for the directory syncs it owes.
+    pub(super) fn plan_owners(&self) -> Vec<Option<u64>> {
+        self.plans.values().map(Intent::owner).collect()
+    }
 }
 
 fn invalidate_memos(inner: &mut BlockStoreInner, changes: usize) {
@@ -1289,7 +1337,7 @@ impl BlockStore {
             root_changed |= a;
             trash_changed |= b;
         }
-        sync_names(root, root_changed, trash_changed)?;
+        sync_names_all(root, root_changed, trash_changed)?;
         let mut retired = Vec::new();
         let mut inner = self.catalog();
         invalidate_memos(&mut inner, plans.len());

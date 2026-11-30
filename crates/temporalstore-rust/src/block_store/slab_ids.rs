@@ -29,8 +29,7 @@ pub(crate) fn move_slab_to_delayed_destroy_unsynced(
     root: &Path,
     block_slab_id: u64,
 ) -> Result<PathBuf, BlockStoreError> {
-    // owner: resolved by the per-shard layout
-    let source = slab_path_of(root, None, block_slab_id);
+    let source = locate_slab_file(root, block_slab_id);
     let trash_dir = delayed_destroy_dir(root);
     std::fs::create_dir_all(&trash_dir)?;
     let destination = delayed_destroy_path(root, block_slab_id);
@@ -91,8 +90,7 @@ pub(crate) fn restore_slab_from_delayed_destroy_unsynced(
     block_slab_id: u64,
     quarantined_path: &Path,
 ) -> Result<bool, BlockStoreError> {
-    // owner: resolved by the per-shard layout
-    let destination = slab_path_of(root, None, block_slab_id);
+    let destination = locate_slab_file(root, block_slab_id);
     if destination.exists() {
         return Ok(false);
     }
@@ -203,23 +201,55 @@ pub(crate) fn slab_ids_at(root: &Path) -> Result<Vec<u64>, BlockStoreError> {
     }
     crate::durability_metrics::record_scan("block_store_root_dir_walk", 1);
     let mut entries_walked = 0u64;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        entries_walked += 1;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if let Some(id) = name
-            .strip_prefix("block_segment_")
-            .and_then(|name| name.strip_suffix(".seg"))
-            .and_then(|id| id.parse::<u64>().ok())
-        {
-            ids.push(id);
+    // The root holds the slabs no shard owns; each shard directory holds that shard's slabs.
+    let mut dirs = vec![root.to_path_buf()];
+    let mut first = true;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            entries_walked += 1;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if first && super::paths::shard_of_dir_name(&name).is_some() && entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            if let Some(id) = name
+                .strip_prefix("block_segment_")
+                .and_then(|name| name.strip_suffix(".seg"))
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                ids.push(id);
+            }
         }
+        first = false;
     }
     crate::durability_metrics::record_scan("block_store_root_dir_entries", entries_walked);
     ids.sort_unstable();
+    ids.dedup();
     Ok(ids)
+}
+
+/// Where slab `id`'s file is, for a caller that holds only the id and no catalog (open, rebuild,
+/// recovery). The slab's reservation names its owner; with no readable reservation, the file's own
+/// location does, so the root and then each shard directory are looked in. A slab found nowhere
+/// resolves to the root, where a slab with no owner record belongs.
+pub(crate) fn locate_slab_file(root: &Path, id: u64) -> PathBuf {
+    if let Ok(Some(owner)) = super::owned_writer::stored_slab_owner(root, id) {
+        return super::slab_path_of(root, Some(owner), id);
+    }
+    let at_root = super::slab_path_of(root, None, id);
+    if at_root.exists() {
+        return at_root;
+    }
+    for dir in super::paths::shard_dirs(root).unwrap_or_default() {
+        let candidate = dir.join(format!("block_segment_{id:020}.seg"));
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    at_root
 }
 
 pub(crate) fn latest_slab_id_at(root: &Path) -> Result<u64, BlockStoreError> {
