@@ -3068,7 +3068,7 @@ impl TemporalEngine {
             // is skipped as "already on the slab this round fills".
             let drain: std::collections::BTreeSet<u64> =
                 [crate::wal_record::WAL_LOG_SLAB_ID, crate::engine::HOT_BLOCK_SLAB_ID].into_iter().collect();
-            let mut stats = super::engine_compaction::CompactionRewriteStats::for_drain_round(
+            let mut stats = super::compaction::CompactionRewriteStats::for_drain_round(
                 0, u64::MAX, usize::MAX, drain,
             );
             // A relocation that fails partway leaves the moved addresses consistent: the views are
