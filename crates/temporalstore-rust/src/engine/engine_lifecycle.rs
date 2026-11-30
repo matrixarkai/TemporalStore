@@ -1370,7 +1370,10 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Result<Option<u64>, Status> {
-        let Some(manifest) = latest_bucket_dump_manifest_at(&self.index_dir, shard_id) else {
+        // FAIL CLOSED: a listing that cannot be read refuses the load rather than reading as "no dump".
+        let Some(manifest) = super::bucket_dump_io::latest_bucket_dump_manifest_for_load_at(&self.index_dir, shard_id)
+            .map_err(|err| super::bucket_dump_manifest_methods::refuse_load_on_unreadable_listing(shard_id, err))?
+        else {
             return Ok(None);
         };
         // The CHECKED loader, deliberately -- not the tolerant `load_index`.

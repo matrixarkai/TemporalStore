@@ -708,3 +708,5 @@ mod the_object_table_is_an_ordered_tree;
 mod the_maintenance_mirror_is_read_without_a_lock;
 #[path = "tests/a_dump_chain_resolves_exactly_its_links.rs"]
 mod a_dump_chain_resolves_exactly_its_links;
+#[path = "tests/a_shard_whose_dumps_cannot_be_listed_does_not_open.rs"]
+mod a_shard_whose_dumps_cannot_be_listed_does_not_open;

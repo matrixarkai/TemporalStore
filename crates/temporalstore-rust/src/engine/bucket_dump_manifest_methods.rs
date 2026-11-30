@@ -19,6 +19,26 @@ pub fn unreadable_dump_manifest_listings() -> u64 {
     UNREADABLE_DUMP_MANIFEST_LISTINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Shard opens refused because the dump manifests could not be listed.
+pub(crate) static LOADS_REFUSED_ON_UNREADABLE_LISTING: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many shard opens were refused because the dump manifests could not be listed.
+pub fn loads_refused_on_unreadable_listing() -> u64 {
+    LOADS_REFUSED_ON_UNREADABLE_LISTING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The refusal a load returns when it cannot list the dump manifests it may have to recover from.
+pub(super) fn refuse_load_on_unreadable_listing(shard_id: ShardId, err: std::io::Error) -> Status {
+    LOADS_REFUSED_ON_UNREADABLE_LISTING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Status::error(
+        "slot_dump_listing_unreadable",
+        format!(
+            "shard {shard_id} will not open: its dump manifests could not be listed ({err}); opening without them could recover from an older index and drop writes the log no longer holds"
+        ),
+    )
+}
+
 /// Makes this thread's dump manifest listings fail, as an unreadable directory would.
 #[cfg(test)]
 pub(crate) fn fail_dump_manifest_listing_for_test(on: bool) {

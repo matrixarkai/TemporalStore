@@ -1298,16 +1298,20 @@ pub(super) fn durable_recovery_bucket_dump_manifest_at(
     shard_id: ShardId,
 ) -> Option<BucketDumpManifest> {
     durable_recovery_bucket_dump_manifest_shared_at(index_dir, shard_id)
+        .ok()
+        .flatten()
         .map(own_memoised_manifest)
 }
 
+/// AN UNREADABLE LISTING IS AN ERROR, NOT "NO DUMP". Once the log has been trimmed past a dump's
+/// anchor, recovering as if there were no dump starts from an older index and silently loses the
+/// writes in between; the load refuses instead.
 #[track_caller]
 pub(super) fn durable_recovery_bucket_dump_manifest_shared_at(
     index_dir: &std::path::Path,
     shard_id: ShardId,
-) -> Option<std::sync::Arc<BucketDumpManifest>> {
-    list_bucket_dump_manifests_shared_at(index_dir, shard_id)
-        .ok()?
+) -> Result<Option<std::sync::Arc<BucketDumpManifest>>, std::io::Error> {
+    Ok(list_bucket_dump_manifests_shared_at(index_dir, shard_id)?
         .into_iter()
         // Tie-broken by the index-log order this used to sort by, so a shard whose two orderings
         // agree -- every shard that never ran under bulk ingest -- picks exactly the manifest it
@@ -1318,7 +1322,19 @@ pub(super) fn durable_recovery_bucket_dump_manifest_shared_at(
                 manifest.index_log_sequence,
                 manifest.created_unix_ms,
             )
-        })
+        }))
+}
+
+/// `latest_bucket_dump_manifest_at` for a LOAD: an unreadable listing is an error, not "no dump".
+#[track_caller]
+pub(super) fn latest_bucket_dump_manifest_for_load_at(
+    index_dir: &std::path::Path,
+    shard_id: ShardId,
+) -> Result<Option<BucketDumpManifest>, std::io::Error> {
+    Ok(list_bucket_dump_manifests_shared_at(index_dir, shard_id)?
+        .into_iter()
+        .last()
+        .map(own_memoised_manifest))
 }
 
 /// The manifest's checksum, over its own protobuf encoding with the checksum field emptied.
