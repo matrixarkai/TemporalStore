@@ -5089,6 +5089,59 @@ impl LocalWriteAheadLogStore {
         pieces.into_iter().zip(counts).collect()
     }
 
+    /// Unlink sealed pieces from the FRONT that hold no live value and lie wholly below `frontier`.
+    ///
+    /// The reclaim floor is the lowest of the dump frontier, the retained manifests' floor and the
+    /// oldest sequence any live value is still registered at. That last term is per log, so one
+    /// value left in an old piece held back every piece after it. Here it is asked per piece
+    /// instead: a piece whose records no live value is registered against, and which is below
+    /// `frontier` (the floor WITHOUT the registered-value term), holds nothing anything still
+    /// reads, and goes whole. The walk stops at the first piece that is still in use or reaches the
+    /// frontier, so pieces only ever go from the front and the log stays one contiguous run.
+    ///
+    /// Capped per pass like `drop_covered_wal_segments`. A value is registered when its record is
+    /// appended, which is in the piece being written, never a sealed one, so a count of 0 for a
+    /// sealed piece does not change under this walk.
+    pub fn drop_sealed_pieces_with_no_live_value(
+        &self,
+        shard_id: ShardId,
+        frontier: u64,
+    ) -> Result<(usize, u64), WriteAheadLogError> {
+        let root = self.inner.root.clone();
+        let paths = wal_segment_pieces(&root, shard_id)
+            .into_iter()
+            .filter_map(|piece| piece.starts_at.map(|base| (base, piece.path)))
+            .collect::<BTreeMap<u64, PathBuf>>();
+        let limit = wal_reclaim_max_segments_per_pass();
+        let mut dropped = 0usize;
+        let mut freed = 0u64;
+        for (piece, live) in self.sealed_wal_piece_live_values(shard_id) {
+            if limit > 0 && dropped >= limit {
+                break;
+            }
+            #[cfg(test)]
+            let live = if std::env::var_os("TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE").is_some() { 0 } else { live };
+            if live > 0 || piece.last_sequence >= frontier {
+                break;
+            }
+            // The piece's own name from the listing; a piece gone since the listing stops the walk,
+            // so nothing after it can go out of order.
+            let Some(path) = paths.get(&piece.base) else { break };
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+            dropped += 1;
+            freed = freed.saturating_add(piece.bytes);
+        }
+        if dropped > 0 {
+            sync_parent_dir(&write_ahead_log_path(&root, shard_id))?;
+            crate::durability_metrics::record_scan("wal_sealed_pieces_with_no_live_value_dropped", dropped as u64);
+        }
+        Ok((dropped, freed))
+    }
+
     /// The last sequence the writer has recorded, read from its map and nothing else: no segment
     /// listing, no file metadata. `None` until an append or a scan has filled it, when the caller
     /// falls back to `stats_without_rescan`, which scans once and fills it.
