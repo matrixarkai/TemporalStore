@@ -27,6 +27,9 @@ use crate::types::CommandResponse;
 use std::collections::BTreeSet;
 
 fn open(root: &std::path::Path) -> TemporalEngine {
+    // These tests are about the bucket-slice confirmation, which destroy-by-count (on by default)
+    // replaces; pin it off on this thread so they keep exercising the path they name.
+    crate::engine::set_slab_destroy_by_counter_for_test(Some(false));
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
         root.join("cache"),
