@@ -32,6 +32,13 @@ pub(crate) struct CompactionCursor {
     drain_block_slab_ids: Option<BTreeSet<u64>>,
 }
 
+impl CompactionCursor {
+    /// Whether a pass is underway: its drain set is chosen and the next step resumes it.
+    pub(crate) fn in_pass(&self) -> bool {
+        self.drain_block_slab_ids.is_some()
+    }
+}
+
 /// Whether the shard's slab pressure calls for the block collector. Compaction no longer reads it: it
 /// gates on [`compaction_space_utility_due`].
 pub(super) fn stale_block_pressure(
