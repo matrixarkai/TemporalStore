@@ -10383,12 +10383,6 @@ fn storage_model_kinds() -> &'static [&'static str] {
     ]
 }
 
-    [
-        CacheKey::string(shard_id, key),
-        CacheKey::set_members(shard_id, key),
-    ]
-}
-
 /// THE BUCKET IS AN ARGUMENT, WHICH IS WHAT THE WRITE PATH ALWAYS DID.
 ///
 /// `append_value` has taken `routing_bucket: Option<u32>` since it existed, and stamped it into the
