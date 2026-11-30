@@ -30,7 +30,20 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         local_node_id: Some(1),
     });
     assert!(response.status.ok, "load shard 1: {:?}", response.status);
+    warm_up(&engine);
     engine
+}
+
+/// ONE WRITE AND A FULL DUMP BEFORE THE FIXTURE.
+///
+/// The first write into a fresh log claims WAL sequence 1, and a WAL claim of 1 or less is read as
+/// unknown (`periodic_wal_reclaim_is_pinned` reads it the same way), so a fixture that starts on an
+/// empty shard has one bucket the claims cannot place and the claims plan declines the whole round.
+/// After this, every claim the fixture's own writes stamp is above 1, and the warm-up bucket is clean.
+fn warm_up(engine: &TemporalEngine) {
+    set(engine, "warm-up", b"w");
+    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    engine.clear_dumped_bucket_dirty_state(1, &manifest);
 }
 
 fn set(engine: &TemporalEngine, key: &str, value: &[u8]) {
@@ -79,8 +92,9 @@ fn the_claim_floor_is_never_above_the_whole_plans() {
         set(&engine, &format!("floor-key-{item:03}"), &[b'a'; 48]);
     }
 
-    // DIRTY, NEVER DUMPED: the whole plan has no manifest to match, so it takes the same `claim - 1`
-    // per bucket and the two plans must agree exactly.
+    // DIRTY SINCE THE WARM-UP DUMP, which captured none of these buckets: the whole plan has no
+    // manifest matching their generations, so it takes the same `claim - 1` per bucket and the two
+    // plans must agree exactly.
     let (claims, whole) = compare(&engine, "dirty, never dumped", &[]);
     assert_eq!(claims.retain_from_index_log_sequence, whole.retain_from_index_log_sequence, "dirty, never dumped");
     assert_eq!(claims.retain_from_wal_sequence, whole.retain_from_wal_sequence, "dirty, never dumped");
