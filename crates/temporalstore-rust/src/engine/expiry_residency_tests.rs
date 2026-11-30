@@ -161,8 +161,6 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
         let before_index = engine.index_log_store.stats(1).bytes_written;
         let before_reads = engine.block_store.stats().bytes_read;
         storage_bucket_internals::reset_model_map_addresses_visited();
-        CACHE_SWEEP_COUNTS.reset();
-        CACHE_SWEEP_COUNTS.set_armed(false);
         let phases = &recovery_sweep_compact::EXPIRY_GUARD_NANOS;
         phases.reset();
         let started = std::time::Instant::now();
@@ -201,7 +199,6 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
         let wal_bytes = engine.wal_store.info(1).unwrap().length_bytes - before_wal_bytes;
         let wal_encoded_bytes = engine.wal_store.raw_stats(1).bytes_written - before_encoded_bytes;
         let (hold_ns, select_ns, delete_ns, invalidate_ns, wal_ns, checkpoint_ns) = phases.read();
-        let (_, _, listings, _, cache_rows) = CACHE_SWEEP_COUNTS.read_batched();
         assert_eq!(storage_bucket_internals::model_map_addresses_visited(), 0);
         assert_eq!(engine.block_store.stats().bytes_read, before_reads);
         assert_eq!(
@@ -233,7 +230,7 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
             assert!(shard.expires_at_ms().is_empty());
         });
         eprintln!("EXPIRY_RESIDENCY live={live} expired={} cold={COLD} hot={HOT} index_bytes={index_bytes} wal_file_length_delta={wal_bytes} wal_encoded_bytes={wal_encoded_bytes} file_delta={file_delta} model_visits=0 payload_reads=0 elapsed_us={elapsed_us} hot_stage_ns={hot_stage_ns} cold_stage_ns={cold_stage_ns} barrier_us={barrier_us} rounds=5 cache_capacity={cache_bytes} cache_entries={cache_entries} cache_memory_bytes={cache_memory_bytes} released_blocks={released_blocks}", COLD + HOT);
-        eprintln!("EXPIRY_PHASE live={live} hold_us={} select_us={} delete_us={} invalidate_us={} wal_us={} checkpoint_us={} cache_listings={listings} cache_keys_copied={cache_rows}", hold_ns / 1000, select_ns / 1000, delete_ns / 1000, invalidate_ns / 1000, wal_ns / 1000, checkpoint_ns / 1000);
+        eprintln!("EXPIRY_PHASE live={live} hold_us={} select_us={} delete_us={} invalidate_us={} wal_us={} checkpoint_us={}", hold_ns / 1000, select_ns / 1000, delete_ns / 1000, invalidate_ns / 1000, wal_ns / 1000, checkpoint_ns / 1000);
         engine.wal_store.flush(1).unwrap();
         drop(engine);
         let restored = engine_with_cache(dir.path(), "cache-b", cache_bytes);

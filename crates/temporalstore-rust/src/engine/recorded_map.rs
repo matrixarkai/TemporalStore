@@ -799,10 +799,10 @@ pub(super) fn install_packed_hash_block_at_bucket<'a>(
         if !crate::wal_record::is_wal_resident(slab) {
             return;
         }
-        super::command_validation::invalidate_if_cached(
-            cache,
-            matrixcache::CacheKey::page_with_slot(shard_id, slab, offset, length, Some(routing_bucket)),
-        );
+        let key = matrixcache::CacheKey::page_with_slot(shard_id, slab, offset, length, Some(routing_bucket));
+        if cache.peek(&key) {
+            let _ = cache.invalidate(&key);
+        }
     });
     // Replay expands the framed block into every field; one filed outcome records the whole row.
     let filed = super::storage_bucket_internals::upsert_bucket_index_block_filed_at_bucket(

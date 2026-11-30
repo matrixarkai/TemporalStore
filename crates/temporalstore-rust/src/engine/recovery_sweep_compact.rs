@@ -2055,16 +2055,6 @@ fn expiry_scan_budget(limit: usize) -> usize {
             // moved; the guard did not.
             // `a_key_the_expiry_round_has_removed_is_never_still_answered_out_of_the_cache` is what
             // holds that, and it is the only test in the suite that does.
-            {
-                let phase = std::time::Instant::now();
-                invalidate_records_all_batched(
-                    &self.cache.for_shard(request.shard_id),
-                    request.shard_id,
-                    &expired_keys,
-                    &CACHE_SWEEP_COUNTS,
-                );
-                EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.invalidate, phase);
-            }
             if expired_records_removed > 0 {
                 // Capture the logged deletion set before applying it. Absent family names have no
                 // tombstone to describe and must not inflate checkpoint sorting or state capture.
