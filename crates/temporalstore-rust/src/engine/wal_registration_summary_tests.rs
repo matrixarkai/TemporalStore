@@ -72,7 +72,9 @@ fn summary_queries_complete_while_both_locator_registries_are_locked() {
         }),
     );
     let logical = registry().lock().unwrap();
-    let physical = table().lock().unwrap();
+    // Shard 1's physical cell, held as the old process-wide locator lock was.
+    let physical_cell = physical_cell_for_test(blocks.store_id(), 1).expect("shard 1 staged blocks");
+    let physical = physical_cell.lock().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     let reader = {
         let blocks = blocks.clone();

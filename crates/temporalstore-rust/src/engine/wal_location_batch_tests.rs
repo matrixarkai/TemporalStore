@@ -8,7 +8,7 @@ fn empty_location_batch_does_not_create_shard_state() {
     let dir = tempfile::tempdir().unwrap();
     let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
     assert!(install_many(&blocks, 1, std::iter::empty()).is_empty());
-    assert!(!table().lock().unwrap().contains_key(&blocks.store_id()));
+    assert!(!store_has_cells(blocks.store_id()));
 }
 
 #[test]
