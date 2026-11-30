@@ -2932,6 +2932,14 @@ impl LocalWriteAheadLogStore {
             drain.try_iter().collect()
         };
         // Cleared before any shard is looked at, so an append from here on enrolls again.
+        //
+        // WHY A CLEARED FLAG NEVER HIDES UNFLUSHED BYTES. An append buffers its bytes under the
+        // writer's lock and only then swaps `enrolled` (`buffer_record_locked`, still under that lock).
+        // This clears `enrolled` (AcqRel) BEFORE it takes the writer's lock to read what is
+        // pending. Either the append's swap comes after this clear -- it finds `false`, sends, and
+        // the next tick takes the shard -- or before it, and then its bytes were published under
+        // the writer's lock before the swap, so the lock this tick takes below sees them. A tick
+        // that cannot take the lock re-enrolls the shard (`mark_ready`).
         let ready: Vec<ShardId> = ready.into_iter()
             .filter(|shard| self.existing_shard_writer(*shard)
                 .is_some_and(|writer| writer.ready.enrolled.swap(false, AtomicOrdering::AcqRel)))
