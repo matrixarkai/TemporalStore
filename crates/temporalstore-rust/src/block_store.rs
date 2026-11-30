@@ -3382,6 +3382,14 @@ impl BlockStore {
                 {
                     plans.push(self.namespace_plan(id, durable_namespace::Action::Restore)?);
                     transitions.push((id, BlockStoreSlabState::Sealed));
+                    // A slab still in use at its purge is a bug upstream of this function. It is
+                    // logged at error level, the same alarm as any other counting bug, and the slab
+                    // goes back to sealed.
+                    tracing::error!(
+                        block_slab_id = id,
+                        bytes,
+                        "bug: a quarantined slab is still in use, restored to sealed"
+                    );
                     restored.push(id);
                     restored_physical_bytes += bytes;
                     // A restore is WORK: it renamed a file and changed a descriptor, and it is
