@@ -1035,12 +1035,10 @@ pub struct GcRequest {
     /// hand keeps the immediate unlink, because the space is usually why they called.
     #[serde(default)]
     pub block_gc_delayed_destroy: bool,
-    /// Invalidate only the cache entries for slabs this round actually reclaimed.
+    /// Drop the resident copies the round's removed slabs could have (the loop's setting).
     ///
-    /// Defaults to false, which drops the WHOLE shard's cache -- every memory, pmem and disk
-    /// entry the shard holds, across all three tiers. That is defensible for an operator who
-    /// asked for a collection by hand and wants the caches clean afterwards, so the RPC keeps
-    /// it. It is harder to defend on a loop that runs every thirty seconds.
+    /// False no longer drops the shard's cache: a collection drops nothing either way, because a
+    /// block is keyed by an address a rewrite never reuses. Kept for the request's wire shape.
     #[serde(default)]
     pub block_gc_invalidate_removed_slabs_only: bool,
     /// Retention owners the dependency plan holds a slab for. The loop fills them from its
@@ -2034,7 +2032,9 @@ impl Default for StorageManagerRuntimeOptions {
                 // it, for as many rounds as the dirty set stays ahead of the ceiling.
                 max_dump_buckets_per_round:
                     crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND,
-                warm_cache: true,
+                // A maintenance round reads no block to warm a cache: blocks enter the block cache
+                // only when a client read misses.
+                warm_cache: false,
                 ..StorageManagerCycleRequest::default()
             },
             controller: RequestController { timeout_ms: 30_000 },

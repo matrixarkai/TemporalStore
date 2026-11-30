@@ -676,6 +676,16 @@ impl TemporalEngine {
         self.block_store.read(address)
     }
 
+    /// [`Self::read_block_counted`] as a client read of `shard_id`: through the block cache.
+    pub(crate) fn read_block_cached_counted(
+        &self,
+        shard_id: ShardId,
+        address: &ElementEntry,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        shard_write_guard::note_block_read();
+        self.block_store.read_block_cached(shard_id, address)
+    }
+
     /// Mirror the deletions this engine emits on its own -- eviction drops, expiry sweeps --
     /// to the same place request-path writes go.
     ///
@@ -1308,7 +1318,7 @@ impl TemporalEngine {
                 start_routing_bucket,
                 end_routing_bucket,
             ) {
-                reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                reconcile_secondary_views_from_bucket_index(&self.block_store, shard);
             }
             // Mark the reconcile confirmed only once the shard actually holds model-map state:
             // `promote` returns false (without establishing anything) on an empty shard, so

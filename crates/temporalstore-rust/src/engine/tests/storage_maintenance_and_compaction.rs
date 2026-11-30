@@ -8482,6 +8482,10 @@ fn cold_shard_for_warmup_measurement(dir: &std::path::Path, records: usize) -> T
         dir.join("blocks"),
         dir.join("indexes"),
     );
+    // The warm-up reads through the block cache, and there is nothing to warm without one.
+    engine
+        .block_store()
+        .attach_block_cache(crate::block_store::block_cache::BlockCache::for_test(&dir.join("block-cache")));
     engine.load_shard(1);
     for index in 0..records {
         let response = engine.execute(ExecuteRequest {

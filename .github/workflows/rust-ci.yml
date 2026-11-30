@@ -775,7 +775,10 @@ jobs:
             block_store::block_cache_slru::tests::a_put_over_the_share_evicts_cold_first_and_saves_an_active_cold_entry \
             block_store::block_cache_slru::tests::the_maintainer_drops_cold_entries_over_the_share \
             block_store::block_cache_slru::tests::a_replaced_key_is_charged_once \
-            block_store::read::read_entry_point_counting::every_read_entry_point_charges_one_read
+            block_store::read::read_entry_point_counting::every_read_entry_point_charges_one_read \
+            engine::tests::only_reads_fill_the_block_cache::a_feature_write_and_a_reload_put_no_slab_block_in_the_engine_cache \
+            engine::tests::only_reads_fill_the_block_cache::a_warm_up_fills_the_block_cache_and_nothing_without_one \
+            engine::tests::only_reads_fill_the_block_cache::a_rewritten_hash_field_is_never_served_from_the_block_of_the_old_frame
           do
             log="/tmp/block-cache/${t##*::}.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
@@ -792,11 +795,15 @@ jobs:
           mkdir -p /tmp/image-lifecycle
           m="data_node::tests::an_idle_collection_round_does_not_walk_the_shard"
           log="/tmp/image-lifecycle/collection_heap_trim.log"
-          for t in a_round_that_frees_heap_leaves_the_trim_to_the_trimmer_thread a_round_that_only_removed_a_slab_notes_no_heap_and_runs_no_trim; do
+          for t in a_manual_collection_drops_no_cache_entry_and_no_read_after_it_is_stale a_round_that_only_removed_a_slab_notes_no_heap_and_runs_no_trim; do
             cargo test --locked --release -p temporalstore-rust --lib "$m::$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log.$t"
             [ "$(grep -Fxc "test $m::$t ... ok" "$log.$t" || true)" = 1 ]
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log.$t" || true)" = 1 ]
           done
+          t="memory_trim::tests::noted_heap_is_trimmed_on_the_trimmer_thread_not_the_caller"
+          cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log.trimmer"
+          [ "$(grep -Fxc "test $t ... ok" "$log.trimmer" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log.trimmer" || true)" = 1 ]
 
       - name: Retain image lifecycle execution evidence
         if: always()

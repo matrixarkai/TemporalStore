@@ -396,8 +396,8 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     // actually freed for the background trimmer (see the end of this function).
     let cache_memory_before = inner.engine.cache().stats().memory_bytes;
     let mut status = Status::ok();
-    let mut cache_entries_removed = 0;
-    let mut cache_disk_bytes_removed = 0;
+    let mut cache_entries_removed: usize = 0;
+    let mut cache_disk_bytes_removed: u64 = 0;
     let mut wal_records_removed = 0;
     let mut gc_durable_index_backed = false;
     let mut wal_gc_clamped_by_durable_index = false;
@@ -408,24 +408,10 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     let mut block_slabs_retained_physical_bytes = 0;
     let mut block_slabs_retained_live = 0;
     let mut block_slabs_retained_live_physical_bytes = 0;
-    // Dropping the whole shard's cache has to happen BEFORE the collection when it happens at
-    // all: it cannot know what will be reclaimed, so it takes everything. Scoping it to what was
-    // actually reclaimed means doing it after, which is why this is a branch here and a second
-    // block below rather than a narrower call in the same place.
-    if !request.block_gc_invalidate_removed_slabs_only {
-        let phase_started = std::time::Instant::now();
-        let invalidated = inner.engine.cache().invalidate_shard(request.shard_id);
-        record_gc_phase(inner, "cache_invalidate", phase_started);
-        match invalidated {
-            Ok(report) => {
-                cache_entries_removed = report.memory_entries_removed;
-                cache_disk_bytes_removed = report.disk_bytes_removed;
-            }
-            Err(err) => {
-                status = Status::error("cache_gc_failed", &err.to_string());
-            }
-        }
-    }
+    // A COLLECTION DROPS NO CACHE. A block is keyed by its block's address, which a rewrite never
+    // reuses, so a collected slab's blocks can no longer be named and age out; the engine cache
+    // holds resident values, which a collection does not change. The manual round used to drop the
+    // whole shard's cache here, resident values included, and that bought no correctness.
     // Both reclaims below delete durable log records on an operator's say-so, and until now
     // neither checked that anything durable could replace what it was about to drop. The
     // served index is rewritten per write but its barrier is deferred, so a crash shortly after
@@ -656,10 +642,12 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                     // removed slab: 10.7 s of an 11.0 s collection round at 300k keys, to drop
                     // entries no reader could reach. Eviction reclaims them like any cold entry.
                     //
-                    // The one exception is a WAL-resident sentinel id: a block at such an address
-                    // has no slab file, so its cache entry can be the only home of an acked write,
-                    // and dropping it must go through the eviction spill. Collection never names
-                    // one (only files are collected), so this is a guard, not a path.
+                    // A WAL-resident sentinel id has no slab file, and collection never names one
+                    // (only files are collected), so the loop below is a guard, not a path. Its
+                    // cache entry is never the only home of a write either: the block is staged in
+                    // the write's own log record before the entry is filled, and the record is
+                    // appended before the write is acknowledged (fsynced first under the default
+                    // synchronous ack), so a read that misses the entry is served from the log.
                     if request.block_gc_invalidate_removed_slabs_only {
                         for block_slab_id in report
                             .removed_block_slab_ids

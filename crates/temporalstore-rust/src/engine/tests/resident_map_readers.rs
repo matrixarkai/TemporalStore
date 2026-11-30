@@ -725,8 +725,7 @@ fn the_resident_map_readers_asked_in_the_over_complete_state() {
 
             crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
                 &engine.block_store,
-                shard,
-                None,
+                shard
             );
 
             let mut rows: Vec<(&str, BTreeSet<Vec<u8>>)> = Vec::new();
@@ -1144,8 +1143,7 @@ fn both_inputs_to_the_merge_now_answer_the_same_live_block_question() {
 
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
-            shard,
-            None,
+            shard
         );
 
         let set_members: BTreeSet<Vec<u8>> = shard
@@ -1356,8 +1354,7 @@ fn a_released_set_bucket_keeps_every_member_through_the_merge() {
             let shard = state.expect("shard 1 is loaded");
             crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
                 &engine.block_store,
-                shard,
-                None,
+                shard
             );
         })
     }
@@ -1486,8 +1483,7 @@ fn the_merge_runs_even_when_no_set_block_survived() {
 
                 crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
                     &engine.block_store,
-                    shard,
-                    None,
+                    shard
                 );
 
                 shard.bucket_index.sets.get("s").map_or(0, |members| members.len())

@@ -751,8 +751,9 @@ impl TemporalEngine {
                     // The removed slabs' cache entries are not looked for: no index entry
                     // addresses those slabs any more, so the entries are unreachable and age out
                     // by eviction (see `run_gc_inner`). Finding them was a scan of the whole cache
-                    // per slab. A WAL-resident sentinel id (no file, so its cache entry may be the
-                    // only home of an acked write) still goes through the eviction spill.
+                    // per slab. A WAL-resident sentinel id has no file and is never collected; its
+                    // block is carried in its write's log record, which a read falls back to, so
+                    // the guard below only ever drops a resident copy.
                     for block_slab_id in report
                         .removed_block_slab_ids
                         .iter()

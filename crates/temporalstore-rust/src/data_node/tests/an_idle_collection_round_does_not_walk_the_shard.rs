@@ -198,12 +198,9 @@ fn a_round_that_only_removed_a_slab_notes_no_heap_and_runs_no_trim() {
     assert_eq!(round.trims, 0, "a round that only removed a slab file noted heap for a trim");
 }
 
-/// A round that frees heap -- here the whole shard's cache, dropped by the default invalidation --
-/// notes it for the trimmer and runs no trim itself, and the trimmer thread then runs one. The
-/// second half is the control: without it, "no trim on this thread" could mean no trim at all.
-#[test]
-fn a_round_that_frees_heap_leaves_the_trim_to_the_trimmer_thread() {
-    let (runtime, _, retain_from) = runtime_with_slabs(3, 40);
+/// The value every key of the fixture holds after slab 0's keys were rewritten with `w`.
+fn read_all(runtime: &DataNodeRuntime) -> usize {
+    let mut read = 0;
     for slab in 0..3 {
         for key in 0..40 {
             let response = runtime.engine().execute(ExecuteRequest {
@@ -211,14 +208,50 @@ fn a_round_that_frees_heap_leaves_the_trim_to_the_trimmer_thread() {
                 command: Command::StringGet { key: format!("slab{slab}-key{key:04}") },
             });
             assert!(response.status.ok);
+            let expected = vec![if slab == 0 { b'w' } else { b'v' }; 96];
+            match response.response {
+                crate::types::CommandResponse::Bytes { value } => {
+                    assert_eq!(Some(expected), value, "slab{slab}-key{key:04} answered a stale value")
+                }
+                other => panic!("GET answered {other:?}"),
+            }
+            read += 1;
         }
     }
-    let cached = runtime.engine().cache().stats().memory_bytes;
-    assert!(cached > 0, "control: reading every key cached nothing, so the round frees no heap");
-    // A threshold of one byte, so whatever this round frees is enough for a trim.
-    std::env::set_var("TS_MALLOC_TRIM_BYTES", "1");
-    let inline_trims = crate::memory_trim::trims_on_this_thread();
-    let background_trims = crate::memory_trim::background_trims_done();
+    read
+}
+
+/// A MANUAL COLLECTION DROPS NO CACHE ENTRY, AND NO READ AFTER IT IS STALE.
+///
+/// The manual round (`block_gc_invalidate_removed_slabs_only: false`) used to drop the whole
+/// shard's engine cache before collecting. A block's block is keyed by its address and a rewrite
+/// lands at a new one, so nothing has to be dropped: here every key's block is cached, slab 0's
+/// keys are rewritten, the slab is collected by the manual round, and every key then reads its
+/// current value -- twice, the second time from the block cache. The round removes no cache entry,
+/// leaves the engine cache's memory as it was, and so notes no heap for the trimmer.
+#[test]
+fn a_manual_collection_drops_no_cache_entry_and_no_read_after_it_is_stale() {
+    let (runtime, first_slab, retain_from) = runtime_with_slabs(3, 40);
+    let dir = tempfile::tempdir().unwrap();
+    let block_cache = crate::block_store::block_cache::BlockCache::for_test(dir.path());
+    runtime.engine().block_store().attach_block_cache(block_cache.clone());
+    for key in 0..40 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: format!("slab0-key{key:04}") },
+        });
+        assert!(response.status.ok);
+    }
+    for key in 0..40 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet { key: format!("slab0-key{key:04}"), value: vec![b'w'; 96] },
+        });
+        assert!(response.status.ok);
+    }
+    assert_eq!(read_all(&runtime), 120);
+    assert!(block_cache.stats().fills >= 120, "control: the reads cached no blocks: {:?}", block_cache.stats());
+    let engine_memory = runtime.engine().cache().stats().memory_bytes;
     let trims_asked = crate::data_node::task_execution::gc_heap_trims();
     let response = crate::data_node::task_execution::run_gc_inner(
         &runtime.inner,
@@ -228,7 +261,7 @@ fn a_round_that_frees_heap_leaves_the_trim_to_the_trimmer_thread() {
             retain_index_log_from_sequence: None,
             retain_block_slabs_from_id: Some(retain_from),
             block_gc_delayed_destroy: false,
-            // The default: drop the whole shard's cache, which is heap this round frees.
+            // The manual round: the arm that used to drop the whole shard's cache.
             block_gc_invalidate_removed_slabs_only: false,
             block_gc_max_destroy_slabs_per_round: 0,
             block_gc_max_destroy_physical_bytes_per_round: 0,
@@ -243,26 +276,16 @@ fn a_round_that_frees_heap_leaves_the_trim_to_the_trimmer_thread() {
         },
     );
     assert!(response.status.ok, "{:?}", response.status);
-    assert!(response.cache_entries_removed > 0, "control: the round dropped no cache entries");
-    assert_eq!(
-        crate::memory_trim::trims_on_this_thread() - inline_trims,
-        0,
-        "the collecting thread ran the heap trim itself instead of leaving it to the trimmer",
-    );
-    assert_eq!(
-        crate::data_node::task_execution::gc_heap_trims() - trims_asked,
-        1,
-        "a round that freed {cached} bytes of cache noted nothing for the trimmer",
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while crate::memory_trim::background_trims_done() == background_trims {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "control: the noted heap never produced a trim on the trimmer thread",
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    std::env::remove_var("TS_MALLOC_TRIM_BYTES");
+    assert!(response.block_slabs_removed >= 1, "control: the dead slab was not collected");
+    assert!(!runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
+    assert_eq!(response.cache_entries_removed, 0, "the manual round dropped cache entries");
+    assert_eq!(response.cache_disk_bytes_removed, 0);
+    assert_eq!(runtime.engine().cache().stats().memory_bytes, engine_memory, "the round changed the engine cache");
+    assert_eq!(crate::data_node::task_execution::gc_heap_trims() - trims_asked, 0, "the round noted heap it did not free");
+    let hits = block_cache.stats().hits;
+    assert_eq!(read_all(&runtime), 120);
+    assert_eq!(read_all(&runtime), 120);
+    assert!(block_cache.stats().hits >= hits + 120, "the reads after the round missed the block cache: {:?}", block_cache.stats());
 }
 
 /// Removing a slab does not go looking for its cache entries. They are keyed by the slab's block

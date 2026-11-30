@@ -1133,8 +1133,7 @@ fn a_hash_block_naming_no_field_is_skipped_while_a_genuine_empty_field_name_is_k
                 "reconcile_secondary_views" => {
                     crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
                         &engine.block_store,
-                        shard,
-                        None,
+                        shard
                     );
                 }
                 _ => {

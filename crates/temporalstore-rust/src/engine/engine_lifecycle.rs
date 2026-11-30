@@ -1729,7 +1729,7 @@ impl TemporalEngine {
             })?;
             if try_promote_model_maps_to_bucket_index_authority(shard_id, shard, start, end)
                 .map_err(|error| error.into_status())? {
-                reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                reconcile_secondary_views_from_bucket_index(&self.block_store, shard);
             }
             try_rebuild_bucket_first_index(shard_id, shard, start, end)
                 .map_err(|error| error.into_status())?;
@@ -3875,8 +3875,7 @@ impl TemporalEngine {
                         ).map_err(|error| error.into_status())? {
                             reconcile_secondary_views_from_bucket_index(
                                 &self.block_store,
-                                shard,
-                                None,
+                                shard
                             );
                         }
                         try_rebuild_bucket_first_index(

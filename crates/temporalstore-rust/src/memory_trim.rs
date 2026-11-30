@@ -234,6 +234,25 @@ mod tests {
         std::env::remove_var("MALLOC_ARENA_MAX");
     }
 
+    /// NOTED HEAP IS TRIMMED BY THE TRIMMER THREAD, NOT BY THE CALLER. The caller notes freed bytes
+    /// and runs no trim itself; the trimmer thread then runs one. Without the second half, "no trim
+    /// on this thread" could mean no trim at all.
+    #[test]
+    fn noted_heap_is_trimmed_on_the_trimmer_thread_not_the_caller() {
+        // A threshold of one byte, so whatever is noted is enough for a trim.
+        std::env::set_var("TS_MALLOC_TRIM_BYTES", "1");
+        let inline = trims_on_this_thread();
+        let background = background_trims_done();
+        note_freed_heap_bytes(4096);
+        assert_eq!(trims_on_this_thread(), inline, "the noting thread ran the trim itself");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while background_trims_done() == background {
+            assert!(std::time::Instant::now() < deadline, "the noted heap never produced a trim on the trimmer thread");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::env::remove_var("TS_MALLOC_TRIM_BYTES");
+    }
+
     /// Off means off: the call must do nothing and say so.
     #[test]
     fn a_disabled_trim_releases_nothing() {

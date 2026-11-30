@@ -169,8 +169,7 @@ fn a_clean_view_rebuild_reports_zero_unreadable_blocks_over_a_store_that_has_som
 
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
-            shard,
-            None,
+            shard
         );
 
         let (read_failures, decode_failures) =
@@ -216,8 +215,7 @@ fn a_torn_block_is_counted_and_leaves_no_entry_rather_than_an_empty_series() {
         shard.features_mut().clear();
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
-            shard,
-            None,
+            shard
         );
         let (clean_failures, _) =
             crate::engine::storage_bucket_internals::view_rebuild_block_failure_counts();
@@ -233,8 +231,7 @@ fn a_torn_block_is_counted_and_leaves_no_entry_rather_than_an_empty_series() {
         shard.features_mut().clear();
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
-            shard,
-            None,
+            shard
         );
         let (torn_failures, torn_decode_failures) =
             crate::engine::storage_bucket_internals::view_rebuild_block_failure_counts();
