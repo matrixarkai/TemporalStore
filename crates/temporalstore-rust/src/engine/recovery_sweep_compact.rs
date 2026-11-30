@@ -2407,9 +2407,12 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 .map(|(key, address)| (bucket_of(key), std::borrow::Cow::Borrowed(&**key), address)),
             rewrite_stats,
         )?;
-        for (key, address) in &staged {
-            if let Some(slot) = shard.string_row_mut(&**key) {
-                slot.set_address(address);
+        // A whole round's load pass moved nothing, so it has nothing to write back.
+        if !round_is_loading() {
+            for (key, address) in &staged {
+                if let Some(slot) = shard.string_row_mut(&**key) {
+                    slot.set_address(address);
+                }
             }
         }
         // THE FOUR CONTAINER ARMS BATCH, and each hands over the element's KEY BYTES rather than
@@ -2559,10 +2562,12 @@ fn expiry_scan_budget(limit: usize) -> usize {
             }),
             rewrite_stats,
         )?;
-        for (_, key, address) in &staged {
-            shard.with_control_state_block_mut(key.as_str(), |record| {
-                record.set_address(address);
-            });
+        if !round_is_loading() {
+            for (_, key, address) in &staged {
+                shard.with_control_state_block_mut(key.as_str(), |record| {
+                    record.set_address(address);
+                });
+            }
         }
         visit_compaction_addresses(shard.context_nodes_mut(), selected_keys, |key, address| {
             compact_block_addresses(
@@ -2677,7 +2682,9 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(&**key), &mut address)),
                     rewrite_stats,
                 )?;
-                TimestampedSeriesWrite::set(series, entity, address);
+                if !round_is_loading() {
+                    TimestampedSeriesWrite::set(series, entity, address);
+                }
             }
             return Ok(());
         }
@@ -2715,12 +2722,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
     fn unreadable_blocks_failure(rewrite_stats: &CompactionRewriteStats) -> Result<(), Status> {
         // THE WALK FINISHED, AND THE ROUND IS STILL A FAILURE if any block would not read.
         //
-        // An unreadable block used to end the walk where it stood, so every key after it in
-        // walk order was never reached -- and since blocks already moved are skipped, the next
-        // round arrived at the same block first and stopped there again. Now the block is left
-        // where it is and the walk continues, so the blocks behind it still move. The error is
-        // raised HERE, after the walk, so the failure stays loud and the handler below still
-        // commits the consistent partial index and keeps the round open.
+        // The load pass already read every block, so this is reached only by a block the load pass
+        // read but did not keep and that no longer reads in the move pass. That block is left where
+        // it is, the walk continues, and the error is raised HERE, after the walk, so the failure
+        // stays loud and the handler below commits the consistent partial index and keeps the
+        // round open.
         if rewrite_stats.skipped_unreadable > 0 {
             return Err(Status::error(
                     "block_compaction_failed",
@@ -2879,10 +2885,53 @@ fn expiry_scan_budget(limit: usize) -> usize {
             storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
                 shard_id, shard, start_routing_bucket, end_routing_bucket,
             );
+            // LOAD BEFORE MOVING. The arms run once to read every block this round will move, and
+            // write nothing. A block that will not read fails the round here, with every address
+            // where it was, so there is no partial state to commit: the durable index already matches.
+            // The round stays open on its slab, so the next one fills that slab instead of rolling.
+            let round_load = RoundLoadGuard::load();
+            let mut load_stats = rewrite_stats.for_load_pass();
+            let loaded: Result<(), Status> = (|| {
+                self.relocate_keyed_blocks(
+                    shard_id, shard, start_routing_bucket, end_routing_bucket, drain_object_keys.as_ref(),
+                    &mut load_stats,
+                )?;
+                self.relocate_unkeyed_blocks(
+                    shard_id, shard, start_routing_bucket, end_routing_bucket, None, &mut load_stats,
+                )
+            })();
+            let loaded = loaded.and_then(|()| {
+                if load_stats.skipped_unreadable == 0 {
+                    return Ok(());
+                }
+                tracing::error!(
+                    shard_id,
+                    unreadable = load_stats.skipped_unreadable,
+                    "compaction round could not read its blocks; nothing moved"
+                );
+                Err(Status::error(
+                    "block_compaction_failed",
+                    format!(
+                        "{} block(s) could not be read; the compaction round moved nothing",
+                        load_stats.skipped_unreadable
+                    ),
+                ))
+            });
+            if let Err(err) = loaded {
+                drop(round_load);
+                self.compaction_rounds
+                    .write()
+                    .expect("compaction round lock poisoned")
+                    .insert(shard_id, (previous_block_slab_id, target_block_slab_id));
+                return Err(err);
+            }
+            drop(load_stats);
+            round_load.start_moving();
             // Relocate every model's live blocks onto the freshly rolled slab. A mid-way failure
-            // (append ENOSPC / an unreadable torn block) is caught below so we can durably commit the
-            // consistent partial state instead of leaving the volatile index half-advanced but
-            // unpersisted -- see the `if let Err(err)` handler after this block for why.
+            // (a failed append, or a block the load pass did not keep that no longer reads) is caught
+            // below so we can durably commit the consistent partial state instead of leaving the
+            // volatile index half-advanced but unpersisted -- see the `if let Err(err)` handler
+            // after this block for why.
             let relocation_result: Result<(), Status> = (|| {
                 self.relocate_keyed_blocks(
                     shard_id, shard, start_routing_bucket, end_routing_bucket, drain_object_keys.as_ref(),
@@ -2893,6 +2942,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 )?;
                 Self::unreadable_blocks_failure(&rewrite_stats)
             })();
+            drop(round_load);
             if let Err(err) = relocation_result {
                 // A relocation failed partway. The in-memory index is now a CONSISTENT partial
                 // snapshot -- blocks already moved point at the fresh durable slab, the rest still point

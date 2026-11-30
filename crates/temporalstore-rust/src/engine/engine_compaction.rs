@@ -458,6 +458,18 @@ impl CompactionRewriteStats {
         }
     }
 
+    /// The same round with nothing spent yet, for a whole round's load pass: it decides block by
+    /// block exactly as this one will, so the two passes pick the same blocks.
+    pub(super) fn for_load_pass(&self) -> Self {
+        Self {
+            target_block_slab_id: self.target_block_slab_id,
+            budget_bytes: self.budget_bytes,
+            budget_block_refs: self.budget_block_refs,
+            drain_block_slab_ids: self.drain_block_slab_ids.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Whether this address should move, charging the budget when it should.
     ///
     /// Three reasons not to move one: it is already on the slab this round is filling, which is
@@ -857,6 +869,150 @@ pub(crate) fn fail_compaction_block_read_after_for_test(relocations: Option<usiz
     FAIL_BLOCK_READ_AFTER.with(|cell| cell.set(relocations));
 }
 
+/// Fault seam: make the `n`th (0-based) round write fail, after the round has loaded every block.
+/// A whole round that cannot read a block now moves nothing, so a failed write is the one way left
+/// to stop a round after some of its arms have moved their blocks.
+#[cfg(test)]
+thread_local! {
+    static FAIL_ROUND_WRITE_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Arm (`Some(n)`) or disarm (`None`) the seam above.
+#[cfg(test)]
+pub(crate) fn fail_compaction_round_write_at_for_test(write: Option<usize>) {
+    FAIL_ROUND_WRITE_AT.with(|cell| cell.set(write));
+}
+
+/// Bytes a whole round keeps from its load pass for its move pass. A block past this is still read
+/// and checked in the load pass, and read again when it moves.
+const COMPACTION_LOAD_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// A WHOLE ROUND LOADS EVERY BLOCK IT WILL MOVE BEFORE IT MOVES ANY.
+///
+/// The round runs its arms twice under the same shard guard. The load pass decides, reads and
+/// records each block and moves nothing: every write is skipped. If any block would not read, the
+/// round fails there and the index is exactly what it was. Otherwise the move pass runs the same
+/// arms over the same maps with a fresh budget, so it picks the same blocks in the same order, and
+/// takes each block's bytes and cold flag from what the load pass recorded.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum LoadPass {
+    #[default]
+    Off,
+    Load,
+    Move,
+}
+
+#[derive(Default)]
+struct LoadedBlock {
+    bytes: Option<Vec<u8>>,
+    cold: Option<bool>,
+}
+
+#[derive(Default)]
+struct RoundLoad {
+    pass: LoadPass,
+    held_bytes: usize,
+    blocks: HashMap<(ElementEntry, Option<String>), LoadedBlock>,
+}
+
+thread_local! {
+    static ROUND_LOAD: std::cell::RefCell<RoundLoad> = std::cell::RefCell::new(RoundLoad::default());
+}
+
+/// Holds a whole round's load on this thread; dropping it forgets the load.
+pub(super) struct RoundLoadGuard(());
+
+impl RoundLoadGuard {
+    /// Start the load pass.
+    pub(super) fn load() -> Self {
+        ROUND_LOAD.with(|load| {
+            *load.borrow_mut() = RoundLoad { pass: LoadPass::Load, ..RoundLoad::default() };
+        });
+        Self(())
+    }
+
+    /// The load pass read every block: start the move pass.
+    pub(super) fn start_moving(&self) {
+        ROUND_LOAD.with(|load| load.borrow_mut().pass = LoadPass::Move);
+    }
+}
+
+impl Drop for RoundLoadGuard {
+    fn drop(&mut self) {
+        ROUND_LOAD.with(|load| *load.borrow_mut() = RoundLoad::default());
+    }
+}
+
+/// Whether this thread is in a whole round's load pass, where nothing may be written.
+pub(super) fn round_is_loading() -> bool {
+    ROUND_LOAD.with(|load| load.borrow().pass == LoadPass::Load)
+}
+
+/// A block's bytes for a round: read and recorded in the load pass, served in the move pass. The
+/// load pass hands back an empty buffer, since nothing it reads is written.
+fn read_through_round_load(
+    address: &ElementEntry,
+    element: Option<&str>,
+    read: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let pass = ROUND_LOAD.with(|load| load.borrow().pass);
+    match pass {
+        LoadPass::Off => read(),
+        LoadPass::Load => {
+            let bytes = read()?;
+            ROUND_LOAD.with(|load| {
+                let mut load = load.borrow_mut();
+                let keep = load.held_bytes.saturating_add(bytes.len()) <= COMPACTION_LOAD_HELD_BYTES;
+                if keep {
+                    load.held_bytes += bytes.len();
+                }
+                load.blocks
+                    .entry((address.clone(), element.map(str::to_string)))
+                    .or_default()
+                    .bytes = keep.then_some(bytes);
+            });
+            Some(Vec::new())
+        }
+        LoadPass::Move => {
+            let held = ROUND_LOAD.with(|load| {
+                load.borrow_mut()
+                    .blocks
+                    .get_mut(&(address.clone(), element.map(str::to_string)))
+                    .and_then(|block| block.bytes.take())
+            });
+            held.or_else(read)
+        }
+    }
+}
+
+/// Whether a block was cold when the round first asked, so the move pass reports what the load
+/// pass saw rather than the cache the load pass warmed.
+fn cold_through_round_load(address: &ElementEntry, element: Option<&str>, cold: impl FnOnce() -> bool) -> bool {
+    let pass = ROUND_LOAD.with(|load| load.borrow().pass);
+    match pass {
+        LoadPass::Off => cold(),
+        LoadPass::Load => {
+            let cold = cold();
+            ROUND_LOAD.with(|load| {
+                load.borrow_mut()
+                    .blocks
+                    .entry((address.clone(), element.map(str::to_string)))
+                    .or_default()
+                    .cold = Some(cold);
+            });
+            cold
+        }
+        LoadPass::Move => ROUND_LOAD
+            .with(|load| {
+                load.borrow()
+                    .blocks
+                    .get(&(address.clone(), element.map(str::to_string)))
+                    .and_then(|block| block.cold)
+            })
+            .unwrap_or_else(cold),
+    }
+}
+
 /// `read_block_bytes`, with the test seam in front of it. Compiles to a direct call outside
 /// tests: the hook exists only under `cfg(test)`, so no production round pays for it.
 fn read_block_bytes_for_compaction(
@@ -1162,8 +1318,18 @@ impl<'a> RoundAppends<'a> {
         shard_id: ShardId,
         rewrite_stats: &mut CompactionRewriteStats,
     ) -> Result<(), Status> {
-        if self.records.is_empty() {
+        if self.records.is_empty() || round_is_loading() {
             return Ok(());
+        }
+        #[cfg(test)]
+        {
+            let at = FAIL_ROUND_WRITE_AT.with(|cell| cell.get());
+            if let Some(remaining) = at {
+                FAIL_ROUND_WRITE_AT.with(|cell| cell.set(remaining.checked_sub(1)));
+                if remaining == 0 {
+                    return Err(Status::error("block_compaction_failed", "injected round write failure"));
+                }
+            }
         }
         let parts: Vec<crate::block_store::BlockAppendRecord<'_>> = self
             .records
@@ -1290,22 +1456,26 @@ pub(super) fn stage_container_blocks_batched<'a>(
             // Counted by being skipped; the address is left alone.
             None => continue,
         };
-        let Some(value) = read_block_bytes_for_container_element(
-            cache,
-            block_store,
-            shard_id,
-            element.address,
-            // THE TERMS, NOT AN ID. The object comes from the key this call is standing on and the
-            // element from the element name just rendered, so the identity is derived here from both
-            // halves rather than recovered from the address -- which is what #2024 made the only
-            // way to name a block, precisely so a relocation cannot read a block it cannot name.
-            BlockIdentity::of(shard_id, model_id, object_key, Some(element_name.as_str())),
-            routing_bucket,
-        ) else {
+        let Some(value) = read_through_round_load(element.address, Some(element_name.as_str()), || {
+            read_block_bytes_for_container_element(
+                cache,
+                block_store,
+                shard_id,
+                element.address,
+                // THE TERMS, NOT AN ID. The object comes from the key this call is standing on and the
+                // element from the element name just rendered, so the identity is derived here from both
+                // halves rather than recovered from the address -- which is what #2024 made the only
+                // way to name a block, precisely so a relocation cannot read a block it cannot name.
+                BlockIdentity::of(shard_id, model_id, object_key, Some(element_name.as_str())),
+                routing_bucket,
+            )
+        }) else {
             rewrite_stats.skip_unreadable(element.address);
             continue;
         };
-        let cold = !block_memory_resident(cache, shard_id, element.address, Some(routing_bucket));
+        let cold = cold_through_round_load(element.address, Some(element_name.as_str()), || {
+            !block_memory_resident(cache, shard_id, element.address, Some(routing_bucket))
+        });
         if object_id.is_none() {
             object_id = Some(stable_block_object_id(shard_id, model_id, object_key));
         }
@@ -1356,7 +1526,9 @@ pub(super) fn stage_container_blocks_batched<'a>(
         );
         batches += 1;
     }
-    note_container_batch_round(batches, blocks_folded);
+    if !round_is_loading() {
+        note_container_batch_round(batches, blocks_folded);
+    }
     Ok(())
 }
 
@@ -1424,7 +1596,12 @@ fn stage_container_batch<'a>(
         .iter()
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
-    let bytes = super::container_blocks::encode_container_block(spelling, &borrowed);
+    // A load pass writes nothing, so it does not encode.
+    let bytes = if round_is_loading() {
+        Vec::new()
+    } else {
+        super::container_blocks::encode_container_block(spelling, &borrowed)
+    };
     // WHICH block of its object this is, and it is the BATCH's ordinal rather than any element's.
     // #2008 threaded this so the record header and the address are built from ONE value, because
     // `decode_block_record` refuses a block whose two copies disagree. A batched block has one
@@ -1525,15 +1702,19 @@ pub(super) fn stage_block_addresses<'a>(
         if !rewrite_stats.should_relocate(address) {
             continue;
         }
-        let cold_block = !block_memory_resident(cache, shard_id, address, Some(routing_bucket));
-        let Some(bytes) = read_block_bytes_for_compaction(
-            cache,
-            block_store,
-            shard_id,
-            address,
-            BlockIdentity::of(shard_id, model_id, object_key.as_ref(), None),
-            Some(routing_bucket),
-        ) else {
+        let cold_block = cold_through_round_load(address, None, || {
+            !block_memory_resident(cache, shard_id, address, Some(routing_bucket))
+        });
+        let Some(bytes) = read_through_round_load(address, None, || {
+            read_block_bytes_for_compaction(
+                cache,
+                block_store,
+                shard_id,
+                address,
+                BlockIdentity::of(shard_id, model_id, object_key.as_ref(), None),
+                Some(routing_bucket),
+            )
+        }) else {
             rewrite_stats.skip_unreadable(address);
             continue;
         };
@@ -1581,18 +1762,26 @@ pub(super) fn compact_feature_block_addresses(
         if !rewrite_stats.should_relocate(&old_address) {
             continue;
         }
-        let cold_block = !block_memory_resident(cache, shard_id, &old_address, Some(routing_bucket));
-        let Some(bytes) = read_block_bytes_for_compaction(
-            cache,
-            block_store,
-            shard_id,
-            &old_address,
-            BlockIdentity::of(shard_id, model_id, object_key, None),
-            Some(routing_bucket),
-        ) else {
+        let cold_block = cold_through_round_load(&old_address, None, || {
+            !block_memory_resident(cache, shard_id, &old_address, Some(routing_bucket))
+        });
+        let Some(bytes) = read_through_round_load(&old_address, None, || {
+            read_block_bytes_for_compaction(
+                cache,
+                block_store,
+                shard_id,
+                &old_address,
+                BlockIdentity::of(shard_id, model_id, object_key, None),
+                Some(routing_bucket),
+            )
+        }) else {
             rewrite_stats.skip_unreadable(&old_address);
             continue;
         };
+        // A load pass writes nothing.
+        if round_is_loading() {
+            continue;
+        }
         let new_address = block_store
             .append_block_of_object_for_shard(
                 shard_id,
