@@ -2993,11 +2993,13 @@ fn record_pressure_phases(
             resume = step.progress == StageProgress::More;
             report
         } else {
-            self.run_storage_manager_once_with_report_details(
+            let report = self.run_storage_manager_once_with_report_details(
                 shard_id,
                 options_for_slot(options, slot),
                 false,
-            )
+            );
+            self.uncount_slot_masked_skips(options, slot, &report);
+            report
         };
         self.note_round_overrun(started.elapsed(), period);
         if resume {
@@ -3006,6 +3008,37 @@ fn record_pressure_phases(
             state.finished(slot, std::time::Instant::now(), period);
         }
         report
+    }
+
+    /// A SLOT'S ROUND IS NOT A ROUND THAT TURNED THE OTHER STAGES OFF. The slot runs the whole-round
+    /// function with every other slot's stages switched off (`options_for_slot`), and that function
+    /// counts each as a `<stage>_disabled` skip in the exported counters. Those skips are the tick's
+    /// scheduling, not a stage the deployment disabled: a server read them as the write-ahead-log
+    /// stage being skipped every time another slot ran. Take them back out; a stage the base
+    /// options really switch off is still counted.
+    fn uncount_slot_masked_skips(
+        &self,
+        base: &StorageManagerOptions,
+        slot: HeavySlot,
+        report: &StorageManagerLoopReport,
+    ) {
+        let masked = options_for_slot(base, slot);
+        let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        for reason in &report.skipped_stages {
+            let Some(stage) = reason.strip_suffix("_disabled") else {
+                continue;
+            };
+            if stage_enabled(base, stage) != Some(true) || stage_enabled(&masked, stage) != Some(false) {
+                continue;
+            }
+            stats.storage_manager_stage_skips = stats.storage_manager_stage_skips.saturating_sub(1);
+            if let Some(count) = stats.storage_manager_stage_skip_reasons.get_mut(reason) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    stats.storage_manager_stage_skip_reasons.remove(reason);
+                }
+            }
+        }
     }
 
     /// One metrics reap: the shard's gauges and one bounded, resumable slice of per-bucket gauges.
@@ -4706,4 +4739,19 @@ mod page_gate_is_timed {
 /// integer. It is the fallback only before the writer has recorded a sequence.
 fn last_log_sequence(wal: &crate::wal::LocalWriteAheadLogStore, shard_id: ShardId) -> u64 {
     wal.known_last_sequence(shard_id).unwrap_or_else(|| wal.stats_without_rescan(shard_id).last_sequence)
+}
+
+/// The option that switches `stage` on, for every stage a round reports as `<stage>_disabled`.
+fn stage_enabled(options: &StorageManagerOptions, stage: &str) -> Option<bool> {
+    Some(match stage {
+        "prepare" => options.enable_prepare,
+        "reclaim_wal" => options.enable_wal_reclaim,
+        "expire" => options.enable_expire,
+        "evict" | "cache_budget" => options.enable_evict,
+        "reclaim_page" => options.enable_block_gc,
+        "reclaim_index" => options.enable_index_gc,
+        "compact_pages" => options.enable_block_compaction,
+        "reap_metrics" => options.enable_metrics_reap,
+        _ => return None,
+    })
 }
