@@ -162,11 +162,15 @@ pub(crate) struct EvictionSamplerConfig {
     pub(crate) scan_turns: usize,
 }
 
+/// SIXTEEN SAMPLES PER WANTED VICTIM, A POOL OF SIXTEEN, ONE SCAN TURN. With the shipped batch of
+/// ten that is 160 buckets looked at per turn, and the pool keeps the sixteen coldest seen so far
+/// between passes. It was 5 and 64: fewer buckets looked at per victim and a pool that kept four
+/// times as many candidates, with no measurement behind either number.
 impl Default for EvictionSamplerConfig {
     fn default() -> Self {
         Self {
-            samples: 5,
-            pool_size: 64,
+            samples: 16,
+            pool_size: 16,
             scan_turns: 1,
         }
     }
