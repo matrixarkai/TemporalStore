@@ -680,9 +680,9 @@ impl TemporalEngine {
         // that is zero for every candidate by construction and would be wrong rather than zero if
         // it ever were not. Published, `used_bytes` is the live block bytes on the slab itself.
         //
-        // Costs the number of slabs, not the number of blocks: the shards keep the tally running
-        // on their own mutation path and this only sums them.
-        self.publish_block_slab_live_bytes();
+        // Free when the store's kept per-slab table is complete: the shards forward every change
+        // to it on their own mutation path. Only an incomplete table falls back to the walk.
+        self.refresh_block_slab_live_bytes();
         let reclaimable_block_slab_ids = block_gc_dependency_plan
             .reclaimable_block_slab_ids
             .iter()
@@ -798,7 +798,7 @@ impl TemporalEngine {
             report.delayed_destroy_restored_bytes = purge.restored_physical_bytes;
             report.refresh_public_lifecycle_metrics();
         }
-        self.publish_block_slab_live_bytes();
+        self.refresh_block_slab_live_bytes();
         let reclaim_block_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("reclaim_page".to_string());
         #[cfg(test)]
