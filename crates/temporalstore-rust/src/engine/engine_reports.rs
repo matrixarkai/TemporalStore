@@ -3441,7 +3441,10 @@ pub struct StorageManagerCycleRequest {
     /// Buckets evicted per round. Zero selects no victims and performs no eviction work.
     #[serde(default = "default_eviction_batch_limit")]
     pub eviction_batch_limit: usize,
-    #[serde(default)]
+    /// A dirty victim is dumped, then released, so a round never strands an undumped write.
+    /// Default true, matching the periodic loop (`StorageManagerOptions`); false makes the round
+    /// refuse a dirty victim instead.
+    #[serde(default = "default_storage_manager_stage_enabled")]
     pub eviction_dump_before_evict: bool,
     /// Resident bucket-index limit in bytes. Zero disables this limit.
     /// Requires `enable_evict`; the lower nonzero memory limit controls the stage.
@@ -3750,7 +3753,7 @@ impl Default for StorageManagerCycleRequest {
             warm_cache: false,
             eviction_memory_pressure_threshold: default_storage_manager_eviction_threshold(),
             eviction_batch_limit: DEFAULT_EVICTION_BATCH_LIMIT,
-            eviction_dump_before_evict: false,
+            eviction_dump_before_evict: true,
             max_expire_hot_buckets_per_round: DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
             max_expire_cold_buckets_per_round: DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
             load_cold_buckets_for_expire: true,
