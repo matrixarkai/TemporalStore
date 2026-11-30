@@ -195,7 +195,21 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     let fresh = tempfile::tempdir().unwrap();
     copy_tree(&dir.path().join("blocks"), &fresh.path().join("blocks"));
     let installer = open(fresh.path());
-    installer.install_bucket_dump_manifest(&newest).expect("install the newest retained dump on a fresh store");
+    // On a refusal, say which check refused: the preflight's blockers and what the manifest binds
+    // to, so a failure names its cause instead of only the install's error.
+    let preflight = installer.bucket_dump_install_preflight_report(&newest);
+    if let Err(status) = installer.install_bucket_dump_manifest(&newest) {
+        panic!(
+            "the newest retained dump did not install on a fresh store: {status:?}; preflight install_safe {} \
+             blockers {:?} stale {} (fresh index log at {}, manifest at {}) unreadable block refs {} ({} bytes); \
+             manifest version {} wal_sequence {} wal frames {} carried {} selected {}",
+            preflight.install_safe, preflight.blockers, preflight.stale_manifest,
+            preflight.current_index_log_sequence, newest.index_log_sequence,
+            preflight.unreadable_block_ref_count, preflight.unreadable_block_bytes,
+            newest.version, newest.wal_sequence, newest.wal_frames.len(),
+            newest.carried_bucket_summaries.len(), newest.bucket_ids.len(),
+        );
+    }
     let gone = missing(&installer, &latest);
     assert!(gone.is_empty(), "{} keys wrong or missing right after the install, first {:?}",
         gone.len(), &gone[..gone.len().min(5)]);
