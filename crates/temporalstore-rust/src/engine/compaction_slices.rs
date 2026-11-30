@@ -178,8 +178,10 @@ thread_local! {
     pub(super) static FAIL_FINAL_RELOCATION_APPEND: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    /// The test build's finish. `true`, as in release: a pass ends on its relocation records. A test
+    /// of the image-writing finish opts in by setting it to `false` and restores `true` after.
     pub(super) static FINISH_WITHOUT_IMAGE: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
+        std::cell::Cell::new(true)
     };
 }
 
@@ -194,7 +196,7 @@ enum SliceStep {
 }
 
 /// Whether a finish whose every move is on a durable relocation record skips the whole-shard image.
-/// Tests opt in, so the tests of the image-writing finish keep exercising it.
+/// Tests run the release default (`true`); a test of the image-writing finish opts out.
 #[cfg(not(test))]
 fn finish_without_image_enabled() -> bool {
     true

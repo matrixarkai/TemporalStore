@@ -18,7 +18,7 @@ use crate::engine::recovery_sweep_compact::{
 };
 use std::collections::BTreeSet;
 
-/// Puts the test-build finish back to its default (the image) however the test ends.
+/// Puts the test-build finish back to its default (records only, as in release) however the test ends.
 struct FinishMode;
 
 impl FinishMode {
@@ -30,7 +30,7 @@ impl FinishMode {
 
 impl Drop for FinishMode {
     fn drop(&mut self) {
-        set_finish_without_image_for_test(false);
+        set_finish_without_image_for_test(true);
     }
 }
 
@@ -59,7 +59,7 @@ fn engine_at(dir: &std::path::Path) -> TemporalEngine {
 
 /// The largest per-hold entry count of each capped step over one compaction pass of `keys` strings,
 /// and how many finishes captured or walked the whole shard under the guard. `records_only` is the
-/// release build's finish; a test build defaults to the image.
+/// release build's finish and the test build's default.
 fn largest_holds_with(keys: usize, records_only: bool) -> (std::collections::BTreeMap<&'static str, u64>, u64) {
     let _mode = FinishMode::records_only(records_only);
     let dir = tempfile::tempdir().unwrap();
