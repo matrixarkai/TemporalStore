@@ -958,6 +958,9 @@ impl TemporalEngine {
         } else {
             match list_bucket_dump_manifests_shared_at(&self.index_dir, request.shard_id) {
                 Ok(manifests) => {
+                    // A shard `infos` does not know falls back to the whole range: that DISABLES the
+                    // range guard rather than filtering every bucket out, the safe direction -- a
+                    // refresh too many costs a dump, a refresh too few pins a slab.
                     let (start, end) = self
                         .infos
                         .read()
