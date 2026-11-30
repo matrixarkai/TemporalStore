@@ -1825,6 +1825,50 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
     assert_eq!(uncapped.storage_manager_index_dumps_forced_by_index_log, 0);
 }
 
+/// PLANT for the guard below: the dump gate's old count, which read the bytes AFTER the oldest
+/// claim's record and the records since the manifest's stamp only. A capped dump stamps the current
+/// WAL sequence and puts a byte mark there, so once the only dirty bucket left is the one holding
+/// the newest write, both arms read 0 and `dump_gate_delays` holds it with nothing else to write.
+/// Under that count the same rounds must leave a bucket dirty; if they drain, the guard below is
+/// not exercising the count at all.
+#[test]
+fn under_the_exclusive_count_the_last_dirty_bucket_is_held_for_good() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    for i in 0..32 {
+        let response = runtime.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("reason-{i:02}"), value: vec![7; 16] },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+    let options = || StorageManagerOptions {
+        max_dump_buckets_per_round: 1,
+        min_undumped_wal_records: 1,
+        min_undumped_wal_bytes: 1,
+        dirty_bucket_pressure: 1,
+        ..StorageManagerOptions::default()
+    };
+    let _plant = crate::engine::PlantExclusiveClaimCount::on();
+    let mut report = runtime.run_storage_manager_once(1, options());
+    let start = report.pressure.dirty_bucket_count;
+    assert!(start >= 4, "the first round must start with several dirty buckets: {start}");
+    let mut dirty = vec![start];
+    for _ in 0..(start * 2 + 8) {
+        report = runtime.run_storage_manager_once(1, options());
+        dirty.push(report.pressure.dirty_bucket_count);
+        if report.pressure.dirty_bucket_count == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        dirty.last().copied(),
+        Some(1),
+        "under the exclusive count the newest write's bucket must stay dirty: {dirty:?}"
+    );
+}
+
 /// A dirty set the WAL gate releases is dumped by the capped stages, a bounded number of buckets a
 /// round, and never by the reclaim_index stage. That stage dumps only when its own index log is
 /// over max(1 MiB, last image), which 32 small keys never reach. Its WAL-gated dump used to share
@@ -1835,6 +1879,10 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
 /// 128 MiB would hold every stage back and the assertions would pass with nothing dumped. The
 /// rounds run until nothing is dirty, so the test also proves the capped stages finish the work
 /// the index stage no longer does.
+///
+/// It is also the guard on the dump gate's count. The last bucket left holds the newest write, and
+/// it is released only because the gate counts the oldest claim's own record and counts records
+/// from that claim; the plant above restores the old count and holds that bucket for good.
 #[test]
 fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_index() {
     let engine = TemporalEngine::default();
