@@ -2926,7 +2926,9 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 return Err(err);
             }
             drop(load_stats);
-            round_load.start_moving();
+            if let Some((held_length, held_refs)) = round_load.start_moving() {
+                rewrite_stats.limit_to_loaded(held_length, held_refs);
+            }
             // Relocate every model's live blocks onto the freshly rolled slab. A mid-way failure
             // (a failed append, or a block the load pass did not keep that no longer reads) is caught
             // below so we can durably commit the consistent partial state instead of leaving the

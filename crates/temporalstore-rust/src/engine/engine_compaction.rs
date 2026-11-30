@@ -458,6 +458,14 @@ impl CompactionRewriteStats {
         }
     }
 
+    /// A load pass that stopped at its cap held only a prefix of the blocks this round picked: spend
+    /// no more than those charge, so the move pass moves exactly them and leaves the rest, still open,
+    /// for the next round.
+    pub(super) fn limit_to_loaded(&mut self, held_length: u64, held_refs: usize) {
+        self.budget_bytes = self.budget_bytes.min(held_length);
+        self.budget_block_refs = self.budget_block_refs.min(held_refs);
+    }
+
     /// The same round with nothing spent yet, for a whole round's load pass: it decides block by
     /// block exactly as this one will, so the two passes pick the same blocks.
     pub(super) fn for_load_pass(&self) -> Self {
@@ -883,9 +891,30 @@ pub(crate) fn fail_compaction_round_write_at_for_test(write: Option<usize>) {
     FAIL_ROUND_WRITE_AT.with(|cell| cell.set(write));
 }
 
-/// Bytes a whole round keeps from its load pass for its move pass. A block past this is still read
-/// and checked in the load pass, and read again when it moves.
+/// Bytes a whole round loads before it stops. The load pass holds every block it reads, in walk
+/// order, until the next would take it past this; that block and every one after it wait for the next
+/// round, and the move pass is budgeted to exactly the held blocks. So the move pass reads nothing
+/// and a round stays all-or-nothing. The first block is always held, however large.
 const COMPACTION_LOAD_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static LOAD_HELD_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Lower (`Some(n)`) or restore (`None`) the load cap above on this thread.
+#[cfg(test)]
+pub(crate) fn set_compaction_load_held_bytes_for_test(bytes: Option<usize>) {
+    LOAD_HELD_BYTES_FOR_TEST.with(|cell| cell.set(bytes));
+}
+
+fn compaction_load_held_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = LOAD_HELD_BYTES_FOR_TEST.with(|cell| cell.get()) {
+        return bytes;
+    }
+    COMPACTION_LOAD_HELD_BYTES
+}
 
 /// A WHOLE ROUND LOADS EVERY BLOCK IT WILL MOVE BEFORE IT MOVES ANY.
 ///
@@ -912,6 +941,11 @@ struct LoadedBlock {
 struct RoundLoad {
     pass: LoadPass,
     held_bytes: usize,
+    /// The load reached its cap: nothing after this point is read or moved this round.
+    full: bool,
+    /// What the held blocks charge the budget: stored length and refs.
+    held_length: u64,
+    held_refs: usize,
     blocks: HashMap<(ElementEntry, Option<String>), LoadedBlock>,
 }
 
@@ -931,9 +965,15 @@ impl RoundLoadGuard {
         Self(())
     }
 
-    /// The load pass read every block: start the move pass.
-    pub(super) fn start_moving(&self) {
-        ROUND_LOAD.with(|load| load.borrow_mut().pass = LoadPass::Move);
+    /// The load pass read every block: start the move pass. Returns the budget the held blocks
+    /// charge (stored bytes, refs) when the load stopped at its cap, so the move pass moves exactly
+    /// those; `None` when it held everything the round picked.
+    pub(super) fn start_moving(&self) -> Option<(u64, usize)> {
+        ROUND_LOAD.with(|load| {
+            let mut load = load.borrow_mut();
+            load.pass = LoadPass::Move;
+            load.full.then_some((load.held_length, load.held_refs))
+        })
     }
 }
 
@@ -948,8 +988,9 @@ pub(super) fn round_is_loading() -> bool {
     ROUND_LOAD.with(|load| load.borrow().pass == LoadPass::Load)
 }
 
-/// A block's bytes for a round: read and recorded in the load pass, served in the move pass. The
-/// load pass hands back an empty buffer, since nothing it reads is written.
+/// A block's bytes for a round: read and held in the load pass, served in the move pass. The load
+/// pass hands back an empty buffer, since nothing it reads is written. Once the load is full it reads
+/// nothing more: those blocks wait for the next round.
 fn read_through_round_load(
     address: &ElementEntry,
     element: Option<&str>,
@@ -959,17 +1000,25 @@ fn read_through_round_load(
     match pass {
         LoadPass::Off => read(),
         LoadPass::Load => {
+            if ROUND_LOAD.with(|load| load.borrow().full) {
+                return Some(Vec::new());
+            }
             let bytes = read()?;
             ROUND_LOAD.with(|load| {
                 let mut load = load.borrow_mut();
-                let keep = load.held_bytes.saturating_add(bytes.len()) <= COMPACTION_LOAD_HELD_BYTES;
-                if keep {
-                    load.held_bytes += bytes.len();
+                let fits = load.held_bytes == 0
+                    || load.held_bytes.saturating_add(bytes.len()) <= compaction_load_held_bytes();
+                if !fits {
+                    load.full = true;
+                    return;
                 }
+                load.held_bytes += bytes.len();
+                load.held_length = load.held_length.saturating_add(address.length());
+                load.held_refs += 1;
                 load.blocks
                     .entry((address.clone(), element.map(str::to_string)))
                     .or_default()
-                    .bytes = keep.then_some(bytes);
+                    .bytes = Some(bytes);
             });
             Some(Vec::new())
         }

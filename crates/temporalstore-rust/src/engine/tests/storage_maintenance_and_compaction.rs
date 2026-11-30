@@ -10950,6 +10950,75 @@ fn a_compaction_round_that_fails_partway_keeps_its_resume_anchor() {
     );
 }
 
+/// A ROUND THAT FILLS ITS LOAD MOVES WHAT IT HELD AND READS NOTHING AGAIN.
+///
+/// The load cap is lowered so only the first block fits. The load pass reads that block and the next
+/// (which does not fit), and then stops; every read after those two is made to fail. If the move pass
+/// read any block again, that read would fail and the round would move part of its blocks. Instead the
+/// round must succeed, move exactly the one held block and stay open; each later round then moves one
+/// block, until every live block has moved once.
+#[test]
+fn a_round_past_its_load_cap_moves_only_what_it_held_and_reads_nothing_twice() {
+    const RECORDS: usize = 8;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    for index in 0..RECORDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("held-{index:04}"),
+                value: vec![b'v'; 64],
+            },
+        });
+        assert!(response.status.ok, "write {index}: {:?}", response.status);
+    }
+    let live_blocks: usize = engine
+        .bucket_storage_summaries(1)
+        .iter()
+        .map(|summary| summary.block_ref_count as usize)
+        .sum();
+    assert!(live_blocks >= 3, "{live_blocks} live block refs is too few to fill a load");
+
+    crate::engine::compaction::set_compaction_load_held_bytes_for_test(Some(1));
+    crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(2));
+    let first_round = engine.compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX);
+    crate::engine::compaction::fail_compaction_block_read_after_for_test(None);
+    let first_round = first_round.expect("the move pass read a block again and that read failed");
+    assert_eq!(first_round.rewritten_block_refs, 1, "the round must move exactly the block it held");
+    assert!(
+        engine.compaction_rounds.read().expect("compaction round lock poisoned").get(&1).is_some(),
+        "a round that left blocks past its load must stay open"
+    );
+
+    let mut moved = first_round.rewritten_block_refs;
+    let mut rounds = 1;
+    while engine.compaction_rounds.read().expect("compaction round lock poisoned").get(&1).is_some() {
+        let round = engine
+            .compact_shard_blocks_with_budgets(1, u64::MAX, usize::MAX)
+            .expect("a later round reads its blocks");
+        assert_eq!(round.rewritten_block_refs, 1, "each round holds one block under this cap");
+        moved += round.rewritten_block_refs;
+        rounds += 1;
+        assert!(rounds <= live_blocks + 1, "the rounds never closed");
+    }
+    crate::engine::compaction::set_compaction_load_held_bytes_for_test(None);
+    assert_eq!(moved, live_blocks, "every live block moves exactly once across the rounds");
+    for index in 0..RECORDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("held-{index:04}") },
+        });
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 64]) });
+    }
+}
+
 /// ONE UNREADABLE BLOCK FAILS THE WHOLE ROUND, AND THE ROUND MOVES NOTHING.
 ///
 /// One read in the middle of the walk fails and every other read succeeds. The round loads every
