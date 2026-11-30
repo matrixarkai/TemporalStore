@@ -1559,6 +1559,7 @@ impl ShardWriter {
                 base_by_shard: HashMap::new(),
                 prealloc_physical_by_shard: HashMap::new(),
                 dir_sync_owed_by_shard: HashSet::new(),
+                barriers_in_flight_by_shard: HashMap::new(),
                 pending_by_shard: HashMap::new(),
                 pending_total: 0,
                 group_writes: 0,
@@ -1717,6 +1718,11 @@ struct WriteAheadLogInner {
     // with it. The roll does not pay for that barrier itself: it records the debt here and the next
     // durable barrier, which was going to run anyway, settles it.
     dir_sync_owed_by_shard: HashSet<ShardId>,
+    // Durable barriers that hold a descriptor of the piece being written and have not finished
+    // with it, per shard. While any is in flight an append leaves a due roll to the barrier, which
+    // takes it once its sync has certified (see `BarrierHold`): a roll never renames the piece out
+    // from under a sync, so a sync is never refused for a roll.
+    barriers_in_flight_by_shard: HashMap<ShardId, usize>,
     /// Framed records appended by group-commit writers that have not been written to the file
     /// yet, per shard. See [`PendingWrite`].
     pending_by_shard: HashMap<ShardId, PendingWrite>,
@@ -2071,7 +2077,7 @@ impl LocalWriteAheadLogStore {
             let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
             log_id = base.saturating_add(report.offset.saturating_sub(header_len));
             // Roll after the record is written, so the piece being sealed is whole.
-            let rolled = roll_wal_segment_if_due(&mut inner, shard_id, Some(report.persistent_bytes))?;
+            let rolled = roll_wal_segment_unless_barrier(&mut inner, shard_id, Some(report.persistent_bytes))?;
             // Record the file length we just left behind so the next append's fast path can
             // confirm no other writer touched the file (O(1) stat) and skip the full scan.
             if !rolled {
@@ -2251,7 +2257,7 @@ impl LocalWriteAheadLogStore {
             flush_pending_locked(&mut inner, shard_id)?;
             if roll_due {
                 let end = inner.verified_len_by_shard.get(&shard_id).copied();
-                roll_wal_segment_if_due(&mut inner, shard_id, end)?;
+                roll_wal_segment_unless_barrier(&mut inner, shard_id, end)?;
             }
         }
         Ok((rec, log_id))
@@ -2304,7 +2310,7 @@ impl LocalWriteAheadLogStore {
         // sealing a piece now fsyncs its contents: the barrier this record is waiting for opens
         // the piece being WRITTEN, which after a roll is the new one, so without that fsync the
         // record would be sealed away with no barrier covering it.
-        let rolled = roll_wal_segment_if_due(&mut inner, shard_id, Some(report.persistent_bytes))?;
+        let rolled = roll_wal_segment_unless_barrier(&mut inner, shard_id, Some(report.persistent_bytes))?;
         inner.last_sequence_by_shard.insert(shard_id, seq);
         if !rolled {
             // After a roll the piece being written is new and its length was recorded by the roll;
@@ -2424,7 +2430,7 @@ impl LocalWriteAheadLogStore {
         // with it reclaim-by-unlink and every walk that decides what to read from a piece's
         // NAME, stopped applying to the writer that writes the most. Measured: 200,000 records
         // left one 32,768,000-byte piece where rolling makes about 125.
-        let rolled = roll_wal_segment_if_due(&mut inner, shard_id, Some(report.persistent_bytes))?;
+        let rolled = roll_wal_segment_unless_barrier(&mut inner, shard_id, Some(report.persistent_bytes))?;
         if !rolled {
             // After a roll the piece being written is new and its length was recorded by the
             // roll; the length this record left behind belongs to the piece just sealed.
@@ -2571,7 +2577,7 @@ impl LocalWriteAheadLogStore {
             // into the piece being written without ever asking whether it is full, so segmentation
             // stops applying to the path that writes the most -- and reclaim cannot unlink the
             // piece being written, so the unlinking stops working with it.
-            roll_wal_segment_if_due(&mut inner, shard_id, batch_end)?;
+            roll_wal_segment_unless_barrier(&mut inner, shard_id, batch_end)?;
         }
         if sync {
             // One coalesced fdatasync makes the entire buffered batch durable. Reusing the
@@ -2801,7 +2807,7 @@ impl LocalWriteAheadLogStore {
         coordinator: &GroupCommitCoordinator,
         required_sequence: u64,
     ) -> Result<u64, WriteAheadLogError> {
-        let (path, snapshot, record_end, generation, file) = {
+        let (path, snapshot, record_end, generation, file, hold) = {
             let mut inner = writer.lock_inner_raw();
             let written = flush_pending_locked_file(&mut inner, shard_id)?;
             let path = active_wal_path(&mut inner, shard_id);
@@ -2827,7 +2833,10 @@ impl LocalWriteAheadLogStore {
                     }
                 }
             };
-            (path, snapshot, record_end, generation, file)
+            // From here until it certifies, this barrier holds the piece: an append that fills it
+            // leaves the roll to `hold.finish`.
+            let hold = BarrierHold::take(&mut inner, writer, shard_id);
+            (path, snapshot, record_end, generation, file, hold)
         };
         #[cfg(test)]
         BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
@@ -2875,6 +2884,10 @@ impl LocalWriteAheadLogStore {
         *sequence = (*sequence).max(snapshot);
         entry.dir_synced = true;
         entry.durable_seq = entry.durable_seq.max(snapshot);
+        // The writers this covered can go now; the roll they left, if any, comes after them.
+        drop(entry);
+        coordinator.wake.notify_all();
+        hold.finish(&mut inner);
         Ok(snapshot)
     }
 
@@ -3141,7 +3154,7 @@ impl LocalWriteAheadLogStore {
         } else if use_adaptive_window {
             std::thread::sleep(adaptive_window);
         }
-        let (path, snapshot, record_end, generation, file) = {
+        let (path, snapshot, record_end, generation, file, hold) = {
             let mut inner = writer.lock_inner_raw();
             // THE BATCH WRITE. Everything buffered since the previous barrier -- this caller's
             // record and every concurrent writer's that arrived while the previous write was in
@@ -3193,7 +3206,10 @@ impl LocalWriteAheadLogStore {
                 }
                 Err(err) => return Err(err.into()),
             };
-            (path, snapshot, record_end, generation, file)
+            // From here until it certifies, this barrier holds the piece: an append that fills it
+            // leaves the roll to `hold.finish`.
+            let hold = BarrierHold::take(&mut inner, writer, shard_id);
+            (path, snapshot, record_end, generation, file, hold)
         };
         #[cfg(test)]
         BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
@@ -3239,6 +3255,9 @@ impl LocalWriteAheadLogStore {
         if coordinator.pending.load(AtomicOrdering::Acquire) > 1 {
             entry.contention_seen = true;
         }
+        // The callers this covered can go now; the roll they left, if any, comes after them.
+        drop(entry);
+        hold.finish(&mut inner);
         Ok(())
     }
 
@@ -3793,7 +3812,7 @@ impl LocalWriteAheadLogStore {
             sync = coordinator.wake.wait(sync).expect("wal shard sync coordinator poisoned");
         }
         for _ in 0..3 {
-            let (path, file, owns_tail, generation, last_sequence, record_end, dir_owed, observer_metadata) = {
+            let (path, file, owns_tail, generation, last_sequence, record_end, dir_owed, observer_metadata, hold) = {
                 let mut inner = writer.lock_inner_raw();
                 // Do not let a failed queue write certify its reserved sequence.
                 let pending_file = flush_pending_locked_file(&mut inner, shard_id)?;
@@ -3846,7 +3865,9 @@ impl LocalWriteAheadLogStore {
                 if !owns_tail && !same_observed_wal_piece(observer_metadata.as_ref(), &file) {
                     continue;
                 }
-                (path, file, owns_tail, generation, last_sequence, record_end, dir_owed, observer_metadata)
+                // Held until this attempt certifies, as the group barriers hold it.
+                let hold = BarrierHold::take(&mut inner, &writer, shard_id);
+                (path, file, owns_tail, generation, last_sequence, record_end, dir_owed, observer_metadata, hold)
             };
 
             #[cfg(test)]
@@ -3885,6 +3906,8 @@ impl LocalWriteAheadLogStore {
             }
             inner.stats.last_flushed_sequence = inner.stats.last_flushed_sequence.max(last_sequence);
             inner.stats.persistent_bytes = record_end;
+            drop(sync);
+            hold.finish(&mut inner);
             return Ok(WriteAheadLogFlushReport {
                 shard_id, path: path.as_ref().clone(), last_sequence,
                 persistent_bytes: record_end, synced: true,
@@ -5434,6 +5457,115 @@ fn wal_replacement_error(phase: &'static str) -> std::io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// A durable barrier's hold on the piece being written, from the moment it takes its descriptor
+/// until its sync has certified.
+///
+/// A roll renames the piece being written. A sync on a descriptor taken before that rename cannot
+/// certify the piece that replaces it, so the barrier used to be refused and every writer it
+/// covered retried; under concurrent writes that happened on a steady fraction of rolls. So the
+/// roll is decided inside the flush pipeline instead: while a barrier holds the piece, an append
+/// that fills it leaves the roll (`roll_wal_segment_unless_barrier`), and the barrier takes it in
+/// `finish`, after it has certified and woken the writers it covers. The piece grows past the
+/// threshold only by what is appended during that one sync.
+///
+/// Dropped without `finish` (an error, a refused certificate, a retry), the hold is only released;
+/// the next append or barrier takes the roll.
+struct BarrierHold<'a> {
+    writer: &'a ShardWriter,
+    shard_id: ShardId,
+    held: bool,
+}
+
+impl<'a> BarrierHold<'a> {
+    /// Take the hold. Call under the log lock, in the critical section that takes the descriptor.
+    fn take(inner: &mut WriteAheadLogInner, writer: &'a ShardWriter, shard_id: ShardId) -> Self {
+        *inner.barriers_in_flight_by_shard.entry(shard_id).or_default() += 1;
+        Self { writer, shard_id, held: true }
+    }
+
+    /// Release the hold under the caller's log lock and, if no other barrier holds the piece,
+    /// take the roll the appends left. Call only once the sync has certified and its waiters can
+    /// proceed, so the roll's own I/O is not on their path. The records are durable either way; a
+    /// roll that fails here is logged and taken by the next append or barrier.
+    fn finish(mut self, inner: &mut WriteAheadLogInner) {
+        self.held = false;
+        if release_barrier_hold(inner, self.shard_id) > 0 {
+            return;
+        }
+        if let Err(error) = roll_wal_segment_left_to_barrier(inner, self.shard_id) {
+            tracing::error!(shard_id = self.shard_id, error = %error, "WAL roll after a barrier failed");
+        }
+    }
+}
+
+impl Drop for BarrierHold<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let mut inner = self.writer.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            release_barrier_hold(&mut inner, self.shard_id);
+        }
+    }
+}
+
+/// Release one hold; returns how many barriers still hold the piece.
+fn release_barrier_hold(inner: &mut WriteAheadLogInner, shard_id: ShardId) -> usize {
+    match inner.barriers_in_flight_by_shard.get_mut(&shard_id) {
+        Some(count) if *count > 1 => {
+            *count -= 1;
+            *count
+        }
+        _ => {
+            inner.barriers_in_flight_by_shard.remove(&shard_id);
+            0
+        }
+    }
+}
+
+/// The roll an APPEND asks for: left to the barrier while one holds the piece being written.
+fn roll_wal_segment_unless_barrier(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    record_end: Option<u64>,
+) -> Result<bool, WriteAheadLogError> {
+    #[cfg(test)]
+    let planted = std::env::var_os("TS_PLANT_ROLL_UNDER_BARRIER").is_some();
+    #[cfg(not(test))]
+    let planted = false;
+    if !planted && inner.barriers_in_flight_by_shard.contains_key(&shard_id) {
+        return Ok(false);
+    }
+    roll_wal_segment_if_due(inner, shard_id, record_end)
+}
+
+/// The roll a finishing barrier takes: whatever the appends during its sync left due. Sealing
+/// needs every record on disk, so a buffered batch is written first; the roll's own fsync of the
+/// outgoing piece then makes it durable, as on the append path.
+fn roll_wal_segment_left_to_barrier(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+) -> Result<bool, WriteAheadLogError> {
+    let threshold = wal_segment_bytes();
+    // Only the store that owns the log's tail rolls it.
+    if threshold == 0 || !inner.append_lock_by_shard.contains_key(&shard_id) {
+        return Ok(false);
+    }
+    let Some(written) = inner.verified_len_by_shard.get(&shard_id).copied() else {
+        return Ok(false);
+    };
+    let buffered = inner.pending_by_shard.get(&shard_id).map_or(0, |pending| pending.bytes.len()) as u64;
+    let (_, header_len) = cached_wal_base(inner, shard_id)?;
+    if written.saturating_add(buffered).saturating_sub(header_len) < threshold {
+        return Ok(false);
+    }
+    flush_pending_locked(inner, shard_id)?;
+    let end = inner.verified_len_by_shard.get(&shard_id).copied();
+    let rolled = roll_wal_segment_if_due(inner, shard_id, end)?;
+    if rolled {
+        crate::durability_metrics::record_scan("wal_roll_taken_by_barrier", 1);
+    }
+    Ok(rolled)
 }
 
 fn roll_wal_segment_if_due(
@@ -15956,6 +16088,106 @@ mod selected_flush_tests {
         drop(store);
         assert_eq!(LocalWriteAheadLogStore::new(root.path())
             .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 1);
+    }
+
+    /// A PIECE FILLED WHILE A BARRIER SYNCS IS ROLLED BY THAT BARRIER, AFTER IT CERTIFIES, NEVER
+    /// UNDER IT.
+    ///
+    /// Rolled on the append path, the piece was renamed out from under the sync, which then had to
+    /// refuse and send every writer it covered round again: under concurrent writers, a steady
+    /// share of rolls. Here an append fills the piece (a one-byte threshold) between the barrier
+    /// taking its descriptor and its sync. The barrier must certify, and the piece must still roll,
+    /// after it. Both group barriers. The planted switch `TS_PLANT_ROLL_UNDER_BARRIER` puts the
+    /// roll back on the append path and must turn this red.
+    #[test]
+    fn a_piece_filled_during_a_sync_is_rolled_by_that_barrier_after_it_certifies() {
+        for stream in [false, true] {
+            let _case = ReplacementCase::new();
+            let root = tempfile::tempdir().unwrap();
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.append_with_sync(1, command(1), false).unwrap();
+            let filler = store.clone();
+            BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    set_wal_segment_bytes_for_test(Some(1));
+                    filler.append_with_sync(1, command(2), false).unwrap();
+                }));
+            });
+            let taken = || crate::durability_metrics::snapshot()
+                .get("wal_roll_taken_by_barrier").copied().unwrap_or(0);
+            let before = taken();
+            let zero = std::time::Duration::ZERO;
+            let outcome = if stream {
+                store.stream_try_append(1, 1)
+            } else {
+                store.group_commit_sync_with_policy(1, 1, zero, zero)
+            };
+            set_wal_segment_bytes_for_test(Some(0));
+            // NON-VACUITY: the hook ran, so an append really filled the piece mid-sync.
+            assert!(BEFORE_GROUP_COMMIT_SYNC.with(|slot| slot.borrow().is_none()), "the mid-sync append never ran");
+            if let Err(error) = outcome {
+                panic!("stream={stream}: the barrier was refused: {error}");
+            }
+            assert!(store.group_commit_coordinator(1).state.lock().unwrap().durable_seq >= 1);
+            {
+                let shard_writer = store.shard_writer(1);
+                let mut inner = shard_writer.lock_inner_raw();
+                assert!(inner.barriers_in_flight_by_shard.is_empty(), "stream={stream}: the hold was not released");
+                let (base, _) = cached_wal_base(&mut inner, 1).unwrap();
+                assert!(base > 0, "stream={stream}: the piece the append filled was never rolled");
+            }
+            assert!(taken() > before, "stream={stream}: the roll was not taken by the barrier");
+            assert_eq!(store.flush(1).unwrap().last_sequence, 2);
+            drop(store);
+            assert_eq!(reopened_sequences(&LocalWriteAheadLogStore::new(root.path())), vec![1, 2], "stream={stream}");
+        }
+    }
+
+    /// A CRASH INSIDE THE ROLL A BARRIER WAS LEFT LOSES NEITHER WHAT THE BARRIER CERTIFIED NOR WHAT
+    /// WAS APPENDED DURING ITS SYNC. The roll stops after the full piece is renamed to its sealed
+    /// name and that directory entry synced, before the new piece's header or its directory entry
+    /// exist: what a crash there leaves on disk. Reopened, every record is read back and the log
+    /// takes the next sequence.
+    #[test]
+    fn a_crash_inside_a_roll_left_to_the_barrier_loses_no_record() {
+        for stream in [false, true] {
+            let _case = ReplacementCase::new();
+            let root = tempfile::tempdir().unwrap();
+            {
+                let store = LocalWriteAheadLogStore::new(root.path());
+                store.append_with_sync(1, command(1), false).unwrap();
+                let filler = store.clone();
+                let appended = Arc::new(AtomicBool::new(false));
+                let filled = Arc::clone(&appended);
+                BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        set_wal_segment_bytes_for_test(Some(1));
+                        filler.append_with_sync(1, command(2), false).unwrap();
+                        filled.store(true, AtomicOrdering::SeqCst);
+                    }));
+                });
+                let _armed = crate::fault::arm("wal/roll/after_rename", crate::fault::FaultAction::Stop);
+                let zero = std::time::Duration::ZERO;
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if stream {
+                        store.stream_try_append(1, 1)
+                    } else {
+                        store.group_commit_sync_with_policy(1, 1, zero, zero)
+                    }
+                }));
+                set_wal_segment_bytes_for_test(Some(0));
+                // NON-VACUITY: the append during the sync completed without rolling, and the
+                // barrier then reached the roll it was left and stopped inside it.
+                assert!(appended.load(AtomicOrdering::SeqCst), "stream={stream}: the append rolled under the sync");
+                assert!(outcome.is_err(), "stream={stream}: the barrier never reached the roll it was left");
+                let certified = store.group_commit_coordinator(1).state.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()).durable_seq;
+                assert_eq!(certified, 1, "stream={stream}: the barrier certified before its roll");
+            }
+            let reopened = LocalWriteAheadLogStore::new(root.path());
+            assert_eq!(reopened_sequences(&reopened), vec![1, 2], "stream={stream}");
+            assert_eq!(reopened.append_with_sync(1, command(3), true).unwrap().sequence, 3, "stream={stream}");
+        }
     }
 
     #[cfg(unix)]
