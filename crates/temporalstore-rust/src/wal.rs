@@ -5534,9 +5534,40 @@ fn roll_wal_segment_unless_barrier(
     #[cfg(not(test))]
     let planted = false;
     if !planted && inner.barriers_in_flight_by_shard.contains_key(&shard_id) {
-        return Ok(false);
+        // BOUNDED. Barriers that overlap back to back could keep some hold alive indefinitely, and
+        // the piece would grow without limit, coarsening reclaim's unit and recovery's scan. At
+        // twice the threshold the append rolls anyway. It cannot wait for the holds instead: it
+        // holds the log lock, which a barrier needs to finish. The barrier it overtakes is refused
+        // once and retried, as every roll was before this.
+        if !roll_is_past_cap(inner, shard_id, record_end)? {
+            return Ok(false);
+        }
+        crate::durability_metrics::record_scan("wal_roll_forced_past_cap", 1);
     }
     roll_wal_segment_if_due(inner, shard_id, record_end)
+}
+
+/// How far past the threshold a held piece may grow before an append rolls it regardless.
+const HELD_PIECE_CAP_FACTOR: u64 = 2;
+
+fn roll_is_past_cap(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    record_end: Option<u64>,
+) -> Result<bool, WriteAheadLogError> {
+    #[cfg(test)]
+    if std::env::var_os("TS_PLANT_NO_ROLL_CAP").is_some() {
+        return Ok(false);
+    }
+    let threshold = wal_segment_bytes();
+    let Some(end) = record_end.or_else(|| inner.verified_len_by_shard.get(&shard_id).copied()) else {
+        return Ok(false);
+    };
+    if threshold == 0 {
+        return Ok(false);
+    }
+    let (_, header_len) = cached_wal_base(inner, shard_id)?;
+    Ok(end.saturating_sub(header_len) >= threshold.saturating_mul(HELD_PIECE_CAP_FACTOR))
 }
 
 /// The roll a finishing barrier takes: whatever the appends during its sync left due. Sealing
@@ -16141,6 +16172,54 @@ mod selected_flush_tests {
             drop(store);
             assert_eq!(reopened_sequences(&LocalWriteAheadLogStore::new(root.path())), vec![1, 2], "stream={stream}");
         }
+    }
+
+    /// A PIECE THAT IS NEVER FREE OF A BARRIER STILL ROLLS, AT TWICE THE THRESHOLD.
+    ///
+    /// Leaving the roll to the barrier is only bounded if some barrier eventually finishes with no
+    /// other holding the piece. Here one hold is kept for the whole run, standing for barriers that
+    /// overlap back to back for ever, while records are appended steadily. The piece must still
+    /// roll, and never hold more than twice the threshold plus the record that crossed it. The
+    /// planted switch `TS_PLANT_NO_ROLL_CAP` removes the cap and must turn this red.
+    #[test]
+    fn a_piece_held_by_overlapping_barriers_still_rolls_at_twice_the_threshold() {
+        const THRESHOLD: u64 = 4 * 1024;
+        // Far more than one record of `command`, so the bound is not loose by more than a record.
+        const ONE_RECORD_SLACK: u64 = 512;
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(1), false).unwrap();
+        set_wal_segment_bytes_for_test(Some(THRESHOLD));
+        let writer = store.shard_writer(1);
+        let hold = {
+            let mut inner = writer.lock_inner_raw();
+            BarrierHold::take(&mut inner, &writer, 1)
+        };
+        let mut largest = 0u64;
+        let mut bases = std::collections::BTreeSet::new();
+        for n in 2..=400u64 {
+            store.append_with_sync(1, command((n % 250) as u8), false).unwrap();
+            let mut inner = writer.lock_inner_raw();
+            assert!(inner.barriers_in_flight_by_shard.contains_key(&1), "the hold was lost");
+            let (base, header_len) = cached_wal_base(&mut inner, 1).unwrap();
+            largest = largest.max(inner.verified_len_by_shard[&1].saturating_sub(header_len));
+            bases.insert(base);
+        }
+        drop(hold);
+        set_wal_segment_bytes_for_test(Some(0));
+        println!("largest held piece {largest} bytes, threshold {THRESHOLD}, pieces {}", bases.len());
+        // NON-VACUITY: the run wrote many thresholds' worth, so an uncapped piece ends far past the cap.
+        assert!(bases.len() >= 3, "the held piece rolled {} time(s); largest {largest} bytes", bases.len() - 1);
+        assert!(
+            largest < HELD_PIECE_CAP_FACTOR * THRESHOLD + ONE_RECORD_SLACK,
+            "a held piece grew to {largest} bytes against a cap of {}",
+            HELD_PIECE_CAP_FACTOR * THRESHOLD,
+        );
+        assert_eq!(store.flush(1).unwrap().last_sequence, 400);
+        drop(writer);
+        drop(store);
+        assert_eq!(reopened_sequences(&LocalWriteAheadLogStore::new(root.path())), (1..=400).collect::<Vec<_>>());
     }
 
     /// A CRASH INSIDE THE ROLL A BARRIER WAS LEFT LOSES NEITHER WHAT THE BARRIER CERTIFIED NOR WHAT
