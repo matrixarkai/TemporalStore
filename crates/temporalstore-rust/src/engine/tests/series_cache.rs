@@ -106,7 +106,7 @@ fn cached_series_refuse_truncation_missing_payload_and_duplicate_fields() {
 #[test]
 fn cached_series_hits_reuse_the_existing_memory_entry_and_bad_entries_refill() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = MultiLayerCache::new(1024 * 1024, dir.path());
+    let cache = crate::engine::EngineCache::shared(MultiLayerCache::new(1024 * 1024, dir.path()));
     let key = CacheKey::string(1, "series-cache-test");
     let expected = CommandResponse::FeaturePoints { points: vec![point(7, vec![0xff; 48])] };
     cache.put_memory_only(key.clone(), encode_cached_response(&expected).unwrap());

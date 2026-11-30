@@ -136,6 +136,14 @@ impl EngineCache {
         self.stripe(key).invalidate(key)
     }
 
+    pub fn remove(&self, key: &CacheKey) -> Result<(), CacheError> {
+        self.stripe(key).remove(key)
+    }
+
+    pub fn acquire(&self, key: &CacheKey) -> Result<Option<matrixcache::CachePinnedHandle>, CacheError> {
+        self.stripe(key).acquire(key)
+    }
+
     pub fn invalidate_memory_only(&self, key: &CacheKey) {
         self.stripe(key).invalidate_memory_only(key)
     }

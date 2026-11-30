@@ -309,7 +309,7 @@ use crate::types::{
 use crate::wal::{LocalWriteAheadLogStore, WriteAheadLogRecord};
 use context::{context_index_ref_identity, validate_context_index_lookup};
 use matrixcache::{
-    CacheEntryInfo, CacheGcReport, CacheKey, PageCacheKeyPrefix,
+    CacheEntryInfo, CacheGcReport, CacheKey, MultiLayerCache, PageCacheKeyPrefix,
 };
 // FOR THE SLOT'S SERIES SURFACE: `ObjectSlot` implements these, and the names it keeps
 // (`len`, `get`, `is_empty`) already matched the call sites -- only the trait was out of

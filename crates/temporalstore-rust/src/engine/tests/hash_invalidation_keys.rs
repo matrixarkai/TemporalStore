@@ -133,7 +133,7 @@ fn maintenance_record_lookup_preserves_mixed_models_and_unrelated_blocks() {
 #[test]
 fn scratch_invalidation_keeps_record_shard_namespace_and_field_boundaries() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = MultiLayerCache::new(1024 * 1024, dir.path());
+    let cache = crate::engine::EngineCache::shared(MultiLayerCache::new(1024 * 1024, dir.path()));
     let long = "long-field-".repeat(128);
     let unicode = "\u{96ea}\u{2603}";
     let fields = ["", "a", long.as_str(), unicode, "untouched"];
@@ -164,7 +164,7 @@ fn scratch_invalidation_keeps_record_shard_namespace_and_field_boundaries() {
 #[test]
 fn scratch_key_preserves_owned_copies_after_selector_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = MultiLayerCache::new(1024 * 1024, dir.path());
+    let cache = crate::engine::EngineCache::shared(MultiLayerCache::new(1024 * 1024, dir.path()));
     let mut invalidator = HashFieldCacheInvalidator::new(&cache, 1, "row");
     invalidator.invalidate("first");
     let held = invalidator.key.clone();
@@ -218,7 +218,7 @@ fn packed_and_scalar_updates_preserve_cached_siblings() {
 #[cfg(feature = "alloc-probe")]
 fn scratch_invalidation_allocations_do_not_scale_with_field_count() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = MultiLayerCache::new(1024 * 1024, dir.path());
+    let cache = crate::engine::EngineCache::shared(MultiLayerCache::new(1024 * 1024, dir.path()));
     let keys: Vec<_> = (0..256).map(|index| format!("row-{index:06}-feature-serving-identifier")).collect();
     for field_count in [1usize, 3, 21, 65] {
         let fields: Vec<_> = (0..field_count).map(|index| format!("stats:feature-{index:03}")).collect();
