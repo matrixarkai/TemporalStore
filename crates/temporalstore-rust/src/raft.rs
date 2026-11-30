@@ -1427,6 +1427,9 @@ pub struct RaftWalSegmentReport {
 
 #[derive(Debug, Clone, Default)]
 struct NodeWalCursor {
+    // Tickets may coalesce only while they name the same active file incarnation.
+    active_flush_gate: Arc<crate::flush_gate::FlushGate>,
+    active_unsynced_gate: Arc<crate::flush_gate::FlushGate>,
     /// Snapshot boundary of the last marker this node persisted, so an incremental record can
     /// omit an unchanged marker the way it omits already-persisted entries.
     persisted_marker_index: Option<u64>,
@@ -1484,16 +1487,16 @@ pub(crate) fn randomized_election_timeout_ticks(node_id: RaftNodeId) -> u64 {
     RAFT_ELECTION_TIMEOUT_BASE_TICKS + (hasher.finish() % RAFT_ELECTION_TIMEOUT_SPREAD_TICKS)
 }
 
+#[derive(Debug, Default)]
+struct NodeWalOwner {
+    cursor: Option<NodeWalCursor>,
+    incarnation: Arc<()>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalRaftWal {
     root: PathBuf,
-    cursors: Arc<Mutex<BTreeMap<(ShardId, RaftNodeId), NodeWalCursor>>>,
-    /// One barrier gate per node log, so writers that arrive while an fsync is in flight ride it
-    /// instead of queueing to take an identical one. Shared by `clone`, like the cursors: two
-    /// handles to the same file must share a gate or each would take its own barrier again.
-    flush_gates: Arc<crate::flush_gate::FlushRegistry>,
-    /// Unsynced completions must not satisfy a writer waiting for a real fsync.
-    unsynced_gates: Arc<crate::flush_gate::FlushRegistry>,
+    cursors: Arc<Mutex<BTreeMap<(ShardId, RaftNodeId), Arc<Mutex<NodeWalOwner>>>>>,
 }
 
 
