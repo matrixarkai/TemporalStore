@@ -10756,8 +10756,21 @@ fn read_block_frame_shared_after_cache_miss(
     let bytes: std::sync::Arc<[u8]> =
         read_block_frame_from_storage(block_store, shard_id, address, identity)?.into();
     // Cache promotion and the reader retain the same frame allocation.
-    let _ = cache.put_shared(cache_key, std::sync::Arc::clone(&bytes));
+    if refills_engine_cache(address) {
+        let _ = cache.put_shared(cache_key, std::sync::Arc::clone(&bytes));
+    }
     Some(bytes)
+}
+
+/// Whether a block read back from storage goes back into the engine cache.
+///
+/// ONLY A BLOCK CARRIED IN THE LOG. The engine cache holds resident values, and a value carried in
+/// the log is one whose resident copy was evicted: putting it back is the resident tier refilling.
+/// A block in a slab is a page, and pages are cached by the page cache inside the read
+/// (`BlockStore::read_page`), keyed by store and position -- never here, where nothing would
+/// name the store and the read would have to be invalidated by hand.
+fn refills_engine_cache(address: &ElementEntry) -> bool {
+    crate::wal_record::is_wal_resident(address.block_slab_id())
 }
 
 /// Read a frame from durable storage after its cache key has already missed.
@@ -10773,7 +10786,9 @@ fn read_block_frame_bytes_after_cache_miss(
     cache_key: CacheKey,
 ) -> Option<Vec<u8>> {
     let bytes = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
-    let _ = cache.put(cache_key, bytes.clone());
+    if refills_engine_cache(address) {
+        let _ = cache.put(cache_key, bytes.clone());
+    }
     Some(bytes)
 }
 
@@ -10800,7 +10815,9 @@ fn read_block_frame_from_storage(
             return Some(bytes);
         }
     }
-    let store_error = match block_store.read(address) {
+    // THE PAGE CACHE IS CONSULTED HERE AND NOWHERE ELSE: this is the client read of a slab block,
+    // and `read_page` looks in the process's page cache before the slab and fills it after.
+    let store_error = match block_store.read_page(shard_id, address) {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
     };

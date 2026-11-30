@@ -750,6 +750,32 @@ jobs:
           [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
 
+      - name: cargo test (the page cache holds only blocks reads fetched, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/page-cache
+          # Pinned by exact name: a filter that matches nothing exits 0, so each run must report
+          # exactly one test, and it must pass.
+          for t in \
+            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::a_block_read_from_a_slab_is_served_from_the_page_cache_the_next_time \
+            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::a_rewritten_value_is_never_served_from_the_page_cache_entry_of_the_old_one \
+            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::two_stores_serving_one_shard_share_the_page_cache_without_seeing_each_others_blocks \
+            engine::tests::the_page_cache_holds_only_blocks_reads_fetched::a_reload_fills_nothing_and_without_a_page_cache_every_read_goes_to_the_slab \
+            block_store::page_cache::tests::the_page_cache_is_off_by_default_with_one_gib_of_memory_and_ten_of_disk \
+            block_store::page_cache::tests::every_page_cache_tier_evicts_by_segmented_lru \
+            block_store::page_cache::tests::the_page_cache_directory_is_emptied_at_open_and_at_close \
+            block_store::page_cache::tests::a_page_key_names_the_store_the_shard_and_the_position \
+            block_store::read::read_entry_point_counting::every_read_entry_point_charges_one_read
+          do
+            log="/tmp/page-cache/${t##*::}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ] || { echo "::error::$t: expected exactly 1 test"; exit 1; }
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ] || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (collection leaves the heap trim to the trimmer thread, hard gate)
         timeout-minutes: 30
         run: |
