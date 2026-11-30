@@ -326,6 +326,59 @@ fn operational_dump_keeps_follower_and_snapshot_index_gc_fences() {
     }
 }
 
+/// The removable share the collection is triggered on is a share of the log's BYTES. The fixture
+/// leaves a dumped prefix below the floor and a tail of writes above it, whose records differ in
+/// size, so a share counted in records and one weighed in bytes come apart; the report must carry
+/// the byte share, exactly, and decide the trigger from it.
+#[test]
+fn the_index_gate_weighs_the_removable_share_in_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    seed(&engine, 64);
+    let request = StorageLifecycleRequest {
+        shard_id: 1,
+        min_undumped_wal_records: 1,
+        ..Default::default()
+    };
+    let operational = engine.apply_storage_lifecycle_with_report_details(request.clone(), false);
+    assert!(operational.dump_manifest.is_some(), "the fixture's dump must land");
+    for i in 0..8 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("tail-{i}"), value: vec![7; 4096] },
+        });
+        assert!(response.status.ok);
+    }
+    let plan = engine.storage_lifecycle_plan(request);
+    let wal_plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+    for trigger in [0u64, 5_000, 10_000] {
+        let cycle = StorageManagerCycleRequest {
+            shard_id: 1,
+            enable_index_gc: true,
+            dry_run: true,
+            index_gc_index_log_bytes_threshold: 0,
+            index_gc_usage_ratio_trigger_basis_points: trigger,
+            ..Default::default()
+        };
+        let gc = engine.storage_index_gc_report(&plan, &wal_plan, Some(&operational), &cycle);
+        let by_bytes = gc.removable_bytes_before * 10_000 / gc.bytes_before.max(1);
+        let by_records = gc.removable_records_before_budget as u64 * 10_000 / gc.records_before.max(1) as u64;
+        // CONTROL: the two weighings differ on this fixture, so the equality below can only be
+        // met by the byte share.
+        assert!(
+            gc.removable_bytes_before > 0 && gc.removable_bytes_before < gc.bytes_before,
+            "the fixture must leave part of the log removable: {gc:?}"
+        );
+        assert_ne!(by_bytes, by_records, "the fixture's record and byte shares coincide: {gc:?}");
+        assert_eq!(gc.usage_ratio_basis_points, by_bytes, "the share is not weighed in bytes: {gc:?}");
+        assert_eq!(
+            gc.usage_ratio_triggered,
+            trigger == 0 || by_bytes >= trigger,
+            "the trigger at {trigger} bp was not decided from the byte share: {gc:?}"
+        );
+    }
+}
+
 #[test]
 fn periodic_index_collection_does_not_build_unused_block_summaries() {
     for (count, dumped) in [(32, false), (512, false), (32, true), (512, true)] {
