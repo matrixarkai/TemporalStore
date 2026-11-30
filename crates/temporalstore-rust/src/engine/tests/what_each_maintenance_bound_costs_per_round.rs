@@ -757,7 +757,8 @@ fn an_idle_round_skips_the_whole_shard_survey_and_what_it_still_walks() {
     // DENOMINATOR FIRST: something on this store must still survey, or "a round does not" is a
     // claim about a counter that never moves. A round ranks its dump from the dirty claims and
     // takes no listing, busy or idle; the detailed plan that reports bucket summaries still lists.
-    let busy = engine.run_storage_manager_cycle(round(true));
+    // Measured BEFORE the busy round: that round dumps, and a detailed plan on a shard with nothing
+    // dirty lists nothing either, so afterwards the control would say nothing.
     let listings = || crate::engine::bucket_summary_snapshot::WHOLE_SHARD_SUMMARY_CAPTURES.with(|count| count.get());
     let before = listings();
     let _detailed = engine.storage_lifecycle_plan(crate::engine::reports::StorageLifecycleRequest {
@@ -766,6 +767,7 @@ fn an_idle_round_skips_the_whole_shard_survey_and_what_it_still_walks() {
     });
     assert!(listings() > before,
         "DENOMINATOR: the detailed plan took no listing on a freshly seeded store, so a zero below measures nothing");
+    let busy = engine.run_storage_manager_cycle(round(true));
     assert!(
         !busy.pressure_signals.live_block_summaries_measured,
         "a busy round surveyed the live block set; its dump is ranked from the dirty claims");
