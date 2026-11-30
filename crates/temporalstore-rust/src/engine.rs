@@ -336,6 +336,11 @@ pub struct TemporalEngine {
     /// the one path that adds to it. While it is 0 and the process default is unlimited, a command
     /// has nothing to charge and does not touch the table's lock (`charge_quota`).
     quota_limited_shards: Arc<std::sync::atomic::AtomicUsize>,
+    /// `TS_SYNC_VALUE_ONCE` as it stood when this engine was built, read by every write. Not a
+    /// process-wide cache: tests set the variable at run time before building an engine, and an
+    /// engine sees the value it was built under. Test builds still read it live per write
+    /// (`sync_value_once_on`), so a test that flips it for its own thread keeps seeing the flip.
+    sync_value_once_at_build: bool,
     /// Whether a synchronous write takes its durable WAL barrier OUTSIDE the `shards` write lock.
     ///
     /// True everywhere but a test measuring what the other side of the lock costs.
@@ -1196,7 +1201,7 @@ impl TemporalEngine {
             && !bulk_ingest_mode()
             && !replaying_wal()
             && (!raft_applying() || raft_insert_uses_wal_placement())
-            && sync_value_once_enabled();
+            && self.sync_value_once_on();
         let defer_storage = config.async_storage || value_once;
         let table_admission_enabled = (if write_command {
             config.table_write_qps
@@ -7762,7 +7767,9 @@ fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
 /// (WAL-only fsync) + base-only recovery is the DEFAULT. This exists solely so an operator can
 /// revert the default in the field without a rebuild; steady state runs single-barrier.
 pub(crate) fn wal_legacy_recovery() -> bool {
-    env_flag_on("TS_WAL_LEGACY_RECOVERY")
+    // Asked several times on every write; read once per process (`startup_value`).
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&LEGACY, || env_flag_on("TS_WAL_LEGACY_RECOVERY"))
 }
 
 /// On the write/ack path only the WAL takes a synchronous durability barrier; the served-index
@@ -7822,6 +7829,23 @@ pub(super) fn wal_single_barrier() -> bool {
 ///
 /// Only under the single-barrier recovery default: the legacy delta-fold recovery trusts the
 /// index log, and a value-once write records no per-write index delta.
+impl TemporalEngine {
+    /// Whether a synchronous string write keeps its value in its WAL record alone, for THIS engine:
+    /// read once, when it was built, instead of through the process-wide environment lock on every
+    /// write. See [`sync_value_once_enabled`].
+    fn sync_value_once_on(&self) -> bool {
+        #[cfg(test)]
+        {
+            let _ = self.sync_value_once_at_build;
+            sync_value_once_enabled()
+        }
+        #[cfg(not(test))]
+        {
+            self.sync_value_once_at_build
+        }
+    }
+}
+
 pub(super) fn sync_value_once_enabled() -> bool {
     #[cfg(test)]
     let default_on = VALUE_ONCE_IN_TEST.with(std::cell::Cell::get);

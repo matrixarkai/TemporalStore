@@ -619,6 +619,7 @@ impl TemporalEngine {
             maintenance_mirror: Arc::default(),
             quotas: Arc::new(RwLock::new(crate::engine::quota::QuotaTable::default())),
             quota_limited_shards: Arc::default(),
+            sync_value_once_at_build: super::sync_value_once_enabled(),
             compaction_rounds: Arc::default(),
             compaction_passes: Arc::default(),
             slab_confirm_passes: Arc::default(),

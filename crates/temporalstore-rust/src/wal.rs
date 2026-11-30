@@ -1724,18 +1724,22 @@ fn wal_group_write_enabled() -> bool {
     if let Some(forced) = GROUP_WRITE_OVERRIDE.with(|value| value.get()) {
         return forced;
     }
-    crate::engine::env_flag_default_on("TS_WAL_GROUP_WRITE")
+    static GROUP_WRITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&GROUP_WRITE, || crate::engine::env_flag_default_on("TS_WAL_GROUP_WRITE"))
 }
 
 /// TS_WAL_GROUP_FLUSH_BYTES: buffered bytes at which an appender writes the batch itself instead
 /// of leaving it for the next commit. 512 KiB, the size at which a full batch is
 /// written without waiting for the timer.
 fn wal_group_flush_bytes() -> usize {
-    std::env::var("TS_WAL_GROUP_FLUSH_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|bytes: &usize| *bytes > 0)
-        .unwrap_or(512 * 1024)
+    static FLUSH_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&FLUSH_BYTES, || {
+        std::env::var("TS_WAL_GROUP_FLUSH_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|bytes: &usize| *bytes > 0)
+            .unwrap_or(512 * 1024)
+    })
 }
 
 /// TS_WAL_GROUP_LOOP_INTERVAL_MS (default 2): the loop flusher's tick.
@@ -5201,10 +5205,13 @@ fn wal_segment_bytes() -> u64 {
     if let Some(threshold) = SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
     }
-    std::env::var("TS_WAL_SEGMENT_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_WAL_SEGMENT_BYTES)
+    static SEGMENT_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&SEGMENT_BYTES, || {
+        std::env::var("TS_WAL_SEGMENT_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(DEFAULT_WAL_SEGMENT_BYTES)
+    })
 }
 
 /// Rolling threshold when nothing sets one. See [`wal_segment_bytes`] for how it was chosen.
