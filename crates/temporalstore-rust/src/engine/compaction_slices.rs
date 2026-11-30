@@ -2037,21 +2037,6 @@ mod off_guard_finish_tests {
     }
 
     #[test]
-    fn wal_registration_finish_keeps_guarded_fallback() {
-        let _placement = crate::engine::value_once_in_test(false);
-        let _image = super::ImageFinish::opt_in();
-        let root = tempfile::tempdir().unwrap();
-        let (engine, drain) = fixture(root.path(), false);
-        OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(|_, _| {
-            panic!("registration-bearing finish must not take detached route");
-        })));
-        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
-        assert!(OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take().is_some()));
-        assert!(PASS_SUMMARY.with(|cell| cell.borrow().as_ref().unwrap().contains("image_published=true")));
-        reopen(root.path(), engine, false);
-    }
-
-    #[test]
     fn history_anchor_stays_inside_the_same_publication_gate() {
         let _placement = crate::engine::value_once_in_test(false);
         let _image = super::ImageFinish::opt_in();

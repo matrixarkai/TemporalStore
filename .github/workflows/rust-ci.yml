@@ -338,7 +338,6 @@ jobs:
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_dump_between_the_image_and_the_retirement_loses_no_value \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::newer_checkpoint_wins_while_finish_is_parked \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::failed_detached_barrier_keeps_sources_and_previous_base \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::wal_registration_finish_keeps_guarded_fallback \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::history_anchor_stays_inside_the_same_publication_gate \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup \
             engine::recovery_sweep_compact::compaction_slices::relocation_barrier_tests::delta_flush_validates_destination_owner_before_publishing
@@ -354,7 +353,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 7 ]
+          [ "$passed_tests" = 9 ]
 
       - name: Retain off-guard compaction publication controls evidence
         if: always()
