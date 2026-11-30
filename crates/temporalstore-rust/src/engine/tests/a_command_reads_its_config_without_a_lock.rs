@@ -56,3 +56,32 @@ fn a_command_completes_while_the_config_writer_is_held() {
     assert!(set.ok, "{set:?}");
     assert_eq!(engine.get_config(SHARD).config.feature_max_size, 33, "the new config was not published");
 }
+
+/// The same for the shard's serving facts (recovering, read-only, routing range): every command
+/// reads them, and a load, a reload or a recovery transition writes them.
+#[test]
+fn a_command_completes_while_the_shard_info_writer_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path());
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = engine.infos.hold_writer_for_test();
+    let worker = engine.clone();
+    let handle = std::thread::spawn(move || {
+        let wrote = worker.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet { key: "info-held".into(), value: vec![6u8; 24] },
+        });
+        let read = worker.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: "info-held".into() },
+        });
+        let _ = done_tx.send((wrote.status.ok, read.response));
+    });
+    let finished = done_rx.recv_timeout(Duration::from_secs(10));
+    drop(writer);
+    handle.join().expect("the command thread panicked");
+    let (wrote, read) = finished.expect("a command waited for the shard info writer");
+    assert!(wrote, "the write failed");
+    assert_eq!(read, CommandResponse::Bytes { value: Some(vec![6u8; 24]) });
+    assert!(engine.get_info(SHARD).info.is_some_and(|info| info.loaded), "the shard's info was lost");
+}

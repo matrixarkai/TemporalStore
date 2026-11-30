@@ -83,7 +83,7 @@ mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
-mod config_table;
+mod shard_table;
 #[path = "engine/wal_application.rs"]
 mod wal_application;
 #[path = "engine/maintenance_log.rs"]
@@ -325,8 +325,8 @@ pub struct TemporalEngine {
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.
     index_scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
-    configs: Arc<config_table::ConfigTable>,
-    infos: Arc<RwLock<HashMap<ShardId, ShardInfo>>>,
+    configs: Arc<shard_table::ShardTable<Arc<Config>>>,
+    infos: Arc<shard_table::ShardTable<ShardInfo>>,
     admissions: Arc<RwLock<HashMap<AdmissionScope, AdmissionState>>>,
     context_embedding_indexes: Arc<RwLock<crate::llm_context::EmbeddingIndexRegistry>>,
     /// Per-shard read and write rate limits. Empty and inert unless something sets a limit, or the
@@ -1069,7 +1069,7 @@ impl TemporalEngine {
     ///
     /// One shared config lock and a map get, on the path that exists to avoid the engine write lock.
     fn read_admission_limited(&self, shard_id: ShardId) -> bool {
-        self.configs.read(shard_id, |config| {
+        self.configs.with(shard_id, |config| {
             config.is_some_and(|config| !admission_limits(shard_id, false, config, Some("-")).is_empty())
         })
     }
@@ -2016,7 +2016,7 @@ impl TemporalEngine {
     /// The read bound a feature range takes when the request names no count: the shard's configured
     /// series bound, as the ordinary path reads it.
     fn feature_read_bound(&self, shard_id: ShardId) -> usize {
-        self.configs.read(shard_id, |config| {
+        self.configs.with(shard_id, |config| {
             config.map(|config| config.feature_max_size).unwrap_or_else(|| Config::default().feature_max_size)
         })
     }
@@ -2032,7 +2032,7 @@ impl TemporalEngine {
     /// Whether the shard has the counter rollup on: its windowed sum is the ordinary arm's, so the
     /// fast path leaves those reads to it.
     fn control_rollup_on(&self, shard_id: ShardId) -> bool {
-        self.configs.read(shard_id, |config| config.is_some_and(|config| config.control_rollup_enabled()))
+        self.configs.with(shard_id, |config| config.is_some_and(|config| config.control_rollup_enabled()))
     }
 
     fn execute_read_only_fast_path(&self, request: &ExecuteRequest) -> Option<ExecuteResponse> {
