@@ -4606,11 +4606,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             .index_log_store()
             .gate_summary(1, wal_plan.retain_from_index_log_sequence);
         let cycle = StorageManagerCycleRequest::default();
-        let usage_bp = if gate.records == 0 {
-            0
-        } else {
-            (gate.removable_records as u64).saturating_mul(10_000) / gate.records as u64
-        };
+        let usage_bp = crate::engine::removable_share_basis_points(gate.removable_bytes, gate.bytes);
         panic!(
             "the periodic loop must reclaim index-log records within {MAX_ROUNDS} rounds: {before} before, \
              {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\

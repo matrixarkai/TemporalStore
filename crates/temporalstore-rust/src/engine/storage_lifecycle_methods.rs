@@ -269,6 +269,16 @@ fn periodic_index_gc_bytes_threshold() -> u64 {
     crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD
 }
 
+/// The share of an index log's `bytes` that are `removable`, in basis points, rounded down. An
+/// empty log has no removable share. `removable` never exceeds `bytes` for a real log; it is
+/// clamped so a stale summary cannot report more than the whole.
+pub(crate) fn removable_share_basis_points(removable: u64, bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    ((removable.min(bytes) as u128 * 10_000) / bytes as u128) as u64
+}
+
 /// Run `work` with the periodic collection's byte threshold set to `bytes`, on this thread.
 #[cfg(test)]
 pub(crate) fn with_periodic_index_gc_bytes_threshold_for_test<T>(bytes: u64, work: impl FnOnce() -> T) -> T {
@@ -2653,11 +2663,13 @@ impl TemporalEngine {
         let bytes_before = gate.bytes;
         let removable_bytes_before = gate.removable_bytes;
         let removable_records_before_budget = gate.removable_records;
-        let usage_ratio_basis_points = if records_before == 0 {
-            0
-        } else {
-            (removable_records_before_budget as u64).saturating_mul(10_000) / records_before as u64
-        };
+        // The removable share is weighed in BYTES: the part of the log's length that sits below
+        // the floor, over the whole length. Records differ in size -- a dump's catalog record is
+        // not a write's -- so a share counted in records can call a log mostly garbage while most
+        // of its bytes are still live, or the reverse. The collection exists to give back bytes,
+        // so the share it is triggered on is a share of bytes, the same quantity the byte
+        // threshold beside it measures.
+        let usage_ratio_basis_points = removable_share_basis_points(removable_bytes_before, bytes_before);
         let threshold_triggered = request.index_gc_index_log_bytes_threshold == 0
             || removable_bytes_before >= request.index_gc_index_log_bytes_threshold;
         let usage_ratio_triggered = request.index_gc_usage_ratio_trigger_basis_points == 0
