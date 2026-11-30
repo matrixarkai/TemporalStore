@@ -2639,20 +2639,22 @@ fn record_pressure_phases(
             stats.storage_manager_expire_runs += 1;
             stats.expired_records_removed += removed as u64;
         }
-        // THE SLAB TALLY THE SLAB-COLLECTION AND COMPACTION GATES READ is republished at most once a second.
-        // Publishing takes every shard's read guard and walks each shard's per-slab tally; the
-        // gates read the published figures between publishes and take no shard guard. Without it a
-        // gate that read a stale tally as closed would never see it open.
+        // THE SLAB TALLY THE SLAB-COLLECTION AND COMPACTION GATES READ is checked at most once a
+        // second. When every loaded shard forwards its tally to the store's kept table, the gates
+        // already read current figures and this takes no shard guard; only a shard whose tally is
+        // not derived yet makes it fall back to the all-shard publish, which takes every shard's
+        // read guard. Without the fallback a gate that read a stale tally as closed would never see
+        // it open. A publish is counted only when the walk actually ran.
         let tally_due = state
             .last_slab_tally_publish
             .is_none_or(|at| at.elapsed() >= SLAB_TALLY_PUBLISH_INTERVAL);
         if tally_due && (options.enable_block_gc || options.enable_block_compaction) {
             let started = std::time::Instant::now();
-            self.inner.engine.publish_block_slab_live_bytes();
+            let kept_table_used = self.inner.engine.refresh_block_slab_live_bytes();
             let took_us = started.elapsed().as_micros() as u64;
             state.last_slab_tally_publish = Some(std::time::Instant::now());
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-            stats.storage_manager_slab_tally_publishes += 1;
+            stats.storage_manager_slab_tally_publishes += u64::from(!kept_table_used);
             stats.storage_manager_slab_tally_publish_us_total =
                 stats.storage_manager_slab_tally_publish_us_total.saturating_add(took_us);
             stats.storage_manager_slab_tally_publish_us_max =

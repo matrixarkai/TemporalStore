@@ -14,6 +14,19 @@ pub fn slab_live_publish_fallbacks() -> u64 {
     SLAB_LIVE_PUBLISH_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of the all-shard publish on this thread, so a test can tell the walk from a read of
+    /// the kept table.
+    static ALL_SHARD_PUBLISH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has run the all-shard publish.
+#[cfg(test)]
+pub(crate) fn all_shard_publish_calls() -> u64 {
+    ALL_SHARD_PUBLISH_CALLS.with(std::cell::Cell::get)
+}
+
 fn visit_compaction_objects<V>(
     objects: &mut std::collections::BTreeMap<crate::engine::state::ModelKey, V>,
     selected: Option<&std::collections::HashSet<crate::engine::state::ModelKey>>,
@@ -1280,6 +1293,8 @@ impl TemporalEngine {
     /// The maintenance paths call [`Self::refresh_block_slab_live_bytes`] instead, which skips
     /// this walk whenever the store's kept per-slab table is complete.
     pub fn publish_block_slab_live_bytes(&self) -> usize {
+        #[cfg(test)]
+        ALL_SHARD_PUBLISH_CALLS.with(|calls| calls.set(calls.get() + 1));
         let published = self.shards.with_all_states(|shards| {
             if shards.is_empty() {
                 return Err(0);

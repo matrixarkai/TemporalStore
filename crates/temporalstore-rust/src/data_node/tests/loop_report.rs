@@ -2299,6 +2299,44 @@ fn a_counter_gated_eviction_run_stays_within_its_count_limit() {
     );
 }
 
+/// THE TICK'S TALLY CHECK READS THE KEPT TABLE AND WALKS NO SHARD once every loaded shard forwards
+/// its tally. The check is forced due on every tick here; with the kept table ready it must neither
+/// run the all-shard publish (which takes every shard's read guard) nor count one. Planted fault:
+/// calling the all-shard publish from the tick again turns the call count red.
+#[test]
+fn a_ready_kept_table_makes_the_tick_tally_check_walk_no_shard() {
+    use crate::data_node::round_budget::ShardRoundState;
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 2_000);
+    assert!(
+        runtime.engine().block_store().slab_live_stats().is_ready(),
+        "CONTROL: the kept table must be ready, or the fallback walk is the right answer",
+    );
+    let options = StorageManagerOptions::default();
+    assert!(
+        options.enable_block_gc || options.enable_block_compaction,
+        "CONTROL: with both collectors off the tally check never runs",
+    );
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let before = runtime.stats().storage_manager_slab_tally_publishes;
+    let calls_before = crate::engine::all_shard_publish_calls();
+    for _ in 0..20 {
+        state.last_slab_tally_publish = None;
+        runtime.run_storage_manager_tick(1, &options, &mut state, period);
+    }
+    assert_eq!(
+        crate::engine::all_shard_publish_calls() - calls_before,
+        0,
+        "the tick ran the all-shard publish with the kept table ready",
+    );
+    assert_eq!(
+        runtime.stats().storage_manager_slab_tally_publishes - before,
+        0,
+        "the tick counted a publish with the kept table ready",
+    );
+}
+
 /// What an idle tick costs, and what one republish of the slab tally costs, at `TICK_KEYS` keys
 /// (default 300,000). Prints, asserts nothing. `--ignored --nocapture --test-threads=1`; run it
 /// under `strace -c -f` to count the syscalls an idle tick makes.
