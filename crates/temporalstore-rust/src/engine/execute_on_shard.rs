@@ -591,6 +591,17 @@ static SET_LISTING_FROM_MAP: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// test needs this to tell which one produced it.
 static SET_POINT_FROM_MAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Declined set folds answered EMPTY because the member map holds no member for the key, although
+/// the index names blocks for it. Never reset by the test helpers: it is a production signal (see
+/// the decline arm of `SetMembers`).
+static SET_LISTING_DECLINED_WITHOUT_MAP_ROW: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Declined set folds that answered empty with no member in the map, since the process started.
+pub(crate) fn set_listings_declined_without_map_row() -> u64 {
+    SET_LISTING_DECLINED_WITHOUT_MAP_ROW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Point answers (`SetCard`, `SetIsMember`) read from the member map so far.
 pub fn set_point_answers_from_map() -> u64 {
     SET_POINT_FROM_MAP.load(std::sync::atomic::Ordering::Relaxed)
@@ -3786,14 +3797,23 @@ pub(crate) fn execute_on_shard(
                 // was already shown to survive a reload in it -- so the answer comes from
                 // there and the decline is counted rather than hidden.
                 GATED_LISTING_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                CommandResponse::Members {
-                    members: shard
-                        .bucket_index
-                        .sets
-                        .get(&key)
-                        .map(|members| members.iter().map(|(member, _)| member.clone()).collect())
-                        .unwrap_or_default(),
+                let members: Vec<Vec<u8>> = shard
+                    .bucket_index
+                    .sets
+                    .get(&key)
+                    .map(|members| members.iter().map(|(member, _)| member.clone()).collect())
+                    .unwrap_or_default();
+                // THE ONE DECLINE THAT ANSWERS EMPTY WITHOUT THE MAP SAYING SO. A decline means the
+                // index named blocks for this key (an object with none folds complete and returned
+                // above) and one of them could not be read or decoded; the map holds no member for
+                // it. Either every block is a tombstone, or the map lost a live member and the
+                // client is told the set is empty. Counted in production so a deployment shows
+                // whether it ever happens.
+                if members.is_empty() {
+                    SET_LISTING_DECLINED_WITHOUT_MAP_ROW
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                CommandResponse::Members { members }
             })
         }
         Command::SetCard { key } => {

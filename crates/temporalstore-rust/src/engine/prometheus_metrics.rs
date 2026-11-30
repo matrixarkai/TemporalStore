@@ -967,6 +967,12 @@ impl TemporalEngine {
                 1,
             );
         }
+        out.push_str("# HELP temporalstore_set_listing_declined_without_map_row_total Set listings whose block fold could not complete and whose member map held no member for the key, answered empty. Nonzero outside tests means a listing may have hidden live members.\n");
+        out.push_str("# TYPE temporalstore_set_listing_declined_without_map_row_total counter\n");
+        out.push_str(&format!(
+            "temporalstore_set_listing_declined_without_map_row_total {}\n",
+            super::execute_on_shard::set_listings_declined_without_map_row()
+        ));
         out
     }
 }
