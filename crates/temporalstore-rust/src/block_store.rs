@@ -22,7 +22,7 @@ mod owned_writer;
 pub(crate) use owned_writer::take_owned_slab_writes_for_test;
 pub(crate) use owned_writer::take_append_split_ns;
 mod slab_record;
-use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting};
+use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting, OwnerIndex};
 mod catalog_publication;
 mod slab_operations;
 mod durable_namespace;
@@ -1992,6 +1992,9 @@ struct ReadView {
     slab_live: Arc<SlabLiveStats>,
     /// The process's block cache, when one is on: attached once, after the store opens.
     block_cache: std::sync::OnceLock<Arc<block_cache::BlockCache>>,
+    /// The catalog's owner index, so a reader holding only a slab id can name the slab's shard
+    /// without the catalog lock.
+    owners: Arc<OwnerIndex>,
 }
 
 #[derive(Debug, Default)]
@@ -2532,6 +2535,7 @@ impl BlockStore {
             counters: slab_backend::ReadCounters::default(),
             slab_live: Arc::new(SlabLiveStats::default()),
             block_cache: std::sync::OnceLock::new(),
+            owners: slabs.owner_index(),
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
             owned_writers, options, owned_recovery_error, failed_owners,
@@ -2851,10 +2855,9 @@ impl BlockStore {
 
     /// The file of slab `id` as this store addresses it, for callers that hold only the id.
     ///
-    /// Lock-free: it takes no catalog lock. A per-shard layout resolves the owner here from the
-    /// catalog's owner index; every slab lives at the store root today, so it passes `None`.
+    /// Takes no catalog lock: the owner comes from the owner index's own leaf lock.
     pub(super) fn slab_file(&self, id: u64) -> std::path::PathBuf {
-        slab_path_of(&self.read_view.root, None, id)
+        slab_path_of(&self.read_view.root, self.read_view.owners.owner_of(id), id)
     }
 
     /// The slab ids under the store root that this store's namespace binds. See

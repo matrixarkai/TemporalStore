@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use std::collections::HashMap;
 use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -46,24 +47,42 @@ impl ActiveLeaseIndex {
 ///
 /// Lock order: a descriptor guard may be held while taking this lock, never the reverse.
 #[derive(Debug, Default)]
-struct OwnerIndex {
-    shards: Mutex<BTreeMap<u64, BTreeSet<u64>>>,
+pub(super) struct OwnerIndex {
+    maps: Mutex<OwnerMaps>,
     #[cfg(test)]
     visits: AtomicUsize,
 }
 
+/// Both directions of the owner index, changed together under one lock.
+#[derive(Debug, Default)]
+struct OwnerMaps {
+    /// Each shard's owned slab ids.
+    shards: BTreeMap<u64, BTreeSet<u64>>,
+    /// Each owned slab's shard: what a reader holding only a slab id resolves a file through.
+    owner_of: HashMap<u64, u64>,
+}
+
 impl OwnerIndex {
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, BTreeSet<u64>>> {
-        self.shards.lock().expect("slab owner index poisoned")
+    fn lock(&self) -> std::sync::MutexGuard<'_, OwnerMaps> {
+        self.maps.lock().expect("slab owner index poisoned")
     }
 
-    fn unlink(shards: &mut BTreeMap<u64, BTreeSet<u64>>, owner: u64, id: u64) {
-        if let Some(owned) = shards.get_mut(&owner) {
+    fn unlink(maps: &mut OwnerMaps, owner: u64, id: u64) {
+        if let Some(owned) = maps.shards.get_mut(&owner) {
             owned.remove(&id);
             if owned.is_empty() {
-                shards.remove(&owner);
+                maps.shards.remove(&owner);
             }
         }
+        if maps.owner_of.get(&id) == Some(&owner) {
+            maps.owner_of.remove(&id);
+        }
+    }
+
+    /// The shard that owns slab `id`, or `None` for an unowned or retired slab. Takes only this
+    /// index's own lock, which nests inside no other, so a reader may call it with no catalog lock.
+    pub(super) fn owner_of(&self, id: u64) -> Option<u64> {
+        self.lock().owner_of.get(&id).copied()
     }
 }
 
@@ -182,17 +201,18 @@ impl SlabRecord {
         let Some(owners) = self.owners.upgrade() else {
             return;
         };
-        let mut shards = owners.lock();
+        let mut maps = owners.lock();
         let mut indexed = self.indexed_owner.lock().expect("slab owner slot poisoned");
         let owner = if self.retired.load(Ordering::Acquire) { None } else { owner };
         if *indexed == owner {
             return;
         }
         if let Some(old) = indexed.take() {
-            OwnerIndex::unlink(&mut shards, old, self.index_id);
+            OwnerIndex::unlink(&mut maps, old, self.index_id);
         }
         if let Some(new) = owner {
-            shards.entry(new).or_default().insert(self.index_id);
+            maps.shards.entry(new).or_default().insert(self.index_id);
+            maps.owner_of.insert(self.index_id, new);
         }
         *indexed = owner;
     }
@@ -448,8 +468,8 @@ impl SlabCatalog {
     /// The slabs `shard` owns, in id order, read from the shard's own entry: the cost is that
     /// shard's slab count, not the store's.
     pub(super) fn owned_slab_ids(&self, shard: u64) -> Vec<u64> {
-        let shards = self.owners.lock();
-        let Some(owned) = shards.get(&shard) else {
+        let maps = self.owners.lock();
+        let Some(owned) = maps.shards.get(&shard) else {
             return Vec::new();
         };
         #[cfg(test)]
@@ -459,7 +479,13 @@ impl SlabCatalog {
 
     /// Every shard's owned slabs. A whole-map read, for recovery checks and tests.
     pub(super) fn owner_map(&self) -> BTreeMap<u64, BTreeSet<u64>> {
-        self.owners.lock().clone()
+        self.owners.lock().shards.clone()
+    }
+
+    /// The owner index itself. The store's read view keeps this handle: the catalog is built
+    /// once at open and never replaced, so the handle stays the live index.
+    pub(super) fn owner_index(&self) -> Arc<OwnerIndex> {
+        self.owners.clone()
     }
 
     #[cfg(test)]
@@ -656,13 +682,13 @@ impl AppendAccounting {
     }
 }
 
-/// One shard's page space: every slab the shard owns, and the ones among them it is writing.
+/// One shard's slab space: every slab the shard owns, and the ones among them it is writing.
 ///
 /// Live bytes are not here. They are kept per slab, store-wide; a shard's share is its `slabs`
 /// joined with those per-slab counts.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ShardPageSpace {
+pub(crate) struct ShardSlabSpace {
     pub(crate) slabs: Vec<u64>,
     pub(crate) writing: Vec<u64>,
 }
@@ -675,8 +701,8 @@ impl BlockStore {
         self.catalog().slabs.owned_slab_ids(shard_id)
     }
 
-    /// `shard_id`'s page space: its owned slabs and its writing slabs.
-    pub(crate) fn shard_page_space(&self, shard_id: u64) -> ShardPageSpace {
+    /// `shard_id`'s slab space: its owned slabs and its writing slabs.
+    pub(crate) fn shard_slab_space(&self, shard_id: u64) -> ShardSlabSpace {
         let inner = self.catalog();
         let slabs = inner.slabs.owned_slab_ids(shard_id);
         let writing = slabs
@@ -689,7 +715,7 @@ impl BlockStore {
                     .is_some_and(|slab| slab.state == BlockStoreSlabState::Active)
             })
             .collect();
-        ShardPageSpace { slabs, writing }
+        ShardSlabSpace { slabs, writing }
     }
 
     /// Every shard's owned slabs.
@@ -1125,7 +1151,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod shard_page_space_tests {
+mod shard_slab_space_tests {
     use super::*;
 
     /// Every slab each shard wrote into, read from the addresses it was handed back.
@@ -1196,7 +1222,7 @@ mod shard_page_space_tests {
             for id in owned {
                 assert!(seen.insert(*id), "slab {id} is filed under two shards");
             }
-            let space = store.shard_page_space(*shard);
+            let space = store.shard_slab_space(*shard);
             assert_eq!(space.slabs, owned.iter().copied().collect::<Vec<_>>());
             assert_eq!(space.writing.len(), 1, "shard {shard} writes one slab at a time: {space:?}");
             assert_eq!(space.writing[0], entries[shard].last().unwrap().block_slab_id());
@@ -1286,5 +1312,61 @@ mod shard_page_space_tests {
         catalog.remove_descriptor(3, &mut retired);
         assert!(catalog.owner_map().is_empty());
         retired.clear();
+    }
+
+    /// Both directions of the owner index name the same pairs.
+    fn assert_directions_agree(catalog: &SlabCatalog, ids: impl IntoIterator<Item = u64>) {
+        let index = catalog.owner_index();
+        let by_shard = catalog.owner_map();
+        for id in ids {
+            let named = by_shard.iter().find(|(_, owned)| owned.contains(&id)).map(|(shard, _)| *shard);
+            assert_eq!(index.owner_of(id), named, "slab {id}: id->owner must match shard->ids");
+        }
+    }
+
+    #[test]
+    fn a_slabs_owner_is_resolved_by_id_through_every_move_and_retire() {
+        let mut catalog = SlabCatalog::new();
+        let mut retired = Vec::new();
+        set_slab_state(&mut catalog, 3, BlockStoreSlabState::Sealed);
+        set_slab_state(&mut catalog, 4, BlockStoreSlabState::Sealed);
+        assert_directions_agree(&catalog, [3, 4]);
+        assert_eq!(catalog.owner_index().owner_of(3), None, "an unowned slab has no owner");
+        catalog.get_mut(&3).unwrap().owner_shard_id = Some(7);
+        assert_eq!(catalog.owner_index().owner_of(3), Some(7));
+        let mut moved = catalog.get(&3).unwrap().clone();
+        moved.owner_shard_id = Some(8);
+        catalog.insert(3, moved, &mut retired);
+        assert_eq!(catalog.owner_index().owner_of(3), Some(8), "a move re-resolves the id");
+        assert_directions_agree(&catalog, [3, 4]);
+        catalog.remove_descriptor(3, &mut retired);
+        assert_eq!(catalog.owner_index().owner_of(3), None, "a retired slab resolves to no owner");
+        assert_directions_agree(&catalog, [3, 4]);
+        retired.clear();
+    }
+
+    #[test]
+    fn a_reader_resolves_each_written_slabs_owner_with_no_catalog_lock_before_and_after_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let written = {
+            let store = BlockStore::new(root.path());
+            let entries = write_concurrently(&store, 3, 25, 10);
+            store.sync_durable().unwrap();
+            let written = written_by(&entries);
+            for (shard, slabs) in &written {
+                for id in slabs {
+                    assert_eq!(store.read_view.owners.owner_of(*id), Some(*shard), "slab {id}");
+                }
+            }
+            written
+        };
+        let reopened = BlockStore::new(root.path());
+        for (shard, slabs) in &written {
+            for id in slabs {
+                assert_eq!(reopened.read_view.owners.owner_of(*id), Some(*shard), "reopened slab {id}");
+                // The layout is unchanged in this step: every owner still resolves to the root file.
+                assert_eq!(reopened.slab_file(*id), slab_path(root.path(), *id));
+            }
+        }
     }
 }
