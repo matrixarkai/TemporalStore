@@ -16,6 +16,11 @@
 //!
 //! The planted arm proves the readers would see it: at the second pause point it points one key
 //! at a sibling's address, waits, and puts it back. The readers must report that key.
+//!
+//! Every arm also reads `block_read_failure::total()` around the run. A block the index names but
+//! no copy can produce now answers with an error status and is counted there, so a whole run must
+//! leave that counter where it found it; a planted loss of the compaction pass's source slab must
+//! move it.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -167,6 +172,11 @@ enum Plant {
     /// At the first slice boundary of a compaction pass, after a slice's install and with the
     /// shard guard released.
     AtSliceBoundary,
+    /// At the first slice's copied point of the first compaction pass -- its blocks written to the
+    /// target slab, every element still naming its OLD address -- the source slabs are destroyed,
+    /// as a pin released early and a reclaim run against a live set that omits them would. Readers
+    /// of the old addresses must then see error statuses, and the read-failure counter must move.
+    SourceDestroyedAtCopy,
 }
 
 fn sibling_address(handle: &crate::engine::shard_guard::ShardHandle) -> crate::block_store::ElementEntry {
@@ -176,7 +186,7 @@ fn sibling_address(handle: &crate::engine::shard_guard::ShardHandle) -> crate::b
 }
 
 /// Run the scenario against one stage's dump path, with an optional planted fault.
-fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
+fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
@@ -195,6 +205,12 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
     let misses = Misses::default();
     let mut dumps = 0usize;
     let mut boundary_missed = 0usize;
+    let mut copied_missed = 0usize;
+    // Slabs the source-loss plant destroyed: its CONTROL, so a plant that destroyed nothing cannot
+    // pass for one the readers missed.
+    let destroyed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // A delta, not a value: the counter is process-wide and only ever grows.
+    let failures_before = crate::engine::block_read_failure::total();
     std::thread::scope(|scope| {
         for offset in 0..2 {
             let (engine, stop, in_apply, misses) = (&engine, &stop, &in_apply, &misses);
@@ -251,10 +267,32 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                         }
                     }));
                 });
-                // Pause point 4: a compaction slice boundary, after a slice installed its new
-                // addresses and with the shard guard released. Held on the first four boundaries
-                // of each pass. The planted arm points PLANTED at SIBLING's address there for the
-                // pause and restores it before the pass continues.
+                // Pause point 4: a compaction slice's copied point, its blocks written to the target
+                // slab and every element still naming its old address, with no shard guard held.
+                // Held on the first four slices of each pass: this is where a reader depends on the
+                // pass's pin keeping the source readable. The source-loss plant fires here, once.
+                let copied_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let copied = std::sync::Arc::clone(&copied_hits);
+                let destroyed_here = std::sync::Arc::clone(&destroyed);
+                let mut copied_slices = 0usize;
+                crate::engine::set_slice_copied_for_test(Some(Box::new(move |engine: &TemporalEngine| {
+                    copied.fetch_add(1, AtomicOrdering::Relaxed);
+                    copied_slices += 1;
+                    if copied_slices > 4 {
+                        return;
+                    }
+                    if plant == Plant::SourceDestroyedAtCopy && destroyed_here.load(AtomicOrdering::Relaxed) == 0 {
+                        let slabs = engine.block_store.slab_ids().expect("list slabs");
+                        let target = *slabs.iter().max().expect("the pass has a target slab");
+                        let _ = engine.block_store.gc_slabs_before_with_live_refs(target, [target]);
+                        let left = engine.block_store.slab_ids().expect("list slabs").len();
+                        destroyed_here.store(slabs.len().saturating_sub(left), AtomicOrdering::Relaxed);
+                    }
+                    std::thread::sleep(PAUSE);
+                })));
+                // Pause point 5: a compaction slice boundary, after a slice installed its new
+                // addresses and with the shard guard released. The planted arm points PLANTED at
+                // SIBLING's address there for one pause and restores it before the pass continues.
                 let boundary_handle = engine.shards.handle(1).expect("shard is loaded");
                 let mut boundaries = 0usize;
                 // The hook lives in a thread-local and fires only on the thread that drives the
@@ -267,14 +305,13 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                     if boundaries > 4 {
                         return;
                     }
-                    let previous = (plant == Plant::AtSliceBoundary && boundaries == 1).then(|| {
-                        let to = sibling_address(&boundary_handle);
-                        swap_string_address(&boundary_handle, PLANTED, &to)
-                    });
-                    std::thread::sleep(PAUSE);
-                    if let Some(previous) = previous {
-                        swap_string_address(&boundary_handle, PLANTED, &previous);
+                    if !(plant == Plant::AtSliceBoundary && boundaries == 1) {
+                        return;
                     }
+                    let to = sibling_address(&boundary_handle);
+                    let previous = swap_string_address(&boundary_handle, PLANTED, &to);
+                    std::thread::sleep(PAUSE);
+                    swap_string_address(&boundary_handle, PLANTED, &previous);
                 })));
                 in_apply.store(true, AtomicOrdering::Relaxed);
                 let dumped = match stage {
@@ -283,6 +320,7 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                     Stage::CompactPages => busy_compaction_round(engine),
                 };
                 crate::engine::set_slice_boundary_for_test(None);
+                crate::engine::set_slice_copied_for_test(None);
                 // CONTROL (compaction): the pass ran on this thread and reached a slice boundary,
                 // so the pauses and the boundary plant really ran. A pass moved to another thread
                 // would skip them silently while every other control still passed.
@@ -290,6 +328,9 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                 // spinning and the scope never joins.
                 if stage == Stage::CompactPages && dumped && boundary_hits.load(AtomicOrdering::Relaxed) == 0 {
                     boundary_missed += 1;
+                }
+                if stage == Stage::CompactPages && dumped && copied_hits.load(AtomicOrdering::Relaxed) == 0 {
+                    copied_missed += 1;
                 }
                 if dumped {
                     dumps += 1;
@@ -306,9 +347,23 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
         stop.store(true, AtomicOrdering::Relaxed);
     });
     let wrong = std::mem::take(&mut *misses.wrong.lock().unwrap());
-    // CONTROL (compaction): every completed pass reached a slice boundary on the driving thread,
-    // so the pauses and the boundary plant really ran.
+    let failures = crate::engine::block_read_failure::total() - failures_before;
+    // CONTROL (compaction): every completed pass reached a slice boundary and a copied point on the
+    // driving thread, so the pauses and the plants really ran.
     assert_eq!(boundary_missed, 0, "{boundary_missed} compaction passes completed without reaching a slice boundary on this thread");
+    assert_eq!(copied_missed, 0, "{copied_missed} compaction passes completed without reaching a copied point on this thread");
+    if plant == Plant::SourceDestroyedAtCopy {
+        assert!(destroyed.load(AtomicOrdering::Relaxed) > 0, "the source-loss plant destroyed no slab");
+        // The pass cannot finish once its source is gone, so the moved-address control below
+        // does not apply to this arm.
+        return (
+            wrong,
+            misses.reads.load(AtomicOrdering::Relaxed),
+            misses.reads_inside_apply.load(AtomicOrdering::Relaxed),
+            dumps,
+            failures,
+        );
+    }
     // CONTROL: values really changed address under the readers (moved into blocks by a dump, or
     // relocated by compaction). A run where nothing moved would test no window at all.
     let moved = (0..STABLE_KEYS)
@@ -320,20 +375,21 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
         misses.reads.load(AtomicOrdering::Relaxed),
         misses.reads_inside_apply.load(AtomicOrdering::Relaxed),
         dumps,
+        failures,
     )
 }
 
 fn assert_every_read_whole(stage: Stage) {
-    let (wrong, reads, inside, dumps) = run(stage, Plant::None);
+    let (wrong, reads, inside, dumps, failures) = run(stage, Plant::None);
     // CONTROLS: the busy path did its work (a dump, or a compaction pass run to its end), and the
     // readers really were inside it.
     assert!(dumps >= ROUNDS / 2, "the busy path completed only {dumps} of {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
-    // A "not found" here may be a block-read error the string read path still answers as absent;
-    // until that path returns an error status, read a not-found as "address or I/O problem OR the
-    // key really left the index", not as the latter alone.
+    // A read of a block the index names but cannot produce answers with an error status, so a
+    // "not found" here means the key really left the index.
     assert!(wrong.is_empty(), "{} of {reads} reads were not the acknowledged value; first: {:?}",
         wrong.len(), wrong.iter().take(10).collect::<Vec<_>>());
+    assert_eq!(failures, 0, "{failures} block reads failed during the run although every read answered");
 }
 
 #[test]
@@ -378,7 +434,7 @@ fn a_key_misaddressed_inside_the_resident_move_is_reported_by_the_readers() {
 }
 
 fn assert_only_the_planted_key_reported(stage: Stage, plant: Plant) {
-    let (wrong, reads, inside, dumps) = run(stage, plant);
+    let (wrong, reads, inside, dumps, failures) = run(stage, plant);
     assert!(dumps >= ROUNDS / 2, "the busy path wrote only {dumps} dumps in {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
     assert!(
@@ -391,4 +447,26 @@ fn assert_only_the_planted_key_reported(stage: Stage, plant: Plant) {
         "a key other than the planted one was reported: {:?}",
         wrong.iter().filter(|verdict| !verdict.starts_with(PLANTED)).take(5).collect::<Vec<_>>()
     );
+    // A misaddressed key reads a sibling's valid block: the readers report it, but no block read
+    // failed, so these plants must leave the counter alone.
+    assert_eq!(failures, 0, "a planted address swap made {failures} block reads fail");
+}
+
+/// The instrument check for the pass's pin: the compaction pass's source slabs destroyed at a
+/// slice's copied point, while every element still names them. The readers must see error
+/// statuses -- not "not found", not a value -- and the read-failure counter must move.
+#[test]
+fn a_source_slab_destroyed_before_the_install_is_reported_by_the_readers() {
+    let (wrong, reads, _inside, _dumps, failures) = run(Stage::CompactPages, Plant::SourceDestroyedAtCopy);
+    assert!(
+        wrong.iter().any(|verdict| verdict.contains(": error ")),
+        "no reader saw an error status after the source slab was destroyed; {} verdicts of {reads} reads: {:?}",
+        wrong.len(), wrong.iter().take(5).collect::<Vec<_>>()
+    );
+    assert!(
+        wrong.iter().all(|verdict| !verdict.ends_with(": not found")),
+        "a lost block was answered as an absent key: {:?}",
+        wrong.iter().filter(|verdict| verdict.ends_with(": not found")).take(5).collect::<Vec<_>>()
+    );
+    assert!(failures > 0, "the readers saw {} wrong answers but no block read was counted as failed", wrong.len());
 }
