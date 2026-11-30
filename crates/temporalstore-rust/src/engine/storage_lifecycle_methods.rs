@@ -5293,7 +5293,7 @@ mod eviction_round_scale {
             SWEEP.reset();
             SWEEP.set_armed(false);
             for key in &drop_keys {
-                super::invalidate_record_all(&engine.cache.for_shard(shard), 1, key, &SWEEP);
+                super::invalidate_record_all(&engine.cache.for_shard(1), 1, key, &SWEEP);
             }
             SWEEP.set_armed(false);
             let (_calls, walks, _tier_population, _named) = SWEEP.read();
@@ -5318,7 +5318,7 @@ mod eviction_round_scale {
                 .collect();
             SWEEP.reset();
             SWEEP.set_armed(true);
-            super::invalidate_records_all_batched(&engine.cache.for_shard(shard), 1, &keys, &SWEEP);
+            super::invalidate_records_all_batched(&engine.cache.for_shard(1), 1, &keys, &SWEEP);
             SWEEP.set_armed(false);
             let (_batched_calls, _keys_batched, walks, stepped, returned) = SWEEP.read_batched();
             CachePassArm {

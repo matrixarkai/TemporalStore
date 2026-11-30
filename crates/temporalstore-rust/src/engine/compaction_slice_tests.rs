@@ -315,7 +315,7 @@ fn feature_slice_case(count: usize, cursor: bool, routing_end: u32) {
         assert!(entries.iter().all(|entry| !drain.contains(&entry.address.block_slab_id())));
         for entry in entries {
             let index = entry.object_key.strip_prefix("feature-").unwrap().parse::<usize>().unwrap();
-            let bytes = read_block_bytes(&reopened.cache, &reopened.block_store, 1, &entry.address,
+            let bytes = read_block_bytes(&reopened.cache.for_shard(1), &reopened.block_store, 1, &entry.address,
                 BlockIdentity::of(1, "feature", &entry.object_key, None),
                 Some(entry.filed_routing_bucket)).unwrap();
             let points = super::super::packed_blocks::decode_feature_block(&bytes).unwrap();
