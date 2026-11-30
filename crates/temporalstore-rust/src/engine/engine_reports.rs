@@ -1163,6 +1163,9 @@ pub struct StorageReclaimCandidate {
     pub live_ref_density_basis_points: u64,
     pub reclaim_score: u64,
     pub reason: String,
+    /// A writer is still filling this slab, so it is not sealed and compaction never picks it.
+    #[serde(default)]
+    pub writer_slab: bool,
 }
 
 /// What a compaction round would relocate, and why, composed from per-object answers.

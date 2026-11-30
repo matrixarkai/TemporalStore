@@ -1031,6 +1031,10 @@ impl TemporalEngine {
                 .then_with(|| right.stale_physical_bytes.cmp(&left.stale_physical_bytes))
                 .then_with(|| left.block_slab_id.cmp(&right.block_slab_id))
         });
+        // A slab a writer is still filling is not sealed: compaction picks only sealed slabs.
+        for candidate in &mut reclaim_candidates {
+            candidate.writer_slab = self.block_store.is_writer_slab(candidate.block_slab_id);
+        }
         let mut reasons = Vec::new();
         // A distinct reason, not "dirty_slot_dump": an operator reading the plan needs to see that
         // this dump is the collector's precondition rather than a write being checkpointed. It is
