@@ -458,7 +458,10 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
         let engine = open(dir.path());
         seed(&engine, count);
         if dumped {
-            engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+            // A DUMP THAT COMPLETES: it clears the buckets it captured, which is what makes the
+            // store "dumped" to the plan below. The bare manifest writer clears nothing, so every
+            // bucket stayed dirty and the plan rightly selected them again.
+            engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
         }
         let request = StorageLifecycleRequest {
             shard_id: 1,
