@@ -5070,6 +5070,25 @@ impl LocalWriteAheadLogStore {
         sealed
     }
 
+    /// Every sealed piece of a shard's log, oldest first, with how many live values are still
+    /// registered against its records -- the values that live only in the log and are still read
+    /// from it. A piece whose count is 0 holds nothing a reader still needs from it.
+    ///
+    /// The count is kept on the write path by the registration records (a value's registration is
+    /// added when it becomes log-resident and removed when it is overwritten, deleted or moved out),
+    /// so this walks no index: the pieces come from `sealed_wal_pieces`, and each piece's count is
+    /// a range sum over its record sequences, taken under one hold of the registration lock with no
+    /// file read inside it.
+    pub fn sealed_wal_piece_live_values(&self, shard_id: ShardId) -> Vec<(SealedWalPiece, u64)> {
+        let pieces = self.sealed_wal_pieces(shard_id);
+        let ranges = pieces
+            .iter()
+            .map(|piece| (piece.first_sequence, piece.last_sequence))
+            .collect::<Vec<_>>();
+        let counts = self.registered_blocks_in_ranges(shard_id, &ranges);
+        pieces.into_iter().zip(counts).collect()
+    }
+
     /// The last sequence the writer has recorded, read from its map and nothing else: no segment
     /// listing, no file metadata. `None` until an append or a scan has filled it, when the caller
     /// falls back to `stats_without_rescan`, which scans once and fills it.

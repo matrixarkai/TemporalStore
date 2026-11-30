@@ -65,3 +65,67 @@ fn the_sealed_pieces_tile_the_sealed_records_and_their_sizes_sum_to_the_log() {
     assert_eq!(sealed_bytes + active_bytes, wal_all_segment_bytes(root.path(), SHARD),
         "the sealed sizes plus the active piece are not the whole log");
 }
+
+/// EACH SEALED PIECE COUNTS THE LIVE VALUES REGISTERED AGAINST ITS RECORDS, and nothing else.
+///
+/// Values are registered on every record of the first half of the log, as a value that lives only
+/// in the log is. Each piece's count must equal the registrations an independent model puts in its
+/// record range; removing the registrations of the first piece must take that piece, and only that
+/// piece, to 0. The planted switch `TS_PLANT_PIECE_LIVE_DROPS_LAST_RECORD` stops each range one
+/// record short and must turn this red.
+#[test]
+fn each_sealed_piece_counts_the_live_values_registered_against_its_records() {
+    const OWNER: usize = 1;
+    const EXPECTED: usize = 1;
+    let root = tempfile::tempdir().unwrap();
+    let _size = PieceSize;
+    set_wal_segment_bytes_for_test(Some(4 * 1024));
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let mut sequences = Vec::new();
+    for index in 0..600u64 {
+        sequences.push(
+            store
+                .append_with_sync(
+                    SHARD,
+                    Command::StringSet { key: format!("p-{index:05}"), value: vec![b'v'; 200] },
+                    false,
+                )
+                .unwrap()
+                .sequence,
+        );
+    }
+    store.flush(SHARD).unwrap();
+    let registered: std::collections::BTreeSet<u64> =
+        sequences[..sequences.len() / 2].iter().copied().collect();
+    for sequence in &registered {
+        store.replace_block_location(OWNER, SHARD, *sequence, EXPECTED, None);
+    }
+
+    let model = |registered: &std::collections::BTreeSet<u64>, piece: &SealedWalPiece| {
+        registered.range(piece.first_sequence..=piece.last_sequence).count() as u64
+    };
+    let counted = store.sealed_wal_piece_live_values(SHARD);
+    assert!(counted.len() >= 4, "only {} sealed pieces; the roll size did not split the log", counted.len());
+    // NON-VACUITY: some piece is fully registered and some holds none, so both ends are checked.
+    assert!(
+        counted.iter().any(|(piece, live)| *live > 0 && *live == piece.last_sequence - piece.first_sequence + 1),
+        "no piece is fully registered; the boundary records are not exercised: {counted:?}",
+    );
+    assert!(counted.iter().any(|(_, live)| *live == 0), "every piece holds a registration: {counted:?}");
+    for (piece, live) in &counted {
+        assert_eq!(*live, model(&registered, piece), "piece {piece:?} counts the wrong live values");
+    }
+
+    // Moving out every value of the first piece takes it, and only it, to 0.
+    let first = counted[0].0;
+    let mut remaining = registered.clone();
+    for sequence in registered.range(first.first_sequence..=first.last_sequence) {
+        store.remove_block_location(OWNER, SHARD, *sequence, EXPECTED);
+        remaining.remove(sequence);
+    }
+    let after = store.sealed_wal_piece_live_values(SHARD);
+    assert_eq!(after[0].1, 0, "the first piece still counts values after they all moved out");
+    for (piece, live) in &after {
+        assert_eq!(*live, model(&remaining, piece), "piece {piece:?} changed when another piece's values moved");
+    }
+}
