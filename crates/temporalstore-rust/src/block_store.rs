@@ -29,6 +29,8 @@ mod append;
 #[path = "block_store/block_store_read.rs"]
 mod read;
 pub mod block_cache;
+mod block_cache_arc;
+mod block_cache_disk;
 mod block_cache_slru;
 #[path = "block_store/block_store_gc.rs"]
 mod gc;

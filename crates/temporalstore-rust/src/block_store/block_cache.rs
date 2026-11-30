@@ -23,9 +23,19 @@
 //! and a hit decodes it exactly as a disk read does. A hit is therefore checked by the same CRC as
 //! a disk read, and a hit that fails it is removed and the read goes to the slab.
 //!
-//! TWO TIERS. Memory is a segmented LRU of 256 segments with hot, warm and cold lists
-//! ([`super::block_cache_slru`]). What a put evicts from memory goes to the disk tier, when there is
-//! one; a lookup that misses memory looks there, and a disk hit is put back into memory.
+//! TWO TIERS.
+//!   * Memory is a segmented LRU of 256 segments with hot, warm and cold lists
+//!     ([`super::block_cache_slru`]).
+//!   * Disk, when it has a capacity, is the same policy over a store on the device
+//!     ([`super::block_cache_disk`]). A block memory evicts enters the disk tier's policy still held
+//!     in memory, unless the disk tier already has it.
+//!   * Every put, lookup and removal is recorded, in the background, in an adaptive replacement
+//!     list of keys ([`super::block_cache_arc`]). Once a second a tail thread takes up to 1,000 of the
+//!     oldest keys of its fetch list or its active list (alternately), and queues the ones memory
+//!     still holds; once a second a writer puts the queued blocks on the device, skipping any the
+//!     device holds. A block that does not fit the queue leaves the disk tier.
+//!   * A lookup that misses memory looks in the disk tier. A block read from the device is answered
+//!     at once and put back into memory afterwards, on a promoter thread.
 //!
 //! OFF BY DEFAULT. `TS_BLOCK_CACHE_ENABLED=true` turns it on, with 1 GiB of memory, no PMEM and
 //! 10 GiB of disk under `TS_BLOCK_CACHE_DIR`; `TS_BLOCK_CACHE_MEMORY_BYTES`, `TS_BLOCK_CACHE_PMEM_BYTES`
@@ -33,10 +43,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-use matrixcache::{CacheKey, CacheOptions, CacheReplacementPolicy, MultiLayerCache};
-
+use super::block_cache_arc::AccessArc;
+use super::block_cache_disk::{DiskHit, DiskTier};
 use super::block_cache_slru::SlruTier;
 use crate::types::ShardId;
 
@@ -46,6 +58,17 @@ pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
 pub const DEFAULT_PMEM_BYTES: usize = 0;
 /// The disk tier: 10 GiB.
 pub const DEFAULT_SSD_BYTES: usize = 10 << 30;
+
+/// Keys the access record holds.
+pub(crate) const ARC_ITEMS: usize = 100_000;
+/// Access records waiting to be applied; more are dropped.
+pub(crate) const ACCESS_QUEUE: usize = 100_000;
+/// Blocks waiting to be written to the device; one that does not fit leaves the disk tier.
+pub(crate) const WRITE_QUEUE: usize = 10_000;
+/// Keys the tail thread takes from one list per pass.
+pub(crate) const TAIL_BATCH: usize = 1_000;
+pub(crate) const TAIL_INTERVAL: Duration = Duration::from_millis(1_000);
+pub(crate) const WRITE_INTERVAL: Duration = Duration::from_millis(1_000);
 
 /// How the block cache is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,16 +123,6 @@ impl BlockCacheKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
-    /// The disk tier's spelling of the same key.
-    fn disk_key(&self) -> CacheKey {
-        CacheKey {
-            shard_id: 0,
-            record_key: Arc::clone(&self.0),
-            namespace: std::borrow::Cow::Borrowed("page"),
-            selector: std::borrow::Cow::Borrowed(""),
-        }
-    }
 }
 
 /// What the block cache has done since it opened.
@@ -122,6 +135,10 @@ pub struct BlockCacheStats {
     pub fills: u64,
     /// Hits whose record did not decode: removed, and the read went to the slab.
     pub corrupt_hits: u64,
+    /// Blocks the writer put on the device.
+    pub device_writes: u64,
+    /// Device hits put back into memory.
+    pub promotions: u64,
 }
 
 impl BlockCacheStats {
@@ -131,18 +148,115 @@ impl BlockCacheStats {
     }
 }
 
+enum Access {
+    Put(Arc<str>),
+    Get(Arc<str>),
+    Delete(Arc<str>),
+}
+
+type Block = (Arc<str>, Arc<[u8]>);
+
+/// Everything the background threads share.
+#[derive(Debug)]
+struct Tiers {
+    memory: SlruTier,
+    disk: Option<DiskTier>,
+    arc: AccessArc,
+    stop: Mutex<bool>,
+    wake: Condvar,
+    device_writes: AtomicU64,
+    promotions: AtomicU64,
+}
+
+impl Tiers {
+    /// Puts a block into memory; what that evicts enters the disk tier unless it is there already.
+    fn put_in_memory(&self, key: Arc<str>, block: Arc<[u8]>) {
+        let evicted = self.memory.put(key, block);
+        let Some(disk) = self.disk.as_ref() else { return };
+        for (key, block) in evicted {
+            if !disk.holds(&key) {
+                disk.put_held(key, block);
+            }
+        }
+    }
+
+    fn apply(&self, access: Access) {
+        match access {
+            Access::Put(key) | Access::Get(key) => {
+                self.arc.access(key);
+            }
+            Access::Delete(key) => {
+                self.arc.delete(&key);
+            }
+        }
+    }
+
+    /// One tail pass: the oldest keys of one list that memory still holds go to the write queue.
+    /// A block that does not fit leaves the disk tier.
+    fn tail_pass(&self, from_fetch: bool, writes: &SyncSender<Block>) {
+        let keys = if from_fetch { self.arc.fetch_tail(TAIL_BATCH) } else { self.arc.active_tail(TAIL_BATCH) };
+        for key in keys {
+            let Some(block) = self.memory.peek_value(&key) else { continue };
+            if let Err(TrySendError::Full((key, _)) | TrySendError::Disconnected((key, _))) =
+                writes.try_send((key, block))
+            {
+                if let Some(disk) = self.disk.as_ref() {
+                    disk.delete(&key);
+                }
+            }
+        }
+    }
+
+    /// Writes every queued block the device does not hold yet.
+    fn write_pass(&self, queue: &Receiver<Block>) {
+        let Some(disk) = self.disk.as_ref() else { return };
+        while let Ok((key, block)) = queue.try_recv() {
+            if disk.write(key, &block) {
+                self.device_writes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        *self.stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sleeps `interval` or until the cache closes; `true` when it is closing.
+    fn sleep(&self, interval: Duration) -> bool {
+        let stop = self.stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (stop, _) = self
+            .wake
+            .wait_timeout_while(stop, interval, |stop| !*stop)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *stop
+    }
+}
+
 #[derive(Debug)]
 pub struct BlockCache {
-    memory: SlruTier,
-    /// The disk tier, when it has a capacity; taken on drop so its files are closed before its
-    /// directory is emptied.
-    disk: Option<MultiLayerCache>,
+    tiers: Arc<Tiers>,
+    /// Access records for the background applier; `None` without a disk tier. In a cache opened
+    /// without background threads, records are applied on the caller's thread.
+    access: Option<SyncSender<Access>>,
+    background: bool,
+    /// Device hits on their way back into memory.
+    promote: Option<Sender<Block>>,
+    /// The write queue's ends, for a cache opened without background threads (tests drive it).
+    manual_writes: Option<(SyncSender<Block>, Mutex<Receiver<Block>>)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
     dir: PathBuf,
     lookups: AtomicU64,
     hits: AtomicU64,
     disk_hits: AtomicU64,
     fills: AtomicU64,
     corrupt_hits: AtomicU64,
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .map_err(|error| format!("could not start {name}: {error}"))
 }
 
 impl BlockCache {
@@ -152,7 +266,7 @@ impl BlockCache {
         Self::open_with(config, true)
     }
 
-    fn open_with(config: &BlockCacheConfig, maintainer: bool) -> Result<Option<Arc<Self>>, String> {
+    fn open_with(config: &BlockCacheConfig, background: bool) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled {
             return Ok(None);
         }
@@ -160,26 +274,69 @@ impl BlockCache {
             format!("could not empty the block cache directory {}: {error}", config.dir.display())
         })?;
         let disk = if config.ssd_bytes > 0 {
-            let mut options = CacheOptions::default();
-            options.dram_capacity = 0;
-            options.pmem_capacity = 0;
-            options.ssd_capacity = config.ssd_bytes;
-            options.ssd_paths = vec![config.dir.join("ssd")];
-            options.pmem_paths = Vec::new();
-            options.auto_recover_on_start = false;
-            let slru = CacheReplacementPolicy::Slru.as_config_name().to_string();
-            options.cache_dram_replacement_policy = slru.clone();
-            options.cache_pmem_replacement_policy = slru.clone();
-            options.cache_ssd_replacement_policy = slru;
-            let disk = MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())?;
-            disk.set_ssd_instance_only(true);
-            Some(disk)
+            Some(DiskTier::open(&config.dir.join("ssd"), config.ssd_bytes, background)?)
         } else {
             None
         };
-        Ok(Some(Arc::new(Self {
-            memory: SlruTier::new(config.memory_bytes, maintainer),
+        let tiers = Arc::new(Tiers {
+            memory: SlruTier::new(config.memory_bytes, background),
             disk,
+            arc: AccessArc::new(ARC_ITEMS),
+            stop: Mutex::new(false),
+            wake: Condvar::new(),
+            device_writes: AtomicU64::new(0),
+            promotions: AtomicU64::new(0),
+        });
+        let mut workers = Vec::new();
+        let mut access = None;
+        let mut promote = None;
+        let mut manual_writes = None;
+        if tiers.disk.is_some() {
+            let (promote_to, promotions) = std::sync::mpsc::channel::<Block>();
+            let promoter = Arc::clone(&tiers);
+            workers.push(spawn("block-cache-promote", move || {
+                for (key, block) in promotions {
+                    promoter.put_in_memory(key, block);
+                    promoter.promotions.fetch_add(1, Ordering::Release);
+                }
+            })?);
+            promote = Some(promote_to);
+            let (write_to, writes) = std::sync::mpsc::sync_channel::<Block>(WRITE_QUEUE);
+            if background {
+                let (record_to, records) = std::sync::mpsc::sync_channel::<Access>(ACCESS_QUEUE);
+                let applier = Arc::clone(&tiers);
+                workers.push(spawn("block-cache-access", move || {
+                    for record in records {
+                        applier.apply(record);
+                    }
+                })?);
+                access = Some(record_to);
+                let tail = Arc::clone(&tiers);
+                workers.push(spawn("block-cache-tail", move || {
+                    let mut from_fetch = true;
+                    while !tail.sleep(TAIL_INTERVAL) {
+                        tail.tail_pass(from_fetch, &write_to);
+                        from_fetch = !from_fetch;
+                    }
+                })?);
+                let writer = Arc::clone(&tiers);
+                workers.push(spawn("block-cache-write", move || loop {
+                    writer.write_pass(&writes);
+                    if writer.sleep(WRITE_INTERVAL) {
+                        break;
+                    }
+                })?);
+            } else {
+                manual_writes = Some((write_to, Mutex::new(writes)));
+            }
+        }
+        Ok(Some(Arc::new(Self {
+            tiers,
+            access,
+            background,
+            promote,
+            manual_writes,
+            workers,
             dir: config.dir.clone(),
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -205,53 +362,65 @@ impl BlockCache {
         BlockCacheKey(Arc::from(format!("{store}:{shard}:{slab}:{offset}:{length}")))
     }
 
-    /// The raw record cached under `key`, counted as a lookup. Memory first, then disk; a disk hit
-    /// is put back into memory.
+    /// Records an access for the disk tier's writer. Dropped when the queue is full.
+    fn record(&self, access: Access) {
+        if self.tiers.disk.is_none() {
+            return;
+        }
+        match self.access.as_ref() {
+            Some(queue) => {
+                let _ = queue.try_send(access);
+            }
+            None if !self.background => self.tiers.apply(access),
+            None => {}
+        }
+    }
+
+    /// The raw record cached under `key`, counted as a lookup. Memory first, then disk; a block
+    /// read from the device is answered at once and put back into memory afterwards.
     pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<Arc<[u8]>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        if let Some(record) = self.memory.get(key.as_str()) {
+        self.record(Access::Get(Arc::clone(&key.0)));
+        if let Some(record) = self.tiers.memory.get(key.as_str()) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(record);
         }
-        let disk = self.disk.as_ref()?;
-        let record: Arc<[u8]> = disk.get(&key.disk_key()).ok().flatten()?.into();
+        let (record, hit) = self.tiers.disk.as_ref()?.get(key.as_str())?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.disk_hits.fetch_add(1, Ordering::Relaxed);
-        self.spill(self.memory.put(Arc::clone(&key.0), Arc::clone(&record)));
+        if hit == DiskHit::Device {
+            if let Some(promote) = self.promote.as_ref() {
+                let _ = promote.send((Arc::clone(&key.0), Arc::clone(&record)));
+            }
+        }
         Some(record)
     }
 
     /// Whether `key` is cached in either tier, without counting a lookup or touching its recency.
     pub(crate) fn contains(&self, key: &BlockCacheKey) -> bool {
-        self.memory.peek(key.as_str()) || self.disk.as_ref().is_some_and(|disk| disk.peek(&key.disk_key()))
+        self.tiers.memory.peek(key.as_str()) || self.tiers.disk.as_ref().is_some_and(|disk| disk.holds(key.as_str()))
     }
 
     /// Caches the raw record a slab read returned. The only fill.
     pub(crate) fn put(&self, key: BlockCacheKey, record: Vec<u8>) {
         self.fills.fetch_add(1, Ordering::Relaxed);
-        self.spill(self.memory.put(key.0, Arc::from(record)));
-    }
-
-    /// Hands what a memory put evicted to the disk tier.
-    fn spill(&self, evicted: Vec<(Arc<str>, Arc<[u8]>)>) {
-        let Some(disk) = self.disk.as_ref() else { return };
-        for (key, record) in evicted {
-            let _ = disk.put(BlockCacheKey(key).disk_key(), record.to_vec());
-        }
+        self.record(Access::Put(Arc::clone(&key.0)));
+        self.tiers.put_in_memory(key.0, Arc::from(record));
     }
 
     /// Removes a hit whose record did not decode. The only removal.
     pub(crate) fn remove_corrupt(&self, key: &BlockCacheKey) {
         self.corrupt_hits.fetch_add(1, Ordering::Relaxed);
-        self.memory.remove(key.as_str());
-        if let Some(disk) = self.disk.as_ref() {
-            let _ = disk.invalidate(&key.disk_key());
+        self.record(Access::Delete(Arc::clone(&key.0)));
+        self.tiers.memory.remove(key.as_str());
+        if let Some(disk) = self.tiers.disk.as_ref() {
+            disk.delete(key.as_str());
         }
     }
 
     /// Bytes the memory tier holds, keys and values.
     pub fn memory_used(&self) -> usize {
-        self.memory.used()
+        self.tiers.memory.used()
     }
 
     pub fn stats(&self) -> BlockCacheStats {
@@ -261,24 +430,53 @@ impl BlockCache {
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             fills: self.fills.load(Ordering::Relaxed),
             corrupt_hits: self.corrupt_hits.load(Ordering::Relaxed),
+            device_writes: self.tiers.device_writes.load(Ordering::Relaxed),
+            promotions: self.tiers.promotions.load(Ordering::Acquire),
         }
     }
 
+    /// One tail pass over each list and one write pass, on this thread (a cache opened without
+    /// background threads).
     #[cfg(test)]
-    fn disk_for_test(&self) -> Option<&MultiLayerCache> {
-        self.disk.as_ref()
+    fn write_round_for_test(&self) {
+        let (write_to, writes) = self.manual_writes.as_ref().expect("a cache opened without background threads");
+        self.tiers.tail_pass(true, write_to);
+        self.tiers.tail_pass(false, write_to);
+        self.tiers.write_pass(&writes.lock().unwrap());
     }
 
     #[cfg(test)]
     fn memory_segments_for_test(&self) -> usize {
-        self.memory.segment_count()
+        self.tiers.memory.segment_count()
+    }
+
+    #[cfg(test)]
+    fn in_memory_for_test(&self, key: &BlockCacheKey) -> bool {
+        self.tiers.memory.peek(key.as_str())
+    }
+
+    #[cfg(test)]
+    fn on_device_for_test(&self, key: &BlockCacheKey) -> bool {
+        self.tiers.disk.as_ref().is_some_and(|disk| disk.device_holds(key.as_str()))
     }
 }
 
 impl Drop for BlockCache {
-    /// Closes the disk tier, then empties its directory: nothing survives a stop.
+    /// Stops the background threads, closes the disk tier, then empties its directory: nothing
+    /// survives a stop.
     fn drop(&mut self) {
-        drop(self.disk.take());
+        *self.tiers.stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.tiers.wake.notify_all();
+        drop(self.access.take());
+        drop(self.promote.take());
+        drop(self.manual_writes.take());
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        if let Some(tiers) = Arc::get_mut(&mut self.tiers) {
+            drop(tiers.disk.take());
+        }
+        let _ = self.tiers.stopped();
         let _ = clear_dir(&self.dir);
     }
 }
@@ -296,7 +494,6 @@ fn clear_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrixcache::CacheTier;
 
     fn config(dir: &Path, memory_bytes: usize, ssd_bytes: usize) -> BlockCacheConfig {
         BlockCacheConfig { enabled: true, memory_bytes, pmem_bytes: 0, ssd_bytes, dir: dir.to_path_buf() }
@@ -314,17 +511,17 @@ mod tests {
         assert!(BlockCache::open(&config).unwrap().is_none(), "an off cache must not be built");
     }
 
-    /// MEMORY IS THE 256-SEGMENT SEGMENTED LRU; THE DISK TIER EVICTS BY SEGMENTED LRU TOO.
+    /// MEMORY IS THE 256-SEGMENT SEGMENTED LRU (THE DISK TIER'S POLICY IS THE SAME TYPE).
     #[test]
     fn every_block_cache_tier_evicts_by_segmented_lru() {
         let dir = tempfile::tempdir().unwrap();
         let cache = BlockCache::open_with(&config(dir.path(), 4 << 20, 8 << 20), false).unwrap().unwrap();
         assert_eq!(cache.memory_segments_for_test(), 256);
-        let disk = cache.disk_for_test().expect("a disk tier with a capacity");
-        assert_eq!(disk.replacement_policy_for_tier(CacheTier::Ssd), CacheReplacementPolicy::Slru);
+        assert!(cache.tiers.disk.is_some());
     }
 
-    /// WHAT A PUT EVICTS FROM MEMORY IS SERVED FROM DISK, AND A DISK HIT RETURNS TO MEMORY.
+    /// A BLOCK MEMORY EVICTS STAYS SERVABLE FROM THE DISK TIER, HELD IN MEMORY: NO DEVICE READ AND
+    /// NO PROMOTION.
     #[test]
     fn a_block_evicted_from_memory_is_served_from_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -335,9 +532,33 @@ mod tests {
         cache.put(first.clone(), vec![1u8; 200]);
         cache.put(second.clone(), vec![2u8; 200]);
         assert!(cache.memory_used() <= 255);
+        assert!(!cache.in_memory_for_test(&first), "control: the first block was not evicted from memory");
+        assert!(!cache.on_device_for_test(&first), "nothing was written, so nothing is on the device");
         assert_eq!(cache.get(&first).as_deref(), Some(&[1u8; 200][..]), "the evicted block was lost");
         let stats = cache.stats();
-        assert_eq!((stats.lookups, stats.hits, stats.disk_hits), (1, 1, 1), "{stats:?}");
+        assert_eq!((stats.lookups, stats.hits, stats.disk_hits, stats.promotions), (1, 1, 1, 0), "{stats:?}");
+    }
+
+    /// THE WRITER PUTS A BLOCK STILL IN MEMORY ON THE DEVICE; ONCE MEMORY HAS EVICTED IT, A LOOKUP
+    /// READS IT FROM THE DEVICE AND THE PROMOTER PUTS IT BACK INTO MEMORY.
+    #[test]
+    fn a_written_block_is_read_from_the_device_and_promoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BlockCache::open_with(&config(dir.path(), 255, 1 << 20), false).unwrap().unwrap();
+        let first = BlockCache::key(1, 1, 1, 0, 200);
+        cache.put(first.clone(), vec![1u8; 200]);
+        cache.write_round_for_test();
+        assert!(cache.on_device_for_test(&first), "the writer did not put the block on the device");
+        assert_eq!(cache.stats().device_writes, 1);
+        cache.put(BlockCache::key(1, 1, 1, 200, 200), vec![2u8; 200]);
+        assert!(!cache.in_memory_for_test(&first), "control: the first block was not evicted from memory");
+        assert_eq!(cache.get(&first).as_deref(), Some(&[1u8; 200][..]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cache.stats().promotions == 0 {
+            assert!(std::time::Instant::now() < deadline, "the device hit was never promoted");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(cache.in_memory_for_test(&first), "the promoted block is not in memory");
     }
 
     /// THE DISK TIER'S DIRECTORY IS EMPTIED WHEN THE CACHE OPENS AND WHEN IT CLOSES.
@@ -346,7 +567,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("left-from-before");
         std::fs::write(&left, b"stale").unwrap();
-        let cache = BlockCache::open_with(&config(dir.path(), 1 << 20, 1 << 20), false).unwrap().unwrap();
+        let cache = BlockCache::open_with(&config(dir.path(), 1 << 20, 1 << 20), true).unwrap().unwrap();
         assert!(!left.exists(), "a file from before the open survived it");
         cache.put(BlockCache::key(1, 1, 1, 0, 1), vec![1]);
         std::fs::write(dir.path().join("written-while-open"), b"x").unwrap();

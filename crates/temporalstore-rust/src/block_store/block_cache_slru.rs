@@ -41,7 +41,10 @@ const ACTIVE: u8 = 16;
 #[derive(Debug)]
 struct Node {
     key: Arc<str>,
-    value: Arc<[u8]>,
+    /// The bytes, when this tier holds them in memory; `None` for a disk tier entry whose bytes
+    /// are on the device.
+    value: Option<Arc<[u8]>>,
+    size: usize,
     list: usize,
     flag: u8,
     prev: Option<usize>,
@@ -50,9 +53,12 @@ struct Node {
 
 impl Node {
     fn charge(&self) -> usize {
-        self.key.len() + self.value.len()
+        self.key.len() + self.size
     }
 }
+
+/// What a put or a removal pushed out: the key, and its bytes when the tier held them.
+pub(crate) type Evicted = (Arc<str>, Option<Arc<[u8]>>);
 
 /// One segment: an index and three doubly linked lists over one arena. `head` is the most recent
 /// end of a list, `tail` the end entries leave from.
@@ -120,7 +126,7 @@ impl Segment {
     }
 
     /// Removes `at` from its list and the index, returning its key and value.
-    fn erase(&mut self, at: usize) -> (Arc<str>, Arc<[u8]>) {
+    fn erase(&mut self, at: usize) -> Evicted {
         self.unlink(at);
         let node = self.arena[at].take().expect("a linked slot holds a node");
         self.used -= node.charge();
@@ -129,11 +135,11 @@ impl Segment {
         (node.key, node.value)
     }
 
-    fn insert(&mut self, key: Arc<str>, value: Arc<[u8]>) {
+    fn insert(&mut self, key: Arc<str>, value: Option<Arc<[u8]>>, size: usize) {
         if let Some(at) = self.index.get(&key).copied() {
             self.erase(at);
         }
-        let node = Node { key: key.clone(), value, list: HOT, flag: INIT, prev: None, next: None };
+        let node = Node { key: key.clone(), value, size, list: HOT, flag: INIT, prev: None, next: None };
         self.used += node.charge();
         let at = match self.free.pop() {
             Some(at) => {
@@ -150,7 +156,7 @@ impl Segment {
     }
 
     /// The put-time eviction: COLD first (ACTIVE to WARM, others out), then the WARM and HOT tails.
-    fn evict(&mut self, limit: usize, evicted: &mut Vec<(Arc<str>, Arc<[u8]>)>) {
+    fn evict(&mut self, limit: usize, evicted: &mut Vec<Evicted>) {
         if self.used < limit {
             return;
         }
@@ -170,8 +176,9 @@ impl Segment {
         }
     }
 
-    /// One maintainer pass over this segment. Entries it drops are not spilled.
-    fn maintain(&mut self, limit: usize) {
+    /// One maintainer pass over this segment. Entries it drops are not spilled, and are returned
+    /// so a disk tier can delete their bytes.
+    fn maintain(&mut self, limit: usize, dropped: &mut Vec<Evicted>) {
         let hot_limit = limit * HOT_PCT / 100;
         while self.list_used[HOT] > hot_limit {
             let Some(at) = self.tail[HOT] else { break };
@@ -189,29 +196,42 @@ impl Segment {
             if self.node(at).flag == ACTIVE {
                 self.move_to(at, WARM);
             } else {
-                self.erase(at);
+                dropped.push(self.erase(at));
             }
         }
     }
 }
 
-#[derive(Debug)]
+/// What the maintainer does with the entries it drops (a disk tier deletes their bytes).
+pub(crate) type OnDrop = Box<dyn Fn(Vec<Evicted>) + Send + Sync>;
+
 struct Shared {
     segments: Vec<Mutex<Segment>>,
     bytes_each_segment: AtomicUsize,
     stop: Mutex<bool>,
     wake: Condvar,
     running: AtomicBool,
+    on_drop: Option<OnDrop>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").field("segments", &self.segments.len()).finish_non_exhaustive()
+    }
 }
 
 impl Shared {
     fn maintain_all(&self, wait: bool) {
         let limit = self.bytes_each_segment.load(Ordering::Acquire);
+        let mut dropped = Vec::new();
         for segment in &self.segments {
             let guard = if wait { Some(segment.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) } else { segment.try_lock().ok() };
             if let Some(mut segment) = guard {
-                segment.maintain(limit);
+                segment.maintain(limit, &mut dropped);
             }
+        }
+        if let (Some(on_drop), false) = (self.on_drop.as_ref(), dropped.is_empty()) {
+            on_drop(dropped);
         }
     }
 }
@@ -227,6 +247,11 @@ impl SlruTier {
     /// A tier of `capacity` bytes. `maintainer` starts the two-second pass; tests drive
     /// [`SlruTier::maintain_now`] instead.
     pub(crate) fn new(capacity: usize, maintainer: bool) -> Self {
+        Self::with_drop(capacity, maintainer, None)
+    }
+
+    /// A tier whose maintainer hands what it drops to `on_drop`.
+    pub(crate) fn with_drop(capacity: usize, maintainer: bool, on_drop: Option<OnDrop>) -> Self {
         let segments = if capacity < NUM_SEGMENTS { 1 } else { NUM_SEGMENTS };
         let shared = Arc::new(Shared {
             segments: (0..segments).map(|_| Mutex::new(Segment::default())).collect(),
@@ -234,6 +259,7 @@ impl SlruTier {
             stop: Mutex::new(false),
             wake: Condvar::new(),
             running: AtomicBool::new(maintainer),
+            on_drop,
         });
         let maintainer = maintainer.then(|| {
             let shared = Arc::clone(&shared);
@@ -270,15 +296,22 @@ impl SlruTier {
         self.segment(key).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The value under `key`, stepping its flag INIT -> FETCHED -> ACTIVE.
+    /// The value under `key`, stepping its flag INIT -> FETCHED -> ACTIVE. `None` when absent, or
+    /// when the entry's bytes are on the device (see [`SlruTier::lookup`]).
     pub(crate) fn get(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.lookup(key).flatten()
+    }
+
+    /// Whether `key` is held, stepping its flag: `Some(Some(bytes))` when this tier holds the
+    /// bytes, `Some(None)` when they are on the device.
+    pub(crate) fn lookup(&self, key: &str) -> Option<Option<Arc<[u8]>>> {
         let mut segment = self.lock(key);
         let at = *segment.index.get(key)?;
         let node = segment.node_mut(at);
         if node.flag != ACTIVE {
             node.flag = if node.flag != FETCHED { FETCHED } else { ACTIVE };
         }
-        Some(Arc::clone(&node.value))
+        Some(node.value.clone())
     }
 
     /// Whether `key` is held, without touching its flag.
@@ -286,13 +319,30 @@ impl SlruTier {
         self.lock(key).index.contains_key(key)
     }
 
+    /// The bytes held under `key`, without touching its flag.
+    pub(crate) fn peek_value(&self, key: &str) -> Option<Arc<[u8]>> {
+        let segment = self.lock(key);
+        let at = *segment.index.get(key)?;
+        segment.node(at).value.clone()
+    }
+
     /// Inserts at the head of HOT and evicts the segment back under its share, returning what the
     /// eviction pushed out (for the disk tier).
     pub(crate) fn put(&self, key: Arc<str>, value: Arc<[u8]>) -> Vec<(Arc<str>, Arc<[u8]>)> {
+        let size = value.len();
+        self.put_entry(key, Some(value), size)
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect()
+    }
+
+    /// Inserts an entry of `size` bytes, held here (`Some`) or on the device (`None`), and evicts
+    /// the segment back under its share.
+    pub(crate) fn put_entry(&self, key: Arc<str>, value: Option<Arc<[u8]>>, size: usize) -> Vec<Evicted> {
         let limit = self.shared.bytes_each_segment.load(Ordering::Acquire);
         let mut evicted = Vec::new();
         let mut segment = self.lock(&key);
-        segment.insert(key, value);
+        segment.insert(key, value, size);
         segment.evict(limit, &mut evicted);
         evicted
     }
