@@ -16121,12 +16121,23 @@ mod selected_flush_tests {
             .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 1);
     }
 
+    /// A threshold the next record crosses and does not double: one byte past the piece as it
+    /// stands. A one-byte threshold is already past `HELD_PIECE_CAP_FACTOR` times itself, so the
+    /// cap would roll the piece under the sync and these tests would no longer see the roll left
+    /// to the barrier.
+    fn threshold_the_next_record_crosses(store: &LocalWriteAheadLogStore, shard: u64) -> u64 {
+        let writer = store.shard_writer(shard);
+        let mut inner = writer.lock_inner_raw();
+        let (_, header_len) = cached_wal_base(&mut inner, shard).unwrap();
+        inner.verified_len_by_shard[&shard].saturating_sub(header_len) + 1
+    }
+
     /// A PIECE FILLED WHILE A BARRIER SYNCS IS ROLLED BY THAT BARRIER, AFTER IT CERTIFIES, NEVER
     /// UNDER IT.
     ///
     /// Rolled on the append path, the piece was renamed out from under the sync, which then had to
     /// refuse and send every writer it covered round again: under concurrent writers, a steady
-    /// share of rolls. Here an append fills the piece (a one-byte threshold) between the barrier
+    /// share of rolls. Here an append fills the piece between the barrier
     /// taking its descriptor and its sync. The barrier must certify, and the piece must still roll,
     /// after it. Both group barriers. The planted switch `TS_PLANT_ROLL_UNDER_BARRIER` puts the
     /// roll back on the append path and must turn this red.
@@ -16140,7 +16151,7 @@ mod selected_flush_tests {
             let filler = store.clone();
             BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    set_wal_segment_bytes_for_test(Some(1));
+                    set_wal_segment_bytes_for_test(Some(threshold_the_next_record_crosses(&filler, 1)));
                     filler.append_with_sync(1, command(2), false).unwrap();
                 }));
             });
@@ -16240,7 +16251,7 @@ mod selected_flush_tests {
                 let filled = Arc::clone(&appended);
                 BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
                     *slot.borrow_mut() = Some(Box::new(move || {
-                        set_wal_segment_bytes_for_test(Some(1));
+                        set_wal_segment_bytes_for_test(Some(threshold_the_next_record_crosses(&filler, 1)));
                         filler.append_with_sync(1, command(2), false).unwrap();
                         filled.store(true, AtomicOrdering::SeqCst);
                     }));
