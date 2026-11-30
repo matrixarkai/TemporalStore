@@ -31,12 +31,46 @@ pub(crate) fn directory_fsyncs() -> u64 {
     DIRECTORY_FSYNCS.load(Ordering::Relaxed)
 }
 
-/// The file of slab `block_slab_id`, owned by shard `owner` (`None` for a slab no shard owns:
-/// the legacy shared writer's, checkpoint and imported slabs). Every slab lives at the store root
-/// today; the owner is carried so that a per-shard layout changes only this function.
+/// The file of slab `block_slab_id`, owned by shard `owner`. An owned slab lives in its shard's
+/// own directory; a slab no shard owns (the legacy shared writer's, checkpoint and imported slabs)
+/// lives at the store root.
 pub(super) fn slab_path_of(root: &Path, owner: Option<u64>, block_slab_id: u64) -> PathBuf {
-    let _ = owner;
-    root.join(format!("block_segment_{block_slab_id:020}.seg"))
+    let name = format!("block_segment_{block_slab_id:020}.seg");
+    match owner {
+        Some(shard) => shard_dir(root, shard).join(name),
+        None => root.join(name),
+    }
+}
+
+const SHARD_DIR_PREFIX: &str = "shard-";
+
+/// The directory holding the slab files shard `shard` owns.
+pub(super) fn shard_dir(root: &Path, shard: u64) -> PathBuf {
+    root.join(format!("{SHARD_DIR_PREFIX}{shard:020}"))
+}
+
+/// The shard a directory entry under the store root names, if it is a shard directory.
+pub(super) fn shard_of_dir_name(name: &str) -> Option<u64> {
+    name.strip_prefix(SHARD_DIR_PREFIX)?.parse().ok()
+}
+
+/// Every shard directory under the store root. A missing root has none.
+pub(super) fn shard_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(dirs),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let is_shard = entry.file_name().to_str().and_then(shard_of_dir_name).is_some();
+        if is_shard && entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
 }
 
 /// The root-level file of slab `block_slab_id`, for tests that address a root-level file

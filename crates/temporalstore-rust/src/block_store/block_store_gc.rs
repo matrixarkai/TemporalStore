@@ -776,7 +776,7 @@ impl BlockStore {
         if !removed.is_empty() {
             let batch = self.prepare_namespace(plans, &mut tickets)?;
             for ticket in &tickets { batch.execute(self, ticket)?; }
-            durable_namespace::sync_names(&root, true, delayed_destroy)?;
+            durable_namespace::sync_names_for(&root, batch.plan_owners(), true, delayed_destroy)?;
             let mut inner = self.catalog();
             for ticket in &tickets {
                 let completion = ticket.completion();

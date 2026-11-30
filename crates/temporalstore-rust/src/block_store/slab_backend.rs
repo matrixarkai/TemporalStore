@@ -356,13 +356,21 @@ pub(crate) trait SlabBackend: Send + Sync {
 /// operation it performs.
 pub(crate) struct LocalSlabBackend<'a> {
     root: &'a Path,
+    /// The store's owner index, naming each owned slab's shard directory. `None` addresses every
+    /// slab at the root.
+    owners: Option<&'a super::slab_record::OwnerIndex>,
 }
 
 impl<'a> LocalSlabBackend<'a> {
     /// Borrows the root rather than owning it, so a caller on a read path can make one without
     /// allocating: the block store already holds the root it would have cloned.
     pub(crate) fn new(root: &'a Path) -> Self {
-        Self { root }
+        Self { root, owners: None }
+    }
+
+    /// A backend over a store's files, resolving each owned slab to its shard's directory.
+    pub(crate) fn with_owners(root: &'a Path, owners: &'a super::slab_record::OwnerIndex) -> Self {
+        Self { root, owners: Some(owners) }
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -370,8 +378,7 @@ impl<'a> LocalSlabBackend<'a> {
     }
 
     fn path(&self, slab_id: u64) -> PathBuf {
-        // owner: resolved by the per-shard layout
-        super::slab_path_of(self.root, None, slab_id)
+        super::slab_path_of(self.root, self.owners.and_then(|owners| owners.owner_of(slab_id)), slab_id)
     }
 }
 
