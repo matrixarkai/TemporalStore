@@ -1101,7 +1101,11 @@ fn record_pressure_phases(
         // round with dirty buckets dumps another capped slice, and the log drains in
         // ceil(dirty / cap) rounds once writes stop.
         let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes(shard_id);
+        // UNFLUSHED: this only decides whether the stage dumps, and the flushed read encodes and
+        // writes every writer's queued index-log record under the stream lock to answer. The queue
+        // the read leaves out is at most one batch, and the dump this gate opens takes the flushed
+        // read it needs.
+        let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id);
         let index_log_dump_at = index_log_floor.max(self.inner.engine.latest_bucket_dump_image_bytes(shard_id));
         let index_log_over_floor = index_log_floor != 0
             && index_log_forces_dump(index_log_bytes, index_log_floor, index_log_dump_at);
