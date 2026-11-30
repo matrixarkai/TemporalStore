@@ -139,42 +139,32 @@ fn a_crash_back_to_the_durable_base_finds_every_acknowledged_key() {
     assert_eq!(run(false), 0, "a crash back to the durable base lost acknowledged keys");
 }
 
-/// THE CAP: a dump whose base image lags the log -- the later per-command rewrites never reached
-/// the disk -- must record a frontier no higher than the anchor of the bytes it made durable. The
-/// base is put back to an older version before the dump, the dump makes that version durable, the
-/// log is reclaimed, and the shard reopens from it. The plant records the frontier uncapped, which
-/// lets the reclaim free the records that version needs to replay.
+/// THE MOVED VALUES LEAVE THE LOG: a dump moves log-resident values into blocks, and the base it
+/// makes durable is its own image, which names the new block addresses. So the frontier it records
+/// is not pinned below the moved values' old log records, and the reclaim frees them. The plant
+/// persists the base file as it stands, which still names those log addresses: the frontier stays
+/// pinned and the reclaim frees nothing.
 #[test]
-fn a_dump_over_a_lagging_base_records_no_frontier_above_it() {
+fn a_dump_makes_its_moved_image_the_durable_base_and_the_log_is_reclaimed() {
     let run = |plant: bool| {
-        let _blocks = crate::engine::value_once_in_test(false);
+        let _resident = crate::engine::value_once_in_test(true);
         let dir = tempfile::tempdir().unwrap();
-        let base_path = dir.path().join("indexes").join("shard-1.index.json");
-        {
-            let engine = open(dir.path());
-            for item in 0..16 {
-                set(&engine, &format!("early-{item:02}"), &[b'a'; 48]);
-            }
-            let lagging = std::fs::read(&base_path).unwrap();
-            for item in 0..16 {
-                set(&engine, &format!("late-{item:02}"), &[b'b'; 48]);
-            }
-            std::fs::write(&base_path, &lagging).unwrap();
-            crate::engine::bucket_dump_manifest_methods::UNCAPPED_DUMPED_FRONTIER.with(|cell| cell.set(plant));
-            dump_everything(&engine, true);
-            crate::engine::bucket_dump_manifest_methods::UNCAPPED_DUMPED_FRONTIER.with(|cell| cell.set(false));
-            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-            let _ = engine.apply_storage_wal_reclaim(plan);
-            // What survives is the version the dump made durable, whatever was written since.
-            let durable = std::fs::read(&base_path).unwrap();
-            drop(engine);
-            std::fs::write(&base_path, &durable).unwrap();
+        let engine = open(dir.path());
+        for item in 0..32 {
+            set(&engine, &format!("moved-{item:02}"), &[b'm'; 48]);
         }
-        let reopened = open(dir.path());
-        (0..16).filter(|item| get(&reopened, &format!("late-{item:02}")).is_none()).count()
+        crate::engine::bucket_dump_manifest_methods::STALE_BASE_AT_DUMP.with(|cell| cell.set(plant));
+        dump_everything(&engine, true);
+        crate::engine::bucket_dump_manifest_methods::STALE_BASE_AT_DUMP.with(|cell| cell.set(false));
+        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+        let report = engine.apply_storage_wal_reclaim(plan);
+        for item in 0..32 {
+            assert_eq!(get(&engine, &format!("moved-{item:02}")), Some(vec![b'm'; 48]), "moved-{item:02}");
+        }
+        report.wal_records_removed
     };
-    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see an uncapped frontier");
-    assert_eq!(run(false), 0, "a frontier above the durable base's anchor let the reclaim free its records");
+    assert_eq!(run(true), 0, "the plant reclaimed the log, so this test cannot see a stale base");
+    assert!(run(false) > 0, "after a dump moved every value, the reclaim freed none of the log");
 }
 
 /// THE ROUND AFTER A RELOAD: the in-memory frontier is gone and a bucket's claim is unknown, yet the

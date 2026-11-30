@@ -87,8 +87,9 @@ thread_local! {
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the dumped-frontier tests: the dump completes but records no frontier.
     pub(super) static SKIP_DUMPED_FRONTIER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The plant for the durable-base cap: the recorded frontier ignores the durable base's anchor.
-    pub(super) static UNCAPPED_DUMPED_FRONTIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the dump's base barrier: persist the base file as it stands, which names the
+    /// log addresses the dump's moves just retired, instead of the dump's own image.
+    pub(super) static STALE_BASE_AT_DUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fault seam: stop `apply_bucket_dump_manifest_prune_with_retention_refs` dead between its two
@@ -780,14 +781,26 @@ impl TemporalEngine {
                 // their replay anchor, and below the oldest log record they still name. Truncation
                 // is bounded by this frontier, so a crash that brings back these bytes finds every
                 // record they need to replay or to read.
-                let durable = self.sync_base_image_durable(shard_id).map_err(|err| {
+                let image = installable_image(&manifest).map_err(|err| {
+                    Status::error("slot_dump_failed", format!("dump image unreadable: {err}"))
+                })?;
+                // A partial manifest carries no image, and nothing is ever written over the base
+                // from one; the last recorded frontier stands.
+                if image.is_empty() {
+                    return Ok(manifest);
+                }
+                #[cfg(test)]
+                let stale_file;
+                #[cfg(test)]
+                let image: &[u8] = if STALE_BASE_AT_DUMP.with(std::cell::Cell::get) {
+                    stale_file = std::fs::read(self.index_path(shard_id)).unwrap_or_default();
+                    &stale_file
+                } else {
+                    image
+                };
+                let (base_anchor, base_floor) = self.persist_dump_image_durable(shard_id, image).map_err(|err| {
                     Status::error("slot_dump_failed", format!("served index durability barrier failed: {err}"))
                 })?;
-                let Some((base_anchor, base_floor)) = durable else {
-                    return Ok(manifest);
-                };
-                #[cfg(test)]
-                let base_anchor = if UNCAPPED_DUMPED_FRONTIER.with(std::cell::Cell::get) { u64::MAX } else { base_anchor };
                 let wal_sequence = frontier.wal_sequence
                     .min(base_anchor)
                     .min(base_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
