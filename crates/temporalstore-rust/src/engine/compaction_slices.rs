@@ -207,6 +207,27 @@ fn finish_without_image_enabled() -> bool {
     FINISH_WITHOUT_IMAGE.with(std::cell::Cell::get)
 }
 
+/// Opts the calling thread into the IMAGE finish until dropped. The test build's default is the
+/// release finish (records only); a test of the image-writing finish says so, on every thread
+/// that runs a pass.
+#[cfg(test)]
+pub(super) struct ImageFinish;
+
+#[cfg(test)]
+impl ImageFinish {
+    pub(super) fn opt_in() -> Self {
+        FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+        ImageFinish
+    }
+}
+
+#[cfg(test)]
+impl Drop for ImageFinish {
+    fn drop(&mut self) {
+        FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
+    }
+}
+
 /// A finished pass and the checkpoint captured for it under the guard: the image, the WAL anchor it
 /// reflects, and the publication it must be written as.
 struct OffGuardPublish {
@@ -1748,6 +1769,7 @@ mod off_guard_finish_tests {
             fn drop(&mut self) { self.release(); }
         }
         let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
         let root = tempfile::tempdir().unwrap();
         let (engine, drain) = fixture(root.path(), true);
         let old = engine.string_block_address(1, "key-0").unwrap();
@@ -1760,6 +1782,7 @@ mod off_guard_finish_tests {
         let hook_parked = Arc::clone(&parked);
         let compact = std::thread::spawn(move || {
             let _placement = crate::engine::value_once_in_test(false);
+            let _image = super::ImageFinish::opt_in();
             OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(move |_, pass| {
                 assert!(pass.rewritten_block_refs > 0);
                 hook_parked.store(true, Ordering::Release);
@@ -1776,6 +1799,7 @@ mod off_guard_finish_tests {
         let expected_old = old.clone();
         let writer = std::thread::spawn(move || {
             let _placement = crate::engine::value_once_in_test(false);
+            let _image = super::ImageFinish::opt_in();
             assert_ne!(foreground.string_block_address(1, "key-0").unwrap(), expected_old);
             foreground.shards.with_state_mut(1, |state| assert!(state.is_some()));
             put(&foreground, 2, "peer", b"peer-value");
@@ -1810,6 +1834,7 @@ mod off_guard_finish_tests {
     #[test]
     fn failed_detached_barrier_keeps_sources_and_previous_base() {
         let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
         let root = tempfile::tempdir().unwrap();
         let (engine, drain) = fixture(root.path(), true);
         let before = std::fs::read(engine.index_path(1)).unwrap();
@@ -1828,6 +1853,7 @@ mod off_guard_finish_tests {
     #[test]
     fn wal_registration_finish_keeps_guarded_fallback() {
         let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
         let root = tempfile::tempdir().unwrap();
         let (engine, drain) = fixture(root.path(), false);
         OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(|_, _| {
@@ -1842,6 +1868,7 @@ mod off_guard_finish_tests {
     #[test]
     fn history_anchor_stays_inside_the_same_publication_gate() {
         let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
         let root = tempfile::tempdir().unwrap();
         let (engine, drain) = fixture(root.path(), true);
         let visited = Arc::new(AtomicBool::new(false));
@@ -1859,6 +1886,7 @@ mod off_guard_finish_tests {
     #[test]
     fn detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup() {
         let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
         let root = tempfile::tempdir().unwrap();
         let (engine, drain) = fixture(root.path(), true);
         let changed = engine.execute_durable(ExecuteRequest {
