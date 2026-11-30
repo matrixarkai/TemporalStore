@@ -16207,6 +16207,9 @@ mod selected_flush_tests {
             let mut inner = writer.lock_inner_raw();
             BarrierHold::take(&mut inner, &writer, 1)
         };
+        let forced = || crate::durability_metrics::snapshot()
+            .get("wal_roll_forced_past_cap").copied().unwrap_or(0);
+        let forced_before = forced();
         let mut largest = 0u64;
         let mut bases = std::collections::BTreeSet::new();
         for n in 2..=400u64 {
@@ -16219,9 +16222,13 @@ mod selected_flush_tests {
         }
         drop(hold);
         set_wal_segment_bytes_for_test(Some(0));
-        println!("largest held piece {largest} bytes, threshold {THRESHOLD}, pieces {}", bases.len());
+        let forced_rolls = forced().saturating_sub(forced_before);
+        println!("largest held piece {largest} bytes, threshold {THRESHOLD}, pieces {}, rolls forced past the cap {forced_rolls}", bases.len());
         // NON-VACUITY: the run wrote many thresholds' worth, so an uncapped piece ends far past the cap.
         assert!(bases.len() >= 3, "the held piece rolled {} time(s); largest {largest} bytes", bases.len() - 1);
+        // Every roll here happened under the hold, so each one is the cap's, and is counted.
+        assert!(forced_rolls >= (bases.len() - 1) as u64,
+            "{forced_rolls} roll(s) counted as forced past the cap, {} taken", bases.len() - 1);
         assert!(
             largest < HELD_PIECE_CAP_FACTOR * THRESHOLD + ONE_RECORD_SLACK,
             "a held piece grew to {largest} bytes against a cap of {}",
