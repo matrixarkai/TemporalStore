@@ -4319,6 +4319,19 @@ impl LocalWriteAheadLogStore {
             .unwrap_or(0)
     }
 
+    /// The last sequence each SEALED piece of this shard holds, oldest piece first. The active
+    /// piece is left out.
+    #[cfg(test)]
+    pub(crate) fn sealed_piece_last_sequences_for_test(&self, shard_id: ShardId) -> Vec<u64> {
+        let root = self.shard_writer(shard_id).lock_inner_raw().root.clone();
+        let active = write_ahead_log_path(&root, shard_id);
+        wal_segment_paths(&root, shard_id)
+            .into_iter()
+            .filter(|path| *path != active && path.exists())
+            .map(|path| last_wal_sequence_in(&path).map(|(last, _)| last).unwrap_or(0))
+            .collect()
+    }
+
     /// [`gc_before_sequence`](Self::gc_before_sequence) without the durable-index clamp,
     /// subject only to the tail-continuity and block-retention floors below.
     ///
