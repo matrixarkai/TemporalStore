@@ -2275,6 +2275,7 @@ jobs:
               engine::tests::a_dump_records_its_frontier_in_the_index_log::an_unknown_claim_is_bounded_by_the_recorded_frontier \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::after_a_reload_a_round_with_an_unknown_claim_lists_no_block \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_crash_back_to_the_durable_base_finds_every_acknowledged_key \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_over_a_lagging_base_records_no_frontier_above_it \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
               block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
               block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \

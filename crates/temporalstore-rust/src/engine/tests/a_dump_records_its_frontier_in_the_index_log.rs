@@ -139,6 +139,44 @@ fn a_crash_back_to_the_durable_base_finds_every_acknowledged_key() {
     assert_eq!(run(false), 0, "a crash back to the durable base lost acknowledged keys");
 }
 
+/// THE CAP: a dump whose base image lags the log -- the later per-command rewrites never reached
+/// the disk -- must record a frontier no higher than the anchor of the bytes it made durable. The
+/// base is put back to an older version before the dump, the dump makes that version durable, the
+/// log is reclaimed, and the shard reopens from it. The plant records the frontier uncapped, which
+/// lets the reclaim free the records that version needs to replay.
+#[test]
+fn a_dump_over_a_lagging_base_records_no_frontier_above_it() {
+    let run = |plant: bool| {
+        let _blocks = crate::engine::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let base_path = dir.path().join("indexes").join("shard-1.index.json");
+        {
+            let engine = open(dir.path());
+            for item in 0..16 {
+                set(&engine, &format!("early-{item:02}"), &[b'a'; 48]);
+            }
+            let lagging = std::fs::read(&base_path).unwrap();
+            for item in 0..16 {
+                set(&engine, &format!("late-{item:02}"), &[b'b'; 48]);
+            }
+            std::fs::write(&base_path, &lagging).unwrap();
+            crate::engine::bucket_dump_manifest_methods::UNCAPPED_DUMPED_FRONTIER.with(|cell| cell.set(plant));
+            dump_everything(&engine, true);
+            crate::engine::bucket_dump_manifest_methods::UNCAPPED_DUMPED_FRONTIER.with(|cell| cell.set(false));
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let _ = engine.apply_storage_wal_reclaim(plan);
+            // What survives is the version the dump made durable, whatever was written since.
+            let durable = std::fs::read(&base_path).unwrap();
+            drop(engine);
+            std::fs::write(&base_path, &durable).unwrap();
+        }
+        let reopened = open(dir.path());
+        (0..16).filter(|item| get(&reopened, &format!("late-{item:02}")).is_none()).count()
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see an uncapped frontier");
+    assert_eq!(run(false), 0, "a frontier above the durable base's anchor let the reclaim free its records");
+}
+
 /// THE ROUND AFTER A RELOAD: the in-memory frontier is gone and a bucket's claim is unknown, yet the
 /// round's plan comes from the recorded frontier and lists no block. The control records nothing, and
 /// the same round has to build the whole plan, which lists the dirty buckets' blocks.
