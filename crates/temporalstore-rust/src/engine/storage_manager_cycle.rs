@@ -633,7 +633,7 @@ impl TemporalEngine {
         let page_log_plan_built = request.enable_block_reclaim
             && self.storage_dump_wal_sequence(request.shard_id).unwrap_or(0) > 0;
         let mut wal_reclaim_plan = if page_log_plan_built {
-            self.storage_wal_reclaim_plan(
+            self.storage_wal_reclaim_plan_for_round(
                 request.shard_id,
                 request.follower_replay_cursors.clone(),
                 request.raft_snapshot_refs.clone(),
@@ -806,7 +806,7 @@ impl TemporalEngine {
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_reclaim_page");
         if request.enable_index_gc && !page_log_plan_built {
-            wal_reclaim_plan = self.storage_wal_reclaim_plan(
+            wal_reclaim_plan = self.storage_wal_reclaim_plan_for_round(
                 request.shard_id,
                 request.follower_replay_cursors.clone(),
                 request.raft_snapshot_refs.clone(),

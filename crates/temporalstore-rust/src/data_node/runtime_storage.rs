@@ -310,7 +310,7 @@ impl DataNodeRuntime {
             return None;
         }
         let plan_started = std::time::Instant::now();
-        let plan = self.inner.engine.storage_wal_reclaim_plan(
+        let plan = self.inner.engine.storage_wal_reclaim_plan_for_round(
             shard_id, options.follower_replay_cursors.clone(), options.raft_snapshot_refs.clone(),
         );
         super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_plan", plan_started);
