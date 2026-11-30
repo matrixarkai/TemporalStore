@@ -949,6 +949,25 @@ impl TemporalEngine {
                     &mut round,
                 )?;
             }
+            // A BLOCK THAT WOULD NOT READ FAILS THE WHOLE ROUND, AND THE ROUND MOVES NOTHING. Every
+            // block was read before anything is written, so nothing staged reaches the slab and every
+            // element keeps the block it had; the pass ends with the error and the next round starts
+            // over and meets the same block again. Moving the readable blocks and skipping the rest
+            // is gone.
+            if stats.skipped_unreadable > 0 {
+                let unreadable = stats.skipped_unreadable;
+                stats.reject_round_for_unreadable_blocks();
+                tracing::error!(
+                    shard_id,
+                    unreadable,
+                    drain_slabs = ?stats.drain_block_slab_ids(),
+                    "compaction round could not read its blocks; nothing moved"
+                );
+                return Err(Status::error(
+                    "block_compaction_failed",
+                    format!("{unreadable} block(s) could not be read; the compaction round moved nothing"),
+                ));
+            }
             round.write(&self.block_store, shard_id, &mut stats)
         })();
         phase_timing_elements(

@@ -1334,3 +1334,68 @@ fn a_compaction_round_writes_the_blocks_it_moves_in_one_write() {
     assert_every_key_reads(&engine, &expected, "after the pass");
     assert_index_agrees(&engine, "after the pass");
 }
+
+/// A BLOCK THAT WILL NOT READ FAILS THE WHOLE ROUND, AND THE ROUND MOVES NOTHING. The round reads
+/// every block it would move before it writes any; one failed read ends the pass with
+/// `block_compaction_failed`, nothing reaches the target slab, every element keeps the block it had,
+/// the drain slabs stay, and every key still reads. The next pass, with the block readable again,
+/// moves everything. Moving the readable blocks and skipping the unreadable one (the old behaviour)
+/// writes into the slab and moves blocks off the drain slabs, and this turns red.
+#[test]
+fn a_compaction_round_with_an_unreadable_block_fails_and_moves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = seed(&engine, 60);
+    let on_drain = |engine: &TemporalEngine| -> BTreeSet<(String, u64, u64, u64)> {
+        engine.shards.with_state(1, |owner_state| {
+            collect_live_block_entries(owner_state.unwrap())
+                .into_iter()
+                .filter(|entry| !entry.deleted && drain.contains(&entry.address.block_slab_id()))
+                .map(|entry| {
+                    (
+                        entry.object_key.to_string(),
+                        entry.address.block_slab_id(),
+                        entry.address.offset(),
+                        entry.address.length(),
+                    )
+                })
+                .collect()
+        })
+    };
+    let before = on_drain(&engine);
+    assert!(!before.is_empty(), "the fixture must leave live blocks on the drain slabs");
+    let records_before = engine.index_log_store.stats(1).last_sequence;
+    let _ = crate::block_store::take_owned_slab_writes_for_test();
+    let _ = super::super::compaction::take_round_writes_for_test();
+
+    // The fourth read of the first round fails; the three before it read fine.
+    crate::engine::fail_only_compaction_block_read_at_for_test(Some(3));
+    let failed = engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32);
+    crate::engine::fail_only_compaction_block_read_at_for_test(None);
+
+    let failure = failed.expect_err("a round with an unreadable block must fail");
+    assert_eq!(failure.code, "block_compaction_failed", "{failure:?}");
+    assert!(failure.message.contains("moved nothing"), "{failure:?}");
+    assert_eq!(super::super::compaction::take_round_writes_for_test(), 0, "the failed round wrote its blocks");
+    assert_eq!(crate::block_store::take_owned_slab_writes_for_test(), 0, "the failed round wrote into a slab");
+    assert_eq!(on_drain(&engine), before, "the failed round moved blocks off the drain slabs");
+    let slabs = engine.block_store.slab_ids().unwrap();
+    assert!(drain.iter().all(|slab| slabs.contains(slab)), "a drain slab went away after a failed round");
+    let mut relocations = 0usize;
+    engine.index_log_store.for_each_delta_record_above_anchor(1, 0, 0, |record| {
+        relocations += record.relocated_from.len();
+    }).expect("the durable relocation log must decode completely");
+    assert_eq!(relocations, 0, "the failed round recorded relocations");
+    assert_every_key_reads(&engine, &expected, "after the failed round");
+    assert_index_agrees(&engine, "after the failed round");
+    eprintln!(
+        "FAILED_ROUND log_sequence {records_before} -> {}",
+        engine.index_log_store.stats(1).last_sequence
+    );
+
+    // The next pass meets the same blocks, now readable, and moves all of them.
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
+    assert!(on_drain(&engine).is_empty(), "the retry left blocks on the drain slabs");
+    assert_every_key_reads(&engine, &expected, "after the retry");
+    assert_index_agrees(&engine, "after the retry");
+}
