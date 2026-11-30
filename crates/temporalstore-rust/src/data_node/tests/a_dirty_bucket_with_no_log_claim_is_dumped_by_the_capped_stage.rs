@@ -142,9 +142,8 @@ fn a_dirty_bucket_with_no_log_claim_opens_the_wal_slot_on_the_next_tick() {
     engine.dump_without_moving_for_test(1, 0..=LAST_BUCKET);
     assert_eq!(engine.materialize_periodic_resident_blocks(1, CAP), CAP, "the bounded move did not move a cap's worth");
     let options = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
-    // NON-VACUITY: a claim-0 bucket is dirty, and none of the slot's other gates is open.
+    // NON-VACUITY: a claim-0 bucket is dirty, and neither the byte nor the record gate is open.
     assert!(engine.has_dirty_bucket_without_wal_claim(1), "CONTROL: the move left no bucket dirty without a log claim");
-    assert!(engine.dirty_bucket_count(1) < options.dirty_bucket_pressure as u64, "CONTROL: the dirty-count gate is open");
     assert_eq!(runtime.undumped_wal_from_counters(1), Some((0, 0)), "CONTROL: the byte and record gates see undumped log");
 
     shard_guard::reset_holds();

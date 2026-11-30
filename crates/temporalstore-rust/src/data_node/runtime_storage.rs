@@ -1055,11 +1055,6 @@ fn record_pressure_phases(
             options.enable_prepare,
             vec![
                 storage_manager_pressure_signal(
-                    "dirty_slot_count",
-                    pressure.dirty_bucket_count as u64,
-                    options.dirty_bucket_pressure.max(1) as u64,
-                ),
-                storage_manager_pressure_signal(
                     "stale_page_segment_count",
                     pressure.stale_block_slab_count as u64,
                     options.stale_block_slab_pressure.max(1) as u64,
@@ -1077,11 +1072,11 @@ fn record_pressure_phases(
         // THE LOG BYTES ARE A TRIGGER OF THEIR OWN, and on a default deployment the only one.
         // Until the undumped log reaches the byte gate nothing here needs to look at a dirty bucket.
         // This stage used to run its dump, two plans and a reclaim on every round that found one
-        // dirty bucket, because `dirty_bucket_pressure` shipped at 1.
+        // dirty bucket, because a dirty-bucket-count trigger shipped at 1 (since removed: the dump
+        // gate is the log alone).
         let wal_bytes_pressure = options.min_undumped_wal_bytes > 0
             && pressure.wal_bytes >= options.min_undumped_wal_bytes;
-        let gate_pressure = pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1)
-            || pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1)
+        let gate_pressure = pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1)
             || wal_bytes_pressure;
         // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE DUMP TOO. The periodic value move re-files a
         // bucket dirty without writing a log record, so its claim is 0 and it adds nothing to the
@@ -1208,21 +1203,12 @@ fn record_pressure_phases(
             options.enable_wal_reclaim && dump_pressure,
             vec![
                 storage_manager_pressure_signal(
-                    "dirty_slot_count",
-                    pressure.dirty_bucket_count as u64,
-                    options.dirty_bucket_pressure.max(1) as u64,
-                ),
-                storage_manager_pressure_signal(
                     "undumped_wal_records",
                     pressure.undumped_wal_records,
                     options.min_undumped_wal_records.max(1),
                 ),
             ],
             storage_manager_trigger_reasons(&[
-                (
-                    pressure.dirty_bucket_count >= options.dirty_bucket_pressure.max(1),
-                    "dirty_slot_pressure",
-                ),
                 (
                     pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1),
                     "undumped_wal_pressure",
@@ -2689,9 +2675,6 @@ fn record_pressure_phases(
         }
         let engine = &self.inner.engine;
         let dirty = engine.dirty_bucket_count(shard_id);
-        if dirty >= options.dirty_bucket_pressure.max(1) as u64 {
-            return SlotGate::Counter(true);
-        }
         // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE SLOT, as it opens the stage: it adds nothing to
         // the undumped bytes or records below, and left alone it holds the log's reclaim frontier.
         // The dirty set is ordered by claim, so its published front reads 0 exactly when some dirty

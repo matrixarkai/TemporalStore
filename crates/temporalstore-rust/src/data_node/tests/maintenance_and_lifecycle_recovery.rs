@@ -1643,7 +1643,6 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
         StorageManagerOptions {
             max_dump_buckets_per_round: 16,
             min_undumped_wal_records: 1,
-            dirty_bucket_pressure: 1,
             stale_block_slab_pressure: 1,
             reclaimable_physical_bytes_pressure: 1,
             cache_memory_bytes_pressure: 1,
@@ -1705,15 +1704,11 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     assert!(reclaim_wal
         .signals
         .iter()
-        .any(|signal| signal.name == "dirty_slot_count" && signal.over_threshold));
-    assert!(reclaim_wal
-        .signals
-        .iter()
         .any(|signal| signal.name == "undumped_wal_records" && signal.over_threshold));
     assert!(reclaim_wal
         .trigger_reasons
         .iter()
-        .any(|reason| reason == "dirty_slot_pressure" || reason == "undumped_wal_pressure"));
+        .any(|reason| reason == "undumped_wal_pressure"));
     let reclaim_memory = report
         .pressure_decisions
         .iter()
@@ -1793,7 +1788,6 @@ fn the_index_stage_counts_a_dump_under_the_reason_that_issued_it() {
             max_dump_buckets_per_round: wal_stage_cap,
             min_undumped_wal_records: 1,
             min_undumped_wal_bytes: 1,
-            dirty_bucket_pressure: 1,
             ..StorageManagerOptions::default()
         });
         assert!(report.status.ok, "{report:?}");
@@ -1844,7 +1838,6 @@ fn under_the_exclusive_count_the_last_dirty_bucket_is_held_for_good() {
         max_dump_buckets_per_round: 1,
         min_undumped_wal_records: 1,
         min_undumped_wal_bytes: 1,
-        dirty_bucket_pressure: 1,
         ..StorageManagerOptions::default()
     };
     let _plant = crate::engine::PlantExclusiveClaimCount::on();
@@ -1896,7 +1889,6 @@ fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_ind
         max_dump_buckets_per_round: 1,
         min_undumped_wal_records: 1,
         min_undumped_wal_bytes: 1,
-        dirty_bucket_pressure: 1,
         ..StorageManagerOptions::default()
     };
     let mut report = runtime.run_storage_manager_once(1, options());
@@ -1980,7 +1972,6 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
             StorageManagerOptions {
                 max_dump_buckets_per_round: 64,
                 min_undumped_wal_records: 1,
-                dirty_bucket_pressure: 1,
                 stale_block_slab_pressure: 1,
                 reclaimable_physical_bytes_pressure: 1,
                 cache_memory_bytes_pressure: 1,
@@ -7589,7 +7580,6 @@ fn a_capped_index_dump_still_reclaims() {
             index_gc_max_dump_buckets_per_round: cap,
             // The old trigger, on purpose: these rounds exist to reclaim a small fixture's log, which
             // the shipped byte gate would (correctly) leave alone.
-            dirty_bucket_pressure: 1,
             min_undumped_wal_bytes: 1,
             ..StorageManagerOptions::default()
         };
@@ -7711,7 +7701,6 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
         }
     }
     let gate_crossed = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
@@ -9775,7 +9764,6 @@ fn the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable() {
         4_096
     };
     let options = StorageManagerOptions {
-        dirty_bucket_pressure: 1,
         min_undumped_wal_records: 1,
         max_dump_buckets_per_round,
         ..StorageManagerOptions::default()
@@ -12217,7 +12205,6 @@ fn a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses() {
     let options = StorageManagerOptions {
         max_dump_buckets_per_round: 16,
         min_undumped_wal_records: 1,
-        dirty_bucket_pressure: 1,
         ..StorageManagerOptions::default()
     };
     let report = runtime.run_storage_manager_once(1, options.clone());
