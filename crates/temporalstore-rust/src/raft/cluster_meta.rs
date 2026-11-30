@@ -29,6 +29,7 @@ impl MetaRaftCluster {
             nodes.insert(node_id, new_meta_node(node_id, RaftRole::Follower));
         }
         Ok(Self {
+            network: None,
             inner: Arc::new(RwLock::new(MetaRaftClusterInner {
                 leader_id,
                 nodes,
@@ -669,12 +670,15 @@ impl MetaRaftCluster {
         &self,
         ask: impl FnOnce(&SingleNodeMeta) -> T,
     ) -> Option<T> {
+        if self.network.is_some() {
+            return self.read_meta().ok().map(|meta| ask(&meta));
+        }
         let inner = self.inner.read().expect("meta raft lock poisoned");
         let leader_commit_index = inner.nodes.get(&inner.leader_id)?.commit_index;
         inner
             .nodes
             .values()
-            .filter(|node| node.alive && node.commit_index >= leader_commit_index)
+            .filter(|node| node.alive && node.applied_index >= leader_commit_index)
             .min_by_key(|node| node.id)
             .map(|node| ask(&node.meta))
     }
@@ -684,6 +688,14 @@ impl MetaRaftCluster {
     }
 
     pub(super) fn read_meta(&self) -> Result<SingleNodeMeta, Status> {
+        if let Some(network) = &self.network {
+            let metrics = network.raft.metrics();
+            let metrics = metrics.borrow();
+            if metrics.running_state.is_err() || metrics.last_applied.is_none() {
+                return Err(Status::error("leader_unavailable", "metadata replica is not ready"));
+            }
+            return Ok(network.state.view());
+        }
         let inner = self.inner.read().expect("meta raft lock poisoned");
         let leader_commit_index = inner
             .nodes
@@ -693,18 +705,23 @@ impl MetaRaftCluster {
         inner
             .nodes
             .values()
-            .filter(|node| node.alive && node.commit_index >= leader_commit_index)
+            .filter(|node| node.alive && node.applied_index >= leader_commit_index)
             .min_by_key(|node| node.id)
             .map(|node| node.meta.clone())
             .ok_or_else(|| Status::error("leader_unavailable", "meta raft has no readable quorum"))
     }
 
     pub(super) fn propose_inner(&self, command: MetaCommand) -> Result<Option<Status>, RaftError> {
+        let entry_bytes = json_size_bytes(&command);
+        if let Some(network) = &self.network {
+            let limit = self.config().max_memory_replicate_log_bytes;
+            if entry_bytes > limit {
+                return Err(RaftError::LogEntryTooLarge { bytes: entry_bytes, limit });
+            }
+            return network.propose(command).map(Some);
+        }
         let mut inner = self.inner.write().expect("meta raft lock poisoned");
         inner.ensure_live_leader()?;
-        let entry_bytes = serde_json::to_vec(&command)
-            .map(|bytes| bytes.len() as u64)
-            .unwrap_or_default();
         if entry_bytes > inner.config.max_memory_replicate_log_bytes {
             return Err(RaftError::LogEntryTooLarge {
                 bytes: entry_bytes,
@@ -717,10 +734,20 @@ impl MetaRaftCluster {
             return Err(RaftError::NoMajority { live, required });
         }
         let leader_id = inner.leader_id;
+        let leader_commit_index = inner.nodes[&leader_id].commit_index;
+        if inner
+            .nodes
+            .values()
+            .any(|node| node.alive && node.applied_index < leader_commit_index)
+        {
+            inner.catch_up_live_followers()?;
+        }
         let leader = inner
             .nodes
             .get(&leader_id)
             .ok_or(RaftError::LeaderUnavailable)?;
+        let previous_index = meta_node_last_log_or_snapshot_index(leader);
+        let previous_term = meta_node_last_log_or_snapshot_term(leader);
         let entry = MetaLogEntry {
             term: leader.current_term,
             // Numbered from the log *or the installed snapshot*, whichever is
@@ -731,23 +758,29 @@ impl MetaRaftCluster {
             // skipped as a duplicate, and `propose_mutation` turns "not applied"
             // into `Status::ok`, so the change was discarded and reported
             // successful.
-            index: meta_node_last_log_or_snapshot_index(leader) + 1,
+            index: previous_index + 1,
+            leader_time_ms: current_time_ms(),
+            command_bytes: Some(entry_bytes),
             command,
         };
-        let mut replicated = 0;
+        let mut replicated = Vec::new();
         for node in inner.nodes.values_mut().filter(|node| node.alive) {
-            append_meta_entry(node, entry.clone());
-            replicated += 1;
+            if meta_node_log_term(node, previous_index) == Some(previous_term)
+                && append_meta_entry(node, entry.clone())
+            {
+                replicated.push(node.id);
+            }
         }
-        if replicated < required {
+        if replicated.len() < required {
             return Err(RaftError::NoMajority {
-                live: replicated,
+                live: replicated.len(),
                 required,
             });
         }
         let mut leader_status = None;
-        for node in inner.nodes.values_mut().filter(|node| node.alive) {
-            node.commit_index = entry.index;
+        for node_id in replicated {
+            let node = inner.nodes.get_mut(&node_id).expect("acknowledging replica still present");
+            node.commit_index = node.commit_index.max(entry.index);
             let status = apply_meta_committed(node);
             if node.id == leader_id {
                 leader_status = status;
@@ -832,10 +865,10 @@ impl MetaRaftCluster {
         if !node.alive {
             return Err(RaftError::NodeNotFound(node_id));
         }
-        if node.commit_index < status.commit_index {
+        if node.applied_index < status.commit_index {
             return Err(RaftError::ReplicaLagging {
                 replica_id: node_id,
-                replica_commit_index: node.commit_index,
+                replica_commit_index: node.applied_index,
                 leader_commit_index: status.commit_index,
             });
         }
@@ -863,22 +896,24 @@ impl MetaRaftCluster {
         if !options.enable_read_from_follower && node_id != inner.leader_id {
             return Err(RaftError::NotLeader { node_id });
         }
-        drop(inner);
         match options.strategy {
-            RaftReadStrategy::RelaxRead => {
-                let status = self.status();
-                Ok(ReadIndexResponse {
-                    leader_id: status.leader_id,
-                    node_id,
-                    term: status.current_term,
-                    read_index: self.commit_index(node_id)?,
-                })
+            RaftReadStrategy::RelaxRead => Ok(ReadIndexResponse {
+                leader_id: inner.leader_id,
+                node_id,
+                term: node.current_term,
+                read_index: node.applied_index,
+            }),
+            RaftReadStrategy::LeaseRead | RaftReadStrategy::ReadIndex => {
+                drop(inner);
+                self.read_index(node_id)
             }
-            RaftReadStrategy::LeaseRead | RaftReadStrategy::ReadIndex => self.read_index(node_id),
         }
     }
 
     pub fn status(&self) -> RaftClusterStatus {
+        if let Some(network) = &self.network {
+            return network.status();
+        }
         self.inner.read().expect("meta raft lock poisoned").status()
     }
 
@@ -935,6 +970,7 @@ impl MetaRaftCluster {
             .ok_or(RaftError::LeaderUnavailable)?;
         let mut node = new_meta_node(node_id, RaftRole::Follower);
         node.current_term = leader.current_term;
+        node.meta.set_conviction_lock(leader.meta.conviction_lock_enabled());
         install_meta_leader_snapshot_tail(
             &mut node,
             leader.installed_snapshot_index,
@@ -942,8 +978,8 @@ impl MetaRaftCluster {
             leader.log.clone(),
             leader.commit_index,
             leader.state.clone(),
-            leader.meta.clone(),
-        );
+            leader.meta.export_snapshot(),
+        )?;
         inner.nodes.insert(node_id, node);
         Ok(())
     }
@@ -984,13 +1020,15 @@ impl MetaRaftCluster {
             let leader_state = leader.state.clone();
             let leader_snapshot_index = leader.installed_snapshot_index;
             let leader_snapshot_term = leader.installed_snapshot_term;
-            let leader_meta = leader.meta.clone();
+            let leader_policy = leader.meta.conviction_lock_enabled();
+            let leader_meta = (!plan.add_voters.is_empty()).then(|| leader.meta.export_snapshot());
             for node_id in &plan.add_voters {
                 if inner.nodes.contains_key(node_id) {
                     continue;
                 }
                 let mut node = new_meta_node(*node_id, RaftRole::Follower);
                 node.current_term = leader_term;
+                node.meta.set_conviction_lock(leader_policy);
                 install_meta_leader_snapshot_tail(
                     &mut node,
                     leader_snapshot_index,
@@ -998,8 +1036,8 @@ impl MetaRaftCluster {
                     leader_log.clone(),
                     leader_commit_index,
                     leader_state.clone(),
-                    leader_meta.clone(),
-                );
+                    leader_meta.as_ref().expect("adding voter requires metadata").clone(),
+                )?;
                 inner.nodes.insert(*node_id, node);
             }
         }
@@ -1035,17 +1073,22 @@ impl MetaRaftCluster {
             .log
             .iter()
             .rev()
-            .find(|entry| entry.index <= leader.commit_index)
+            .find(|entry| entry.index <= leader.applied_index)
             .map(|entry| entry.term)
-            .unwrap_or(leader.current_term);
+            .unwrap_or(leader.installed_snapshot_term);
         Ok(MetaRaftSnapshot {
             last_included_term,
-            last_included_index: leader.commit_index,
+            last_included_index: leader.applied_index,
             state: leader.state.clone(),
+            metadata: Some(leader.meta.export_snapshot()),
         })
     }
 
     pub fn export_meta_snapshot(&self) -> Result<MetaSnapshot, RaftError> {
+        if self.network.is_some() {
+            return self.read_meta().map(|meta| meta.export_snapshot())
+                .map_err(|_| RaftError::LeaderUnavailable);
+        }
         let inner = self.inner.read().expect("meta raft lock poisoned");
         let leader = inner
             .nodes
@@ -1059,6 +1102,16 @@ impl MetaRaftCluster {
         &self,
         snapshot: MetaSnapshot,
     ) -> Result<(), RaftError> {
+        if let Some(network) = &self.network {
+            let status = network.propose(MetaCommand::ApplyMutation(
+                MetaMutation::InstallSnapshot(Box::new(snapshot)),
+            ))?;
+            return if status.ok {
+                Ok(())
+            } else {
+                Err(RaftError::InvalidConfig(status.message))
+            };
+        }
         let validated_meta = SingleNodeMeta::default();
         let status = validated_meta.install_snapshot(snapshot.clone()).status;
         if !status.ok {
@@ -1082,25 +1135,18 @@ impl MetaRaftCluster {
             last_included_term: leader.current_term,
             last_included_index: leader.commit_index,
             state: route_state,
+            metadata: Some(snapshot),
         };
         for node in inner.nodes.values_mut().filter(|node| node.alive) {
-            install_meta_snapshot_state(node, raft_snapshot.clone());
-            // Installed into the node's own metadata rather than into a fresh
-            // default that replaces it. A snapshot carries metadata, not the
-            // configuration of the process holding it, and replacing the whole
-            // meta discarded the conviction lock along with the event bus, the
-            // metrics recorder and the counters -- the last three documented as
-            // shared by clone, so every handle taken before the install was
-            // quietly left writing to an orphan.
-            let status = node.meta.install_snapshot(snapshot.clone()).status;
-            if !status.ok {
-                return Err(RaftError::InvalidConfig(status.message));
-            }
+            install_meta_snapshot_state(node, raft_snapshot.clone())?;
         }
         Ok(())
     }
 
     pub fn maybe_trigger_snapshot(&self) -> Result<RaftSnapshotTriggerReport, RaftError> {
+        if let Some(network) = &self.network {
+            return network.trigger_snapshot(self.config().max_applied_log_bytes);
+        }
         let (should_trigger, report) = {
             let inner = self.inner.read().expect("meta raft lock poisoned");
             let leader = inner
@@ -1108,12 +1154,7 @@ impl MetaRaftCluster {
                 .get(&inner.leader_id)
                 .filter(|node| node.alive && node.role == RaftRole::Leader)
                 .ok_or(RaftError::LeaderUnavailable)?;
-            let applied_index = leader
-                .applied
-                .iter()
-                .next_back()
-                .copied()
-                .unwrap_or_default();
+            let applied_index = leader.applied_index;
             let applied_log_bytes =
                 meta_log_bytes_after(&leader.log, leader.installed_snapshot_index);
             let mut report = RaftSnapshotTriggerReport {
@@ -1146,7 +1187,7 @@ impl MetaRaftCluster {
             let mut inner = self.inner.write().expect("meta raft lock poisoned");
             for node in inner.nodes.values_mut().filter(|node| node.alive) {
                 if snapshot.last_included_index >= node.commit_index {
-                    install_meta_snapshot_state(node, snapshot.clone());
+                    install_meta_snapshot_state(node, snapshot.clone())?;
                 }
             }
         }
@@ -1169,8 +1210,7 @@ impl MetaRaftCluster {
                 local_commit_index: node.commit_index,
             });
         }
-        install_meta_snapshot_state(node, snapshot);
-        Ok(())
+        install_meta_snapshot_state(node, snapshot)
     }
 
     pub fn remove_node(&self, node_id: RaftNodeId) -> Result<(), RaftError> {
@@ -1208,7 +1248,7 @@ impl MetaRaftCluster {
         let leader_state = leader.state.clone();
         let leader_snapshot_index = leader.installed_snapshot_index;
         let leader_snapshot_term = leader.installed_snapshot_term;
-        let leader_meta = leader.meta.clone();
+        let leader_meta = leader.meta.export_snapshot();
         let node = inner
             .nodes
             .get_mut(&node_id)
@@ -1221,8 +1261,7 @@ impl MetaRaftCluster {
             leader_commit_index,
             leader_state,
             leader_meta,
-        );
-        Ok(())
+        )
     }
 
     pub fn catch_up_live_followers(&self) -> Result<Vec<RaftNodeId>, RaftError> {

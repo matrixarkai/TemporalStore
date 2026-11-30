@@ -1577,7 +1577,7 @@ fn metaserver_raft_apply_health_reports_commit_to_apply_lag() {
     {
         let mut inner = meta.inner.write().expect("meta raft lock poisoned");
         let node = inner.nodes.get_mut(&11).unwrap();
-        node.applied.clear();
+        node.applied_index = 0;
     }
 
     let health = meta.apply_health(0);
@@ -1797,7 +1797,13 @@ fn metaserver_snapshot_bootstraps_lagging_meta_replica() {
     let snapshot = meta.create_snapshot().unwrap();
 
     meta.set_alive(12, true).unwrap();
+    let snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
     meta.install_snapshot(12, snapshot).unwrap();
+    let inner = meta.inner.read().unwrap();
+    assert!(inner.nodes[&12].meta.export_snapshot().shards.iter().any(
+        |(shard_id, location)| *shard_id == 9 && location.server_addr == "server-snapshot"
+    ));
+    drop(inner);
     assert_eq!(
         meta.get_shard_location(12, 9).unwrap(),
         Some(ShardLocation {
@@ -1812,13 +1818,11 @@ fn metaserver_snapshot_bootstraps_lagging_meta_replica() {
     assert_eq!(meta.commit_index(12).unwrap(), 1);
 }
 
-/// Start a meta raft runtime whose applied log is over the compaction threshold
-/// the moment anything is written, with `snapshot_check_interval_ms` as given.
-fn meta_runtime_for_snapshot_wiring(
+fn meta_runtime_options_for_snapshot_wiring(
     snapshot_check_interval_ms: u64,
     base_port: u16,
-) -> ProductionMetaRaftRuntime {
-    ProductionMetaRaftRuntime::start(ProductionMetaRaftRuntimeOptions {
+) -> ProductionMetaRaftRuntimeOptions {
+    ProductionMetaRaftRuntimeOptions {
         forbid_self_clearing_conviction: false,
         snapshot_check_interval_ms,
         engine: ProductionRaftEngineKind::TemporalRaft,
@@ -1845,8 +1849,32 @@ fn meta_runtime_for_snapshot_wiring(
         election_tick_ms: 2,
         failure_detector_interval_ms: 10_000,
         stale_server_after_ms: 0,
-    })
+    }
+}
+
+fn meta_runtime_for_snapshot_wiring(
+    snapshot_check_interval_ms: u64,
+    base_port: u16,
+) -> ProductionMetaRaftRuntime {
+    ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(
+        snapshot_check_interval_ms,
+        base_port,
+    ))
     .unwrap()
+}
+
+#[test]
+fn metaserver_raft_rejects_duplicate_peer_id_or_address() {
+    let valid = meta_runtime_options_for_snapshot_wiring(0, 17131);
+    assert!(valid.validate().is_ok());
+
+    let mut duplicate_id = valid.clone();
+    duplicate_id.nodes[1].node_id = duplicate_id.nodes[0].node_id;
+    assert!(matches!(duplicate_id.validate(), Err(RaftError::InvalidConfig(_))));
+
+    let mut duplicate_address = valid;
+    duplicate_address.nodes[1].addr = duplicate_address.nodes[0].addr.clone();
+    assert!(matches!(duplicate_address.validate(), Err(RaftError::InvalidConfig(_))));
 }
 
 #[test]

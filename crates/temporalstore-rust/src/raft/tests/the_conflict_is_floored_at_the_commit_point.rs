@@ -67,6 +67,8 @@ fn meta_entry(index: u64, term: u64, addr: &str) -> MetaLogEntry {
     MetaLogEntry {
         term,
         index,
+        leader_time_ms: 0,
+        command_bytes: None,
         command: MetaCommand::ApplyMutation(MetaMutation::RegisterShard(RegisterShardRequest {
             shard_id: SHARD,
             server_addr: addr.to_string(),

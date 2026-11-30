@@ -8,9 +8,8 @@
 //! though -- the `MetaState` summary AND `SingleNodeMeta`, the metadata store that actually answers
 //! reads -- and the installer assigned the first while leaving the second untouched.
 //!
-//! Three of the four callers therefore left `node.meta` describing a log the node no longer has.
-//! The fourth, the joint-consensus path, repairs it immediately afterwards with its own
-//! `node.meta = leader_meta.clone()`, which is the shape every caller needs.
+//! Catch-up installs the leader's metadata into the follower's own store. Sharing the
+//! leader's store would allow a write on one replica to bypass the other's apply index.
 //!
 //! That field is not a spare copy. `read_meta` and `with_readable_meta` pick the LOWEST-id node
 //! whose commit point has reached the leader's and answer from ITS `node.meta`, so an unreconciled
@@ -19,10 +18,8 @@
 //! alive, and is handed the leader's commit point, so it passes that filter at once while holding
 //! nothing: the entries it would have replayed from were compacted out of the log it was given.
 //!
-//! The apply loop cannot repair it either. `apply_meta_committed` is guarded by
-//! `node.applied.insert(index)`, a set rather than a contiguous cursor, and the installer seeds
-//! that set with `1..=leader_snapshot_index` without applying anything -- so every one of those
-//! indexes is permanently marked done against an empty store.
+//! Entries covered by a snapshot may already be compacted, so advancing the apply cursor
+//! requires restoring the corresponding metadata store.
 //!
 //! The same installer also ASSIGNED the commit point rather than raising it, so a node admitted for
 //! being behind on its log while ahead on its commit point was pulled backwards.
@@ -48,6 +45,8 @@ fn meta_entry(index: u64, term: u64, addr: &str) -> MetaLogEntry {
     MetaLogEntry {
         term,
         index,
+        leader_time_ms: 0,
+        command_bytes: None,
         command: MetaCommand::ApplyMutation(MetaMutation::RegisterShard(registration(addr))),
     }
 }
@@ -120,7 +119,7 @@ fn a_meta_catch_up_does_not_pull_a_node_backwards() {
     node.commit_index = 3;
     apply_meta_committed(&mut node);
     assert_eq!(
-        node.applied.iter().next_back().copied().unwrap_or_default(),
+        node.applied_index,
         3,
         "fixture: the node must really have applied through 3"
     );
@@ -138,8 +137,9 @@ fn a_meta_catch_up_does_not_pull_a_node_backwards() {
         leader_log,
         1,
         MetaState::default(),
-        leader_meta,
-    );
+        leader_meta.export_snapshot(),
+    )
+    .unwrap();
 
     assert!(
         node.commit_index >= 3,
@@ -147,9 +147,9 @@ fn a_meta_catch_up_does_not_pull_a_node_backwards() {
         node.commit_index
     );
     assert!(
-        node.applied.iter().next_back().copied().unwrap_or_default() <= node.commit_index,
+        node.applied_index <= node.commit_index,
         "the apply point must never exceed the commit point ({:?} > {})",
-        node.applied.iter().next_back(),
+        node.applied_index,
         node.commit_index
     );
 }
@@ -180,5 +180,113 @@ fn a_node_genuinely_behind_is_still_caught_up() {
         cluster.get(SHARD).location.map(|l| l.server_addr),
         Some("host-a:1".to_string()),
         "the caught-up follower must be able to answer the committed registration"
+    );
+}
+
+#[test]
+fn metaserver_snapshot_catch_up_keeps_replica_state_independent() {
+    let cluster = MetaRaftCluster::new([1, 2, 3]);
+    cluster.catch_up(3).unwrap();
+    cluster.set_alive(3, false).unwrap();
+
+    assert!(cluster.register(registration("host-a:1")).status.ok);
+    {
+        let inner = cluster.inner.read().unwrap();
+        assert_eq!(addr_in_the_metadata_store(&inner.nodes[&3]), None);
+    }
+
+    cluster.set_alive(3, true).unwrap();
+    cluster.catch_up(3).unwrap();
+    let inner = cluster.inner.read().unwrap();
+    assert_eq!(
+        addr_in_the_metadata_store(&inner.nodes[&3]).as_deref(),
+        Some("host-a:1")
+    );
+}
+
+#[test]
+fn metaserver_snapshot_catch_up_restores_missed_entries_before_next_commit() {
+    let cluster = MetaRaftCluster::new([1, 2, 3]);
+    cluster.set_alive(3, false).unwrap();
+    assert!(cluster.register(registration("host-a:1")).status.ok);
+
+    cluster.set_alive(3, true).unwrap();
+    assert!(cluster
+        .add_namespace(AddNamespaceRequest {
+            namespace: "after-rejoin".to_string(),
+        })
+        .status
+        .ok);
+
+    let inner = cluster.inner.read().unwrap();
+    let follower = &inner.nodes[&3];
+    assert_eq!(follower.commit_index, inner.nodes[&1].commit_index);
+    assert_eq!(addr_in_the_metadata_store(follower).as_deref(), Some("host-a:1"));
+}
+
+#[test]
+fn metaserver_snapshot_apply_cursor_waits_for_a_contiguous_log() {
+    let mut node = new_meta_node(2, RaftRole::Follower);
+    assert!(!append_meta_entry(&mut node, meta_entry(2, 1, "host-b:1")));
+    assert!(node.log.is_empty());
+    // Inject a gap to exercise the apply guard independently of append validation.
+    node.log.push(meta_entry(2, 1, "host-b:1"));
+    node.commit_index = 2;
+    assert!(apply_meta_committed(&mut node).is_none());
+    assert_eq!(node.applied_index, 0);
+    assert_eq!(addr_in_the_metadata_store(&node), None);
+
+    node.log.insert(0, meta_entry(1, 1, "host-a:1"));
+    assert!(apply_meta_committed(&mut node).unwrap().ok);
+    assert_eq!(node.applied_index, 2);
+    assert_eq!(addr_in_the_metadata_store(&node).as_deref(), Some("host-b:1"));
+}
+
+#[test]
+fn metaserver_snapshot_catch_up_replaces_a_conflicting_tail_with_the_snapshot_floor() {
+    let mut node = new_meta_node(2, RaftRole::Follower);
+    node.log.push(meta_entry(7, 1, "uncommitted:1"));
+    let leader = SingleNodeMeta::default();
+    assert!(leader.apply_mutation(MetaMutation::RegisterShard(registration("leader:1"))).ok);
+
+    install_meta_leader_snapshot_tail(
+        &mut node,
+        5,
+        2,
+        Vec::new(),
+        5,
+        MetaState::default(),
+        leader.export_snapshot(),
+    )
+    .unwrap();
+
+    assert_eq!(meta_node_last_log_or_snapshot_index(&node), 5);
+    assert_eq!(meta_node_last_log_or_snapshot_term(&node), 2);
+    assert_eq!(node.applied_index, 5);
+    assert_eq!(addr_in_the_metadata_store(&node).as_deref(), Some("leader:1"));
+}
+
+#[test]
+fn metaserver_snapshot_apply_preserves_the_leaders_mutation_time() {
+    let mut follower = new_meta_node(2, RaftRole::Follower);
+    let namespace = AddNamespaceRequest {
+        namespace: "timed".to_string(),
+    };
+    assert!(follower.meta.apply_mutation(MetaMutation::AddNamespace(namespace.clone())).ok);
+    follower.log.push(MetaLogEntry {
+        term: 1,
+        index: 1,
+        leader_time_ms: 1234,
+        command_bytes: None,
+        command: MetaCommand::ApplyMutation(MetaMutation::SetNamespaceState(
+            namespace,
+            crate::meta::MetaEntityState::Dropped,
+        )),
+    });
+    follower.commit_index = 1;
+    assert!(apply_meta_committed(&mut follower).unwrap().ok);
+    assert_eq!(
+        follower.meta.export_snapshot().dropped_since_ms.values().copied().collect::<Vec<_>>(),
+        vec![1234]
     );
 }

@@ -5,18 +5,25 @@
 
 impl MetaBackend {
     fn from_env() -> std::io::Result<Self> {
-        if env_bool("TS_META_RAFT", false) || std::env::var("TS_META_RAFT_NODES").is_ok() {
-            let options = runtime_options_from_env();
-            if let Some(warning) = unreplicated_meta_raft_warning(&options.nodes) {
-                tracing::warn!(
-                    nodes = options.nodes.len(),
-                    "{warning}"
-                );
-            }
-            return Ok(Self::Raft(
+        if env_bool("TS_META_RAFT", false) || std::env::var_os("TS_META_RAFT_NODES").is_some() {
+            let options = runtime_options_from_env()?;
+            let runtime = if options.nodes.len() > 1 {
+                let directory = std::env::var_os("TS_META_RAFT_STORE_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("target/metaserver-raft"));
+                let token = std::env::var("TS_META_RAFT_PEER_TOKEN").map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "TS_META_RAFT_PEER_TOKEN is required for a multi-node metaserver",
+                    )
+                })?;
+                ProductionMetaRaftRuntime::start_networked(options, &directory, token)
+            } else {
                 ProductionMetaRaftRuntime::start(options)
-                    .expect("failed to initialize metaserver raft runtime"),
-            ));
+            };
+            return runtime
+                .map(Self::Raft)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error));
         }
         let meta = std::env::var("TS_META_MUTATION_LOG")
             .ok()
@@ -167,7 +174,7 @@ impl MetaBackend {
                 status: Self::raft_only(),
                 report: None,
             },
-            Self::Raft(runtime) => match runtime.cluster().add_node_safely(node_id) {
+            Self::Raft(runtime) => match runtime.add_node(node_id, RaftReplicaRole::Voter) {
                 Ok(report) => MetaRaftScaleResponse {
                     status: Status::ok(),
                     report: Some(report),
@@ -186,7 +193,7 @@ impl MetaBackend {
                 status: Self::raft_only(),
                 report: None,
             },
-            Self::Raft(runtime) => match runtime.cluster().remove_node_safely(node_id) {
+            Self::Raft(runtime) => match runtime.remove_node(node_id) {
                 Ok(report) => MetaRaftScaleResponse {
                     status: Status::ok(),
                     report: Some(report),
@@ -206,7 +213,6 @@ impl MetaBackend {
             },
             Self::Raft(runtime) => AckResponse {
                 status: runtime
-                    .cluster()
                     .transfer_leader(node_id)
                     .map(|_| Status::ok())
                     .unwrap_or_else(|err| {
