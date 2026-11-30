@@ -328,8 +328,6 @@ pub struct TemporalEngine {
     index_log_store: LocalIndexLogStore,
     index_dir: PathBuf,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
-    // The oldest dirty claim per shard, for the undumped figures read without the shard guard.
-    oldest_dirty_claims: Arc<undumped_counters::OldestDirtyClaims>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.
