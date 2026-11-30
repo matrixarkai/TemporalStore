@@ -261,9 +261,11 @@ fn no_image_hook(
     }
 }
 
-/// Routing buckets one compaction round scans: the compactor's per-round slot cap. A round takes
-/// whole buckets from the pass's persistent cursor, so a bucket is never split across rounds.
-pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 200;
+/// Routing buckets one compaction round scans: the drain's per-round slot cap. A drain round moves
+/// the live blocks out of the slabs being emptied, so it scans as many slots as a slab drain does
+/// per round. A round takes whole buckets from the pass's persistent cursor, so a bucket is never
+/// split across rounds.
+pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 500;
 
 /// The blocks one round may scan before it stops taking buckets. A round's scan and its install
 /// each hold the shard guard for time proportional to the blocks of the buckets it took, and 200
