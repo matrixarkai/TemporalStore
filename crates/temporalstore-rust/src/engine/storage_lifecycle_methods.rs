@@ -320,6 +320,8 @@ thread_local! {
     static CLAIMS_FRONTIER_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The plant for the truncation bound: truncate by the base image as the file reads now.
     pub(super) static TRUNCATE_BY_THE_CURRENT_BASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the capture cap: the dumped index frontier is not capped at the capture.
+    pub(super) static UNCAPPED_INDEX_FRONTIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1565,7 +1567,26 @@ impl TemporalEngine {
             // same write hold -- and the index collection reads it instead of recomputing it from
             // every dirty bucket's claim on every round. See `ShardState::dumped_log_frontier` for
             // why a value recorded now stays safe until the next dump.
-            shard.dumped_log_frontier = self.dumped_log_frontier_of(shard);
+            //
+            // THE INDEX SIDE STOPS AT THE CAPTURE. What a load starts from is the image this dump
+            // captured, and an index-log record appended after the capture -- a relocation a
+            // compaction wrote between the capture and this clear -- is not in it. With no bucket
+            // left dirty the claims put no bound on the index side, which would then be the log's
+            // tail NOW, and the collection could drop that relocation. The manifest's
+            // `index_log_sequence` is read before the capture, so every record at or below it is in
+            // the image.
+            #[cfg(test)]
+            let capture_index_cap = if UNCAPPED_INDEX_FRONTIER.with(std::cell::Cell::get) {
+                u64::MAX
+            } else {
+                manifest.index_log_sequence
+            };
+            #[cfg(not(test))]
+            let capture_index_cap = manifest.index_log_sequence;
+            shard.dumped_log_frontier = self.dumped_log_frontier_of(shard).map(|mut frontier| {
+                frontier.index_log_sequence = frontier.index_log_sequence.min(capture_index_cap);
+                frontier
+            });
     }
 
     /// The frontier a dump records: the dirty buckets' first-dirty claims, exactly as

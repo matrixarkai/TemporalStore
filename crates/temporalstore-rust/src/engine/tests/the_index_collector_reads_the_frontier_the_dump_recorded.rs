@@ -102,9 +102,10 @@ fn after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims(
     assert_eq!(frontier.dirty_buckets, 0, "everything was dumped: {frontier:?}");
     assert_eq!(
         frontier.index_log_sequence,
-        index_log_tail(&engine),
-        "with no dirty bucket the dump records the index log's tail at that moment"
+        manifest.index_log_sequence,
+        "with no dirty bucket the dump records the index log as its capture saw it"
     );
+    assert!(frontier.index_log_sequence <= index_log_tail(&engine));
 
     let (reads, passes, floor) = collect(&engine);
     assert!(floor.is_some(), "the round did not get past the gate");

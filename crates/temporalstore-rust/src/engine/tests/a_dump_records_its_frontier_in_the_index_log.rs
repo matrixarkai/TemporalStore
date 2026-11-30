@@ -167,6 +167,35 @@ fn a_dump_makes_its_moved_image_the_durable_base_and_the_log_is_reclaimed() {
     assert!(run(false) > 0, "after a dump moved every value, the reclaim freed none of the log");
 }
 
+/// THE INDEX SIDE STOPS AT THE CAPTURE: an index-log record appended after a dump's capture and
+/// before its clear -- a relocation from a compaction in between -- is not in the image the dump
+/// makes durable, so the recorded index frontier must stay below it, even with nothing left dirty.
+/// The plant leaves the index frontier uncapped, which puts it at the log's tail.
+#[test]
+fn an_index_record_after_the_capture_stays_above_the_dumped_frontier() {
+    let run = |plant: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        for item in 0..16 {
+            set(&engine, &format!("captured-{item:02}"), &[b'a'; 48]);
+        }
+        let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+        let late = engine
+            .index_log_store
+            .append_delta(1, Vec::new(), Vec::new(), None, None, true, true)
+            .unwrap();
+        crate::engine::storage_lifecycle_methods::UNCAPPED_INDEX_FRONTIER.with(|cell| cell.set(plant));
+        engine.clear_dumped_bucket_dirty_state(1, &manifest);
+        crate::engine::storage_lifecycle_methods::UNCAPPED_INDEX_FRONTIER.with(|cell| cell.set(false));
+        let frontier = in_memory(&engine).expect("nothing is left dirty, so the clear records a frontier");
+        (frontier.index_log_sequence, late)
+    };
+    let (planted, late) = run(true);
+    assert!(planted >= late, "the plant stayed below the late record, so this test cannot see the cap");
+    let (capped, late) = run(false);
+    assert!(capped < late, "the dumped index frontier {capped} covers record {late}, which the capture never saw");
+}
+
 /// THE ROUND AFTER A RELOAD: the in-memory frontier is gone and a bucket's claim is unknown, yet the
 /// round's plan comes from the recorded frontier and lists no block. The control records nothing, and
 /// the same round has to build the whole plan, which lists the dirty buckets' blocks.
