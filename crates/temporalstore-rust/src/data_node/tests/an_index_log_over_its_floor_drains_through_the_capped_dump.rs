@@ -82,7 +82,6 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     let wal_stage_only = StorageManagerOptions {
         max_dump_buckets_per_round: CAP,
         enable_prepare: false,
-        enable_memory_reclaim: false,
         enable_expire: false,
         enable_block_gc: false,
         enable_block_compaction: false,

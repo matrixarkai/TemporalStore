@@ -202,8 +202,6 @@ pub struct DataNodeRuntimeStats {
     #[serde(rename = "storage_manager_reclaim_wal_runs", default)]
     pub storage_manager_reclaim_wal_runs: u64,
     #[serde(default)]
-    pub storage_manager_reclaim_memory_runs: u64,
-    #[serde(default)]
     pub storage_manager_expire_runs: u64,
     #[serde(default)]
     pub storage_manager_reclaim_block_runs: u64,
@@ -482,7 +480,6 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
         "storage_manager_reclaim_count".to_string(),
         stats
             .storage_manager_reclaim_wal_runs
-            .saturating_add(stats.storage_manager_reclaim_memory_runs)
             .saturating_add(stats.storage_manager_reclaim_block_runs),
     );
     metrics.insert(
@@ -560,10 +557,6 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
         stats
             .storage_lifecycle_runs
             .saturating_add(stats.storage_manager_loops),
-    );
-    metrics.insert(
-        "cache_evictions".to_string(),
-        stats.storage_manager_reclaim_memory_runs,
     );
     metrics.insert("cache_refills".to_string(), stats.load_safe_count_hint());
     metrics.insert(
@@ -1209,17 +1202,11 @@ pub struct StorageManagerOptions {
     /// off, so compaction is always due.
     #[serde(default = "default_storage_manager_compaction_space_utility_threshold_basis_points")]
     pub compaction_space_utility_threshold_basis_points: u64,
-    #[serde(default)]
-    pub cache_memory_bytes_pressure: u64,
-    #[serde(default)]
-    pub cache_disk_bytes_pressure: u64,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_prepare: bool,
     /// Publish dirty-slot dumps. Physical log retirement is controlled by `enable_block_gc`.
     #[serde(rename = "enable_wal_reclaim", default = "default_storage_manager_stage_enabled")]
     pub enable_wal_reclaim: bool,
-    #[serde(default = "default_storage_manager_stage_enabled")]
-    pub enable_memory_reclaim: bool,
     #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_expire: bool,
     /// Collect page-store garbage and published log prefixes, subject to retention fences.
@@ -1546,15 +1533,8 @@ impl Default for StorageManagerOptions {
             reclaimable_physical_bytes_pressure: 1,
             compaction_space_utility_threshold_basis_points:
                 default_storage_manager_compaction_space_utility_threshold_basis_points(),
-            // OFF BY DEFAULT: the stage these open drops every cached block of the shard, so a
-            // bound of one byte meant a shard that had served a single read lost its cache on every
-            // round. Expire and evict relieve memory pressure; this is a blanket invalidation, so
-            // it waits for an operator to set a bound.
-            cache_memory_bytes_pressure: u64::MAX,
-            cache_disk_bytes_pressure: u64::MAX,
             enable_prepare: true,
             enable_wal_reclaim: true,
-            enable_memory_reclaim: true,
             enable_expire: true,
             enable_block_gc: true,
             enable_block_compaction: true,
@@ -1791,10 +1771,8 @@ pub struct StorageManagerPressureSnapshot {
     /// The CACHE's resident bytes, and only the cache's.
     ///
     /// Deliberately not widened to include the bucket index, even though `total_pressure_score`
-    /// below now does. This field gates `reclaim_memory`, which relieves memory by invalidating
-    /// cached blocks and leaves the index untouched -- so folding index bytes in here would make
-    /// that stage fire on a pressure it cannot reduce, every round, for ever. The index term
-    /// belongs to the stage that can release it, which is `evict`.
+    /// below now does. It is an observation and gates no stage: the round's memory relief is
+    /// expire and then evict, and the index term belongs to `evict`, the stage that can release it.
     pub cache_memory_bytes: u64,
     pub cache_disk_bytes: u64,
     /// Resident bucket-index bytes: nodes PLUS per-block entries, the moving number, the same one
@@ -1825,8 +1803,8 @@ pub struct StorageManagerPressureSnapshot {
     ///
     /// NOT the evict gate's input, and no longer an alias of `eviction_memory_pressure_bytes`
     /// above. The two were the same field while the gate read the wide number; they separated when
-    /// the gate narrowed. This one stays wide because what it describes is `reclaim_memory`, the
-    /// stage that invalidates cached blocks -- the cache terms are the ones that stage can move.
+    /// the gate narrowed. This one stays wide: it is the node's occupancy for an operator to read,
+    /// and gates no stage.
     #[serde(default)]
     pub memory_cache_pressure_score: u64,
     /// See `engine::reports::StorageManagerPressureSnapshot::live_block_summaries_measured`:
@@ -1897,13 +1875,11 @@ pub struct StorageMetricsReapReport {
     pub wal_bytes: u64,
     #[serde(default)]
     pub index_log_bytes: u64,
-    /// Memory the cache and the bucket index hold, and the cache threshold the loop evicts at.
+    /// Memory the cache and the bucket index hold.
     #[serde(default)]
     pub cache_memory_bytes: u64,
     #[serde(default)]
     pub bucket_index_resident_bytes: u64,
-    #[serde(default)]
-    pub cache_memory_pressure_threshold_bytes: u64,
     /// One bounded slice of the per-bucket gauges, where the next round resumes, and how many
     /// buckets the shard has in all.
     #[serde(default)]
@@ -2507,7 +2483,6 @@ struct MutableRuntimeStats {
     storage_manager_last_shard_id: Option<ShardId>,
     storage_manager_prepare_runs: u64,
     storage_manager_reclaim_wal_runs: u64,
-    storage_manager_reclaim_memory_runs: u64,
     storage_manager_expire_runs: u64,
     storage_manager_reclaim_block_runs: u64,
     storage_manager_compact_runs: u64,

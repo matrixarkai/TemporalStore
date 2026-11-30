@@ -116,7 +116,6 @@ fn a_capped_dump_does_not_rearm_the_byte_gate() {
         // Only this stage may dump: the index reclaim and memory reclaim stages take dumps of
         // their own, which would drain the dirty set and leave nothing for the cap to leave behind.
         enable_index_gc: false,
-        enable_memory_reclaim: false,
         enable_block_compaction: false,
         enable_block_gc: false,
         enable_expire: false,
@@ -185,7 +184,6 @@ fn a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round() {
     let options = StorageManagerOptions {
         min_undumped_wal_bytes: 20_000,
         enable_index_gc: false,
-        enable_memory_reclaim: false,
         enable_block_compaction: false,
         enable_block_gc: false,
         enable_expire: false,
@@ -236,7 +234,6 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
     let options = StorageManagerOptions {
         min_undumped_wal_bytes: 20_000,
         enable_index_gc: false,
-        enable_memory_reclaim: false,
         enable_block_compaction: false,
         enable_block_gc: collect_pages,
         enable_expire: false,

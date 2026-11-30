@@ -118,17 +118,14 @@ pub(crate) const SLAB_TALLY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const SLOT_BACKOFF_TICKS: u32 = 10;
 
 /// Whether a counter-gated slot's run moved anything: a dump for the write-ahead-log slot, a freed
-/// bucket or a cache invalidation for the memory slot. A run that did not progress backs off
+/// bucket or a dropped object for the memory slot. A run that did not progress backs off
 /// (`SLOT_BACKOFF_TICKS`, or until new work arrives).
 fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> bool {
     match slot {
         HeavySlot::WalReclaim => report.wal_reclaim_round.dumped,
-        HeavySlot::Memory => {
-            report.executed_stages.iter().any(|stage| stage == "reclaim_memory")
-                || report.eviction.as_ref().is_some_and(|eviction| {
-                    eviction.bucket_index_buckets_released > 0 || eviction.dropped_object_count > 0
-                })
-        }
+        HeavySlot::Memory => report.eviction.as_ref().is_some_and(|eviction| {
+            eviction.bucket_index_buckets_released > 0 || eviction.dropped_object_count > 0
+        }),
         // A step that found nothing to relocate (the gate was due but no candidate had live
         // blocks to move) backs off rather than building its drain set again on the next tick.
         HeavySlot::Compaction => report.executed_stages.iter().any(|stage| stage == "compact_pages"),
@@ -839,9 +836,8 @@ fn record_pressure_phases(
         let eviction_memory_pressure_bytes = bucket_index_resident_bytes;
         // THE NODE MEMORY SCORE KEEPS THE WIDE COMPOSITION, and is now a different number from the
         // evict gate's input rather than an alias of it. It is published for an operator watching
-        // the node, and `reclaim_memory` -- the stage that invalidates cached blocks -- is the thing
-        // it describes; narrowing it to the index would make it report a debt that stage cannot pay.
-        // The two were one field only because the gate used to read the wide number.
+        // the node and gates no stage. The two were one field only because the gate used to read
+        // the wide number.
         let memory_cache_pressure_score = cache
             .memory_bytes
             .saturating_add(cache.disk_bytes)
@@ -1132,9 +1128,6 @@ fn record_pressure_phases(
             .storage_manager_index_log_bytes_over_floor =
             if index_log_over_floor { index_log_bytes.saturating_sub(index_log_dump_at) } else { 0 };
         let dump_pressure = gate_pressure || unclaimed_dirty || index_log_over_floor;
-        let cache_pressure = pressure.cache_memory_bytes
-            >= options.cache_memory_bytes_pressure.max(1)
-            || pressure.cache_disk_bytes >= options.cache_disk_bytes_pressure.max(1);
         self.inner
             .stats
             .lock()
@@ -1295,9 +1288,9 @@ fn record_pressure_phases(
         // dependency on any of them -- it reads options and engine state only -- so the position
         // was incidental.
         //
-        // reclaim_memory above relieves memory by invalidating cached blocks, which frees the cache
-        // and leaves the index untouched. This is the stage that can actually free a bucket -- and
-        // dump it first, so freeing does not strand the log.
+        // Expire then evict is the whole of the round's memory relief; no other stage drops cached
+        // blocks. This is the stage that can actually free a bucket -- and dump it first, so freeing
+        // does not strand the log.
         // Keep taking batches until the pressure is back under the threshold, the count budget
         // is spent, or a batch stops helping.
         //
@@ -1320,12 +1313,6 @@ fn record_pressure_phases(
         let index_bound_is_the_gate = options.index_resident_limit_bytes > 0
             && (options.eviction_memory_pressure_threshold == 0
                 || options.index_resident_limit_bytes < options.eviction_memory_pressure_threshold);
-        let cache_reclaim = options.enable_evict.then(|| {
-            self.inner.reclaim_cache_budget(
-                shard_id,
-                options.eviction_batch_limit.min(options.eviction_count_limit),
-            )
-        }).flatten();
         let mut eviction = options.enable_evict.then(|| {
             let engine = self.inner.storage_engine(shard_id);
             let Some(stage_threshold) = configured_limit else {
@@ -1415,18 +1402,6 @@ fn record_pressure_phases(
             )
             .into_stage_report()
         });
-        let cache_budget_signal = cache_reclaim.map(|(budget, bytes, reclaimed)| {
-            if let Some(report) = eviction.as_mut().filter(|_| reclaimed != 0) {
-                report.dropped_object_count = report.dropped_object_count.saturating_add(reclaimed);
-                report.skipped_reason.clear();
-            }
-            StorageManagerPressureSignal {
-                name: "cache_live_payload_bytes".to_string(),
-                observed: bytes,
-                threshold: budget.bytes,
-                over_threshold: bytes > budget.bytes,
-            }
-        });
         if eviction.is_some() {
             executed_stages.push("evict".to_string());
             self.inner
@@ -1441,8 +1416,7 @@ fn record_pressure_phases(
         pressure_decisions.push(storage_manager_pressure_decision(
             "evict",
             eviction.is_some(),
-            eviction.as_ref().is_some_and(|report| report.pressure_gate_open)
-                || cache_budget_signal.as_ref().is_some_and(|signal| signal.over_threshold),
+            eviction.as_ref().is_some_and(|report| report.pressure_gate_open),
             eviction.is_some(),
             configured_limit.zip(eviction.as_ref()).map(|(limit, report)| vec![
                 storage_manager_pressure_signal(
@@ -1457,7 +1431,7 @@ fn record_pressure_phases(
                     "index_resident_limit_bytes",
                     report.bucket_index_bytes_before, limit,
                 ),
-            ]).unwrap_or_default().into_iter().chain(cache_budget_signal).collect(),
+            ]).unwrap_or_default(),
             vec![if index_bound_is_the_gate {
                 "index_resident_bound_set".to_string()
             } else {
@@ -1471,85 +1445,51 @@ fn record_pressure_phases(
             },
         ));
 
-        // Expire and evict run BEFORE the cache invalidation below, not after it.
+        // CACHE BUDGET: its own stage, after evict and before the block-collection stage.
         //
-        // `reclaim_memory` is a blanket whole-shard cache invalidation. Eviction's gate
-        // compares its threshold against exactly that cache, so running it afterwards handed
-        // it a zero: measured over ten rounds, the gate never opened once and every round
-        // skipped with `memory_pressure_below_threshold`, whatever the threshold was set to.
-        // Eviction had therefore never evicted anything on a default server, and
-        // `executed_stages` said "evict" either way, which is why it went unnoticed.
-        //
-        // The name collision is what makes this confusing. The `ReclaimMemory` this stage is
-        // named after CONTAINS expire and evict and invalidates nothing -- there, those two
-        // ARE the memory relief. Our blanket invalidation is a separate mechanism with no
-        // counterpart, so there is no ordering to match, only an input not to destroy.
-        //
-        // `enable_evict` now ships TRUE, so this ordering is load-bearing on a default server
-        // rather than only for an operator who turned the stage on. The shipped round opens the
-        // bound rather than the wide gate, and the bound reads `bucket_index_resident_bytes`,
-        // which a cache invalidation does not touch -- but the ordering stays as it is, because
-        // lowering the bound below the threshold lands on the wide arm, whose input this
-        // invalidation would zero.
-        if options.enable_memory_reclaim && cache_pressure {
-            // NO DUMP AND NO PLAN. This stage used to run a whole lifecycle request with
-            // `invalidate_cache: true`: a plan walking the shard, then up to
-            // `max_dump_buckets_per_round` bucket dumps, then the invalidation. The invalidation
-            // drops COPIES -- every cached block is also in the resident index or a slab, and every
-            // write is in the log whether or not its bucket was dumped -- so the dump bought
-            // nothing here and the plan only named what it would dump. Relieving memory by
-            // dumping is what the reclaim_wal stage's bound is for.
-            //
-            // The retain floors of the stages after this one read the last `lifecycle_report`'s
-            // dump manifest. This stage no longer replaces it, so they read an older manifest:
-            // a lower floor, which retains more and never less.
-            self.inner.engine.invalidate_shard_cache(shard_id);
-            let mut stats = self
-                .inner
-                .stats
-                .lock()
-                .expect("runtime stats lock poisoned");
-            stats.storage_manager_reclaim_memory_runs += 1;
-            executed_stages.push("reclaim_memory".to_string());
-        } else if !options.enable_memory_reclaim {
-            skipped_stages.push("reclaim_memory_disabled".to_string());
+        // Memory relief in a round is expire then evict. This step is not part of it: it deletes
+        // records of cache-class tables, through the shard's consensus runtime, to keep each table
+        // inside the budget the control plane assigned it. It is kept as its own stage by the
+        // project owner's decision. Same gate and same arguments as when it ran inside evict; what
+        // it deletes is still added to the eviction report's dropped-object count, and its budget
+        // signal is reported on this stage's own pressure decision.
+        let cache_reclaim = options.enable_evict.then(|| {
+            self.inner.reclaim_cache_budget(
+                shard_id,
+                options.eviction_batch_limit.min(options.eviction_count_limit),
+            )
+        }).flatten();
+        let cache_budget_signal = cache_reclaim.map(|(budget, bytes, reclaimed)| {
+            if let Some(report) = eviction.as_mut().filter(|_| reclaimed != 0) {
+                report.dropped_object_count = report.dropped_object_count.saturating_add(reclaimed);
+                report.skipped_reason.clear();
+            }
+            StorageManagerPressureSignal {
+                name: "cache_live_payload_bytes".to_string(),
+                observed: bytes,
+                threshold: budget.bytes,
+                over_threshold: bytes > budget.bytes,
+            }
+        });
+        if options.enable_evict {
+            executed_stages.push("cache_budget".to_string());
         } else {
-            skipped_stages.push("reclaim_memory_no_pressure".to_string());
+            skipped_stages.push("cache_budget_disabled".to_string());
         }
-        spans.close("reclaim_memory", &executed_stages);
+        spans.close("cache_budget", &executed_stages);
+        let cache_budget_over = cache_budget_signal
+            .as_ref()
+            .is_some_and(|signal| signal.over_threshold);
         pressure_decisions.push(storage_manager_pressure_decision(
-            "reclaim_memory",
-            options.enable_memory_reclaim,
-            cache_pressure,
-            options.enable_memory_reclaim && cache_pressure,
-            vec![
-                storage_manager_pressure_signal(
-                    "cache_memory_bytes",
-                    pressure.cache_memory_bytes,
-                    options.cache_memory_bytes_pressure.max(1),
-                ),
-                storage_manager_pressure_signal(
-                    "cache_disk_bytes",
-                    pressure.cache_disk_bytes,
-                    options.cache_disk_bytes_pressure.max(1),
-                ),
-            ],
-            storage_manager_trigger_reasons(&[
-                (
-                    pressure.cache_memory_bytes >= options.cache_memory_bytes_pressure.max(1),
-                    "cache_memory_pressure",
-                ),
-                (
-                    pressure.cache_disk_bytes >= options.cache_disk_bytes_pressure.max(1),
-                    "cache_disk_pressure",
-                ),
-            ]),
-            storage_manager_skip_reason(
-                options.enable_memory_reclaim,
-                cache_pressure,
-                "reclaim_memory",
-            ),
+            "cache_budget",
+            options.enable_evict,
+            cache_budget_over,
+            options.enable_evict,
+            cache_budget_signal.into_iter().collect(),
+            storage_manager_trigger_reasons(&[(cache_budget_over, "cache_budget_exceeded")]),
+            (!options.enable_evict).then(|| "cache_budget_disabled".to_string()),
         ));
+
 
 
         if options.enable_block_gc && scan_page_slabs && lifecycle_plan.reasons.iter()
@@ -2799,8 +2739,8 @@ fn record_pressure_phases(
     /// early return as an eviction with no memory limit). It runs on EVERY tick the gauge is over
     /// the limit, each run capped at `eviction_count_limit` buckets (100). It falls back to its
     /// period when an input is not a counter yet: the wide pressure arm
-    /// (`eviction_memory_pressure_threshold`), a cache-invalidation threshold, or a cache budget the
-    /// control plane has assigned this shard.
+    /// (`eviction_memory_pressure_threshold`), or a cache budget the control plane has assigned
+    /// this shard (the `cache_budget` stage, which runs in this slot).
     ///
     /// The write-ahead-log slot keeps its period until a capped dump costs only the buckets it
     /// captures (re-running it on a counter would chain whole-image dumps). The index slot keeps
@@ -2810,9 +2750,7 @@ fn record_pressure_phases(
         match slot {
             HeavySlot::Memory => {
                 let wide_arm = options.enable_evict && options.eviction_memory_pressure_threshold > 0;
-                let cache_threshold =
-                    options.enable_memory_reclaim && options.cache_memory_bytes_pressure != u64::MAX;
-                if wide_arm || cache_threshold || (options.enable_evict && self.inner.has_cache_budget(shard_id)) {
+                if wide_arm || (options.enable_evict && self.inner.has_cache_budget(shard_id)) {
                     return SlotGate::Period;
                 }
                 SlotGate::Counter(
@@ -3061,7 +2999,6 @@ fn record_pressure_phases(
             index_log_bytes: engine.index_log_store().log_len_bytes_unflushed(shard_id),
             cache_memory_bytes: engine.cache().pressure_snapshot().memory_bytes,
             bucket_index_resident_bytes: engine.bucket_index_resident_bytes_gauge(shard_id),
-            cache_memory_pressure_threshold_bytes: options.cache_memory_bytes_pressure,
             bucket_gauges: bucket_sweep.gauges,
             bucket_sweep_next_after: bucket_sweep.next_after,
             buckets_total: bucket_sweep.buckets_total,
@@ -3675,7 +3612,7 @@ mod periodic_index_prefix_tests {
         crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
         assert_eq!(log.piece_count(1), 3);
         let options = StorageManagerOptions {
-            enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+            enable_prepare: false, enable_wal_reclaim: false,
             enable_expire: false, enable_block_gc: false, enable_block_compaction: false,
             enable_evict: false, enable_metrics_reap: false,
             ..Default::default()
@@ -4389,7 +4326,7 @@ mod maintenance_expiry_budget_routes {
 
     fn options() -> StorageManagerOptions {
         StorageManagerOptions {
-            enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+            enable_prepare: false, enable_wal_reclaim: false,
             enable_expire: true, enable_block_gc: false, enable_block_compaction: false,
             enable_index_gc: false, enable_metrics_reap: false, enable_evict: false,
             max_expire_hot_buckets_per_round: 0, max_expire_cold_buckets_per_round: 0,

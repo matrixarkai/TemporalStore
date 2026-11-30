@@ -67,7 +67,7 @@ const LOOP_STAGES: [&str; 9] = [
     "reclaim_wal",
     "expire",
     "evict",
-    "reclaim_memory",
+    "cache_budget",
     "reclaim_page",
     "reclaim_index",
     "compact_pages",
@@ -734,156 +734,6 @@ fn the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps() {
     assert_eq!(reap.buckets_total, 0);
 }
 
-/// A WARM CACHE SURVIVES A ROUND UNLESS AN OPERATOR SET A BOUND, AND A BOUND STILL INVALIDATES IT.
-///
-/// The `reclaim_memory` stage drops every cached block of the shard. Its gate used to open at one
-/// cached byte, so a shard that had served a single read lost its cache on the next round and every
-/// round after, and readers paid cold reads each time. The expire and evict stages are what relieve
-/// memory pressure; this stage is a blanket invalidation, so by default it waits for a bound.
-///
-/// BOTH ARMS ARE ASSERTED. The default arm alone would pass a stage that had stopped working, so the
-/// second arm sets a one-byte bound and requires the same warm cache to be dropped.
-#[test]
-fn a_warm_cache_survives_a_default_round_and_an_explicit_bound_still_drops_it() {
-    fn warm(engine: &TemporalEngine) {
-        for index in 0..50 {
-            let response = engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet {
-                    key: format!("loop-{index:06}"),
-                },
-            });
-            assert!(response.status.ok, "read {index}: {:?}", response.status);
-        }
-    }
-    fn cached(runtime: &DataNodeRuntime, options: &StorageManagerOptions) -> u64 {
-        runtime
-            .storage_manager_pressure_snapshot(1, options)
-            .0
-            .cache_memory_bytes
-    }
-
-    // DEFAULT: the cache stays.
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = seeded_runtime(dir.path(), 200);
-    let shipped = StorageManagerOptions::default();
-    let engine = runtime.engine();
-    warm(&engine);
-    let before = cached(&runtime, &shipped);
-    assert!(
-        before > 0,
-        "the fixture never warmed the cache, so the arms below prove nothing"
-    );
-    let report = runtime.run_storage_manager_once(1, shipped.clone());
-    assert!(
-        !report.executed_stages.iter().any(|stage| stage == "reclaim_memory"),
-        "a default round ran the blanket invalidation: {:?}",
-        report.executed_stages
-    );
-    assert!(
-        cached(&runtime, &shipped) > 0,
-        "a default round dropped a warm cache ({before} bytes before)"
-    );
-
-    // CONTROL: an explicit one-byte bound still invalidates.
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = seeded_runtime(dir.path(), 200);
-    let bounded = StorageManagerOptions {
-        cache_memory_bytes_pressure: 1,
-        ..StorageManagerOptions::default()
-    };
-    let engine = runtime.engine();
-    warm(&engine);
-    assert!(cached(&runtime, &bounded) > 0, "the control fixture never warmed");
-    let report = runtime.run_storage_manager_once(1, bounded.clone());
-    assert!(
-        report.executed_stages.iter().any(|stage| stage == "reclaim_memory"),
-        "an explicit bound did not run the stage: {:?}",
-        report.executed_stages
-    );
-    assert_eq!(
-        cached(&runtime, &bounded),
-        0,
-        "an explicit bound ran the stage but the cache is still warm"
-    );
-}
-
-/// THE CACHE-BOUND STAGE DUMPS NOTHING.
-///
-/// `reclaim_memory` invalidates cached blocks, which are copies; the data is in the log and the
-/// resident index whether or not a bucket was dumped. It used to run a whole lifecycle request that
-/// also dumped up to `max_dump_buckets_per_round` dirty buckets, so a stage named for memory spent
-/// the dump stage's I/O. Every other stage is switched off here, so the only thing that could
-/// shrink the dirty set is this one, and the count has to be the same on both sides while the cache
-/// is emptied.
-#[test]
-fn the_cache_bound_stage_drops_the_cache_and_dumps_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = seeded_runtime(dir.path(), 400);
-    let engine = runtime.engine();
-    for index in 0..50 {
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringGet {
-                key: format!("loop-{index:06}"),
-            },
-        });
-        assert!(response.status.ok);
-    }
-    let only_this_stage = StorageManagerOptions {
-        enable_prepare: false,
-        enable_wal_reclaim: false,
-        enable_expire: false,
-        enable_block_gc: false,
-        enable_block_compaction: false,
-        enable_index_gc: false,
-        enable_metrics_reap: false,
-        enable_evict: false,
-        cache_memory_bytes_pressure: 1,
-        ..StorageManagerOptions::default()
-    };
-    let (before, _) = runtime.storage_manager_pressure_snapshot(1, &only_this_stage);
-    assert!(before.dirty_bucket_count > 0, "the fixture has no dirty bucket, so a dump would show nothing");
-    assert!(before.cache_memory_bytes > 0, "the fixture never warmed the cache");
-    let lifecycle_runs_before = runtime.stats().storage_lifecycle_runs;
-    let report = runtime.run_storage_manager_once(1, only_this_stage.clone());
-    assert!(
-        report.executed_stages.iter().any(|stage| stage == "reclaim_memory"),
-        "the stage did not run: {:?}",
-        report.executed_stages
-    );
-    let cache_span = report
-        .stage_spans
-        .iter()
-        .find(|span| span.stage == "reclaim_memory")
-        .expect("missing cache reclaim span");
-    assert!(cache_span.executed);
-    assert_eq!(
-        cache_span.walk,
-        Default::default(),
-        "cache reclaim walked or encoded the shard"
-    );
-    assert_eq!(
-        runtime.stats().storage_lifecycle_runs,
-        lifecycle_runs_before,
-        "cache reclaim ran a storage lifecycle request"
-    );
-    assert!(
-        report.lifecycle_report.is_none(),
-        "cache reclaim produced a lifecycle report"
-    );
-    let (after, _) = runtime.storage_manager_pressure_snapshot(1, &only_this_stage);
-    assert_eq!(after.cache_memory_bytes, 0, "the cache was not dropped");
-    assert_eq!(
-        after.dirty_bucket_count, before.dirty_bucket_count,
-        "the cache-bound stage dumped dirty buckets"
-    );
-    assert_eq!(
-        after.undumped_wal_records, before.undumped_wal_records,
-        "cache reclaim changed the outstanding WAL work"
-    );
-}
-
 /// The runtime's expired-key count is what the loop's expire stage removed, summed over rounds.
 ///
 /// The metrics endpoint publishes `expired_records_removed` from the runtime stats, so this is the
@@ -967,43 +817,29 @@ fn the_expire_and_evict_counts_are_each_stages_own_runs() {
         let report = runtime.run_storage_manager_once(1, options.clone());
         assert!(report.executed_stages.iter().any(|stage| stage == "expire"));
         assert!(report.executed_stages.iter().any(|stage| stage == "evict"));
-        assert!(!report.executed_stages.iter().any(|stage| stage == "reclaim_memory"));
     }
     let metrics = data_node_storage_lifecycle_metrics(&runtime.stats());
     assert_eq!(metrics["storage_manager_expire_count"], 3);
     assert_eq!(metrics["storage_manager_evict_count"], 3);
 
-    // The evict count moves only on evict: a round with eviction off and the cache bound set runs
-    // reclaim_memory and must leave it where it was.
+    // The evict count moves only on evict: a round with eviction off must leave it where it was.
     // Eviction has two gates: `enable_evict` and the per-shard index bound, which opens the stage
     // on its own. Both are off here, or the evict stage runs and its count legitimately moves.
-    let reclaim_only = StorageManagerOptions {
+    let evict_off = StorageManagerOptions {
         enable_evict: false,
         index_resident_limit_bytes: 0,
-        cache_memory_bytes_pressure: 1,
         ..StorageManagerOptions::default()
     };
-    let engine = runtime.engine();
-    // Warm the cache the way the sibling test does, or the one-byte bound has nothing to open on.
-    for index in 0..50 {
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringGet {
-                key: format!("loop-{index:06}"),
-            },
-        });
-        assert!(response.status.ok);
-    }
-    let report = runtime.run_storage_manager_once(1, reclaim_only);
+    let report = runtime.run_storage_manager_once(1, evict_off);
     assert!(
-        report.executed_stages.iter().any(|stage| stage == "reclaim_memory"),
-        "the reclaim_memory arm did not run: {:?}",
+        report.executed_stages.iter().any(|stage| stage == "expire"),
+        "the round with eviction off did not run: {:?}",
         report.executed_stages
     );
     let after = data_node_storage_lifecycle_metrics(&runtime.stats());
     assert_eq!(
         after["storage_manager_evict_count"], 3,
-        "a reclaim_memory round moved the evict count"
+        "a round with eviction off moved the evict count"
     );
 }
 
@@ -1081,16 +917,7 @@ fn what_a_dirty_loop_round_walks_by_call_site() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(20usize);
     let rounds = 8usize;
-    // `LOOP_OLD_CACHE_GATE=1` restores the one-byte cache bounds the shipped defaults used to carry.
-    let shipped = if std::env::var("LOOP_OLD_CACHE_GATE").is_ok() {
-        StorageManagerOptions {
-            cache_memory_bytes_pressure: 1,
-            cache_disk_bytes_pressure: 1,
-            ..StorageManagerOptions::default()
-        }
-    } else {
-        StorageManagerOptions::default()
-    };
+    let shipped = StorageManagerOptions::default();
     // `LOOP_DUMP=1` crosses the byte gate so every round dumps, which prices the whole-index encode.
     let shipped = if std::env::var("LOOP_DUMP").is_ok() {
         StorageManagerOptions {

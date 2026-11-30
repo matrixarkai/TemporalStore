@@ -387,12 +387,12 @@ fn main() {
         .unwrap_or(0);
     // The gates for the heavy stages, so a run can actually reach them.
     //
-    // With the shipped defaults a seeded quiet shard never runs `reclaim_wal`, `reclaim_memory`
-    // or `compact_pages` at all: the first two sit behind undumped-WAL and cache-pressure
-    // floors the fixture never crosses, and the third only has work on a SEALED slab, which
-    // needs `TS_BLOCK_SLAB_TARGET_BYTES` and `TS_STREAM_MAX_BLOB_SIZE` both lowered because the
-    // effective seal target is the MAX of the two. A measurement that silently skips four of
-    // ten stages reports them as absent, which reads like "free".
+    // With the shipped defaults a seeded quiet shard never runs `reclaim_wal` or `compact_pages`
+    // at all: the first sits behind an undumped-WAL floor the fixture never crosses, and the
+    // second only has work on a SEALED slab, which needs `TS_BLOCK_SLAB_TARGET_BYTES` and
+    // `TS_STREAM_MAX_BLOB_SIZE` both lowered because the effective seal target is the MAX of the
+    // two. A measurement that silently skips stages reports them as absent, which reads like
+    // "free".
     let env_u64 = |name: &str, fallback: u64| -> u64 {
         std::env::var(name)
             .ok()
@@ -410,10 +410,6 @@ fn main() {
             "TS_PROBE_MIN_UNDUMPED_WAL_BYTES",
             defaults.min_undumped_wal_bytes,
         ),
-        cache_memory_bytes_pressure: env_u64(
-            "TS_PROBE_CACHE_MEMORY_PRESSURE_BYTES",
-            defaults.cache_memory_bytes_pressure,
-        ),
         // Exposed so the cap can be A/B'd in ONE binary. Comparing two builds confounds the
         // cap with everything else that differs between the runs -- which is exactly how a
         // 378% whole-round "regression" turned out to be `reclaim_page` running in one run and
@@ -427,7 +423,6 @@ fn main() {
     println!("PROBE_GATES {}", serde_json::json!({
         "min_undumped_wal_records": options.min_undumped_wal_records,
         "min_undumped_wal_bytes": options.min_undumped_wal_bytes,
-        "cache_memory_bytes_pressure": options.cache_memory_bytes_pressure,
         "eviction_memory_pressure_threshold": options.eviction_memory_pressure_threshold,
         "max_dump_buckets_per_round": options.max_dump_buckets_per_round,
         "index_gc_max_dump_buckets_per_round": options.index_gc_max_dump_buckets_per_round,

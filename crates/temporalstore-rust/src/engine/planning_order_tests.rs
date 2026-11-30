@@ -394,7 +394,7 @@ fn periodic_page_log_declines_a_proven_pin_and_retries_after_dump() {
             },
         );
         let options = crate::data_node::StorageManagerOptions {
-            enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+            enable_prepare: false, enable_wal_reclaim: false,
             enable_expire: false, enable_evict: false, enable_block_gc: true,
             enable_block_compaction: false, enable_index_gc: false, enable_metrics_reap: false,
             ..Default::default()
