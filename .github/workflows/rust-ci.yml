@@ -84,6 +84,12 @@ jobs:
       - name: cargo check (all targets)
         run: cargo check -p temporalstore-rust --all-targets
 
+      - name: cargo check (all targets, alloc-probe feature)
+        # Tests behind `#[cfg(feature = "alloc-probe")]` compile only with the feature on, which the
+        # check above leaves off; a compile break in one hid behind a green check and turned every
+        # later test step red.
+        run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
+
       - name: Checkpoint growth and context recovery checks
         timeout-minutes: 60
         run: |
@@ -542,6 +548,12 @@ jobs:
 
       - name: cargo check (all targets)
         run: cargo check -p temporalstore-rust --all-targets
+
+      - name: cargo check (all targets, alloc-probe feature)
+        # Tests behind `#[cfg(feature = "alloc-probe")]` compile only with the feature on, which the
+        # check above leaves off; a compile break in one hid behind a green check and turned every
+        # later test step red.
+        run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
       - name: Atomic WAL batch cache checks
         timeout-minutes: 30
