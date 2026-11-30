@@ -1990,8 +1990,6 @@ struct ReadView {
     /// Per-slab live refs and bytes, kept by the shard indexes on their own mutation path and
     /// read here with no shard guard and no store mutex. See [`SlabLiveStats`].
     slab_live: Arc<SlabLiveStats>,
-    /// The process's page cache, when one is on: attached once, after the store opens.
-    page_cache: std::sync::OnceLock<Arc<page_cache::PageCache>>,
     /// The process's block cache, when one is on: attached once, after the store opens.
     block_cache: std::sync::OnceLock<Arc<block_cache::BlockCache>>,
 }
@@ -2533,7 +2531,6 @@ impl BlockStore {
             sources: std::sync::RwLock::new(SharedSlabSources::default()),
             counters: slab_backend::ReadCounters::default(),
             slab_live: Arc::new(SlabLiveStats::default()),
-            page_cache: std::sync::OnceLock::new(),
             block_cache: std::sync::OnceLock::new(),
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
