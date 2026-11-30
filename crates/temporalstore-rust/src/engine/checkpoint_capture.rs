@@ -150,8 +150,12 @@ impl ShardState {
         // Exhaustive patterns make any new field a compile error until its copy is defined.
         macro_rules! capture_shard {
             ($($field:ident),* $(,)?) => {{
+                // `dumped_log_frontier` is not copied: only the live shard's own dump clear
+                // records one, and a copy left at `None` falls back to the claims if it is ever
+                // read.
                 let Self { wal_resident_blocks, bucket_index, dirty_objects,
-                    expiry_by_bucket, expiry_scan_positions, $($field),* } = self;
+                    expiry_by_bucket, expiry_scan_positions, dumped_log_frontier: _,
+                    $($field),* } = self;
                 let (core, buckets, lookup) = capture_core(bucket_index);
                 ShardCheckpointCapture {
                     rest: Self {
@@ -164,6 +168,7 @@ impl ShardState {
                         expiry_scan_positions: if include_expiry_scheduler {
                             expiry_scan_positions.clone()
                         } else { [None, None] },
+                        dumped_log_frontier: None,
                         $($field: $field.clone()),*
                     },
                     wal: DeferredTree::capture(wal_resident_blocks),

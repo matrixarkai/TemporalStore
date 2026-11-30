@@ -885,6 +885,8 @@ impl ShardState {
             live_user_bytes: self.live_user_bytes,
             live_objects_with_logical_size: self.live_objects_with_logical_size,
             durable_items: self.durable_items,
+            // A copy for publishing records no dump frontier; only the live shard's clear does.
+            dumped_log_frontier: None,
             expiry_by_bucket: ExpiryByBucket::default(),
             expiry_scan_positions: [None, None],
             side_tables: self.side_tables.clone(),
