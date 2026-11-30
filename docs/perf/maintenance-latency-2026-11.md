@@ -1,6 +1,6 @@
 # Maintenance-stage cost and client latency, November 2026
 
-This note records timed runs of one storage server under a fixed workload. It covers what the background maintenance stages cost per cycle, how client latency and throughput moved with them, how large the write-ahead log grew, and where the client-visible stalls came from. A fourth build (column C) is pending and will be added to this file when it runs.
+This note records timed runs of one storage server under a fixed workload. It covers what the background maintenance stages cost per cycle, how client latency and throughput moved with them, how large the write-ahead log grew, and where the client-visible stalls came from. A further build (column D) is pending and will be added to this file when it runs.
 
 ## Workload and method
 - One server, one shard, production defaults (no tuning variables set).
@@ -21,20 +21,24 @@ This note records timed runs of one storage server under a fixed workload. It co
 |---|---|---|
 | A | 33e9982b1 | values stay in the write-ahead log until it is trimmed |
 | B | 227938586 | values move out of the log into blocks once dumped (#3554) |
-| C (pending) | - | B plus a cap on how long compaction holds the shard (#3604), whole-piece log reclaim in the page stage (#3601) and every stage on every tick (#3611) |
+| C | a751a2a43 | B plus a cap on the objects one compaction slice handles (#3586), per-phase index reclaim timing (#3599), a flush that retries when the log piece rolls (#3576), and #3624, #3629, #3632 among others |
+| D (pending) | - | C plus a cap on how long compaction holds the shard (#3604), whole-piece log reclaim in the page stage (#3601) and every stage on every tick (#3611) |
 
-B was measured at 100,000 keys (three cycles) and at 300,000 keys. The 300,000-key run stopped after two full cycles.
+B was measured at 100,000 keys (three cycles) and at 300,000 keys. The 300,000-key run stopped after two full cycles. During C's third cycle an unrelated release build ran on the same machine from its fourth phase on; the first two cycles of C ran with nothing else building.
 
 ## Stage cost per 17-minute cycle (busy seconds; longest single round)
 | stage | A, 100k | B, 100k | B, 300k | C, 100k |
 |---|---|---|---|---|
-| compact_pages | 18.2 (longest 2.8 s) | 107.7, rising 66 / 105 / 152 (longest 7.5 s) | 194 (longest 52.7 s) | pending |
-| reclaim_index | 278 (longest 415.9 s) | 273.5 (longest 66.7 s) | 370, 512 / 228 (longest 309.7 s) | pending |
-| reclaim_wal | 43.2 (longest 35.0 s) | 7.0 (longest 11.0 s) | 0 inside the cycles (two rounds during fill, longest 33.1 s) | pending |
-| reclaim_page | 4.6 (longest 17.2 s) | 12.6 (longest 2.4 s) | 229, 110 / 348 (longest 249.1 s) | pending |
-| pressure_snapshot | ~29 (longest 11.1 s) | 9.7 s over the whole run (longest 0.2 s) | 14.0 s over the whole run (longest 0.8 s) | pending |
+| compact_pages | 18.2 (longest 2.8 s) | 107.7, rising 66 / 105 / 152 (longest 7.5 s) | 194 (longest 52.7 s) | 131.5 (69 / 203 / 122), rounds of ~70 ms (longest 0.69 s) |
+| reclaim_index | 278 (longest 415.9 s) | 273.5 (longest 66.7 s) | 370, 512 / 228 (longest 309.7 s) | 315.4 (299 / 302 / 345), rounds of ~13.7 s (longest 99.4 s) |
+| reclaim_index.lifecycle_apply | | | | 89% of index reclaim time (longest 89.8 s) |
+| reclaim_index.wal_plan | | | | 11% of index reclaim time (longest 11.7 s) |
+| reclaim_index.collect, .gc_plan | | | | 0.6 s over the whole run |
+| reclaim_wal | 43.2 (longest 35.0 s) | 7.0 (longest 11.0 s) | 0 inside the cycles (two rounds during fill, longest 33.1 s) | 36.1 (59 / 36 / 13), longest 12.7 s |
+| reclaim_page | 4.6 (longest 17.2 s) | 12.6 (longest 2.4 s) | 229, 110 / 348 (longest 249.1 s) | 14.5 (longest 8.8 s) |
+| pressure_snapshot | ~29 (longest 11.1 s) | 9.7 s over the whole run (longest 0.2 s) | 14.0 s over the whole run (longest 0.8 s) | 9.4 s over the whole run (longest 0.3 s) |
 
-At B, 100k, a compaction round stays near 1.8 s while the number of rounds grows each cycle (36 / 60 / 78), so the busy time rises cycle on cycle.
+At B, 100k, a compaction round stays near 1.8 s while the number of rounds grows each cycle (36 / 60 / 78), so the busy time rises cycle on cycle. At C, a compaction pass is cut into 54 to 380 slices, so a round lasts ~70 ms and the longest 0.69 s; total compaction time is still ~131 s per cycle.
 
 ## Where compaction time goes (B, 300k)
 Phase timing per compaction pass, from `TS_COMPACTION_PHASE_TIMING=1`. 12 passes, 534 s in total. Each pass drained one slab and moved 60,000 to 300,000 records.
@@ -47,50 +51,58 @@ Phase timing per compaction pass, from `TS_COMPACTION_PHASE_TIMING=1`. 12 passes
 | everything else | 0.1% | | |
 Copy costs 0.14 to 0.76 ms per moved record. The 6 to 13 s compaction stage rounds are slices of these passes.
 
+At C, 100k: 26 passes, 292 s in total. Copy is 78.5% (median 7.3 s per pass, longest 40.6 s), slice 9.2%, scan 7.5%, finish and publish 4.7%. The longest pass moved 100,000 records in 380 slices.
+
 ## Client stalls, per phase type (stall seconds summed over the measured cycles)
 | phase | B, 100k (3 cycles) | B, 300k (2 cycles) | C, 100k |
 |---|---|---|---|
-| W1 | 5 | 88 | pending |
-| R1 | 4 | 5 | pending |
-| Whi | 54 | 112 | pending |
-| Rhi | 4 | 4 | pending |
-| Mhi | 10 | 6 | pending |
+| W1 | 5 | 88 | 4 |
+| R1 | 4 | 5 | 3 |
+| Whi | 54 | 112 | 53 (39 in the first cycle) |
+| Rhi | 4 | 4 | 3 |
+| Mhi | 10 | 6 | 33 (20 in the first cycle) |
 
 Stall seconds covered by each stage's long rounds:
-| phase | B, 100k | B, 300k (includes the partial third cycle) |
-|---|---|---|
-| W1 | reclaim_index 3, compact_pages 1 | reclaim_page 80, reclaim_index 46, compact_pages 21 |
-| Whi | reclaim_index 45, reclaim_wal 6, compact_pages 3 | reclaim_page 54, reclaim_index 29, compact_pages 26 |
-| R1 | - | compact_pages 6 |
-| Mhi | reclaim_index 7 | reclaim_index 4, reclaim_page 2 |
-| not covered by any round of 5 s or more | 24 (all phases) | 19 (all phases) |
+| phase | B, 100k | B, 300k (includes the partial third cycle) | C, 100k |
+|---|---|---|---|
+| W1 | reclaim_index 3, compact_pages 1 | reclaim_page 80, reclaim_index 46, compact_pages 21 | reclaim_index 2 |
+| Whi | reclaim_index 45, reclaim_wal 6, compact_pages 3 | reclaim_page 54, reclaim_index 29, compact_pages 26 | reclaim_index 38, reclaim_wal 16 |
+| R1 | - | compact_pages 6 | - |
+| Mhi | reclaim_index 7 | reclaim_index 4, reclaim_page 2 | reclaim_index 25, reclaim_wal 7 |
+| not covered by any round of 5 s or more | 24 (all phases) | 19 (all phases) | 13 (all phases) |
+
+At C, no compaction round is long enough to cover a stall second. Index reclaim covers most of them.
 
 At 300k, the single-writer phase loses 36 to 53 of its 120 seconds to stalls, inside 10 to 27 s rounds of reclaim_page, reclaim_index and compact_pages. The longest rounds (reclaim_index 309.7 s, reclaim_page 249.1 s) fell mostly in the read and idle phases and covered few stall seconds. In single-request phases, every second with no completed request overlapped a compaction round.
 
 ## Latency and throughput
-| | A, 100k | B, 100k | B, 300k |
-|---|---|---|---|
-| worst one-second p99: W1 / R1 / Whi / Rhi / Mhi (ms) | 1,234 / 82 / 8,041 / 1,803 / 19,221 (one cycle disturbed by outside load) | 357 / 5 / 611 / 397 / 402 | 2,430 / 10 / 1,268 / 425 / 557 |
-| mean p99: Whi / Mhi (ms) | 106.4 / 76.5 | 31.9 / 16.3 | 51.9 / 22.8 |
-| throughput: W1 / R1 / Whi / Rhi / Mhi (ops/s) | 253 / 2,303 / 1,763 / 14,403 / 5,044 | 631 / 3,767 / 3,448 / 20,081 / 10,292 | 294 / 2,485 / 2,137 / 10,006 / 6,630 |
+| | A, 100k | B, 100k | B, 300k | C, 100k |
+|---|---|---|---|---|
+| worst one-second p99: W1 / R1 / Whi / Rhi / Mhi (ms) | 1,234 / 82 / 8,041 / 1,803 / 19,221 (one cycle disturbed by outside load) | 357 / 5 / 611 / 397 / 402 | 2,430 / 10 / 1,268 / 425 / 557 | 108 / 7 / 548 / 50 / 236 |
+| mean p99: Whi / Mhi (ms) | 106.4 / 76.5 | 31.9 / 16.3 | 51.9 / 22.8 | 28.0 / 16.2 |
+| throughput: W1 / R1 / Whi / Rhi / Mhi (ops/s) | 253 / 2,303 / 1,763 / 14,403 / 5,044 | 631 / 3,767 / 3,448 / 20,081 / 10,292 | 294 / 2,485 / 2,137 / 10,006 / 6,630 | 658 / 3,244 / 3,196 / 19,026 / 9,067 |
 B, 300k W1 worst per cycle: 2,169 ms (cycle 0), 982 ms (cycle 1), 2,430 ms (the partial third cycle).
 
 ## Write-ahead log
-| | A, 100k | B, 100k | B, 300k |
-|---|---|---|---|
-| bytes written | 606 MB | 582 MB (at 54 min) | 580 MB (at 57 min) |
-| on disk | 2,114 files / 528 MB at the end; oldest segment from the run start (never trimmed) | 61 files / 15 MB at 54 min; oldest segment 3 min old | 180 files / 44.5 MB at 57 min |
-| `WAL loop flush failed ... WAL piece changed during group sync` lines | 0 | 250 (one every ~19 s) | 193 |
-On B, a flush that meets a rolled piece fails and is picked up by the next flush: the write is delayed, not lost. From #3576 on, the flush retries instead, so C should log none.
+| | A, 100k | B, 100k | B, 300k | C, 100k |
+|---|---|---|---|---|
+| bytes written | 606 MB | 582 MB (at 54 min) | 580 MB (at 57 min) | 681 MB (at 59 min) |
+| on disk | 2,114 files / 528 MB at the end; oldest segment from the run start (never trimmed) | 61 files / 15 MB at 54 min; oldest segment 3 min old | 180 files / 44.5 MB at 57 min | 261 files / 65 MB at 59 min; 38 files / 9.9 MB at the end, oldest segment 1.5 min old |
+| dumps | | 400 buckets | 400 buckets | 3,800 buckets, longest dump 12.7 s |
+| `WAL loop flush failed ... WAL piece changed during group sync` lines | 0 | 250 (one every ~19 s) | 193 | 0 |
+On B, a flush that meets a rolled piece fails and is picked up by the next flush: the write is delayed, not lost. From #3576 on (C), the flush retries instead, and C logs none.
 
 ## Read-back of acknowledged writes
 Runs A and B have no read-back. From C on, the load client records every key whose write was acknowledged. After the last phase, before the server stops, each of those keys is read once and classified as a valid value, an unexpected value, not found, or an error status. The check was proven on a 20,000-key run: after the load, 3 acknowledged keys were deleted and 2 overwritten with a value no client writes. The read-back reported exactly those 3 as not found and those 2 as unexpected, and the other 19,995 as valid.
 | | checked keys | valid | unexpected value | not found | error status |
 |---|---|---|---|---|---|
-| C, 100k | pending | pending | pending | pending | pending |
+| C, 100k | 100,000 | 100,000 | 0 | 0 | 0 |
 
 ## Reading
 - Moving values out of the log (B) bounds it: 15 MB on disk at 100k instead of 528 MB and growing. Log reclaim falls from 43 to 7 s per cycle, and pressure snapshots fall to near zero.
 - The value bytes now pass through compaction. Compaction busy time rises from 18 to ~108 s per cycle at 100k and to ~194 s at 300k. 80% of a compaction pass is the copy.
 - Index reclaim is unchanged by B at 100k (~275 s per cycle). At 300k it reaches 310-s rounds, and the page stage reaches a 249-s round.
-- At 300k the single-writer phase stalls for 36 to 53 s of its 120, inside 10 to 27 s rounds of the page, index and compaction stages. These are the targets of the three changes in column C.
+- At 300k the single-writer phase stalls for 36 to 53 s of its 120, inside 10 to 27 s rounds of the page, index and compaction stages.
+- C cuts compaction into short slices: no compaction round now covers a stall second, and the worst one-second p99 falls in W1 (357 to 108 ms), Rhi (397 to 50 ms) and Mhi (402 to 236 ms). Compaction's total time is still ~131 s per cycle, 78% of it copy.
+- At C, index reclaim (~315 s per cycle, 89% of it in lifecycle_apply) is the main stall source, followed by log reclaim. Log reclaim rose to ~36 s per cycle because dumps now run more often (3,800 buckets against 400). These are the targets of the changes in column D.
+- Every acknowledged write in C read back with a valid value.
