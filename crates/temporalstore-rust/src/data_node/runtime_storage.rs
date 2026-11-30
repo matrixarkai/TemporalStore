@@ -1098,6 +1098,7 @@ fn record_pressure_phases(
             }
             wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
             lifecycle_report = Some(response.report);
+            self.prune_manifests_after_wal_stage_dump(shard_id, &options, wal_reclaim_round.dumped);
             executed_stages.push("reclaim_wal".to_string());
         } else if !options.enable_wal_reclaim {
             skipped_stages.push("reclaim_wal_disabled".to_string());
