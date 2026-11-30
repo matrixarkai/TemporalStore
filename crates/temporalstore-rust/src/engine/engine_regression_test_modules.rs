@@ -708,3 +708,5 @@ mod the_object_table_is_an_ordered_tree;
 mod the_maintenance_mirror_is_read_without_a_lock;
 #[path = "tests/a_dump_chain_resolves_exactly_its_links.rs"]
 mod a_dump_chain_resolves_exactly_its_links;
+#[path = "tests/a_capped_maintenance_hold_does_not_grow_with_the_store.rs"]
+mod a_capped_maintenance_hold_does_not_grow_with_the_store;

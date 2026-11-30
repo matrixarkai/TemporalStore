@@ -267,7 +267,18 @@ fn selected_entity_compaction_moves_only_the_named_point_and_keeps_its_bytes() {
         Some(block_routing_bucket(key, 0, u32::MAX))).unwrap(), value_of(2, 0));
 }
 
+/// Objects a round of this test may choose: a round takes whole buckets until it has this many.
+const FEATURE_ROUND_OBJECTS: usize = 16;
+
 fn feature_slice_case(count: usize, cursor: bool, routing_end: u32) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::compaction_slices::ROUND_OBJECTS_FOR_TEST.with(|cap| cap.set(None));
+        }
+    }
+    let _reset = Reset;
+    super::compaction_slices::ROUND_OBJECTS_FOR_TEST.with(|cap| cap.set(Some(FEATURE_ROUND_OBJECTS)));
     let dir = tempfile::tempdir().unwrap();
     let engine = open_over(dir.path(), routing_end);
     let commands = (0..count).map(|index| Command::FeatureAppend {
@@ -292,8 +303,22 @@ fn feature_slice_case(count: usize, cursor: bool, routing_end: u32) {
         collect_model_live_block_entries(owner_state.unwrap()).iter()
             .filter(|entry| drain.contains(&entry.address.block_slab_id())).count()
     });
-    assert!(remaining < count && remaining >= count - 16,
-        "first slice moved {} of {count} owners, cursor={cursor}", count - remaining);
+    // A round takes WHOLE buckets until it has chosen its objects. With one routing bucket
+    // (`routing_end == 0`) every owner is in it, so the first round moves them all; with a wide
+    // range a bucket holds few owners and the round stops just past its object cap.
+    let moved = count - remaining;
+    if routing_end == 0 {
+        assert_eq!(moved, count, "the only bucket was not taken whole, cursor={cursor}");
+    } else if cursor {
+        assert!(moved > 0 && moved < count,
+            "first round moved {moved} of {count} owners, cursor={cursor}, end={routing_end}");
+        assert!(moved <= 2 * FEATURE_ROUND_OBJECTS,
+            "first round moved {moved} owners past an object cap of {FEATURE_ROUND_OBJECTS}");
+    } else {
+        // A pass with no tally takes an explicit key list, `round_size` keys at a time.
+        assert!(remaining < count && remaining >= count - 16,
+            "first slice moved {moved} of {count} owners, cursor={cursor}");
+    }
     if cursor && routing_end >= 1023 {
         assert!(identity_visits < count / 2,
             "first slice visited {identity_visits} identity owners out of {count}");
@@ -557,8 +582,27 @@ fn a_pass_writes_a_durable_relocation_record_for_every_block_it_moved() {
 }
 
 // One string per owner gives exactly one relocation pair per live input page.
+/// Opts the calling thread into the IMAGE finish until dropped. The test build's default is the
+/// release finish (records only); a test of the image-writing finish says so.
+struct ImageFinish;
+
+impl ImageFinish {
+    fn opt_in() -> Self {
+        super::compaction_slices::FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+        ImageFinish
+    }
+}
+
+impl Drop for ImageFinish {
+    fn drop(&mut self) {
+        super::compaction_slices::FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
+    }
+}
+
 fn terminal_receipt_case(keys: usize, fail_tail: bool) -> (String, Vec<usize>) {
     use super::compaction_slices::{FAIL_FINAL_RELOCATION_APPEND, PASS_SUMMARY};
+    // These receipts count an image publish: the image finish, opted into.
+    let _image = ImageFinish::opt_in();
 
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
@@ -698,7 +742,7 @@ fn finish_without_image_case(keys: usize, fail_tail: bool) -> String {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+            FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
             FAIL_FINAL_RELOCATION_APPEND.with(|fail| fail.set(false));
         }
     }
@@ -799,7 +843,7 @@ fn finish_crash_case(before_pin_release: bool) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+            FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
             NO_IMAGE_BEFORE_LAST_RECORD.with(|cell| cell.borrow_mut().take());
             NO_IMAGE_BEFORE_PIN_RELEASE.with(|cell| cell.borrow_mut().take());
         }
@@ -909,7 +953,7 @@ fn what_the_finish_holds_with_and_without_the_image() {
             steps.len(),
         );
     }
-    FINISH_WITHOUT_IMAGE.with(|on| on.set(false));
+    FINISH_WITHOUT_IMAGE.with(|on| on.set(true));
 }
 
 #[test]

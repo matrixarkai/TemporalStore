@@ -105,6 +105,42 @@ thread_local! {
     pub(crate) static ROLLS_UNDER_GUARD_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Finishes that captured or walked the WHOLE SHARD inside the shard write hold: the image fallback
+/// (`prepare_off_guard_publish`, a checkpoint capture) and the guarded finish (`finish_pass`). The
+/// records-only finish -- the default -- takes neither: its last round's records are its commit.
+/// Each one is a hold that grows with the store, so it is also reported to the capped hold count
+/// at the shard's object count (`note_whole_shard_finish`).
+pub(crate) static COMPACTION_WHOLE_SHARD_FINISHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many compaction finishes captured or walked the whole shard under its write hold.
+pub fn compaction_whole_shard_finishes() -> u64 {
+    COMPACTION_WHOLE_SHARD_FINISHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The same count, for the calling thread only.
+    pub(crate) static WHOLE_SHARD_FINISHES_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A finish is about to capture or walk the whole shard inside its write hold: count it, and report
+/// the hold to the capped hold count at the shard's object count, so a guard over hold sizes sees a
+/// hold that grows with the store instead of the round's few elements. O(routing buckets).
+fn note_whole_shard_finish(shard: &ShardState, visited: &crate::engine::shard_guard::EntriesVisited) {
+    COMPACTION_WHOLE_SHARD_FINISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    visited.add(
+        shard
+            .bucket_index
+            .bucket_map
+            .values()
+            .map(|bucket| bucket.object_index.object_count() as u64)
+            .sum(),
+    );
+}
+
 fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
@@ -115,7 +151,7 @@ fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
         let complete = pass.records_failed == 0 && pending == 0
             && pass.records_written == pass.rewritten_block_refs;
         let summary = format!(
-            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} rolls_under_guard={} status={}",
+            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} rolls_under_guard={} whole_shard_finishes={} status={}",
             pass.slices,
             pass.rewritten_block_refs,
             pass.drain_block_slab_ids.len(),
@@ -123,6 +159,7 @@ fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
             pass.records_failed,
             pass.image_published,
             compaction_rolls_under_guard(),
+            compaction_whole_shard_finishes(),
             if succeeded { "ok" } else { "error" },
         );
         if on {
@@ -141,8 +178,10 @@ thread_local! {
     pub(super) static FAIL_FINAL_RELOCATION_APPEND: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
+    /// The test build's finish. `true`, as in release: a pass ends on its relocation records. A test
+    /// of the image-writing finish opts in by setting it to `false` and restores `true` after.
     pub(super) static FINISH_WITHOUT_IMAGE: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
+        std::cell::Cell::new(true)
     };
 }
 
@@ -157,7 +196,7 @@ enum SliceStep {
 }
 
 /// Whether a finish whose every move is on a durable relocation record skips the whole-shard image.
-/// Tests opt in, so the tests of the image-writing finish keep exercising it.
+/// Tests run the release default (`true`); a test of the image-writing finish opts out.
 #[cfg(not(test))]
 fn finish_without_image_enabled() -> bool {
     true
@@ -204,6 +243,44 @@ fn no_image_hook(
 /// Routing buckets one compaction round scans: the compactor's per-round slot cap. A round takes
 /// whole buckets from the pass's persistent cursor, so a bucket is never split across rounds.
 pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 200;
+
+/// The blocks one round may scan before it stops taking buckets. A round's scan and its install
+/// each hold the shard guard for time proportional to the blocks of the buckets it took, and 200
+/// buckets of a small shard is most of the shard: measured at 100k keys, one install held writers
+/// for 1.3 s. So a round also stops once the buckets it has taken hold this many blocks. A bucket is
+/// still taken whole -- the first bucket of a round is taken whatever its size -- so this bounds
+/// the hold without splitting an object's blocks across rounds.
+pub(crate) const COMPACTION_ROUND_BLOCKS: usize = 2048;
+
+/// The objects one round may move before it stops taking buckets: the per-round slot cap counted
+/// in what a slot holds, about one object. A round takes whole buckets until the objects it has
+/// chosen reach this, so a bucket of many small objects ends a round as early as many buckets of
+/// one object each. [`COMPACTION_ROUND_BLOCKS`] still bounds a round of a few very large objects.
+pub(crate) const COMPACTION_ROUND_OBJECTS: usize = 200;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller block cap for a test, so a fixture of a few thousand keys takes several rounds.
+    pub(crate) static ROUND_BLOCKS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// A smaller object cap for a test.
+    pub(crate) static ROUND_OBJECTS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn round_object_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = ROUND_OBJECTS_FOR_TEST.with(|cap| cap.get()) {
+        return cap.max(1);
+    }
+    COMPACTION_ROUND_OBJECTS
+}
+
+fn round_block_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = ROUND_BLOCKS_FOR_TEST.with(|cap| cap.get()) {
+        return cap.max(1);
+    }
+    COMPACTION_ROUND_BLOCKS
+}
 
 /// The two index items a relocation record carries for one moved block, and its element name: the
 /// block named at its old address and at its new one. Built from the block's own parts, the same
@@ -664,7 +741,7 @@ impl TemporalEngine {
         } else {
             None
         };
-        let chosen = self.shards.with_state_mut(shard_id, |shard| {
+        let chosen = self.shards.with_state_mut_capped(shard_id, "compaction_scan", |shard, visited| {
             #[cfg(test)]
             let _held = super::compaction::ShardGuardHeldForTest::enter();
             let Some(shard) = shard else {
@@ -730,6 +807,7 @@ impl TemporalEngine {
                 + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
                 + unkeyed.len();
             phase_timing_elements("scan", shard_id, scan_started, elements);
+            visited.add(elements as u64);
             Ok(Some(keys))
         })?;
         let Some(keys) = chosen else {
@@ -819,7 +897,14 @@ impl TemporalEngine {
                 + unkeyed.len(),
         );
 
-        let step = self.shards.with_state_mut(shard_id, |shard| {
+        let round_elements = (strings.len()
+            + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
+            + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
+            + lists.iter().map(|(_, items)| items.len()).sum::<usize>()
+            + sets.iter().map(|(_, members)| members.len()).sum::<usize>()
+            + unkeyed.len()) as u64;
+        let step = self.shards.with_state_mut_capped(shard_id, "compaction_install", |shard, visited| {
+            visited.add(round_elements);
             #[cfg(test)]
             let _held = super::compaction::ShardGuardHeldForTest::enter();
             let Some(shard) = shard else {
@@ -876,6 +961,7 @@ impl TemporalEngine {
             // write run after the guard is released (see `publish_off_guard`).
             if moved.is_ok() && self.finish_can_publish_off_guard(shard_id, &pass) {
                 let started = std::time::Instant::now();
+                note_whole_shard_finish(shard, visited);
                 return Ok(match self.prepare_off_guard_publish(
                     shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
                 ) {
@@ -893,6 +979,7 @@ impl TemporalEngine {
                 Err(err) => Err(self.fail_pass(shard_id, shard, &mut pass, err)),
                 Ok(()) => {
                     let started = std::time::Instant::now();
+                    note_whole_shard_finish(shard, visited);
                     let finished = self
                         .finish_pass(shard_id, shard, &mut pass, start_routing_bucket, end_routing_bucket)
                         .map(|()| SliceProgress::Done);
@@ -987,10 +1074,13 @@ impl TemporalEngine {
             return (pass, Ok(()));
         }
         // A record is missing: the old slabs stay pinned and the image is published instead.
-        let prepared = self.shards.with_state_mut(shard_id, |shard| match shard {
-            Some(shard) => self.prepare_off_guard_publish(
-                shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
-            ),
+        let prepared = self.shards.with_state_mut_capped(shard_id, "compaction_install", |shard, visited| match shard {
+            Some(shard) => {
+                note_whole_shard_finish(shard, visited);
+                self.prepare_off_guard_publish(
+                    shard_id, shard, pass, start_routing_bucket, end_routing_bucket,
+                )
+            }
             None => Err((pass, Status::error("shard_not_loaded", "shard is not loaded"))),
         });
         match prepared {
@@ -1333,8 +1423,10 @@ impl TemporalEngine {
     }
 
     /// The owners holding a block on a drain slab in the next `buckets_per_round` routing buckets
-    /// after the pass's cursor. A bucket is taken whole, never split across rounds, and each is
-    /// validated before any of its blocks moves. The scan reads the index only; no block is read.
+    /// after the pass's cursor, stopping early once the buckets taken hold
+    /// [`COMPACTION_ROUND_OBJECTS`] objects to move or [`COMPACTION_ROUND_BLOCKS`] blocks. A bucket is taken whole, never split across rounds, and
+    /// each is validated before any of its blocks moves. The scan reads the index only; no block is
+    /// read.
     fn next_bucket_keys(
         shard_id: ShardId,
         shard: &ShardState,
@@ -1344,9 +1436,12 @@ impl TemporalEngine {
         buckets_per_round: usize,
     ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
         let budget = buckets_per_round.max(1);
+        let block_cap = round_block_cap();
+        let object_cap = round_object_cap();
         let mut scanned = 0usize;
+        let mut blocks = 0usize;
         let mut keys = HashSet::new();
-        while scanned < budget {
+        while scanned < budget && blocks < block_cap && keys.len() < object_cap {
             let Some((routing_bucket, bucket)) = shard
                 .bucket_index
                 .bucket_map
@@ -1369,6 +1464,7 @@ impl TemporalEngine {
             if !ownership.mismatches.is_empty() {
                 return Err(Self::owner_mismatch_failure(ownership.mismatches.len()));
             }
+            blocks = blocks.saturating_add(entries.len());
             for entry in entries {
                 if pass.drain_block_slab_ids.contains(&entry.address.block_slab_id()) {
                     keys.insert(entry.object_key);
