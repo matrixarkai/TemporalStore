@@ -3677,7 +3677,6 @@ fn verify_storage_follower_safe_gc(case: &StorageMigrationCase) {
         block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
         block_gc_delayed_destroy_grace_ms: 0,
-        invalidate_cache: true,
         warm_cache: true,
     });
     assert!(lifecycle.dump_manifest.is_some());

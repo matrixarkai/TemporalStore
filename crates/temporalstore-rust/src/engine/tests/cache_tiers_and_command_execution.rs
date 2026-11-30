@@ -2468,7 +2468,6 @@ fn planning_a_maintenance_round_reads_no_blocks() {
         block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
         block_gc_delayed_destroy_grace_ms: 0,
-        invalidate_cache: false,
         warm_cache: false,
     };
     // Settle first: the fixture's own dump is not what this measures.
@@ -2572,7 +2571,6 @@ fn what_the_plan_phase_costs() {
                 block_gc_checkpoint_floor_slab_id: None,
                 block_gc_raft_install_floor_slab_id: None,
                 block_gc_delayed_destroy_grace_ms: 0,
-                invalidate_cache: false,
                 warm_cache: false,
             });
         }
@@ -2700,7 +2698,6 @@ fn the_wal_byte_threshold_measures_undumped_bytes_not_the_whole_log() {
         block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
         block_gc_delayed_destroy_grace_ms: 0,
-        invalidate_cache: false,
         warm_cache: false,
     };
 
@@ -3170,7 +3167,6 @@ fn a_capped_dump_takes_the_oldest_undumped_bucket_first() {
         block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
         block_gc_delayed_destroy_grace_ms: 0,
-        invalidate_cache: false,
         warm_cache: false,
     });
     assert_eq!(

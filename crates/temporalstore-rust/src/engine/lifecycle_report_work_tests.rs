@@ -198,7 +198,6 @@ fn operational_and_detailed_lifecycle_both_dump_invalidate_warm_and_recover() {
             StorageLifecycleRequest {
                 shard_id: 1,
                 min_undumped_wal_records: 1,
-                invalidate_cache: true,
                 warm_cache: true,
                 ..Default::default()
             },

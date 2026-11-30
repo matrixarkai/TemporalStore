@@ -82,7 +82,7 @@ fn request() -> StorageLifecycleRequest {
         follower_replay_cursors: Vec::new(), block_gc_shared_store_cursors: Vec::new(),
         block_gc_raft_snapshot_refs: Vec::new(), block_gc_checkpoint_floor_slab_id: None,
         block_gc_raft_install_floor_slab_id: None,
-        block_gc_delayed_destroy_grace_ms: 0, invalidate_cache: false, warm_cache: false,
+        block_gc_delayed_destroy_grace_ms: 0, warm_cache: false,
     }
 }
 

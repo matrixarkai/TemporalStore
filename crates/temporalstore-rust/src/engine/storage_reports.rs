@@ -159,17 +159,6 @@ impl TemporalEngine {
             blockers: Vec::new(),
         });
 
-        phases.push(StorageManagerLoopPhaseReport {
-            phase: "evict".to_string(),
-            attempted: request.lifecycle.invalidate_cache,
-            applied: lifecycle.cache_entries_removed > 0 || lifecycle.cache_disk_bytes_removed > 0,
-            evidence: vec![
-                "cache invalidation phase uses shard-scoped cache eviction and byte accounting"
-                    .to_string(),
-            ],
-            blockers: Vec::new(),
-        });
-
         let expiry_sweep = if request.expire_records {
             self.sweep_expired_records(request.shard_id)
                 .unwrap_or_else(|_| ShardExpirySweepReport {
@@ -261,7 +250,6 @@ impl TemporalEngine {
                 .iter()
                 .any(|phase| phase.phase == "prepare" && phase.applied)
             && phases.iter().any(|phase| phase.phase == "reclaim")
-            && phases.iter().any(|phase| phase.phase == "evict")
             && phases.iter().any(|phase| phase.phase == "expire")
             && phases
                 .iter()
@@ -317,7 +305,6 @@ impl TemporalEngine {
             block_gc_checkpoint_floor_slab_id: None,
             block_gc_raft_install_floor_slab_id: None,
             block_gc_delayed_destroy_grace_ms: 0,
-            invalidate_cache: false,
             warm_cache: false,
         });
         let stats = self.shard_stats(shard_id);

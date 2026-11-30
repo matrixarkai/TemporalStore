@@ -1104,9 +1104,6 @@ impl TemporalEngine {
         {
             reasons.push("slot_dump_install_roll_forward_check".to_string());
         }
-        if request.invalidate_cache {
-            reasons.push("cache_invalidation".to_string());
-        }
         let selected_unclaimed_dump_buckets = selected_dump_buckets
             .iter()
             .filter(|bucket| dirty_claims.get(bucket).is_some_and(|&(wal, _)| wal == 0))
@@ -1630,14 +1627,9 @@ impl TemporalEngine {
                 }
             }
         };
-        let (cache_entries_removed, cache_disk_bytes_removed) = if request.invalidate_cache {
-            self.cache
-                .invalidate_shard(request.shard_id)
-                .map(|report| (report.memory_entries_removed, report.disk_bytes_removed))
-                .unwrap_or_default()
-        } else {
-            (0, 0)
-        };
+        // A LIFECYCLE STEP DROPS NO RESIDENT VALUE. Resident values leave the engine cache when the
+        // dump writes their blocks, never by a whole-shard drop.
+        let (cache_entries_removed, cache_disk_bytes_removed) = (0usize, 0u64);
         let cache_warmup = if request.warm_cache {
             self.storage_cache_warmup_report(request.shard_id, plan.selected_dump_buckets.clone())
         } else {

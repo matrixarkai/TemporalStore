@@ -718,7 +718,6 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                 block_gc_checkpoint_floor_slab_id: None,
                 block_gc_raft_install_floor_slab_id: None,
                 block_gc_delayed_destroy_grace_ms: 0,
-                invalidate_cache: false,
                 warm_cache: false,
             })
     });
