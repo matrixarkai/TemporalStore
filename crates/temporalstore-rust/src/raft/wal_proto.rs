@@ -963,55 +963,62 @@ fn entry_from_proto(entry: v1::WalLogEntry) -> io::Result<RaftLogEntry> {
     })
 }
 
-/// Introduces a length-prefixed binary record.
+/// Introduces a binary replicated batch on the wire (`encode_append_entries`). The log's own
+/// records carry no magic: see [`RECORD_HEADER_LEN`].
 pub(super) const BINARY_RECORD_MAGIC: u8 = 0xA7;
 
-/// Encode one record as it should appear in a segment file: the magic, a little-endian length and
-/// the protobuf envelope. There is no other encoding of a record.
+/// A log record's header: the payload length, then a CRC32C of the payload, each a little-endian
+/// `u32`. The payload (the protobuf envelope) follows.
+pub(super) const RECORD_HEADER_LEN: usize = 8;
+
+/// Encode one record as it should appear in a segment file: a little-endian payload length, a
+/// little-endian CRC32C of the payload, then the protobuf envelope. The checksum covers the
+/// payload only. There is no other encoding of a record.
 pub(super) fn encode_record_line(envelope: &RaftWalEnvelope) -> io::Result<Vec<u8>> {
     let message = envelope_to_proto(envelope)?;
     let payload_size = message.encoded_len();
     let framed_len = payload_size
-        .checked_add(5)
+        .checked_add(RECORD_HEADER_LEN)
         .ok_or_else(|| io::Error::other("Raft WAL frame length overflow"))?;
     let payload_len = u32::try_from(payload_size)
         .map_err(|_| io::Error::other("Raft WAL payload exceeds the frame limit"))?;
     let mut out = Vec::with_capacity(framed_len);
-    out.push(BINARY_RECORD_MAGIC);
     out.extend_from_slice(&payload_len.to_le_bytes());
+    // The checksum is written once the payload is in place, so the payload is encoded once.
+    out.extend_from_slice(&[0u8; 4]);
     message
         .encode(&mut out)
         .map_err(|error| io::Error::other(error.to_string()))?;
+    let checksum = crate::checksum::crc32c(&out[RECORD_HEADER_LEN..]);
+    out[4..RECORD_HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
     Ok(out)
 }
 
 /// Read the next record.
 ///
 /// Returns how many bytes it occupied along with the record. `None` means what follows is not a
-/// complete, decodable record -- a torn tail from a crash mid-append -- and the caller truncates
-/// there, exactly as it did when every record was text.
+/// complete record whose checksum matches and whose payload decodes -- a torn tail from a crash
+/// mid-append, or damage -- and the caller stops there, as it did when the checksum lived in
+/// the envelope.
 pub(super) fn next_envelope(bytes: &[u8]) -> Option<(usize, RaftWalEnvelope)> {
-    match bytes.first()? {
-        &BINARY_RECORD_MAGIC => {
-            let length_end = 5usize;
-            if bytes.len() < length_end {
-                return None;
-            }
-            let length =
-                u32::from_le_bytes(bytes[1..length_end].try_into().ok()?) as usize;
-            let end = length_end.checked_add(length)?;
-            // A length running past the end of what was written is a torn tail, not a record.
-            if bytes.len() < end {
-                return None;
-            }
-            Some((end, decode_envelope(&bytes[length_end..end]).ok()?))
-        }
-        // Anything that does not open with the magic is not a record: a torn tail or another file.
-        _ => None,
+    if bytes.len() < RECORD_HEADER_LEN {
+        return None;
     }
+    let length = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let checksum = u32::from_le_bytes(bytes[4..RECORD_HEADER_LEN].try_into().ok()?);
+    let end = RECORD_HEADER_LEN.checked_add(length)?;
+    // A length running past the end of what was written is a torn tail, not a record.
+    if bytes.len() < end {
+        return None;
+    }
+    let payload = &bytes[RECORD_HEADER_LEN..end];
+    if crate::checksum::crc32c(payload) != checksum {
+        return None;
+    }
+    Some((end, decode_envelope(payload).ok()?))
 }
 
-/// Encode a replicated batch for the wire, behind the same magic byte the log uses.
+/// Encode a replicated batch for the wire, behind the magic byte [`BINARY_RECORD_MAGIC`].
 ///
 /// A receiver tells the two encodings apart by the first byte: a text body always starts with
 /// `{`, so a body starting with the magic can only be binary.
@@ -1090,12 +1097,9 @@ fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> 
 
     let (fence_checksum, fence_checksum_is_text) =
         checksum_to_bytes(&record.storage_apply_fence.checksum);
-    let (checksum, checksum_is_text) = checksum_to_bytes(&envelope.checksum);
 
     Ok(v1::WalEnvelope {
         sequence: envelope.sequence,
-        checksum,
-        checksum_is_text,
         record: Some(v1::WalRecord {
             hard_state: Some(v1::WalHardState {
                 current_term: record.hard_state.current_term,
@@ -1165,7 +1169,6 @@ pub(super) fn decode_envelope(bytes: &[u8]) -> io::Result<RaftWalEnvelope> {
         .transpose()?;
     Ok(RaftWalEnvelope {
         sequence: message.sequence,
-        checksum: checksum_from_bytes(&message.checksum, message.checksum_is_text),
         record: RaftWalRecord {
             hard_state: RaftHardState {
                 current_term: hard_state.current_term,
@@ -1359,7 +1362,6 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
     fn envelope_with(command: Command) -> RaftWalEnvelope {
         RaftWalEnvelope {
             sequence: 7,
-            checksum: "9e0126c499690a34b92dc5cac030ea79a3b75a6d92cd9636afc7bfa457b34a01".into(),
             record: RaftWalRecord {
                 hard_state: RaftHardState {
                     current_term: 3,
@@ -1442,13 +1444,43 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
         let expected = encode_envelope(&envelope).unwrap();
         let framed = encode_record_line(&envelope).unwrap();
 
-        assert_eq!(framed[0], BINARY_RECORD_MAGIC);
         assert_eq!(
-            u32::from_le_bytes(framed[1..5].try_into().unwrap()) as usize,
+            u32::from_le_bytes(framed[0..4].try_into().unwrap()) as usize,
             expected.len(),
+            "the header opens with the payload length"
         );
-        assert_eq!(&framed[5..], expected.as_slice());
+        assert_eq!(
+            u32::from_le_bytes(framed[4..RECORD_HEADER_LEN].try_into().unwrap()),
+            crate::checksum::crc32c(&expected),
+            "then a CRC32C of the payload, and of the payload only"
+        );
+        assert_eq!(&framed[RECORD_HEADER_LEN..], expected.as_slice());
         assert_eq!(next_envelope(&framed), Some((framed.len(), envelope)));
+    }
+
+    /// THE CHECKSUM CATCHES DAMAGE THAT STILL DECODES. A flipped byte inside a value leaves a
+    /// payload that parses cleanly; only the CRC tells it from the record that was written. A
+    /// record cut short is a torn tail and is refused too.
+    #[test]
+    fn a_record_whose_payload_was_flipped_is_not_read() {
+        let envelope = envelope_with(Command::StringSet { key: "k".into(), value: vec![7u8; 64] });
+        let framed = encode_record_line(&envelope).unwrap();
+        assert_eq!(next_envelope(&framed), Some((framed.len(), envelope)), "the intact record reads");
+
+        let value_at = framed
+            .windows(64)
+            .position(|window| window.iter().all(|byte| *byte == 7))
+            .expect("the value's bytes are in the record");
+        let mut flipped = framed.clone();
+        flipped[value_at + 10] ^= 0x01;
+        assert!(
+            decode_envelope(&flipped[RECORD_HEADER_LEN..]).is_ok(),
+            "the flipped payload still decodes, so only the checksum can catch it"
+        );
+        assert_eq!(next_envelope(&flipped), None, "a record whose CRC does not match was read");
+
+        assert_eq!(next_envelope(&framed[..framed.len() - 1]), None, "a torn record was read");
+        assert_eq!(next_envelope(&framed[..RECORD_HEADER_LEN - 1]), None, "a torn header was read");
     }
 
     #[test]
@@ -1654,7 +1686,6 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
             key: "k".into(),
             value: b"v".to_vec(),
         });
-        envelope.checksum = "not-a-digest".into();
         envelope.record.storage_apply_fence.checksum = "also/not/hex".into();
         let encoded = encode_envelope(&envelope).expect("encode");
         assert_eq!(decode_envelope(&encoded).expect("decode"), envelope);

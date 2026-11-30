@@ -102,7 +102,6 @@ impl LocalRaftWal {
         let recovery = self.recover_node(shard_id, node_id)?;
         let envelope = RaftWalEnvelope {
             sequence: recovery.valid_records as u64 + 1,
-            checksum: raft_wal_checksum(record)?,
             record: record.clone(),
             // The single-file (non-segmented) path always writes full records.
             delta: None,
@@ -500,7 +499,6 @@ impl LocalRaftWal {
                 };
                 RaftWalEnvelope {
                     sequence,
-                    checksum: raft_wal_checksum(&delta_record)?,
                     record: delta_record,
                     delta: Some(RaftWalEntryDelta {
                         from_index,
@@ -515,7 +513,6 @@ impl LocalRaftWal {
                 }
                 RaftWalEnvelope {
                     sequence,
-                    checksum: raft_wal_checksum(&base)?,
                     record: base,
                     delta: None,
                 }
@@ -858,18 +855,9 @@ impl LocalRaftWal {
             let mut valid_until = 0usize;
             while offset < bytes.len() {
                 let remaining = &bytes[offset..];
-                // Blank padding is not a record, but it is not damage either.
-                if remaining.first() == Some(&b'\n') {
-                    valid_until = offset + 1;
-                    offset += 1;
-                    continue;
-                }
                 let Some((line_len, envelope)) = wal_proto::next_envelope(remaining) else {
                     break;
                 };
-                if envelope.checksum != raft_wal_checksum(&envelope.record)? {
-                    break;
-                }
                 let entries = &envelope.record.entries;
                 let overlaps_base = envelope.delta.is_some_and(|delta| {
                     entries
@@ -994,16 +982,9 @@ impl LocalRaftWal {
         let mut offset = 0usize;
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
-            if remaining.first() == Some(&b'\n') {
-                offset += 1;
-                continue;
-            }
             let Some((line_len, envelope)) = wal_proto::next_envelope(remaining) else {
                 break;
             };
-            if envelope.checksum != raft_wal_checksum(&envelope.record)? {
-                break;
-            }
             envelopes.push(envelope);
             offset += line_len;
         }
@@ -1073,17 +1054,9 @@ impl LocalRaftWal {
         let mut valid_records = 0usize;
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
-            if remaining.first() == Some(&b'\n') {
-                valid_until = offset + 1;
-                offset += 1;
-                continue;
-            }
             let Some((line_len, envelope)) = wal_proto::next_envelope(remaining) else {
                 break;
             };
-            if envelope.checksum != raft_wal_checksum(&envelope.record)? {
-                break;
-            }
             valid_records += 1;
             last_record = Some(envelope.record);
             valid_until = offset + line_len;
@@ -1209,11 +1182,6 @@ impl LocalRaftWal {
         let mut offset = 0usize;
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
-            // Blank padding is not a record.
-            if remaining.first() == Some(&b'\n') {
-                offset += 1;
-                continue;
-            }
             // A record that will not decode leaves no way to find where the next one begins, so
             // stop here -- the same place the recovery path stops on the same file.
             let Some((consumed, envelope)) = wal_proto::next_envelope(remaining) else {
