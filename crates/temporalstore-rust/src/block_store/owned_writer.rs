@@ -1007,6 +1007,48 @@ impl BlockStore {
         Ok(address)
     }
 
+    /// Append a record read by [`BlockStore::read_record_for_relocation`] to the shard's writer
+    /// VERBATIM: the same writer, roll and durability rules as
+    /// [`append_block_of_object_for_shard`](Self::append_block_of_object_for_shard), without the
+    /// encode. `block_ordinal` must be the ordinal the record already carries -- a relocation keeps
+    /// a block's ordinal -- and is checked against the record's header.
+    pub(crate) fn append_relocated_record_for_shard(
+        &self,
+        shard_id: u64,
+        relocated: &RelocatableRecord,
+        object_id: Option<u64>,
+        block_ordinal: u32,
+    ) -> Result<ElementEntry, BlockStoreError> {
+        let record = &relocated.record;
+        let carried = record
+            .bytes
+            .get(BLOCK_RECORD_HEADER_LEN - 2..BLOCK_RECORD_HEADER_LEN)
+            .map(|id| u16::from_le_bytes([id[0], id[1]]));
+        if carried != Some(block_ordinal as u16) || block_ordinal > u32::from(u16::MAX) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("a relocated record carries ordinal {carried:?}, not {block_ordinal}"),
+            )
+            .into());
+        }
+        let (writer, _) = self.owned_writer(shard_id)?;
+        let block_id = u64::from(block_ordinal);
+        let accounting = &writer.accounting;
+        let mut writer = self.owned_directory.lock_writer(&writer);
+        let address = self.append_encoded_owned_record(
+            shard_id,
+            &mut writer,
+            accounting,
+            record,
+            block_id,
+            object_id,
+        )?;
+        if !bulk_relaxed_durability() && !block_wal_single_barrier() {
+            writer.sync(&self.read_view.root)?;
+        }
+        Ok(address)
+    }
+
     pub(crate) fn append_batch_with_block_metadata_for_shard(
         &self,
         shard_id: u64,

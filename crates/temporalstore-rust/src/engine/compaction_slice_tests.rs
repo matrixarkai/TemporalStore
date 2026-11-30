@@ -1301,3 +1301,93 @@ fn a_writer_waits_less_for_a_sliced_pass_than_for_a_whole_round() {
         whole.max_wait_us
     );
 }
+
+/// The stored bytes of the record an address names, header included.
+fn stored_record(engine: &TemporalEngine, address: &crate::block_store::ElementEntry) -> Vec<u8> {
+    engine.block_store
+        .read_range(address.block_slab_id(), address.offset(), address.length())
+        .expect("the record's bytes are readable")
+}
+
+/// A pass over strings whose values are small (stored plain) and large (stored compressed).
+fn relocation_fixture(engine: &TemporalEngine) -> (BTreeMap<String, Vec<u8>>, BTreeSet<u64>) {
+    let expected: BTreeMap<String, Vec<u8>> = (0..64usize)
+        .map(|i| {
+            let value = if i % 2 == 0 {
+                format!("small-{i:03}").into_bytes()
+            } else {
+                format!("compressible-value-{i:03}-").repeat(48).into_bytes()
+            };
+            (format!("moved-{i:03}"), value)
+        })
+        .collect();
+    seed_confirmed(engine, &expected);
+    engine.flush_shard_index(1);
+    let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    (expected, drain)
+}
+
+/// A RELOCATED BLOCK IS ITS STORED RECORD, BYTE FOR BYTE. A record names no slab, offset or object,
+/// so the pass writes the bytes it read, verified, without decoding and re-encoding the value: plain
+/// and compressed records alike come out identical at their new addresses, and decode to the value.
+#[test]
+fn a_relocated_record_is_the_stored_record_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = relocation_fixture(&engine);
+    let before: BTreeMap<String, Vec<u8>> = expected.keys()
+        .map(|key| {
+            let address = engine.shards.with_state(1, |s| s.unwrap().string_address(key)).unwrap();
+            (key.clone(), stored_record(&engine, &address))
+        })
+        .collect();
+    super::compaction::RELOCATED_VERBATIM.with(|count| count.set(0));
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
+    let verbatim = super::compaction::RELOCATED_VERBATIM.with(|count| count.get());
+    assert_eq!(verbatim, expected.len() as u64,
+        "every string must move as its stored record; {verbatim} of {} did", expected.len());
+    let compressed = before.values().filter(|record| {
+        // The codec sits in the top two bits of the size field that follows the two-byte magic and
+        // the four-byte checksum (`BLOCK_RECORD_CODEC_SHIFT`).
+        let field = u32::from_le_bytes(record[6..10].try_into().unwrap());
+        field >> 30 != 0
+    }).count();
+    assert!(compressed > 0 && compressed < before.len(), "the fixture must hold plain and compressed records");
+    for (key, value) in &expected {
+        let address = engine.shards.with_state(1, |s| s.unwrap().string_address(key)).unwrap();
+        assert!(!drain.contains(&address.block_slab_id()), "{key} was not moved");
+        assert_eq!(&stored_record(&engine, &address), &before[key], "{key}: the record changed in the move");
+        assert_eq!(engine.block_store.read(&address).unwrap(), *value, "{key}: the moved record decodes wrong");
+        assert_eq!(read(&engine, key).as_ref(), Some(value), "{key}");
+    }
+}
+
+/// DAMAGE NEVER TRAVELS. A source record that fails its checksum is not written to the target: the
+/// pass falls back to reading the value from wherever a good copy is and writing that, or leaves the
+/// block where it is. Every address the pass installs reads back verified.
+#[test]
+fn a_record_that_fails_its_checksum_is_not_moved_verbatim() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = relocation_fixture(&engine);
+    let damaged_key = "moved-001";
+    let damaged = engine.shards.with_state(1, |s| s.unwrap().string_address(damaged_key)).unwrap();
+    let path = dir.path().join("blocks").join(format!("block_segment_{:020}.seg", damaged.block_slab_id()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(damaged.offset() + damaged.length() / 2)).unwrap();
+    file.write_all(&[0x5A; 8]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(engine.block_store.read(&damaged).is_err(), "the damage must make the record fail its checksum");
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
+    for key in expected.keys() {
+        let address = engine.shards.with_state(1, |s| s.unwrap().string_address(key)).unwrap();
+        if drain.contains(&address.block_slab_id()) {
+            continue;
+        }
+        assert!(engine.block_store.read(&address).is_ok(),
+            "{key}: the pass installed an address whose record does not verify -- damage travelled");
+    }
+}

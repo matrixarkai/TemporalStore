@@ -43,6 +43,49 @@ impl BlockStore {
         Ok(bytes)
     }
 
+    /// The record at `address` as its STORED bytes, verified, for a relocation to write verbatim.
+    ///
+    /// A block record names no slab, offset, object or bucket (see `encode_block_record`): its
+    /// header is the magic, the payload checksum, the codec and stored size, and the block's
+    /// ordinal, which a relocation keeps. So the encoded bytes are as valid at the target address as
+    /// at this one, and moving them saves re-encoding a value the record already holds encoded --
+    /// for a compressed block, the whole compression pass and its allocations.
+    ///
+    /// The decode is the VERIFICATION and is not skipped: the checksum covers the plain payload, so
+    /// a corrupt record fails here exactly as it fails [`read`](Self::read), and a relocation that
+    /// gets an error leaves the block where it is instead of carrying the damage to a new slab. The
+    /// decoded payload is handed back too, for a caller that refreshes a cache with it.
+    pub(crate) fn read_record_for_relocation(
+        &self,
+        address: &ElementEntry,
+    ) -> Result<RelocatableRecord, BlockStoreError> {
+        self.ensure_slab_present(address.block_slab_id())?;
+        let _incarnation = self.slab_read_guard(address.block_slab_id())?;
+        let mut tally = BlockStoreReadTally::start();
+        let read = LocalSlabBackend::new(&self.read_view.root).read_range(
+            address.block_slab_id(),
+            address.offset(),
+            address.length(),
+            &mut tally,
+        )?;
+        let bytes = read.charge(&self.read_view.counters);
+        let decoded = decode_block_record(&bytes, address)?; // relocation verifies here
+        self.read_view.counters.add_logical(
+            decoded.logical_len as u64,
+            u64::from(decoded.compression == BlockRecordCompression::Zstd),
+        );
+        let stored_len = bytes.len() - BLOCK_RECORD_HEADER_LEN;
+        Ok(RelocatableRecord {
+            record: record::EncodedBlockRecord {
+                bytes,
+                logical_len: decoded.logical_len,
+                stored_len,
+                compression: decoded.compression,
+            },
+            payload: decoded.payload,
+        })
+    }
+
     /// Exact logical size of a locally available framed block. The payload checksum
     /// remains the responsibility of value reads.
     pub(crate) fn local_block_payload_length(&self, address: &ElementEntry) -> Option<u64> {

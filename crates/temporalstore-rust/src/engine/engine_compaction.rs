@@ -1354,6 +1354,12 @@ pub fn reset_container_batch_counts() {
 /// COMPOSED per entity and so is a temporary no borrow can outlive. `Cow` lets that arm hand over
 /// the string it already builds -- it has always built one, to derive the bucket -- instead of
 /// forcing every arm to allocate, or forcing that arm to collect the whole walk into a `Vec` first.
+#[cfg(test)]
+thread_local! {
+    /// Blocks this thread's compactions moved as their stored record, without a re-encode.
+    pub(crate) static RELOCATED_VERBATIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn compact_block_addresses<'a>(
     block_store: &BlockStore,
     cache: &MultiLayerCache,
@@ -1367,34 +1373,59 @@ pub(super) fn compact_block_addresses<'a>(
             continue;
         }
         let cold_block = !block_memory_resident(cache, shard_id, address, Some(routing_bucket));
-        let Some(bytes) = read_block_bytes_for_compaction(
-            cache,
-            block_store,
-            shard_id,
-            address,
-            BlockIdentity::of(shard_id, model_id, object_key.as_ref(), None),
-            Some(routing_bucket),
-        ) else {
-            rewrite_stats.skip_unreadable(address);
-            continue;
-        };
         // Compaction REWRITES a block that already exists, so it keeps the id that block
         // already has. A block id is an index inside its object: taking a fresh one here would
         // give every block of a multi-block object the same index, and the index entries would
         // collide -- which reads back as a reload losing rows.
-        let new_address = block_store
-            .append_block_of_object_for_shard(
-                shard_id,
-                &bytes,
-                Some({
-                    #[cfg(test)]
-                    ShardGuardHeldForTest::note_block_copy();
-                    stable_block_object_id(shard_id, model_id, &object_key)
-                }),
-                Some(routing_bucket),
-                address.block_id().unwrap_or_default() as u32,
-            )
-            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        let ordinal = address.block_id().unwrap_or_default() as u32;
+        let object_id = Some({
+            #[cfg(test)]
+            ShardGuardHeldForTest::note_block_copy();
+            stable_block_object_id(shard_id, model_id, &object_key)
+        });
+        // THE STORED RECORD MOVES AS IT IS. A record names no slab, offset or object, so its
+        // encoded bytes are valid at the target; reading them verified and writing them verbatim
+        // skips re-encoding (for a compressed block, a whole compression pass) per moved block.
+        // Only for a block in a slab whose address states its ordinal, so the header can be checked
+        // against it; anything else, and any record that does not read back verified, takes the
+        // decode-and-re-encode path below, which also consults the cache and the log's copy.
+        let relocated = (address.block_id().is_some()
+            && !crate::wal_record::is_wal_resident(address.block_slab_id()))
+            .then(|| block_store.read_record_for_relocation(address).ok())
+            .flatten();
+        let (new_address, bytes) = match relocated {
+            Some(record) => {
+                let new_address = block_store
+                    .append_relocated_record_for_shard(shard_id, &record, object_id, ordinal)
+                    .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+                #[cfg(test)]
+                RELOCATED_VERBATIM.with(|count| count.set(count.get() + 1));
+                (new_address, record.payload)
+            }
+            None => {
+                let Some(bytes) = read_block_bytes_for_compaction(
+                    cache,
+                    block_store,
+                    shard_id,
+                    address,
+                    BlockIdentity::of(shard_id, model_id, object_key.as_ref(), None),
+                    Some(routing_bucket),
+                ) else {
+                    rewrite_stats.skip_unreadable(address);
+                    continue;
+                };
+                let new_address = block_store
+                    .append_block_of_object_for_shard(
+                        shard_id,
+                        &bytes,
+                        object_id,
+                        Some(routing_bucket),
+                        ordinal,
+                    )
+                    .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+                (new_address, bytes)
+            }
+        };
         rewrite_stats.moved.push(MovedBlock {
             model_id: model_id.to_string(),
             object_key: object_key.to_string(),

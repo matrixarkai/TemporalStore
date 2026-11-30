@@ -82,6 +82,20 @@ pub(crate) use slab_manifest::{manifest_file_writes, slab_descriptors_summarised
 #[cfg(test)]
 use record::{BLOCK_RECORD_COMPRESSION_NONE, BLOCK_RECORD_COMPRESSION_ZSTD};
 
+/// A block record read for relocation: its stored bytes, verified, to be written verbatim at the
+/// target, and the value they decode to. See [`BlockStore::read_record_for_relocation`].
+pub(crate) struct RelocatableRecord {
+    record: record::EncodedBlockRecord,
+    pub(crate) payload: Vec<u8>,
+}
+
+impl RelocatableRecord {
+    /// The stored bytes the relocation writes, header included.
+    pub(crate) fn stored_bytes(&self) -> &[u8] {
+        &self.record.bytes
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BlockStoreError {
     #[error("slab {block_slab_id} read authority unavailable: {reason}")]
