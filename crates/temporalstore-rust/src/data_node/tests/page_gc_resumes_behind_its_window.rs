@@ -201,7 +201,10 @@ fn a_mostly_live_store_with_a_stale_slab_closes_the_gate_and_the_stage_skips_col
             }
         }
     }
-    assert!(ran, "the page-collection slot never ran");
+    // The slot has no period: with the slab gate closed it runs only for log retirement or a
+    // quarantined slab past its grace, and either way it must not collect slabs. Not running at all
+    // is the expected case on this store.
+    let _ = ran;
 
     // CONTROL: the same collection round with no gate in front of it does plan a collection.
     let ungated = runtime.run_storage_manager_once(
@@ -253,5 +256,57 @@ fn compaction_starts_a_pass_on_the_tick_its_slab_gate_opens() {
     assert!(
         !ran.iter().any(|(slot, _)| *slot == HeavySlot::Compaction),
         "compaction ran on its old period with its slab gate closed"
+    );
+}
+
+/// PAGE COLLECTION HAS NO PERIOD: it runs on the first tick its slab gate is due, and an idle store
+/// costs it nothing. On a store full of stale slabs the page slot runs on a tick where no period is
+/// due and collects. On a mostly-live store, after its log has been retired and with nothing in
+/// quarantine past its grace, the slot does not run on a tick where the old period was overdue, and
+/// deciding takes no shard lock (the tally republish is the only guarded read, at most once a
+/// second, and it happened on an earlier tick). Planted fault: gating page collection on its period
+/// again leaves the first tick without a page step.
+#[test]
+fn page_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lock() {
+    use crate::engine::shard_guard;
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(600);
+
+    let stale = seeded();
+    stale.engine().publish_block_slab_live_bytes();
+    assert!(stale.page_slot_gate(SHARD, &options), "CONTROL: the stale fixture must give page collection work");
+    let mut fresh = ShardRoundState::new(Instant::now(), period);
+    let ran = stale.run_storage_manager_tick(SHARD, &options, &mut fresh, period);
+    let page = ran.iter().find(|(slot, _)| *slot == HeavySlot::PageGc);
+    let (_, report) = page.expect("the page gate was open and the slot did not run on a tick no period was due");
+    assert!(report.gc_report.is_some(), "the page slot ran with its slab gate open and collected nothing");
+
+    let live = seeded_over(2000);
+    let _ = live.engine().block_store().roll_slab_for_shard(SHARD);
+    live.engine().publish_block_slab_live_bytes();
+    // Let the store reach quiet: a few ticks retire what log the seeding left behind.
+    let mut state = ShardRoundState::new(Instant::now(), period);
+    for _ in 0..20 {
+        if !live.page_slot_gate(SHARD, &options) {
+            break;
+        }
+        live.run_storage_manager_tick(SHARD, &options, &mut state, period);
+    }
+    assert!(!live.page_slot_gate(SHARD, &options), "CONTROL: the mostly-live store never went quiet");
+
+    shard_guard::reset_holds();
+    shard_guard::set_hold_probe(true);
+    let decided = live.page_slot_gate(SHARD, &options);
+    shard_guard::set_hold_probe(false);
+    let (holds, _) = shard_guard::hold_report();
+    assert!(!decided);
+    assert!(holds.is_empty(), "the idle page decision took the shard lock: {holds:?}");
+
+    let mut overdue = ShardRoundState::new(Instant::now() - period * 2, period);
+    overdue.last_slab_tally_publish = Some(Instant::now());
+    let ran = live.run_storage_manager_tick(SHARD, &options, &mut overdue, period);
+    assert!(
+        !ran.iter().any(|(slot, _)| *slot == HeavySlot::PageGc),
+        "an idle store ran page collection on its old period"
     );
 }

@@ -221,6 +221,8 @@ pub(crate) struct ShardRoundState {
     /// It runs again once its work stamp moves (new work arrived) or the ticks run out, whichever is
     /// first (see `run_storage_manager_tick`).
     backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
+    /// When this shard's tick last republished the per-slab live tally the slab gate reads.
+    pub(crate) last_slab_tally_publish: Option<Instant>,
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -238,6 +240,7 @@ impl ShardRoundState {
         Self {
             next_due,
             backoff: [None; HeavySlot::ALL.len()],
+            last_slab_tally_publish: None,
             cursors: StageCursors::default(),
         }
     }
