@@ -31,6 +31,7 @@ pub use protobuf_transport::ProtobufExecuteReply;
 mod client_meta_sync;
 #[path = "client/metadata_grpc.rs"]
 mod metadata_grpc;
+pub(crate) use metadata_grpc::runtime as grpc_runtime;
 #[path = "client/grpc_commands.rs"]
 mod grpc_commands;
 #[path = "client/client_commands.rs"]

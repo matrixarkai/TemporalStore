@@ -24,7 +24,7 @@ type DatanodeMetadataClient =
     v1::datanode_metadata_service_client::DatanodeMetadataServiceClient<Channel>;
 type ProxyMetadataClient = v1::proxy_metadata_service_client::ProxyMetadataServiceClient<Channel>;
 
-pub(super) fn runtime() -> Result<&'static Runtime, ClientError> {
+pub(crate) fn runtime() -> Result<&'static Runtime, ClientError> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {

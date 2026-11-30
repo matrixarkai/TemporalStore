@@ -142,25 +142,23 @@ impl ProxyService {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let transport = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        // Keep the relay and the upstream gRPC channels on the same runtime.
+        let runtime = crate::client::grpc_runtime().map_err(io::Error::other)?;
+        let incoming = {
+            let _runtime = runtime.enter();
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            TcpIncoming::from_listener(listener, true, None).map_err(io::Error::other)?
+        };
         let proxy = self.clone();
-        thread::Builder::new()
-            .name("ts-proxy-grpc".to_string())
-            .spawn(move || {
-                if let Err(error) = transport.block_on(async move {
-                    let listener = tokio::net::TcpListener::from_std(listener)?;
-                    let incoming = TcpIncoming::from_listener(listener, true, None)?;
-                    Server::builder()
-                        .add_service(relay_service(proxy))
-                        .serve_with_incoming(incoming)
-                        .await?;
-                    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-                }) {
-                    tracing::error!(%address, %error, "temporalstore proxy gRPC listener failed");
-                }
-            })?;
+        runtime.spawn(async move {
+            if let Err(error) = Server::builder()
+                .add_service(relay_service(proxy))
+                .serve_with_incoming(incoming)
+                .await
+            {
+                tracing::error!(%address, %error, "temporalstore proxy gRPC listener failed");
+            }
+        });
         Ok(address)
     }
 
