@@ -3085,7 +3085,11 @@ pub struct StorageIndexGcReport {
     pub usage_ratio_trigger_basis_points: u64,
     pub usage_ratio_basis_points: u64,
     pub max_entries_per_round: usize,
-    pub retain_from_index_log_sequence: u64,
+    /// The index-log floor this round would truncate below. `None` when the round took a cheap
+    /// exit (collection off, or a log under the byte threshold) and so never built the reclaim plan
+    /// that names it -- not 0, which reads as a real sequence.
+    #[serde(default)]
+    pub retain_from_index_log_sequence: Option<u64>,
     pub records_before: usize,
     pub records_after: usize,
     pub records_removed: usize,

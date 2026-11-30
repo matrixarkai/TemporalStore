@@ -252,6 +252,32 @@ pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
     CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The byte threshold the periodic index collection runs at: the shipped default. A guard that
+/// needs the collection past its cheap exit on a small fixture sets it through
+/// [`with_periodic_index_gc_bytes_threshold_for_test`] instead of writing a megabyte of log.
+fn periodic_index_gc_bytes_threshold() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(std::cell::Cell::get) {
+        return bytes;
+    }
+    crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD
+}
+
+/// Run `work` with the periodic collection's byte threshold set to `bytes`, on this thread.
+#[cfg(test)]
+pub(crate) fn with_periodic_index_gc_bytes_threshold_for_test<T>(bytes: u64, work: impl FnOnce() -> T) -> T {
+    let previous = PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(|cell| cell.replace(Some(bytes)));
+    let result = work();
+    PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(|cell| cell.set(previous));
+    result
+}
+
 /// Both counters, for a probe measuring one round.
 pub fn storage_plan_build_counts() -> (u64, u64) {
     (
@@ -2406,12 +2432,24 @@ impl TemporalEngine {
         // log under the byte threshold) and only when this round's own dump manifest has not
         // already answered it. Most rounds take a cheap exit, and they built a whole plan to read
         // nothing from it.
+        //
+        // THE RECLAIM PLAN TOO. It walks the shard's live blocks, and a round that takes a cheap
+        // exit read only one field off it: the floor its skip report carried, which nothing decides
+        // on. That round now builds neither plan and reports the floor as not computed.
         let started = std::time::Instant::now();
-        let wal_plan =
-            self.storage_wal_reclaim_plan(shard_id, follower_replay_cursors, raft_snapshot_refs);
-        let wal_plan_done = std::time::Instant::now();
+        let wal_plan_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let plan_time = std::cell::Cell::new(std::time::Duration::ZERO);
         let report = self.storage_index_gc_report_inner(
+            || {
+                let wal_plan_started = std::time::Instant::now();
+                let wal_plan = self.storage_wal_reclaim_plan(
+                    shard_id,
+                    follower_replay_cursors,
+                    raft_snapshot_refs,
+                );
+                wal_plan_time.set(wal_plan_started.elapsed());
+                std::borrow::Cow::Owned(wal_plan)
+            },
             || {
                 let plan_started = std::time::Instant::now();
                 let selects_nothing = self
@@ -2421,21 +2459,22 @@ impl TemporalEngine {
                 plan_time.set(plan_started.elapsed());
                 selects_nothing
             },
-            &wal_plan,
             lifecycle_report,
             &StorageManagerCycleRequest {
                 shard_id,
                 index_gc_max_entries_per_round: max_entries_per_round,
+                index_gc_index_log_bytes_threshold: periodic_index_gc_bytes_threshold(),
                 ..StorageManagerCycleRequest::default()
             },
             true,
         );
         // A plan that was not built reads zero, and its time is not charged to the collection.
         let lifecycle_plan = plan_time.get();
+        let wal_plan = wal_plan_time.get();
         let timing = PeriodicIndexGcTiming {
             lifecycle_plan,
-            wal_plan: wal_plan_done - started,
-            collect: wal_plan_done.elapsed().saturating_sub(lifecycle_plan),
+            wal_plan,
+            collect: started.elapsed().saturating_sub(lifecycle_plan).saturating_sub(wal_plan),
         };
         (report, timing)
     }
@@ -2448,20 +2487,21 @@ impl TemporalEngine {
         request: &StorageManagerCycleRequest,
     ) -> StorageIndexGcReport {
         self.storage_index_gc_report_inner(
+            || std::borrow::Cow::Borrowed(wal_plan),
             || plan.selected_dump_buckets.is_empty(),
-            wal_plan,
             lifecycle_report,
             request,
             false,
         )
     }
 
-    /// `plan_selects_no_dump` is asked at most once, and only by a round that got past the cheap
-    /// exits and whose own dump manifest did not already settle the question.
-    fn storage_index_gc_report_inner(
+    /// `wal_plan_of` and `plan_selects_no_dump` are each asked at most once, and only by a round
+    /// that got past the cheap exits; the second only when the round's own dump manifest did not
+    /// already settle the question.
+    fn storage_index_gc_report_inner<'w>(
         &self,
+        wal_plan_of: impl FnOnce() -> std::borrow::Cow<'w, StorageWalReclaimPlan>,
         plan_selects_no_dump: impl FnOnce() -> bool,
-        wal_plan: &StorageWalReclaimPlan,
         lifecycle_report: Option<&StorageLifecycleReport>,
         request: &StorageManagerCycleRequest,
         periodic: bool,
@@ -2510,7 +2550,8 @@ impl TemporalEngine {
                 usage_ratio_trigger_basis_points: request
                     .index_gc_usage_ratio_trigger_basis_points,
                 max_entries_per_round: request.index_gc_max_entries_per_round,
-                retain_from_index_log_sequence: wal_plan.retain_from_index_log_sequence,
+                // Not computed: the reclaim plan that names it is built only past this exit.
+                retain_from_index_log_sequence: None,
                 bytes_before: quick_bytes,
                 bytes_after: quick_bytes,
                 threshold_triggered: !quick_threshold_missed,
@@ -2518,6 +2559,9 @@ impl TemporalEngine {
                 ..StorageIndexGcReport::default()
             };
         }
+        // PAST THE CHEAP EXITS, so the floor is needed: build (or borrow) the reclaim plan once.
+        let wal_plan = wal_plan_of();
+        let wal_plan: &StorageWalReclaimPlan = &wal_plan;
 
         // THE RATIO, WITHOUT READING THE LOG.
         //
@@ -2655,7 +2699,7 @@ impl TemporalEngine {
             usage_ratio_trigger_basis_points: request.index_gc_usage_ratio_trigger_basis_points,
             usage_ratio_basis_points,
             max_entries_per_round: request.index_gc_max_entries_per_round,
-            retain_from_index_log_sequence: wal_plan.retain_from_index_log_sequence,
+            retain_from_index_log_sequence: Some(wal_plan.retain_from_index_log_sequence),
             records_before,
             records_after,
             records_removed: gc
