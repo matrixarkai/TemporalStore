@@ -2655,6 +2655,12 @@ impl RuntimeQueues {
         None
     }
 
+    /// Hands the shard's slot to work run off the worker pool (a scheduled maintenance round).
+    /// False when a worker task or another round already holds it. `finish_shard` gives it back.
+    fn try_claim_shard(&mut self, shard_id: ShardId) -> bool {
+        self.running_shards.insert(shard_id)
+    }
+
     fn finish_shard(&mut self, shard_id: ShardId) {
         self.running_shards.remove(&shard_id);
         let Some(queue) = self.by_shard.get(&shard_id) else {

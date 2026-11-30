@@ -2441,9 +2441,11 @@ fn record_pressure_phases(
                     if scheduler_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    let started = std::time::Instant::now();
-                    runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
-                    runtime.note_round_overrun(started.elapsed(), sleep_interval);
+                    runtime.with_shard_runner_slot(shard_id, || {
+                        let started = std::time::Instant::now();
+                        runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
+                        runtime.note_round_overrun(started.elapsed(), sleep_interval);
+                    });
                 }
             }
         });
@@ -2451,6 +2453,44 @@ fn record_pressure_phases(
             stop,
             handle: Some(handle),
         }
+    }
+
+    /// ONE MAINTENANCE ACTOR PER SHARD. Runs `round` while holding the shard's slot in the
+    /// per-shard runner: the slot a worker holds while it runs a queued cycle, dump, compaction,
+    /// GC, load, unload or execute of that shard. So a scheduled round never overlaps another
+    /// round or a queued task of the same shard, and a task queued meanwhile waits for the round.
+    /// Returns `None` and runs nothing when the slot is held; the next tick asks again. The slot
+    /// is given back, and the workers woken, when `round` returns or unwinds.
+    pub(crate) fn with_shard_runner_slot<T>(
+        &self,
+        shard_id: ShardId,
+        round: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let claimed = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_claim_shard(shard_id);
+        if !claimed {
+            return None;
+        }
+        struct GiveBack<'a> {
+            inner: &'a DataNodeRuntimeInner,
+            shard_id: ShardId,
+        }
+        impl Drop for GiveBack<'_> {
+            fn drop(&mut self) {
+                self.inner
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .finish_shard(self.shard_id);
+                self.inner.queue_signal.notify_all();
+            }
+        }
+        let _give_back = GiveBack { inner: &self.inner, shard_id };
+        Some(round())
     }
 
     /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, then
@@ -2482,7 +2522,9 @@ fn record_pressure_phases(
                     let state = states
                         .entry(shard_id)
                         .or_insert_with(|| ShardRoundState::new(started, period));
-                    runtime.run_storage_manager_tick(shard_id, &options, state, period);
+                    runtime.with_shard_runner_slot(shard_id, || {
+                        runtime.run_storage_manager_tick(shard_id, &options, state, period)
+                    });
                 }
             });
         });
@@ -2830,9 +2872,11 @@ fn record_pressure_phases(
                 if scheduler_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let started = std::time::Instant::now();
-                runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
-                runtime.note_round_overrun(started.elapsed(), sleep_interval);
+                runtime.with_shard_runner_slot(shard_id, || {
+                    let started = std::time::Instant::now();
+                    runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
+                    runtime.note_round_overrun(started.elapsed(), sleep_interval);
+                });
             }
         });
         StorageLifecycleScheduler {
@@ -2923,7 +2967,9 @@ fn record_pressure_phases(
                 if scheduler_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                runtime.apply_storage_lifecycle_with_report_details(request.clone(), false);
+                runtime.with_shard_runner_slot(request.shard_id, || {
+                    runtime.apply_storage_lifecycle_with_report_details(request.clone(), false)
+                });
             }
         });
         StorageLifecycleScheduler {
