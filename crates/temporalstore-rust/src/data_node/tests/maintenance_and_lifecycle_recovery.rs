@@ -4557,17 +4557,31 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // unlinks a piece only once it has read all of it, so the first unlink is due after
     // ceil(records per piece / budget) collecting rounds -- plus the round that dumps. A fixed
     // three rounds was shorter than that at a 64 KiB piece, and read as "never reclaims".
+    //
+    // AND HOW MANY THE DUMP NEEDS. The reclaim_index stage writes no dump: every dump is the
+    // reclaim_wal stage's, capped at `max_dump_buckets_per_round` buckets a round, and the
+    // collection's floor waits on the dirty buckets those dumps have not reached yet. So the
+    // collecting rounds start after ceil(dirty buckets / cap) dumping rounds, read off the first
+    // round's pressure (taken at the START of the round, so it is the fixture's own dirty set).
     let budget = crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND;
-    let (per_piece, due_by) = {
+    let dump_cap = StorageManagerOptions::default().max_dump_buckets_per_round.max(1);
+    let per_piece = {
         let gate = runtime.engine().index_log_store().gate_summary(1, 0);
-        let per_piece = gate.records / gate.pieces.max(1);
-        (per_piece, per_piece.div_ceil(budget.max(1)) + 2)
+        gate.records / gate.pieces.max(1)
     };
-    const MAX_ROUNDS: usize = 64;
+    let mut due_by = per_piece.div_ceil(budget.max(1)) + 2;
+    let mut max_rounds = 64usize;
     let mut rounds = Vec::new();
     let mut reclaimed_at = None;
-    for round in 0..MAX_ROUNDS {
+    let mut round = 0usize;
+    while round < max_rounds {
         let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        if round == 0 {
+            let drain_rounds = report.pressure.dirty_bucket_count.div_ceil(dump_cap);
+            assert!(drain_rounds > 0, "PRECONDITION: the fixture left no dirty bucket to dump");
+            due_by += drain_rounds;
+            max_rounds = max_rounds.max(due_by + 8);
+        }
         let dumped = report
             .lifecycle_report
             .as_ref()
@@ -4582,6 +4596,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             reclaimed_at = Some(round);
             break;
         }
+        round += 1;
     }
     let runtime_engine = runtime.engine();
     let after = index_log_records(&runtime_engine, 1);
@@ -4602,7 +4617,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             (gate.removable_records as u64).saturating_mul(10_000) / gate.records as u64
         };
         panic!(
-            "the periodic loop must reclaim index-log records within {MAX_ROUNDS} rounds: {before} before, \
+            "the periodic loop must reclaim index-log records within {max_rounds} rounds: {before} before, \
              {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\
              {}\n\
              wal_plan: safe_to_reclaim={} retain_from_index_log_sequence={} blockers={:?}\n\
