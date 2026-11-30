@@ -254,9 +254,9 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_slab_tally_publish_us_total: u64,
     #[serde(default)]
     pub storage_manager_slab_tally_publish_us_max: u64,
-    /// Times the tick read page collection's directory-listing inputs.
+    /// Times the tick read slab collection's directory-listing inputs.
     #[serde(default)]
-    pub storage_manager_page_listing_reads: u64,
+    pub storage_manager_slab_listing_reads: u64,
     /// How many of the loop's retention-owner inputs (shared-store cursors, snapshot refs, a
     /// checkpoint floor, an install floor) were non-empty on the last round. A gauge, not a
     /// counter: 0 means the loop was told of no owner, so nothing but the live set and the retained
@@ -2473,7 +2473,7 @@ struct MutableRuntimeStats {
     storage_manager_slab_tally_publishes: u64,
     storage_manager_slab_tally_publish_us_total: u64,
     storage_manager_slab_tally_publish_us_max: u64,
-    storage_manager_page_listing_reads: u64,
+    storage_manager_slab_listing_reads: u64,
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,

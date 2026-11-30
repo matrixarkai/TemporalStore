@@ -107,8 +107,8 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
-/// How often the tick re-reads page collection's directory-listing inputs.
-pub(crate) const PAGE_LISTING_INPUTS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the tick re-reads slab collection's directory-listing inputs.
+pub(crate) const SLAB_LISTING_INPUTS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often the tick republishes the per-slab live tally the slab gate reads.
 pub(crate) const SLAB_TALLY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
@@ -132,7 +132,7 @@ fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> boo
         // A step that found nothing to relocate (the gate was due but no candidate had live
         // blocks to move) backs off rather than building its drain set again on the next tick.
         HeavySlot::Compaction => report.executed_stages.iter().any(|stage| stage == "compact_pages"),
-        // A page round that collected, destroyed or retired nothing backs off.
+        // A slab-collection round that collected, destroyed or retired nothing backs off.
         HeavySlot::PageGc => {
             report.gc_report.as_ref().is_some_and(|gc| gc.block_slabs_removed > 0)
                 || report
@@ -2547,7 +2547,7 @@ fn record_pressure_phases(
             stats.storage_manager_expire_runs += 1;
             stats.expired_records_removed += removed as u64;
         }
-        // THE SLAB TALLY THE PAGE AND COMPACTION GATES READ is republished at most once a second.
+        // THE SLAB TALLY THE SLAB-COLLECTION AND COMPACTION GATES READ is republished at most once a second.
         // Publishing takes every shard's read guard and walks each shard's per-slab tally; the
         // gates read the published figures between publishes and take no shard guard. Without it a
         // gate that read a stale tally as closed would never see it open.
@@ -2577,18 +2577,18 @@ fn record_pressure_phases(
                 // A compaction pass underway resumes on every tick until it is done; a new pass
                 // starts on the tick the slab gate opens.
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
-                // A page-collection scan underway resumes on every tick until its window is done.
+                // A slab-collection scan underway resumes on every tick until its window is done.
                 HeavySlot::PageGc if state.cursors.page.after_slab_id.is_some() => SlotGate::Counter(true),
                 HeavySlot::PageGc => {
-                    let listings = match state.page_listing_inputs {
-                        Some((at, work)) if at.elapsed() < PAGE_LISTING_INPUTS_INTERVAL => work,
+                    let listings = match state.slab_listing_inputs {
+                        Some((at, work)) if at.elapsed() < SLAB_LISTING_INPUTS_INTERVAL => work,
                         _ => {
-                            let work = self.page_listing_inputs(shard_id, options);
-                            state.page_listing_inputs = Some((std::time::Instant::now(), work));
+                            let work = self.slab_listing_inputs(shard_id, options);
+                            state.slab_listing_inputs = Some((std::time::Instant::now(), work));
                             work
                         }
                     };
-                    SlotGate::Counter(listings || self.page_slab_gate(options))
+                    SlotGate::Counter(listings || self.slab_live_fraction_gate(options))
                 }
                 _ => self.slot_gate(shard_id, options, slot),
             };
@@ -2610,7 +2610,7 @@ fn record_pressure_phases(
             }
             let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
             if slot == HeavySlot::PageGc && slot_made_progress(slot, &report) {
-                state.page_listing_inputs = None;
+                state.slab_listing_inputs = None;
             }
             if matches!(gate, SlotGate::Counter(_)) {
                 if slot_made_progress(slot, &report) {
@@ -2681,7 +2681,7 @@ fn record_pressure_phases(
             // truncation drops only whole sealed pieces (its in-stage truncation stalled writers for
             // seconds), index collection until its forced dump and its prune / roll-forward reasons
             // stop needing the lifecycle plan.
-            HeavySlot::PageGc => SlotGate::Counter(self.page_slot_gate(shard_id, options)),
+            HeavySlot::PageGc => SlotGate::Counter(self.slab_collection_slot_gate(shard_id, options)),
             HeavySlot::IndexGc => SlotGate::Period,
         }
     }
@@ -2710,7 +2710,7 @@ fn record_pressure_phases(
         SlotGate::Counter(records >= options.min_undumped_wal_records.max(1) || wal_bytes_pressure)
     }
 
-    /// Whether page collection has work, from three reads that take no shard guard:
+    /// Whether slab collection has work, from three reads that take no shard guard:
     ///
     ///   * the slab gate (the published live fraction over noncurrent slabs under the threshold),
     ///     for new slab collection;
@@ -2720,12 +2720,12 @@ fn record_pressure_phases(
     ///     retirement (the log's piece listing and one record head, by the rule the retirement pass
     ///     itself applies). The dump's sequence bounds the pass's retain point from above, so a
     ///     piece it does not cover the pass would not drop either.
-    pub(crate) fn page_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
-        self.page_slab_gate(options) || self.page_listing_inputs(shard_id, options)
+    pub(crate) fn slab_collection_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
+        self.slab_live_fraction_gate(options) || self.slab_listing_inputs(shard_id, options)
     }
 
-    /// The slab half of the page gate: the published live fraction over noncurrent slabs.
-    pub(crate) fn page_slab_gate(&self, options: &StorageManagerOptions) -> bool {
+    /// The live-fraction half of the slab-collection gate: the published live fraction over noncurrent slabs.
+    pub(crate) fn slab_live_fraction_gate(&self, options: &StorageManagerOptions) -> bool {
         options.enable_block_gc
             && self
                 .inner
@@ -2735,9 +2735,9 @@ fn record_pressure_phases(
                 .due
     }
 
-    /// The listing half of the page gate: a quarantined slab past its grace, or the oldest sealed
+    /// The listing half of the slab-collection gate: a quarantined slab past its grace, or the oldest sealed
     /// log piece below the newest dump. Directory listings, so the tick asks at most once a second.
-    pub(crate) fn page_listing_inputs(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
+    pub(crate) fn slab_listing_inputs(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
         if !options.enable_block_gc {
             return false;
         }
@@ -2745,7 +2745,7 @@ fn record_pressure_phases(
             .stats
             .lock()
             .expect("runtime stats lock poisoned")
-            .storage_manager_page_listing_reads += 1;
+            .storage_manager_slab_listing_reads += 1;
         let engine = &self.inner.engine;
         let store = engine.block_store();
         let grace_ms = options.block_gc_delayed_destroy_grace_ms;
