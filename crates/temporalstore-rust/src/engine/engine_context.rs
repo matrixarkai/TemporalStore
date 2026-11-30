@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use std::collections::HashMap;
+use crate::engine::EngineCache;
 
 use crate::engine::constants::*;
 use crate::block_store::BlockStore;
@@ -12,7 +13,6 @@ use crate::types::{
     ContextNodeVectorProjection, ContextPackAudit, ContextSummary, ContextTraversedNode, ContextWire,
     InternalContextIndex, ShardId, Status,
 };
-use matrixcache::MultiLayerCache;
 
 use super::packed_blocks::{
     read_feature_point, read_feature_point_cached, read_feature_point_cold, CachedFeatureBlock,
@@ -400,7 +400,7 @@ pub(super) fn shard_block_routing_bucket(shard: &ShardState, object_key: &str) -
 }
 
 pub(super) fn read_context_value<T: ContextWire>(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timeline_key: u64,
@@ -433,7 +433,7 @@ pub(super) fn read_context_value_cold<T: ContextWire>(
 }
 
 pub(super) fn read_context_value_cached<T: ContextWire>(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timeline_key: u64,
@@ -855,7 +855,7 @@ pub(super) fn validate_context_compression_event(
 }
 
 pub(super) fn load_context_children(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -907,7 +907,7 @@ pub fn reset_context_children_dropped_before_scoring() {
 }
 
 pub(super) fn load_context_node_vector(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -956,7 +956,7 @@ pub(super) fn load_context_node_vector(
 }
 
 pub(super) fn load_context_node_vector_projections(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1022,7 +1022,7 @@ pub(super) fn load_context_node_vector_projections(
 }
 
 pub(super) fn load_context_node(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1072,7 +1072,7 @@ pub(super) fn load_context_node(
 }
 
 pub(super) fn load_context_summaries(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1118,7 +1118,7 @@ pub(super) fn load_context_summaries(
 /// it. This walks the range backwards instead, so the common case decodes exactly one record; it
 /// keeps walking only if a decode fails or an entry does not satisfy `valid_from_ms <= as_of_ms`.
 pub(super) fn load_newest_context_summary(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1149,7 +1149,7 @@ pub(super) fn load_newest_context_summary(
 }
 
 pub(super) fn load_latest_context_summary(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1164,7 +1164,7 @@ pub(super) fn load_latest_context_summary(
 }
 
 pub(super) fn load_context_compression_events(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1246,7 +1246,7 @@ pub(super) struct ContextTraversalOutcome {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn traverse_context_tree(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,

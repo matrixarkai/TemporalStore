@@ -3,6 +3,7 @@
 
 //! Command inspection, admission control, and precondition validation helpers, split from engine.rs.
 use super::*;
+use crate::engine::EngineCache;
 // FOR THE SLOT'S SERIES SURFACE: `ObjectSlot` implements these, and the names it keeps
 // (`len`, `get`, `is_empty`) already matched the call sites -- only the trait was out of
 // scope here. Anonymous, because only the methods are wanted.
@@ -668,7 +669,7 @@ pub(super) fn now_epoch_seconds() -> u64 {
 }
 
 pub(super) fn validate_command_preconditions(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -1522,7 +1523,7 @@ pub(super) fn decode_cached_response(bytes: &[u8]) -> Option<CommandResponse> {
 }
 
 pub(super) fn cached_response(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     key: CacheKey,
     source: impl FnOnce() -> CommandResponse,
 ) -> CommandResponse {
@@ -1557,7 +1558,7 @@ pub(super) fn decode_borrowed_cached_bytes(bytes: &[u8]) -> Option<Option<&[u8]>
 
 /// Consume cached bytes in place; older payload encodings retain the owned decoder.
 pub(super) fn cached_bytes_with<R>(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     key: CacheKey,
     source: impl FnOnce() -> Option<Vec<u8>>,
     consume: impl FnOnce(Option<&[u8]>) -> R,
@@ -1590,12 +1591,12 @@ mod borrowed_cache_tests;
 #[path = "tests/series_cache.rs"]
 mod series_cache_tests;
 
-pub(super) fn invalidate_if_cached(cache: &MultiLayerCache, key: CacheKey) {
+pub(super) fn invalidate_if_cached(cache: &EngineCache, key: CacheKey) {
     invalidate_if_cached_ref(cache, &key);
 }
 
 #[inline]
-fn invalidate_if_cached_ref(cache: &MultiLayerCache, key: &CacheKey) {
+fn invalidate_if_cached_ref(cache: &EngineCache, key: &CacheKey) {
     if cache.peek(key) {
         let _ = cache.invalidate(key);
     }
@@ -1603,12 +1604,12 @@ fn invalidate_if_cached_ref(cache: &MultiLayerCache, key: &CacheKey) {
 
 /// Reuse one detached key while invalidating fields of the same hash record.
 pub(super) struct HashFieldCacheInvalidator<'a> {
-    cache: &'a MultiLayerCache,
+    cache: &'a EngineCache,
     key: CacheKey,
 }
 
 impl<'a> HashFieldCacheInvalidator<'a> {
-    pub(super) fn new(cache: &'a MultiLayerCache, shard_id: ShardId, key: &str) -> Self {
+    pub(super) fn new(cache: &'a EngineCache, shard_id: ShardId, key: &str) -> Self {
         Self { cache, key: CacheKey::hash(shard_id, key, "") }
     }
 

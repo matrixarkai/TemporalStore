@@ -10,6 +10,7 @@
 //! the engine's execute path; this module is the read/aggregation side.
 
 use super::timestamped_series::TimestampedSeries as _;
+use crate::engine::EngineCache;
 use std::collections::BTreeMap;
 
 use crate::block_store::{ElementEntry, BlockStore};
@@ -17,7 +18,6 @@ use crate::types::{
     FeatureFilter, FeatureFilterOp, ControlStateFamily,
     ControlStateSelectionType, SequenceFeatureRow, ShardId,
 };
-use matrixcache::MultiLayerCache;
 
 use super::packed_blocks::{decode_feature_block_strict, feature_point_in_place, PointRead};
 use super::state::PackedFeatureBlockDecode;
@@ -27,7 +27,7 @@ use super::{
     read_block_shared_keyed, BlockKeys, ShardState,
 };
 pub(super) fn read_sequence_row(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -83,7 +83,7 @@ impl SequenceBlockReader {
 /// instant answers nothing and counts nothing -- the two cases `PointRead` keeps apart.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_sequence_row_in_place(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -143,7 +143,7 @@ pub(super) fn filter_op_holds<T: PartialOrd>(op: &FeatureFilterOp, lhs: T, rhs: 
 }
 
 pub(super) fn sequence_rows_in_range(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,

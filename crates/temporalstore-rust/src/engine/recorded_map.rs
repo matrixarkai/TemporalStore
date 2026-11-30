@@ -64,6 +64,7 @@
 //! away the only part of this that two instances established.
 
 use super::state::ModelKey;
+use crate::engine::EngineCache;
 use std::collections::{HashMap, HashSet};
 
 use crate::block_store::ElementEntry;
@@ -736,7 +737,7 @@ fn written_hash_fields<'a, 'b>(
 }
 
 pub(super) fn install_packed_hash_block_at_bucket<'a>(
-    cache: &matrixcache::MultiLayerCache,
+    cache: &EngineCache,
     shard: &mut ShardState,
     shard_id: ShardId,
     routing_bucket: u32,
@@ -901,7 +902,7 @@ pub(super) fn install_element_staged_only<K: RecordedKind>(
 /// survive.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remove_element<K: RecordedKind>(
-    cache: &matrixcache::MultiLayerCache,
+    cache: &EngineCache,
     block_store: &crate::block_store::BlockStore,
     shard: &mut ShardState,
     shard_id: ShardId,

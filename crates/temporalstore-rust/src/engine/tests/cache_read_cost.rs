@@ -62,6 +62,7 @@
 // measurement apparatus above them is gated item by item instead.
 #[allow(unused_imports)]
 use super::*;
+use crate::engine::EngineCache;
 
 /// Records written in the small arm.
 #[cfg(feature = "alloc-probe")]
@@ -675,7 +676,7 @@ fn every_production_cache_read_is_charged_to_the_read_class() {
 /// report the same clean result as a tree with nothing wrong in it.
 #[test]
 fn a_new_uncharged_cache_read_would_fail_this_guard() {
-    let uncharged = "fn added_later(cache: &MultiLayerCache) -> Option<Vec<u8>> {\n\
+    let uncharged = "fn added_later(cache: &EngineCache) -> Option<Vec<u8>> {\n\
                      \x20   cache.get(&key).ok().flatten()\n\
                      }\n";
     let found = join_method_chains(uncharged)
@@ -684,7 +685,7 @@ fn a_new_uncharged_cache_read_would_fail_this_guard() {
         .count();
     assert_eq!(found, 1, "the scan must see a newly added cache read");
 
-    let charged = "fn added_later(cache: &MultiLayerCache) -> Option<Vec<u8>> {\n\
+    let charged = "fn added_later(cache: &EngineCache) -> Option<Vec<u8>> {\n\
                    \x20   crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {\n\
                    \x20       cache.get(&key)\n\
                    \x20   }).ok().flatten()\n\

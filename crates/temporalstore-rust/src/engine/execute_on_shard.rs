@@ -3,6 +3,7 @@
 
 //! Standalone per-shard command execution extracted from engine.rs.
 use super::*;
+use crate::engine::EngineCache;
 use crate::engine::timestamped_series::TimestampedSeries as _;
 use crate::engine::timestamped_series::TimestampedSeriesWrite as _;
 
@@ -217,7 +218,7 @@ fn stage_meta_outcome(
 /// `persist_control_state_block_after_increment` decide whether the whole series is rewritten.
 #[allow(clippy::too_many_arguments)]
 fn record_counter_result(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -253,7 +254,7 @@ fn record_counter_result(
 
 /// Read a node record back, by the same two lookups every node reader here uses.
 fn load_context_node(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -323,7 +324,7 @@ fn load_context_node(
 /// Returns whether a block was written, which is what the caller records as `mutated`.
 #[allow(clippy::too_many_arguments)]
 fn write_context_node(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -450,7 +451,7 @@ fn write_context_node(
 /// it, and a key re-created with the same number of points would answer with the sums of the deleted
 /// series.
 fn delete_whole_feature_series(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     shard: &mut ShardState,
     key: &str,
@@ -468,7 +469,7 @@ fn delete_whole_feature_series(
 }
 
 fn drop_if_expired(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     shard: &mut ShardState,
     key: &str,
@@ -523,7 +524,7 @@ pub(super) struct ContainerRemoval {
 /// instead of appearing later as a resurrected member.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remove_container_element(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard: &mut ShardState,
     shard_id: ShardId,
@@ -723,7 +724,7 @@ impl ProjectedHashValues {
 }
 
 pub(super) fn execute_hash_multi_get(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     start_routing_bucket: u32,
@@ -766,7 +767,7 @@ mod prepared_hash_reads;
 pub(super) use prepared_hash_reads::{PreparedHashBatch, PreparedHashRead};
 
 pub(super) fn execute_hash_multi_get_projected(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     routing_bucket: u32,
@@ -839,7 +840,7 @@ pub(super) enum PackedFrameCache {
 }
 
 fn write_packed_hash_entries(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     routing_bucket: u32,
@@ -931,7 +932,7 @@ fn write_packed_hash_entries(
 }
 
 pub(super) fn execute_hash_multi_set_reusing_metadata(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     start_routing_bucket: u32,
@@ -963,7 +964,7 @@ pub(super) fn execute_hash_multi_set_reusing_metadata(
 }
 
 pub(super) fn execute_hash_multi_set_reusing_metadata_at_bucket(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     routing_bucket: u32,
@@ -1080,7 +1081,7 @@ pub(super) fn execute_hash_multi_set_reusing_metadata_at_bucket(
 }
 
 pub(super) fn execute_packed_conditional_hash_write(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     start_routing_bucket: u32,
@@ -1119,7 +1120,7 @@ pub(super) fn execute_packed_conditional_hash_write(
 }
 
 pub(super) fn execute_packed_conditional_hash_write_at_bucket(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     routing_bucket: u32,
@@ -1320,7 +1321,7 @@ mod packed_hash_entry_tests {
 /// same way.
 #[allow(clippy::too_many_arguments)]
 fn replace_feature_range(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -1429,7 +1430,7 @@ enum StringChange {
 /// writes nothing.
 #[allow(clippy::too_many_arguments)]
 fn execute_string_read_modify_write(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     feature_max_size: usize,
     async_storage: bool,
@@ -1504,7 +1505,7 @@ fn execute_string_read_modify_write(
 }
 
 pub(crate) fn execute_on_shard(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     feature_max_size: usize,
     async_storage: bool,
@@ -7646,7 +7647,7 @@ pub(super) fn list_range_window(
 /// The element of each address of a list window, read from its block, `None` where a block could not
 /// be read. One page-key builder for the whole span: the elements of a list sit in few slabs.
 pub(super) fn read_list_window(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     key: &str,

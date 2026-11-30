@@ -1,415 +1,341 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! THE ENGINE'S CACHE: ONE PER SHARD, OR ONE SHARED.
+//! THE ENGINE'S CACHE: ONE CACHE FOR THE WHOLE SERVER, STRIPED BY KEY.
 //!
-//! The engine kept every shard's cached blocks in one `MultiLayerCache`, behind one lock: a value-
-//! once write took its write side twice and a read its read side, so every shard's commands met
-//! on it. Built from a [`CacheFactory`] (`TemporalEngine::with_cache_factory`), the engine keeps
-//! ONE CACHE PER LOADED SHARD instead -- added when the shard loads, removed when it closes -- and a
-//! command locks only its own shard's cache. The memory and disk budgets are divided among the
-//! loaded shards and rebalanced as shards come and go, so the total never exceeds what the factory
-//! was given. Built from a single `MultiLayerCache` (`TemporalEngine::new` and the constructors
-//! that take one), every shard shares that cache, exactly as before.
+//! Every shard's cached blocks live in one cache with one budget, so a busy shard can fill as much
+//! of it as its reads earn. The cache is kept as stripes -- `MultiLayerCache`s, each with its own
+//! lock and an equal part of every budget -- and a key always goes to the stripe its record hashes
+//! to. Two commands meet on a lock only when their records share a stripe, never because they are
+//! on the same server.
 //!
-//! Every method the engine and its callers use is here, with the cache's own signature: a key's
-//! method goes to the cache of `key.shard_id`, a shard's method to that shard's cache, and a
-//! whole-cache method (stats, pressure, writeback) to every cache, with the results folded.
+//! A stripe is chosen by `(shard_id, record_key)`, not by the whole key: every key of one record
+//! (its namespaces and selectors) lands in one stripe, so a record's invalidation and its record-key
+//! lookup visit ONE stripe. A shard's listing and invalidation visit every stripe in turn.
+//!
+//! Built from a single `MultiLayerCache` (`TemporalEngine::new` and the constructors that take one),
+//! the cache has exactly one stripe: that cache, as before.
 
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use matrixcache::{
-    CacheEntryInfo, CacheError, CacheGcReport, CacheKey, CacheOptions, CachePressureSnapshot,
-    CacheReadTier, CacheRecordKeySnapshot, CacheStats, CacheTier, CacheWritebackDrainReport,
-    CacheWritebackJob, MultiLayerCache,
+    CacheEntryInfo, CacheError, CacheEvictionReport, CacheGcReport, CacheKey, CacheOptions,
+    CachePressureSnapshot, CacheReadTier, CacheRecordKeySnapshot, CacheStats, CacheTier,
+    CacheWritebackDrainReport, CacheWritebackJob, MultiLayerCache,
 };
 
-use super::shard_table::ShardTable;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::types::ShardId;
 
-/// How a shard's own cache is built: the options the whole cache was configured with, and the
-/// directory under which each shard's disk tier gets `shard-<id>`.
+/// How many stripes a server cache is built with unless told otherwise.
+pub const DEFAULT_CACHE_STRIPES: usize = 16;
+
+/// How the server's cache is built: the options for the whole cache, the directory its disk tiers
+/// live under, and how many stripes it is cut into.
 #[derive(Debug, Clone)]
 pub struct CacheFactory {
     options: CacheOptions,
     base_dir: PathBuf,
+    stripes: usize,
 }
 
 impl CacheFactory {
     pub fn new(options: CacheOptions, base_dir: impl Into<PathBuf>) -> Self {
-        Self { options, base_dir: base_dir.into() }
+        Self { options, base_dir: base_dir.into(), stripes: DEFAULT_CACHE_STRIPES }
     }
 
-    /// The whole budget, as configured.
-    fn budgets(&self) -> (usize, usize, usize) {
-        (self.options.dram_capacity, self.options.pmem_capacity, self.options.ssd_capacity)
+    /// The same cache cut into `stripes` stripes (at least one).
+    pub fn with_stripes(mut self, stripes: usize) -> Self {
+        self.stripes = stripes.max(1);
+        self
     }
 
-    /// One shard's cache, with a `shares`-th of every budget. Its disk paths are its own.
-    fn build(&self, shard: ShardId, shares: usize) -> Result<MultiLayerCache, String> {
-        let shares = shares.max(1);
+    /// Stripe `index`, with a `stripes`-th of every budget. Its disk paths are under
+    /// `stripes-<count>/stripe-<index>`: the count is in the path, so a cache rebuilt with a
+    /// different count never reads a stripe that keys no longer route to.
+    fn build(&self, index: usize) -> Result<MultiLayerCache, String> {
+        let stripes = self.stripes.max(1);
         let mut options = self.options.clone();
-        options.dram_capacity /= shares;
-        options.pmem_capacity /= shares;
-        options.ssd_capacity /= shares;
-        let dir = self.base_dir.join(format!("shard-{shard}"));
+        options.dram_capacity /= stripes;
+        options.pmem_capacity /= stripes;
+        options.ssd_capacity /= stripes;
+        let dir = self.base_dir.join(format!("stripes-{stripes}")).join(format!("stripe-{index}"));
         options.ssd_paths = vec![dir.clone()];
         if !options.pmem_paths.is_empty() {
             options.pmem_paths = vec![dir.join("pmem")];
         }
         MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
     }
-
-    /// The cache for keys of a shard that is not loaded (rare: a stray key after a close). Memory
-    /// only, and small: such a shard has nothing a reader can be served from.
-    fn unrouted(&self) -> Result<MultiLayerCache, String> {
-        let mut options = self.options.clone();
-        options.dram_capacity = (options.dram_capacity / 64).max(1 << 20);
-        options.pmem_capacity = 0;
-        options.ssd_capacity = 0;
-        options.ssd_paths = vec![self.base_dir.join("unrouted")];
-        options.pmem_paths.clear();
-        MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct EngineCache {
-    /// The cache of every shard in the single-cache mode, and of a shard with no cache of its own
-    /// in the per-shard mode.
-    shared: MultiLayerCache,
-    factory: Option<Arc<CacheFactory>>,
-    shards: Arc<ShardTable<MultiLayerCache>>,
-    /// Serialises adding, removing and rebalancing shard caches (rare).
-    membership: Arc<std::sync::Mutex<()>>,
-    /// Record-key namespaces enabled on the engine's cache, applied to every shard cache built.
-    record_namespaces: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Each shard's recent demand, read and written only while rebalancing (under `membership`).
-    demand: Arc<std::sync::Mutex<HashMap<ShardId, ShardDemand>>>,
-    /// Fills since the engine started; every [`REBALANCE_EVERY_FILLS`]th tries a rebalance.
-    fills: Arc<AtomicU64>,
+    stripes: Arc<[MultiLayerCache]>,
 }
 
-/// How many fills pass between demand rebalances. A fill is where a budget matters: it is the
-/// write that can evict.
-const REBALANCE_EVERY_FILLS: u64 = 1024;
-/// Every loaded shard keeps at least `1 / (FLOOR_DIVISOR * loaded)` of each budget, so a shard that
-/// goes quiet can still serve when it wakes; the floors together take at most `1 / FLOOR_DIVISOR`.
-const FLOOR_DIVISOR: usize = 4;
-/// How much of a shard's earlier demand survives each rebalance.
-const DEMAND_DECAY: f64 = 0.5;
-
-/// One shard's demand: its lookup count when last seen, and its decayed recent lookups.
-#[derive(Debug, Default, Clone, Copy)]
-struct ShardDemand {
-    seen: u64,
-    weight: f64,
-}
-
-fn lookups(stats: &CacheStats) -> u64 {
-    stats.memory_hits
-        .saturating_add(stats.pmem_hits)
-        .saturating_add(stats.disk_hits)
-        .saturating_add(stats.misses)
-}
-
-/// Splits `total` among shards by `weights`: each gets a floor of `total / (FLOOR_DIVISOR * n)`,
-/// and the rest goes in proportion to weight (evenly when no shard has demand). Every share is
-/// rounded down, so THE SHARES NEVER ADD UP TO MORE THAN `total`.
-fn split_by_demand(total: usize, weights: &[f64]) -> Vec<usize> {
-    let n = weights.len();
-    if n == 0 {
-        return Vec::new();
+/// The stripe of a record: a fixed hash of `(shard_id, record_key)`, the same in every process.
+fn stripe_of(shard_id: ShardId, record_key: &str, stripes: usize) -> usize {
+    if stripes <= 1 {
+        return 0;
     }
-    let floor = total / (FLOOR_DIVISOR * n);
-    let spare = total - floor * n;
-    let sum: f64 = weights.iter().filter(|w| w.is_finite() && **w > 0.0).sum();
-    weights
-        .iter()
-        .map(|weight| {
-            let share = if sum > 0.0 {
-                let weight = if weight.is_finite() && *weight > 0.0 { *weight } else { 0.0 };
-                ((spare as f64) * (weight / sum)).floor() as usize
-            } else {
-                spare / n
-            };
-            floor + share.min(spare)
-        })
-        .collect()
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    shard_id.hash(&mut hasher);
+    record_key.hash(&mut hasher);
+    (hasher.finish() % stripes as u64) as usize
 }
 
 impl EngineCache {
-    /// Every shard shares `cache`: the engine's behaviour before per-shard caches.
+    /// One stripe: `cache`, as the engine was before striping.
     pub fn shared(cache: MultiLayerCache) -> Self {
-        Self {
-            shared: cache,
-            factory: None,
-            shards: Arc::default(),
-            membership: Arc::default(),
-            record_namespaces: Arc::default(),
-            demand: Arc::default(),
-            fills: Arc::default(),
-        }
+        Self { stripes: Arc::from(vec![cache]) }
     }
 
-    /// One cache per loaded shard, built by `factory`.
-    pub fn per_shard(factory: CacheFactory) -> Result<Self, String> {
-        let shared = factory.unrouted()?;
-        Ok(Self {
-            shared,
-            factory: Some(Arc::new(factory)),
-            shards: Arc::default(),
-            membership: Arc::default(),
-            record_namespaces: Arc::default(),
-            demand: Arc::default(),
-            fills: Arc::default(),
-        })
+    /// The server's cache, cut into the factory's stripes.
+    pub fn striped(factory: CacheFactory) -> Result<Self, String> {
+        let stripes = (0..factory.stripes.max(1)).map(|index| factory.build(index)).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { stripes: Arc::from(stripes) })
     }
 
-    /// Keeps a per-record key index for `namespace` in every cache, now and as shards load.
+    pub fn stripe_count(&self) -> usize {
+        self.stripes.len()
+    }
+
+    /// The cache a shard's commands use. Every shard shares the one striped cache, so this is the
+    /// whole cache; it is kept so call sites name the shard they are working for.
+    pub fn for_shard(&self, _shard: ShardId) -> EngineCache {
+        self.clone()
+    }
+
+    fn stripe(&self, key: &CacheKey) -> &MultiLayerCache {
+        self.record_stripe(key.shard_id, &key.record_key)
+    }
+
+    fn record_stripe(&self, shard_id: ShardId, record_key: &str) -> &MultiLayerCache {
+        &self.stripes[stripe_of(shard_id, record_key, self.stripes.len())]
+    }
+
+    /// Keeps a per-record key index for `namespace` in every stripe.
     pub fn enable_record_key_index(&self, namespace: &str) {
-        let mut namespaces = self.record_namespaces.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !namespaces.iter().any(|known| known == namespace) {
-            namespaces.push(namespace.to_string());
-        }
-        drop(namespaces);
-        for cache in self.all() {
-            cache.enable_record_key_index(namespace);
+        for stripe in self.stripes.iter() {
+            stripe.enable_record_key_index(namespace);
         }
     }
 
-    pub fn is_per_shard(&self) -> bool {
-        self.factory.is_some()
-    }
-
-    /// The cache that holds `shard`'s entries. No lock.
-    pub fn for_shard(&self, shard: ShardId) -> MultiLayerCache {
-        self.shards.get(shard).unwrap_or_else(|| self.shared.clone())
-    }
-
-    fn for_key(&self, key: &CacheKey) -> MultiLayerCache {
-        self.for_shard(key.shard_id)
-    }
-
-    /// Every cache, the shared one first.
-    fn all(&self) -> Vec<MultiLayerCache> {
-        let mut caches = vec![self.shared.clone()];
-        caches.extend(self.shards.read().unwrap_or_else(|never| match never {}).values().cloned());
-        caches
-    }
-
-    /// Gives a loading shard its own cache (per-shard mode only) and rebalances the budgets.
-    pub(crate) fn add_shard(&self, shard: ShardId) -> Result<(), String> {
-        let Some(factory) = self.factory.as_ref() else { return Ok(()) };
-        let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shards.get(shard).is_some() {
-            return Ok(());
-        }
-        let loaded = self.shards.read().unwrap_or_else(|never| match never {}).len() + 1;
-        let cache = factory.build(shard, loaded)?;
-        for namespace in self.record_namespaces.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            cache.enable_record_key_index(namespace);
-        }
-        self.shards.insert(shard, cache);
-        self.rebalance(factory);
-        Ok(())
-    }
-
-    /// Drops a closing shard's cache (per-shard mode only) and rebalances the budgets.
-    pub(crate) fn remove_shard(&self, shard: ShardId) {
-        let Some(factory) = self.factory.as_ref() else { return };
-        let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shards.get(shard).is_none() {
-            return;
-        }
-        self.shards.remove(shard);
-        self.rebalance(factory);
-    }
-
-    /// Splits every budget among the loaded shards by their recent demand (lookups since the last
-    /// rebalance, decayed), each above a floor. The shares never add up to more than the budget.
-    /// Called with `membership` held.
-    fn rebalance(&self, factory: &CacheFactory) {
-        let table = self.shards.read().unwrap_or_else(|never| match never {});
-        if table.is_empty() {
-            return;
-        }
-        let mut demand = self.demand.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        demand.retain(|shard, _| table.contains_key(shard));
-        let mut caches = Vec::with_capacity(table.len());
-        let mut weights = Vec::with_capacity(table.len());
-        for (shard, cache) in table.iter() {
-            let seen = lookups(&cache.stats());
-            let entry = demand.entry(*shard).or_default();
-            let recent = seen.saturating_sub(entry.seen);
-            entry.seen = seen;
-            entry.weight = entry.weight * DEMAND_DECAY + recent as f64;
-            caches.push(cache.clone());
-            weights.push(entry.weight);
-        }
-        drop(demand);
-        drop(table);
-        let (memory, pmem, ssd) = factory.budgets();
-        for (tier, total) in [(CacheTier::Memory, memory), (CacheTier::Pmem, pmem), (CacheTier::Ssd, ssd)] {
-            if total == 0 && !matches!(tier, CacheTier::Memory) {
-                continue;
-            }
-            for (cache, share) in caches.iter().zip(split_by_demand(total, &weights)) {
-                cache.set_capacity_for_tier(tier, share);
-            }
-        }
-    }
-
-    /// Rebalances now if nothing else is adding, removing or rebalancing; never waits.
-    fn try_rebalance(&self) {
-        let Some(factory) = self.factory.as_ref() else { return };
-        let Ok(_membership) = self.membership.try_lock() else { return };
-        self.rebalance(factory);
-    }
-
-    /// Rebalances the budgets by demand now (per-shard mode only).
-    pub fn rebalance_now(&self) {
-        let Some(factory) = self.factory.as_ref() else { return };
-        let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.rebalance(factory);
-    }
-
-    /// Counts a fill; every [`REBALANCE_EVERY_FILLS`]th tries a demand rebalance.
-    fn note_fill(&self) {
-        if self.factory.is_some()
-            && self.fills.fetch_add(1, Ordering::Relaxed) % REBALANCE_EVERY_FILLS == REBALANCE_EVERY_FILLS - 1
-        {
-            self.try_rebalance();
-        }
-    }
-
-    /// Each loaded shard's hit rate over its life: hits / lookups, `None` before its first lookup.
-    pub fn shard_hit_rates(&self) -> Vec<(ShardId, Option<f64>)> {
-        let table = self.shards.read().unwrap_or_else(|never| match never {});
-        let mut rates: Vec<_> = table
-            .iter()
-            .map(|(shard, cache)| {
-                let stats = cache.stats();
-                let lookups = lookups(&stats);
-                let hits = lookups - stats.misses.min(lookups);
-                (*shard, (lookups > 0).then(|| hits as f64 / lookups as f64))
-            })
-            .collect();
-        rates.sort_by_key(|(shard, _)| *shard);
-        rates
-    }
-
-    // ---- a key's methods: the cache of `key.shard_id` ----
+    // ---- a key's methods: the key's stripe ----
 
     pub fn peek(&self, key: &CacheKey) -> bool {
-        self.for_key(key).peek(key)
+        self.stripe(key).peek(key)
     }
 
     pub fn peek_tier(&self, key: &CacheKey) -> Option<CacheReadTier> {
-        self.for_key(key).peek_tier(key)
+        self.stripe(key).peek_tier(key)
     }
 
     pub fn invalidate(&self, key: &CacheKey) -> Result<(), CacheError> {
-        self.for_key(key).invalidate(key)
+        self.stripe(key).invalidate(key)
+    }
+
+    pub fn invalidate_memory_only(&self, key: &CacheKey) {
+        self.stripe(key).invalidate_memory_only(key)
     }
 
     pub fn get(&self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
-        self.for_key(key).get(key)
+        self.stripe(key).get(key)
     }
 
     pub fn get_memory(&self, key: &CacheKey) -> Option<Vec<u8>> {
-        self.for_key(key).get_memory(key)
+        self.stripe(key).get_memory(key)
+    }
+
+    pub fn get_memory_shared(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
+        self.stripe(key).get_memory_shared(key)
     }
 
     pub fn get_shared(&self, key: &CacheKey) -> Result<Option<Arc<[u8]>>, CacheError> {
-        self.for_key(key).get_shared(key)
+        self.stripe(key).get_shared(key)
     }
 
     pub fn put(&self, key: CacheKey, value: Vec<u8>) -> Result<(), CacheError> {
-        let result = self.for_key(&key).put(key, value);
-        self.note_fill();
-        result
+        self.stripe(&key).put(key, value)
+    }
+
+    pub fn put_shared(&self, key: CacheKey, value: Arc<[u8]>) -> Result<(), CacheError> {
+        self.stripe(&key).put_shared(key, value)
+    }
+
+    pub fn insert(&self, key: CacheKey, value: Vec<u8>, size: usize) -> Result<(), CacheError> {
+        self.stripe(&key).insert(key, value, size)
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
-        self.for_key(&key).put_memory_only(key, value);
-        self.note_fill();
+        self.stripe(&key).put_memory_only(key, value)
     }
 
     pub fn enqueue_async_writeback(&self, key: CacheKey, value: Vec<u8>) -> Result<(), CacheWritebackJob> {
-        self.for_key(&key).enqueue_async_writeback(key, value)
+        self.stripe(&key).enqueue_async_writeback(key, value)
     }
 
     pub fn pin(&self, key: CacheKey) {
-        self.for_key(&key).pin(key)
+        self.stripe(&key).pin(key)
     }
 
     pub fn unpin(&self, key: &CacheKey) {
-        self.for_key(key).unpin(key)
+        self.stripe(key).unpin(key)
     }
 
-    // ---- a shard's methods: that shard's cache ----
+    // ---- batches: split by stripe, answered in the caller's order ----
+
+    /// Each key's position in the batch, grouped by its stripe. One stripe keeps the batch whole.
+    fn by_stripe<'k>(&self, keys: impl IntoIterator<Item = &'k CacheKey>) -> Vec<Vec<usize>> {
+        let mut groups = vec![Vec::new(); self.stripes.len()];
+        for (position, key) in keys.into_iter().enumerate() {
+            groups[stripe_of(key.shard_id, &key.record_key, self.stripes.len())].push(position);
+        }
+        groups
+    }
+
+    pub fn get_shared_batch(&self, keys: &[CacheKey]) -> Result<Vec<Option<Arc<[u8]>>>, CacheError> {
+        if self.stripes.len() == 1 {
+            return self.stripes[0].get_shared_batch(keys);
+        }
+        let mut results = vec![None; keys.len()];
+        for (stripe, positions) in self.stripes.iter().zip(self.by_stripe(keys)) {
+            if positions.is_empty() {
+                continue;
+            }
+            let group = positions.iter().map(|position| keys[*position].clone()).collect::<Vec<_>>();
+            for (position, value) in positions.into_iter().zip(stripe.get_shared_batch(&group)?) {
+                results[position] = value;
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn put_batch(&self, entries: Vec<(CacheKey, Vec<u8>)>) -> Result<usize, CacheError> {
+        if self.stripes.len() == 1 {
+            return self.stripes[0].put_batch(entries);
+        }
+        let mut groups = vec![Vec::new(); self.stripes.len()];
+        for (key, value) in entries {
+            groups[stripe_of(key.shard_id, &key.record_key, self.stripes.len())].push((key, value));
+        }
+        let mut stored = 0usize;
+        for (stripe, group) in self.stripes.iter().zip(groups) {
+            if !group.is_empty() {
+                stored = stored.saturating_add(stripe.put_batch(group)?);
+            }
+        }
+        Ok(stored)
+    }
+
+    pub fn invalidate_batch(&self, keys: &[CacheKey]) -> Result<usize, CacheError> {
+        if self.stripes.len() == 1 {
+            return self.stripes[0].invalidate_batch(keys);
+        }
+        let mut removed = 0usize;
+        for (stripe, positions) in self.stripes.iter().zip(self.by_stripe(keys)) {
+            if positions.is_empty() {
+                continue;
+            }
+            let group = positions.iter().map(|position| keys[*position].clone()).collect::<Vec<_>>();
+            removed = removed.saturating_add(stripe.invalidate_batch(&group)?);
+        }
+        Ok(removed)
+    }
+
+    // ---- a record's methods: the record's stripe ----
+
+    pub fn invalidate_record(&self, shard_id: ShardId, namespace: &str, record_key: &str) -> Result<(), CacheError> {
+        self.record_stripe(shard_id, record_key).invalidate_record(shard_id, namespace, record_key)
+    }
+
+    pub fn keys_for_records(&self, shard_id: ShardId, namespace: &str, records: &[&str]) -> CacheRecordKeySnapshot {
+        if self.stripes.len() == 1 {
+            return self.stripes[0].keys_for_records(shard_id, namespace, records);
+        }
+        let mut groups: Vec<Vec<&str>> = vec![Vec::new(); self.stripes.len()];
+        for record in records {
+            groups[stripe_of(shard_id, record, self.stripes.len())].push(record);
+        }
+        let mut result = CacheRecordKeySnapshot { indexed: true, ..Default::default() };
+        let mut keys = std::collections::BTreeSet::new();
+        for (stripe, group) in self.stripes.iter().zip(groups) {
+            let snapshot = stripe.keys_for_records(shard_id, namespace, &group);
+            result.indexed &= snapshot.indexed;
+            result.entries_examined = result.entries_examined.saturating_add(snapshot.entries_examined);
+            keys.extend(snapshot.keys);
+        }
+        result.keys = keys.into_iter().collect();
+        result
+    }
+
+    // ---- a shard's methods: every stripe in turn ----
+
+    fn fold_gc(&self, each: impl Fn(&MultiLayerCache) -> Result<CacheGcReport, CacheError>) -> Result<CacheGcReport, CacheError> {
+        let mut reports = Vec::with_capacity(self.stripes.len());
+        for stripe in self.stripes.iter() {
+            reports.push(each(stripe)?);
+        }
+        Ok(fold_serialized(reports).unwrap_or_default())
+    }
 
     pub fn invalidate_shard(&self, shard_id: ShardId) -> Result<CacheGcReport, CacheError> {
-        self.for_shard(shard_id).invalidate_shard(shard_id)
+        self.fold_gc(|stripe| stripe.invalidate_shard(shard_id))
+    }
+
+    pub fn invalidate_slot(&self, shard_id: ShardId, routing_slot: u32) -> Result<CacheGcReport, CacheError> {
+        self.fold_gc(|stripe| stripe.invalidate_slot(shard_id, routing_slot))
+    }
+
+    pub fn invalidate_slots(&self, shard_id: ShardId, routing_slots: &[u32]) -> Result<CacheGcReport, CacheError> {
+        self.fold_gc(|stripe| stripe.invalidate_slots(shard_id, routing_slots))
+    }
+
+    pub fn invalidate_page_segment(&self, shard_id: ShardId, page_segment_id: u64) -> Result<CacheGcReport, CacheError> {
+        self.fold_gc(|stripe| stripe.invalidate_page_segment(shard_id, page_segment_id))
     }
 
     pub fn entries_for_shard(&self, shard_id: ShardId) -> Vec<CacheEntryInfo> {
-        self.for_shard(shard_id).entries_for_shard(shard_id)
+        self.stripes.iter().flat_map(|stripe| stripe.entries_for_shard(shard_id)).collect()
     }
 
     pub fn entries_for_shard_matching(
         &self,
         shard_id: ShardId,
-        matches: impl FnMut(&CacheKey) -> bool,
+        mut matches: impl FnMut(&CacheKey) -> bool,
     ) -> Vec<CacheEntryInfo> {
-        self.for_shard(shard_id).entries_for_shard_matching(shard_id, matches)
+        self.stripes.iter().flat_map(|stripe| stripe.entries_for_shard_matching(shard_id, &mut matches)).collect()
     }
 
     pub fn keys_for_shard(&self, shard_id: ShardId) -> Vec<CacheKey> {
-        self.for_shard(shard_id).keys_for_shard(shard_id)
+        self.stripes.iter().flat_map(|stripe| stripe.keys_for_shard(shard_id)).collect()
     }
 
     pub fn keys_for_shard_matching(
         &self,
         shard_id: ShardId,
-        matches: impl FnMut(&CacheKey) -> bool,
+        mut matches: impl FnMut(&CacheKey) -> bool,
     ) -> Vec<CacheKey> {
-        self.for_shard(shard_id).keys_for_shard_matching(shard_id, matches)
+        self.stripes.iter().flat_map(|stripe| stripe.keys_for_shard_matching(shard_id, &mut matches)).collect()
     }
 
-    pub fn keys_for_records(&self, shard_id: ShardId, namespace: &str, records: &[&str]) -> CacheRecordKeySnapshot {
-        self.for_shard(shard_id).keys_for_records(shard_id, namespace, records)
-    }
+    // ---- whole-cache methods: every stripe, folded ----
 
-    pub fn invalidate_slot(&self, shard_id: ShardId, routing_slot: u32) -> Result<CacheGcReport, CacheError> {
-        self.for_shard(shard_id).invalidate_slot(shard_id, routing_slot)
-    }
-
-    pub fn invalidate_slots(&self, shard_id: ShardId, routing_slots: &[u32]) -> Result<CacheGcReport, CacheError> {
-        self.for_shard(shard_id).invalidate_slots(shard_id, routing_slots)
-    }
-
-    pub fn invalidate_page_segment(&self, shard_id: ShardId, page_segment_id: u64) -> Result<CacheGcReport, CacheError> {
-        self.for_shard(shard_id).invalidate_page_segment(shard_id, page_segment_id)
-    }
-
-    // ---- whole-cache methods: every cache, folded ----
-
-    /// Every cache's statistics, folded the way a sharded cache folds its shards: counts add,
-    /// maxima take the largest, and the write-budget share takes the tightest. One cache folds to
-    /// exactly its own statistics.
+    /// Every stripe's statistics, folded: counts add, maxima take the largest, and the write-budget
+    /// share takes the tightest. One stripe folds to exactly its own statistics.
     pub fn stats(&self) -> CacheStats {
-        fold_serialized(self.all().iter().map(MultiLayerCache::stats)).unwrap_or_default()
+        fold_serialized(self.stripes.iter().map(MultiLayerCache::stats)).unwrap_or_default()
+    }
+
+    pub fn eviction_report(&self) -> CacheEvictionReport {
+        fold_serialized(self.stripes.iter().map(MultiLayerCache::eviction_report)).unwrap_or_default()
     }
 
     pub fn pressure_snapshot(&self) -> CachePressureSnapshot {
         let mut total = CachePressureSnapshot::default();
-        for cache in self.all() {
-            let pressure = cache.pressure_snapshot();
+        for stripe in self.stripes.iter() {
+            let pressure = stripe.pressure_snapshot();
             total.memory_bytes = total.memory_bytes.saturating_add(pressure.memory_bytes);
             total.disk_bytes = total.disk_bytes.saturating_add(pressure.disk_bytes);
             total.async_writeback_queue_bytes =
@@ -421,30 +347,44 @@ impl EngineCache {
     }
 
     pub fn item_count_for_tier(&self, tier: CacheTier) -> usize {
-        self.all().iter().map(|cache| cache.item_count_for_tier(tier)).sum()
+        self.stripes.iter().map(|stripe| stripe.item_count_for_tier(tier)).sum()
+    }
+
+    /// The whole cache's budget for `tier`: the stripes' budgets added up.
+    pub fn capacity_for_tier(&self, tier: CacheTier) -> usize {
+        self.stripes.iter().map(|stripe| stripe.capacity_for_tier(tier)).sum()
+    }
+
+    /// Sets the whole cache's budget for `tier`, an equal part to each stripe. The parts never add
+    /// up to more than `capacity`.
+    pub fn set_capacity_for_tier(&self, tier: CacheTier, capacity: usize) {
+        let part = capacity / self.stripes.len();
+        for stripe in self.stripes.iter() {
+            stripe.set_capacity_for_tier(tier, part);
+        }
     }
 
     pub fn drain_async_writeback(&self, max_jobs: usize) -> Result<CacheWritebackDrainReport, CacheError> {
-        let mut reports = Vec::new();
-        for cache in self.all() {
-            reports.push(cache.drain_async_writeback(max_jobs)?);
+        let mut reports = Vec::with_capacity(self.stripes.len());
+        for stripe in self.stripes.iter() {
+            reports.push(stripe.drain_async_writeback(max_jobs)?);
         }
-        Ok(fold_serialized(reports).expect("the shared cache always reports"))
+        Ok(fold_serialized(reports).expect("a cache has at least one stripe"))
     }
 
     pub fn record_compaction_latency_micros(&self, micros: u64) {
-        self.shared.record_compaction_latency_micros(micros)
+        self.stripes[0].record_compaction_latency_micros(micros)
     }
 
     pub fn set_async_writeback_queue_limit_for_test(&self, limit: usize) {
-        for cache in self.all() {
-            cache.set_async_writeback_queue_limit_for_test(limit);
+        for stripe in self.stripes.iter() {
+            stripe.set_async_writeback_queue_limit_for_test(limit);
         }
     }
 
     pub fn clear_memory_for_test(&self) {
-        for cache in self.all() {
-            cache.clear_memory_for_test();
+        for stripe in self.stripes.iter() {
+            stripe.clear_memory_for_test();
         }
     }
 }
@@ -508,14 +448,24 @@ mod tests {
         CacheKey::string(shard, record)
     }
 
-    /// THE SINGLE-CACHE MODE ROUTES EVERY METHOD TO THE ONE CACHE. A put, read, peek, pin and
-    /// invalidation through the engine cache are seen by the cache it wraps, a shard's listing and
-    /// invalidation reach it, and the folded statistics of one cache are that cache's own.
+    fn striped(memory: usize, stripes: usize) -> (tempfile::TempDir, EngineCache) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = CacheOptions::default();
+        options.dram_capacity = memory;
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 0;
+        let cache = EngineCache::striped(CacheFactory::new(options, dir.path()).with_stripes(stripes)).unwrap();
+        (dir, cache)
+    }
+
+    /// ONE STRIPE ROUTES EVERY METHOD TO THE ONE CACHE. A put, read, peek, pin and invalidation
+    /// through the engine cache are seen by the cache it wraps, a shard's listing and invalidation
+    /// reach it, and the folded statistics of one cache are that cache's own.
     #[test]
     fn the_single_cache_mode_routes_every_method_to_the_one_cache() {
         let inner = MultiLayerCache::default();
         let cache = EngineCache::shared(inner.clone());
-        assert!(!cache.is_per_shard());
+        assert_eq!(cache.stripe_count(), 1);
         cache.put(key(1, "a"), b"one".to_vec()).unwrap();
         cache.put_memory_only(key(2, "b"), b"two".to_vec());
         assert_eq!(inner.get(&key(1, "a")).unwrap(), Some(b"one".to_vec()));
@@ -542,137 +492,121 @@ mod tests {
         assert_eq!(cache.pressure_snapshot(), inner.pressure_snapshot());
     }
 
-    /// THE PER-SHARD MODE GIVES EACH LOADED SHARD ITS OWN CACHE. A shard's entries live in its own
-    /// cache, invalidating one shard leaves the other's entries, the memory budgets add up to no
-    /// more than the configured whole, and a closed shard's cache is gone.
+    /// THE WHOLE BUDGET HOLDS, AND ONE BUSY SHARD CAN FILL MORE THAN ITS SHARE OF IT. Sixteen stripes
+    /// share 16 MiB; the stripes' budgets add up to no more than that. Shard 1 alone writes 12 MiB
+    /// of 4 KiB values -- three quarters of the cache, far past the 1/4 an even split among four
+    /// shards would give it -- and keeps most of them resident, while the cache never holds more
+    /// than its budget.
     #[test]
-    fn the_per_shard_mode_keeps_each_shards_entries_in_its_own_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = CacheOptions::default();
-        options.dram_capacity = 64 << 20;
-        options.pmem_capacity = 0;
-        options.ssd_capacity = 0;
-        let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
-        cache.add_shard(1).unwrap();
-        cache.add_shard(2).unwrap();
-        cache.put(key(1, "a"), b"one".to_vec()).unwrap();
-        cache.put(key(2, "b"), b"two".to_vec()).unwrap();
-        assert!(cache.for_shard(1).peek(&key(1, "a")) && !cache.for_shard(2).peek(&key(1, "a")));
-        assert!(cache.for_shard(2).peek(&key(2, "b")) && !cache.for_shard(1).peek(&key(2, "b")));
-        cache.invalidate_shard(1).unwrap();
-        assert!(!cache.peek(&key(1, "a")), "invalidating shard 1 left its entry");
-        assert!(cache.peek(&key(2, "b")), "invalidating shard 1 touched shard 2");
-        let budget: usize = [1, 2].iter().map(|shard| cache.for_shard(*shard).capacity_for_tier(CacheTier::Memory)).sum();
-        assert!(budget <= 64 << 20, "the shards' memory budgets add up to {budget}, over the whole");
-        cache.remove_shard(2);
-        assert!(!cache.for_shard(1).peek(&key(2, "b")));
-        assert_eq!(cache.for_shard(1).capacity_for_tier(CacheTier::Memory), 64 << 20, "the one shard left did not get the whole budget back");
-    }
-
-    fn per_shard(memory: usize, shards: &[ShardId]) -> (tempfile::TempDir, EngineCache) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = CacheOptions::default();
-        options.dram_capacity = memory;
-        options.pmem_capacity = 0;
-        options.ssd_capacity = 0;
-        let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
-        for shard in shards {
-            cache.add_shard(*shard).unwrap();
-        }
-        (dir, cache)
-    }
-
-    fn memory_shares(cache: &EngineCache, shards: &[ShardId]) -> Vec<usize> {
-        shards.iter().map(|shard| cache.for_shard(*shard).capacity_for_tier(CacheTier::Memory)).collect()
-    }
-
-    /// A HOT SHARD GETS MORE THAN AN EVEN SHARE, AND THE WHOLE STAYS WITHIN THE CAP. Four shards
-    /// share 64 MiB; shard 1 is read a thousand times, the others once. After a rebalance shard 1
-    /// holds more than a quarter, every cold shard keeps at least its floor, and the four shares
-    /// add up to no more than 64 MiB.
-    #[test]
-    fn a_hot_shard_gets_more_than_an_even_share_within_the_cap() {
-        let total = 64 << 20;
-        let shards = [1, 2, 3, 4];
-        let (_dir, cache) = per_shard(total, &shards);
-        for shard in shards {
-            cache.put(key(shard, "k"), vec![7u8; 64]).unwrap();
-        }
-        for _ in 0..1_000 {
-            assert!(cache.get(&key(1, "k")).unwrap().is_some());
+    fn one_busy_shard_fills_more_than_its_share_of_one_budget() {
+        let total = 16 << 20;
+        let (_dir, cache) = striped(total, 16);
+        assert!(cache.capacity_for_tier(CacheTier::Memory) <= total);
+        let value = vec![5u8; 4096];
+        let written = (12 << 20) / value.len();
+        for i in 0..written {
+            cache.put_memory_only(key(1, &format!("hot-{i}")), value.clone());
         }
         for shard in [2, 3, 4] {
-            assert!(cache.get(&key(shard, "k")).unwrap().is_some());
+            cache.put_memory_only(key(shard, "cold"), value.clone());
         }
-        cache.rebalance_now();
-        let shares = memory_shares(&cache, &shards);
-        let sum: usize = shares.iter().sum();
-        assert!(sum <= total, "the shares {shares:?} add up to {sum}, over the cap {total}");
-        assert!(shares[0] > total / shards.len(), "the hot shard got {} of {total}: no more than an even share", shares[0]);
-        let floor = total / (FLOOR_DIVISOR * shards.len());
-        assert!(shares[1..].iter().all(|share| *share >= floor), "a cold shard fell under its floor {floor}: {shares:?}");
-        assert!(shares[1..].iter().all(|share| *share < shares[0]));
+        let resident = cache.keys_for_shard(1).len() * value.len();
+        assert!(resident > total / 4, "the busy shard holds {resident} bytes: no more than a quarter of {total}");
+        let held = cache.pressure_snapshot().memory_bytes;
+        assert!(held as usize <= total, "the cache holds {held} bytes, over its budget {total}");
     }
 
-    /// The split never exceeds its total, whatever the weights, and is even without demand.
+    /// INVALIDATING A SHARD REACHES ITS KEYS IN EVERY STRIPE AND NO OTHER SHARD'S.
     #[test]
-    fn a_demand_split_never_adds_up_to_more_than_the_whole() {
-        for total in [0usize, 1, 7, 1 << 20, (64 << 20) + 3] {
-            for weights in [vec![], vec![0.0], vec![1.0, 0.0, 0.0], vec![3.0, 1.0, 1e9, 0.5], vec![0.0; 5], vec![f64::NAN, 2.0]] {
-                let shares = split_by_demand(total, &weights);
-                assert_eq!(shares.len(), weights.len());
-                assert!(shares.iter().sum::<usize>() <= total, "{total} split as {shares:?} for {weights:?}");
-            }
+    fn invalidating_a_shard_touches_only_that_shards_keys() {
+        let (_dir, cache) = striped(64 << 20, 8);
+        for i in 0..200 {
+            cache.put(key(1, &format!("a{i}")), b"one".to_vec()).unwrap();
+            cache.put(key(2, &format!("b{i}")), b"two".to_vec()).unwrap();
         }
-        let even = split_by_demand(1 << 20, &[0.0; 4]);
-        assert!(even.iter().all(|share| *share == even[0]), "no demand must split evenly: {even:?}");
+        let stripes_used = (0..200).map(|i| stripe_of(1, &format!("a{i}"), 8)).collect::<std::collections::BTreeSet<_>>();
+        assert!(stripes_used.len() > 1, "shard 1's keys all landed in one stripe: {stripes_used:?}");
+        cache.invalidate_shard(1).unwrap();
+        assert!((0..200).all(|i| !cache.peek(&key(1, &format!("a{i}")))), "a key of shard 1 survived its invalidation");
+        assert!((0..200).all(|i| cache.peek(&key(2, &format!("b{i}")))), "invalidating shard 1 removed a key of shard 2");
     }
 
-    /// Each shard reports its own hit rate: shard 1 only hits, shard 2 only misses.
+    /// EVERY KEY OF ONE RECORD SHARES A STRIPE, so a record's invalidation and its record-key
+    /// lookup visit one stripe and still find every key.
     #[test]
-    fn each_shard_reports_its_own_hit_rate() {
-        let (_dir, cache) = per_shard(16 << 20, &[1, 2, 3]);
-        cache.put(key(1, "k"), b"v".to_vec()).unwrap();
-        for _ in 0..4 {
-            assert!(cache.get(&key(1, "k")).unwrap().is_some());
-            assert!(cache.get(&key(2, "absent")).unwrap().is_none());
+    fn a_records_keys_share_a_stripe_and_its_invalidation_finds_them() {
+        let (_dir, cache) = striped(64 << 20, 8);
+        cache.enable_record_key_index("string");
+        for record in ["r1", "r2", "r3", "r4", "r5"] {
+            cache.put(key(3, record), b"v".to_vec()).unwrap();
         }
-        let rates = cache.shard_hit_rates();
-        assert_eq!(rates, vec![(1, Some(1.0)), (2, Some(0.0)), (3, None)]);
+        let found = cache.keys_for_records(3, "string", &["r1", "r2", "r3", "r4", "r5"]);
+        assert_eq!(found.keys.len(), 5, "{found:?}");
+        cache.invalidate_record(3, "string", "r2").unwrap();
+        assert!(!cache.peek(&key(3, "r2")));
+        assert!(cache.peek(&key(3, "r1")) && cache.peek(&key(3, "r5")));
     }
 
-    /// A WRITE ON ONE SHARD DOES NOT WAIT FOR ANOTHER SHARD'S CACHE. Shard 2's cache is held busy
-    /// by a thread inside its write path while shard 1 is written and read: both must finish.
+    /// A batch answers in the caller's order whatever stripes its keys land in.
     #[test]
-    fn a_shard_writes_while_another_shards_cache_is_busy() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = CacheOptions::default();
-        options.dram_capacity = 64 << 20;
-        options.pmem_capacity = 0;
-        options.ssd_capacity = 0;
-        let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
-        cache.add_shard(1).unwrap();
-        cache.add_shard(2).unwrap();
-        let other = cache.for_shard(2);
+    fn a_batch_answers_in_the_callers_order_across_stripes() {
+        let (_dir, cache) = striped(64 << 20, 8);
+        let keys = (0..64).map(|i| key(1 + i % 3, &format!("k{i}"))).collect::<Vec<_>>();
+        let stored = cache.put_batch(keys.iter().map(|key| (key.clone(), key.record_key.as_bytes().to_vec())).collect()).unwrap();
+        assert_eq!(stored, keys.len());
+        let values = cache.get_shared_batch(&keys).unwrap();
+        for (key, value) in keys.iter().zip(values) {
+            assert_eq!(value.as_deref(), Some(key.record_key.as_bytes()));
+        }
+        assert_eq!(cache.invalidate_batch(&keys).unwrap(), keys.len());
+    }
+
+    /// READERS ON DIFFERENT STRIPES DO NOT WAIT FOR EACH OTHER. One thread keeps a stripe's write
+    /// lock busy with writes to keys routed to it; reads and writes of keys routed to every OTHER
+    /// stripe all finish meanwhile.
+    #[test]
+    fn a_read_on_one_stripe_finishes_while_another_stripe_is_busy() {
+        let (_dir, cache) = striped(64 << 20, 8);
+        let busy_stripe = stripe_of(2, "busy-0", 8);
+        let busy_keys = (0..100_000)
+            .map(|i| format!("busy-{i}"))
+            .filter(|record| stripe_of(2, record, 8) == busy_stripe)
+            .take(64)
+            .collect::<Vec<_>>();
+        let other_keys = (0..100_000)
+            .map(|i| format!("k{i}"))
+            .filter(|record| stripe_of(1, record, 8) != busy_stripe)
+            .take(2_000)
+            .collect::<Vec<_>>();
+        assert_eq!(other_keys.len(), 2_000, "too few records route away from the busy stripe");
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy = {
-            let stop = stop.clone();
+            let (cache, stop) = (cache.clone(), stop.clone());
             std::thread::spawn(move || {
-                let mut i = 0u64;
+                let mut i = 0usize;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    other.put_memory_only(CacheKey::string(2, &format!("busy-{i}")), vec![0u8; 4096]);
+                    cache.put_memory_only(key(2, &busy_keys[i % busy_keys.len()]), vec![0u8; 4096]);
                     i += 1;
                 }
             })
         };
         let started = std::time::Instant::now();
-        for i in 0..2_000u64 {
-            cache.put_memory_only(key(1, &format!("k{i}")), vec![1u8; 64]);
-            assert!(cache.get_memory(&key(1, &format!("k{i}"))).is_some());
+        for record in &other_keys {
+            cache.put_memory_only(key(1, record), vec![1u8; 64]);
+            assert!(cache.get_memory(&key(1, record)).is_some());
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         busy.join().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
-        assert!(cache.for_shard(2).keys_for_shard(1).is_empty(), "shard 1's writes landed in shard 2's cache");
+        assert!(other_keys.iter().all(|record| stripe_of(1, record, 8) != busy_stripe));
+    }
+
+    /// The stripe of a record is fixed: the same in every call and every process.
+    #[test]
+    fn a_records_stripe_is_fixed() {
+        assert_eq!(stripe_of(7, "row", 16), stripe_of(7, "row", 16));
+        assert_eq!(stripe_of(7, "row", 1), 0);
+        let spread = (0..1_000).map(|i| stripe_of(7, &format!("row-{i}"), 16)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(spread.len(), 16, "1,000 records reached only {} of 16 stripes", spread.len());
     }
 }

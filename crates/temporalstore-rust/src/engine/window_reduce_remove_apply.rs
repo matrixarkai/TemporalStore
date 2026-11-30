@@ -37,6 +37,7 @@
 //! the request took out.
 
 use super::window_reduce_remove::{validate_spec, Selection, MAX_REMOVE_SAMPLES};
+use crate::engine::EngineCache;
 use super::cell_set::{check_header, split_value, CellHeader, FlatCells};
 use super::*;
 use crate::engine::timestamped_series::TimestampedSeries;
@@ -69,7 +70,7 @@ fn refuse(key: &str, message: impl std::fmt::Display) -> Status {
 /// Plans `spec` over `series`. `series` is `None` for a key that does not exist (or whose deadline
 /// has passed).
 pub(super) fn plan_window_reduce_remove(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     series: Option<&impl TimestampedSeries>,

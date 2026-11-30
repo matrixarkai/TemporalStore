@@ -3,6 +3,7 @@
 
 //! Compaction utility/policy/layout reporting helpers, split from engine.rs.
 use crate::engine::timestamped_series::TimestampedSeries as _;
+use crate::engine::EngineCache;
 use super::*;
 
 /// How many bytes one compaction round may relocate.
@@ -578,7 +579,7 @@ impl CompactionRewriteStats {
 }
 
 pub(super) fn block_memory_resident(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     address: &ElementEntry,
     routing_bucket: Option<u32>,
@@ -838,7 +839,7 @@ pub(crate) fn fail_compaction_block_read_after_for_test(relocations: Option<usiz
 /// `read_block_bytes`, with the test seam in front of it. Compiles to a direct call outside
 /// tests: the hook exists only under `cfg(test)`, so no production round pays for it.
 fn read_block_bytes_for_compaction(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -1064,7 +1065,7 @@ mod deferred_container_key_tests {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compact_container_blocks_batched<'a>(
     block_store: &BlockStore,
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     model_id: &str,
     // THE OBJECT THESE BLOCKS BELONG TO, and one value for the whole call rather than one per
@@ -1205,7 +1206,7 @@ pub(super) fn compact_container_blocks_batched<'a>(
 /// frame existed -- `select_container_element` answers `NotFramed` for the second and the funnel
 /// hands back the whole block, which for an unframed block IS the element.
 fn read_block_bytes_for_container_element(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -1243,7 +1244,7 @@ fn read_block_bytes_for_container_element(
 #[allow(clippy::too_many_arguments)]
 fn flush_container_batch(
     block_store: &BlockStore,
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     model_id: &str,
     spelling: super::container_blocks::ElementKeySpelling,
@@ -1356,7 +1357,7 @@ pub fn reset_container_batch_counts() {
 /// forcing every arm to allocate, or forcing that arm to collect the whole walk into a `Vec` first.
 pub(super) fn compact_block_addresses<'a>(
     block_store: &BlockStore,
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     model_id: &str,
     addresses: impl IntoIterator<Item = (u32, std::borrow::Cow<'a, str>, &'a mut ElementEntry)>,
@@ -1422,7 +1423,7 @@ pub(super) fn compact_block_addresses<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compact_feature_block_addresses(
     block_store: &BlockStore,
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     model_id: &str,
     // The object these series blocks belong to. One series is one object, so this is one value for

@@ -596,15 +596,14 @@ impl TemporalEngine {
         Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir)
     }
 
-    /// ONE CACHE PER LOADED SHARD, each built by `factory` when its shard loads and dropped when it
-    /// closes, so a command locks only its own shard's cache. The budgets `factory` was given are
-    /// divided among the loaded shards. See [`EngineCache`].
+    /// ONE CACHE FOR THE WHOLE SERVER, cut into stripes by record so a command locks only its
+    /// record's stripe. Every shard shares the budgets `factory` was given. See [`EngineCache`].
     pub fn with_cache_factory(
         factory: CacheFactory,
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Result<Self, String> {
-        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir))
+        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::striped(factory)?, block_store, index_dir))
     }
 
     fn with_engine_cache_block_store_and_index_dir(
@@ -3860,7 +3859,6 @@ impl TemporalEngine {
             .expect("unpublished compaction lock poisoned").remove(&shard_id);
         self.infos.write().expect("info lock poisoned").remove(&shard_id);
         self.configs.remove(shard_id);
-        self.cache.remove_shard(shard_id);
         self.admissions.write().expect("admission lock poisoned").remove(&AdmissionScope::Shard(shard_id));
         block_in_wal::clear_shard(&self.block_store, shard_id);
         assert!(self.checkpoint_publications.finish_close(drained));

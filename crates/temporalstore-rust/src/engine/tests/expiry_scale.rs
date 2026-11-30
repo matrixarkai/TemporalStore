@@ -51,6 +51,7 @@
 //! path that deserializes a shard.
 #![allow(clippy::all)]
 use super::*;
+use crate::engine::EngineCache;
 
 /// The default round limits the storage manager runs with, which is what the scale claim is about.
 const HOT_LIMIT: usize = crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND;
@@ -4837,7 +4838,7 @@ fn one_expiry_pass_walks_the_cache_once_instead_of_twice_per_expired_key() {
 /// THE READ-VISIBILITY ARGUMENT FOR THIS PATH, as a test rather than as prose.
 ///
 /// The obvious way to get the cache pass out of the `shards` write guard is to hoist it past
-/// `drop(shards)`. It compiles unchanged -- the pass is handed `&MultiLayerCache` and a key slice
+/// `drop(shards)`. It compiles unchanged -- the pass is handed `&EngineCache` and a key slice
 /// and borrows nothing from `shard` -- and it takes the whole pass out of the hold.
 ///
 /// It is still wrong, for the reason #1907 established on the sibling path, and this is the test

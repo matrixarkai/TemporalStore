@@ -56,6 +56,7 @@ use super::window_reduce_rollup::{
     FlatSample, RollupSpec, MAX_ROLLUP_SAMPLES,
 };
 use super::cell_set::{check_header, split_value, CellHeader, FlatCells};
+use crate::engine::EngineCache;
 use super::*;
 use crate::engine::timestamped_series::TimestampedSeries;
 use crate::types::FeaturePoint;
@@ -103,7 +104,7 @@ impl Group {
 /// Plans `spec` over `series`. `series` is `None` for a key that does not exist (or whose deadline
 /// has passed).
 pub(super) fn plan_window_reduce_rollup(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     series: Option<&impl TimestampedSeries>,

@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use crate::engine::EngineCache;
 
 enum Presence {
     All,
@@ -50,7 +51,7 @@ pub(in crate::engine) struct PreparedHashRead(ReadSource);
 impl PreparedHashRead {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn prepare(
-        cache: &MultiLayerCache,
+        cache: &EngineCache,
         shard_id: ShardId,
         shard: &ShardState,
         key: &str,
@@ -230,7 +231,7 @@ impl PreparedHashRead {
 
     pub(in crate::engine) fn load(
         self,
-        cache: &MultiLayerCache,
+        cache: &EngineCache,
         blocks: &BlockStore,
         shard: ShardId,
         bucket: u32,

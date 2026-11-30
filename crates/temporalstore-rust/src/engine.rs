@@ -309,7 +309,7 @@ use crate::types::{
 use crate::wal::{LocalWriteAheadLogStore, WriteAheadLogRecord};
 use context::{context_index_ref_identity, validate_context_index_lookup};
 use matrixcache::{
-    CacheEntryInfo, CacheGcReport, CacheKey, MultiLayerCache, PageCacheKeyPrefix,
+    CacheEntryInfo, CacheGcReport, CacheKey, PageCacheKeyPrefix,
 };
 // FOR THE SLOT'S SERIES SURFACE: `ObjectSlot` implements these, and the names it keeps
 // (`len`, `get`, `is_empty`) already matched the call sites -- only the trait was out of
@@ -3798,11 +3798,6 @@ impl TemporalEngine {
         // `ensure_expiry_order` stays at its call sites as the repair for an emptied mirror.
         ensure_expiry_order(&mut state);
         state.expiry_scan_positions = [None, None];
-        // ITS OWN CACHE, in the per-shard mode, before a command can reach it. A failure leaves the
-        // shard on the shared cache, which serves it correctly, only without its own lock.
-        if let Err(error) = self.cache.add_shard(shard_id) {
-            tracing::warn!(shard_id, %error, "shard cache could not be built; the shard uses the shared cache");
-        }
         let previous_owner = self.shards.handle(shard_id);
         let retired = self.shards.install(shard_id, state);
         let scrape_cache = previous_owner.as_ref()
@@ -8175,7 +8170,7 @@ fn now_ms() -> u64 {
 /// events remain queryable/replayable (physical GC stays a separate concern).
 /// Returns true if it wrote a compression record. Entities are never touched.
 fn maybe_auto_compress_context_node(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -9576,7 +9571,7 @@ fn collect_live_block_slab_ids(shard: &ShardState) -> BTreeSet<u64> {
 
 #[allow(clippy::too_many_arguments)]
 fn append_value(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9601,7 +9596,7 @@ fn append_value(
 // Strings have a complete WAL-carried value and an explicit portable-export relocation path.
 // Cache admission must not decide whether their durable payload needs a second slab copy.
 fn append_string_value(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9638,7 +9633,7 @@ fn append_string_value(
 /// `append_with_block_metadata` has always passed and therefore what every caller already got.
 #[allow(clippy::too_many_arguments)]
 fn append_value_of_object(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9670,7 +9665,7 @@ fn append_value_of_object(
 // Packed rows can move their encoded frame into the WAL on either placement path.
 #[allow(clippy::too_many_arguments)]
 fn append_owned_value_of_object(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: Vec<u8>,
@@ -9740,7 +9735,7 @@ mod hot_block_ticket_tests {
 
 #[allow(clippy::too_many_arguments)]
 fn append_value_inner(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9883,7 +9878,7 @@ fn control_state_block_is_due(key: &str, timestamp_ms: u64, resulting: i64, len:
 }
 
 fn persist_control_state_block_after_increment(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -9918,7 +9913,7 @@ fn persist_control_state_block_after_increment(
 }
 
 fn persist_control_state_block(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -9963,7 +9958,7 @@ fn persist_control_state_block(
 /// `persist_control_state_block`, split out so the writer and the tests that put a block of another
 /// shape into the store reach the index the same way.
 fn append_control_state_block(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -10004,7 +9999,7 @@ fn append_control_state_block(
     }
 }
 
-fn invalidate_cache_key(cache: &MultiLayerCache, key: CacheKey, memory_only: bool) {
+fn invalidate_cache_key(cache: &EngineCache, key: CacheKey, memory_only: bool) {
     // The largest class by allocation count on a value write, and it took a measurement to find
     // out: invalidating one key costs more calls than the whole rest of the write together. The
     // key itself is built by the caller and is not in here.
@@ -10013,7 +10008,7 @@ fn invalidate_cache_key(cache: &MultiLayerCache, key: CacheKey, memory_only: boo
     })
 }
 
-fn invalidate_cache_key_inner(cache: &MultiLayerCache, key: CacheKey, memory_only: bool) {
+fn invalidate_cache_key_inner(cache: &EngineCache, key: CacheKey, memory_only: bool) {
     if memory_only {
         cache.invalidate_memory_only(&key);
     } else {
@@ -10294,7 +10289,7 @@ fn storage_model_kinds() -> &'static [&'static str] {
 /// `a_context_write_leaves_the_record_namespaces_empty` holds the premise: if a context object ever
 /// does get cached under one of those namespaces, that test fails and this narrowing is no longer
 /// safe.
-fn invalidate_context_record(cache: &MultiLayerCache, shard_id: ShardId, key: &str) {
+fn invalidate_context_record(cache: &EngineCache, shard_id: ShardId, key: &str) {
     let _ = cache.invalidate(&CacheKey::string(shard_id, key));
 }
 
@@ -10445,7 +10440,7 @@ impl CacheSweepCounts {
 
     /// Counted immediately BEFORE the walk it describes, so the tier lengths it reads are the
     /// ones that walk will chain -- not the ones left after it has removed entries.
-    fn note_sweep(&self, cache: &MultiLayerCache) {
+    fn note_sweep(&self, cache: &EngineCache) {
         self.sweeps
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.armed.load(std::sync::atomic::Ordering::Relaxed) {
@@ -10485,7 +10480,7 @@ fn named_record_keys(shard_id: ShardId, key: &str) -> [CacheKey; 2] {
 }
 
 fn invalidate_record_all(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     key: &str,
     counts: &CacheSweepCounts,
@@ -10557,7 +10552,7 @@ fn invalidate_record_all(
 /// all this body ever asks of them -- it reads each key once, as a `&str`, to build the
 /// dropped-key set and the named cache keys -- so both callers hand it what they already have.
 fn invalidate_records_all_batched<K: AsRef<str>>(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     shard_id: ShardId,
     keys: &[K],
     counts: &CacheSweepCounts,
@@ -10627,7 +10622,7 @@ fn invalidate_records_all_batched<K: AsRef<str>>(
 /// that wants the frame itself -- a rewrite, a walk, a report -- comes here.
 #[allow(clippy::too_many_arguments)]
 fn read_block_frame_bytes(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10644,7 +10639,7 @@ fn read_block_frame_bytes(
 /// of one slab share one record-key allocation instead of each minting its own.
 #[allow(clippy::too_many_arguments)]
 fn read_block_frame_bytes_keyed(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10675,7 +10670,7 @@ fn read_block_frame_bytes_keyed(
 /// established storage, spill, and log fallbacks and promote the same bytes into the cache.
 #[allow(clippy::too_many_arguments)]
 fn read_block_frame_shared(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10693,7 +10688,7 @@ fn read_block_frame_shared(
 }
 
 fn read_block_frame_shared_after_cache_miss(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10712,7 +10707,7 @@ fn read_block_frame_shared_after_cache_miss(
 /// Shared and batched callers perform their own zero-copy lookup. Passing the key they already
 /// built keeps a cold read from constructing and probing the same key a second time.
 fn read_block_frame_bytes_after_cache_miss(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10804,7 +10799,7 @@ fn read_block_frame_from_storage(
 /// frame reader resolves a WAL record by is `identity.element_name()`, and so is the element selected
 /// out of the bytes, because there is only one place either can come from.
 fn read_block_bytes(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10835,7 +10830,7 @@ fn read_block_bytes(
 /// selection, and on a miss the same storage fallbacks, promotion included.
 #[allow(clippy::too_many_arguments)]
 fn read_block_value_keyed(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10855,7 +10850,7 @@ fn read_block_value_keyed(
 }
 
 fn read_block_bytes_after_cache_miss(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11033,7 +11028,7 @@ pub fn reset_corrupt_container_block_count() {
 /// FIRST block of that object, which is another element's bytes rather than a miss.
 #[allow(clippy::too_many_arguments)]
 fn read_string_length(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11071,7 +11066,7 @@ fn read_string_length(
 }
 
 fn read_block_shared(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11085,7 +11080,7 @@ fn read_block_shared(
 /// [`read_block_shared`] with the block key already built (see [`BlockKeys`]).
 #[allow(clippy::too_many_arguments)]
 fn read_block_shared_keyed(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11116,7 +11111,7 @@ struct SharedBlockRead<'a> {
 /// single-value path. Misses retain the ordinary storage funnel, including log reads, spill
 /// redirects and cache promotion.
 fn read_blocks_shared(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     reads: &[SharedBlockRead<'_>],

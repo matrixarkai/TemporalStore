@@ -30,6 +30,7 @@
 //! key, or a key with no samples, is an empty answer with `refused` empty: nothing to rank.
 
 use super::window_reduce_fan_in::{validate_chosen, validate_keys};
+use crate::engine::EngineCache;
 use super::window_reduce_rank::{CutView, Plan, MAX_WINDOW_SAMPLES};
 use super::cell_set::{check_header, split_value, within, CellHeader, FlatCells};
 use super::object_record::ObjectSlot;
@@ -49,7 +50,7 @@ fn refused(why: impl Into<String>) -> RankedCells {
 
 /// The header of the key's newest sample, or `None` for a key with no sample.
 fn newest_header(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     series: &ObjectSlot,
@@ -63,7 +64,7 @@ fn newest_header(
 /// [`newest_header`] over the newest sample already found, so a caller that holds a copy of the
 /// series entry rather than the series can ask it too.
 fn newest_header_of(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     newest: Option<(u64, &ElementEntry)>,
@@ -100,7 +101,7 @@ fn named_samples<'s>(series: &'s ObjectSlot, spec: &WindowReduceRankSpec, now_ms
 /// Reads and decodes `named` (newest first) under `header`, returning them oldest first.
 #[allow(clippy::too_many_arguments)]
 fn decode_named(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     key: &str,
@@ -145,7 +146,7 @@ fn decode_named(
 /// leave out.
 #[allow(clippy::too_many_arguments)]
 fn decode_newest_rows(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     key: &str,
@@ -198,7 +199,7 @@ fn decode_newest_rows(
 /// fall outside the window (zero for every window but a rows window's edge sample).
 #[allow(clippy::too_many_arguments)]
 fn decode_window(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     key: &str,
@@ -258,7 +259,7 @@ pub(super) fn snapshot(series: &ObjectSlot, spec: &WindowReduceRankSpec, now_ms:
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -288,7 +289,7 @@ pub(super) fn serve(
 /// a caller can run it with no lock on the shard.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_snapshot(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     key: &str,
@@ -365,7 +366,7 @@ pub(super) fn snapshot_many(shard: &ShardState, keys: &[String], spec: &WindowRe
 /// empty) contribute nothing.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_many(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -396,7 +397,7 @@ pub(super) fn serve_many(
 /// block read happens here, so a caller can run it with no lock on the shard.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_many_snapshots(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     keys: &[String],

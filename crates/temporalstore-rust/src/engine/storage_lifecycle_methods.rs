@@ -3,6 +3,7 @@
 
 //! Storage lifecycle / WAL-reclaim / eviction methods for TemporalEngine, split from engine.rs.
 use super::*;
+use crate::engine::EngineCache;
 
 #[cfg(test)]
 thread_local! {
@@ -151,7 +152,7 @@ pub(crate) struct DeleteDropGuardNanos {
     pub collect: std::sync::atomic::AtomicU64,
     /// Preparing deletion groups and applying their logged exact-record removals.
     pub delete: std::sync::atomic::AtomicU64,
-    /// `invalidate_record_all`, once per key. Takes `&MultiLayerCache` and a key and touches
+    /// `invalidate_record_all`, once per key. Takes `&EngineCache` and a key and touches
     /// NOTHING on the shard -- so what it costs is charged to a guard it does not need.
     pub invalidate: std::sync::atomic::AtomicU64,
     /// Bounded deletion WAL batches and mirror hand-off, excluding in-memory apply time.
@@ -4003,7 +4004,7 @@ mod eviction_round_scale {
     ///
     /// And the loop is not where the hold mostly goes:
     /// `where_a_delete_drop_rounds_shard_guard_hold_actually_goes` splits it, and the largest
-    /// single term is `invalidate_record_all`, which takes `&MultiLayerCache` and a key and
+    /// single term is `invalidate_record_all`, which takes `&EngineCache` and a key and
     /// touches no shard state at all.
     #[test]
     fn what_a_delete_drop_round_appends_to_the_wal_under_the_shard_write_guard() {
@@ -4915,7 +4916,7 @@ mod eviction_round_scale {
     ///
     /// `where_a_delete_drop_rounds_shard_guard_hold_actually_goes` put `invalidate_record_all` at
     /// the top of the hold, and the probe above puts it higher still once the cache is warm. The
-    /// obvious move is to defer it: the sweep is handed `&MultiLayerCache` and a key, the compiler
+    /// obvious move is to defer it: the sweep is handed `&EngineCache` and a key, the compiler
     /// says it borrows nothing from `shard` (removing each of its three parameters in turn names
     /// four lines in `engine.rs` and no others), and hoisting the call past `drop(shards)` compiles
     /// unchanged. Priced as a mutant it takes a 4,000-key warm round's hold from 1.67 s to 0.39 s.

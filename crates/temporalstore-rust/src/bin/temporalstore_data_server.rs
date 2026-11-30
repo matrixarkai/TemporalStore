@@ -203,8 +203,8 @@ fn main() {
         disk_cache_tier,
         "deployment profile - cache tier follows the storage backend"
     );
-    // ONE CACHE PER LOADED SHARD: a command locks only its own shard's cache. The budgets are
-    // divided among the loaded shards, each shard's disk tier under `<cache_dir>/shard-<id>`.
+    // ONE CACHE FOR THE SERVER, cut into stripes by record: a command locks only its record's
+    // stripe, and every shard shares one budget. Disk tiers under `<cache_dir>/stripes-<n>/stripe-<i>`.
     let engine = match cache_tiers::engine_cache_options(
         std::path::Path::new(&cache_dir),
         cache_memory_bytes,

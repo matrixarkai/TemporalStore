@@ -2,12 +2,12 @@
 // Copyright 2026 MatrixArkAI
 
 use std::sync::Arc;
+use crate::engine::EngineCache;
 
 use serde::{Deserialize, Serialize};
 
 use crate::block_store::{BlockStore, ElementEntry};
 use crate::types::ShardId;
-use matrixcache::MultiLayerCache;
 
 use super::hashing::BlockIdentity;
 use super::{read_block_bytes, read_block_shared};
@@ -364,7 +364,7 @@ fn released_element_name_block_addresses(
 /// are handed back as they are, not copied into a `Vec`. Same address lookup, same identity, same
 /// miss fallbacks.
 pub(super) fn read_bucket_index_value_shared(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -390,7 +390,7 @@ pub(super) fn read_bucket_index_value_shared(
 }
 
 pub(super) fn read_bucket_index_string_length(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
@@ -405,7 +405,7 @@ pub(super) fn read_bucket_index_string_length(
 }
 
 pub(super) fn read_bucket_index_value(
-    cache: &MultiLayerCache,
+    cache: &EngineCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,

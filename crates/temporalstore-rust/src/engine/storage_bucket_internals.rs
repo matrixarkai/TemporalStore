@@ -3,6 +3,7 @@
 
 //! Storage snapshot/sample reporting + bucket-index maintenance internals, split from engine.rs.
 use crate::engine::timestamped_series::TimestampedSeries as _;
+use crate::engine::EngineCache;
 use super::*;
 
 #[path = "affected_bucket_survivors.rs"]
@@ -8981,7 +8982,7 @@ where
 pub(super) fn reconcile_secondary_views_from_bucket_index(
     block_store: &BlockStore,
     shard: &mut ShardState,
-    warm: Option<(&MultiLayerCache, ShardId)>,
+    warm: Option<(&EngineCache, ShardId)>,
 ) {
     if shard.bucket_index.bucket_map.is_empty() {
         return;

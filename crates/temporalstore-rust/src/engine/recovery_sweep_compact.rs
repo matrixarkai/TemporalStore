@@ -3,6 +3,7 @@
 
 //! Index install/recovery + expiry sweep + block compaction methods for TemporalEngine, split from engine.rs.
 use crate::engine::timestamped_series::TimestampedSeries as _;
+use crate::engine::EngineCache;
 use super::*;
 
 fn visit_compaction_objects<V>(
@@ -167,7 +168,7 @@ pub(crate) struct ExpiryGuardNanos {
     /// Preparing deletion groups and applying their logged exact-record removals.
     pub delete: std::sync::atomic::AtomicU64,
     /// The record-cache pass. ONE `invalidate_records_all_batched` per round; it is handed
-    /// `&MultiLayerCache` and a key slice and touches NOTHING on the shard.
+    /// `&EngineCache` and a key slice and touches NOTHING on the shard.
     pub invalidate: std::sync::atomic::AtomicU64,
     /// Bounded deletion WAL batches and the mirror hand-off, excluding in-memory apply time.
     pub wal_append: std::sync::atomic::AtomicU64,
