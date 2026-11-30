@@ -417,6 +417,7 @@ fn deleting_or_expiring_an_event_series_removes_its_persisted_timeline() {
 fn deletion_round_replays(expire: bool) {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "indexes");
+    engine.write_expiry_index_delta_for_test();
     engine.load_shard(1);
     assert!(
         engine
