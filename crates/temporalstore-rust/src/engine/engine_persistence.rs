@@ -237,30 +237,25 @@ impl TemporalEngine {
         self.index_dir.join(format!("shard-{shard_id}.index.json"))
     }
 
-    /// THE DUMP'S DURABILITY BARRIER ON THE SERVED INDEX: the base image as it stands is made durable
-    /// (file, then directory), and the replay anchor and resident-block floor of exactly those bytes
-    /// are returned. `None` when the shard has no base image.
+    /// THE DUMP'S DURABILITY BARRIER ON THE SERVED INDEX: the image the dump captured -- after its
+    /// moves, so it names the moved values' block addresses -- becomes the base image, durably (file,
+    /// rename, directory). Returns the replay anchor and resident-block floor of exactly those bytes.
     ///
-    /// The per-command rewrite of this file defers its fsync under the single-barrier default, so
-    /// between dumps the file on disk can be newer than what survives a crash. A dump records its
-    /// frontier only from bytes this barrier made durable. Taken as a publication, so no base
-    /// writer replaces the file between the read and the sync.
-    pub(super) fn sync_base_image_durable(&self, shard_id: ShardId) -> std::io::Result<Option<(u64, Option<u64>)>> {
-        use std::io::Read;
+    /// Not the file as it stands: the movers change only the in-memory served index, and the
+    /// per-command rewrite of this file defers its fsync under the single-barrier default, so the file
+    /// can name log addresses the dump just retired or be newer than what survives a crash. A dump
+    /// records its frontier only from bytes this barrier made durable. Taken as a publication, so no
+    /// base writer interleaves; a later per-command rewrite replaces it as before.
+    pub(super) fn persist_dump_image_durable(
+        &self,
+        shard_id: ShardId,
+        image: &[u8],
+    ) -> std::io::Result<(u64, Option<u64>)> {
         let path = self.index_path(shard_id);
         self.checkpoint_publications.publish_current(shard_id, || {
-            let mut file = match fs::File::open(&path) {
-                Ok(file) => file,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            file.sync_all()?;
-            if let Some(parent) = path.parent() {
-                fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(Some(base_checkpoint_anchor::recovery_bounds_of_bytes(&bytes)))
+            fs::create_dir_all(&self.index_dir)?;
+            atomic_write_bytes_synced(&path, image, true)?;
+            Ok(base_checkpoint_anchor::recovery_bounds_of_bytes(image))
         })
     }
 
