@@ -364,7 +364,7 @@ impl TemporalEngine {
             + compaction_debt_score;
         let mut pressure_signals = StorageManagerPressureSignals {
             live_block_summaries_measured,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             undumped_wal_records: plan.undumped_wal_records,
             wal_bytes: log_pressure.wal_bytes,
             index_log_bytes: log_pressure.index_log_bytes,
@@ -477,7 +477,7 @@ impl TemporalEngine {
             after_bytes: bucket_physical_bytes,
             live_bytes: reclaim_live_bytes,
             stale_bytes: reclaim_stale_bytes,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             undumped_wal_records: plan.undumped_wal_records,
             metrics_bucket_count: bucket_count,
             metrics_block_ref_count: bucket_block_ref_count,
@@ -891,7 +891,7 @@ impl TemporalEngine {
             before_bytes: bucket_logical_bytes,
             after_bytes: bucket_logical_bytes,
             live_bytes: bucket_logical_bytes,
-            dirty_bucket_count: plan.dirty_buckets.len(),
+            dirty_bucket_count: plan.dirty_bucket_count,
             undumped_wal_records: plan.undumped_wal_records,
             dumped_bucket_count: lifecycle_report
                 .as_ref()

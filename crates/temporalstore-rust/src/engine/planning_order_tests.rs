@@ -212,7 +212,7 @@ fn runtime_pressure_snapshot_collects_dirty_claims_once() {
         1, &crate::data_node::StorageManagerOptions::default(),
     );
     assert!(pressure.dirty_bucket_count > 0);
-    assert_eq!(pressure.dirty_bucket_count, plan.dirty_buckets.len());
+    assert_eq!(pressure.dirty_bucket_count, plan.dirty_bucket_count);
     assert_eq!(pressure.wal_bytes, expected_bytes);
     assert_eq!(storage_reporting::DIRTY_CLAIM_BUILDS_FOR_TEST.with(|count| count.get()), 1);
     engine.undumped_wal_bytes_above_oldest_dirty(1);
