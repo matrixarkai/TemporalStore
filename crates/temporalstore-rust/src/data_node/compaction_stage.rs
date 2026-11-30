@@ -199,16 +199,20 @@ impl DataNodeRuntime {
             &mut budget,
             &context,
         );
-        if step.progress != StageProgress::Idle {
+        {
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-            stats.storage_manager_compact_runs += 1;
-            if step.progress == StageProgress::Done {
-                stats.compaction_runs += 1;
+            if step.progress != StageProgress::Idle {
+                stats.storage_manager_compact_runs += 1;
+                if step.progress == StageProgress::Done {
+                    stats.compaction_runs += 1;
+                }
             }
             // THE SCRAPE'S PER-STAGE TIMING IS FED FROM A ROUND'S SPANS, AND A TICK STEP RETURNS
             // NONE. Without this a tick-mode server ran compaction and exported no series for it,
-            // so its busy time and longest step were invisible. One entry per executed step: the
-            // maximum is the longest step, the total is the busy time.
+            // so its busy time and longest step were invisible. One entry per step, an IDLE one
+            // included: a step that only asks the gate is still time the slot spent, and counting
+            // it is what makes the series comparable with a compactor timed on every tick. The run
+            // counters above still count only steps that did work.
             let step_us = started.elapsed().as_micros() as u64;
             let timing = stats
                 .storage_manager_stage_timing

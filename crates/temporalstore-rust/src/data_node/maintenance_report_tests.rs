@@ -456,6 +456,38 @@ fn a_tick_compaction_step_is_timed_under_the_compaction_stage_name() {
     assert!(timing.total_us > 0 && timing.max_us == timing.total_us, "{timing:?}");
 }
 
+/// AN IDLE COMPACTION STEP IS TIMED TOO, AND COUNTS NO RUN. A step that only asks the gate and finds
+/// nothing to do is still time the compaction slot spent, so it is a round of the stage's series,
+/// which is what makes the series comparable with a compactor timed on every tick. The run counters
+/// still count only steps that did work.
+#[test]
+fn an_idle_compaction_step_is_timed_and_counts_no_run() {
+    use super::round_budget::ShardRoundState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path());
+    // Nothing sealed and nothing overwritten: the gate stays closed and the step is idle.
+    let options = StorageManagerOptions { enable_block_compaction: true, ..options() };
+    let period = std::time::Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let report = runtime.run_compaction_step(1, &options, &mut state, period);
+    assert!(report.status.ok, "{:?}", report.status);
+    assert!(
+        report.skipped_stages.iter().any(|stage| stage == "compact_pages_idle"),
+        "CONTROL: the step was not idle, so this says nothing about idle timing: {report:?}"
+    );
+    let timing = runtime
+        .stats()
+        .storage_manager_stage_timing
+        .get("compact_pages")
+        .cloned()
+        .expect("an idle compaction step must still be timed under the stage name");
+    assert_eq!(timing.rounds_executed, 1, "{timing:?}");
+    let stats = runtime.stats();
+    assert_eq!(stats.storage_manager_compact_runs, 0, "an idle step counted a compaction run");
+    assert_eq!(stats.compaction_runs, 0, "an idle step counted a finished pass");
+}
+
 #[test]
 fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_details() {
     for detailed in [false, true] {
