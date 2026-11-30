@@ -748,3 +748,6 @@ mod a_dump_selection_lists_no_shard;
 mod a_round_plan_does_not_list_the_shard_to_report_it;
 #[path = "tests/a_relocation_dump_refreshes_a_slice_per_round.rs"]
 mod a_relocation_dump_refreshes_a_slice_per_round;
+
+#[path = "tests/what_a_point_read_costs_without_a_kept_answer.rs"]
+mod what_a_point_read_costs_without_a_kept_answer;
