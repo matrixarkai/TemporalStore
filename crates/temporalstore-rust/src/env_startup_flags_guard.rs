@@ -41,8 +41,9 @@ fn no_production_code_sets_a_flag_read_once_per_process() {
     let mut found = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
-        // Code only: a test module inside a production file is cut at its `#[cfg(test)]` marker.
-        let code = text.split("#[cfg(test)]\nmod ").next().unwrap_or(&text);
+        // THE WHOLE FILE: cutting at the first test module left most files unread, since many
+        // declare theirs near the top, and a production set_var below one went unseen.
+        let code = &text;
         for flag in CACHED {
             for pattern in [format!("set_var(\"{flag}\""), format!("set_var( \"{flag}\"")] {
                 if code.contains(&pattern) {
