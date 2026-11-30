@@ -656,13 +656,13 @@ impl AppendAccounting {
     }
 }
 
-/// One shard's page space: every slab the shard owns, and the ones among them it is writing.
+/// One shard's slab space: every slab the shard owns, and the ones among them it is writing.
 ///
 /// Live bytes are not here. They are kept per slab, store-wide; a shard's share is its `slabs`
 /// joined with those per-slab counts.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ShardPageSpace {
+pub(crate) struct ShardSlabSpace {
     pub(crate) slabs: Vec<u64>,
     pub(crate) writing: Vec<u64>,
 }
@@ -675,8 +675,8 @@ impl BlockStore {
         self.catalog().slabs.owned_slab_ids(shard_id)
     }
 
-    /// `shard_id`'s page space: its owned slabs and its writing slabs.
-    pub(crate) fn shard_page_space(&self, shard_id: u64) -> ShardPageSpace {
+    /// `shard_id`'s slab space: its owned slabs and its writing slabs.
+    pub(crate) fn shard_slab_space(&self, shard_id: u64) -> ShardSlabSpace {
         let inner = self.catalog();
         let slabs = inner.slabs.owned_slab_ids(shard_id);
         let writing = slabs
@@ -689,7 +689,7 @@ impl BlockStore {
                     .is_some_and(|slab| slab.state == BlockStoreSlabState::Active)
             })
             .collect();
-        ShardPageSpace { slabs, writing }
+        ShardSlabSpace { slabs, writing }
     }
 
     /// Every shard's owned slabs.
@@ -1125,7 +1125,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod shard_page_space_tests {
+mod shard_slab_space_tests {
     use super::*;
 
     /// Every slab each shard wrote into, read from the addresses it was handed back.
@@ -1196,7 +1196,7 @@ mod shard_page_space_tests {
             for id in owned {
                 assert!(seen.insert(*id), "slab {id} is filed under two shards");
             }
-            let space = store.shard_page_space(*shard);
+            let space = store.shard_slab_space(*shard);
             assert_eq!(space.slabs, owned.iter().copied().collect::<Vec<_>>());
             assert_eq!(space.writing.len(), 1, "shard {shard} writes one slab at a time: {space:?}");
             assert_eq!(space.writing[0], entries[shard].last().unwrap().block_slab_id());
