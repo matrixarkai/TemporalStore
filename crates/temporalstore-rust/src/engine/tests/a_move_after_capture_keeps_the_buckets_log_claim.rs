@@ -61,16 +61,7 @@ fn claim_after_clear(move_after_capture: bool) -> (bool, u64) {
 }
 
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
+    crate::test_fs::copy_tree_preserving_links(from, to);
 }
 
 fn restore_tree(snapshot: &std::path::Path, live: &std::path::Path) {

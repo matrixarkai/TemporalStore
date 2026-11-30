@@ -20960,16 +20960,7 @@ fn restore_round_trip_counts(
 }
 
 fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) {
-    std::fs::create_dir_all(to).expect("create copy target");
-    for entry in std::fs::read_dir(from).expect("read copy source") {
-        let entry = entry.expect("copy source entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir_recursive(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("copy file");
-        }
-    }
+    crate::test_fs::copy_tree_preserving_links(from, to);
 }
 
 /// The production restore: install the manifest, then load. Load reads the installed index,

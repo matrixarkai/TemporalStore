@@ -344,16 +344,7 @@ fn drive_and_drop(dir: &std::path::Path, steps: usize) -> (Vec<BTreeMap<u64, i64
 /// Copy `from` to `to`, then cut the last `cut` bytes of the written log in `to`.
 fn copy_dir_cut_log(from: &std::path::Path, to: &std::path::Path, cut: usize) {
     fn copy(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).unwrap();
-            }
-        }
+        crate::test_fs::copy_tree_preserving_links(from, to);
     }
     copy(from, to);
     let path = to.join("indexes").join("wals").join("shard-1.wal.bin");

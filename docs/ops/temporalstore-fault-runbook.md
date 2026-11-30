@@ -143,3 +143,18 @@ Recovery checks:
 - Local scale reports `replication_healthy: true` and `max_replica_lag: 0`.
 - Distributed Raft reports successful follower reads, leader transfer,
   membership scale up/down, snapshot bootstrap, and apply health.
+
+## Copying a data directory (backup, restore, moving a node)
+
+Copy the data directory with its hard links intact. Each block slab is filed under two names that
+are one file: `blocks/block_segment_<id>.seg` and its identity link under
+`blocks/.block_segment_identity/`. On open the store checks that both names are the same file and
+refuses a slab whose names have become two separate files, reporting
+`physical alias does not match its committed incarnation` for every read of that slab.
+
+- Safe: `cp -a`, `rsync -aH`, `tar` (which records hard links), or a filesystem or volume snapshot.
+- Unsafe: `cp -r`, `rsync -a` without `-H`, or any tool that copies files one by one without
+  preserving links. The copy looks complete but its slabs will not open.
+
+Stop the node, or take a crash-consistent snapshot, before copying; a copy of a running node's files
+is only as consistent as a crash at an arbitrary instant.

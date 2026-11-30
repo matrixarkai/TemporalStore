@@ -787,38 +787,10 @@ fn a_finish_carried_by_several_record_batches_writes_no_image_and_frees_the_old_
     assert_receipt_field(&receipt, "status", "ok");
 }
 
-/// Copy a data directory as a crash would leave it, HARD LINKS INCLUDED. A slab is filed under two
-/// names that must be one file (its alias and its committed identity), and the block store refuses
-/// a slab whose two names are separate files. Copying each name on its own would make every
-/// reopened slab unreadable for a reason no crash produces.
+/// Copy a data directory as a crash would leave it, hard links included (see
+/// `crate::test_fs::copy_tree_preserving_links`).
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
-    let mut copied = BTreeMap::new();
-    copy_tree_linked(from, to, &mut copied);
-}
-
-fn copy_tree_linked(
-    from: &std::path::Path,
-    to: &std::path::Path,
-    copied: &mut BTreeMap<(u64, u64), std::path::PathBuf>,
-) {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap().flatten() {
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_tree_linked(&entry.path(), &target, copied);
-            continue;
-        }
-        let metadata = std::fs::metadata(entry.path()).unwrap();
-        let file = (metadata.dev(), metadata.ino());
-        match copied.get(&file) {
-            Some(first) if metadata.nlink() > 1 => std::fs::hard_link(first, &target).unwrap(),
-            _ => {
-                std::fs::copy(entry.path(), &target).unwrap();
-                copied.insert(file, target);
-            }
-        }
-    }
+    crate::test_fs::copy_tree_preserving_links(from, to);
 }
 
 /// A CRASH IN THE MIDDLE OF A RECORD-ONLY FINISH. The files are copied as they stand at the crash
@@ -888,7 +860,17 @@ fn finish_crash_case(before_pin_release: bool) {
     // reclaim must keep them. After, reclaim MAY delete them (whether it does in these cycles is not
     // this test's subject); either way every key must read back after the second restart below.
     let gone = reclaim_until_gone(&recovered, &drain, 64);
-    if !before_pin_release {
+    if before_pin_release {
+        // BOUNDED: once the next image is published, nothing durable names the drained slabs, so
+        // reclaim must delete them. A slab that is never reclaimed is a leak.
+        if !gone {
+            recovered.flush_shard_index(1);
+            recovered.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0)
+                .expect("the dump after the crash ran");
+            assert!(reclaim_until_gone(&recovered, &drain, 64),
+                "the drained slabs outlived the next published image: a reclaim leak");
+        }
+    } else {
         assert!(!gone, "block reclaim deleted slabs that the last batch's keys still live on");
     }
     drop(recovered);
