@@ -1409,8 +1409,8 @@ where
         &self,
         entry: SharedStoreWalEntry,
     ) -> Result<Option<AppendBlobReceipt>, SharedStoreReplicationError> {
-        let command_metadata = wal_command_metadata(entry.command.as_ref())?;
-        let frame = encode_wal_proto_frame(&entry, self.wal_frame_format)?;
+        let (frame, command_metadata) =
+            encode_wal_proto_frame_with_metadata(&entry, self.wal_frame_format)?;
         let segment = self.segment_for_append(entry.shard_id, entry.wal_index, frame.len() as u64)?;
         let key = self.wal_segment_log_key(entry.shard_id, segment.first_index);
         let index_key = self.wal_segment_index_key(entry.shard_id, segment.first_index);
@@ -5464,6 +5464,14 @@ fn encode_wal_proto_frame(
     entry: &SharedStoreWalEntry,
     frame_format: u32,
 ) -> Result<Vec<u8>, SharedStoreReplicationError> {
+    let (frame, _) = encode_wal_proto_frame_with_metadata(entry, frame_format)?;
+    Ok(frame)
+}
+
+fn encode_wal_proto_frame_with_metadata(
+    entry: &SharedStoreWalEntry,
+    frame_format: u32,
+) -> Result<(Vec<u8>, WalCommandMetadata), SharedStoreReplicationError> {
     let (command_payload, command_encoding) = match entry.command.as_ref() {
         // No operation to carry: the entry states results instead.
         None => (Vec::new(), WAL_COMMAND_ENCODING_NO_COMMAND),
@@ -5520,6 +5528,10 @@ fn encode_wal_proto_frame(
     } else {
         command_payload.len() as u64
     };
+    let metadata = WalCommandMetadata {
+        byte_size: command_payload.len() as u64,
+        encoding: command_encoding,
+    };
     let frame = SharedStoreWalFrameProto {
         shard_id: entry.shard_id,
         wal_index: entry.wal_index,
@@ -5550,7 +5562,61 @@ fn encode_wal_proto_frame(
     let mut out = Vec::with_capacity(4 + encoded.len());
     out.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
     out.append(&mut encoded);
-    Ok(out)
+    Ok((out, metadata))
+}
+
+#[cfg(test)]
+mod wal_frame_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn payload_sizes_and_index_metadata_match_in_every_frame_format() {
+        for width in [0, 1, 127, 128, 16383, 16384, 65536] {
+            let entry = SharedStoreWalEntry {
+                shard_id: 1,
+                wal_index: 1,
+                command: Some(Command::StringSet {
+                    key: "key-\u{03bb}".into(),
+                    value: vec![255; width],
+                }),
+                staged_blocks: Vec::new(),
+                outcomes: Vec::new(),
+            };
+            let expected = wal_command_metadata(entry.command.as_ref()).unwrap();
+            for format in [WAL_FRAME_FORMAT_HEX_DIGEST, WAL_FRAME_FORMAT_RAW_DIGEST,
+                WAL_FRAME_FORMAT_CRC32C, WAL_FRAME_FORMAT_NO_SIZE] {
+                let (frame, metadata) = encode_wal_proto_frame_with_metadata(&entry, format).unwrap();
+                assert_eq!(metadata.byte_size, expected.byte_size);
+                assert_eq!(metadata.encoding, expected.encoding);
+                let decoded = SharedStoreWalFrameProto::decode(&frame[4..]).unwrap();
+                assert_eq!(decoded.command_payload.len() as u64, metadata.byte_size);
+                assert_eq!(decoded.command_encoding, metadata.encoding);
+                assert_eq!(decode_wal_proto_frame_exact(&frame, "test").unwrap(), entry);
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_only_frame_metadata_is_empty() {
+        let entry = SharedStoreWalEntry {
+            shard_id: 1, wal_index: 1, command: None,
+            staged_blocks: Vec::new(), outcomes: Vec::new(),
+        };
+        let (_, metadata) = encode_wal_proto_frame_with_metadata(&entry, WAL_FRAME_FORMAT_DEFAULT).unwrap();
+        assert_eq!(metadata.byte_size, 0);
+        assert_eq!(metadata.encoding, WAL_COMMAND_ENCODING_NO_COMMAND);
+    }
+
+    #[test]
+    fn an_unmapped_command_is_refused_by_the_combined_encoder() {
+        let entry = SharedStoreWalEntry {
+            shard_id: 1, wal_index: 1, command: Some(Command::LeaderEstablish),
+            staged_blocks: Vec::new(), outcomes: Vec::new(),
+        };
+        let error = encode_wal_proto_frame_with_metadata(&entry, WAL_FRAME_FORMAT_DEFAULT)
+            .err().expect("an unmapped command must be refused").to_string();
+        assert!(error.contains("LeaderEstablish") && error.contains("no protobuf encoding"));
+    }
 }
 
 /// One sidecar frame: WHERE in the log an entry is, so a reader can range-read it without
@@ -17668,9 +17734,10 @@ fn no_json_encode_arm_is_left_in_the_wal_command_encoders() {
         "fn wal_command_payload(",
         "fn wal_command_metadata(",
         "fn encode_wal_proto_frame(",
+        "fn encode_wal_proto_frame_with_metadata(",
         "fn encode_wal_batch_container(",
     ];
-    assert_eq!(encoders.len(), 4);
+    assert_eq!(encoders.len(), 5);
     for declaration in encoders {
         let code = body(source, declaration);
         assert!(

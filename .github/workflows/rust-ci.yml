@@ -1820,6 +1820,28 @@ jobs:
           path: /tmp/shared-slab-read-capture/tests.log
           if-no-files-found: error
 
+      - name: cargo test (WAL frame metadata, three tests, hard gate)
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/wal-frame-metadata
+          log=/tmp/wal-frame-metadata/tests.log
+          cargo test --locked --release -p temporalstore-rust --lib shared_store::wal_frame_metadata_tests:: \
+            -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 3 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test shared_store::wal_frame_metadata_tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 3 ]
+          [ "$(grep -Ec '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+
+      - name: Archive WAL frame metadata execution
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-frame-metadata
+          path: /tmp/wal-frame-metadata/tests.log
+          if-no-files-found: error
+
       - name: cargo test (lib + integration, single-threaded, release)
         timeout-minutes: 45
         # Reports every failure but does not block the merge: about a hundred tests in unrelated
