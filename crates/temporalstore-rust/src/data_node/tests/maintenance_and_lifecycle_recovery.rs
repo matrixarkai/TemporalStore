@@ -4431,13 +4431,11 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     //
     //   bytes_before=893504 threshold=1048576 usage=0bp trigger=5000bp
     //
-    // which is 55.84 B per index-log record, so the byte trigger alone needs 18,779 records. This
-    // asks for 24,000, about 1.34 MB, a 28% margin over the trigger. 16,000 was enough while the
-    // trigger stood at 768 KiB; when it moved to 1 MiB the fixture fell 155 KB short and the stage
-    // CORRECTLY declined, which is what red looked like: `16000 before, 16000 after`.
-    //
-    // The margin is not decoration. A fixture sized to just clear a trigger turns any later
-    // change in record width into a mystery failure in a test whose subject is not record width.
+    // which was 55.84 B per index-log record. A fixed count sized from that went red twice for
+    // reasons that had nothing to do with this test's subject: `16000 before, 16000 after` when
+    // the trigger moved to 1 MiB, and a fixed count stays one record-width change from the same. So
+    // the fixture now measures the log instead of counting records (see `runtime_with_records`),
+    // and asserts the precondition before the rounds.
     fn index_log_records(engine: &TemporalEngine, shard_id: crate::types::ShardId) -> usize {
         engine
             .index_log_store()
@@ -4446,18 +4444,47 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             .unwrap_or(0)
     }
 
-    fn runtime_with_records(records: usize) -> (DataNodeRuntime, usize) {
-        let engine = TemporalEngine::default();
-        engine.load_shard(1);
-        for index in 0..records {
-            engine.execute(ExecuteRequest {
+    // THE FIXTURE SIZES ITSELF. It used to write a fixed 24,000 records, sized from a measured
+    // record width, so a narrower on-disk record would leave the log under the 1 MiB floor, the
+    // stage would correctly do nothing, and the test would read `N before, N after` with nothing
+    // to say why. Now it writes until the log is a quarter past the floor the dump is forced at,
+    // max(1 MiB, last image), and the CONTROL writes exactly as many records.
+    const WRITE_CHUNK: usize = 1_000;
+    const MAX_RECORDS: usize = 400_000;
+    fn write_records(engine: &TemporalEngine, from: usize, to: usize) {
+        for index in from..to {
+            let response = engine.execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("index-gc-{index:06}"),
                     value: vec![b'v'; 64],
                 },
             });
+            assert!(response.status.ok, "write {index}: {:?}", response.status);
         }
+    }
+
+    /// Write records until the index log is past `target` bytes (or exactly `records` when given),
+    /// and return the runtime, the record count in the log, and how many records were written.
+    fn runtime_with_records(sizing: Result<u64, usize>) -> (DataNodeRuntime, usize, usize) {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let written = match sizing {
+            Ok(target) => {
+                let mut written = 0;
+                while engine.index_log_store().log_len_bytes(1) < target {
+                    assert!(written < MAX_RECORDS,
+                        "PRECONDITION: {MAX_RECORDS} records did not grow the index log past {target} bytes");
+                    write_records(&engine, written, written + WRITE_CHUNK);
+                    written += WRITE_CHUNK;
+                }
+                written
+            }
+            Err(records) => {
+                write_records(&engine, 0, records);
+                records
+            }
+        };
         let before = index_log_records(&engine, 1);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
             engine,
@@ -4467,13 +4494,25 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
                 max_background_queue_depth: 2,
             },
         );
-        (runtime, before)
+        (runtime, before, written)
     }
 
-    const RECORDS: usize = 24_000;
-
-    let (runtime, before) = runtime_with_records(RECORDS);
+    // The forced dump fires at max(floor, last image); a fresh shard has no image, so the floor.
+    let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+    assert!(floor > 0, "the shipped byte floor is what this test exercises");
+    let target = floor + floor / 4;
+    let (runtime, before, written) = runtime_with_records(Ok(target));
     assert!(before > 0, "the fixture must write index-log records, got {before}");
+    {
+        let engine = runtime.engine();
+        let dump_at = floor.max(engine.latest_bucket_dump_image_bytes(1));
+        let log_bytes = engine.index_log_store().log_len_bytes(1);
+        assert!(
+            log_bytes > dump_at,
+            "PRECONDITION: the index log ({log_bytes} bytes, {written} records) must be above \
+             max(1 MiB floor, last image) = {dump_at} before the rounds, or the stage has nothing to do"
+        );
+    }
     for _ in 0..3 {
         runtime.run_storage_manager_once(1, StorageManagerOptions::default());
     }
@@ -4487,7 +4526,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // CONTROL: the same rounds with the stage switched off must reclaim NOTHING. Without it,
     // "the log shrank" could be the dump, the prune or the roll-forward, and the assertion above
     // would pass while proving nothing about index GC.
-    let (control, control_before) = runtime_with_records(RECORDS);
+    let (control, control_before, _) = runtime_with_records(Err(written));
     for _ in 0..3 {
         control.run_storage_manager_once(
             1,
