@@ -18,6 +18,10 @@
 //!   4. NO WALK: with the table complete, the gate is ready without a publish, and the refresh
 //!      the maintenance paths call does not fall back.
 //!
+//!   5. THE MAINTENANCE STAGES: an expire round, a drained compaction (the periodic loop's
+//!      mover) and block-reclaim rounds that quarantine and then purge the drained slabs. Each
+//!      must move the table, and the table must equal the walk after each.
+//!
 //! A count below zero stops the process (`slab_live_stats::below_zero`), so every stage here
 //! also proves no path reaches that assert from a correct tally.
 //!
@@ -197,4 +201,78 @@ fn the_gate_reads_the_kept_table_with_no_publish_and_no_fallback() {
         .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
     assert!(gate.ready, "the gate did not see the kept table: {gate:?}");
     assert!(engine.refresh_block_slab_live_bytes(), "the refresh fell back to the all-shard walk");
+}
+
+fn maintenance_cycle(engine: &TemporalEngine, expire: bool, block_reclaim: bool) {
+    let report = engine.run_storage_manager_cycle(crate::engine::reports::StorageManagerCycleRequest {
+        shard_id: 1,
+        enable_prepare: false,
+        enable_wal_reclaim: false,
+        enable_evict: false,
+        enable_expire: expire,
+        enable_block_reclaim: block_reclaim,
+        enable_block_compaction: false,
+        enable_index_gc: false,
+        min_undumped_wal_records: u64::MAX,
+        min_undumped_wal_bytes: u64::MAX,
+        max_dump_buckets_per_round: 0,
+        block_gc_delayed_destroy_grace_ms: 0,
+        ..crate::engine::reports::StorageManagerCycleRequest::default()
+    });
+    assert!(report.errors.is_empty(), "the cycle failed: {:?}", report.errors);
+}
+
+#[test]
+fn the_kept_table_equals_the_walk_through_expire_drained_compaction_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = populated(dir.path());
+    agree(&engine, "populated");
+
+    // EXPIRE, through the cycle's expire stage. Every container key of generation 2 gets a 1 ms
+    // TTL; the stage, not a read, has to take their blocks out.
+    for i in 0..KEYS {
+        for key in [format!("st-{i}"), format!("z-{i}"), format!("h-{i}")] {
+            must(&engine, Command::CommonExpire { key, ttl_ms: 1 });
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let before_expire = kept(&engine);
+    maintenance_cycle(&engine, true, false);
+    assert_ne!(kept(&engine), before_expire, "the expire stage moved no live block, so it proves nothing");
+    agree(&engine, "after the expire stage");
+
+    // DRAINED COMPACTION: the mover the periodic loop runs, over every sealed slab.
+    engine.block_store().roll_slab().unwrap();
+    let current = engine.block_store().current_block_slab_id();
+    let drain: std::collections::BTreeSet<u64> = engine
+        .block_store()
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| *slab != current)
+        .collect();
+    let live_on_drain = kept(&engine).keys().filter(|slab| drain.contains(slab)).count();
+    assert!(live_on_drain > 0, "no live block on a drain slab, so the drain proves nothing");
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).expect("the drained pass");
+    agree(&engine, "after a drained compaction");
+    let left: Vec<u64> = kept(&engine).keys().copied().filter(|slab| drain.contains(slab)).collect();
+    assert!(left.is_empty(), "the drained pass left live blocks on {left:?}");
+
+    // BLOCK RECLAIM: rounds quarantine the drained slabs, then purge them once aged.
+    let mut gone = false;
+    for round in 0..64 {
+        maintenance_cycle(&engine, false, true);
+        agree(&engine, &format!("after block-reclaim round {round}"));
+        let _ = engine
+            .block_store()
+            .backdate_delayed_destroy_stamps_for_test(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS * 4);
+        let present = engine.block_store().slab_ids().unwrap();
+        let quarantined = engine.block_store().delayed_destroy_slab_ids().unwrap();
+        if drain.iter().all(|slab| !present.contains(slab) && !quarantined.contains(slab)) {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "block reclaim never purged the drained slabs, so the purge stage proves nothing");
+    agree(&engine, "after the purge");
 }
