@@ -2920,7 +2920,7 @@ fn record_pressure_phases(
             .storage_manager_slab_listing_reads += 1;
         let engine = &self.inner.engine;
         let store = engine.block_store();
-        let grace_ms = options.block_gc_delayed_destroy_grace_ms;
+        let grace_ms = crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis() as u64)
