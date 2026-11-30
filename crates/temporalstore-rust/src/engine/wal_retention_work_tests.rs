@@ -100,13 +100,13 @@ fn retirement_proposals_keep_live_non_series_and_foreign_log_frames() {
             crate::engine::stable_block_object_id(1, entry.kind.as_str(), &entry.object_key),
             crate::engine::live_block_key(&entry.address),
         );
-        let location = Arc::new((engine.wal_store.clone(), 1, i as u64 + 1, 64, None));
+        let location = Arc::new((engine.wal_store.clone(), 1, i as u64 + 1, 64, None, 0));
         install(&engine.block_store, 1, key, location.clone());
         registered.push((key, location));
     }
     for (object, store) in [(123, engine.wal_store.clone()), (456, foreign)] {
         let key = (object, (3, 1024, 64));
-        let location = Arc::new((store, 1, 999, 64, None));
+        let location = Arc::new((store, 1, 999, 64, None, 0));
         install(&engine.block_store, 1, key, location.clone());
         registered.push((key, location));
     }
@@ -136,7 +136,7 @@ fn stale_retirement_cannot_remove_a_replacement_location() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine(dir.path());
     let key = (123, (3, 1024, 64));
-    let old = Arc::new((engine.wal_store.clone(), 1, 1, 64, None));
+    let old = Arc::new((engine.wal_store.clone(), 1, 1, 64, None, 0));
     install(&engine.block_store, 1, key, old);
     let proposals = retirements(
         &engine.block_store,
@@ -146,7 +146,7 @@ fn stale_retirement_cannot_remove_a_replacement_location() {
         false,
     );
     assert_eq!(proposals.len(), 1);
-    let replacement = Arc::new((engine.wal_store.clone(), 1, 2, 64, None));
+    let replacement = Arc::new((engine.wal_store.clone(), 1, 2, 64, None, 0));
     install(&engine.block_store, 1, key, replacement.clone());
     retire(&engine.block_store, 1, &proposals[0]);
     assert!(Arc::ptr_eq(

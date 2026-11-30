@@ -8,8 +8,8 @@ use std::hash::BuildHasher;
 fn registration_hashing_keeps_full_field_identity_and_replacements() {
     let dir = tempfile::tempdir().unwrap();
     let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
-    let first = Arc::new((wal.clone(), 1, 1, 1, Some(0)));
-    let next = Arc::new((wal, 2, 2, 1, Some(1)));
+    let first = Arc::new((wal.clone(), 1, 1, 1, Some(0), 0));
+    let next = Arc::new((wal, 2, 2, 1, Some(1), 0));
     let long = format!("{}-\u{96ea}", "feature-name-".repeat(256));
     let names = [None, Some(""), Some("field"), Some(long.as_str())];
     let mut map = ShardRegistrations::default();
@@ -61,7 +61,7 @@ fn replace_and_read<S: BuildHasher>(
 fn record_registration_hashing_cost() {
     let dir = tempfile::tempdir().unwrap();
     let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
-    let location = Arc::new((wal, 1, 1, 1, Some(0)));
+    let location = Arc::new((wal, 1, 1, 1, Some(0), 0));
     for field_bytes in [12, 256] {
         let fields: Vec<Arc<str>> = (0..20)
             .map(|field| Arc::from(format!("field-{field:02}-{}", "x".repeat(field_bytes - 9))))

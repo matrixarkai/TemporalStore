@@ -122,9 +122,9 @@ fn holding_one_shard_retention_does_not_hold_a_peer_lease_or_registration() {
     let worker = std::thread::spawn(move || {
         let mut lease = peer.retain_read_sequence(2, 8);
         lease.retain_earlier(6);
-        peer.replace_block_location(19, 2, 7, 1, None);
+        peer.replace_block_location(19, 2, 7, 1, 64, None);
         let result = peer.registered_block_floor(19, 2);
-        peer.remove_block_location(19, 2, 7, 1);
+        peer.remove_block_location(19, 2, 7, 1, 64);
         drop(lease);
         let _ = send.send(result);
     });

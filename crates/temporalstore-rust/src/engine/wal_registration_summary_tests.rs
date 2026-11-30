@@ -4,7 +4,7 @@
 use super::*;
 
 fn location(store: &LocalWriteAheadLogStore, sequence: u64, expected: usize) -> Registration {
-    Arc::new((store.clone(), sequence, sequence, expected, Some(0)))
+    Arc::new((store.clone(), sequence, sequence, expected, Some(0), 0))
 }
 
 #[test]
