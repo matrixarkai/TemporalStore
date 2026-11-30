@@ -2355,7 +2355,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
 
     /// The arms that visit only the selected keys: strings and the four containers. Each
     /// moves the blocks of one key at a time, so a caller can bound the work by naming fewer keys.
-    fn relocate_keyed_blocks(
+    pub(super) fn relocate_keyed_blocks(
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
@@ -3135,12 +3135,12 @@ fn expiry_scan_budget(limit: usize) -> usize {
 /// model maps instead, which is always correct: the ownership rebuild clears and refiles every
 /// bucket and carries over what the maps cannot re-derive (tombstone rows) and what a rebuild must
 /// not reset (each bucket's dirty generation).
-enum CompactionIndexRefresh {
+pub(super) enum CompactionIndexRefresh {
     Complete,
     ChangedBuckets,
 }
 
-fn update_compacted_bucket_views(
+pub(super) fn update_compacted_bucket_views(
     shard_id: ShardId,
     shard: &mut ShardState,
     start_routing_bucket: u32,

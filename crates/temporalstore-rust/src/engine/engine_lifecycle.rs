@@ -2987,6 +2987,110 @@ impl TemporalEngine {
         self.materialize_resident_blocks_where(shard_id, |object_id| wanted.contains(&object_id))
     }
 
+    /// Moves every log-resident CONTAINER element of the given routing buckets into a block --
+    /// hash fields, set and sorted-set members, list items -- so the dump of those buckets captures
+    /// block addresses for them, as [`Self::materialize_resident_blocks_in_buckets`] does for strings.
+    /// Returns how many log registrations it retired.
+    ///
+    /// WITHOUT IT A CONTAINER ELEMENT NEVER LEFT THE LOG BUT THROUGH COMPACTION. On the log-carried
+    /// path a container write keeps its element in its log record; the dump's image then names it by
+    /// that record, and every retained image that names a record holds the log's reclaim floor at
+    /// it, registration or not. A container-only workload reclaimed nothing.
+    ///
+    /// The move is compaction's own per-key relocation, restricted two ways: to the container keys of
+    /// these buckets that hold a log-resident element, and -- through the drain set -- to the blocks
+    /// sitting on the two log sentinels, so an element already in a slab is not rewritten. The blocks
+    /// it writes are made durable by the dump's barrier before the capture, as the string move's are.
+    pub(super) fn materialize_resident_container_blocks_in_buckets(
+        &self,
+        shard_id: ShardId,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_DUMP_MOVES_STRINGS_ONLY").is_some() {
+            return 0;
+        }
+        if self.wal_resident_block_count(shard_id) == 0 {
+            return 0;
+        }
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        fn resident_keys<K: super::recorded_map::RecordedKind>(
+            map: &super::recorded_map::RecordedMap<K>,
+            wanted: &impl Fn(&str) -> bool,
+            keys: &mut std::collections::HashSet<crate::engine::state::ModelKey>,
+        ) {
+            use super::recorded_map::AddressedElementMap;
+            for (key, elements) in map.iter() {
+                if !wanted(key) {
+                    continue;
+                }
+                let mut resident = false;
+                elements.visit_addresses(|address| {
+                    resident |= crate::wal_record::is_wal_resident(address.block_slab_id());
+                });
+                if resident {
+                    keys.insert(std::sync::Arc::clone(key));
+                }
+            }
+        }
+        let keys = handle
+            .with_read(|state| {
+                let shard = state?;
+                let (start, end) = shard.routing_range();
+                let wanted = |key: &str| {
+                    buckets.is_empty()
+                        || buckets.contains(&super::hashing::block_routing_bucket(key, start, end))
+                };
+                let mut keys = std::collections::HashSet::new();
+                resident_keys(&shard.bucket_index.hashes, &wanted, &mut keys);
+                resident_keys(&shard.bucket_index.sets, &wanted, &mut keys);
+                resident_keys(&shard.bucket_index.zsets, &wanted, &mut keys);
+                resident_keys(&shard.bucket_index.lists, &wanted, &mut keys);
+                Some(keys)
+            })
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return 0;
+        }
+        handle.with_write(|state| {
+            let Some(shard) = state else {
+                return 0;
+            };
+            let (start, end) = shard.routing_range();
+            // The index must name every block before any moves: the view refresh below replaces the
+            // entry of each moved block, and an entry the index never held would stay missing.
+            super::storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
+                shard_id, shard, start, end,
+            );
+            // Only the blocks on the two log sentinels move. The target is no real slab, so no block
+            // is skipped as "already on the slab this round fills".
+            let drain: std::collections::BTreeSet<u64> =
+                [crate::wal_record::WAL_LOG_SLAB_ID, crate::engine::HOT_BLOCK_SLAB_ID].into_iter().collect();
+            let mut stats = super::compaction::CompactionRewriteStats::for_drain_round(
+                0, u64::MAX, usize::MAX, drain,
+            );
+            // A relocation that fails partway leaves the moved addresses consistent: the views are
+            // refreshed and the moved registrations retired either way; the rest stay in the log for
+            // a later dump.
+            let _ = self.relocate_keyed_blocks(shard_id, shard, start, end, Some(&keys), &mut stats);
+            super::recovery_sweep_compact::update_compacted_bucket_views(
+                shard_id, shard, start, end, &stats.moved,
+                super::recovery_sweep_compact::CompactionIndexRefresh::Complete,
+            );
+            let mut retired = 0usize;
+            for (object_id, element_name) in &stats.retired_container_wal_blocks {
+                shard.wal_resident_blocks.remove(
+                    &super::block_in_wal::wal_resident_key(*object_id, Some(element_name)),
+                );
+                super::block_in_wal::deregister(&self.block_store, shard_id, *object_id, Some(element_name));
+                retired += 1;
+            }
+            retired
+        })
+    }
+
     pub fn materialize_synthetic_blocks(&self, shard_id: ShardId) -> usize {
         self.materialize_resident_blocks_where(shard_id, |_| true)
     }

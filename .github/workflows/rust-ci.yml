@@ -3111,6 +3111,31 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-capped-dump.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (a dump moves every kind of log-resident block, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A log-carried container element (hash field, set or sorted-set member, list item) leaves
+          # the log only when the dump moves it into a block; otherwise every retained image that
+          # names its record, or its registration, holds the log's reclaim floor for good.
+          # Pinned by exact name: they ran only in the advisory suite.
+          for t in \
+            engine::tests::a_dump_moves_every_kind_of_log_resident_block::each_container_kind_moves_out_of_the_log_and_survives_a_crash_before_the_dump \
+            engine::tests::a_dump_moves_every_kind_of_log_resident_block::a_container_only_log_carried_workload_reclaims_its_log_after_a_dump \
+            engine::tests::a_set_with_a_live_member_always_lists_it::a_set_with_a_live_member_always_lists_it_with_synchronous_storage \
+            engine::tests::a_set_with_a_live_member_always_lists_it::a_set_with_a_live_member_always_lists_it_with_blocks_carried_in_the_log \
+            engine::tests::a_set_with_a_live_member_always_lists_it::a_log_carried_set_leaves_the_log_without_a_compaction
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-every-kind.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-every-kind.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-every-kind.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (a quiet tick cycle walks no live block, hard gate)
         timeout-minutes: 30
         run: |
