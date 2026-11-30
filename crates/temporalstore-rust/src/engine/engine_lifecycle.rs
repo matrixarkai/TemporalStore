@@ -3035,6 +3035,9 @@ impl TemporalEngine {
             return 0;
         };
         let mut moved = 0usize;
+        // Read once: a record appended later has a higher sequence, so a claim taken from this is
+        // never past what a later write would name.
+        let next_index_log_record = self.index_log_store.last_sequence_unflushed(shard_id).saturating_add(1);
         for (key, address, object_id) in addresses {
             let routing_bucket = super::hashing::block_routing_bucket(
                 &key,
@@ -3108,10 +3111,17 @@ impl TemporalEngine {
                     // Only when unset, as on the write path: the claim is the OLDEST such record.
                     #[cfg(test)]
                     let record = record.filter(|_| std::env::var_os("TS_PLANT_MOVE_LEAVES_NO_CLAIM").is_none());
+                    // The reclaim plan keeps two frontiers and needs both claims. The move writes
+                    // no index-log record, and the bucket was clean when it ran, so a restart reads
+                    // nothing of this bucket from the index log past the image: its index-log claim
+                    // is the next record, read before this loop (`next_index_log_record`).
                     if let Some(record) = record.filter(|record| record.sequence != 0) {
                         if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
                             if bucket.dirty() && bucket.first_dirty_wal_sequence == 0 {
                                 bucket.first_dirty_wal_sequence = record.sequence;
+                            }
+                            if bucket.dirty() && bucket.first_dirty_index_log_sequence == 0 {
+                                bucket.first_dirty_index_log_sequence = next_index_log_record;
                             }
                         }
                     }
