@@ -654,20 +654,97 @@ fn a_write_completes_while_a_pass_rolls_its_target_slab() {
 }
 
 #[test]
-fn a_pass_the_tally_cannot_gate_rolls_under_the_guard_and_counts_it() {
+fn a_pass_the_tally_cannot_gate_takes_the_writer_slab_under_the_guard_and_rolls_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let (expected, drain) = seed(&engine);
-    // With the tally forgotten the pre-check cannot tell whether the pass has work, so the roll is
-    // the fallback inside the guard -- and it must be counted, or e18 cannot see how often it runs.
+    // With the tally forgotten the pre-check cannot tell whether the pass has work, so the target is
+    // picked inside the guard. The writer already has a slab, so the pick reads it and rolls nothing.
     engine.shards.with_state_mut(1, |owner_state| {
         owner_state.unwrap().bucket_index.block_slab_live.forget_for_test();
     });
+    let slabs_before = engine.block_store.slab_ids().unwrap().len();
     let before = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get());
     engine.compact_shard_blocks_draining_sliced(1, drain, 32).expect("the pass failed");
     let counted = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get()) - before;
-    assert_eq!(counted, 1, "the fallback roll under the guard was not counted once");
+    assert_eq!(counted, 0, "the pass rolled a slab under the guard although the writer had one");
+    assert!(
+        engine.block_store.slab_ids().unwrap().len() <= slabs_before,
+        "the fallback pass added a slab"
+    );
     assert!(wrong_keys(&engine, &expected).is_empty(), "a key changed across the fallback pass");
+}
+
+/// A PASS SEALS NOTHING EARLY. It appends what it moves to the slab the shard's writer is filling,
+/// like any other write, so the pass adds no slab and the writer's slab is the same before and after.
+/// A pass that rolled a fresh slab for its output would seal the writer's partly filled slab: the
+/// plant for this test is exactly that, and it adds a slab and changes the writer's slab.
+#[test]
+fn a_pass_seals_no_slab_early_and_fills_the_writer_slab() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = seed(&engine);
+    let writer_before = engine.block_store.writer_slab_for_shard(1).unwrap().expect("the writer has a slab");
+    assert!(!drain.contains(&writer_before), "CONTROL: the writer's slab must not be a drain slab");
+    let slabs_before = engine.block_store.slab_ids().unwrap();
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).expect("the pass failed");
+    assert_eq!(
+        engine.block_store.writer_slab_for_shard(1).unwrap(),
+        Some(writer_before),
+        "the pass sealed the writer's slab and started another"
+    );
+    let added = engine
+        .block_store
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| !slabs_before.contains(slab))
+        .count();
+    assert_eq!(added, 0, "the pass added {added} slab(s) for its output");
+    // Every block the pass moved is on the writer's slab, and nothing is left on a drain slab.
+    engine.shards.with_state(1, |owner_state| {
+        let entries = collect_live_block_entries(owner_state.unwrap());
+        assert!(
+            entries.iter().all(|entry| !drain.contains(&entry.address.block_slab_id())),
+            "a live block is still on a drain slab"
+        );
+    });
+    assert!(wrong_keys(&engine, &expected).is_empty(), "a key changed across the pass");
+    assert_tally_agrees(&engine, "after the pass");
+}
+
+/// THE WRITER ROLLS PARTWAY THROUGH A PASS. A pass appends to the writer's slab like any write, so
+/// when that slab fills and the writer rolls between slices, the rest of the pass's blocks land on the
+/// new slab. The pass must still finish, leave nothing on a drain slab, and lose no key.
+#[test]
+fn a_pass_survives_the_writer_rolling_between_its_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = seed(&engine);
+    let rolled = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&rolled);
+    crate::engine::set_slice_boundary_for_test(Some(Box::new(move |engine: &TemporalEngine| {
+        if !seen.get() {
+            assert!(
+                engine.block_store.prepare_next_slab_for_shard(1, 1).expect("the roll").is_some(),
+                "the writer did not roll between slices"
+            );
+            seen.set(true);
+        }
+    })));
+    let result = engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 2);
+    crate::engine::set_slice_boundary_for_test(None);
+    result.expect("the pass failed after the writer rolled");
+    assert!(rolled.get(), "CONTROL: the pass had one slice only, so the writer never rolled inside it");
+    engine.shards.with_state(1, |owner_state| {
+        let entries = collect_live_block_entries(owner_state.unwrap());
+        assert!(
+            entries.iter().all(|entry| !drain.contains(&entry.address.block_slab_id())),
+            "a live block is still on a drain slab"
+        );
+    });
+    assert!(wrong_keys(&engine, &expected).is_empty(), "a key changed across the pass");
+    assert_tally_agrees(&engine, "after the pass");
 }
 
 #[test]

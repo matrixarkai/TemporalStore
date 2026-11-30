@@ -1393,29 +1393,19 @@ impl TemporalEngine {
             .expect("compaction round lock poisoned")
             .get(&shard_id)
             .copied();
-        let (previous_block_slab_id, target_block_slab_id) = match (resumed, rolled_before_guard) {
-            (Some(round), _) => round,
-            (None, Some(rolled)) => rolled,
-            // THE FALLBACK, under the guard. Two ways here: the tally was not ready, so the pre-check
-            // could not tell whether the pass has work (rolling for nothing every round would churn
-            // slabs); or the pre-check, taken under a READ that ended before this write hold, found
-            // no work and a write has since given the drain slabs a live ref. This hold has just
-            // re-checked that against the current state above, so a fresh slab is rolled here --
-            // never compact into what is there -- and the fallback is counted.
-            (None, None) => {
-                COMPACTION_ROLLS_UNDER_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                #[cfg(test)]
-                ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
-                let roll = self
-                    .block_store
-                    .roll_slab_for_shard(shard_id)
-                    .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-                (roll.previous_block_slab_id, roll.new_block_slab_id)
-            }
+        // THE TARGET IS THE SLAB THE SHARD'S WRITER IS FILLING: the pass appends its moved blocks there
+        // like any other write, and seals nothing early. A resumed round's recorded slab is not reused,
+        // since it may have been sealed since and become a slab to drain.
+        let _ = resumed;
+        let (previous_block_slab_id, target_block_slab_id) = match rolled_before_guard {
+            Some(target) => target,
+            // THE FALLBACK, under the guard: the tally was not ready, or a write gave the drain slabs a
+            // live ref after the pre-check. Reading the writer's slab takes its lock and opens no file;
+            // only a writer with no slab yet rolls one here, and that roll is counted.
+            None => self.pass_target_slab(shard_id, true)?,
         };
-        // The target is a slab this pass rolled, or the one a resumed round recorded: never a slab the
-        // pass is draining, whichever path it came by. A violation stops THIS pass with an error and is
-        // counted; it must not take the node down (a test still panics on it).
+        // The target is never a slab the pass is draining. A violation stops THIS pass with an error
+        // and is counted; it must not take the node down (a test still panics on it).
         if drain_block_slab_ids.contains(&target_block_slab_id) {
             COMPACTION_TARGET_ON_DRAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             debug_assert!(
@@ -1471,14 +1461,6 @@ impl TemporalEngine {
         shard_id: ShardId,
         drain_block_slab_ids: &BTreeSet<u64>,
     ) -> Result<Option<(u64, u64)>, Status> {
-        let resumed = self
-            .compaction_rounds
-            .read()
-            .expect("compaction round lock poisoned")
-            .contains_key(&shard_id);
-        if resumed {
-            return Ok(None);
-        }
         let has_work = self.shards.with_state(shard_id, |shard| {
             let shard = shard?;
             let tally = &shard.bucket_index.block_slab_live;
@@ -1500,11 +1482,30 @@ impl TemporalEngine {
                 hook();
             }
         });
+        self.pass_target_slab(shard_id, false).map(Some)
+    }
+
+    /// The slab a pass relocates into: the one the shard's writer is filling now, as
+    /// `(previous, target)` with both the same slab. Only a writer with no slab yet rolls one.
+    /// `under_guard` counts that roll as the fallback the shard guard had to take.
+    fn pass_target_slab(&self, shard_id: ShardId, under_guard: bool) -> Result<(u64, u64), Status> {
+        let current = self
+            .block_store
+            .writer_slab_for_shard(shard_id)
+            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        if let Some(slab) = current {
+            return Ok((slab, slab));
+        }
+        if under_guard {
+            COMPACTION_ROLLS_UNDER_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+        }
         let roll = self
             .block_store
             .roll_slab_for_shard(shard_id)
             .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
-        Ok(Some((roll.previous_block_slab_id, roll.new_block_slab_id)))
+        Ok((roll.previous_block_slab_id, roll.new_block_slab_id))
     }
 
     /// Move the selected owners across every model, without a whole-shard first slice.

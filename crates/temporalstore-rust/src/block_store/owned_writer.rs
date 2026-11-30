@@ -1094,6 +1094,14 @@ impl BlockStore {
         self.roll_owned_writer(shard_id, &mut writer)
     }
 
+    /// The slab the shard's writer is filling now, or `None` before it has one. Takes the writer's
+    /// lock and reads it; opens no file.
+    pub(crate) fn writer_slab_for_shard(&self, shard_id: u64) -> Result<Option<u64>, BlockStoreError> {
+        let (writer, _) = self.owned_writer(shard_id)?;
+        let writer = self.owned_directory.lock_writer(&writer);
+        Ok(writer.id())
+    }
+
     pub(crate) fn prepare_next_slab_for_shard(
         &self,
         shard_id: u64,
