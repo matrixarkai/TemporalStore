@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! THE ENGINE'S CACHE: ONE PER SHARD, OR ONE SHARED.
+//! THE ENGINE'S RESIDENT STORE: ONE PER SHARD, OR ONE SHARED.
 //!
-//! The engine kept every shard's cached blocks in one `MultiLayerCache`, behind one lock: a value-
-//! once write took its write side twice and a read its read side, so every shard's commands met
-//! on it. Built from a [`CacheFactory`] (`TemporalEngine::with_cache_factory`), the engine keeps
-//! ONE CACHE PER LOADED SHARD instead -- added when the shard loads, removed when it closes -- and a
-//! command locks only its own shard's cache. The memory and disk budgets are divided among the
-//! loaded shards and rebalanced as shards come and go, so the total never exceeds what the factory
-//! was given. Built from a single `MultiLayerCache` (`TemporalEngine::new` and the constructors
-//! that take one), every shard shares that cache, exactly as before.
+//! This holds a shard's RESIDENT VALUES -- what a value-once write made resident, what a read of
+//! a value carried in the log made resident again, and the encoded answers commands keep -- the
+//! role the partition index plays for a live object. It holds no blocks: blocks read from slabs are
+//! cached by the process's block cache (`block_store::block_cache`), inside the read.
+//!
+//! Built from a [`CacheFactory`] (`TemporalEngine::with_cache_factory`), the engine keeps ONE STORE
+//! PER LOADED SHARD -- added when the shard loads, removed when it closes -- and a command locks
+//! only its own shard's store. A store is memory only, and NO BUDGET IS DIVIDED OR REBALANCED among
+//! the shards: each shard's store is built with the configured memory as its ceiling, and what
+//! bounds resident memory is the evicter, which releases an evicted object's values (see
+//! `apply_storage_eviction`). Built from a single `MultiLayerCache` (`TemporalEngine::new` and the
+//! constructors that take one), every shard shares that store.
 //!
 //! Every method the engine and its callers use is here, with the cache's own signature: a key's
 //! method goes to the cache of `key.shard_id`, a shard's method to that shard's cache, and a
@@ -26,12 +30,9 @@ use matrixcache::{
 };
 
 use super::shard_table::ShardTable;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::types::ShardId;
 
-/// How a shard's own cache is built: the options the whole cache was configured with, and the
-/// directory under which each shard's disk tier gets `shard-<id>`.
+/// How a shard's own store is built: the options it was configured with, memory only.
 #[derive(Debug, Clone)]
 pub struct CacheFactory {
     options: CacheOptions,
@@ -43,23 +44,15 @@ impl CacheFactory {
         Self { options, base_dir: base_dir.into() }
     }
 
-    /// The whole budget, as configured.
-    fn budgets(&self) -> (usize, usize, usize) {
-        (self.options.dram_capacity, self.options.pmem_capacity, self.options.ssd_capacity)
-    }
-
-    /// One shard's cache, with a `shares`-th of every budget. Its disk paths are its own.
-    fn build(&self, shard: ShardId, shares: usize) -> Result<MultiLayerCache, String> {
-        let shares = shares.max(1);
+    /// One shard's store: MEMORY ONLY, with the configured memory as its ceiling, whatever else is
+    /// loaded. Resident values have no disk tier -- a value that leaves memory is still durable in
+    /// the log or its block, and the block cache's disk tier is the only cache on disk.
+    fn build(&self, shard: ShardId) -> Result<MultiLayerCache, String> {
         let mut options = self.options.clone();
-        options.dram_capacity /= shares;
-        options.pmem_capacity /= shares;
-        options.ssd_capacity /= shares;
-        let dir = self.base_dir.join(format!("shard-{shard}"));
-        options.ssd_paths = vec![dir.clone()];
-        if !options.pmem_paths.is_empty() {
-            options.pmem_paths = vec![dir.join("pmem")];
-        }
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 0;
+        options.ssd_paths = vec![self.base_dir.join(format!("shard-{shard}"))];
+        options.pmem_paths.clear();
         MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
     }
 
@@ -87,58 +80,6 @@ pub struct EngineCache {
     membership: Arc<std::sync::Mutex<()>>,
     /// Record-key namespaces enabled on the engine's cache, applied to every shard cache built.
     record_namespaces: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Each shard's recent demand, read and written only while rebalancing (under `membership`).
-    demand: Arc<std::sync::Mutex<HashMap<ShardId, ShardDemand>>>,
-    /// Fills since the engine started; every [`REBALANCE_EVERY_FILLS`]th tries a rebalance.
-    fills: Arc<AtomicU64>,
-}
-
-/// How many fills pass between demand rebalances. A fill is where a budget matters: it is the
-/// write that can evict.
-const REBALANCE_EVERY_FILLS: u64 = 1024;
-/// Every loaded shard keeps at least `1 / (FLOOR_DIVISOR * loaded)` of each budget, so a shard that
-/// goes quiet can still serve when it wakes; the floors together take at most `1 / FLOOR_DIVISOR`.
-const FLOOR_DIVISOR: usize = 4;
-/// How much of a shard's earlier demand survives each rebalance.
-const DEMAND_DECAY: f64 = 0.5;
-
-/// One shard's demand: its lookup count when last seen, and its decayed recent lookups.
-#[derive(Debug, Default, Clone, Copy)]
-struct ShardDemand {
-    seen: u64,
-    weight: f64,
-}
-
-fn lookups(stats: &CacheStats) -> u64 {
-    stats.memory_hits
-        .saturating_add(stats.pmem_hits)
-        .saturating_add(stats.disk_hits)
-        .saturating_add(stats.misses)
-}
-
-/// Splits `total` among shards by `weights`: each gets a floor of `total / (FLOOR_DIVISOR * n)`,
-/// and the rest goes in proportion to weight (evenly when no shard has demand). Every share is
-/// rounded down, so THE SHARES NEVER ADD UP TO MORE THAN `total`.
-fn split_by_demand(total: usize, weights: &[f64]) -> Vec<usize> {
-    let n = weights.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let floor = total / (FLOOR_DIVISOR * n);
-    let spare = total - floor * n;
-    let sum: f64 = weights.iter().filter(|w| w.is_finite() && **w > 0.0).sum();
-    weights
-        .iter()
-        .map(|weight| {
-            let share = if sum > 0.0 {
-                let weight = if weight.is_finite() && *weight > 0.0 { *weight } else { 0.0 };
-                ((spare as f64) * (weight / sum)).floor() as usize
-            } else {
-                spare / n
-            };
-            floor + share.min(spare)
-        })
-        .collect()
 }
 
 impl EngineCache {
@@ -150,8 +91,6 @@ impl EngineCache {
             shards: Arc::default(),
             membership: Arc::default(),
             record_namespaces: Arc::default(),
-            demand: Arc::default(),
-            fills: Arc::default(),
         }
     }
 
@@ -164,8 +103,6 @@ impl EngineCache {
             shards: Arc::default(),
             membership: Arc::default(),
             record_namespaces: Arc::default(),
-            demand: Arc::default(),
-            fills: Arc::default(),
         })
     }
 
@@ -201,105 +138,28 @@ impl EngineCache {
         caches
     }
 
-    /// Gives a loading shard its own cache (per-shard mode only) and rebalances the budgets.
+    /// Gives a loading shard its own store (per-shard mode only). No other shard's store changes.
     pub(crate) fn add_shard(&self, shard: ShardId) -> Result<(), String> {
         let Some(factory) = self.factory.as_ref() else { return Ok(()) };
         let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.shards.get(shard).is_some() {
             return Ok(());
         }
-        let loaded = self.shards.read().unwrap_or_else(|never| match never {}).len() + 1;
-        let cache = factory.build(shard, loaded)?;
+        let cache = factory.build(shard)?;
         for namespace in self.record_namespaces.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
             cache.enable_record_key_index(namespace);
         }
         self.shards.insert(shard, cache);
-        self.rebalance(factory);
         Ok(())
     }
 
-    /// Drops a closing shard's cache (per-shard mode only) and rebalances the budgets.
+    /// Drops a closing shard's store (per-shard mode only). No other shard's store changes.
     pub(crate) fn remove_shard(&self, shard: ShardId) {
-        let Some(factory) = self.factory.as_ref() else { return };
-        let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shards.get(shard).is_none() {
+        if self.factory.is_none() {
             return;
         }
+        let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.shards.remove(shard);
-        self.rebalance(factory);
-    }
-
-    /// Splits every budget among the loaded shards by their recent demand (lookups since the last
-    /// rebalance, decayed), each above a floor. The shares never add up to more than the budget.
-    /// Called with `membership` held.
-    fn rebalance(&self, factory: &CacheFactory) {
-        let table = self.shards.read().unwrap_or_else(|never| match never {});
-        if table.is_empty() {
-            return;
-        }
-        let mut demand = self.demand.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        demand.retain(|shard, _| table.contains_key(shard));
-        let mut caches = Vec::with_capacity(table.len());
-        let mut weights = Vec::with_capacity(table.len());
-        for (shard, cache) in table.iter() {
-            let seen = lookups(&cache.stats());
-            let entry = demand.entry(*shard).or_default();
-            let recent = seen.saturating_sub(entry.seen);
-            entry.seen = seen;
-            entry.weight = entry.weight * DEMAND_DECAY + recent as f64;
-            caches.push(cache.clone());
-            weights.push(entry.weight);
-        }
-        drop(demand);
-        drop(table);
-        let (memory, pmem, ssd) = factory.budgets();
-        for (tier, total) in [(CacheTier::Memory, memory), (CacheTier::Pmem, pmem), (CacheTier::Ssd, ssd)] {
-            if total == 0 && !matches!(tier, CacheTier::Memory) {
-                continue;
-            }
-            for (cache, share) in caches.iter().zip(split_by_demand(total, &weights)) {
-                cache.set_capacity_for_tier(tier, share);
-            }
-        }
-    }
-
-    /// Rebalances now if nothing else is adding, removing or rebalancing; never waits.
-    fn try_rebalance(&self) {
-        let Some(factory) = self.factory.as_ref() else { return };
-        let Ok(_membership) = self.membership.try_lock() else { return };
-        self.rebalance(factory);
-    }
-
-    /// Rebalances the budgets by demand now (per-shard mode only).
-    pub fn rebalance_now(&self) {
-        let Some(factory) = self.factory.as_ref() else { return };
-        let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.rebalance(factory);
-    }
-
-    /// Counts a fill; every [`REBALANCE_EVERY_FILLS`]th tries a demand rebalance.
-    fn note_fill(&self) {
-        if self.factory.is_some()
-            && self.fills.fetch_add(1, Ordering::Relaxed) % REBALANCE_EVERY_FILLS == REBALANCE_EVERY_FILLS - 1
-        {
-            self.try_rebalance();
-        }
-    }
-
-    /// Each loaded shard's hit rate over its life: hits / lookups, `None` before its first lookup.
-    pub fn shard_hit_rates(&self) -> Vec<(ShardId, Option<f64>)> {
-        let table = self.shards.read().unwrap_or_else(|never| match never {});
-        let mut rates: Vec<_> = table
-            .iter()
-            .map(|(shard, cache)| {
-                let stats = cache.stats();
-                let lookups = lookups(&stats);
-                let hits = lookups - stats.misses.min(lookups);
-                (*shard, (lookups > 0).then(|| hits as f64 / lookups as f64))
-            })
-            .collect();
-        rates.sort_by_key(|(shard, _)| *shard);
-        rates
     }
 
     // ---- a key's methods: the cache of `key.shard_id` ----
@@ -329,14 +189,11 @@ impl EngineCache {
     }
 
     pub fn put(&self, key: CacheKey, value: Vec<u8>) -> Result<(), CacheError> {
-        let result = self.for_key(&key).put(key, value);
-        self.note_fill();
-        result
+        self.for_key(&key).put(key, value)
     }
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
         self.for_key(&key).put_memory_only(key, value);
-        self.note_fill();
     }
 
     pub fn enqueue_async_writeback(&self, key: CacheKey, value: Vec<u8>) -> Result<(), CacheWritebackJob> {
@@ -542,9 +399,8 @@ mod tests {
         assert_eq!(cache.pressure_snapshot(), inner.pressure_snapshot());
     }
 
-    /// THE PER-SHARD MODE GIVES EACH LOADED SHARD ITS OWN CACHE. A shard's entries live in its own
-    /// cache, invalidating one shard leaves the other's entries, the memory budgets add up to no
-    /// more than the configured whole, and a closed shard's cache is gone.
+    /// THE PER-SHARD MODE GIVES EACH LOADED SHARD ITS OWN STORE. A shard's entries live in its own
+    /// store, invalidating one shard leaves the other's entries, and a closed shard's store is gone.
     #[test]
     fn the_per_shard_mode_keeps_each_shards_entries_in_its_own_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -562,83 +418,38 @@ mod tests {
         cache.invalidate_shard(1).unwrap();
         assert!(!cache.peek(&key(1, "a")), "invalidating shard 1 left its entry");
         assert!(cache.peek(&key(2, "b")), "invalidating shard 1 touched shard 2");
-        let budget: usize = [1, 2].iter().map(|shard| cache.for_shard(*shard).capacity_for_tier(CacheTier::Memory)).sum();
-        assert!(budget <= 64 << 20, "the shards' memory budgets add up to {budget}, over the whole");
         cache.remove_shard(2);
         assert!(!cache.for_shard(1).peek(&key(2, "b")));
-        assert_eq!(cache.for_shard(1).capacity_for_tier(CacheTier::Memory), 64 << 20, "the one shard left did not get the whole budget back");
     }
 
-    fn per_shard(memory: usize, shards: &[ShardId]) -> (tempfile::TempDir, EngineCache) {
+    /// A SHARD'S RESIDENT STORE IS MEMORY ONLY AND ITS CEILING IS NOT SHARED OUT. However many
+    /// shards load or close, each store keeps the configured memory as its own ceiling -- nothing is
+    /// divided among shards or moved between them by demand -- and no store has a disk or
+    /// persistent-memory tier, even when the options it was configured with ask for one.
+    #[test]
+    fn a_shards_resident_store_is_memory_only_and_its_ceiling_is_not_shared_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut options = CacheOptions::default();
-        options.dram_capacity = memory;
+        options.dram_capacity = 64 << 20;
         options.pmem_capacity = 0;
-        options.ssd_capacity = 0;
+        options.ssd_capacity = 256 << 20;
         let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
-        for shard in shards {
-            cache.add_shard(*shard).unwrap();
+        for shard in 1..=4 {
+            cache.add_shard(shard).unwrap();
         }
-        (dir, cache)
-    }
-
-    fn memory_shares(cache: &EngineCache, shards: &[ShardId]) -> Vec<usize> {
-        shards.iter().map(|shard| cache.for_shard(*shard).capacity_for_tier(CacheTier::Memory)).collect()
-    }
-
-    /// A HOT SHARD GETS MORE THAN AN EVEN SHARE, AND THE WHOLE STAYS WITHIN THE CAP. Four shards
-    /// share 64 MiB; shard 1 is read a thousand times, the others once. After a rebalance shard 1
-    /// holds more than a quarter, every cold shard keeps at least its floor, and the four shares
-    /// add up to no more than 64 MiB.
-    #[test]
-    fn a_hot_shard_gets_more_than_an_even_share_within_the_cap() {
-        let total = 64 << 20;
-        let shards = [1, 2, 3, 4];
-        let (_dir, cache) = per_shard(total, &shards);
-        for shard in shards {
-            cache.put(key(shard, "k"), vec![7u8; 64]).unwrap();
+        for _ in 0..2_000 {
+            assert!(cache.get(&key(1, "hot")).unwrap().is_none());
         }
-        for _ in 0..1_000 {
-            assert!(cache.get(&key(1, "k")).unwrap().is_some());
+        for shard in 1..=4 {
+            let store = cache.for_shard(shard);
+            assert_eq!(store.capacity_for_tier(CacheTier::Memory), 64 << 20, "shard {shard}'s ceiling was shared out");
+            assert_eq!(store.capacity_for_tier(CacheTier::Ssd), 0, "shard {shard}'s store has a disk tier");
+            assert_eq!(store.capacity_for_tier(CacheTier::Pmem), 0, "shard {shard}'s store has a pmem tier");
         }
-        for shard in [2, 3, 4] {
-            assert!(cache.get(&key(shard, "k")).unwrap().is_some());
+        cache.remove_shard(4);
+        for shard in 1..=3 {
+            assert_eq!(cache.for_shard(shard).capacity_for_tier(CacheTier::Memory), 64 << 20, "a close moved shard {shard}'s ceiling");
         }
-        cache.rebalance_now();
-        let shares = memory_shares(&cache, &shards);
-        let sum: usize = shares.iter().sum();
-        assert!(sum <= total, "the shares {shares:?} add up to {sum}, over the cap {total}");
-        assert!(shares[0] > total / shards.len(), "the hot shard got {} of {total}: no more than an even share", shares[0]);
-        let floor = total / (FLOOR_DIVISOR * shards.len());
-        assert!(shares[1..].iter().all(|share| *share >= floor), "a cold shard fell under its floor {floor}: {shares:?}");
-        assert!(shares[1..].iter().all(|share| *share < shares[0]));
-    }
-
-    /// The split never exceeds its total, whatever the weights, and is even without demand.
-    #[test]
-    fn a_demand_split_never_adds_up_to_more_than_the_whole() {
-        for total in [0usize, 1, 7, 1 << 20, (64 << 20) + 3] {
-            for weights in [vec![], vec![0.0], vec![1.0, 0.0, 0.0], vec![3.0, 1.0, 1e9, 0.5], vec![0.0; 5], vec![f64::NAN, 2.0]] {
-                let shares = split_by_demand(total, &weights);
-                assert_eq!(shares.len(), weights.len());
-                assert!(shares.iter().sum::<usize>() <= total, "{total} split as {shares:?} for {weights:?}");
-            }
-        }
-        let even = split_by_demand(1 << 20, &[0.0; 4]);
-        assert!(even.iter().all(|share| *share == even[0]), "no demand must split evenly: {even:?}");
-    }
-
-    /// Each shard reports its own hit rate: shard 1 only hits, shard 2 only misses.
-    #[test]
-    fn each_shard_reports_its_own_hit_rate() {
-        let (_dir, cache) = per_shard(16 << 20, &[1, 2, 3]);
-        cache.put(key(1, "k"), b"v".to_vec()).unwrap();
-        for _ in 0..4 {
-            assert!(cache.get(&key(1, "k")).unwrap().is_some());
-            assert!(cache.get(&key(2, "absent")).unwrap().is_none());
-        }
-        let rates = cache.shard_hit_rates();
-        assert_eq!(rates, vec![(1, Some(1.0)), (2, Some(0.0)), (3, None)]);
     }
 
     /// A WRITE ON ONE SHARD DOES NOT WAIT FOR ANOTHER SHARD'S CACHE. Shard 2's cache is held busy
