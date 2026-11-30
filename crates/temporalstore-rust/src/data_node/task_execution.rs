@@ -336,8 +336,10 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     //
     // What goes wrong, measured on this tree rather than reasoned about: the LOG is the sharper
     // exposure, not the slabs. This function also reclaims the write-ahead log, and a shard that
-    // has never dumped gets an unproven durable anchor whose through_sequence is u64::MAX, so
-    // nothing clamps the ask. Taken during the recovery window that deletes the records replay
+    // had never dumped used to get an unproven durable anchor whose through_sequence was u64::MAX,
+    // so nothing clamped the ask (it now gets a frontier of zero and keeps every record; the
+    // recovery refusal here still matters for a shard that HAS dumped). Taken during the recovery
+    // window that deleted the records replay
     // has not applied yet -- 31 of 32 in the characterization test below -- and replay then
     // aborts on the hole it made, which unwinds load_shard_with and refuses the shard outright.
     // The log has no quarantine of any kind.
@@ -431,10 +433,11 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     }
     if let Some(retain_from_sequence) = request.retain_wal_from_sequence {
         if status.ok {
-            // Anchor the ask to what the bucket-dump manifests actually prove. A shard that has
-            // never dumped proves nothing, and narrowing to a frontier of zero would quietly
-            // turn this endpoint into a no-op -- so that case reclaims as it always has, and
-            // the response says the reclaim was trusted rather than proven.
+            // Anchor the ask to what the dumps actually prove. A shard with no proven frontier
+            // has nothing durable that could replace a record, so the reclaim removes nothing
+            // and says so (`wal_gc_clamped_by_durable_index`). The block retention floor below
+            // covers only WAL-resident values; a record that is not one (a delete, a field
+            // update) would otherwise go before anything durable held it.
             let durable_index = match reclaim_plan.as_ref() {
                 Some(plan) if plan.safe_to_reclaim => {
                     crate::wal::DurableIndexAnchor::proven_durable_through(
@@ -442,7 +445,7 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
                         plan.durable_bucket_generation_frontier_wal_sequence,
                     )
                 }
-                _ => crate::wal::DurableIndexAnchor::unproven(request.shard_id),
+                _ => crate::wal::DurableIndexAnchor::proven_durable_through(request.shard_id, 0),
             };
             // The retention floor is refreshed HERE, where the truncation happens. It is an entry
             // the log store reads, and nothing else guarantees it is current on this path: left as
@@ -485,7 +488,8 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             // index-log frontier where the plan proves one, on the same terms as above.
             let ceiling = match reclaim_plan.as_ref() {
                 Some(plan) if plan.safe_to_reclaim => plan.retain_from_index_log_sequence,
-                _ => u64::MAX,
+                // No proven frontier: keep every index-log record, as the log above.
+                _ => 0,
             };
             index_log_gc_clamped_by_durable_index = retain_from_sequence > ceiling;
             let index_log_gc_started = std::time::Instant::now();

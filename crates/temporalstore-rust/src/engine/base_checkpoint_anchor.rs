@@ -17,9 +17,14 @@ thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn facts(path: &Path) -> Facts {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Facts::default();
+/// The facts of the image at `path`. An ABSENT image names nothing and is `Ok` with no floor; an
+/// image that cannot be read (any other IO error) or will not decode is `Err`, because a caller
+/// truncating the log on the strength of "names nothing" would drop records it still names.
+fn checked_facts(path: &Path) -> Result<Facts, ()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Facts::default()),
+        Err(_) => return Err(()),
     };
     // Same-size writes can share every stat timestamp. Validate the actual bytes on each
     // lookup, and retain only scalar facts rather than a shard-sized decoded image.
@@ -33,13 +38,11 @@ fn facts(path: &Path) -> Facts {
         .find(|(p, hash, _)| p == path && *hash == digest)
         .map(|(_, _, facts)| *facts);
     if let Some(facts) = cached {
-        return facts;
+        return Ok(facts);
     }
     #[cfg(test)]
     DECODES.with(|count| count.set(count.get() + 1));
-    let Ok(image) = super::decode_index_bytes(&bytes) else {
-        return Facts::default();
-    };
+    let image = super::decode_index_bytes(&bytes).map_err(|_| ())?;
     let facts = Facts {
         anchor: image.applied_wal_sequence.unwrap_or(0),
         wal_floor: super::storage_lifecycle_methods::wal_floor_of_index_image(&image),
@@ -50,7 +53,25 @@ fn facts(path: &Path) -> Facts {
         entries.remove(0);
     }
     entries.push((path.to_path_buf(), digest, facts));
-    facts
+    Ok(facts)
+}
+
+/// As [`checked_facts`], with an unreadable image read as naming nothing: for callers that only
+/// describe the image, never for one that truncates the log.
+fn facts(path: &Path) -> Facts {
+    checked_facts(path).unwrap_or_default()
+}
+
+/// The replay anchor and resident-block floor, `Err` when the image exists but cannot be read or
+/// decoded. Reclaim must tell an absent base from one it cannot validate.
+pub(super) fn checked_recovery_bounds(path: &Path) -> Result<(u64, Option<u64>), ()> {
+    let facts = checked_facts(path)?;
+    Ok((facts.anchor, facts.wal_floor))
+}
+
+/// The resident-block floor, `Err` when the image exists but cannot be read or decoded.
+pub(super) fn checked_wal_floor(path: &Path) -> Result<Option<u64>, ()> {
+    Ok(checked_facts(path)?.wal_floor)
 }
 
 /// The replay anchor and resident-block floor of these exact image bytes, uncached: for bytes a
@@ -162,5 +183,52 @@ mod tests {
         assert_eq!(wal_floor(&path), None);
         assert_eq!(read(&path), 12);
         assert_eq!(DECODES.with(|count| count.get()) - before, 3);
+    }
+
+    /// AN UNREADABLE BASE IS NOT AN ABSENT ONE. Absent reads as naming nothing; bytes that will not
+    /// decode, or a path that cannot be read as a file, are `Err`. The unchecked reader keeps
+    /// its old answer for callers that only describe the image.
+    #[test]
+    fn checked_recovery_refuses_corrupt_and_unreadable_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base");
+        assert_eq!(checked_recovery_bounds(&path), Ok((0, None)), "an absent base names nothing");
+        std::fs::write(&path, image(73)).unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Ok((73, None)));
+        std::fs::write(&path, b"not an index").unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Err(()), "a base that will not decode was trusted");
+        assert_eq!(checked_wal_floor(&path), Err(()));
+        assert_eq!(read(&path), 0, "the unchecked reader changed its answer");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Err(()), "a base that cannot be read was trusted");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, image(21)).unwrap();
+        assert_eq!(checked_recovery_bounds(&path), Ok((21, None)));
+    }
+
+    /// AN UNREADABLE BASE REFUSES THE FLOOR REFRESH AND LEAVES THE FLOOR WHERE IT WAS. Before, it
+    /// contributed no floor, so the refresh could LOWER the floor and free records the image still
+    /// names by placement; the next load that read it would then miss them.
+    #[test]
+    fn unreadable_base_refuses_retention_refresh_without_clearing_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = super::super::TemporalEngine::with_local_dirs(
+            1 << 20,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let path = engine.index_path(1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        engine.write_ahead_log_store().set_block_retention_floor(1, 7);
+        std::fs::write(&path, b"not an index").unwrap();
+        assert_eq!(engine.refresh_wal_retention_floor(1), Err(()));
+        assert_eq!(engine.write_ahead_log_store().block_retention_floor(1), Some(7));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(engine.refresh_wal_retention_floor(1), Err(()));
+        assert_eq!(engine.write_ahead_log_store().block_retention_floor(1), Some(7));
     }
 }
