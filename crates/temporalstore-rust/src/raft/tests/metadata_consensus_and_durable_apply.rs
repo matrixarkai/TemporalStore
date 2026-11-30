@@ -4249,3 +4249,113 @@ fn a_replicated_relative_deadline_is_resolved_once_not_once_per_node() {
         follower_remaining - leader_remaining
     );
 }
+
+/// Persist `proposals` records for node 1 of shard 7, each a ~400-byte value, into segments small
+/// enough that the log spans several of them. Returns the WAL and the segment report.
+fn segmented_log_over_several_segments(
+    dir: &std::path::Path,
+    proposals: usize,
+) -> (LocalRaftWal, RaftWalSegmentReport) {
+    let cluster = RaftCluster::new_single_shard(7, [1, 2, 3]);
+    let wal = LocalRaftWal::new(dir);
+    for index in 0..proposals {
+        cluster
+            .propose(Command::StringSet {
+                key: format!("segmented-{index}"),
+                value: vec![b'a' + (index % 26) as u8; 400],
+            })
+            .unwrap();
+        let record = cluster
+            .wal_records()
+            .into_iter()
+            .find(|(node_id, _)| *node_id == 1)
+            .unwrap()
+            .1;
+        wal.persist_node_segmented(7, 1, &record, 1024, 64).unwrap();
+    }
+    let report = wal.segment_report(7, 1).unwrap();
+    assert!(
+        report.segments.len() >= 3,
+        "the log must span several segments for this to say anything: {} segments",
+        report.segments.len()
+    );
+    (wal, report)
+}
+
+/// Where each record of a segment file starts: a record is a little-endian length, a checksum,
+/// then that many payload bytes.
+fn record_starts(bytes: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut offset = 0usize;
+    while offset + 8 <= bytes.len() {
+        starts.push(offset);
+        let length = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 8 + length;
+    }
+    starts
+}
+
+/// DAMAGE IN A SEALED SEGMENT FAILS RECOVERY. A segment before the last was complete when the next
+/// began, so a record in it that does not read is not a torn tail. Truncating there would drop
+/// every later segment's records; recovery returns an error and leaves every file as it was.
+#[test]
+fn a_bad_record_in_a_sealed_segment_fails_recovery_and_truncates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wal, report) = segmented_log_over_several_segments(dir.path(), 6);
+    let sealed = &report.segments[0];
+    let mut bytes = fs::read(&sealed.path).unwrap();
+    assert!(bytes.len() > 16, "the first segment holds no record");
+    bytes[12] ^= 0x01;
+    fs::write(&sealed.path, &bytes).unwrap();
+    let lengths_before = report
+        .segments
+        .iter()
+        .map(|segment| fs::metadata(&segment.path).unwrap().len())
+        .collect::<Vec<_>>();
+
+    let error = wal
+        .recover_node(7, 1)
+        .expect_err("a damaged sealed segment was recovered as if it were a torn tail");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    let lengths_after = report
+        .segments
+        .iter()
+        .map(|segment| fs::metadata(&segment.path).unwrap().len())
+        .collect::<Vec<_>>();
+    assert_eq!(lengths_after, lengths_before, "recovery changed a segment file it refused");
+    assert_eq!(fs::read(&sealed.path).unwrap(), bytes, "the damaged segment was rewritten");
+}
+
+/// A COMPLETE RECORD WITH A BAD CHECKSUM IN THE LAST SEGMENT IS TRUNCATED. Not only a record cut
+/// short: the last segment's tail ends at the first record that does not read, whatever the reason,
+/// and the records before it come back.
+#[test]
+fn a_bad_last_record_in_the_last_segment_is_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let proposals = 6;
+    let (wal, report) = segmented_log_over_several_segments(dir.path(), proposals);
+    let active = report.segments.last().unwrap();
+    let mut bytes = fs::read(&active.path).unwrap();
+    let starts = record_starts(&bytes);
+    let last = *starts.last().expect("the last segment holds a record");
+    assert_eq!(
+        last + 8 + u32::from_le_bytes(bytes[last..last + 4].try_into().unwrap()) as usize,
+        bytes.len(),
+        "the last record is complete before it is damaged"
+    );
+    bytes[last + 10] ^= 0x01;
+    fs::write(&active.path, &bytes).unwrap();
+
+    let recovery = wal.recover_node(7, 1).unwrap();
+    assert!(recovery.corrupt_tail, "a bad last record was not recognised as the tail");
+    assert_eq!(
+        fs::metadata(&active.path).unwrap().len(),
+        last as u64,
+        "recovery must truncate exactly the bad record"
+    );
+    assert_eq!(
+        recovery.record.expect("the records before the bad one survive").hard_state.commit_index,
+        proposals as u64 - 1,
+        "the last good record must come back"
+    );
+}

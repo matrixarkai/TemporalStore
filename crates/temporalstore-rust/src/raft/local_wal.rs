@@ -849,7 +849,8 @@ impl LocalRaftWal {
         let mut valid_records = 0usize;
         let mut truncated_bytes = 0u64;
         let mut corrupt_tail = false;
-        for segment in segments {
+        let last_segment = segments.len() - 1;
+        for (segment_at, segment) in segments.into_iter().enumerate() {
             let bytes = fs::read(&segment.path)?;
             let mut offset = 0usize;
             let mut valid_until = 0usize;
@@ -947,6 +948,23 @@ impl LocalRaftWal {
                 offset += line_len;
             }
             let segment_truncated = bytes.len().saturating_sub(valid_until) as u64;
+            // ONLY THE LAST SEGMENT HAS A TAIL. A crash can tear the record being appended, and
+            // that record is in the last segment, so a record there that does not read (cut
+            // short, a checksum mismatch, or a payload that does not decode) ends the log and is
+            // truncated. A segment before it was complete when the next one began: a record in
+            // it that does not read is damage, and truncating there would drop every later
+            // segment's records, acknowledged ones included, without a word. Recovery stops with
+            // an error instead and leaves the files as they are.
+            if segment_truncated > 0 && segment_at != last_segment {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Raft WAL segment {} holds a record that does not read at byte {valid_until}, \
+                         and it is not the last segment; the later segments are left unread",
+                        segment.path
+                    ),
+                ));
+            }
             if segment_truncated > 0 {
                 OpenOptions::new()
                     .write(true)
