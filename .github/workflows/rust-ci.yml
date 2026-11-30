@@ -760,7 +760,7 @@ jobs:
           path: /tmp/image-lifecycle/*.log
           if-no-files-found: error
 
-      - name: cargo test (the WAL block locator locks one shard, hard gate)
+      - name: cargo test (the WAL block locators lock one shard, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -768,7 +768,9 @@ jobs:
           # cell. Pinned by exact name.
           for t in \
             engine::block_in_wal::physical::tests::a_shard_stages_blocks_while_another_shards_cell_is_held \
-            engine::block_in_wal::physical::tests::clearing_a_shard_empties_its_cell_in_place
+            engine::block_in_wal::physical::tests::clearing_a_shard_empties_its_cell_in_place \
+            engine::block_in_wal::logical_cell_tests::a_shard_registers_blocks_while_another_shards_logical_cell_is_held \
+            engine::block_in_wal::logical_cell_tests::clearing_a_shard_empties_its_logical_cell_in_place
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-physcell.log
             ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-physcell.log | head -1)

@@ -101,10 +101,11 @@ fn physical_cell_for_test(owner: usize, shard: ShardId) -> Option<Arc<Mutex<Phys
 
 pub(super) fn enable_fold_tracking(blocks: &crate::block_store::BlockStore, shard: ShardId) {
     // Keep lock order aligned with collision checks and hash-frame retirement.
-    let mut logical = registry().lock().expect("logical WAL locator lock poisoned");
+    let logical_cell = logical_cell_or_insert(blocks.store_id(), shard);
+    let mut logical = logical_cell.lock().expect("logical WAL locator lock poisoned");
     let cell = cell_or_insert(blocks.store_id(), shard);
     let mut physical = cell.lock().expect("physical WAL locator lock poisoned");
-    logical.shard_mut(blocks.store_id(), shard).enable_fold_tracking();
+    logical.enable_fold_tracking();
     let state = &mut *physical;
     if state.folded_counts.is_none() {
         let mut counts = HashMap::<_, _, ahash::RandomState>::default();
@@ -411,12 +412,14 @@ pub(super) fn retirements(
     let retained_folded = retained_frame_folds(state, shard, retain_live_real_frames);
     // The persisted locator map folds both key domains into u64. Keep a collision
     // rather than retiring the other domain's still-needed location.
-    let logical_folded: std::collections::HashSet<_> = match registry().lock() {
-        Ok(map) => map
-            .entries(blocks.store_id(), shard)
-            .map(|((object, name), _)| wal_resident_key(*object, name.as_deref()))
-            .collect(),
-        Err(_) => return Vec::new(),
+    let logical_folded: std::collections::HashSet<_> = match logical_cell(blocks.store_id(), shard) {
+        None => std::collections::HashSet::new(),
+        Some(cell) => match cell.lock() {
+            Ok(entries) => counted_entries(&entries)
+                .map(|((object, name), _)| wal_resident_key(*object, name.as_deref()))
+                .collect(),
+            Err(_) => return Vec::new(),
+        },
     };
     let mut retirements = Vec::new();
     let Some(cell) = cell(blocks.store_id(), shard) else {
@@ -458,8 +461,11 @@ pub(super) fn retire_logical_hints(
     if retired.is_empty() {
         return;
     }
-    let Ok(logical) = registry().lock() else {
-        return;
+    let logical_cell = logical_cell(blocks.store_id(), shard);
+    let logical = match logical_cell.as_ref().map(|cell| cell.lock()) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(_)) => return,
+        None => None,
     };
     let cell = cell(blocks.store_id(), shard);
     let physical = match cell.as_ref().map(|cell| cell.lock()) {
@@ -469,7 +475,7 @@ pub(super) fn retire_logical_hints(
     };
     for (key, location) in retired {
         let logical_collision = logical
-            .shard(blocks.store_id(), shard)
+            .as_deref()
             .is_some_and(|entries| entries.has_fold(key));
         let physical_collision = physical
             .as_deref()
@@ -521,8 +527,11 @@ pub(super) fn prune_hash_frames(
         live.insert(item.object_id, addresses);
     }
     let mut retired = std::collections::HashSet::new();
-    let Ok(logical) = registry().lock() else {
-        return retired;
+    let logical_cell = logical_cell(blocks.store_id(), shard);
+    let logical = match logical_cell.as_ref().map(|cell| cell.lock()) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(_)) => return retired,
+        None => None,
     };
     let Some(cell) = cell(blocks.store_id(), shard) else {
         return retired;
@@ -557,7 +566,7 @@ pub(super) fn prune_hash_frames(
             if !physical.folded_counts.as_ref().unwrap().contains_key(&key) {
                 retired.insert(key);
                 let logical_collision = logical
-                    .shard(blocks.store_id(), shard)
+                    .as_deref()
                     .is_some_and(|entries| entries.has_fold(&key));
                 if !logical_collision
                     && state.wal_resident_blocks.get(&key).is_some_and(|held| {
