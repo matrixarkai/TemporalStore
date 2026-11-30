@@ -2281,6 +2281,7 @@ fn a_deadline_set_with_options_is_visible_to_the_sweep() {
     }
 
     let engine = TemporalEngine::default();
+    engine.write_expiry_index_delta_for_test();
     engine.load_shard(1);
 
     // DENOMINATOR. Other keys hold deadlines, so the mirror is NON-EMPTY and
@@ -3780,6 +3781,7 @@ fn an_expiry_round_under_replay_writes_a_delta_with_no_anchor() {
     const DUE_KEYS: usize = 8;
 
     let engine = TemporalEngine::default();
+    engine.write_expiry_index_delta_for_test();
     engine.load_shard(1);
 
     let records_before;
