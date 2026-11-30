@@ -692,12 +692,17 @@ fn install_element_at_bucket_with_policy<const APPENDED: bool, K: RecordedKind>(
         replaced,
     );
     // THEN THE MUTATION, through the proof.
-    K::resident(shard).install(RecordedElement::<K> {
+    let recorded = RecordedElement::<K> {
         filed,
         object_key: object_key.to_string(),
         element,
         value,
-    });
+    };
+    if APPENDED {
+        K::resident(shard).install_appended(recorded);
+    } else {
+        K::resident(shard).install(recorded);
+    }
     if !APPENDED {
         K::resident(shard).ordinals.forget_unshared(object_key);
     }
@@ -1557,6 +1562,18 @@ impl<K: RecordedKind> RecordedMap<K> {
         element: <K::Elements as ElementMap>::Element,
         value: <K::Elements as ElementMap>::Value,
     ) {
+        self.install_into_with::<false>(object_key, element, value);
+    }
+
+    /// `APPENDED`: the address is a frame an append has just returned for this one element, so its
+    /// block holds no other element and the unshared answer survives the move. Every other install
+    /// cannot say that and forgets the answer when the element changes block.
+    fn install_into_with<const APPENDED: bool>(
+        &mut self,
+        object_key: &str,
+        element: <K::Elements as ElementMap>::Element,
+        value: <K::Elements as ElementMap>::Value,
+    ) {
         // THE UNSHARED FAST PATH HAS TO BE FORGOTTEN WHEN A BLOCK'S OCCUPANCY CAN CHANGE.
         //
         // `another_element_shares` answers "no" from `OrdinalCache::is_unshared` without a pass,
@@ -1574,13 +1591,18 @@ impl<K: RecordedKind> RecordedMap<K> {
         // An IN-PLACE rewrite keeps the answer: the element was on this block and still is, so no
         // block gained or lost an occupant. Everything else forgets -- a move to another block,
         // and a brand-new element, which may land on a block that is already occupied.
+        //
+        // EXCEPT A FRESHLY APPENDED BLOCK, which nothing else occupies. Forgetting there made every
+        // re-score of a one-block-per-element container re-run the whole-object pass on its next
+        // rewrite or removal -- `the_whole_object_is_checked_once_whatever_the_writes_and_the_size`
+        // counted 29 passes for 100 writes where the bound is one.
         let installed_address = super::CarriedValue::carried_address(&value);
         let previous_address = self.entries.get(object_key)
             .and_then(|row| row.elements.element_address(&element));
         let stays_on_its_block = previous_address.as_ref().is_some_and(|previous| {
             super::live_block_key(previous) == super::live_block_key(&installed_address)
         });
-        if !stays_on_its_block {
+        if !APPENDED && !stays_on_its_block {
             self.ordinals.forget_unshared(object_key);
         }
         if self.ordinals.contains(object_key) {
@@ -1607,6 +1629,17 @@ impl<K: RecordedKind> RecordedMap<K> {
             value,
         } = recorded;
         self.install_into(&object_key, element, value);
+    }
+
+    /// [`Self::install`] for a frame an append has just returned: keeps the unshared answer.
+    fn install_appended(&mut self, recorded: RecordedElement<K>) {
+        let RecordedElement {
+            filed: _,
+            object_key,
+            element,
+            value,
+        } = recorded;
+        self.install_into_with::<true>(&object_key, element, value);
     }
 
     /// Drop a recorded element, and the key with it when that element was its last.
