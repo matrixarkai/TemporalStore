@@ -1607,11 +1607,18 @@ impl TemporalEngine {
         let mut wal_sequence = u64::MAX;
         let mut index_log_sequence = u64::MAX;
         for &(wal_claim, index_log_claim) in claims.values() {
-            if wal_claim <= 1 || index_log_claim == 0 {
+            if wal_claim <= 1 || (index_log_claim == 0 && index_claim_zero_is_unknown()) {
                 return None;
             }
             wal_sequence = wal_sequence.min(wal_claim - 1);
-            index_log_sequence = index_log_sequence.min(index_log_claim - 1);
+            // AN INDEX CLAIM OF 0 IS NOT AN UNKNOWN CLAIM. It is stamped by the first index-log record a
+            // write appends for the bucket since its last dump, so 0 means none was: a value-once write
+            // appends none. Such a bucket holds the WAL from its WAL claim and nothing in the index log
+            // on its own account; the index side then rests on the other claims or the tail, which the
+            // caller caps at the dump's capture (the relocation and meta records no claim names).
+            if index_log_claim > 0 {
+                index_log_sequence = index_log_sequence.min(index_log_claim - 1);
+            }
         }
         if wal_sequence == u64::MAX {
             wal_sequence = self.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence;
@@ -2088,7 +2095,8 @@ impl TemporalEngine {
                 crate::engine::state::count_bucket_node_scan_visits(1);
                 let node = buckets.get(id)?;
                 (node.dirty() && (node.first_dirty_wal_sequence <= 1
-                    || node.first_dirty_index_log_sequence == 0)).then_some(*id)
+                    || (node.first_dirty_index_log_sequence == 0 && index_claim_zero_is_unknown())))
+                    .then_some(*id)
             }).collect::<BTreeSet<_>>()
         });
         if pins.is_empty() {
@@ -2224,6 +2232,14 @@ impl TemporalEngine {
             .index_log_store
             .stats_without_rescan(shard_id)
             .last_sequence;
+        // The index-log side of a bucket whose write appended no index record: see
+        // `index_floor_without_index_claim`.
+        let recorded_index_frontier = self
+            .index_log_store
+            .dumped_wal_sequence(shard_id)
+            .ok()
+            .flatten()
+            .map(|(_, index_log)| index_log);
         // The summaries and the live shard's digests come off ONE listing of the live blocks. They
         // were two calls that each listed every block of the shard, in two lock acquisitions.
         // THE FLOORS COME ONLY FROM DIRTY BUCKETS. A clean bucket contributes no floor in either arm
@@ -2464,6 +2480,12 @@ impl TemporalEngine {
                     durable_index_log_frontier =
                         durable_index_log_frontier.min(index_log_claim.saturating_sub(1));
                     covered_bucket_count = covered_bucket_count.saturating_add(1);
+                } else if let Some(index_floor) =
+                    index_floor_without_index_claim(wal_claim, index_log_claim, recorded_index_frontier)
+                {
+                    durable_wal_frontier = durable_wal_frontier.min(wal_claim - 1);
+                    durable_index_log_frontier = durable_index_log_frontier.min(index_floor);
+                    covered_bucket_count = covered_bucket_count.saturating_add(1);
                 } else {
                     missing_bucket_generations.push(summary.routing_bucket);
                 }
@@ -2489,6 +2511,11 @@ impl TemporalEngine {
             if wal_claim > 0 && index_log_claim > 0 {
                 durable_wal_frontier = durable_wal_frontier.min(wal_claim.saturating_sub(1));
                 durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim.saturating_sub(1));
+            } else if let Some(index_floor) =
+                index_floor_without_index_claim(wal_claim, index_log_claim, recorded_index_frontier)
+            {
+                durable_wal_frontier = durable_wal_frontier.min(wal_claim - 1);
+                durable_index_log_frontier = durable_index_log_frontier.min(index_floor);
             } else {
                 missing_bucket_generations.push(*routing_bucket);
                 crate::engine::PLAN_LATE_UNCLAIMED_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2728,13 +2755,20 @@ impl TemporalEngine {
         let mut durable_wal_frontier = u64::MAX;
         let mut durable_index_log_frontier = u64::MAX;
         let mut unknown_claims = false;
+        // A bucket whose writes appended no index record: its WAL claim stands, and only its index
+        // side needs the recorded frontier.
+        let mut unclaimed_index_side = false;
         for &(wal_claim, index_log_claim) in claims.values() {
-            if wal_claim <= 1 || index_log_claim == 0 {
+            if wal_claim <= 1 || (index_log_claim == 0 && index_claim_zero_is_unknown()) {
                 unknown_claims = true;
                 continue;
             }
             durable_wal_frontier = durable_wal_frontier.min(wal_claim - 1);
-            durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim - 1);
+            if index_log_claim > 0 {
+                durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim - 1);
+            } else {
+                unclaimed_index_side = true;
+            }
         }
         // A BUCKET THAT CANNOT NAME ITS CLAIM IS BOUNDED BY THE DUMPED FRONTIER THE INDEX LOG HOLDS.
         //
@@ -2747,6 +2781,9 @@ impl TemporalEngine {
         if unknown_claims {
             let (wal, index_log) = self.index_log_store.dumped_wal_sequence(shard_id).ok().flatten()?;
             durable_wal_frontier = durable_wal_frontier.min(wal);
+            durable_index_log_frontier = durable_index_log_frontier.min(index_log);
+        } else if unclaimed_index_side {
+            let (_, index_log) = self.index_log_store.dumped_wal_sequence(shard_id).ok().flatten()?;
             durable_index_log_frontier = durable_index_log_frontier.min(index_log);
         }
         let manifests =
@@ -5418,5 +5455,42 @@ mod capped_capture_tests {
                 .filter(|(claim, _)| *claim > 0).take(CAP - 1).map(|(_, bucket)| *bucket).collect()
         });
         assert_eq!(&plan.selected_dump_buckets[..CAP - 1], &oldest_claimed[..], "claimed, oldest first");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a dirty bucket's index-log claim of 0 reads as UNKNOWN again, the shape this replaced.
+    /// `the_wal_trims_past_a_fill_while_value_once_buckets_stay_dirty` must fail with it on.
+    pub(crate) static INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether a dirty bucket's index-log claim of 0 is UNKNOWN. It is not: the claim is stamped by the
+/// first index-log record a write appends for the bucket since its last dump, so 0 means no write
+/// appended one -- a value-once write appends none. Read as unknown, every bucket a value-once write
+/// dirtied refused the reclaim, and under steady writes some always was, so the log never trimmed.
+fn index_claim_zero_is_unknown() -> bool {
+    #[cfg(test)]
+    if INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
+/// The index-log floor of a dirty bucket that holds a WAL claim and no index claim: the index part
+/// of the frontier the last dump recorded, which that dump capped at its capture. Records no claim
+/// names -- relocations, catalog and meta -- sit above it unless the image the dump persisted
+/// already reflects them. `None` keeps the bucket unknown, as before: no WAL claim, or no frontier
+/// recorded yet.
+fn index_floor_without_index_claim(
+    wal_claim: u64,
+    index_log_claim: u64,
+    recorded_index_frontier: Option<u64>,
+) -> Option<u64> {
+    if wal_claim > 1 && index_log_claim == 0 && !index_claim_zero_is_unknown() {
+        recorded_index_frontier
+    } else {
+        None
     }
 }
