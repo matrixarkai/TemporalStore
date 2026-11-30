@@ -5151,6 +5151,23 @@ impl LocalWriteAheadLogStore {
         Ok((dropped, freed))
     }
 
+    /// [`Self::sealed_wal_piece_live_values`] with each piece's live BYTES as well: the summed
+    /// lengths of the values still read from its records. A piece's utility is these bytes over
+    /// its size.
+    pub fn sealed_wal_piece_live(&self, shard_id: ShardId) -> Vec<SealedWalPieceLive> {
+        let pieces = self.sealed_wal_pieces(shard_id);
+        let ranges = pieces
+            .iter()
+            .map(|piece| (piece.first_sequence, piece.last_sequence))
+            .collect::<Vec<_>>();
+        let live = self.registered_in_ranges(shard_id, &ranges);
+        pieces
+            .into_iter()
+            .zip(live)
+            .map(|(piece, (values, bytes))| SealedWalPieceLive { piece, values, bytes })
+            .collect()
+    }
+
     /// The last sequence the writer has recorded, read from its map and nothing else: no segment
     /// listing, no file metadata. `None` until an append or a scan has filled it, when the caller
     /// falls back to `stats_without_rescan`, which scans once and fills it.
@@ -6061,6 +6078,14 @@ pub struct SealedWalPiece {
     pub last_sequence: u64,
     /// The file's length, header included. A sealed piece is trimmed to its records when it is
     /// sealed, so this is what it holds.
+    pub bytes: u64,
+}
+
+/// A sealed piece with the values still read from it: how many, and their summed lengths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedWalPieceLive {
+    pub piece: SealedWalPiece,
+    pub values: u64,
     pub bytes: u64,
 }
 

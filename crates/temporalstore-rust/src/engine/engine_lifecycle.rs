@@ -3096,6 +3096,64 @@ impl TemporalEngine {
         Some(ResidentStringCapture { handle, addresses, start, end })
     }
 
+    /// MOVE THE LIVE VALUES OF ONE SEALED LOG PIECE INTO SLABS, so the piece holds nothing a reader
+    /// still needs and can be dropped whole once the dump frontier passes it.
+    ///
+    /// The values are the log-resident strings whose record lies in `first_sequence..=last_sequence`.
+    /// Each is read, written as a block without the shard lock, and re-pointed under it by
+    /// [`Self::repoint_resident_string`] -- the same mover and the same order the dump uses -- which
+    /// retires its registration and so takes it out of the piece's live count. A value a writer
+    /// superseded while it was in flight is left alone (the writer's own registration is elsewhere).
+    ///
+    /// CRASH ORDER. A re-point marks its bucket dirty; the piece cannot be dropped until the log's
+    /// floor -- the lower of the dump frontier and the lowest live registration -- passes it, so
+    /// the new address is in a dump before the only record of the old one is gone. A crash before
+    /// that dump replays the piece and the value comes back log-resident.
+    ///
+    /// Returns how many values were moved. Values of other kinds resident in the piece keep it
+    /// live; the count says so.
+    pub(crate) fn relocate_wal_piece_values(
+        &self,
+        shard_id: ShardId,
+        first_sequence: u64,
+        last_sequence: u64,
+    ) -> usize {
+        let selected = self.shards.with_state(shard_id, |state| {
+            state
+                .map(|shard| {
+                    shard
+                        .wal_resident_blocks
+                        .iter()
+                        .filter(|(_, block)| (first_sequence..=last_sequence).contains(&block.sequence))
+                        .map(|(key, _)| *key)
+                        .collect::<std::collections::BTreeSet<u64>>()
+                })
+                .unwrap_or_default()
+        });
+        if selected.is_empty() {
+            return 0;
+        }
+        // Planted: retire the registrations WITHOUT re-pointing the served addresses, so the log
+        // floor passes a piece the index still reads from. A reopen after the piece is dropped must
+        // then lose keys.
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_RELOCATION_SKIPS_REPOINT").is_some() {
+            return self.shards.with_state_mut(shard_id, |state| {
+                let Some(shard) = state else { return 0 };
+                for key in &selected {
+                    shard.wal_resident_blocks.remove(key);
+                    super::block_in_wal::deregister(&self.block_store, shard_id, *key, None);
+                }
+                selected.len()
+            });
+        }
+        self.materialize_resident_blocks_with_before_publish(
+            shard_id,
+            |object_id| selected.contains(&object_id),
+            |_| {},
+        )
+    }
+
     pub(super) fn materialize_resident_blocks_with_before_publish(
         &self,
         shard_id: ShardId,

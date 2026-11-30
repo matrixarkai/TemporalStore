@@ -227,7 +227,16 @@ impl LocalWriteAheadLogStore {
     /// (inclusive sequence ranges), in the order given. One take of the registration lock for all
     /// of them, and only in-memory range sums under it.
     pub(crate) fn registered_blocks_in_ranges(&self, shard: ShardId, ranges: &[(u64, u64)]) -> Vec<u64> {
-        let mut counts = vec![0u64; ranges.len()];
+        self.registered_in_ranges(shard, ranges)
+            .into_iter()
+            .map(|(count, _)| count)
+            .collect()
+    }
+
+    /// [`Self::registered_blocks_in_ranges`] with each range's live BYTES beside its count: the
+    /// sum of the registered blocks' lengths, kept on each record under the same lock.
+    pub(crate) fn registered_in_ranges(&self, shard: ShardId, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut counts = vec![(0u64, 0u64); ranges.len()];
         let Some(coordinator) = self.existing_group_commit_coordinator(shard) else {
             return counts;
         };
@@ -252,11 +261,10 @@ impl LocalWriteAheadLogStore {
                 if end < *first {
                     continue;
                 }
-                *count += scope
-                    .records
-                    .range(*first..=end)
-                    .map(|(_, record)| record.live as u64)
-                    .sum::<u64>();
+                for (_, record) in scope.records.range(*first..=end) {
+                    count.0 += record.live as u64;
+                    count.1 = count.1.saturating_add(record.bytes);
+                }
             }
         }
         counts
