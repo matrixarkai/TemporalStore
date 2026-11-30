@@ -58,7 +58,9 @@ fn write_fields(engine: &TemporalEngine, fields: std::ops::Range<usize>) {
 
 fn dump_everything(engine: &TemporalEngine) {
     let request: StorageManagerCycleRequest = serde_json::from_str(
-        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0,"max_dump_buckets_per_round":1000000}"#,
+        // NO EVICTION in this cycle: hash buckets are releasable, so an evicting cycle would release
+        // the bucket itself and leave the test nothing to release.
+        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0,"max_dump_buckets_per_round":1000000,"enable_evict":false}"#,
     )
     .expect("the cycle request parses");
     engine.run_storage_manager_cycle(request);
@@ -177,4 +179,49 @@ fn a_released_hash_bucket_survives_the_process_ending_and_a_reopen() {
     }
     let reopened = engine_at(root.path());
     assert_every_field(&reopened, 0..FIELDS, "after a reopen");
+}
+
+/// THE SHIPPED CONFIGURATION. The tests above open the engine with async storage, where a write
+/// files its blocks. By default a synchronous write keeps its value in the log record alone until a
+/// dump moves it into a block. This drives the storage cycle the way the shipped loop does -- with
+/// the dump thresholds at zero so one cycle takes the bucket -- and requires that the hash ends up in
+/// blocks, clean, and releasable. If it cannot, container eviction would do nothing on the default
+/// path, whatever the async tests say.
+#[test]
+fn on_the_default_path_a_dumped_hash_bucket_is_releasable() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024,
+        root.path().join("cache"),
+        root.path().join("blocks"),
+        root.path().join("indexes"),
+    );
+    engine.load_shard(SHARD);
+    write_fields(&engine, 0..FIELDS);
+    let bucket = engine.routing_bucket_for_key(SHARD, KEY);
+    let request: StorageManagerCycleRequest = serde_json::from_str(
+        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0,"max_dump_buckets_per_round":1000000,
+            "min_undumped_wal_records":0,"min_undumped_wal_bytes":0,"enable_evict":false}"#,
+    )
+    .expect("the cycle request parses");
+    let mut state = (true, 0usize);
+    for _ in 0..4 {
+        engine.run_storage_manager_cycle(request.clone());
+        state = engine.shards.with_state(SHARD, |shard| {
+            let node = shard.expect("shard").bucket_index.bucket_map.get(&bucket).expect("bucket node");
+            (node.dirty(), node.block_index.len())
+        });
+        if !state.0 && state.1 > 0 {
+            break;
+        }
+    }
+    println!("  default path after the dump cycles: dirty {}, blocks {}", state.0, state.1);
+    assert!(!state.0, "the hash bucket is still dirty after the dump cycles on the default path");
+    assert!(state.1 > 0, "the hash bucket holds no block after the dump cycles on the default path");
+
+    let (released, released_blocks) = release(&engine, bucket);
+    assert_eq!(released, vec![bucket], "the dumped hash bucket was not released on the default path");
+    assert!(released_blocks > 0);
+    engine.cache.invalidate_shard(SHARD).unwrap();
+    assert_every_field(&engine, 0..FIELDS, "released on the default path");
 }
