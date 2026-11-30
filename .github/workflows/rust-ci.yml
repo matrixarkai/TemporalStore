@@ -3127,6 +3127,23 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (a shard cache budget follows its demand, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The budgets follow each shard's recent demand above a floor, never add up to more than the
+          # whole, and each shard reports its own hit rate. Pinned by exact name.
+          for t in engine::engine_cache::tests::a_hot_shard_gets_more_than_an_even_share_within_the_cap engine::engine_cache::tests::a_demand_split_never_adds_up_to_more_than_the_whole engine::engine_cache::tests::each_shard_reports_its_own_hit_rate
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-cache-demand.log
+            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-cache-demand.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-cache-demand.log || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (shared WAL sink read without a lock, hard gate)
         timeout-minutes: 20
         run: |
