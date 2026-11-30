@@ -76,6 +76,35 @@ fn phase_timing_elements(phase: &str, shard_id: ShardId, started: std::time::Ins
 }
 
 /// Report the durable outcome after the terminal attempt.
+/// Target slabs rolled INSIDE the shard write hold, across the process: the fallback taken when
+/// the tally could not say before the guard whether a pass has work, or said it had none and a
+/// write gave it some before the guard was taken. Read by the round's receipt and by
+/// [`compaction_rolls_under_guard`]; a value that grows with every round says the fallback is not
+/// the rare path it is meant to be.
+pub(crate) static COMPACTION_ROLLS_UNDER_GUARD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Passes refused because their target slab was one they were draining. Always 0 unless a defect
+/// lets a pass pick such a target; each one stops that pass, not the node.
+pub(crate) static COMPACTION_TARGET_ON_DRAIN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many compaction passes were refused because their target was a drain slab.
+pub fn compaction_targets_on_drain() -> u64 {
+    COMPACTION_TARGET_ON_DRAIN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many compaction target slabs were rolled inside the shard write hold since the process began.
+pub fn compaction_rolls_under_guard() -> u64 {
+    COMPACTION_ROLLS_UNDER_GUARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The same count, for the calling thread only, so a test is not read by another test's pass.
+    pub(crate) static ROLLS_UNDER_GUARD_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
@@ -86,13 +115,14 @@ fn pass_summary(shard_id: ShardId, pass: &SlicedPass, succeeded: bool) {
         let complete = pass.records_failed == 0 && pending == 0
             && pass.records_written == pass.rewritten_block_refs;
         let summary = format!(
-            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} status={}",
+            "COMPACTION_PASS shard={shard_id} slices={} moved_refs={} drain_slabs={} records={} records_complete={complete} records_failed={} records_pending={pending} image_published={} rolls_under_guard={} status={}",
             pass.slices,
             pass.rewritten_block_refs,
             pass.drain_block_slab_ids.len(),
             pass.records_written,
             pass.records_failed,
             pass.image_published,
+            compaction_rolls_under_guard(),
             if succeeded { "ok" } else { "error" },
         );
         if on {
@@ -513,6 +543,14 @@ thread_local! {
 /// Install (or clear) the callback run inside each slice between choosing its keys and copying
 /// their blocks.
 #[cfg(test)]
+#[cfg(test)]
+thread_local! {
+    /// Runs on the slicing thread right before a pass rolls its target slab outside the guard.
+    pub(crate) static BEFORE_PASS_ROLL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 pub(crate) fn set_slice_copy_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine)>>) {
     SLICE_COPY.with(|cell| *cell.borrow_mut() = hook);
 }
@@ -620,6 +658,12 @@ impl TemporalEngine {
         let mut lists = Vec::new();
         let mut sets = Vec::new();
         let mut unkeyed: Vec<(&'static str, String, crate::block_store::ElementEntry)> = Vec::new();
+        // A pass that is about to begin rolls its target slab here, with no shard guard held.
+        let rolled_before_guard = if slot.is_none() {
+            self.roll_target_before_guard(shard_id, drain_block_slab_ids)?
+        } else {
+            None
+        };
         let chosen = self.shards.with_state_mut(shard_id, |shard| {
             #[cfg(test)]
             let _held = super::compaction::ShardGuardHeldForTest::enter();
@@ -635,6 +679,7 @@ impl TemporalEngine {
                     start_routing_bucket,
                     end_routing_bucket,
                     drain_block_slab_ids,
+                    rolled_before_guard,
                 )?;
                 phase_timing("setup", shard_id, started);
                 match begun {
@@ -1072,6 +1117,9 @@ impl TemporalEngine {
         start_routing_bucket: u32,
         end_routing_bucket: u32,
         drain_block_slab_ids: &BTreeSet<u64>,
+        // The target slab, rolled BEFORE the shard guard was taken (`roll_target_before_guard`).
+        // `None` when the round resumes, or when the tally could not say whether there is work.
+        rolled_before_guard: Option<(u64, u64)>,
     ) -> Result<Option<SlicedPass>, Status> {
         let bytes_written_before_relocation = self.block_store.stats().bytes_written;
         let by_bucket = shard.bucket_index.block_slab_live.is_ready()
@@ -1135,9 +1183,19 @@ impl TemporalEngine {
             .expect("compaction round lock poisoned")
             .get(&shard_id)
             .copied();
-        let (previous_block_slab_id, target_block_slab_id) = match resumed {
-            Some(round) => round,
-            None => {
+        let (previous_block_slab_id, target_block_slab_id) = match (resumed, rolled_before_guard) {
+            (Some(round), _) => round,
+            (None, Some(rolled)) => rolled,
+            // THE FALLBACK, under the guard. Two ways here: the tally was not ready, so the pre-check
+            // could not tell whether the pass has work (rolling for nothing every round would churn
+            // slabs); or the pre-check, taken under a READ that ended before this write hold, found
+            // no work and a write has since given the drain slabs a live ref. This hold has just
+            // re-checked that against the current state above, so a fresh slab is rolled here --
+            // never compact into what is there -- and the fallback is counted.
+            (None, None) => {
+                COMPACTION_ROLLS_UNDER_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
                 let roll = self
                     .block_store
                     .roll_slab_for_shard(shard_id)
@@ -1145,6 +1203,20 @@ impl TemporalEngine {
                 (roll.previous_block_slab_id, roll.new_block_slab_id)
             }
         };
+        // The target is a slab this pass rolled, or the one a resumed round recorded: never a slab the
+        // pass is draining, whichever path it came by. A violation stops THIS pass with an error and is
+        // counted; it must not take the node down (a test still panics on it).
+        if drain_block_slab_ids.contains(&target_block_slab_id) {
+            COMPACTION_TARGET_ON_DRAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            debug_assert!(
+                false,
+                "a compaction pass would move blocks onto slab {target_block_slab_id}, which it is draining"
+            );
+            return Err(Status::error(
+                "compaction_target_is_draining",
+                format!("the pass's target slab {target_block_slab_id} is one it is draining"),
+            ));
+        }
         self.compaction_rounds
             .write()
             .expect("compaction round lock poisoned")
@@ -1177,6 +1249,52 @@ impl TemporalEngine {
             image_published: false,
             bytes_written_before_relocation,
         }))
+    }
+
+    /// Roll the pass's target slab BEFORE the shard guard is taken. A roll creates a slab file and
+    /// writes the slab manifest, and no file IO may run inside a shard write hold. Whether the pass
+    /// has work is asked first, under a READ of the shard, from the maintained tally (O(drain
+    /// slabs)): a round with nothing to move must not roll a slab. Returns `None` -- and leaves the
+    /// roll to `begin_pass` -- when a round is being resumed or the tally cannot answer.
+    fn roll_target_before_guard(
+        &self,
+        shard_id: ShardId,
+        drain_block_slab_ids: &BTreeSet<u64>,
+    ) -> Result<Option<(u64, u64)>, Status> {
+        let resumed = self
+            .compaction_rounds
+            .read()
+            .expect("compaction round lock poisoned")
+            .contains_key(&shard_id);
+        if resumed {
+            return Ok(None);
+        }
+        let has_work = self.shards.with_state(shard_id, |shard| {
+            let shard = shard?;
+            let tally = &shard.bucket_index.block_slab_live;
+            let by_bucket = tally.is_ready()
+                && shard.bucket_index.released_buckets.is_empty()
+                && !shard.bucket_index.bucket_map.is_empty();
+            by_bucket.then(|| {
+                drain_block_slab_ids
+                    .iter()
+                    .any(|slab| tally.tally(*slab).block_refs > 0)
+            })
+        });
+        if has_work != Some(true) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        BEFORE_PASS_ROLL.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().take() {
+                hook();
+            }
+        });
+        let roll = self
+            .block_store
+            .roll_slab_for_shard(shard_id)
+            .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+        Ok(Some((roll.previous_block_slab_id, roll.new_block_slab_id)))
     }
 
     /// Move the selected owners across every model, without a whole-shard first slice.

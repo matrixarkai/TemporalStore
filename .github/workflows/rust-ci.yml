@@ -3147,6 +3147,26 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-lifecycle.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (compaction target slab rolled outside the shard guard, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A pass rolls its target slab with no shard guard held; the fallback under the guard is
+          # counted, and a pass the tally can gate never takes it. Pinned by exact name.
+          for t in \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_write_completes_while_a_pass_rolls_its_target_slab \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_cannot_gate_rolls_under_the_guard_and_counts_it \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_can_gate_does_not_roll_under_the_guard
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-roll.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-roll.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-roll.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
       - name: cargo test (compaction hold and drain guards, hard gate)
         timeout-minutes: 20
         run: |
