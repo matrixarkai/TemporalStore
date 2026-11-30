@@ -2125,6 +2125,27 @@ impl TemporalEngine {
         }
     }
 
+    /// The round's plan from the recorded dumped frontier ALONE, or `None` when no frontier is
+    /// recorded -- never the claims plan or the whole plan. For a stage that truncates up to what a
+    /// dump made durable and must not pay for a plan to learn it. Counted as a plan build when it
+    /// answers, as [`Self::storage_wal_reclaim_plan_for_round`] counts one.
+    pub(crate) fn storage_wal_reclaim_plan_from_recorded_frontier_only(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    ) -> Option<StorageWalReclaimPlan> {
+        let plan = self.storage_wal_reclaim_plan_from_dumped_frontier(
+            shard_id,
+            follower_replay_cursors,
+            raft_snapshot_refs,
+        )?;
+        WAL_RECLAIM_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(|plans| plans.set(plans.get() + 1));
+        Some(plan)
+    }
+
     /// THE BOUND ON WAL TRUNCATION: the dumped log id. Every record at or below it is reflected in
     /// the base image the last dump made durable, and that image names no log record at or below it,
     /// so a load from whatever survives a crash replays and reads only records above it. Recorded

@@ -323,11 +323,32 @@ impl DataNodeRuntime {
         if self.inner.engine.periodic_wal_reclaim_is_pinned(shard_id) {
             return None;
         }
+        // THE BOUND IS THE FRONTIER THE LAST DUMP RECORDED, AND NOTHING ELSE. This stage truncates
+        // the log in whole sealed pieces from the front, up to what a dump has made durable; it
+        // plans nothing. When no frontier is recorded yet (a load, before the first dump completes)
+        // it truncates nothing this round rather than build a plan: the claims plan and the full
+        // plan, which reads every retained dump manifest and fingerprints the dirty buckets against
+        // them, took up to 25 s a round here and belong to the reclaim_wal stage.
+        // `a_slab_round_with_no_recorded_frontier_builds_no_log_plan` holds this; the planted switch
+        // `TS_PLANT_SLAB_STAGE_WAL_PLAN_FALLS_BACK` restores the fallback and must turn it red.
         let plan_started = std::time::Instant::now();
-        let plan = self.inner.engine.storage_wal_reclaim_plan_for_round(
-            shard_id, options.follower_replay_cursors.clone(), options.raft_snapshot_refs.clone(),
-        );
+        #[cfg(test)]
+        let falls_back = std::env::var_os("TS_PLANT_SLAB_STAGE_WAL_PLAN_FALLS_BACK").is_some();
+        #[cfg(not(test))]
+        let falls_back = false;
+        let plan = if falls_back {
+            Some(self.inner.engine.storage_wal_reclaim_plan_for_round(
+                shard_id, options.follower_replay_cursors.clone(), options.raft_snapshot_refs.clone(),
+            ))
+        } else {
+            self.inner.engine.storage_wal_reclaim_plan_from_recorded_frontier_only(
+                shard_id, &options.follower_replay_cursors, &options.raft_snapshot_refs,
+            )
+        };
         super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_plan", plan_started);
+        let Some(plan) = plan else {
+            return None;
+        };
         // WHOLE SEALED PIECES ONLY. The block-reclaim stage runs every round, and the full pass rewrites
         // the active piece every time (scan, copy the survivors, fsync, rename): that rewrite was
         // the stage's longest round. Explicit reclaim and the dump paths keep the full pass.
@@ -4566,6 +4587,69 @@ mod page_gate_is_timed {
         assert_eq!(read.response, CommandResponse::Bytes { value: Some(value) });
     }
 
+
+    #[test]
+    fn a_slab_round_with_no_recorded_frontier_builds_no_log_plan() {
+        use crate::types::{Command, ExecuteRequest};
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            let engine = TemporalEngine::with_local_dirs(
+                64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+            );
+            engine.load_shard(1);
+            engine
+        };
+        let write = |engine: &TemporalEngine, version: u8| {
+            for index in 0..64u8 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("noplan-{index:04}"), value: vec![version; 64] },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+        };
+        // A dump is on record, so the stage reaches its log step at all.
+        let engine = open();
+        write(&engine, 1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let dump_options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "{dump:?}");
+        drop(runtime);
+        drop(engine);
+
+        // Reopened: the dump is durable, but no frontier is recorded since this load, and the new
+        // writes leave dirty buckets whose claims a fallback plan would read.
+        let engine = open();
+        assert!(engine.storage_dump_wal_sequence(1).unwrap_or(0) > 0, "CONTROL: no dump on record");
+        write(&engine, 2);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let options = StorageManagerOptions { enable_block_gc: true, ..Default::default() };
+        let context = StageContext { options: &options, plan: None };
+        let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
+        let (_, report) = BlockGcStage { runtime: &runtime }.run(
+            1, &mut BlockGcCursor::default(), &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX),
+            &context,
+        );
+        assert!(report.status.ok, "{report:?}");
+        assert_eq!(
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
+            0,
+            "the slab stage built a log plan with no recorded frontier",
+        );
+        assert!(report.page_log_reclaim.is_none(), "the slab stage truncated the log with no recorded frontier");
+    }
 
     #[test]
     fn a_closed_slab_gate_retires_rolled_wal_after_follower_release() {
