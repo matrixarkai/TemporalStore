@@ -67,6 +67,10 @@ mod manifest_slab_ids_copy_no_manifest_tests;
 mod completion_identity_tests;
 
 #[cfg(test)]
+#[path = "reads_stay_whole_through_the_index_stage_tests.rs"]
+mod reads_stay_whole_through_the_index_stage_tests;
+
+#[cfg(test)]
 #[path = "qualified_empty_owner_tests.rs"]
 mod qualified_empty_owner_tests;
 
