@@ -584,10 +584,9 @@ impl TemporalEngine {
         // walk's only remaining product is the report field -- which is why it survived, and why
         // that field is now an `Option` rather than a vector that reads as a measured zero.
         //
-        // The walk is NOT deleted, and one caller can still demand it below:
-        // `dump_refreshes_a_vacated_slab` selects a dump with no bucket dirty, and needs the full
-        // bucket list to do it. That branch takes the walk itself, so skipping here cannot starve
-        // it -- see the `get_or_insert_with` at its site.
+        // The walk is NOT deleted, and the full dump forced by item amplification below still
+        // takes it itself (`get_or_insert_with` at its site), so skipping here cannot starve it.
+        // The relocation refresh no longer needs it: it reads its buckets off the manifests.
         //
         // WHICH BUCKETS ARE DIRTY is read off their own nodes in the same lock acquisition, and the
         // filter below asks that instead of `dirty_object_count > 0`. See `dirty_bucket_nodes`: the
@@ -937,54 +936,57 @@ impl TemporalEngine {
         // on the next round. Nothing is destroyed while a manifest still needs it: the order is
         // dump, prune, then collect, each in its own round.
         //
-        // TERMINATING BY CONSTRUCTION, which is what keeps this off a busy shard and off a loop.
-        // The condition reads the NEWEST manifest only, and the dump it selects BECOMES the
-        // newest and names live slabs alone -- so it cannot ask twice for the same vacated slab.
-        // An OLDER manifest kept because it is the only dump covering some bucket can still hold
-        // a slab back; that is a retention decision this does not override, and it does not
-        // re-arm this either.
+        // TERMINATION: each refresh covers its buckets in a newer manifest, so the set below only
+        // shrinks -- provided every bucket in it is one a dump can cover; the counter
+        // `relocation_dump_rounds_without_progress` says when one is not.
+        // THE BUCKETS A DUMP MUST STILL REFRESH BEFORE A VACATED SLAB IS RELEASED, from every durable
+        // manifest that names one (`relocation_dump_selection`), added after the dirty buckets and
+        // within the round's cap, with at least one slot whenever the set is not empty. A capped
+        // slice a round: the next round's set is what is still uncovered, so the vacated slab is
+        // released once newer manifests cover every bucket of the manifests naming it.
         //
-        // RE-CHECKED after `block_slab_ids` was widened to every slab the manifest's whole-shard
-        // index can install, rather than only the dumped buckets'. The argument turns on one
-        // premise -- that a fresh dump names LIVE slabs only -- and widening makes that premise
-        // exact rather than weakening it: the widened set is derived from the live block refs of
-        // the index the dump exports, which IS the shard's live slab set at that moment, so every
-        // id in it is live by construction. What changes is how often this fires, not whether it
-        // ends: a slab holding nothing but unnamed-bucket blocks is now named, so vacating it now
-        // arms this where before it armed nothing and the slab was destroyed under a manifest
-        // that needed it. Each firing still replaces the newest manifest with one naming live
-        // slabs alone, so it still cannot fire twice for the same vacated slab.
-        let latest_manifest_names_a_vacated_slab = latest_bucket_dump_manifest
-            .as_ref()
-            .map(|manifest| {
-                manifest
-                    .block_slab_ids
-                    .iter()
-                    .any(|block_slab_id| stale_block_slab_set.contains(block_slab_id))
-            })
-            .unwrap_or(false);
-        let dump_refreshes_a_vacated_slab = !explicit_buckets
-            && selected_dump_buckets.is_empty()
-            && latest_manifest_names_a_vacated_slab;
-        if dump_refreshes_a_vacated_slab {
-            // Every bucket the shard holds now, and NOT truncated to
-            // `max_dump_buckets_per_round`. A replacement that covers less than what it
-            // supersedes supersedes nothing: the older manifest stays retained for the coverage
-            // it alone holds, the slab stays pinned, and the round above will not ask again. The
-            // cap costs nothing to skip here -- `create_bucket_dump_manifest` exports the whole
-            // index whatever the selection is, so a narrower one would be the same work for a
-            // result that releases nothing.
-            //
-            // THIS BRANCH FIRES ON AN IDLE SHARD BY DESIGN -- no bucket is dirty, which is
-            // precisely the state that skipped the walk at the top of this function. So take it
-            // here. `get_or_insert_with` walks only if the plan has not already, which keeps a
-            // dirty round at one walk and makes this the only round that pays for a second.
-            selected_dump_buckets = bucket_summaries
-                .get_or_insert_with(|| self.bucket_storage_summaries(request.shard_id))
-                .iter()
-                .map(|summary| summary.routing_bucket)
-                .collect::<Vec<_>>();
-        }
+        // An unreadable listing asks for no refresh: nothing is released by not dumping, and the
+        // collector refuses its round on the same error.
+        //
+        // A QUIET ROUND PAYS NOTHING: with no stale slab there is nothing to release, and the
+        // manifests are not listed.
+        let relocation_buckets = if explicit_buckets
+            || full_dump_forced_by_item_amplification
+            || stale_block_slab_set.is_empty()
+        {
+            BTreeSet::new()
+        } else {
+            match list_bucket_dump_manifests_shared_at(&self.index_dir, request.shard_id) {
+                Ok(manifests) => {
+                    // A shard `infos` does not know falls back to the whole range: that DISABLES the
+                    // range guard rather than filtering every bucket out, the safe direction -- a
+                    // refresh too many costs a dump, a refresh too few pins a slab.
+                    let (start, end) = self
+                        .infos
+                        .read()
+                        .expect("info lock poisoned")
+                        .get(&request.shard_id)
+                        .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
+                        .unwrap_or((0, u32::MAX));
+                    let needed = relocation_dump_selection::relocation_dump_buckets(
+                        &manifests, &stale_block_slab_set, start..=end,
+                    );
+                    relocation_dump_selection::note_relocation_set(
+                        request.shard_id,
+                        relocation_dump_selection::newest_manifest_id(&manifests),
+                        needed.len(),
+                    );
+                    needed
+                }
+                Err(_) => BTreeSet::new(),
+            }
+        };
+        let dump_refreshes_a_vacated_slab = relocation_dump_selection::add_relocation_buckets(
+            &mut selected_dump_buckets,
+            &relocation_buckets,
+            request.max_dump_buckets_per_round,
+            &BTreeSet::new(),
+        );
         let delayed_destroy_reports = self
             .block_store
             .delayed_destroy_slab_reports()
@@ -1008,14 +1010,15 @@ impl TemporalEngine {
                 .then_with(|| left.block_slab_id.cmp(&right.block_slab_id))
         });
         let mut reasons = Vec::new();
+        // A distinct reason, not "dirty_slot_dump": an operator reading the plan needs to see that
+        // this dump is the collector's precondition rather than a write being checkpointed. It is
+        // also how the dump writer knows to write a WHOLE image: a delta settles no relocation.
         if dump_refreshes_a_vacated_slab {
-            // A distinct reason, not "dirty_slot_dump": no bucket is dirty, and an operator
-            // reading the plan needs to see that this dump is the collector's precondition
-            // rather than a write being checkpointed.
             reasons.push("slot_dump_refresh_after_relocation".to_string());
-        } else if !selected_dump_buckets.is_empty() {
+        }
+        if selected_dump_buckets.iter().any(|bucket| !relocation_buckets.contains(bucket)) {
             reasons.push("dirty_slot_dump".to_string());
-        } else if dump_delayed && !dirty_buckets.is_empty() {
+        } else if !dump_refreshes_a_vacated_slab && dump_delayed && !dirty_buckets.is_empty() {
             reasons.push("dirty_slot_dump_delayed".to_string());
         }
         if !stale_block_slab_ids.is_empty() {
