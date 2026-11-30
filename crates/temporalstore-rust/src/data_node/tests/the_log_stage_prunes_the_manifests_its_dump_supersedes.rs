@@ -119,9 +119,14 @@ fn a_held_compaction_pass_lock_skips_the_prune_instead_of_waiting() {
     write_all(&runtime, 1);
     dumped_round(&runtime);
     write_all(&runtime, 2);
-    // The lock is held on this thread, so a stage that waited for it would never return; a
-    // `try_lock` on the holding thread reports it busy.
-    runtime.inner.engine.with_compaction_pass_lock_held_for_test(1, || dumped_round(&runtime));
+    // Another thread holds the lock and lets go after 30 s at the latest. A stage that waited for
+    // it would return only after that, find the lock free and prune, which the asserts below
+    // catch; a stage that skips returns at once.
+    let started = std::time::Instant::now();
+    runtime.inner.engine.with_compaction_pass_lock_held_for_test(
+        1, std::time::Duration::from_secs(30), || dumped_round(&runtime));
+    assert!(started.elapsed() < std::time::Duration::from_secs(25),
+        "the round waited {:?} for the held lock", started.elapsed());
     let stats = runtime.stats();
     assert_eq!(stats.storage_manager_wal_stage_manifest_work_skipped_busy, 1, "the held lock was not reported as a skip");
     assert_eq!(stats.storage_manager_wal_stage_manifests_pruned, 0, "pruned while the lock was held");

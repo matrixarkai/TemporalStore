@@ -1057,13 +1057,32 @@ impl TemporalEngine {
         Some(self.roll_forward_bucket_dump_installs_locked(shard_id))
     }
 
-    /// Runs `body` with the shard's compaction pass lock held on this thread, as a compaction slice
-    /// or an install would hold it.
+    /// Runs `body` while ANOTHER thread holds the shard's compaction pass lock, as a compaction
+    /// slice or an install would. The holder lets go when `body` returns, or after `release_after`
+    /// whatever happens: a path in `body` that waits for the lock then proceeds late instead of
+    /// hanging the test, and finds the lock free, so its test fails rather than stalls.
     #[cfg(test)]
-    pub(crate) fn with_compaction_pass_lock_held_for_test<R>(&self, shard_id: ShardId, body: impl FnOnce() -> R) -> R {
+    pub(crate) fn with_compaction_pass_lock_held_for_test<R>(
+        &self,
+        shard_id: ShardId,
+        release_after: std::time::Duration,
+        body: impl FnOnce() -> R,
+    ) -> R {
         let slot = self.pass_slot(shard_id);
-        let _held = slot.lock().expect("compaction pass lock poisoned");
-        body()
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let slot = &slot;
+            scope.spawn(move || {
+                let _held = slot.lock().expect("compaction pass lock poisoned");
+                held_tx.send(()).expect("test body gone");
+                let _ = done_rx.recv_timeout(release_after);
+            });
+            held_rx.recv().expect("the holder never took the lock");
+            let result = body();
+            let _ = done_tx.send(());
+            result
+        })
     }
 
     /// The roll-forward itself; the caller holds the shard's compaction pass lock.
