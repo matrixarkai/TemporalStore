@@ -7,6 +7,46 @@ use super::record::sha256_bytes;
 
 impl BlockStore {
     pub fn read(&self, address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
+        let record = self.read_record(address)?;
+        self.decode_read_record(&record, address)
+    }
+
+    /// One block, for a client read of `shard_id`: the block cache first, when one is attached.
+    ///
+    /// THE ONLY READ THAT GOES THROUGH THE BLOCK CACHE. A hit is the raw record, decoded and
+    /// checked exactly as a slab read is; a hit that does not decode is removed and the read goes
+    /// to the slab. A miss reads the slab and, once the record decodes, caches the raw record --
+    /// the one fill the block cache has. [`BlockStore::read`] stays uncached for every other
+    /// reader: recovery, compaction, warm-up and reports read the slab and leave the cache alone.
+    pub(crate) fn read_block_cached(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        let Some(cache) = self.block_cache() else {
+            return self.read(address);
+        };
+        let key = block_cache::BlockCache::key(
+            self.store_id(),
+            shard_id,
+            address.block_slab_id(),
+            address.offset(),
+            address.length(),
+        );
+        if let Some(record) = cache.get(&key) {
+            match self.decode_read_record(&record, address) {
+                Ok(payload) => return Ok(payload),
+                Err(_) => cache.remove_corrupt(&key),
+            }
+        }
+        let record = self.read_record(address)?;
+        let payload = self.decode_read_record(&record, address)?;
+        cache.put(key, record);
+        Ok(payload)
+    }
+
+    /// The block's record exactly as it sits in the slab: header, checksum and payload.
+    fn read_record(&self, address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
         // On-demand lazy recovery: if this slab lives only in shared storage after a
         // metadata-only restore, fetch + cache it before serving the read.
         self.ensure_slab_present(address.block_slab_id())?;
@@ -25,8 +65,12 @@ impl BlockStore {
         // Charged before the decode, not after. A read that reached the disk cost the disk
         // whether or not the record on it decodes, and the old order left a failed decode
         // looking like a read that never happened.
-        let bytes = read.charge(&self.read_view.counters);
-        let decoded = decode_block_record(&bytes, address)?;
+        Ok(read.charge(&self.read_view.counters))
+    }
+
+    /// A record's payload, decoded and checked against the address that named it.
+    fn decode_read_record(&self, bytes: &[u8], address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
+        let decoded = decode_block_record(bytes, address)?;
         // `decode_block_record` just verified this payload against the CRC32C stored in the
         // record envelope, and cross-checked the record header's block id against this address.
         // It cross-checks NOTHING ELSE: the header carries no object id and no routing bucket, so
@@ -460,12 +504,19 @@ mod read_entry_point_counting {
         let store = BlockStore::new(dir.path());
         let address = store.append(b"counted-payload").unwrap();
         let slab = address.block_slab_id();
+        let block_address = address.clone();
 
         let entry_points: Vec<(&str, Exercise)> = vec![
             (
                 "read",
                 Box::new(move |store: &BlockStore| {
                     store.read(&address).unwrap();
+                }),
+            ),
+            (
+                "read_block_cached",
+                Box::new(move |store: &BlockStore| {
+                    store.read_block_cached(1, &block_address).unwrap();
                 }),
             ),
             (
@@ -491,8 +542,8 @@ mod read_entry_point_counting {
         // VACUITY FLOOR. A table that lost its rows would pass every assertion below.
         assert_eq!(
             entry_points.len(),
-            4,
-            "the store has four read entry points; the table must name every one",
+            5,
+            "the store has five read entry points; the table must name every one",
         );
 
         let mut exercised = 0usize;
