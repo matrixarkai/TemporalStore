@@ -12,9 +12,13 @@
 //! forgotten goes back into the policy. A key the policy holds as a device entry and the device
 //! cannot produce is read once more (a write may have been landing) and is a miss if still absent.
 //! An entry the policy drops or evicts has its bytes deleted from the device.
+//!
+//! LOCKS. Every call into the store takes the tier's store lock shared; opening takes it whole. An
+//! entry the policy evicts on a put is deleted from the store inside the put, while the policy's
+//! list and index are still locked; an entry the maintainer drops is deleted after its pass.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use super::block_cache_slru::{Evicted, SlruTier};
 
@@ -30,6 +34,7 @@ pub(crate) enum DiskHit {
 pub(crate) struct DiskTier {
     policy: SlruTier,
     db: Arc<rocksdb::DB>,
+    store: Arc<RwLock<()>>,
 }
 
 impl std::fmt::Debug for DiskTier {
@@ -38,7 +43,12 @@ impl std::fmt::Debug for DiskTier {
     }
 }
 
-fn delete_all(db: &rocksdb::DB, dropped: Vec<Evicted>) {
+fn shared(store: &RwLock<()>) -> std::sync::RwLockReadGuard<'_, ()> {
+    store.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn delete_all(db: &rocksdb::DB, store: &RwLock<()>, dropped: Vec<Evicted>) {
+    let _store = shared(store);
     for (key, _) in dropped {
         let _ = db.delete(key.as_bytes());
     }
@@ -47,20 +57,29 @@ fn delete_all(db: &rocksdb::DB, dropped: Vec<Evicted>) {
 impl DiskTier {
     /// A disk tier of `capacity` bytes whose store lives under `dir` (expected empty).
     pub(crate) fn open(dir: &Path, capacity: usize, maintainer: bool) -> Result<Self, String> {
-        let mut options = rocksdb::Options::default();
-        options.create_if_missing(true);
-        let db = Arc::new(rocksdb::DB::open(&options, dir).map_err(|error| error.to_string())?);
-        let dropped_db = Arc::clone(&db);
+        let store = Arc::new(RwLock::new(()));
+        let db = {
+            let _whole = store.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut options = rocksdb::Options::default();
+            options.create_if_missing(true);
+            Arc::new(rocksdb::DB::open(&options, dir).map_err(|error| error.to_string())?)
+        };
+        let (dropped_db, dropped_store) = (Arc::clone(&db), Arc::clone(&store));
         let policy = SlruTier::with_drop(
             capacity,
             maintainer,
-            Some(Box::new(move |dropped| delete_all(&dropped_db, dropped))),
+            Some(Box::new(move |dropped| delete_all(&dropped_db, &dropped_store, dropped))),
         );
-        Ok(Self { policy, db })
+        Ok(Self { policy, db, store })
     }
 
-    fn delete_evicted(&self, evicted: Vec<Evicted>) {
-        delete_all(&self.db, evicted);
+    /// Files `key` in the policy; what that evicts is deleted from the store inside the put.
+    fn file(&self, key: Arc<str>, block: Option<Arc<[u8]>>, size: usize) {
+        let (db, store) = (&self.db, &self.store);
+        self.policy.put_spilling(key, block, size, &mut |(key, _)| {
+            let _store = shared(store);
+            let _ = db.delete(key.as_bytes());
+        });
     }
 
     /// Whether the policy holds `key`, without stepping it.
@@ -70,14 +89,14 @@ impl DiskTier {
 
     /// Whether the device holds `key`.
     pub(crate) fn device_holds(&self, key: &str) -> bool {
+        let _store = shared(&self.store);
         matches!(self.db.get_pinned(key.as_bytes()), Ok(Some(_)))
     }
 
     /// A memory eviction: the block enters the policy still held in memory. Nothing is written.
     pub(crate) fn put_held(&self, key: Arc<str>, block: Arc<[u8]>) {
         let size = block.len();
-        let evicted = self.policy.put_entry(key, Some(block), size);
-        self.delete_evicted(evicted);
+        self.file(key, Some(block), size);
     }
 
     /// The writer: puts the block on the device unless it is there already, and files it in the
@@ -86,30 +105,38 @@ impl DiskTier {
         if self.device_holds(&key) {
             return false;
         }
-        if self.db.put(key.as_bytes(), block).is_err() {
+        let written = {
+            let _store = shared(&self.store);
+            self.db.put(key.as_bytes(), block).is_ok()
+        };
+        if !written {
             return false;
         }
-        let evicted = self.policy.put_entry(key, None, block.len());
-        self.delete_evicted(evicted);
+        self.file(key, None, block.len());
         true
     }
 
     /// The block under `key` and where it came from.
     pub(crate) fn get(&self, key: &str) -> Option<(Arc<[u8]>, DiskHit)> {
-        let stored = self.db.get(key.as_bytes()).ok().flatten();
+        let stored = {
+            let _store = shared(&self.store);
+            self.db.get(key.as_bytes()).ok().flatten()
+        };
         let held = self.policy.lookup(key);
         match (stored, held) {
             (Some(bytes), held) => {
                 if held.is_none() {
                     let size = bytes.len();
-                    let evicted = self.policy.put_entry(Arc::from(key), None, size);
-                    self.delete_evicted(evicted);
+                    self.file(Arc::from(key), None, size);
                 }
                 Some((Arc::from(bytes), DiskHit::Device))
             }
             (None, Some(Some(block))) => Some((block, DiskHit::Held)),
             (None, Some(None)) => {
-                let again = self.db.get(key.as_bytes()).ok().flatten()?;
+                let again = {
+                    let _store = shared(&self.store);
+                    self.db.get(key.as_bytes()).ok().flatten()?
+                };
                 Some((Arc::from(again), DiskHit::Device))
             }
             (None, None) => None,
@@ -118,7 +145,13 @@ impl DiskTier {
 
     pub(crate) fn delete(&self, key: &str) {
         self.policy.remove(key);
+        let _store = shared(&self.store);
         let _ = self.db.delete(key.as_bytes());
+    }
+
+    /// Forgets `key` in the policy only; the device keeps its bytes until a write or a drop.
+    pub(crate) fn forget(&self, key: &str) {
+        self.policy.remove(key);
     }
 
     pub(crate) fn policy_used(&self) -> usize {
