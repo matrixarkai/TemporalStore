@@ -3,6 +3,15 @@
 
 //! Expiry at scale: a round costs the DUE set, not the keyspace.
 //!
+//! SCOPE, since the periodic in-memory expire became a bucket cursor
+//! (`in_memory_expiry_scan`, pinned by
+//! `the_periodic_in_memory_expire_walks_a_bucket_cursor_and_restarts_after_an_empty_scan`):
+//! everything below is about the EXPLICIT sweep (`sweep_expired_records_with_request`) and the
+//! cold half of the maintenance round, which still read the deadline-ordered index. The periodic
+//! in-memory half walks `max_hot_buckets_per_round` buckets a round, so a due key there is found
+//! when the cursor reaches its bucket. A read never returns it meanwhile: every command arm drops
+//! an expired key first (`drop_if_expired`).
+//!
 //! WHAT IS BEING DEFENDED. `expiry_by_deadline` is a `BTreeMap<(deadline_ms, key), ()>` kept
 //! beside the key-ordered `expires_at_ms`. Because it is ordered by deadline, the keys that are
 //! due are a PREFIX of it, so the sweep reads `due_window` -- which stops at the first deadline in
@@ -143,6 +152,80 @@ fn write_keys(engine: &TemporalEngine, shard_id: ShardId, keys: Vec<(String, u64
 /// the whole shard index once. That residual is measured and explained in
 /// `a_round_looks_at_the_due_set_not_the_keyspace`. The claim here is about the number of records
 /// a round has to LOOK AT to find what is due, which is what the ordered index changed.
+/// A DUE KEY THE PERIODIC CURSOR HAS NOT REACHED READS AS ABSENT AT ONCE, AND IS RECLAIMED WITHIN
+/// ONE PASS OF THE CURSOR.
+///
+/// The periodic in-memory expire walks `HOT_LIMIT` buckets a round, so a due key sitting behind
+/// 100,000 live keys stays resident until the cursor reaches its bucket. A reader must never
+/// see it meanwhile: every command arm drops an expired key before it answers
+/// (`drop_if_expired`). Two due keys are planted in buckets the first round does not reach.
+/// One is READ before the cursor gets there and must come back absent. The other is left alone
+/// and must be gone within `ceil(buckets / HOT_LIMIT) + 1` rounds, the length of one full pass
+/// plus the empty scan that ends it.
+#[test]
+fn a_due_key_the_cursor_has_not_reached_reads_as_absent_and_is_reclaimed_within_one_pass() {
+    const LIVE_KEYS: usize = 100_000;
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let mut seed: Vec<(String, u64)> =
+        (0..LIVE_KEYS).map(|index| (format!("live-{index:08}"), 3_600_000u64)).collect();
+    seed.extend((0..200).map(|index| (format!("due-{index:04}"), 1u64)));
+    write_keys(&engine, 1, seed);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let round = || engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: HOT_LIMIT, max_cold_buckets_per_round: 0,
+        load_cold_buckets: false,
+    }).expect("shard 1 is loaded");
+    let first = round();
+    assert_eq!(first.hot_buckets_scanned, HOT_LIMIT);
+
+    // Two due keys the first round did not reach: still held, deadline passed.
+    let (buckets, unreached) = engine.shards.with_state(1, |shard| {
+        let shard = shard.expect("shard 1 loaded");
+        let unreached: Vec<String> = (0..200)
+            .map(|index| format!("due-{index:04}"))
+            .filter(|key| shard.expires_at_ms().contains_key(key.as_str()))
+            .take(2)
+            .collect();
+        (shard.bucket_index.bucket_map.len(), unreached)
+    });
+    assert!(buckets > 2 * HOT_LIMIT, "the fixture spans only {buckets} buckets");
+    assert_eq!(unreached.len(), 2, "every due key was reached in one round; the fixture proves nothing");
+    let (read_key, left_key) = (&unreached[0], &unreached[1]);
+
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: read_key.clone() },
+    });
+    assert_eq!(
+        response.response,
+        CommandResponse::Bytes { value: None },
+        "a due key the cursor has not reached was returned to a reader"
+    );
+
+    let pass = buckets.div_ceil(HOT_LIMIT) + 1;
+    let mut rounds = 1usize;
+    while rounds < pass + 1 {
+        let still_held = engine.shards.with_state(1, |shard| {
+            shard.expect("shard 1 loaded").expires_at_ms().contains_key(left_key.as_str())
+        });
+        if !still_held {
+            break;
+        }
+        round();
+        rounds += 1;
+    }
+    let still_held = engine.shards.with_state(1, |shard| {
+        shard.expect("shard 1 loaded").expires_at_ms().contains_key(left_key.as_str())
+    });
+    assert!(
+        !still_held,
+        "a due key was still held after {rounds} rounds; one cursor pass over {buckets} buckets is {pass}"
+    );
+    println!("  due key reclaimed after {rounds} rounds (one pass over {buckets} buckets = {pass})");
+}
+
 #[test]
 fn an_expired_key_is_removed_in_one_round_behind_a_hundred_thousand_live_keys() {
     const LIVE_KEYS: usize = 100_000;

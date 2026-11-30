@@ -727,6 +727,96 @@ fn hot_expiry_proceeds_while_an_independently_live_related_record_is_cold() {
     }
 }
 
+/// THE PERIODIC IN-MEMORY EXPIRE IS A BUCKET CURSOR: `limit` buckets a round, every object in
+/// each in-memory bucket checked against its own deadline, and a restart after an empty scan.
+///
+/// Every key is due, and the keys spread over far more than `LIMIT` buckets. So round one must
+/// scan exactly `LIMIT` buckets and remove exactly the due keys that route into the first
+/// `LIMIT` buckets in bucket order, no more. Later rounds walk on until a scan comes back empty,
+/// which resets the cursor, and by then every due key is gone. Run on the default (sync) write
+/// path and on the async path, because the scan finds an object through its bucket's entries.
+#[test]
+fn the_periodic_in_memory_expire_walks_a_bucket_cursor_and_restarts_after_an_empty_scan() {
+    const LIMIT: usize = 100;
+    const KEYS: usize = 3_000;
+    for async_path in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = if async_path {
+            engine_at(dir.path(), "cursor")
+        } else {
+            let engine = TemporalEngine::with_local_dirs(
+                64 * 1024, dir.path().join("cursor"), dir.path().join("blocks"),
+                dir.path().join("indexes"),
+            );
+            engine.load_shard(1);
+            engine
+        };
+        for chunk in (0..KEYS).collect::<Vec<_>>().chunks(500) {
+            let response = engine.batch_execute(crate::types::BatchExecuteRequest {
+                shard_id: 1,
+                commands: chunk.iter().map(|index| Command::StringSetEx {
+                    key: format!("cursor-{index:06}"), value: vec![b'v'; 16], ttl_ms: 1,
+                }).collect(),
+            });
+            assert!(response.status.ok, "seed write failed: {:?}", response.status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let (buckets, first_window_keys) = engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            let (start, end) = shard.routing_range();
+            let first: std::collections::BTreeSet<u32> =
+                shard.bucket_index.bucket_map.iter().map(|(bucket, _)| *bucket).take(LIMIT).collect();
+            let keys = (0..KEYS)
+                .filter(|index| {
+                    let key = format!("cursor-{index:06}");
+                    first.contains(&crate::engine::hashing::block_routing_bucket(&key, start, end))
+                })
+                .count();
+            (shard.bucket_index.bucket_map.len(), keys)
+        });
+        assert!(
+            buckets > 2 * LIMIT,
+            "async={async_path}: the fixture holds only {buckets} buckets; it must span several \
+             rounds or a whole-shard walk passes"
+        );
+        assert!(first_window_keys > 0 && first_window_keys < KEYS);
+
+        let round = || engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+            shard_id: 1, max_hot_buckets_per_round: LIMIT, max_cold_buckets_per_round: 0,
+            load_cold_buckets: false,
+        }).unwrap();
+        let first = round();
+        assert_eq!(
+            (first.hot_buckets_scanned, first.expired_records_removed),
+            (LIMIT, first_window_keys),
+            "async={async_path}: round one must scan exactly {LIMIT} buckets and remove exactly \
+             the due keys in them"
+        );
+
+        let mut removed = first.expired_records_removed;
+        let mut rounds = 1usize;
+        loop {
+            let report = round();
+            rounds += 1;
+            removed += report.expired_records_removed;
+            if report.hot_buckets_scanned == 0 {
+                break;
+            }
+            assert!(report.hot_buckets_scanned <= LIMIT);
+            assert!(rounds <= buckets / LIMIT + 2, "async={async_path}: the cursor never reached the end");
+        }
+        assert_eq!(removed, KEYS, "async={async_path}: a full pass did not expire every due key");
+        assert_eq!(rounds, buckets.div_ceil(LIMIT) + 1, "async={async_path}: one empty scan ends a pass");
+        assert!(
+            engine.shards.with_state(1, |shard| {
+                crate::engine::recovery_sweep_compact::hot_expiry_bucket_cursor(shard.unwrap())
+            }).is_none(),
+            "async={async_path}: an empty scan must reset the cursor"
+        );
+    }
+}
+
 #[test]
 fn maintenance_zero_expiry_budgets_leave_both_residency_classes_untouched() {
     let dir = tempfile::tempdir().unwrap();

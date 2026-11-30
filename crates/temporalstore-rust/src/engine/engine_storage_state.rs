@@ -328,7 +328,9 @@ pub(super) struct ShardState {
     /// `expires_at_ms` above: the ordering here is the whole point of this map and is untouched,
     /// but the characters it orders are the ones that map already holds.
     pub(super) expiry_by_deadline: BTreeMap<(u64, Arc<str>), ()>,
-    /// Last inspected deadlines for the bounded hot and cold maintenance scans.
+    /// Where the bounded maintenance scans stopped. The HOT slot holds the in-memory bucket
+    /// cursor (the routing bucket, in the first element; see `in_memory_expiry_scan`). The COLD
+    /// slot holds the last inspected deadline of the cold due window.
     #[serde(skip)]
     pub(super) expiry_scan_positions: [Option<(u64, Arc<str>)>; 2],
     // ONE FIELD FOR BOTH ADDRESS MAPS NOW, keyed by `AddressMap`, behind `strings()` /
