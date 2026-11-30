@@ -107,9 +107,13 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// Ticks a counter-gated slot waits after a run that made no progress, unless new work arrives
+/// first: 10 ticks, 300 ms at the default tick.
+pub(crate) const SLOT_BACKOFF_TICKS: u32 = 10;
+
 /// Whether a counter-gated slot's run moved anything: a dump for the write-ahead-log slot, a freed
-/// bucket or a cache invalidation for the memory slot. A run that did not progress waits for its
-/// period before the counter may run it again.
+/// bucket or a cache invalidation for the memory slot. A run that did not progress backs off
+/// (`SLOT_BACKOFF_TICKS`, or until new work arrives).
 fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> bool {
     match slot {
         HeavySlot::WalReclaim => report.wal_reclaim_round.dumped,
@@ -2571,10 +2575,11 @@ fn record_pressure_phases(
                 // A slot whose every input is a counter runs exactly when the counter says so: no
                 // period, as every stage in the design runs each round behind its own threshold.
                 // One exception keeps a held stage from repeating its work every tick: a run that
-                // made no progress (a dump the gate declined, an eviction that freed nothing)
-                // leaves the slot waiting for its period until it progresses again.
+                // made no progress (a dump the gate declined, an eviction that freed nothing) backs
+                // off for at most `SLOT_BACKOFF_TICKS` ticks, ending early on the first tick new
+                // work arrives (its work stamp moves). Never for the whole period.
                 SlotGate::Counter(has_work) => {
-                    has_work && (!state.is_stalled(slot) || state.is_due(slot, now))
+                    has_work && !state.backing_off(slot, self.slot_work_stamp(shard_id, slot))
                 }
                 // A slot with an input that is not yet a counter keeps its period (and its `More`).
                 SlotGate::Period => state.is_due(slot, now),
@@ -2584,7 +2589,16 @@ fn record_pressure_phases(
             }
             let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
             if matches!(gate, SlotGate::Counter(_)) {
-                state.set_stalled(slot, !slot_made_progress(slot, &report));
+                if slot_made_progress(slot, &report) {
+                    state.clear_backoff(slot);
+                } else {
+                    state.start_backoff(slot, SLOT_BACKOFF_TICKS, self.slot_work_stamp(shard_id, slot));
+                    self.inner
+                        .stats
+                        .lock()
+                        .expect("runtime stats lock poisoned")
+                        .storage_manager_slot_backoffs += 1;
+                }
             }
             ran.push((slot, report));
         }
@@ -2664,6 +2678,18 @@ fn record_pressure_phases(
         let wal_bytes_pressure =
             options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
         SlotGate::Counter(records >= options.min_undumped_wal_records.max(1) || wal_bytes_pressure)
+    }
+
+    /// What a counter-gated slot's work looks like now, from the same counters as its gate: the
+    /// log's last sequence for the write-ahead-log slot (a new write moves it) and the resident
+    /// bytes for the memory slot. A backoff ends early when this moves.
+    pub(crate) fn slot_work_stamp(&self, shard_id: ShardId, slot: HeavySlot) -> u64 {
+        let engine = &self.inner.engine;
+        match slot {
+            HeavySlot::WalReclaim => engine.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence,
+            HeavySlot::Memory => engine.bucket_index_resident_bytes_gauge(shard_id),
+            HeavySlot::PageGc | HeavySlot::IndexGc | HeavySlot::Compaction => 0,
+        }
     }
 
     /// The shard's undumped log as `(records, bytes)`, from counters only: the oldest dirty claim
