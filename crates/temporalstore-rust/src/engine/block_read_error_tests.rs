@@ -100,6 +100,45 @@ fn a_read_of_a_damaged_block_answers_block_read_failed_and_never_not_found() {
     assert!(matches!(missing.response, CommandResponse::Bytes { value: None }));
 }
 
+/// A LIVE value carried only in the log, whose record can no longer be reached, is lost exactly as a
+/// torn slab block is, and is answered the same way. Only a caller that answers an unreadable block
+/// itself (a declined set fold) may treat that read's `None` as anything else.
+#[test]
+fn a_live_value_whose_log_record_is_gone_answers_block_read_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    assert!(engine.set_config(crate::control::SetConfigRequest {
+        shard_id: 1,
+        config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+    }).ok);
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "live".to_string(), value: vec![b'l'; 64] },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    let live = address(&engine, "live");
+    assert!(crate::wal_record::is_wal_resident(live.block_slab_id()),
+        "PRECONDITION: the value must be carried only in the log, or the test proves nothing");
+    // The record answers while it is reachable.
+    engine.cache.invalidate_shard(1).unwrap();
+    let before_loss = get(&engine, "live");
+    assert!(before_loss.status.ok, "{:?}", before_loss.status);
+    assert!(matches!(before_loss.response, CommandResponse::Bytes { value: Some(ref v) } if v == &vec![b'l'; 64]),
+        "{:?}", before_loss.response);
+
+    // THE RECORD IS GONE: no registration resolves the block any more, and no cached copy holds it.
+    super::block_in_wal::clear_shard(&engine.block_store, 1);
+    engine.cache.invalidate_shard(1).unwrap();
+
+    let before = block_read_failure::total();
+    let lost = get(&engine, "live");
+    assert!(!lost.status.ok,
+        "a live value whose log record is gone answered ok with {:?}: a lost write read as a missing key",
+        lost.response);
+    assert_eq!(lost.status.code, "block_read_failed", "{:?}", lost.status);
+    assert!(block_read_failure::total() > before, "the failed read was not counted");
+}
+
 #[test]
 fn the_metric_names_unreadable_indexed_blocks() {
     let dir = tempfile::tempdir().unwrap();

@@ -10812,15 +10812,11 @@ fn read_block_frame_from_storage(
         return Some(bytes);
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
-    // it. That is not the absence of a value, and it must not reach a client as one.
-    //
-    // Only for a block filed in a slab. A log-resident address has no slab copy to fail: once the
-    // record carrying it is gone (a tombstoned element replayed after a restart, say) the caller's
-    // `None` is the element's real absence, and the store's refusal of the synthetic slab says
-    // nothing about the data.
-    if !crate::wal_record::is_wal_resident(address.block_slab_id()) {
-        block_read_failure::note(shard_id, address, &store_error);
-    }
+    // it. That is not the absence of a value, and it must not reach a client as one -- whether the
+    // block was filed in a slab or carried in the log: a live element whose log record is gone is
+    // as lost as one whose slab is torn. A caller with its own answer for an unreadable block says
+    // so with `block_read_failure::handled_by_caller`.
+    block_read_failure::note(shard_id, address, &store_error);
     None
 }
 
@@ -10841,6 +10837,7 @@ pub(crate) mod block_read_failure {
 
     thread_local! {
         static NOTED: RefCell<Option<String>> = const { RefCell::new(None) };
+        static HANDLED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// Block reads that failed although the index named the block, since the process started.
@@ -10848,7 +10845,28 @@ pub(crate) mod block_read_failure {
         FAILURES.load(Ordering::Relaxed)
     }
 
+    /// Run `read` as a caller that answers an unreadable block itself and counts that answer.
+    ///
+    /// For the reads whose `None` the caller does not pass on as a value: a probe it declines and
+    /// replaces with another authority. Such a failure is neither the command's error nor an
+    /// unreadable indexed block, so it is not noted and not counted here; the caller's own counter
+    /// is the record. Anything outside the scope is noted as before.
+    pub(crate) fn handled_by_caller<T>(read: impl FnOnce() -> T) -> T {
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                HANDLED.with(|depth| depth.set(depth.get() - 1));
+            }
+        }
+        HANDLED.with(|depth| depth.set(depth.get() + 1));
+        let _leave = Leave;
+        read()
+    }
+
     pub(super) fn note(shard_id: ShardId, address: &ElementEntry, error: &BlockStoreError) {
+        if HANDLED.with(|depth| depth.get()) > 0 {
+            return;
+        }
         FAILURES.fetch_add(1, Ordering::Relaxed);
         NOTED.with(|noted| {
             noted.borrow_mut().get_or_insert_with(|| {
