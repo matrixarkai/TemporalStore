@@ -48,7 +48,7 @@ fn visit_compaction_addresses(
 mod compaction_slices;
 pub(crate) use compaction_slices::PassSlot;
 #[allow(unused_imports)]
-pub(crate) use compaction_slices::{SliceProgress, COMPACTION_SLICE_KEYS};
+pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[cfg(test)]
 pub(crate) use compaction_slices::set_slice_boundary_for_test;
 
@@ -63,6 +63,10 @@ mod compaction_retention_tests;
 #[cfg(test)]
 #[path = "compaction_slice_tests.rs"]
 mod compaction_slice_tests;
+
+#[cfg(test)]
+#[path = "compaction_slice_copy_tests.rs"]
+mod compaction_slice_copy_tests;
 
 #[cfg(test)]
 #[path = "relocation_fold_tests.rs"]
@@ -300,6 +304,14 @@ static SLAB_CONFIRM_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 thread_local! {
     /// Per thread, so a guard is not disturbed by tests running beside it.
     static WHOLE_LIVE_SLAB_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Confirmation passes completed on this thread. Per thread for the same reason.
+    static SLAB_CONFIRM_PASSES_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Confirmation passes completed on THIS thread. For the guards that tell a round that confirmed
+/// candidates from one that confirmed nothing.
+pub fn slab_confirm_passes_on_this_thread() -> u64 {
+    SLAB_CONFIRM_PASSES_HERE.with(std::cell::Cell::get)
 }
 
 /// Candidate slabs the tally called dead that a bucket still referenced, since process start.
@@ -317,6 +329,73 @@ pub fn slab_confirm_passes() -> u64 {
 /// paths no longer take one when the tally can be confirmed.
 pub fn whole_live_slab_walks() -> u64 {
     WHOLE_LIVE_SLAB_WALKS.with(std::cell::Cell::get)
+}
+
+
+/// Buckets one ROUND of a resumable confirmation pass visits at most (a few slices).
+pub(crate) const SLAB_CONFIRM_BUCKETS_PER_ROUND: usize = 500;
+
+static SLAB_CONFIRM_PENDING_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static ROUND_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make every resumable confirmation round on THIS thread visit at most `buckets` buckets, so a
+/// test can spread a pass over many rounds on a small store. `None` restores the requested budget.
+#[cfg(test)]
+pub(crate) fn set_confirm_round_budget_for_test(buckets: Option<usize>) {
+    ROUND_BUDGET_OVERRIDE.with(|cell| cell.set(buckets));
+}
+
+fn round_budget(requested: usize) -> usize {
+    #[cfg(test)]
+    if let Some(buckets) = ROUND_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return buckets;
+    }
+    requested
+}
+
+/// Rounds that ended with their confirmation pass still in flight, since process start.
+pub fn slab_confirm_pending_rounds() -> u64 {
+    SLAB_CONFIRM_PENDING_ROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Who a resumable confirmation pass belongs to. Collection and purge confirm different candidate
+/// sets (slabs on disk vs slabs in quarantine), so each keeps its own pass rather than restarting
+/// the other's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ConfirmPurpose {
+    /// The whole scan in this call, nothing kept between calls.
+    OneShot,
+    Collect,
+    Purge,
+}
+
+/// A confirmation pass in flight across rounds.
+#[derive(Debug)]
+pub(crate) struct SlabConfirmPass {
+    candidates: std::collections::BTreeSet<u64>,
+    shard_ids: Vec<ShardId>,
+    shard_index: usize,
+    cursor: Option<u32>,
+    found: SlabDeathConfirmation,
+    rounds: u64,
+}
+
+/// What one round of a resumable pass produced.
+#[derive(Debug)]
+pub(crate) enum ConfirmStep {
+    Pending,
+    Done(SlabDeathConfirmation),
+}
+
+/// The live set a round may act on, and whether its confirmation is still in flight.
+#[derive(Debug)]
+pub(crate) struct ConfirmedLive {
+    pub(crate) live: Vec<u64>,
+    pub(crate) pending: bool,
 }
 
 /// What a sliced confirmation found.
@@ -1306,29 +1385,104 @@ impl TemporalEngine {
         &self,
         candidates_of: impl FnOnce(&std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64>,
     ) -> Option<Vec<u64>> {
+        self.live_block_slab_ids_confirming_within(ConfirmPurpose::OneShot, usize::MAX, candidates_of)
+            .map(|confirmed| confirmed.live)
+    }
+
+    /// As [`Self::live_block_slab_ids_confirming_candidates`], with the bucket scan spread over
+    /// rounds: this call visits at most `buckets_per_round` buckets (still in holds of at most
+    /// [`SLAB_CONFIRM_BUCKETS_PER_SLICE`]) and the next call for the same `purpose` resumes where it
+    /// stopped. A round whose pass has not visited every bucket yet names NO candidate dead and says
+    /// so in `pending`; the caller decides what that means for it (collection keeps the candidates,
+    /// the purge skips its round rather than restore them).
+    ///
+    /// A pass confirms the candidate set it started with. A slab that became a candidate while the
+    /// pass ran was not looked for in the buckets already visited, so it is not named dead by this
+    /// pass and waits for the next one; a candidate that stopped being one is simply not acted on.
+    pub(crate) fn live_block_slab_ids_confirming_within(
+        &self,
+        purpose: ConfirmPurpose,
+        buckets_per_round: usize,
+        candidates_of: impl FnOnce(&std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64>,
+    ) -> Option<ConfirmedLive> {
         let tally: std::collections::BTreeSet<u64> =
             self.live_block_slab_ids_from_tally()?.into_iter().collect();
         let candidates = candidates_of(&tally);
         let mut live = tally;
         if candidates.is_empty() {
-            return Some(live.into_iter().collect());
+            return Some(ConfirmedLive { live: live.into_iter().collect(), pending: false });
         }
-        let confirmation =
-            self.confirm_dead_slabs_in_bucket_slices(&candidates, SLAB_CONFIRM_BUCKETS_PER_SLICE)?;
-        if confirmation.referenced.is_empty() {
-            live.extend(candidates.difference(&confirmation.dead).copied());
+        let buckets_per_round = round_budget(buckets_per_round);
+        let step = if purpose == ConfirmPurpose::OneShot {
+            ConfirmStep::Done(
+                self.confirm_dead_slabs_in_bucket_slices(&candidates, SLAB_CONFIRM_BUCKETS_PER_SLICE)?,
+            )
         } else {
-            SLAB_CONFIRM_DISAGREEMENTS.fetch_add(
-                confirmation.referenced.len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            live.extend(candidates.iter().copied());
+            self.advance_slab_confirmation(purpose, &candidates, buckets_per_round)?
+        };
+        let pending = match step {
+            ConfirmStep::Pending => {
+                SLAB_CONFIRM_PENDING_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                live.extend(candidates.iter().copied());
+                true
+            }
+            ConfirmStep::Done(confirmation) => {
+                if confirmation.referenced.is_empty() {
+                    live.extend(candidates.difference(&confirmation.dead).copied());
+                } else {
+                    SLAB_CONFIRM_DISAGREEMENTS.fetch_add(
+                        confirmation.referenced.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    live.extend(candidates.iter().copied());
+                }
+                false
+            }
+        };
+        Some(ConfirmedLive { live: live.into_iter().collect(), pending })
+    }
+
+    /// One round of the `purpose`'s resumable confirmation pass, starting one if none is in flight.
+    /// `None` voids the pass (the caller falls back to the whole walk).
+    pub(crate) fn advance_slab_confirmation(
+        &self,
+        purpose: ConfirmPurpose,
+        candidates: &std::collections::BTreeSet<u64>,
+        buckets_per_round: usize,
+    ) -> Option<ConfirmStep> {
+        let mut passes = self.slab_confirm_passes.lock().expect("slab confirm pass lock poisoned");
+        if !passes.contains_key(&purpose) {
+            passes.insert(purpose, self.start_slab_confirm_pass(candidates.clone()));
         }
-        Some(live.into_iter().collect())
+        let pass = passes.get_mut(&purpose).expect("pass just inserted");
+        pass.rounds += 1;
+        let finished = match self.run_slab_confirm_pass(pass, buckets_per_round, SLAB_CONFIRM_BUCKETS_PER_SLICE) {
+            Some(finished) => finished,
+            None => {
+                passes.remove(&purpose);
+                return None;
+            }
+        };
+        if !finished {
+            return Some(ConfirmStep::Pending);
+        }
+        let pass = passes.remove(&purpose).expect("pass present");
+        drop(passes);
+        self.finish_slab_confirm_pass(pass).map(ConfirmStep::Done)
+    }
+
+    /// Rounds and buckets the `purpose`'s in-flight pass has spent so far. For the guards.
+    #[cfg(test)]
+    pub(crate) fn slab_confirm_pass_progress(&self, purpose: ConfirmPurpose) -> Option<(u64, u64)> {
+        self.slab_confirm_passes
+            .lock()
+            .expect("slab confirm pass lock poisoned")
+            .get(&purpose)
+            .map(|pass| (pass.rounds, pass.found.buckets_visited))
     }
 
     /// Which of `candidates` no bucket of any loaded shard references, looked for in slices of
-    /// `buckets_per_slice` buckets, one shard-guard hold per slice. See
+    /// `buckets_per_slice` buckets, one shard-guard hold per slice, all in this one call. See
     /// [`Self::live_block_slab_ids_confirming_candidates`] for when it answers `None`.
     ///
     /// A REFERENCE ADDED WHILE THE SLICES RUN CANNOT BE MISSED. New writes and compaction land in
@@ -1340,57 +1494,90 @@ impl TemporalEngine {
         candidates: &std::collections::BTreeSet<u64>,
         buckets_per_slice: usize,
     ) -> Option<SlabDeathConfirmation> {
+        let mut pass = self.start_slab_confirm_pass(candidates.clone());
+        let finished = self.run_slab_confirm_pass(&mut pass, usize::MAX, buckets_per_slice)?;
+        debug_assert!(finished, "an unbounded round must finish its pass");
+        self.finish_slab_confirm_pass(pass)
+    }
+
+    fn start_slab_confirm_pass(&self, candidates: std::collections::BTreeSet<u64>) -> SlabConfirmPass {
+        SlabConfirmPass {
+            candidates,
+            shard_ids: self.shards.with_all_states(|shards| shards.keys().copied().collect()),
+            shard_index: 0,
+            cursor: None,
+            found: SlabDeathConfirmation::default(),
+            rounds: 0,
+        }
+    }
+
+    /// Visit at most `bucket_budget` more buckets of `pass`, in holds of at most
+    /// `buckets_per_slice`. `Some(true)` once every bucket of every shard has been visited,
+    /// `Some(false)` when the budget ran out first, `None` when the pass must be abandoned.
+    fn run_slab_confirm_pass(
+        &self,
+        pass: &mut SlabConfirmPass,
+        bucket_budget: usize,
+        buckets_per_slice: usize,
+    ) -> Option<bool> {
         let buckets_per_slice = buckets_per_slice.max(1);
-        let shard_ids: Vec<ShardId> =
-            self.shards.with_all_states(|shards| shards.keys().copied().collect());
-        let mut confirmation = SlabDeathConfirmation::default();
-        for shard_id in &shard_ids {
-            let mut cursor: Option<u32> = None;
-            loop {
-                let slice = self.shards.with_state(*shard_id, |shard| {
-                    let shard = shard?;
-                    let index = &shard.bucket_index;
-                    if !index.block_slab_live.is_ready()
-                        || index.bucket_map.is_empty()
-                        || !index.released_buckets.is_empty()
-                    {
-                        return None;
-                    }
-                    let mut last = None;
-                    let mut buckets = 0u64;
-                    let mut referenced = Vec::new();
-                    for (routing_bucket, bucket) in
-                        index.bucket_map.range_after(cursor).take(buckets_per_slice)
-                    {
-                        buckets += 1;
-                        last = Some(*routing_bucket);
-                        for (_, block) in bucket.block_index.iter() {
-                            let block_slab_id = block.address.block_slab_id();
-                            if candidates.contains(&block_slab_id) {
-                                referenced.push(block_slab_id);
-                            }
-                        }
-                        for row in bucket.tombstone_elements.iter() {
-                            if candidates.contains(&row.block.0) {
-                                referenced.push(row.block.0);
-                            }
-                        }
-                    }
-                    Some((last, buckets, referenced))
-                })?;
-                let (last, buckets, referenced) = slice;
-                confirmation.slices += 1;
-                confirmation.buckets_visited += buckets;
-                confirmation.max_slice_buckets = confirmation.max_slice_buckets.max(buckets);
-                confirmation.referenced.extend(referenced);
-                if (buckets as usize) < buckets_per_slice {
-                    break;
+        let mut left = bucket_budget;
+        while pass.shard_index < pass.shard_ids.len() {
+            if left == 0 {
+                return Some(false);
+            }
+            let take = buckets_per_slice.min(left);
+            let shard_id = pass.shard_ids[pass.shard_index];
+            let cursor = pass.cursor;
+            let candidates = &pass.candidates;
+            let (last, buckets, referenced) = self.shards.with_state(shard_id, |shard| {
+                let shard = shard?;
+                let index = &shard.bucket_index;
+                if !index.block_slab_live.is_ready()
+                    || index.bucket_map.is_empty()
+                    || !index.released_buckets.is_empty()
+                {
+                    return None;
                 }
-                cursor = last;
+                let mut last = None;
+                let mut buckets = 0u64;
+                let mut referenced = Vec::new();
+                for (routing_bucket, bucket) in index.bucket_map.range_after(cursor).take(take) {
+                    buckets += 1;
+                    last = Some(*routing_bucket);
+                    for (_, block) in bucket.block_index.iter() {
+                        let block_slab_id = block.address.block_slab_id();
+                        if candidates.contains(&block_slab_id) {
+                            referenced.push(block_slab_id);
+                        }
+                    }
+                    for row in bucket.tombstone_elements.iter() {
+                        if candidates.contains(&row.block.0) {
+                            referenced.push(row.block.0);
+                        }
+                    }
+                }
+                Some((last, buckets, referenced))
+            })?;
+            pass.found.slices += 1;
+            pass.found.buckets_visited += buckets;
+            pass.found.max_slice_buckets = pass.found.max_slice_buckets.max(buckets);
+            pass.found.referenced.extend(referenced);
+            left = left.saturating_sub(buckets as usize);
+            if (buckets as usize) < take {
+                pass.shard_index += 1;
+                pass.cursor = None;
+            } else {
+                pass.cursor = last;
             }
         }
-        // The re-read. A shard set that moved voids the pass; a candidate the tally now names live,
-        // or that a compaction has since pinned, is not dead.
+        Some(true)
+    }
+
+    /// The re-read that ends a pass. A shard set that moved voids it; a candidate the tally now names
+    /// live, or that a compaction has since pinned, is not dead.
+    fn finish_slab_confirm_pass(&self, pass: SlabConfirmPass) -> Option<SlabDeathConfirmation> {
+        let SlabConfirmPass { candidates, shard_ids, mut found, .. } = pass;
         let (same_shards, live_now) = self.shards.with_all_states(|shards| {
             let same = shards.keys().copied().eq(shard_ids.iter().copied());
             let mut live = std::collections::BTreeSet::new();
@@ -1409,15 +1596,14 @@ impl TemporalEngine {
             .values()
             .flat_map(|slabs| slabs.iter().copied())
             .collect();
-        confirmation.dead = candidates
+        found.dead = candidates
             .iter()
             .copied()
-            .filter(|id| {
-                !confirmation.referenced.contains(id) && !live_now.contains(id) && !pinned.contains(id)
-            })
+            .filter(|id| !found.referenced.contains(id) && !live_now.contains(id) && !pinned.contains(id))
             .collect();
         SLAB_CONFIRM_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(confirmation)
+        SLAB_CONFIRM_PASSES_HERE.with(|passes| passes.set(passes.get() + 1));
+        Some(found)
     }
 
     /// [`Self::live_block_slab_ids_all_shards`] read off the maintained per-slab tally instead of

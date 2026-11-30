@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! A COMPACTION SLICE COPIES ITS BLOCKS WITH THE SHARD GUARD RELEASED.
+//!
+//! A slice chooses its keys and notes where their blocks are under the shard guard, copies the
+//! blocks with the guard released, and installs each new address under the guard only where the
+//! element still holds the address it copied. These tests park a slice between choosing and copying
+//! (`set_slice_copy_for_test`) and write from another thread meanwhile:
+//!
+//! * a write to a key the slice did not choose must complete while the slice is parked, so the
+//!   copy cannot be holding the guard;
+//! * every seeded key is overwritten while the slice is parked, so every key that slice chose
+//!   changes under its copy. Every new value must survive the pass and a restart, the slice must
+//!   report rejected moves, and the live tally must agree with the index (a rejected copy is dead
+//!   bytes, never counted live);
+//! * the control switches the install check off on the slicing thread. The same writes must then be
+//!   lost, which proves the second test is able to see a lost write;
+//! * a hash whose fields are separate blocks has ONE field rewritten while the slice is parked. The
+//!   round installs an object's moves all or nothing, so none of that hash's other fields may move:
+//!   the hash is never left half on its old blocks and half on its new ones. Its control turns the
+//!   per-object rule off and must see the hash left half moved.
+//! * series, control-state and context objects are copied in the same step as every other object: a
+//!   round must read and append no block at all while it holds the shard guard, and a series point
+//!   rewritten while its round is parked keeps its new value. Its control turns the install check off
+//!   and must see the series lose that point.
+
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const KEYS: usize = 400;
+
+fn open(dir: &std::path::Path) -> TemporalEngine {
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.join("cache"),
+        dir.join("blocks"),
+        dir.join("indexes"),
+    );
+    assert!(
+        engine
+            .load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1,
+                load_version: 0,
+                local_node_id: None,
+                shard_uri: String::new(),
+                start_routing_bucket: 0,
+                end_routing_bucket: u32::MAX,
+                readonly: false,
+                table_name: String::new(),
+            })
+            .status
+            .ok
+    );
+    assert!(
+        engine
+            .set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: Config {
+                    version: 2,
+                    async_storage: false,
+                    ..Config::default()
+                },
+            })
+            .ok
+    );
+    engine
+}
+
+fn value_of(i: usize, generation: u8) -> Vec<u8> {
+    vec![(i as u8).wrapping_add(generation); 96]
+}
+
+/// Strings on a slab that is then rolled, so every seeded key has a block on a drain slab.
+fn seed(engine: &TemporalEngine) -> (BTreeMap<String, Vec<u8>>, BTreeSet<u64>) {
+    let mut expected = BTreeMap::new();
+    let mut commands = Vec::new();
+    for i in 0..KEYS {
+        commands.push(Command::StringSet {
+            key: format!("key-{i}"),
+            value: value_of(i, 0),
+        });
+        expected.insert(format!("key-{i}"), value_of(i, 0));
+    }
+    assert!(
+        engine
+            .batch_execute(BatchExecuteRequest {
+                shard_id: 1,
+                commands
+            })
+            .status
+            .ok
+    );
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    let newest = *engine.block_store.slab_ids().unwrap().iter().max().unwrap();
+    let drain = engine
+        .block_store
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| *slab != newest)
+        .collect();
+    (expected, drain)
+}
+
+fn read(engine: &TemporalEngine, key: &str) -> Option<Vec<u8>> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet {
+            key: key.to_string(),
+        },
+    });
+    assert!(response.status.ok);
+    match response.response {
+        CommandResponse::Bytes { value } => value,
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+/// Keys whose value is not the expected one.
+fn wrong_keys(engine: &TemporalEngine, expected: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    expected
+        .iter()
+        .filter(|(key, value)| read(engine, key).as_ref() != Some(*value))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+fn assert_tally_agrees(engine: &TemporalEngine, when: &str) {
+    engine.shards.with_state_mut(1, |owner_state| {
+        let drift = reconcile_block_slab_live(owner_state.unwrap());
+        assert_eq!(
+            drift.drifted_slabs, 0,
+            "{when}: the live tally disagrees with the index: {drift:?}"
+        );
+    });
+}
+
+/// Runs `writes` on a helper thread and waits for it, so a write that blocks fails the test
+/// instead of hanging it. Returns whether the writes finished in time.
+fn timed_writes(engine: &TemporalEngine, writes: Vec<(String, Vec<u8>)>) -> bool {
+    let (done, finished) = mpsc::channel();
+    let writer = engine.clone();
+    let handle = std::thread::spawn(move || {
+        for (key, value) in writes {
+            let response = writer.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key, value },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        }
+        let _ = done.send(());
+    });
+    let in_time = finished.recv_timeout(Duration::from_secs(60)).is_ok();
+    if in_time {
+        // No clone of the engine may outlive the test's own, which a restart reopens.
+        handle.join().expect("the writer thread panicked");
+    }
+    in_time
+}
+
+/// Run a sliced pass on another thread, parked inside its FIRST slice between choosing its keys
+/// and copying their blocks. `while_parked` runs on this thread meanwhile. Returns the pass result
+/// and the moves the slicing thread rejected.
+fn pass_with_a_parked_slice(
+    engine: &TemporalEngine,
+    drain: BTreeSet<u64>,
+    install_check: bool,
+    while_parked: impl FnOnce(),
+) -> (Result<(), Status>, usize) {
+    pass_with_a_parked_slice_installing(engine, drain, install_check, true, while_parked)
+}
+
+fn pass_with_a_parked_slice_installing(
+    engine: &TemporalEngine,
+    drain: BTreeSet<u64>,
+    install_check: bool,
+    per_object: bool,
+    while_parked: impl FnOnce(),
+) -> (Result<(), Status>, usize) {
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let slicer = engine.clone();
+    let handle = std::thread::spawn(move || {
+        super::compaction_slices::INSTALL_CHECK.with(|check| check.set(install_check));
+        super::compaction_slices::INSTALL_PER_OBJECT.with(|rule| rule.set(per_object));
+        super::compaction_slices::REJECTED_MOVES.with(|count| count.set(0));
+        let mut first = true;
+        super::compaction_slices::set_slice_copy_for_test(Some(Box::new(move |_engine| {
+            if std::mem::take(&mut first) {
+                let _ = parked_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(120));
+            }
+        })));
+        let result = slicer
+            .compact_shard_blocks_draining_sliced(1, drain, 32)
+            .map(|_| ());
+        super::compaction_slices::set_slice_copy_for_test(None);
+        super::compaction_slices::INSTALL_CHECK.with(|check| check.set(true));
+        super::compaction_slices::INSTALL_PER_OBJECT.with(|rule| rule.set(true));
+        (
+            result,
+            super::compaction_slices::REJECTED_MOVES.with(|count| count.get()),
+        )
+    });
+    let parked = parked_rx.recv_timeout(Duration::from_secs(60)).is_ok();
+    if parked {
+        while_parked();
+    }
+    let _ = release_tx.send(());
+    let outcome = handle.join().expect("the slicing thread panicked");
+    assert!(parked, "the pass never reached the copy step of a slice");
+    outcome
+}
+
+#[test]
+fn a_write_to_another_key_completes_while_a_slice_copies_its_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (mut expected, drain) = seed(&engine);
+    let mut finished_in_time = false;
+    let (result, _) = pass_with_a_parked_slice(&engine, drain.clone(), true, || {
+        finished_in_time = timed_writes(&engine, vec![("late-key".to_string(), vec![7u8; 96])]);
+    });
+    assert!(
+        finished_in_time,
+        "a write waited for a slice that was copying its blocks"
+    );
+    result.expect("the pass failed");
+    expected.insert("late-key".to_string(), vec![7u8; 96]);
+    assert_eq!(wrong_keys(&engine, &expected), Vec::<String>::new());
+    assert_tally_agrees(&engine, "after the pass");
+    let still_on_drain = engine.shards.with_state_mut(1, |owner_state| {
+        collect_live_block_entries(owner_state.as_deref().unwrap())
+            .into_iter()
+            .filter(|entry| drain.contains(&entry.address.block_slab_id()))
+            .count()
+    });
+    assert_eq!(still_on_drain, 0, "blocks were left on the drained slabs");
+}
+
+/// Overwrite every seeded key while the first slice is parked; returns the expected values.
+fn overwrite_all_while_parked(
+    engine: &TemporalEngine,
+    drain: BTreeSet<u64>,
+    install_check: bool,
+) -> (BTreeMap<String, Vec<u8>>, Result<(), Status>, usize) {
+    let expected: BTreeMap<String, Vec<u8>> = (0..KEYS)
+        .map(|i| (format!("key-{i}"), value_of(i, 9)))
+        .collect();
+    let writes = expected
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut finished_in_time = false;
+    let (result, rejected) = pass_with_a_parked_slice(engine, drain, install_check, || {
+        finished_in_time = timed_writes(engine, writes);
+    });
+    assert!(
+        finished_in_time,
+        "the overwrites waited for a slice that was copying its blocks"
+    );
+    (expected, result, rejected)
+}
+
+#[test]
+fn a_key_overwritten_while_its_slice_copies_keeps_the_new_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (_, drain) = seed(&engine);
+    let (expected, result, rejected) = overwrite_all_while_parked(&engine, drain, true);
+    result.expect("the pass failed");
+    assert!(
+        rejected > 0,
+        "no copied move was rejected, so the overwrites never raced a copy"
+    );
+    assert_eq!(
+        wrong_keys(&engine, &expected),
+        Vec::<String>::new(),
+        "a write made during the copy was lost"
+    );
+    assert_tally_agrees(&engine, "after the pass");
+    drop(engine);
+    let restarted = open(dir.path());
+    assert_eq!(
+        wrong_keys(&restarted, &expected),
+        Vec::<String>::new(),
+        "a write made during the copy was lost across a restart"
+    );
+}
+
+#[test]
+fn without_the_install_check_a_write_made_during_the_copy_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (_, drain) = seed(&engine);
+    let (expected, _result, rejected) = overwrite_all_while_parked(&engine, drain, false);
+    assert_eq!(rejected, 0, "with the check off nothing is rejected");
+    // CONTROL: installing a copy over a newer write loses that write. If nothing is lost here, the
+    // test above could not have seen a lost write either.
+    assert!(
+        !wrong_keys(&engine, &expected).is_empty(),
+        "with the install check off no write was lost, so the overwrite test proves nothing"
+    );
+}
+
+const FIELDS: usize = 12;
+
+/// One hash whose fields are written one command each, so each field is its own block, on a slab
+/// that is then rolled. Returns the drain slabs.
+fn seed_hash(engine: &TemporalEngine) -> BTreeSet<u64> {
+    for i in 0..FIELDS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet {
+                key: "catalog".into(),
+                field: format!("f-{i}"),
+                value: vec![i as u8; 64],
+            },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    let newest = *engine.block_store.slab_ids().unwrap().iter().max().unwrap();
+    engine
+        .block_store
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| *slab != newest)
+        .collect()
+}
+
+fn hash_field(engine: &TemporalEngine, field: &str) -> Option<Vec<u8>> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashGet {
+            key: "catalog".into(),
+            field: field.to_string(),
+        },
+    });
+    assert!(response.status.ok);
+    match response.response {
+        CommandResponse::Bytes { value } => value,
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+/// The fields of the hash other than `except` whose block is no longer on a drain slab.
+fn moved_fields(engine: &TemporalEngine, drain: &BTreeSet<u64>, except: &str) -> Vec<String> {
+    let keys: std::collections::HashSet<crate::engine::state::ModelKey> =
+        [std::sync::Arc::<str>::from("catalog")]
+            .into_iter()
+            .collect();
+    engine.shards.with_state_mut(1, |owner_state| {
+        let shard = owner_state.unwrap();
+        let mut moved = Vec::new();
+        let _ =
+            shard
+                .bucket_index
+                .hashes
+                .try_visit_element_values_mut(Some(&keys), |_, mut fields| {
+                    for (field, address) in fields.iter_mut() {
+                        let field = field.to_string();
+                        if field != except && !drain.contains(&address.block_slab_id()) {
+                            moved.push(field);
+                        }
+                    }
+                    Ok::<(), Status>(())
+                });
+        moved
+    })
+}
+
+fn rewrite_one_field_while_parked(
+    per_object: bool,
+) -> (TemporalEngine, tempfile::TempDir, BTreeSet<u64>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let drain = seed_hash(&engine);
+    let mut finished_in_time = false;
+    let (result, rejected) =
+        pass_with_a_parked_slice_installing(&engine, drain.clone(), true, per_object, || {
+            let (done, finished) = mpsc::channel();
+            let writer = engine.clone();
+            let handle = std::thread::spawn(move || {
+                let response = writer.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::HashSet {
+                        key: "catalog".into(),
+                        field: "f-3".into(),
+                        value: vec![99u8; 64],
+                    },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+                let _ = done.send(());
+            });
+            finished_in_time = finished.recv_timeout(Duration::from_secs(60)).is_ok();
+            if finished_in_time {
+                handle.join().expect("the writer thread panicked");
+            }
+        });
+    assert!(
+        finished_in_time,
+        "a field write waited for a slice that was copying its blocks"
+    );
+    result.expect("the pass failed");
+    (engine, dir, drain, rejected)
+}
+
+#[test]
+fn a_container_with_one_element_rewritten_during_the_copy_is_not_half_moved() {
+    let (engine, _dir, drain, rejected) = rewrite_one_field_while_parked(true);
+    assert_eq!(
+        hash_field(&engine, "f-3"),
+        Some(vec![99u8; 64]),
+        "the rewrite was lost"
+    );
+    for i in (0..FIELDS).filter(|i| *i != 3) {
+        assert_eq!(
+            hash_field(&engine, &format!("f-{i}")),
+            Some(vec![i as u8; 64]),
+            "field f-{i}"
+        );
+    }
+    assert_eq!(
+        moved_fields(&engine, &drain, "f-3"),
+        Vec::<String>::new(),
+        "the hash was left half moved: a round installed some of its moves after one of its blocks changed"
+    );
+    assert!(
+        rejected >= FIELDS - 1,
+        "only {rejected} moves were rejected"
+    );
+    assert_tally_agrees(&engine, "after the pass");
+}
+
+#[test]
+fn without_the_per_object_rule_a_container_is_left_half_moved() {
+    let (engine, _dir, drain, _) = rewrite_one_field_while_parked(false);
+    // CONTROL: installing per block moves the fields that did not change and leaves the rewritten
+    // one where the writer put it. If nothing moved here, the test above could not see a half move.
+    assert!(
+        !moved_fields(&engine, &drain, "f-3").is_empty(),
+        "with the per-object rule off no field moved, so the per-object test proves nothing"
+    );
+    assert_eq!(hash_field(&engine, "f-3"), Some(vec![99u8; 64]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// SERIES, CONTROL-STATE AND CONTEXT OBJECTS ARE COPIED WITH THE GUARD RELEASED TOO.
+// ---------------------------------------------------------------------------------------------
+
+const SERIES_KEYS: usize = 40;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn append_point(engine: &TemporalEngine, key: &str, timestamp_ms: u64, value: Vec<u8>) {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureAppend {
+            key: key.to_string(),
+            points: vec![crate::types::FeaturePoint { timestamp_ms, value }],
+        },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+}
+
+fn series_points(engine: &TemporalEngine, key: &str) -> Vec<(u64, Vec<u8>)> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureQuery { key: key.to_string(), start_ms: 0, end_ms: u64::MAX, count: None },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    match response.response {
+        CommandResponse::FeaturePoints { points } => {
+            points.into_iter().map(|point| (point.timestamp_ms, point.value)).collect()
+        }
+        other => panic!("unexpected response {other:?}"),
+    }
+}
+
+/// Strings, feature series and control-state counters on a slab that is then rolled. Returns the
+/// drain slabs and the timestamp every series point was written at.
+fn seed_every_arm(engine: &TemporalEngine) -> (BTreeSet<u64>, u64) {
+    let at = now_ms();
+    for i in 0..SERIES_KEYS {
+        append_point(engine, &format!("series-{i}"), at, value_of(i, 0));
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::ControlStateSet {
+                family: crate::types::ControlStateFamily::Counter,
+                key: format!("counter-{i}"),
+                timestamp_ms: at,
+                amount: i as i64 + 1,
+            },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("key-{i}"), value: value_of(i, 0) },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    let newest = *engine.block_store.slab_ids().unwrap().iter().max().unwrap();
+    let drain = engine
+        .block_store
+        .slab_ids()
+        .unwrap()
+        .into_iter()
+        .filter(|slab| *slab != newest)
+        .collect();
+    (drain, at)
+}
+
+/// How many series points and control-state blocks still sit on a drain slab.
+fn unkeyed_left_on(engine: &TemporalEngine, drain: &BTreeSet<u64>) -> (usize, usize) {
+    use crate::engine::timestamped_series::TimestampedSeries as _;
+    engine.shards.with_state_mut(1, |owner_state| {
+        let shard = owner_state.unwrap();
+        let points = shard
+            .features_mut()
+            .values_mut()
+            .map(|series| {
+                series.points_mut().filter(|(_, address)| drain.contains(&address.block_slab_id())).count()
+            })
+            .sum();
+        let counters = shard
+            .control_state_blocks()
+            .iter()
+            .filter(|(_, record)| drain.contains(&record.address().block_slab_id()))
+            .count();
+        (points, counters)
+    })
+}
+
+#[test]
+fn a_round_reads_and_appends_no_block_while_it_holds_the_shard_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (drain, at) = seed_every_arm(&engine);
+    assert_eq!(unkeyed_left_on(&engine, &drain), (SERIES_KEYS, SERIES_KEYS), "the seed is not on the drain slabs");
+    super::compaction::BLOCK_COPIES_UNDER_SHARD_GUARD.with(|count| count.set(0));
+    engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).expect("the pass failed");
+    let under_guard = super::compaction::BLOCK_COPIES_UNDER_SHARD_GUARD.with(|count| count.get());
+    assert_eq!(under_guard, 0, "a round copied {under_guard} blocks while it held the shard guard");
+    // The pass did move them: nothing of any arm is left on a drain slab.
+    assert_eq!(unkeyed_left_on(&engine, &drain), (0, 0), "series or control-state blocks were not moved");
+    for i in 0..SERIES_KEYS {
+        assert_eq!(series_points(&engine, &format!("series-{i}")), vec![(at, value_of(i, 0))], "series-{i}");
+        assert_eq!(read(&engine, &format!("key-{i}")), Some(value_of(i, 0)), "key-{i}");
+    }
+    assert_tally_agrees(&engine, "after the pass");
+}
+
+fn rewrite_series_while_parked(install_check: bool) -> (TemporalEngine, tempfile::TempDir, u64, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (drain, at) = seed_every_arm(&engine);
+    let mut finished_in_time = false;
+    let (result, rejected) = pass_with_a_parked_slice(&engine, drain, install_check, || {
+        let (done, finished) = mpsc::channel();
+        let writer = engine.clone();
+        let handle = std::thread::spawn(move || {
+            for i in 0..SERIES_KEYS {
+                append_point(&writer, &format!("series-{i}"), at, value_of(i, 7));
+            }
+            let _ = done.send(());
+        });
+        finished_in_time = finished.recv_timeout(Duration::from_secs(60)).is_ok();
+        if finished_in_time {
+            handle.join().expect("the writer thread panicked");
+        }
+    });
+    assert!(finished_in_time, "a series write waited for a round that was copying its blocks");
+    result.expect("the pass failed");
+    (engine, dir, at, rejected)
+}
+
+#[test]
+fn a_series_point_rewritten_while_its_round_copies_keeps_the_new_value() {
+    let (engine, _dir, at, rejected) = rewrite_series_while_parked(true);
+    for i in 0..SERIES_KEYS {
+        assert_eq!(
+            series_points(&engine, &format!("series-{i}")),
+            vec![(at, value_of(i, 7))],
+            "series-{i}: the point written during the copy was lost"
+        );
+    }
+    assert!(rejected > 0, "no move was rejected, so no series changed under its copy");
+    assert_tally_agrees(&engine, "after the pass");
+    // ACROSS A RESTART: the relocation records name only installed moves, so a reopen reads the
+    // point the writer left, not the copy of the one it replaced.
+    let (engine, dir) = (engine, _dir);
+    drop(engine);
+    let restarted = open(dir.path());
+    for i in 0..SERIES_KEYS {
+        assert_eq!(
+            series_points(&restarted, &format!("series-{i}")),
+            vec![(at, value_of(i, 7))],
+            "series-{i}: the point written during the copy was lost across a restart"
+        );
+    }
+}
+
+#[test]
+fn without_the_install_check_a_series_point_written_during_the_copy_is_lost() {
+    let (engine, _dir, at, _) = rewrite_series_while_parked(false);
+    // CONTROL: with the check off the round installs its copies of the OLD points over the new
+    // ones. If every series still read its new value here, the test above could not see a loss.
+    let lost = (0..SERIES_KEYS)
+        .filter(|i| series_points(&engine, &format!("series-{i}")) != vec![(at, value_of(*i, 7))])
+        .count();
+    assert!(lost > 0, "with the install check off no series point was lost, so the check proves nothing");
+}

@@ -37,6 +37,79 @@ impl Drop for VerifiedDumpWal {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OUTCOMES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Outcomes the resident-binding check examined since the last call, on this thread.
+#[cfg(test)]
+pub(super) fn take_outcomes_examined() -> usize {
+    OUTCOMES_EXAMINED.with(|count| count.replace(0))
+}
+
+fn examined() {
+    #[cfg(test)]
+    OUTCOMES_EXAMINED.with(|count| count.set(count.get() + 1));
+}
+
+/// One WAL record's outcomes, indexed once by the block address each resolves to.
+///
+/// The resident-binding check asks, for every resident block a record carries, which outcomes
+/// claim that block's address. Filtering the whole outcome list per block cost blocks x outcomes
+/// for one record, quadratic in a batch. Every outcome is placed here once, and each block reads
+/// only the outcomes at its own address; the exactly-one rule is applied to that same set.
+struct OutcomesByAddress<'a> {
+    items: &'a [crate::wal::WalOutcomeItem],
+    locators: Vec<Option<LiveBlockKey>>,
+    by_locator: HashMap<LiveBlockKey, Vec<usize>>,
+    list_by_name: HashMap<(&'a str, Option<&'a str>), Vec<usize>>,
+}
+
+impl<'a> OutcomesByAddress<'a> {
+    fn of(items: &'a [crate::wal::WalOutcomeItem]) -> Self {
+        let mut locators = Vec::with_capacity(items.len());
+        let mut by_locator = HashMap::<LiveBlockKey, Vec<usize>>::new();
+        let mut list_by_name = HashMap::<(&'a str, Option<&'a str>), Vec<usize>>::new();
+        for (index, item) in items.iter().enumerate() {
+            let locator = item.resolved_address().map(|address| live_block_key(&address));
+            if let Some(locator) = locator {
+                by_locator.entry(locator).or_default().push(index);
+            }
+            if item.kind == "list" {
+                list_by_name
+                    .entry((item.object_key.as_str(), item.element_name.as_deref()))
+                    .or_default()
+                    .push(index);
+            }
+            locators.push(locator);
+        }
+        Self { items, locators, by_locator, list_by_name }
+    }
+
+    /// Every outcome whose address is `locator`, in record order.
+    fn at(&self, locator: &LiveBlockKey) -> impl Iterator<Item = &'a crate::wal::WalOutcomeItem> + '_ {
+        let items = self.items;
+        self.by_locator.get(locator).into_iter().flatten().map(move |index| {
+            examined();
+            &items[*index]
+        })
+    }
+
+    /// Every List outcome naming `name` of `key`, with the address it resolves to.
+    fn list_named<'lookup>(
+        &'lookup self,
+        key: &'lookup str,
+        name: Option<&'lookup str>,
+    ) -> impl Iterator<Item = (&'a crate::wal::WalOutcomeItem, Option<LiveBlockKey>)> + 'lookup {
+        let items = self.items;
+        self.list_by_name.get(&(key, name)).into_iter().flatten().map(move |index| {
+            examined();
+            (&items[*index], self.locators[*index])
+        })
+    }
+}
+
 // Used by the Dump verifier after taking a read lease covering the group.
 pub(super) fn verify_hot_tombstone(
     state: &ShardState,
@@ -465,6 +538,7 @@ impl TemporalEngine {
                     }
                 }
                 let bindings = block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
+                let outcomes = OutcomesByAddress::of(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
                 for (sequence, owner, object, kind, key, field, locator, deleted) in wants {
@@ -479,14 +553,12 @@ impl TemporalEngine {
                         // Removal outcomes use the unscoped routing hash. The bucket is already
                         // bound to its encoded tombstone row above.
                         let outcome_bucket = crate::engine::block_routing_bucket(key, 0, u32::MAX);
-                        let matches = record.outcomes.iter().filter(|item| {
+                        let matches = outcomes.at(locator).filter(|item| {
                             item.deleted && item.meta && item.object_id == *object
                                 && item.routing_bucket == outcome_bucket
                                 && item.kind.as_str() == kind.as_str()
                                 && item.object_key == *key
                                 && item.element_name.as_deref() == Some(name)
-                                && item.resolved_address()
-                                    .is_some_and(|address| live_block_key(&address) == *locator)
                         }).count();
                         if matches != 1 || block.element_name.as_deref() != Some(name)
                             || !super::container_blocks::tombstone_block(kind, name)
@@ -534,7 +606,7 @@ impl TemporalEngine {
                     } else {
                         None
                     };
-                    let mut matching_items = record.outcomes.iter().filter(|item| {
+                    let mut matching_items = outcomes.at(locator).filter(|item| {
                         !item.deleted && !item.meta && item.object_id == *object
                             && item.routing_bucket == *owner && item.kind.as_str() == kind.as_str()
                             && item.object_key == *key
@@ -543,11 +615,12 @@ impl TemporalEngine {
                             && item.element_name.as_deref().is_none_or(|name| {
                                 match packed {
                                     Some((first, _)) => first == name,
-                                    None => field.as_deref() == Some(name),
+                                    // An index entry filed without an element name (every context
+                                    // series kind) has no name to compare. Its binding is the exact
+                                    // address checked below, still required to be unique.
+                                    None => field.as_deref().is_none_or(|field| field == name),
                                 }
                             })
-                            && item.resolved_address()
-                                .is_some_and(|address| live_block_key(&address) == *locator)
                     });
                     let first = matching_items.next();
                     let (matching, duplicates_identical) = matching_items.fold(
@@ -559,11 +632,11 @@ impl TemporalEngine {
                     // outcome claiming the same address or list position
                     // cannot hide by disagreeing on one filtered attribute.
                     let uniquely_bound = if kind == "list" {
-                        let candidates = record.outcomes.iter().filter(|item| {
-                            item.resolved_address().is_some_and(|address| live_block_key(&address) == *locator)
-                                || (item.kind == "list" && item.object_key == *key
-                                    && item.element_name.as_deref() == field.as_deref())
-                        }).count();
+                        // Every outcome at the address, plus every List outcome naming the same
+                        // position elsewhere: the union, so none is counted twice.
+                        let candidates = outcomes.at(locator).count()
+                            + outcomes.list_named(key, field.as_deref())
+                                .filter(|(_, at)| *at != Some(*locator)).count();
                         candidates == matching && (matching == 1 || (matching == 2 && duplicates_identical))
                     } else {
                         matching == 1
@@ -998,6 +1071,127 @@ mod tests {
         let entries = collect_live_block_entries(&state);
         mixed.wal_frames.clear();
         assert!(engine.verify_committed_dump_wal(&mixed, &state, &entries).is_err());
+    }
+
+    /// A batch files many resident blocks in ONE record. Binding them used to filter the record's
+    /// whole outcome list once per block, 256 x 256 for a 256-command batch. Each block now
+    /// examines only the outcomes at its own address, so the work is the batch size, not its square.
+    #[test]
+    fn a_batch_record_binds_its_blocks_in_work_linear_in_the_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine_at(root.path());
+        engine.load_shard(1);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        const N: usize = 256;
+        let result = engine.batch_execute(crate::types::BatchExecuteRequest {
+            shard_id: 1,
+            commands: (0..N).map(|i| Command::StringSet {
+                key: format!("key-{i:04}"), value: vec![i as u8; 64],
+            }).collect(),
+        });
+        assert!(result.status.ok, "{result:?}");
+        let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        let widest = records.iter().map(|(_, record)| record.outcomes.len()).max().unwrap();
+        assert!(widest >= N, "the batch must land as one wide record, widest was {widest}");
+
+        take_outcomes_examined();
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        let examined = take_outcomes_examined();
+        assert!(!manifest.wal_frames.is_empty(), "the values are WAL-resident, so the dump binds them");
+        // At least each block's own outcome; far below the N x N of a per-block scan.
+        assert!(examined >= N, "examined {examined}: some resident block was never bound");
+        assert!(examined <= 2 * N, "examined {examined} outcomes for {N} blocks: not linear");
+    }
+
+    /// A context event's index entry carries no element name, while its WAL outcome names the event.
+    /// The dump binds it by exact address and still requires exactly one outcome there: a second
+    /// outcome at the same address, or none at it, is refused.
+    #[test]
+    fn a_nameless_context_entry_binds_by_exact_address_and_only_once() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = engine_at(root.path());
+        engine.load_shard(1);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        let result = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::ContextWriteEvent {
+                tenant_hash: 7, node_hash: 42, first_write_only: true, cold_storage: false,
+                event: Box::new(crate::types::ContextEvent {
+                    event_id_hash: 1, event_time_ms: 1001, ingestion_time_ms: 1001, kind: 1,
+                    event_type: 1, actor_hash: 42, status: 1, valid_until_ms: 0, confidence: 1.0,
+                    importance: 1.0, text: "event-1".into(), source_ref: "source-1".into(),
+                    related_node_hashes: vec![], compact_attrs: vec![], vector: vec![],
+                    embedding_model_hash: 0,
+                }),
+            },
+        });
+        assert!(result.status.ok, "{result:?}");
+        let (records, truncated) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        let (old_id, old) = records.iter()
+            .find(|(_, record)| record.outcomes.iter().any(|item| item.kind == "context_event"))
+            .expect("the event write filed a context_event outcome");
+        let event = old.outcomes.iter().find(|item| item.kind == "context_event").unwrap().clone();
+        assert!(event.element_name.is_some(), "the outcome names the event");
+
+        // The fixed binding: the nameless entry binds to the named outcome at its address.
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        let mut snapshot = super::super::decode_index_bytes(
+            crate::engine::installable_image(&manifest).unwrap(),
+        ).unwrap();
+        let entries = super::super::storage_bucket_internals::collect_live_block_entries(&snapshot);
+        assert!(entries.iter().any(|entry| entry.kind.as_str() == "context_event"
+            && entry.element_name.is_none()), "the index files the event without a name");
+
+        let mut rebind = |outcomes: Vec<crate::wal::WalOutcomeItem>| {
+            let (record, id) = engine.wal_store.append_batch_as_one_record_at(
+                1, outcomes, old.staged_blocks.clone(), true,
+            ).unwrap();
+            for placement in snapshot.wal_resident_blocks.values_mut() {
+                if placement.log_id == *old_id {
+                    placement.log_id = id;
+                    placement.sequence = record.sequence;
+                }
+            }
+            let result = engine.read_local_dump_wal_dependencies(
+                1, record.sequence, &snapshot, &entries, DumpWalSource::PortableCapture,
+            );
+            for placement in snapshot.wal_resident_blocks.values_mut() {
+                if placement.log_id == id {
+                    placement.log_id = *old_id;
+                    placement.sequence = old.sequence;
+                }
+            }
+            result
+        };
+        // Control: the same outcomes re-filed still bind, so a refusal below is the planted fault.
+        assert!(rebind(old.outcomes.clone()).unwrap().is_some());
+        // Two outcomes at the one address: ambiguous, refused.
+        let mut doubled = old.outcomes.clone();
+        doubled.push(event.clone());
+        let refused = rebind(doubled).err().expect("invalid WAL outcome must be refused");
+        assert_eq!(refused.code, "slot_dump_invalid_wal_binding");
+        // A second outcome at the address under ANOTHER name is just as ambiguous.
+        let mut renamed = event.clone();
+        renamed.element_name = Some(format!("{:032x}", 2));
+        let mut doubled = old.outcomes.clone();
+        doubled.push(renamed);
+        assert_eq!(rebind(doubled).err().expect("invalid WAL outcome must be refused").code, "slot_dump_invalid_wal_binding");
+        // No outcome at the address: refused.
+        let moved: Vec<_> = old.outcomes.iter().cloned().map(|mut item| {
+            if item.kind == "context_event" {
+                let address = item.resolved_address().unwrap();
+                item.address = Some(crate::block_store::ElementEntry::try_from_parts(
+                    address.block_slab_id(), address.offset() + 1, address.length(), None, None,
+                ).unwrap());
+            }
+            item
+        }).collect();
+        assert_eq!(rebind(moved).err().expect("invalid WAL outcome must be refused").code, "slot_dump_invalid_wal_binding");
     }
 
     #[test]

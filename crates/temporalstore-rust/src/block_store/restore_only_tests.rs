@@ -3,15 +3,11 @@
 
 use super::*;
 
+/// Ages every quarantined slab past the grace through the namespace arrival the purge reads.
 fn mature_quarantine(store: &BlockStore) {
-    let old = now_unix_ms().saturating_sub(DELAYED_DESTROY_MIN_AGE_MS + 1_000);
-    let mut inner = store.catalog();
-    for mut slab in inner.slabs.values_mut() {
-        if slab.state == BlockStoreSlabState::DelayedDestroy {
-            slab.updated_unix_ms = Some(old);
-        }
-    }
-    inner.delayed_destroy_earliest_unix_ms = Some(old);
+    store.age_quarantine_for_reclaim_test(
+        now_unix_ms().saturating_sub(DELAYED_DESTROY_MIN_AGE_MS + 1_000),
+    );
 }
 
 #[test]

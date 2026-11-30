@@ -116,6 +116,8 @@ mod model_slot_is_a_position;
 mod dump_scale;
 #[path = "tests/dump_release_scale.rs"]
 mod dump_release_scale;
+#[path = "tests/what_a_heap_trim_costs_a_writer.rs"]
+mod what_a_heap_trim_costs_a_writer;
 #[path = "tests/index_write_amplification.rs"]
 mod index_write_amplification;
 #[path = "tests/restore_scale.rs"]
@@ -679,6 +681,8 @@ mod a_model_read_takes_the_shared_lock;
 mod the_tally_names_the_walks_slabs_in_every_model;
 #[path = "tests/a_tally_dead_slab_is_confirmed_in_bucket_slices.rs"]
 mod a_tally_dead_slab_is_confirmed_in_bucket_slices;
+#[path = "tests/a_confirmation_pass_resumes_across_rounds.rs"]
+mod a_confirmation_pass_resumes_across_rounds;
 #[path = "tests/every_maintenance_step_queues_behind_a_command.rs"]
 mod every_maintenance_step_queues_behind_a_command;
 #[path = "tests/a_scalar_reporter_visits_at_most_its_cap_at_every_scale.rs"]
@@ -700,3 +704,5 @@ mod the_distinct_bound_is_the_keys_not_one_buckets;
 mod the_object_table_is_an_ordered_tree;
 #[path = "tests/the_maintenance_mirror_is_read_without_a_lock.rs"]
 mod the_maintenance_mirror_is_read_without_a_lock;
+#[path = "tests/a_dump_chain_resolves_exactly_its_links.rs"]
+mod a_dump_chain_resolves_exactly_its_links;

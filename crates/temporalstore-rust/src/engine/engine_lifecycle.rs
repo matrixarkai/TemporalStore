@@ -601,6 +601,7 @@ impl TemporalEngine {
         Self {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
+            oldest_dirty_claims: Arc::default(),
             retention_registry: Arc::default(),
             cache,
             block_store,
@@ -620,6 +621,7 @@ impl TemporalEngine {
             quotas: Arc::new(RwLock::new(crate::engine::quota::QuotaTable::default())),
             compaction_rounds: Arc::default(),
             compaction_passes: Arc::default(),
+            slab_confirm_passes: Arc::default(),
             scrape_bucket_summaries: Arc::default(),
             unpublished_compaction_slabs: Arc::default(),
             recovery_probe_cursors: Arc::default(),

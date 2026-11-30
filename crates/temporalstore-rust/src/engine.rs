@@ -152,12 +152,17 @@ pub(crate) mod routing_range_reads {
 // which previously kept a drifted subset that mis-classified context/control-state writes
 // as reads -> lifecycle-write-barrier bypass + missing dump scheduling).
 pub(crate) use command_validation::{command_object_keys, is_write_command};
-pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_SLICE_KEYS};
+pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::set_slice_boundary_for_test;
 pub use recovery_sweep_compact::{
-    slab_confirm_disagreements, slab_confirm_passes, whole_live_slab_walks, SlabDeathConfirmation,
+    slab_confirm_disagreements, slab_confirm_passes, slab_confirm_passes_on_this_thread,
+    slab_confirm_pending_rounds, whole_live_slab_walks,
+    SlabDeathConfirmation,
 };
+pub(crate) use recovery_sweep_compact::{ConfirmPurpose, ConfirmStep, SLAB_CONFIRM_BUCKETS_PER_ROUND};
+#[cfg(test)]
+pub(crate) use recovery_sweep_compact::set_confirm_round_budget_for_test;
 #[cfg(test)]
 pub(crate) use storage_bucket_internals::uncovered_maintenance;
 mod storage_bucket_internals;
@@ -209,6 +214,7 @@ pub(crate) mod key_state_wire;
 mod block_in_wal;
 pub(crate) use block_in_wal::clear_store_registrations;
 mod checkpoint_publication;
+mod undumped_counters;
 mod retention_registry;
 pub use retention_registry::ReplayReaderLease;
 #[cfg(test)]
@@ -313,6 +319,8 @@ pub struct TemporalEngine {
     index_log_store: LocalIndexLogStore,
     index_dir: PathBuf,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
+    // The oldest dirty claim per shard, for the undumped figures read without the shard guard.
+    oldest_dirty_claims: Arc<undumped_counters::OldestDirtyClaims>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.
@@ -346,6 +354,10 @@ pub struct TemporalEngine {
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
     /// holds only its own shard's lock; see `compaction_slices.rs`.
     compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// The resumable dead-slab confirmation pass each purpose has in flight, if any.
+    slab_confirm_passes: Arc<
+        std::sync::Mutex<HashMap<recovery_sweep_compact::ConfirmPurpose, recovery_sweep_compact::SlabConfirmPass>>,
+    >,
     /// Metrics-only directory of incarnation-bound summary caches. Each entry
     /// coalesces its own refresh; no listing runs under this directory mutex.
     /// Lifecycle retirement detaches the matching entry without waiting for refresh.

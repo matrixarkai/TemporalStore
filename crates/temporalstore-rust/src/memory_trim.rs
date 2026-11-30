@@ -21,6 +21,8 @@
 /// Not on the serving path. A trim walks the free lists, so it belongs where a lot has just been
 /// released at once and the next request is not waiting on it.
 pub fn release_free_heap_to_os() -> bool {
+    #[cfg(test)]
+    TRIMS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
     if !trim_enabled() {
         return false;
     }
@@ -60,6 +62,80 @@ fn trim() -> bool {
     // No portable equivalent. Reporting "nothing released" is the honest answer rather than
     // pretending the platform did something.
     false
+}
+
+/// How often the background trimmer looks at the ledger. Also the most often it can trim.
+const BACKGROUND_TRIM_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Heap the ledger must hold before a trim is worth its walk of the free lists.
+/// `TS_MALLOC_TRIM_BYTES` overrides it; 8 MiB matches the proxy's trimmer.
+const DEFAULT_TRIM_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+
+static FREED_HEAP_LEDGER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRIMS_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRIMMER: std::sync::Once = std::sync::Once::new();
+
+fn trim_threshold_bytes() -> u64 {
+    std::env::var("TS_MALLOC_TRIM_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TRIM_THRESHOLD_BYTES)
+}
+
+/// Record heap the caller just freed, and leave the trim to a thread of its own.
+///
+/// A trim walks the allocator's free lists: 314 ms after one collection round at 300,000 keys,
+/// measured on the maintenance thread, which then started its next stage that much later. This
+/// only adds to a ledger. A trimmer thread, started on the first non-zero note, looks every
+/// `BACKGROUND_TRIM_PERIOD` and trims only once the ledger holds the threshold, so trims come no
+/// more often than one per period however much is freed, and never for a trickle that has nothing
+/// worth returning. A ledger below the threshold is kept, not discarded: a run of small frees adds
+/// up to a trim later.
+///
+/// Count only bytes freed from MEMORY. Deleting a file frees no heap, so a caller that only
+/// removed files notes nothing.
+pub fn note_freed_heap_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    FREED_HEAP_LEDGER.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    TRIMMER.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("heap-trimmer".to_string())
+            .spawn(|| loop {
+                std::thread::sleep(BACKGROUND_TRIM_PERIOD);
+                let held = FREED_HEAP_LEDGER.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if held >= trim_threshold_bytes() {
+                    let _ = release_free_heap_to_os();
+                    TRIMS_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    // Put it back: frees noted while this looked are added, not overwritten.
+                    FREED_HEAP_LEDGER.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        if spawned.is_err() {
+            // No thread, no trim: memory stays with the allocator, which is the state a process
+            // without this function is always in. Nothing the caller is doing depends on it.
+            tracing::warn!("heap trimmer thread could not start; freed heap stays with the allocator");
+        }
+    });
+}
+
+/// Trims the background trimmer has run, for tests that wait for one.
+#[cfg(test)]
+pub(crate) fn background_trims_done() -> u64 {
+    TRIMS_DONE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TRIMS_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Trims run on the calling thread, so a test can show a caller did not pay for one itself.
+#[cfg(test)]
+pub(crate) fn trims_on_this_thread() -> u64 {
+    TRIMS_ON_THIS_THREAD.with(std::cell::Cell::get)
 }
 
 /// How many malloc arenas the server allows itself when the operator has said nothing.

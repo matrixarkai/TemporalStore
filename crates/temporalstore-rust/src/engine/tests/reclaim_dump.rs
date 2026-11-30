@@ -1546,14 +1546,32 @@ fn fresh_string_dump_case(periodic: bool, cap: usize, dry_run: bool) {
     } else {
         cap.min(KEYS)
     };
-    assert_eq!(
-        engine.wal_resident_block_count(RECLAIM_DUMP_SHARD),
-        KEYS - expected
+    // THE PERIODIC PASS MOVES `expected` VALUES, AND A COMPLETING DUMP MOVES ITS OWN BUCKETS' VALUES
+    // TOO, before capturing them, so the image names a block for each. So the bound is the
+    // periodic count plus the keys routed into the buckets the dump captured, and nothing else.
+    let dumped_bucket_keys = if dry_run || cap == 0 {
+        0
+    } else {
+        let newest = engine
+            .list_bucket_dump_manifests(RECLAIM_DUMP_SHARD)
+            .into_iter()
+            .max_by_key(|manifest| (manifest.wal_sequence, manifest.created_unix_ms));
+        let buckets = newest
+            .map(|manifest| manifest.bucket_ids.into_iter().collect::<std::collections::BTreeSet<_>>())
+            .unwrap_or_default();
+        (0..KEYS)
+            .filter(|index| buckets.contains(
+                &engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, &format!("fresh-{index:04}")),
+            ))
+            .count()
+    };
+    let resident = engine.wal_resident_block_count(RECLAIM_DUMP_SHARD);
+    let moved = KEYS - resident;
+    assert!(
+        moved >= expected && moved <= (expected + dumped_bucket_keys).min(KEYS),
+        "moved {moved}: the periodic pass moves {expected} and the dump's buckets hold {dumped_bucket_keys}"
     );
-    assert_eq!(
-        engine.registration_count_for_test(RECLAIM_DUMP_SHARD),
-        KEYS - expected
-    );
+    assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), resident);
     if dry_run {
         assert_eq!(engine.block_store.stats().bytes_written, before_bytes);
         assert_eq!(wal_record_count(&engine), before_records);

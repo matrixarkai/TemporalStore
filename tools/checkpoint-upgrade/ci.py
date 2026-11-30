@@ -273,7 +273,7 @@ def main():
         # The producer uses the same oracle bytes but never emits the consumer format.
         env["UPGRADE_TARGET_FORMAT"] = str(version)
         output = execute(["cargo", "+1.89.0", "build", "--locked", "--release", "-j", "1", *manifest,
-                          "--message-format=json-render-diagnostics"], work / (role + "-build.log"), 1800)
+                          "--message-format=json-render-diagnostics"], work / (role + "-build.log"), 2700)
         binary_name = "checkpoint-v32-producer" if role == "producer" else "checkpoint-upgrade-consumer"
         artifacts = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
         binaries = [row["executable"] for row in artifacts if row.get("reason") == "compiler-artifact"

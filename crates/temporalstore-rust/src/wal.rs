@@ -2588,6 +2588,12 @@ impl LocalWriteAheadLogStore {
             };
             match result {
                 Err(error) if attempt < 2 && WalPieceChanged::matches(&error) => continue,
+                Err(error) if WalPieceChanged::matches(&error) => {
+                    // Every attempt met a piece replaced mid-sync. Counted, because this is the one
+                    // case where a trim reaches a client as a failed commit, and it should be ~0.
+                    crate::durability_metrics::record_scan("wal_commit_piece_changed_retries_exhausted", 1);
+                    return Err(error);
+                }
                 result => return result,
             }
         }
@@ -2907,7 +2913,24 @@ impl LocalWriteAheadLogStore {
                 Some(true) => (),
             }
             if let Err(err) = self.stream_try_append_owned(&writer, shard, 0) {
-                tracing::error!(shard_id = shard, error = %err, "WAL loop flush failed");
+                if WalPieceChanged::matches(&err) {
+                    // A TRIM REPLACED THE ACTIVE PIECE WHILE THIS SYNC HELD THE OLD ONE. The barrier
+                    // refused to certify a descriptor that no longer names the active piece, which is
+                    // correct, and certified nothing: no waiter was told its record is durable. Retry
+                    // once now against the current piece, as a committing writer's barrier does
+                    // (`group_commit_sync_owned`). If the piece changes again, the shard stays ready
+                    // and the next tick tries once more, so this is a delay, never a loss.
+                    crate::durability_metrics::record_scan("wal_group_sync_piece_changed", 1);
+                    match self.stream_try_append_owned(&writer, shard, 0) {
+                        Ok(_) => {}
+                        Err(err) if WalPieceChanged::matches(&err) => {
+                            tracing::debug!(shard_id = shard, "WAL loop flush deferred: the active piece changed twice during sync");
+                        }
+                        Err(err) => tracing::error!(shard_id = shard, error = %err, "WAL loop flush failed"),
+                    }
+                } else {
+                    tracing::error!(shard_id = shard, error = %err, "WAL loop flush failed");
+                }
             }
             // Never erase an append's concurrent enrollment. One final idle visit
             // retires successful work; errors and in-flight syncs are retried.
@@ -15810,6 +15833,56 @@ mod selected_flush_tests {
             assert_eq!(LocalWriteAheadLogStore::new(root.path())
                 .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 1);
         }
+    }
+
+    /// A LOOP FLUSH THAT MEETS A PIECE REPLACED MID-SYNC RETRIES AT ONCE AND CERTIFIES THE CURRENT
+    /// PIECE, INSTEAD OF LOGGING A FAILURE AND LEAVING THE RECORD UNCERTIFIED UNTIL THE NEXT TICK.
+    ///
+    /// A trim or a roll replaces the active piece under the append lock. A sync that took its
+    /// descriptor before that must not certify it, and still does not: the first attempt is refused.
+    /// What this pins is that the loop flusher treats the refusal as a retry, the way a committing
+    /// writer's barrier already does, so one tick ends with the record durable and the replacement
+    /// counted. The roll runs once (the hook is taken), so the retry meets a stable piece.
+    #[test]
+    fn the_loop_flush_retries_a_sync_whose_piece_was_replaced() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.append_with_sync(1, command(1), false).unwrap();
+        let mover = store.clone();
+        BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                set_wal_segment_bytes_for_test(Some(1));
+                let shard_writer = mover.shard_writer(1);
+                let mut inner = shard_writer.lock_inner_raw();
+                let end = inner.verified_len_by_shard[&1];
+                assert!(roll_wal_segment_if_due(&mut inner, 1, Some(end)).unwrap());
+                set_wal_segment_bytes_for_test(Some(0));
+            }));
+        });
+        let counted = || crate::durability_metrics::snapshot()
+            .get("wal_group_sync_piece_changed").copied().unwrap_or(0);
+        let before = counted();
+        store.mark_ready(1);
+        store.flush_ready_once();
+        // NON-VACUITY: the hook ran, so the first attempt really met a replaced piece.
+        assert!(BEFORE_GROUP_COMMIT_SYNC.with(|slot| slot.borrow().is_none()), "the mid-sync roll never ran");
+        assert!(counted() > before, "the replaced piece was not counted");
+        {
+            let coord = store.group_commit_coordinator(1);
+            let state = coord.state.lock().unwrap();
+            assert_eq!(state.durable_seq, 1, "one loop tick must leave the record certified durable");
+            assert!(state.dir_synced);
+        }
+        {
+            let shard_writer = store.shard_writer(1);
+            let inner = shard_writer.lock_inner_raw();
+            assert_eq!(inner.durable_sequence_by_shard.get(&1), Some(&1));
+            assert!(!inner.dir_sync_owed_by_shard.contains(&1), "the owed directory sync was not paid");
+        }
+        drop(store);
+        assert_eq!(LocalWriteAheadLogStore::new(root.path())
+            .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 1);
     }
 
     #[cfg(unix)]

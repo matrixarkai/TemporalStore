@@ -2117,3 +2117,69 @@ fn which_sites_hold_the_shard_guard_during_tick_cycles() {
         }
     }
 }
+
+/// Measurement harness, not a gate: how long each call site holds the engine-wide shard table lock
+/// during one DUMPING and one QUIET storage-manager round, at `LOOP_KEYS` keys (default 1500).
+///
+/// The hold probe (`engine::shard_guard`) is on for the round only, so seeding and dirtying are not
+/// in the table. No writer runs beside the round: every hold reported is maintenance's own. Each
+/// round kind runs `LOOP_REPEAT` times (default 3) from the same seeded shard; one block per run.
+/// Lines: `S <kind> run=<n> keys=<k> site=<file:line> <R|W> count p50 p99 max entries_max`, longest
+/// max hold first; p50/p99 are the upper bound of the power-of-two bucket the hold fell in.
+#[test]
+#[ignore]
+fn how_long_each_call_site_holds_the_shard_lock_during_a_round() {
+    use crate::engine::shard_guard;
+    eprintln!("H detailed_report={} (production loop and tick use false; LOOP_DETAILED=1 selects true)", harness_detailed());
+    let env = |name: &str, default: usize| {
+        std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+    };
+    let keys = env("LOOP_KEYS", 1500);
+    let repeat = env("LOOP_REPEAT", 3);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), keys);
+    let engine = runtime.engine();
+    for run in 1..=repeat {
+        // Dirty the shard so the dumping round has a dirty set to dump.
+        for index in 0..keys.min(2000) {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("loop-{index:06}"), value: vec![b'h'; 96] },
+            });
+            assert!(response.status.ok, "dirtying write {index}: {:?}", response.status);
+        }
+        let dumping = StorageManagerOptions {
+            dirty_bucket_pressure: 1,
+            min_undumped_wal_bytes: 1,
+            ..StorageManagerOptions::default()
+        };
+        for (label, options) in [("DUMPING", dumping), ("QUIET", StorageManagerOptions::default())] {
+            shard_guard::reset_holds();
+            shard_guard::set_hold_probe(true);
+            let started = std::time::Instant::now();
+            let _report = harness_round(&runtime, options);
+            let round_us = started.elapsed().as_micros();
+            shard_guard::set_hold_probe(false);
+            let (sites, dropped) = shard_guard::hold_report();
+            let held_ns: u64 = sites.iter().map(|site| site.total_ns).sum();
+            eprintln!(
+                "S {label} run={run} keys={keys} round={round_us} us sites={} dropped={dropped} held_total={} us",
+                sites.len(),
+                held_ns / 1000
+            );
+            for site in &sites {
+                eprintln!(
+                    "S {label} run={run} keys={keys} site={}:{} {} count={} p50<={} us p99<={} us max={} us entries_max={}",
+                    site.file,
+                    site.line,
+                    if site.write { "W" } else { "R" },
+                    site.count,
+                    site.p50_ns / 1000,
+                    site.p99_ns / 1000,
+                    site.max_ns / 1000,
+                    site.entries_max
+                );
+            }
+        }
+    }
+}
