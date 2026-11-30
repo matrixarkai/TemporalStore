@@ -728,3 +728,5 @@ mod compaction_leaves_the_cache_to_reads;
 mod a_capped_maintenance_hold_does_not_grow_with_the_store;
 #[path = "tests/a_dump_moves_every_kind_of_log_resident_block.rs"]
 mod a_dump_moves_every_kind_of_log_resident_block;
+#[path = "tests/a_set_with_a_live_member_always_lists_it.rs"]
+mod a_set_with_a_live_member_always_lists_it;
