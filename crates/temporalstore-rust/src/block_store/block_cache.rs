@@ -33,9 +33,14 @@
 //!     list of keys ([`super::block_cache_arc`]). Once a second a tail thread takes up to 1,000 of the
 //!     oldest keys of its fetch list or its active list (alternately), and queues the ones memory
 //!     still holds; once a second a writer puts the queued blocks on the device, skipping any the
-//!     device holds. A block that does not fit the queue leaves the disk tier.
-//!   * A lookup that misses memory looks in the disk tier. A block read from the device is answered
-//!     at once and put back into memory afterwards, on a promoter thread.
+//!     device holds. A block that does not fit the queue is forgotten by the disk tier's policy.
+//!   * A lookup that misses memory looks in the disk tier. A block read from the device is put
+//!     back into memory on the reader's thread before it is answered.
+//!
+//! LOCKS. A memory lookup takes one segment's index read lock and no list lock. What a memory put
+//! evicts is spilled to the disk tier while the memory list and index it left are still locked.
+//! The disk tier takes its store lock shared around every store call. The writer holds its own lock
+//! across a write pass.
 //!
 //! OFF BY DEFAULT. `TS_BLOCK_CACHE_ENABLED=true` turns it on, with 1 GiB of memory, no PMEM and
 //! 10 GiB of disk under `TS_BLOCK_CACHE_DIR`; `TS_BLOCK_CACHE_MEMORY_BYTES`, `TS_BLOCK_CACHE_PMEM_BYTES`
@@ -43,7 +48,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -164,20 +169,25 @@ struct Tiers {
     arc: AccessArc,
     stop: Mutex<bool>,
     wake: Condvar,
+    /// The writer's own lock, held across a whole write pass.
+    writing: Mutex<()>,
     device_writes: AtomicU64,
     promotions: AtomicU64,
 }
 
 impl Tiers {
     /// Puts a block into memory; what that evicts enters the disk tier unless it is there already.
+    /// The spill runs inside the memory put, while the memory list and index it left are still
+    /// locked, so a reader of that segment finds the block in one tier or the other.
     fn put_in_memory(&self, key: Arc<str>, block: Arc<[u8]>) {
-        let evicted = self.memory.put(key, block);
-        let Some(disk) = self.disk.as_ref() else { return };
-        for (key, block) in evicted {
+        let size = block.len();
+        let disk = self.disk.as_ref();
+        self.memory.put_spilling(key, Some(block), size, &mut |(key, block)| {
+            let (Some(disk), Some(block)) = (disk, block) else { return };
             if !disk.holds(&key) {
                 disk.put_held(key, block);
             }
-        }
+        });
     }
 
     fn apply(&self, access: Access) {
@@ -192,7 +202,8 @@ impl Tiers {
     }
 
     /// One tail pass: the oldest keys of one list that memory still holds go to the write queue.
-    /// A block that does not fit leaves the disk tier.
+    /// A block that does not fit is forgotten by the disk tier's policy; its device bytes stay
+    /// until a write or a drop.
     fn tail_pass(&self, from_fetch: bool, writes: &SyncSender<Block>) {
         let keys = if from_fetch { self.arc.fetch_tail(TAIL_BATCH) } else { self.arc.active_tail(TAIL_BATCH) };
         for key in keys {
@@ -201,15 +212,17 @@ impl Tiers {
                 writes.try_send((key, block))
             {
                 if let Some(disk) = self.disk.as_ref() {
-                    disk.delete(&key);
+                    disk.forget(&key);
                 }
             }
         }
     }
 
-    /// Writes every queued block the device does not hold yet.
+    /// Writes every queued block the device does not hold yet, holding the writer's own lock for
+    /// the whole pass.
     fn write_pass(&self, queue: &Receiver<Block>) {
         let Some(disk) = self.disk.as_ref() else { return };
+        let _writing = self.writing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         while let Ok((key, block)) = queue.try_recv() {
             if disk.write(key, &block) {
                 self.device_writes.fetch_add(1, Ordering::Relaxed);
@@ -239,8 +252,6 @@ pub struct BlockCache {
     /// without background threads, records are applied on the caller's thread.
     access: Option<SyncSender<Access>>,
     background: bool,
-    /// Device hits on their way back into memory.
-    promote: Option<Sender<Block>>,
     /// The write queue's ends, for a cache opened without background threads (tests drive it).
     manual_writes: Option<(SyncSender<Block>, Mutex<Receiver<Block>>)>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -284,23 +295,14 @@ impl BlockCache {
             arc: AccessArc::new(ARC_ITEMS),
             stop: Mutex::new(false),
             wake: Condvar::new(),
+            writing: Mutex::new(()),
             device_writes: AtomicU64::new(0),
             promotions: AtomicU64::new(0),
         });
         let mut workers = Vec::new();
         let mut access = None;
-        let mut promote = None;
         let mut manual_writes = None;
         if tiers.disk.is_some() {
-            let (promote_to, promotions) = std::sync::mpsc::channel::<Block>();
-            let promoter = Arc::clone(&tiers);
-            workers.push(spawn("block-cache-promote", move || {
-                for (key, block) in promotions {
-                    promoter.put_in_memory(key, block);
-                    promoter.promotions.fetch_add(1, Ordering::Release);
-                }
-            })?);
-            promote = Some(promote_to);
             let (write_to, writes) = std::sync::mpsc::sync_channel::<Block>(WRITE_QUEUE);
             if background {
                 let (record_to, records) = std::sync::mpsc::sync_channel::<Access>(ACCESS_QUEUE);
@@ -334,7 +336,6 @@ impl BlockCache {
             tiers,
             access,
             background,
-            promote,
             manual_writes,
             workers,
             dir: config.dir.clone(),
@@ -377,7 +378,8 @@ impl BlockCache {
     }
 
     /// The raw record cached under `key`, counted as a lookup. Memory first, then disk; a block
-    /// read from the device is answered at once and put back into memory afterwards.
+    /// read from the device is put back into memory on the reader's own thread, policy step and
+    /// spill included, before it is answered.
     pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<Arc<[u8]>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         self.record(Access::Get(Arc::clone(&key.0)));
@@ -389,9 +391,8 @@ impl BlockCache {
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.disk_hits.fetch_add(1, Ordering::Relaxed);
         if hit == DiskHit::Device {
-            if let Some(promote) = self.promote.as_ref() {
-                let _ = promote.send((Arc::clone(&key.0), Arc::clone(&record)));
-            }
+            self.tiers.put_in_memory(Arc::clone(&key.0), Arc::clone(&record));
+            self.tiers.promotions.fetch_add(1, Ordering::Release);
         }
         Some(record)
     }
@@ -468,7 +469,6 @@ impl Drop for BlockCache {
         *self.tiers.stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.tiers.wake.notify_all();
         drop(self.access.take());
-        drop(self.promote.take());
         drop(self.manual_writes.take());
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -540,7 +540,7 @@ mod tests {
     }
 
     /// THE WRITER PUTS A BLOCK STILL IN MEMORY ON THE DEVICE; ONCE MEMORY HAS EVICTED IT, A LOOKUP
-    /// READS IT FROM THE DEVICE AND THE PROMOTER PUTS IT BACK INTO MEMORY.
+    /// READS IT FROM THE DEVICE AND PUTS IT BACK INTO MEMORY ON THE READER'S THREAD.
     #[test]
     fn a_written_block_is_read_from_the_device_and_promoted() {
         let dir = tempfile::tempdir().unwrap();
@@ -553,11 +553,7 @@ mod tests {
         cache.put(BlockCache::key(1, 1, 1, 200, 200), vec![2u8; 200]);
         assert!(!cache.in_memory_for_test(&first), "control: the first block was not evicted from memory");
         assert_eq!(cache.get(&first).as_deref(), Some(&[1u8; 200][..]));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while cache.stats().promotions == 0 {
-            assert!(std::time::Instant::now() < deadline, "the device hit was never promoted");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        assert_eq!(cache.stats().promotions, 1, "the device hit was not promoted before it was answered");
         assert!(cache.in_memory_for_test(&first), "the promoted block is not in memory");
     }
 
