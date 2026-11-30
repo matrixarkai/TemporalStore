@@ -128,14 +128,20 @@ fn nonempty_quarantine_still_walks_liveness_and_keeps_the_grace_window() {
         purge_delayed_destroy: true,
         ..Default::default()
     });
-    assert_eq!(report.retained_too_young_block_slab_ids, vec![7]);
-    assert!(report.purged_block_slab_ids.is_empty());
-    assert!(crate::snapshot_probe::counts().live_slab_scan_addresses >= 32);
+    // AN ENTRY THE STORE NEVER RECORDED. The file is placed by hand after open, so the durable
+    // namespace holds no arrival for it: the round examines it, cannot date it, and reports it as a
+    // slab it could neither destroy nor restore. "Too young" is a claim about an arrival the store
+    // knows, so it is not made here. Whatever the round decides, it destroys nothing.
+    assert!(!report.declined_without_examining, "the whole report: {report:?}");
+    assert_eq!(report.examined_block_slabs, 1, "the whole report: {report:?}");
+    assert_eq!(report.restore_blocked_block_slab_ids, vec![7], "the whole report: {report:?}");
+    assert!(report.retained_too_young_block_slab_ids.is_empty(), "the whole report: {report:?}");
+    assert!(report.purged_block_slab_ids.is_empty(), "the whole report: {report:?}");
     assert_eq!(std::fs::read(orphan).unwrap(), b"recoverable");
 }
 
 #[test]
-fn operational_lifecycle_omits_only_the_two_diagnostic_identity_walks() {
+fn operational_lifecycle_omits_the_diagnostic_identity_walk() {
     for count in [32, 512] {
         let dir = tempfile::tempdir().unwrap();
         let engine = open(dir.path());
@@ -169,10 +175,11 @@ fn operational_lifecycle_omits_only_the_two_diagnostic_identity_walks() {
             .storage_index_snapshot
             .page_index_entry_samples
             .is_empty());
-        assert!(
-            full_walks >= short_walks + 2,
-            "full={full_walks} operational={short_walks}"
-        );
+        // One diagnostic walk is left: the page-index samples, which only the detailed report
+        // carries. The bucket summaries used to be the second, and they no longer invert the
+        // shard's block identities at all (they fold refs copied out under the owner read).
+        assert_eq!(short_walks, 0, "full={full_walks} operational={short_walks}");
+        assert!(full_walks >= 1, "full={full_walks} operational={short_walks}");
         println!("records={count} full_identity_builds={full_walks} operational_identity_builds={short_walks}");
     }
 }
@@ -241,7 +248,19 @@ fn execution_plan_uses_dirty_metadata_without_block_summaries() {
             assert!(detailed.bucket_summaries.is_some());
             detailed.bucket_summaries = None;
             assert_eq!(execution, detailed);
-            assert!(full_builds > short_builds, "full={full_builds} execution={short_builds}");
+            // The detailed summaries are folded from refs copied out under the owner read, not from
+            // an inversion of the shard's block identities, so neither plan builds one any more. The
+            // execution plan must stay at zero; "the detailed plan builds more" is no longer a
+            // difference either plan can show.
+            assert_eq!(short_builds, 0, "full={full_builds} execution={short_builds}");
+            assert!(full_builds >= short_builds, "full={full_builds} execution={short_builds}");
+            // The zero above is only worth something if the counter can see a build on this thread.
+            let ((), control) = crate::engine::state::measure_block_identity_builds_for_test(|| {
+                engine.shards.with_state(1, |owner| {
+                    let _ = owner.unwrap().bucket_index.block_identities();
+                })
+            });
+            assert_eq!(control, 1, "a whole-shard identity inversion must be counted");
         }
     }
 }

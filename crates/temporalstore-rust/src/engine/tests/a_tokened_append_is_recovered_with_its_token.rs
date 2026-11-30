@@ -67,21 +67,32 @@ fn engine_in(dir: &std::path::Path, cache: &str, async_storage: bool) -> Tempora
         dir.join("blocks"),
         dir.join("indexes"),
     );
-    engine.load_shard(1);
+    // THE LOAD'S OWN ANSWER, kept: a shard that fails to load surfaces below as a refused config,
+    // and without this status the failure names the config instead of the load.
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: u32::MAX,
+        readonly: false,
+        table_name: String::new(),
+    });
     if async_storage {
+        let configured = engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config {
+                version: 2,
+                async_storage: true,
+                feature_max_size: 5_000,
+                ..Default::default()
+            },
+        });
         assert!(
-            engine
-                .set_config(crate::control::SetConfigRequest {
-                    shard_id: 1,
-                    config: crate::control::Config {
-                        version: 2,
-                        async_storage: true,
-                        feature_max_size: 5_000,
-                        ..Default::default()
-                    },
-                })
-                .ok,
-            "the log has to be what holds the last write"
+            configured.ok,
+            "the log has to be what holds the last write: load={:?} config={configured:?}",
+            loaded.status
         );
     }
     engine
