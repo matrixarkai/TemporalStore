@@ -194,6 +194,7 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
     let in_apply = AtomicBool::new(false);
     let misses = Misses::default();
     let mut dumps = 0usize;
+    let mut boundary_missed = 0usize;
     std::thread::scope(|scope| {
         for offset in 0..2 {
             let (engine, stop, in_apply, misses) = (&engine, &stop, &in_apply, &misses);
@@ -256,7 +257,12 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                 // pause and restores it before the pass continues.
                 let boundary_handle = engine.shards.handle(1).expect("shard is loaded");
                 let mut boundaries = 0usize;
+                // The hook lives in a thread-local and fires only on the thread that drives the
+                // pass. Counted out of the closure so the compaction arm can prove it fired.
+                let boundary_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let hits = std::sync::Arc::clone(&boundary_hits);
                 crate::engine::set_slice_boundary_for_test(Some(Box::new(move |_engine: &TemporalEngine| {
+                    hits.fetch_add(1, AtomicOrdering::Relaxed);
                     boundaries += 1;
                     if boundaries > 4 {
                         return;
@@ -277,6 +283,14 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
                     Stage::CompactPages => busy_compaction_round(engine),
                 };
                 crate::engine::set_slice_boundary_for_test(None);
+                // CONTROL (compaction): the pass ran on this thread and reached a slice boundary,
+                // so the pauses and the boundary plant really ran. A pass moved to another thread
+                // would skip them silently while every other control still passed.
+                // Recorded, not asserted here: a panic inside the scope would leave the readers
+                // spinning and the scope never joins.
+                if stage == Stage::CompactPages && dumped && boundary_hits.load(AtomicOrdering::Relaxed) == 0 {
+                    boundary_missed += 1;
+                }
                 if dumped {
                     dumps += 1;
                 }
@@ -292,6 +306,9 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize) {
         stop.store(true, AtomicOrdering::Relaxed);
     });
     let wrong = std::mem::take(&mut *misses.wrong.lock().unwrap());
+    // CONTROL (compaction): every completed pass reached a slice boundary on the driving thread,
+    // so the pauses and the boundary plant really ran.
+    assert_eq!(boundary_missed, 0, "{boundary_missed} compaction passes completed without reaching a slice boundary on this thread");
     // CONTROL: values really changed address under the readers (moved into blocks by a dump, or
     // relocated by compaction). A run where nothing moved would test no window at all.
     let moved = (0..STABLE_KEYS)
@@ -312,6 +329,9 @@ fn assert_every_read_whole(stage: Stage) {
     // readers really were inside it.
     assert!(dumps >= ROUNDS / 2, "the busy path completed only {dumps} of {ROUNDS} rounds");
     assert!(inside > 100, "only {inside} of {reads} reads landed inside the apply");
+    // A "not found" here may be a block-read error the string read path still answers as absent;
+    // until that path returns an error status, read a not-found as "address or I/O problem OR the
+    // key really left the index", not as the latter alone.
     assert!(wrong.is_empty(), "{} of {reads} reads were not the acknowledged value; first: {:?}",
         wrong.len(), wrong.iter().take(10).collect::<Vec<_>>());
 }
