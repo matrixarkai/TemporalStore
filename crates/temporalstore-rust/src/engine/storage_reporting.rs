@@ -322,31 +322,41 @@ pub(super) fn dirty_bucket_claims(shard: &ShardState) -> BTreeMap<u32, (u64, u64
 /// instead of every dirty bucket's claim also keeps the two figures the plan derives from the
 /// claims exact: the oldest claim is the first claimed entry, and whether any bucket has no claim
 /// is whether the unclaimed range is empty.
+///
+/// Returns `(claims, dirty count, every captured node still marked dirty)`. The last is the full
+/// capture's membership check restricted to what was captured: a node the order names that is no
+/// longer marked dirty is stale membership, and the caller must then take the full capture, whose
+/// answer it is.
 pub(super) fn capped_dirty_bucket_claims(
     shard: &ShardState,
     per_kind: usize,
-) -> (BTreeMap<u32, (u64, u64)>, usize) {
+) -> (BTreeMap<u32, (u64, u64)>, usize, bool) {
+    #[cfg(test)]
+    DIRTY_CLAIM_BUILDS_FOR_TEST.with(|count| count.set(count.get() + 1));
     let buckets = &shard.bucket_index.bucket_map;
     let ordered = buckets.dirty_buckets_by_claim();
     let mut claims = BTreeMap::new();
+    let mut all_marked_dirty = true;
+    let mut capture = |claims: &mut BTreeMap<u32, (u64, u64)>, routing_bucket: u32| {
+        if let Some(node) = buckets.get(&routing_bucket) {
+            all_marked_dirty &= node.dirty();
+            claims.insert(routing_bucket, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence));
+        }
+    };
     #[cfg(test)]
     if std::env::var_os("TS_PLANT_CAPTURE_FIRST_N_ONLY").is_some() {
         for &(_, routing_bucket) in ordered.iter().take(per_kind) {
-            if let Some(node) = buckets.get(&routing_bucket) {
-                claims.insert(routing_bucket, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence));
-            }
+            capture(&mut claims, routing_bucket);
         }
-        return (claims, ordered.len());
+        return (claims, ordered.len(), all_marked_dirty);
     }
     let unclaimed = ordered.range(..(1u64, 0u32)).take(per_kind);
     let claimed = ordered.range((1u64, 0u32)..).take(per_kind);
     crate::engine::state::count_bucket_node_scan_visits(per_kind.saturating_mul(2).min(ordered.len()) as u64);
     for &(_, routing_bucket) in unclaimed.chain(claimed) {
-        if let Some(node) = buckets.get(&routing_bucket) {
-            claims.insert(routing_bucket, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence));
-        }
+        capture(&mut claims, routing_bucket);
     }
-    (claims, ordered.len())
+    (claims, ordered.len(), all_marked_dirty)
 }
 
 pub(super) fn dirty_bucket_claims_with_summary_state(

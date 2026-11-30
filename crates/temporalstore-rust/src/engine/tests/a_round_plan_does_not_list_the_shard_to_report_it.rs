@@ -108,7 +108,12 @@ fn assert_same_selection(engine: &TemporalEngine, when: &str) {
         assert!(detailed.bucket_summaries.is_some(), "{when}: the detailed plan did not list the shard");
         assert!(round.bucket_summaries.is_none(), "{when}: the round's plan listed the shard");
         assert!(!detailed.dirty_buckets.is_empty(), "{when}: no bucket was dirty, so nothing was compared");
-        assert_eq!(round.dirty_buckets, detailed.dirty_buckets, "{when}, cap {cap}: the ranking differs");
+        // A capped round captures only the claims its cap can reach, so its ranked list is a window
+        // of the detailed ranking, in the same order, and its count is the whole dirty set.
+        let mut whole = detailed.dirty_buckets.iter();
+        assert!(round.dirty_buckets.iter().all(|bucket| whole.any(|other| other == bucket)),
+            "{when}, cap {cap}: the ranking differs: round {:?} detailed {:?}", round.dirty_buckets, detailed.dirty_buckets);
+        assert_eq!(round.dirty_bucket_count, detailed.dirty_buckets.len(), "{when}, cap {cap}: the dirty count");
         assert_eq!(
             round.selected_dump_buckets, detailed.selected_dump_buckets,
             "{when}, cap {cap}: the selection differs"

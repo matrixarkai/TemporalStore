@@ -619,9 +619,18 @@ impl TemporalEngine {
             .map(|shard| {
                 let (claims, all_marked_dirty, dirty_bucket_count) = match capped_per_kind {
                     Some(per_kind) => {
-                        let (claims, count) =
+                        let (claims, count, marked) =
                             crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, per_kind);
-                        (claims, true, count)
+                        if marked {
+                            (claims, true, count)
+                        } else {
+                            // Stale membership in what was captured: the full capture is the
+                            // answer, and the plan lists the shard to rank it.
+                            let (claims, all_marked_dirty) =
+                                crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
+                            let count = claims.len();
+                            (claims, all_marked_dirty, count)
+                        }
                     }
                     None => {
                         let (claims, all_marked_dirty) =
@@ -5942,18 +5951,24 @@ mod capped_capture_tests {
         }
     }
 
-    /// Dirty buckets of both kinds: values written and dumped without moving (the buckets go
-    /// clean), half of them moved (their buckets go dirty at claim 0), then new writes (dirty at
-    /// real claims, in many buckets).
+    /// Dirty buckets of both kinds: writes leave every bucket dirty at a real claim, then every
+    /// other dirty bucket forgets its claim, as a replayed owner whose claim is unknown does.
+    ///
+    /// Made by hand rather than by a move: a write into a bucket at claim 0 gives it a claim, so a
+    /// fixture that moves and then writes ends with every bucket claimed.
     fn both_kinds(dir: &std::path::Path) -> TemporalEngine {
-        let _on = crate::engine::value_once_in_test(true);
         let engine = open(dir);
-        write(&engine, "first", 300);
-        let manifest = engine.create_bucket_dump_manifest(1, 0..=LAST_BUCKET).expect("dump");
-        engine.clear_dumped_bucket_dirty_state(1, &manifest);
-        let resident = engine.wal_resident_block_count(1);
-        assert!(engine.materialize_oldest_resident_blocks(1, resident / 2) > 0, "nothing moved");
-        write(&engine, "later", 200);
+        write(&engine, "first", 500);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let dirty: Vec<u32> = shard.bucket_index.bucket_map.dirty_buckets_by_claim()
+                .iter().map(|(_, bucket)| *bucket).collect();
+            for bucket in dirty.iter().step_by(2) {
+                if let Some(mut node) = shard.bucket_index.bucket_map.get_mut(bucket) {
+                    node.first_dirty_wal_sequence = 0;
+                }
+            }
+        });
         engine
     }
 
@@ -5979,7 +5994,8 @@ mod capped_capture_tests {
         engine.shards.with_state(1, |state| {
             let shard = state.unwrap();
             let (full, _) = crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
-            let (capped, count) = crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, CAP);
+            let (capped, count, marked) = crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, CAP);
+            assert!(marked, "a consistent dirty set reported stale membership");
             let oldest = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
                 claims.values().map(|(wal, _)| *wal).filter(|wal| *wal > 0).min()
             };

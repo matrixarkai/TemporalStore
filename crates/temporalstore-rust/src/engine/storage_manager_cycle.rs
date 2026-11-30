@@ -346,9 +346,9 @@ impl TemporalEngine {
         // after the warm, by subtracting itself out of the total, and anything folded into it
         // would be subtracted away with it.
         let bucket_index_resident_bytes = self.bucket_index_resident_bytes(request.shard_id);
+        // The dirty COUNT, not the ranked list: a capped plan ranks only what its cap can reach.
         let total_pressure_score = plan
-            .dirty_buckets
-            .len()
+            .dirty_bucket_count
             .saturating_add(expired_bucket_object_scan_debt)
             .saturating_add(delayed_destroy_slab_count)
             .saturating_add(compaction_debt_model_count) as u64
@@ -883,10 +883,9 @@ impl TemporalEngine {
             pressure_threshold: request.min_undumped_wal_records,
             pressure_triggered: request.enable_wal_reclaim
                 && !plan.dump_delayed,
-            candidate_count: plan.dirty_buckets.len(),
+            candidate_count: plan.dirty_bucket_count,
             skipped_count: plan
-                .dirty_buckets
-                .len()
+                .dirty_bucket_count
                 .saturating_sub(plan.selected_dump_buckets.len()),
             before_bytes: bucket_logical_bytes,
             after_bytes: bucket_logical_bytes,

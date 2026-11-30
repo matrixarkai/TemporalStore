@@ -882,9 +882,9 @@ fn record_pressure_phases(
                 raft_snapshot_retention_blockers: 0,
                 compaction_debt_model_count: usize::from(!plan.stale_block_slab_ids.is_empty()),
                 compaction_debt_score: plan.reclaimable_physical_bytes,
+                // The dirty COUNT, not the ranked list: a capped plan ranks only what its cap reaches.
                 total_pressure_score: plan
-                    .dirty_buckets
-                    .len()
+                    .dirty_bucket_count
                     .saturating_add(plan.selected_dump_buckets.len())
                     as u64
                     + plan.undumped_wal_records

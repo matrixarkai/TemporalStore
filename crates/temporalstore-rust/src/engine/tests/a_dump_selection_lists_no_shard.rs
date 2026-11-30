@@ -81,13 +81,18 @@ fn the_executed_dump_selection_takes_no_shard_listing_and_matches_the_report() {
     assert_eq!(listings(), before, "the executed plan listed the shard to select its dump buckets");
     // NON-VACUITY: the cap bound, so the order decided which buckets were selected.
     assert_eq!(executed.selected_dump_buckets.len(), CAP);
-    assert!(executed.dirty_buckets.len() > CAP, "only {} dirty buckets", executed.dirty_buckets.len());
+    assert!(executed.dirty_bucket_count > CAP, "only {} dirty buckets", executed.dirty_bucket_count);
 
     let before = listings();
     let detailed = engine.storage_lifecycle_plan(request);
     assert!(listings() > before, "the detailed plan no longer lists the shard; its report has no summaries");
     assert_eq!(executed.selected_dump_buckets, detailed.selected_dump_buckets,
         "the executed and detailed plans select different buckets");
-    assert_eq!(executed.dirty_buckets, detailed.dirty_buckets,
-        "the executed and detailed plans rank the dirty buckets differently");
+    // The executed plan captures only the claims its cap can reach: a window of the detailed
+    // ranking, in the same order, with the whole set's count.
+    let mut whole = detailed.dirty_buckets.iter();
+    assert!(executed.dirty_buckets.iter().all(|bucket| whole.any(|other| other == bucket)),
+        "the executed and detailed plans rank the dirty buckets differently: {:?} vs {:?}",
+        executed.dirty_buckets, detailed.dirty_buckets);
+    assert_eq!(executed.dirty_bucket_count, detailed.dirty_buckets.len());
 }
