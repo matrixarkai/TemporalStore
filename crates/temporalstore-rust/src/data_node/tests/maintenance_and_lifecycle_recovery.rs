@@ -4514,18 +4514,36 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         );
     }
     // What each round did, kept for the failure message: which stages ran and what they dumped.
+    // HOW MANY ROUNDS THE COLLECTOR NEEDS, FROM ITS OWN BUDGET. It reads at most
+    // `DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND` frames of the oldest sealed piece per round and
+    // unlinks a piece only once it has read all of it, so the first unlink is due after
+    // ceil(records per piece / budget) collecting rounds -- plus the round that dumps. A fixed
+    // three rounds was shorter than that at a 64 KiB piece, and read as "never reclaims".
+    let budget = crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND;
+    let (per_piece, due_by) = {
+        let gate = runtime.engine().index_log_store().gate_summary(1, 0);
+        let per_piece = gate.records / gate.pieces.max(1);
+        (per_piece, per_piece.div_ceil(budget.max(1)) + 2)
+    };
+    const MAX_ROUNDS: usize = 64;
     let mut rounds = Vec::new();
-    for round in 0..3 {
+    let mut reclaimed_at = None;
+    for round in 0..MAX_ROUNDS {
         let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
         let dumped = report
             .lifecycle_report
             .as_ref()
             .and_then(|lifecycle| lifecycle.dump_manifest.as_ref())
             .map(|manifest| manifest.bucket_ids.len());
+        let held = index_log_records(&runtime.engine(), 1);
         rounds.push(format!(
-            "round {round}: ran={:?} skipped={:?} dumped_buckets={dumped:?}",
-            report.executed_stages, report.skipped_stages
+            "round {round}: ran={:?} dumped_buckets={dumped:?} records={held}",
+            report.executed_stages
         ));
+        if held < before {
+            reclaimed_at = Some(round);
+            break;
+        }
     }
     let runtime_engine = runtime.engine();
     let after = index_log_records(&runtime_engine, 1);
@@ -4546,7 +4564,8 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             (gate.removable_records as u64).saturating_mul(10_000) / gate.records as u64
         };
         panic!(
-            "the periodic loop must reclaim index-log records: {before} before, {after} after\n\
+            "the periodic loop must reclaim index-log records within {MAX_ROUNDS} rounds: {before} before, \
+             {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\
              {}\n\
              wal_plan: safe_to_reclaim={} retain_from_index_log_sequence={} blockers={:?}\n\
              index log: last_sequence={} image_bytes={}\n\
@@ -4565,6 +4584,14 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             usage_bp >= cycle.index_gc_usage_ratio_trigger_basis_points,
         );
     }
+    let reclaimed_at = reclaimed_at.expect("the loop above breaks exactly when the log shrank");
+    assert!(
+        reclaimed_at <= due_by,
+        "the first sealed piece went at round {reclaimed_at}, later than its budget allows \
+         ({per_piece} records a piece at {budget} a round, due by round {due_by}): the collector's \
+         cursor is not resuming across rounds\n{}",
+        rounds.join("\n")
+    );
 
     // CONTROL: the same rounds with the stage switched off must reclaim NOTHING. Without it,
     // "the log shrank" could be the dump, the prune or the roll-forward, and the assertion above
