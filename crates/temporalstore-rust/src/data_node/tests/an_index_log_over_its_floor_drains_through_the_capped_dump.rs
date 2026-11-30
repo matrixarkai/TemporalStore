@@ -126,13 +126,20 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     // forced dump has nothing to take; it only truncates up to the frontier the capped dumps
     // already moved, and the log is back under its floor.
     // A few rounds at most, in case the collector truncates in steps; never a dump of its own.
+    // "No dump of its own" is read from the manifests, not from a per-stage counter, so this holds
+    // whichever stage counters exist: the newest manifest must stay the one phase 1 wrote.
+    let newest = |engine: &TemporalEngine| engine.list_bucket_dump_manifests(1).into_iter()
+        .max_by_key(|manifest| (manifest.index_log_sequence, manifest.created_unix_ms))
+        .map(|manifest| manifest.manifest_id);
+    let phase_one_newest = newest(engine);
+    assert!(phase_one_newest.is_some(), "phase 1 wrote no manifest");
     let full = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
     let mut lengths = Vec::new();
     for _ in 0..4 {
         let report = runtime.run_storage_manager_once(1, full.clone());
         assert!(report.status.ok, "{report:?}");
-        assert_eq!(runtime.stats().storage_manager_index_dumps_forced_by_index_log, 0,
-            "the reclaim_index stage had to dump: the capped dumps left it work; lengths {lengths:?}");
+        assert_eq!(newest(engine), phase_one_newest,
+            "a full round wrote a dump: the capped dumps left work behind; lengths {lengths:?}");
         let now = engine.index_log_store().log_len_bytes(1);
         lengths.push(now);
         if now < floor.max(engine.latest_bucket_dump_image_bytes(1)) {
