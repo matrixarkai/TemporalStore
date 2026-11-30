@@ -69,8 +69,9 @@ fn summary_queries_complete_while_both_locator_registries_are_locked() {
             )
         }),
     );
-    // Shard 1's logical cell, held as the old process-wide registry lock was.
-    let logical_cell = logical_cell(blocks.store_id(), 1).expect("shard 1 registered blocks");
+    // Shard 1's logical cell, held as the old process-wide registry lock was. The blocks above are
+    // physical, so the shard has no logical cell yet: take it into being, as a registration would.
+    let logical_cell = logical_cell_or_insert(blocks.store_id(), 1);
     let logical = logical_cell.lock().unwrap();
     // Shard 1's physical cell, held as the old process-wide locator lock was.
     let physical_cell = physical_cell_for_test(blocks.store_id(), 1).expect("shard 1 staged blocks");
