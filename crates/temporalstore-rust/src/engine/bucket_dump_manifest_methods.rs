@@ -723,7 +723,8 @@ impl TemporalEngine {
                 let hook = cell.borrow_mut().take();
                 if let Some(hook) = hook { hook(); }
             });
-            let retired_owners = owner.with_write(|state| {
+            // Through the shard lock's writer, so the gauges publish the buckets this clears.
+            let retired_owners = self.shards.with_handle_state_mut(&owner, |state| {
                 let Some(shard) = state else { return Vec::new(); };
                 if !publication.is_completed_for_captured_owner() {
                     return Vec::new();

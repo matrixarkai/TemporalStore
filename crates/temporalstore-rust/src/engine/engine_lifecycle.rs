@@ -3074,7 +3074,9 @@ impl TemporalEngine {
                 continue;
             };
             before_publish(&key);
-            handle.with_write(|state| {
+            // Through the shard lock's writer, so the published gauges (the dirty set's claim
+            // order among them) see the bucket this re-files.
+            self.shards.with_handle_state_mut(&handle, |state| {
                 if let Some(shard) = state {
                     // The slab write ran without the shard lock. A writer or deleter may
                     // have superseded the captured address while it was in flight.
