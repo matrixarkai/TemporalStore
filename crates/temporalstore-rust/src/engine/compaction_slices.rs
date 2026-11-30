@@ -821,61 +821,73 @@ impl TemporalEngine {
         // Whatever an earlier dump on this thread left in the split counters is not this copy's.
         let _ = take_copy_read_ns();
         let _ = crate::block_store::take_append_split_ns();
+        // ONE WRITE FOR THE ROUND. Every block the slice moves is read and encoded first and staged in
+        // `round`; the round then hands all of them to the block store at once (one writer lock, one
+        // `write` per stretch between slab rolls), and only then points the elements at their new
+        // addresses. A failed write moves nothing.
         let copied: Result<(), Status> = (|| {
-            compact_block_addresses(
+            let cache = self.cache.for_shard(shard_id);
+            let mut round = RoundAppends::default();
+            stage_block_addresses(
                 &self.block_store,
-                &self.cache.for_shard(shard_id),
+                &cache,
                 shard_id,
                 "string",
                 strings
                     .iter_mut()
                     .map(|(key, address)| (bucket_of(key), std::borrow::Cow::Borrowed(&**key), address)),
                 &mut stats,
+                &mut round,
             )?;
             for (key, fields) in hashes.iter_mut() {
-                compact_container_blocks_batched(
-                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "hash", key, bucket_of(key),
+                stage_container_blocks_batched(
+                    &self.block_store, &cache, shard_id, "hash", key, bucket_of(key),
                     fields.iter_mut().map(|(field, address)| ContainerElementRef::bytes(field.as_bytes(), address)),
                     &mut stats,
+                    &mut round,
                 )?;
             }
             for (key, members) in zsets.iter_mut() {
-                compact_container_blocks_batched(
-                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "zset", key, bucket_of(key),
+                stage_container_blocks_batched(
+                    &self.block_store, &cache, shard_id, "zset", key, bucket_of(key),
                     members.iter_mut().map(|(member, entry)| {
                         ContainerElementRef::prefixed(entry.0.to_be_bytes(), member, &mut entry.1)
                     }),
                     &mut stats,
+                    &mut round,
                 )?;
             }
             for (key, elements) in lists.iter_mut() {
-                compact_container_blocks_batched(
-                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "list", key, bucket_of(key),
+                stage_container_blocks_batched(
+                    &self.block_store, &cache, shard_id, "list", key, bucket_of(key),
                     elements.iter_mut().map(|(sequence, address)| ContainerElementRef::inline(
                         (*sequence as u64).wrapping_sub(i64::MIN as u64).to_be_bytes(),
                         address,
                     )),
                     &mut stats,
+                    &mut round,
                 )?;
             }
             for (key, members) in sets.iter_mut() {
-                compact_container_blocks_batched(
-                    &self.block_store, &self.cache.for_shard(shard_id), shard_id, "set", key, bucket_of(key),
+                stage_container_blocks_batched(
+                    &self.block_store, &cache, shard_id, "set", key, bucket_of(key),
                     members.iter_mut().map(|(member, address)| ContainerElementRef::bytes(member, address)),
                     &mut stats,
+                    &mut round,
                 )?;
             }
             for (model, key, address) in unkeyed.iter_mut() {
-                compact_block_addresses(
+                stage_block_addresses(
                     &self.block_store,
-                    &self.cache.for_shard(shard_id),
+                    &cache,
                     shard_id,
                     model,
                     std::iter::once((bucket_of(key), std::borrow::Cow::Borrowed(key.as_str()), address)),
                     &mut stats,
+                    &mut round,
                 )?;
             }
-            Ok(())
+            round.write(&self.block_store, &cache, shard_id, &mut stats)
         })();
         let copy_elements = strings.len()
             + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
