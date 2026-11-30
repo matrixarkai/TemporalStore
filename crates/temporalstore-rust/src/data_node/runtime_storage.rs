@@ -1608,6 +1608,67 @@ fn record_pressure_phases(
         } else {
             None
         };
+        // THE INDEX IS DUMPED BEFORE THE SLABS IT NAMED ARE COLLECTED.
+        //
+        // A dump manifest embeds the whole index image, so the ones written before a relocation
+        // still name the slab it emptied, and coverage retention keeps each while it is the newest
+        // cover of the buckets it dumped. On a shard with no new writes those buckets are never
+        // dumped again, so the emptied slab stayed pinned for ever: the collector refused it every
+        // round ("slot dump manifest still names this block segment"), it was never quarantined,
+        // and its space was never returned. Dumping the buckets whose newest cover names a stale
+        // slab makes a newer image their cover; the old manifests then cover nothing, the prune in
+        // this same request drops them, and the collection below can take the slab.
+        // `aged_quarantine_purges_and_preserves_twenty_thousand_values` holds this, and the
+        // planted switch `TS_PLANT_NO_DUMP_BEFORE_SLAB_COLLECTION` must turn it red.
+        if options.enable_block_gc
+            && scan_page_slabs
+            && stale_block_pressure
+            && std::env::var_os("TS_PLANT_NO_DUMP_BEFORE_SLAB_COLLECTION").is_none()
+        {
+            let stale = lifecycle_plan
+                .stale_block_slab_ids
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<u64>>();
+            let pinning_buckets = if stale.is_empty() {
+                Vec::new()
+            } else {
+                self.inner
+                    .engine
+                    .buckets_whose_newest_dump_names(shard_id, &stale)
+                    .unwrap_or_default()
+            };
+            if !pinning_buckets.is_empty() {
+                let pinned_dump_started = std::time::Instant::now();
+                let response = self.apply_storage_lifecycle_with_report_details(
+                    StorageLifecycleRequest {
+                        shard_id,
+                        selected_dump_buckets: pinning_buckets,
+                        prune_bucket_dump_manifests: true,
+                        roll_forward_bucket_dump_installs: true,
+                        follower_replay_cursors: options.follower_replay_cursors.clone(),
+                        block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+                        block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+                        block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                        block_gc_raft_install_floor_slab_id: options
+                            .block_gc_raft_install_floor_slab_id,
+                        ..StorageLifecycleRequest::default()
+                    },
+                    detailed_report,
+                );
+                if !response.status.ok {
+                    status = response.status.clone();
+                }
+                if lifecycle_report.is_none() {
+                    lifecycle_report = Some(response.report);
+                }
+                super::task_execution::record_gc_phase(
+                    &self.inner,
+                    "pinned_dump",
+                    pinned_dump_started,
+                );
+            }
+        }
         if options.enable_block_gc && scan_page_slabs && stale_block_pressure {
             // The floor is a MIN over the stale slabs, so a stale slab that can never be deleted
             // freezes it -- and one always can be. `run_gc_inner` treats every slab named by a

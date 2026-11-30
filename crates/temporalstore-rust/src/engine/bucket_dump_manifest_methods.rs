@@ -974,6 +974,45 @@ impl TemporalEngine {
         }
     }
 
+    /// The buckets whose NEWEST covering dump manifest names one of `stale_block_slab_ids`.
+    ///
+    /// A manifest embeds the whole index image, so one written before a relocation names the
+    /// slab the relocation emptied, and coverage retention keeps it while it is the newest cover
+    /// of any bucket. On a shard with no new writes nothing dumps those buckets again, so the
+    /// manifest -- and the emptied slab it names -- is kept for ever. Dumping exactly these
+    /// buckets makes a newer image their cover; the old manifest then covers nothing and is
+    /// pruned, and the slab becomes collectable.
+    ///
+    /// Newest cover, not any cover: once the dump has run, the newest cover of each of these
+    /// buckets names only live slabs, so the set is empty and the dump is not repeated, even
+    /// while an older manifest is still retained for a reader's cursor.
+    #[track_caller]
+    pub(crate) fn buckets_whose_newest_dump_names(
+        &self,
+        shard_id: ShardId,
+        stale_block_slab_ids: &std::collections::BTreeSet<u64>,
+    ) -> Result<Vec<u32>, std::io::Error> {
+        let mut manifests = bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id)?;
+        // The same newest-first order coverage retention walks.
+        manifests.sort_by_key(|manifest| {
+            std::cmp::Reverse((manifest.index_log_sequence, manifest.created_unix_ms))
+        });
+        let mut covered = std::collections::BTreeSet::<u32>::new();
+        let mut selected = std::collections::BTreeSet::<u32>::new();
+        for manifest in &manifests {
+            let names_stale = manifest
+                .block_slab_ids
+                .iter()
+                .any(|slab_id| stale_block_slab_ids.contains(slab_id));
+            for bucket in &manifest.bucket_ids {
+                if covered.insert(*bucket) && names_stale {
+                    selected.insert(*bucket);
+                }
+            }
+        }
+        Ok(selected.into_iter().collect())
+    }
+
     /// How many dump manifests this shard retains, without copying any of them.
     #[track_caller]
     pub(crate) fn bucket_dump_manifest_count(&self, shard_id: ShardId) -> usize {
