@@ -841,8 +841,7 @@ fn the_resident_set_map_and_the_live_block_index_are_not_the_same_population() {
 
             crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
                 &engine.block_store,
-                shard,
-                None,
+                shard
             );
 
             // THE INDEX WALK, KEPT AS A MEASUREMENT RATHER THAN A POPULATION. It is what used to be

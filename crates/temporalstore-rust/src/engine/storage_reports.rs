@@ -616,25 +616,32 @@ impl TemporalEngine {
         // of bytes that are still on disk, not a claim that the block is live, and nothing reads
         // the cache to decide what is live. This is a REPORT and a cache fill; it decides no
         // reclaim, so a stale answer costs at most one wasted cache slot.
+        //
+        // A WARM-UP IS A RUN OF CLIENT READS, AND FILLS ONLY THE BLOCK CACHE. Each block is read
+        // through `read_block_cached`, so a block lands in the block cache by the one fill it has -- a
+        // read that missed -- and never in the engine cache, which holds resident values only.
+        // With no block cache there is nothing a read would leave behind, so nothing is read.
+        let block_cache = self.block_store.block_cache().cloned();
+        let store = self.block_store.store_id();
         let warm = |report: &mut StorageCacheWarmupReport, plan: Vec<(CacheKey, ElementEntry)>| {
-            for (key, address) in plan {
-                if self.cache.peek_tier(&key).is_some() {
+            let Some(block_cache) = block_cache.as_ref() else { return };
+            for (_, address) in plan {
+                let key = crate::block_store::block_cache::BlockCache::key(
+                    store,
+                    shard_id,
+                    address.block_slab_id(),
+                    address.offset(),
+                    address.length(),
+                );
+                if block_cache.contains(&key) {
                     report.already_cached_block_refs =
                         report.already_cached_block_refs.saturating_add(1);
                     report.warmed_block_refs = report.warmed_block_refs.saturating_add(1);
-                } else if let Ok(bytes) = self.read_block_counted(&address) {
+                } else if let Ok(bytes) = self.read_block_cached_counted(shard_id, &address) {
                     report.page_store_reads = report.page_store_reads.saturating_add(1);
                     report.block_store_reads = report.block_store_reads.saturating_add(1);
-                    let byte_len = bytes.len() as u64;
-                    match self.cache.put(key, bytes) {
-                        Ok(()) => {
-                            report.warmed_block_refs = report.warmed_block_refs.saturating_add(1);
-                            report.warmed_bytes = report.warmed_bytes.saturating_add(byte_len);
-                        }
-                        Err(_) => {
-                            report.failed_block_refs = report.failed_block_refs.saturating_add(1);
-                        }
-                    }
+                    report.warmed_block_refs = report.warmed_block_refs.saturating_add(1);
+                    report.warmed_bytes = report.warmed_bytes.saturating_add(bytes.len() as u64);
                 } else {
                     report.failed_block_refs = report.failed_block_refs.saturating_add(1);
                 }

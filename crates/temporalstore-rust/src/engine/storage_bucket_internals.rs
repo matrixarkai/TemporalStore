@@ -9089,7 +9089,6 @@ where
 pub(super) fn reconcile_secondary_views_from_bucket_index(
     block_store: &BlockStore,
     shard: &mut ShardState,
-    warm: Option<(&MultiLayerCache, ShardId)>,
 ) {
     if shard.bucket_index.bucket_map.is_empty() {
         return;
@@ -9122,11 +9121,8 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         return;
     }
 
-    // Disk->memory promotion accumulator (normal restart). When warming, each block
-    // read below also collects (cache_key, bytes) here; a single cache.put_batch()
-    // at the end promotes them all under one lock instead of one lock cycle per block.
-    let warm_shard = warm.map(|(_, shard_id)| shard_id);
-    let mut warm_batch: Vec<(CacheKey, Vec<u8>)> = Vec::new();
+    // A REBUILD FILLS NO CACHE. The blocks read below rebuild the views and are dropped; a
+    // later client read that wants one reads it, and only that read fills the block cache.
     // THE KEY A BLOCK IS WARMED UNDER MUST BE THE KEY THE READ PATH BUILDS, and the read path now
     // derives the bucket from the object key over the shard's range. Deriving it the same way here
     // is what keeps a warmed block findable; taking the bucket from where the block is FILED would
@@ -9265,8 +9261,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_features = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut features,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9281,8 +9275,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_features = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut features,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9296,20 +9288,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
             "control_state" => {
                 saw_control_state = true;
                 if let Ok(bytes) = block_store.read(&entry.address) {
-                    if let Some(shard_id) = warm_shard {
-                        let key = CacheKey::page_with_slot(
-                            shard_id,
-                            entry.address.block_slab_id(),
-                            entry.address.offset(),
-                            entry.address.length(),
-                            Some(block_routing_bucket(
-                                &entry.object_key,
-                                start_routing_bucket,
-                                end_routing_bucket,
-                            )),
-                        );
-                        warm_batch.push((key, bytes.clone()));
-                    }
                     // An unreadable block is COUNTED: this used to be an `if let Ok` that left the
                     // series absent without a word. It is still left absent, because a zero series
                     // would be a plausible wrong answer.
@@ -9327,8 +9305,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_events = true;
                 insert_context_event_views(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut context_events,
                     &mut context_event_timeline,
                     entry.object_key.clone(),
@@ -9344,8 +9320,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_indexes = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut context_indexes,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9360,8 +9334,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_audits = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut context_audits,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9390,8 +9362,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_children = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut context_children,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9408,8 +9378,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_summaries = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut context_summaries,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9424,8 +9392,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_compressions = true;
                 insert_timestamped_secondary_view(
                     block_store,
-                    warm_shard,
-                    &mut warm_batch,
                     &mut context_compressions,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9661,11 +9627,11 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         );
     }
 
-    // THE SHARD, FROM WHICHEVER OF THE TWO PLACES HAS IT, resolved before the mutable borrow below.
-    // `warm` carries one when this reconcile is warming the cache; a state that entered the engine
-    // carries its own. Neither is a guess. If neither is present the layout is reclassified from the
-    // set the mutation sites already maintain rather than rebuilt against an invented shard.
-    let shard_id = warm.map(|(_, shard_id)| shard_id).or_else(|| shard.shard_id());
+    // THE SHARD THE STATE IS SERVED UNDER, resolved before the mutable borrow below. A state that
+    // entered the engine carries it, and a restart's load names it before calling here. It is never
+    // a guess: if it is absent the layout is reclassified from the set the mutation sites already
+    // maintain rather than rebuilt against an invented shard.
+    let shard_id = shard.shard_id();
     // THE INVERSION IS HOISTED, AND THE TWO BORROWS ARE SPLIT BY NAMING THE FIELDS. The derive
     // reads the object lookup while this loop holds the bucket map mutably, and both are fields of
     // one index -- so the split has to be written where the places are named, rather than inside a
@@ -9687,13 +9653,6 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         }
     }
 
-    // Promote all blocks read above into the cache tier in a single batched put (one
-    // lock acquire + one eviction drain vs one per block). No-op when not warming.
-    if let Some((cache, _)) = warm {
-        if !warm_batch.is_empty() {
-            let _ = cache.put_batch(warm_batch);
-        }
-    }
 }
 
 /// Blocks a load-path view rebuild could not READ, and blocks it read and could not DECODE.
@@ -9760,8 +9719,6 @@ impl<K: Ord, S: Default> TimestampedSeriesTarget<K, S> for BTreeMap<K, S> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_timestamped_secondary_view<K, S>(
     block_store: &BlockStore,
-    warm_shard: Option<ShardId>,
-    warm_batch: &mut Vec<(CacheKey, Vec<u8>)>,
     target: &mut impl TimestampedSeriesTarget<K, S>,
     object_key: String,
     address: ElementEntry,
@@ -9786,22 +9743,6 @@ where
     // (`engine_storage_state.rs`), so the persisted map is EMPTY by construction and this derived view is the only
     // copy. A swallowed read there does not degrade an answer, it removes the events.
     let bytes = read_block_for_view_rebuild(block_store, &address);
-    // Fold the disk->memory promotion into the load read we already perform here.
-    // page_store.read is mutex-serialized, so a separate post-load warm pass would
-    // re-read every block under the same lock; collect the bytes we just read for a
-    // single batched cache.put_batch() at the end of reconcile (24k individual
-    // cache.put lock cycles -> one). The key MUST match the retrieval read path
-    // (read_block_bytes) or the entries never get hit.
-    if let (Some(shard_id), Some(bytes)) = (warm_shard, bytes.as_ref()) {
-        let key = CacheKey::page_with_slot(
-            shard_id,
-            address.block_slab_id(),
-            address.offset(),
-            address.length(),
-            routing_bucket,
-        );
-        warm_batch.push((key, bytes.clone()));
-    }
     // THREE OUTCOMES, THREE ANSWERS, where there used to be one empty vector for all of them.
     let Some(bytes) = bytes else {
         // Counted inside the read. No entry is created: a key whose block could not be read is left
@@ -9865,8 +9806,6 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_context_event_views<K, S>(
     block_store: &BlockStore,
-    warm_shard: Option<ShardId>,
-    warm_batch: &mut Vec<(CacheKey, Vec<u8>)>,
     // GENERIC OVER THE SERIES AND THE KEY, which is a change of mind from this branch's first
     // spelling and recorded as one rather than quietly reversed. That spelling named the array
     // map concretely and rested on two claims: that one caller means there is no second
@@ -9889,16 +9828,6 @@ pub(super) fn insert_context_event_views<K, S>(
     // and `context_event_timeline` are rebuilt here and the primary map is `skip_serializing`, so
     // there is no durable copy behind this derived one.
     let bytes = read_block_for_view_rebuild(block_store, &address);
-    if let (Some(shard_id), Some(bytes)) = (warm_shard, bytes.as_ref()) {
-        let key = CacheKey::page_with_slot(
-            shard_id,
-            address.block_slab_id(),
-            address.offset(),
-            address.length(),
-            routing_bucket,
-        );
-        warm_batch.push((key, bytes.clone()));
-    }
     let Some(bytes) = bytes else {
         return;
     };

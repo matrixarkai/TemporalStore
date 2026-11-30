@@ -957,7 +957,7 @@ impl TemporalEngine {
                     start_routing_bucket,
                     end_routing_bucket,
                 ) {
-                    reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                    reconcile_secondary_views_from_bucket_index(&self.block_store, shard);
                 }
                 if self.wal_store.flat_append() && shard_has_model_entries(shard) {
                     shard.promote_scan_done = true;
@@ -1407,7 +1407,7 @@ impl TemporalEngine {
                     start_routing_bucket,
                     end_routing_bucket,
                 ) {
-                    reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                    reconcile_secondary_views_from_bucket_index(&self.block_store, shard);
                 }
                 // Latch only once the shard actually holds model-map state: `promote` returns false
                 // without establishing anything on an empty shard, so guarding on non-emptiness
@@ -2501,7 +2501,7 @@ impl TemporalEngine {
                 ));
             };
             let mut published_object_keys = BTreeSet::new();
-            for ((target, original, bytes, _, _), published) in
+            for ((target, original, _, _, _), published) in
                 publish_records.into_iter().zip(published_addresses)
             {
                 match target {
@@ -2512,20 +2512,6 @@ impl TemporalEngine {
                         if shard.string_address(key.as_str()) != Some(original) {
                             continue;
                         }
-                        let _ = self.cache.put(
-                            CacheKey::page_with_slot(
-                                shard_id,
-                                published.block_slab_id(),
-                                published.offset(),
-                                published.length(),
-                                Some(crate::engine::hashing::block_routing_bucket(
-                                    &key,
-                                    start_routing_bucket,
-                                    end_routing_bucket,
-                                )),
-                            ),
-                            bytes,
-                        );
                         upsert_bucket_index_block(
                             shard,
                             shard_id,
@@ -2551,20 +2537,6 @@ impl TemporalEngine {
                         if current != Some(&original) {
                             continue;
                         }
-                        let _ = self.cache.put(
-                            CacheKey::page_with_slot(
-                                shard_id,
-                                published.block_slab_id(),
-                                published.offset(),
-                                published.length(),
-                                Some(crate::engine::hashing::block_routing_bucket(
-                                    &key,
-                                    start_routing_bucket,
-                                    end_routing_bucket,
-                                )),
-                            ),
-                            bytes,
-                        );
                         super::recorded_map::install_element::<super::recorded_map::HashKind>(
                             shard,
                             shard_id,

@@ -3490,6 +3490,9 @@ fn storage_lifecycle_apply_warms_cache_from_block_index() {
         dir.path().join("blocks"),
         dir.path().join("indexes"),
     );
+    // The warm-up reads through the block cache, and there is nothing to warm without one.
+    let block_cache = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("block-cache"));
+    engine.block_store().attach_block_cache(block_cache.clone());
     engine.load_shard(1);
     engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -3536,7 +3539,7 @@ fn storage_lifecycle_apply_warms_cache_from_block_index() {
     assert!(report.cache_warmup.block_store_reads >= 1);
     assert!(report.cache_warmup.warmed_bytes >= 128);
     assert_eq!(report.cache_warmup.failed_block_refs, 0);
-    assert!(engine.cache().stats().puts >= 1);
+    assert!(block_cache.stats().fills >= 1, "the warm-up filled no block");
 }
 
 #[test]
@@ -3548,6 +3551,8 @@ fn storage_cache_warmup_report_filters_buckets_and_counts_cache_hits() {
         dir.path().join("blocks"),
         dir.path().join("indexes"),
     );
+    let block_cache = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("block-cache"));
+    engine.block_store().attach_block_cache(block_cache);
     engine.load_shard(1);
     let first_key = "warm-slot-a";
     let first_bucket = engine.routing_bucket_for_key(1, first_key);

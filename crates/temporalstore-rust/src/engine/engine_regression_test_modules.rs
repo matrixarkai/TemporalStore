@@ -641,6 +641,10 @@ mod a_series_at_its_cap_trims_without_a_victim_list;
 mod a_string_set_does_not_copy_the_value_it_replaces;
 #[path = "tests/the_block_cache_holds_only_blocks_reads_fetched.rs"]
 mod the_block_cache_holds_only_blocks_reads_fetched;
+#[path = "tests/only_reads_fill_the_block_cache.rs"]
+mod only_reads_fill_the_block_cache;
+#[path = "tests/block_cache_hit_rate.rs"]
+mod block_cache_hit_rate;
 #[path = "tests/a_feature_range_read_decodes_each_point_where_it_sits.rs"]
 mod a_feature_range_read_decodes_each_point_where_it_sits;
 #[path = "tests/an_outcome_kind_holds_a_known_kind_without_allocating.rs"]

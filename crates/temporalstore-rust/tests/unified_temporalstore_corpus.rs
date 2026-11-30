@@ -4332,6 +4332,19 @@ fn verify_storage_cache_refill(case: &StorageMigrationCase) {
         &dir.path().join("indexes"),
         case.shard_id,
     );
+    // A warm-up reads through the block cache, and only the block cache keeps what it read.
+    let block_cache = temporalstore_rust::block_store::block_cache::BlockCache::open(
+        &temporalstore_rust::block_store::block_cache::BlockCacheConfig {
+            enabled: true,
+            memory_bytes: 16 << 20,
+            pmem_bytes: 0,
+            ssd_bytes: 0,
+            dir: dir.path().join("block-cache"),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    engine.block_store().attach_block_cache(block_cache.clone());
     execute_storage_steps(&engine, case.shard_id, &case.operations, &case.name);
     engine.cache().invalidate_shard(case.shard_id).unwrap();
     let before = engine.storage_cache_inspection_report(case.shard_id);
@@ -4347,9 +4360,12 @@ fn verify_storage_cache_refill(case: &StorageMigrationCase) {
     assert!(report.page_store_reads > 0);
     assert_eq!(report.failed_block_refs, 0);
     assert_eq!(report.warmed_block_refs, report.considered_block_refs);
+    assert!(block_cache.stats().fills > 0, "the warm-up filled no block");
     let after = engine.storage_cache_inspection_report(case.shard_id);
-    assert!(!after.entries.is_empty());
-    assert!(!after.bucket_summaries.is_empty());
+    assert!(
+        after.entries.iter().all(|entry| entry.namespace != "page"),
+        "a warm-up put blocks in the engine cache"
+    );
 }
 
 async fn verify_storage_shared_store_replay(

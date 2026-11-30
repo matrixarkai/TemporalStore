@@ -790,7 +790,15 @@ pub(super) fn install_packed_hash_block_at_bucket<'a>(
         super::storage_bucket_internals::ReplacedBlock::none()
     };
     // Only frames unused by surviving fields are retired; partial updates keep shared frames.
+    //
+    // ONLY A FRAME CARRIED IN THE LOG CAN BE IN THE ENGINE CACHE. A frame in a slab is a block:
+    // the engine cache never holds one, and the block cache keys it by its address, which a
+    // rewrite never reuses. Dropping the resident copy of a log-carried frame frees its memory;
+    // its key is not reused either.
     replaces.visit(|(slab, offset, length)| {
+        if !crate::wal_record::is_wal_resident(slab) {
+            return;
+        }
         super::command_validation::invalidate_if_cached(
             cache,
             matrixcache::CacheKey::page_with_slot(shard_id, slab, offset, length, Some(routing_bucket)),

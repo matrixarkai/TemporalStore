@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::block_store::{ElementEntry, BlockStoreError, BlockStore};
 use crate::types::{FeaturePoint, ShardId};
-use matrixcache::{CacheKey, MultiLayerCache};
+use matrixcache::MultiLayerCache;
 
 use super::constants::{FEATURE_BLOCK_BINARY_MAGIC, FEATURE_BLOCK_MAGIC};
 use super::state::PackedFeatureBlockDecode;
@@ -453,7 +453,7 @@ fn append_timestamped_kv_blocks_inner(
     points: Vec<FeaturePoint>,
     routing_bucket: u32,
     async_storage: bool,
-    promote_sync_writes: bool,
+    _promote_sync_writes: bool,
     identity: Option<u64>,
     first_block_ordinal: u32,
 ) -> Result<Vec<(u64, ElementEntry)>, BlockStoreError> {
@@ -499,20 +499,8 @@ fn append_timestamped_kv_blocks_inner(
                 "batch block append returned fewer addresses than chunks",
             )));
         }
-        for ((chunk, packed), address) in chunk_points.into_iter().zip(encoded_blocks).zip(addresses)
+        for (chunk, address) in chunk_points.into_iter().zip(addresses)
         {
-            if promote_sync_writes {
-                cache.put_memory_only(
-                    CacheKey::page_with_slot(
-                        shard_id,
-                        address.block_slab_id(),
-                        address.offset(),
-                        address.length(),
-                        Some(routing_bucket),
-                    ),
-                    packed,
-                );
-            }
             refs.extend(
                 chunk
                     .into_iter()

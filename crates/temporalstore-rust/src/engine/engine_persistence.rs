@@ -553,18 +553,13 @@ impl TemporalEngine {
         {
             return None;
         }
-        // Fold disk->memory cache promotion into reconcile's block reads on a warming
-        // load (normal restart): the blocks reconcile reads to rebuild the secondary
-        // views are promoted into the cache tier in the same pass, so no second warm
-        // pass re-reads them under the mutex-serialized block store. Callers that only
-        // need the index (e.g. the manifest anchor probe) pass warm_cache=false.
-        let shard_cache = self.cache.for_shard(shard_id);
-        let warm = if warm_cache {
-            Some((&shard_cache, shard_id))
-        } else {
-            None
-        };
-        reconcile_secondary_views_from_bucket_index(&self.block_store, &mut shard, warm);
+        // A LOAD FILLS NO CACHE: the blocks the views are rebuilt from are read and dropped. A
+        // restart's load (warm_cache) names the shard it serves, which the reconcile resolves its
+        // layout against; a probe that only needs the index leaves the state's own.
+        if warm_cache && shard.shard_id().is_none() {
+            shard.set_shard_id(shard_id);
+        }
+        reconcile_secondary_views_from_bucket_index(&self.block_store, &mut shard);
         // Reloaded data is durable, hence clean: clear the transient per-block/bucket
         // dirty flags that were persisted before unload (the durable dirty_generation
         // identity is preserved). refresh_bucket_runtime_flags below then recomputes
@@ -828,8 +823,6 @@ impl TemporalEngine {
                         if let Some(address) = &item.entry {
                             storage_bucket_internals::insert_timestamped_secondary_view(
                                 &self.block_store,
-                                None,
-                                &mut Vec::new(),
                                 shard.features_mut(),
                                 item.object_key.to_string(),
                                 address.clone(),
@@ -955,7 +948,7 @@ impl TemporalEngine {
                         start_routing_bucket,
                         end_routing_bucket,
                     ) {
-                        reconcile_secondary_views_from_bucket_index(&self.block_store, shard, None);
+                        reconcile_secondary_views_from_bucket_index(&self.block_store, shard);
                     }
                     rebuild_bucket_first_index(
                         shard_id,
