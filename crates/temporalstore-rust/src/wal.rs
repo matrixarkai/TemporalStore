@@ -4722,15 +4722,22 @@ impl LocalWriteAheadLogStore {
     /// The caller takes this figure as-is once every claim is placed, so the bound is raised HERE
     /// to the shard's undumped counter, which the load seeds from the log on disk above the replay
     /// start (`seed_undumped_from_sequence`). Both are lower bounds; the larger is the tighter.
+    ///
+    /// NO MARK AT ALL is the same case, met earlier: a shard just loaded, before this process has
+    /// appended to it. The answer is then the seeded counter -- the log on disk above the replay
+    /// start, which is what the last dump left undumped -- so the figure is known from the load on
+    /// and a gate reading it never has to fall back to a period.
     pub fn appended_len_from_sequence(&self, shard_id: ShardId, first: u64) -> Option<u64> {
         let writer = self.shard_writer(shard_id);
         let inner = writer.lock_inner_raw();
-        let marks = inner.byte_marks_by_shard.get(&shard_id)?;
         let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let seeded = inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
+        let Some(marks) = inner.byte_marks_by_shard.get(&shard_id).filter(|marks| !marks.is_empty()) else {
+            return Some(total.max(seeded));
+        };
         let at = marks.partition_point(|(mark_sequence, _)| *mark_sequence < first);
         let Some(below) = at.checked_sub(1) else {
-            let seeded = inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
-            return (!marks.is_empty()).then_some(total.max(seeded));
+            return Some(total.max(seeded));
         };
         let (_, through) = marks[below];
         Some(total.saturating_sub(through))

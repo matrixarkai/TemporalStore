@@ -2757,7 +2757,9 @@ fn record_pressure_phases(
             return Some((0, 0));
         };
         let wal = engine.write_ahead_log_store();
-        let bytes = wal.appended_len_since_sequence(shard_id, claim)?;
+        // FROM the claim, its own record included, as the engine's figure counts it (#3660): a claim
+        // names the first undumped record, not the last dumped one.
+        let bytes = wal.appended_len_from_sequence(shard_id, claim)?;
         let records = last_log_sequence(&wal, shard_id).saturating_add(1).saturating_sub(claim);
         Some((records, bytes))
     }
