@@ -331,6 +331,10 @@ pub struct TemporalEngine {
     /// Per-shard read and write rate limits. Empty and inert unless something sets a limit, or the
     /// environment carries a default.
     quotas: Arc<RwLock<quota::QuotaTable>>,
+    /// How many shards carry a rate limit: the quota table's size, stored under its write lock by
+    /// the one path that adds to it. While it is 0 and the process default is unlimited, a command
+    /// has nothing to charge and does not touch the table's lock (`charge_quota`).
+    quota_limited_shards: Arc<std::sync::atomic::AtomicUsize>,
     /// Whether a synchronous write takes its durable WAL barrier OUTSIDE the `shards` write lock.
     ///
     /// True everywhere but a test measuring what the other side of the lock costs.
@@ -695,10 +699,17 @@ impl TemporalEngine {
     /// credit accumulated under the previous rate is dropped -- credit earned at one rate does not
     /// mean anything at another.
     pub fn set_shard_quota(&self, shard_id: ShardId, config: quota::ShardQuotaConfig) {
-        self.quotas
-            .write()
-            .expect("quota lock poisoned")
-            .set(shard_id, config);
+        let mut table = self.quotas.write().expect("quota lock poisoned");
+        table.set(shard_id, config);
+        self.quota_limited_shards
+            .store(table.limited_shards().len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Holds the quota table's write lock, as `set_shard_quota` does, for a test that a command on
+    /// an unlimited engine does not wait on it.
+    #[cfg(test)]
+    pub(crate) fn hold_quota_table_for_test(&self) -> std::sync::RwLockWriteGuard<'_, quota::QuotaTable> {
+        self.quotas.write().expect("quota lock poisoned")
     }
 
     /// What a shard's limits currently are, if any were set.
@@ -781,6 +792,12 @@ impl TemporalEngine {
     /// command would serialise the engine on a feature almost nobody has turned on.
     fn charge_quota(&self, shard_id: ShardId, kind: quota::QuotaKind) -> bool {
         let default = Self::default_shard_quota();
+        // NO SHARD LIMITED: nothing to charge, and no engine-wide lock taken to learn it.
+        if default.is_unlimited()
+            && self.quota_limited_shards.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            return true;
+        }
         if default.is_unlimited() {
             let table = self.quotas.read().expect("quota lock poisoned");
             if !table.limits(shard_id) {
@@ -800,7 +817,7 @@ impl TemporalEngine {
     fn shard_quota_checks_enabled(&self, shard_id: ShardId) -> bool {
         let default = Self::default_shard_quota();
         !default.is_unlimited()
-            || self
+            || self.quota_limited_shards.load(std::sync::atomic::Ordering::Acquire) > 0 && self
                 .quotas
                 .read()
                 .expect("quota lock poisoned")

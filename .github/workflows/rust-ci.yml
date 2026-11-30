@@ -3160,6 +3160,20 @@ jobs:
             exit 1
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-listing.log || { echo "::error::$t did not pass"; exit 1; }
+      - name: cargo test (a command on an unlimited engine takes no quota lock, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A command completes while the quota table is write-held; a limited shard is still
+          # charged. Pinned by exact name.
+          t=engine::tests::a_command_on_an_unlimited_engine_takes_no_quota_lock::a_command_completes_while_the_quota_table_is_held
+          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-quota.log
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-quota.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-quota.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (shard lifecycle checked on write without a lock, hard gate)
         timeout-minutes: 20
         run: |

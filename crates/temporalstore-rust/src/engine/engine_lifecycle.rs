@@ -618,6 +618,7 @@ impl TemporalEngine {
             expiry_sweep_failures: Arc::default(),
             maintenance_mirror: Arc::default(),
             quotas: Arc::new(RwLock::new(crate::engine::quota::QuotaTable::default())),
+            quota_limited_shards: Arc::default(),
             compaction_rounds: Arc::default(),
             compaction_passes: Arc::default(),
             slab_confirm_passes: Arc::default(),
