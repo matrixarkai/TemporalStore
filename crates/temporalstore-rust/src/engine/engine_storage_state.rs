@@ -278,6 +278,25 @@ impl ExpiryByBucket {
     }
 }
 
+/// THE LOG FRONTIER THE LAST DUMP LEFT BEHIND: every record at or below it is captured by a dump,
+/// as far as the dirty buckets' first-dirty claims can say.
+///
+/// Recorded once per dump, where the dump clears the buckets it captured
+/// (`clear_dumped_bucket_dirty_state_for_owner_except`), and read by the index collection, which
+/// used to recompute it from the claims on every round. See [`ShardState::dumped_log_frontier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DumpedLogFrontier {
+    /// `min(first-dirty WAL claim - 1)` over the buckets still dirty after the dump, or the WAL's
+    /// last sequence at that moment when none is.
+    pub(super) wal_sequence: u64,
+    /// The same for the index log. This is the one the index collection truncates by.
+    pub(super) index_log_sequence: u64,
+    /// Buckets still dirty after the dump, and bucket nodes in all: the counts the reclaim plan
+    /// reports, as recorded with the frontier.
+    pub(super) dirty_buckets: usize,
+    pub(super) bucket_nodes: usize,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct ShardState {
     /// On-disk shape of this index. 0 means "written before the stamp existed".
@@ -354,6 +373,21 @@ pub(super) struct ShardState {
     /// ungateable while the windowed one is gateable.
     #[serde(skip)]
     pub(super) durable_items: u64,
+    /// WHERE THE LAST DUMP LEFT THE LOGS, recorded by the dump and read by the index collection.
+    ///
+    /// A STALE VALUE IS A SAFE ONE. A record appended after the recording has a sequence above
+    /// the log's last sequence at that moment, so it is above this frontier. A bucket that was
+    /// dirty at the recording claims its first undumped record, and the frontier is below every
+    /// such claim. Only a dump clear or a load can lower a claim: a dump records a new value, and
+    /// a load starts at `None`. So this is a lower bound on the true frontier until the next dump.
+    ///
+    /// `None` -- after a load, before the first dump, or when a dirty bucket's claim was unknown at
+    /// the recording -- sends the collection back to the claims and then to the whole walk.
+    ///
+    /// EPHEMERAL, `serde(skip)`: an image never carries it, so a reload cannot hand back a
+    /// frontier recorded against a different set of claims.
+    #[serde(skip)]
+    pub(super) dumped_log_frontier: Option<DumpedLogFrontier>,
     // THE EXPIRY LEDGER IS A DOMAIN OF `u64_ledgers` NOW, behind `expires_at_ms()` and
     // `expires_at_ms_mut()`. It is a `u64` per object key, which is what the other two
     // domains are, so the merge adds a domain key and no union. The BUCKET-grouped mirror
@@ -11525,6 +11559,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // this pass would want anyway: it means the first logged-deletion round after a load is
         // DUE, so a decoded image carries no claim to have checkpointed anything.
         index_flush_countdown: _,
+        // `#[serde(skip)]`, so a decode leaves it `None`: a decoded image has recorded no dump
+        // frontier, and the collection falls back to the claims until the next dump records one.
+        dumped_log_frontier: _,
         // Same as the line above, for the visibility-publish interval: `#[serde(skip)]`, so a
         // decoded image carries no claim to have checkpointed anything and 0 means DUE.
         publish_index_flush_countdown: _,

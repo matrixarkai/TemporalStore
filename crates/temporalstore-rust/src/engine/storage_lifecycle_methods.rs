@@ -252,6 +252,25 @@ pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
     CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(std::cell::Cell::get)
 }
 
+// WHICH SOURCE A RECLAIM PLAN'S FRONTIER CAME FROM, on the calling thread: the frontier the last
+// dump recorded, or a pass over the dirty buckets' claims. Per thread, because a test reads the
+// plans its own engine built while other tests build theirs.
+#[cfg(test)]
+thread_local! {
+    static DUMPED_FRONTIER_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CLAIMS_FRONTIER_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn calling_thread_dumped_frontier_reads() -> u64 {
+    DUMPED_FRONTIER_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn calling_thread_claims_frontier_passes() -> u64 {
+    CLAIMS_FRONTIER_PASSES.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 thread_local! {
     static PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE: std::cell::Cell<Option<u64>> =
@@ -1472,6 +1491,94 @@ impl TemporalEngine {
                 let dropped = shard.dirty_objects.drain_buckets(&cleared_buckets);
                 DIRTY_DRAIN_VISITS.fetch_add(dropped as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            // THE DUMP RECORDS WHERE IT LEFT THE LOGS, once, here -- after the clear, under the
+            // same write hold -- and the index collection reads it instead of recomputing it from
+            // every dirty bucket's claim on every round. See `ShardState::dumped_log_frontier` for
+            // why a value recorded now stays safe until the next dump.
+            shard.dumped_log_frontier = self.dumped_log_frontier_of(shard);
+    }
+
+    /// The frontier a dump records: the dirty buckets' first-dirty claims, exactly as
+    /// [`Self::storage_wal_reclaim_plan_from_claims`] reads them, with "no dirty bucket" resolved to
+    /// the logs' last sequences NOW rather than at the reader.
+    ///
+    /// RESOLVED HERE, NOT LATER. "No bucket is dirty" is true at this moment only; a reader that
+    /// took the logs' last sequence at its own time would include records written since, by buckets
+    /// that are dirty now. `None` wherever the claims cannot answer -- an unknown claim, no bucket
+    /// nodes, a state with no shard id -- which leaves the collection on the claims and the walk.
+    fn dumped_log_frontier_of(&self, shard: &ShardState) -> Option<DumpedLogFrontier> {
+        let shard_id = shard.shard_id()?;
+        let bucket_nodes = shard.bucket_index.bucket_map.len();
+        if bucket_nodes == 0 {
+            return None;
+        }
+        let claims = crate::engine::storage_reporting::dirty_bucket_claims(shard);
+        let mut wal_sequence = u64::MAX;
+        let mut index_log_sequence = u64::MAX;
+        for &(wal_claim, index_log_claim) in claims.values() {
+            if wal_claim <= 1 || index_log_claim == 0 {
+                return None;
+            }
+            wal_sequence = wal_sequence.min(wal_claim - 1);
+            index_log_sequence = index_log_sequence.min(index_log_claim - 1);
+        }
+        if wal_sequence == u64::MAX {
+            wal_sequence = self.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence;
+        }
+        if index_log_sequence == u64::MAX {
+            index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
+        }
+        Some(DumpedLogFrontier {
+            wal_sequence,
+            index_log_sequence,
+            dirty_buckets: claims.len(),
+            bucket_nodes,
+        })
+    }
+
+    /// THE RECLAIM PLAN FROM THE FRONTIER THE LAST DUMP RECORDED: no claim is read and no block is
+    /// listed. `None` when no dump has recorded one since the shard was loaded, and the caller takes
+    /// [`Self::storage_wal_reclaim_plan_from_claims`].
+    ///
+    /// Only the frontiers come from the recording. The reader cursors, the recovery anchor and the
+    /// safety verdict are applied now by `finish_wal_reclaim_plan`, as for the other two plans.
+    pub(crate) fn storage_wal_reclaim_plan_from_dumped_frontier(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    ) -> Option<StorageWalReclaimPlan> {
+        let recorded = self
+            .shards
+            .with_state(shard_id, |shard| shard.and_then(|shard| shard.dumped_log_frontier))?;
+        #[cfg(test)]
+        DUMPED_FRONTIER_READS.with(|reads| reads.set(reads.get() + 1));
+        let current_wal_sequence = self
+            .write_ahead_log_store()
+            .stats_without_rescan(shard_id)
+            .last_sequence;
+        let current_index_log_sequence = self
+            .index_log_store
+            .stats_without_rescan(shard_id)
+            .last_sequence;
+        let manifests =
+            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
+        Some(self.finish_wal_reclaim_plan(
+            shard_id,
+            current_wal_sequence,
+            current_index_log_sequence,
+            recorded.wal_sequence,
+            recorded.index_log_sequence,
+            &manifests,
+            follower_replay_cursors,
+            raft_snapshot_refs,
+            Vec::new(),
+            Vec::new(),
+            recorded.dirty_buckets,
+            recorded.bucket_nodes.saturating_sub(recorded.dirty_buckets),
+            recorded.dirty_buckets,
+            BTreeSet::new(),
+        ))
     }
 
     pub fn apply_storage_lifecycle(
@@ -2446,6 +2553,8 @@ impl TemporalEngine {
                 )
             })
         })?;
+        #[cfg(test)]
+        CLAIMS_FRONTIER_PASSES.with(|passes| passes.set(passes.get() + 1));
         // No bucket at all is the whole plan's own refusal case (`no_slot_generations_to_anchor_reclaim`).
         if bucket_node_count == 0 {
             return None;
@@ -2787,15 +2896,22 @@ impl TemporalEngine {
         let report = self.storage_index_gc_report_inner(
             || {
                 let wal_plan_started = std::time::Instant::now();
-                // From the dirty buckets' claims when they can answer, which lists no block and keeps
-                // the round independent of the shard's size, and from the whole plan when any claim is
-                // unknown.
+                // From the frontier the last dump recorded, which reads no claim at all; else from the
+                // dirty buckets' claims when they can answer, which lists no block and keeps the round
+                // independent of the shard's size; else from the whole plan when any claim is unknown.
                 let wal_plan = self
-                    .storage_wal_reclaim_plan_from_claims(
+                    .storage_wal_reclaim_plan_from_dumped_frontier(
                         shard_id,
                         &follower_replay_cursors,
                         &raft_snapshot_refs,
                     )
+                    .or_else(|| {
+                        self.storage_wal_reclaim_plan_from_claims(
+                            shard_id,
+                            &follower_replay_cursors,
+                            &raft_snapshot_refs,
+                        )
+                    })
                     .unwrap_or_else(|| {
                         self.storage_wal_reclaim_plan(
                             shard_id,

@@ -102,6 +102,10 @@ mod storage_lifecycle_methods;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 #[cfg(test)]
+pub(crate) use storage_lifecycle_methods::{
+    calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
+};
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_bytes_threshold_for_test;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{live_share_at_most, live_share_basis_points};
