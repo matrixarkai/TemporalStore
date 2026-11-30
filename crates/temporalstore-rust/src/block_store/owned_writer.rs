@@ -977,6 +977,8 @@ impl BlockStore {
         shard_id: u64,
         writer: &mut OwnedWriter,
     ) -> Result<BlockStoreRollReport, BlockStoreError> {
+        #[cfg(test)]
+        crate::snapshot_probe::note_io_under_guard();
         writer.sync(&self.read_view.root)?;
         self.confirm_owned_cursor_if_pending(writer)?;
         let (id, lease) = {

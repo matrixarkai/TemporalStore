@@ -36,6 +36,9 @@ thread_local! {
     /// install holds), so a listing taken inside one is counted apart from the rest.
     static SHARD_WRITE_GUARD_HELD: Cell<bool> = const { Cell::new(false) };
     static SLAB_DIR_LISTINGS_UNDER_SHARD_GUARD: Cell<u64> = const { Cell::new(0) };
+    /// Durability IO (a block-store barrier or relocation sync, an image write, a slab roll)
+    /// taken while a maintenance hold is marked.
+    static IO_UNDER_SHARD_GUARD: Cell<u64> = const { Cell::new(0) };
 
     static SLAB_READS: Cell<u64> = const { Cell::new(0) };
     static SLAB_READ_BYTES: Cell<u64> = const { Cell::new(0) };
@@ -136,6 +139,30 @@ pub fn note_slab_dir_listing() {
     }
 }
 
+/// One piece of durability IO. Counted apart when this thread holds a marked shard write guard:
+/// a maintenance hold must do none, since every writer of the shard waits for it.
+pub fn note_io_under_guard() {
+    if SHARD_WRITE_GUARD_HELD.with(Cell::get) {
+        bump(&IO_UNDER_SHARD_GUARD, 1);
+    }
+}
+
+/// Marks this thread as holding a shard write guard for the value's life, restoring the previous
+/// mark on drop, so holds nest.
+pub struct ShardGuardMark(bool);
+
+impl ShardGuardMark {
+    pub fn enter() -> Self {
+        Self(mark_shard_write_guard(true))
+    }
+}
+
+impl Drop for ShardGuardMark {
+    fn drop(&mut self) {
+        mark_shard_write_guard(self.0);
+    }
+}
+
 /// Mark (or unmark) this thread as holding a shard write guard. Returns the previous mark, so a
 /// nested hold can restore it.
 pub fn mark_shard_write_guard(held: bool) -> bool {
@@ -185,6 +212,7 @@ pub struct SnapshotCounts {
     pub live_slab_scan_addresses: u64,
     pub slab_dir_listings: u64,
     pub slab_dir_listings_under_shard_guard: u64,
+    pub io_under_shard_guard: u64,
     pub slab_reads: u64,
     pub slab_read_bytes: u64,
     pub slab_installs: u64,
@@ -205,6 +233,7 @@ pub fn reset() {
         &LIVE_SLAB_SCAN_ADDRESSES,
         &SLAB_DIR_LISTINGS,
         &SLAB_DIR_LISTINGS_UNDER_SHARD_GUARD,
+        &IO_UNDER_SHARD_GUARD,
         &SLAB_READS,
         &SLAB_READ_BYTES,
         &SLAB_INSTALLS,
@@ -230,6 +259,7 @@ pub fn counts() -> SnapshotCounts {
         live_slab_scan_addresses: LIVE_SLAB_SCAN_ADDRESSES.with(Cell::get),
         slab_dir_listings: SLAB_DIR_LISTINGS.with(Cell::get),
         slab_dir_listings_under_shard_guard: SLAB_DIR_LISTINGS_UNDER_SHARD_GUARD.with(Cell::get),
+        io_under_shard_guard: IO_UNDER_SHARD_GUARD.with(Cell::get),
         slab_reads: SLAB_READS.with(Cell::get),
         slab_read_bytes: SLAB_READ_BYTES.with(Cell::get),
         slab_installs: SLAB_INSTALLS.with(Cell::get),

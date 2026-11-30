@@ -7822,6 +7822,8 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
 /// longer WAL suffix -- no acked write is lost. Durability-critical writers (dump
 /// manifest, manifest install-on-load) MUST pass sync=true.
 fn atomic_write_bytes_synced(path: &Path, bytes: &[u8], sync: bool) -> Result<(), std::io::Error> {
+    #[cfg(test)]
+    crate::snapshot_probe::note_io_under_guard();
     atomic_write_bytes_synced_metadata(path, bytes, sync, false).map(|_| ())
 }
 

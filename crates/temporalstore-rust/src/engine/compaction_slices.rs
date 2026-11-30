@@ -2186,6 +2186,46 @@ mod off_guard_finish_tests {
         let _ = engine.apply_storage_wal_reclaim(plan);
         reopen(root.path(), engine, false);
     }
+
+    /// NO CAPPED MAINTENANCE HOLD DOES DURABILITY IO. Every writer of a shard waits for a hold on it,
+    /// so a maintenance step must not wait on IO inside one. A whole compaction pass on a shard that
+    /// holds registrations -- the case whose finish used to fsync and write its image under the
+    /// guard -- must take no barrier, relocation sync, image write, slab roll or slab directory
+    /// listing inside any `with_state_mut_capped` hold. The positive control shows such IO inside a
+    /// capped hold IS counted.
+    ///
+    /// PLANT: put `self.block_store.slab_ids()` back in `begin_pass`'s pin, or move the image
+    /// write back under the guard; this test must then fail.
+    #[test]
+    fn no_capped_maintenance_hold_does_durability_io() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        assert!(engine.registration_count_for_test(1) > 0, "the shard must hold registrations");
+
+        crate::snapshot_probe::reset();
+        engine.shards.with_state_mut_capped(1, "io_control", |_, _| {
+            engine.block_store.sync_durable().unwrap();
+        });
+        assert_eq!(
+            crate::snapshot_probe::counts().io_under_shard_guard,
+            1,
+            "a barrier inside a capped hold was not counted, so a zero below would mean nothing"
+        );
+
+        crate::snapshot_probe::reset();
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        let counts = crate::snapshot_probe::counts();
+        let summary = PASS_SUMMARY.with(|cell| cell.borrow().clone().unwrap());
+        assert!(summary.contains("image_published=true"), "the pass published no image: {summary}");
+        assert_eq!(counts.io_under_shard_guard, 0, "durability IO inside a capped hold: {counts:?}");
+        assert_eq!(
+            counts.slab_dir_listings_under_shard_guard, 0,
+            "a slab directory listing inside a capped hold: {counts:?}"
+        );
+        reopen(root.path(), engine, false);
+    }
 }
 
 impl SlicedPass {
