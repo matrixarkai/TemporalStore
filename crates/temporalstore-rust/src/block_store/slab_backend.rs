@@ -277,11 +277,11 @@ fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usiz
 ///     holds one handle open across many records; and it reports the offset from
 ///     `metadata().len()`, while both production paths track `write_offset` themselves.
 ///   * `sync` calls `sync_all`, while the append and slab-roll paths call `sync_data`.
-///   * `remove` deletes `slab_path(root, id)`, while the production delete in the
+///   * `remove` deletes `slab_path_of(root, None, id)`, while the production delete in the
 ///     delayed-destroy sweep removes an already-quarantined file by its own path.
 ///
 /// `len`, `slab_ids` and `exists` do match what production does inline today
-/// (`metadata().len()`, `slab_ids_at(root)` and `slab_path(root, id).exists()` respectively).
+/// (`metadata().len()`, `slab_ids_at(root)` and `slab_path_of(root, owner, id).exists()` respectively).
 pub(crate) trait SlabBackend: Send + Sync {
     /// Append bytes to a slab, answering the offset they landed at.
     ///
@@ -370,7 +370,8 @@ impl<'a> LocalSlabBackend<'a> {
     }
 
     fn path(&self, slab_id: u64) -> PathBuf {
-        super::slab_path(self.root, slab_id)
+        // owner: resolved by the per-shard layout
+        super::slab_path_of(self.root, None, slab_id)
     }
 }
 

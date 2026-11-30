@@ -31,8 +31,19 @@ pub(crate) fn directory_fsyncs() -> u64 {
     DIRECTORY_FSYNCS.load(Ordering::Relaxed)
 }
 
-pub(super) fn slab_path(root: &Path, block_slab_id: u64) -> PathBuf {
+/// The file of slab `block_slab_id`, owned by shard `owner` (`None` for a slab no shard owns:
+/// the legacy shared writer's, checkpoint and imported slabs). Every slab lives at the store root
+/// today; the owner is carried so that a per-shard layout changes only this function.
+pub(super) fn slab_path_of(root: &Path, owner: Option<u64>, block_slab_id: u64) -> PathBuf {
+    let _ = owner;
     root.join(format!("block_segment_{block_slab_id:020}.seg"))
+}
+
+/// The root-level file of slab `block_slab_id`, for tests that address a root-level file
+/// directly. Production code names the owner through `slab_path_of`.
+#[cfg(test)]
+pub(super) fn slab_path(root: &Path, block_slab_id: u64) -> PathBuf {
+    slab_path_of(root, None, block_slab_id)
 }
 
 pub(super) fn slab_manifest_path(root: &Path) -> PathBuf {

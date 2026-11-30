@@ -66,9 +66,11 @@ pub(crate) use record::block_index_checksums_enabled;
 
 use paths::{
     delayed_destroy_dir, delayed_destroy_path, slab_manifest_path, file_created_unix_ms,
-    file_modified_unix_ms, now_unix_ms, slab_path, sync_dir,
+    file_modified_unix_ms, now_unix_ms, slab_path_of, sync_dir,
     sync_parent_dir, system_time_unix_ms,
 };
+#[cfg(test)]
+use paths::slab_path;
 use record::{
     decode_block_record, default_block_record_compression_enabled,
     default_block_record_compression_level, default_block_record_compression_min_bytes,
@@ -2374,8 +2376,9 @@ impl BlockStore {
         if let Some((high, _)) = restore_watermark {
             owned_highest_id = owned_highest_id.max(high);
         }
+        // The legacy shared writer's cursor: no shard owns it, so every probe below passes `None`.
         let block_slab_id = if owned_writer::has_owned_format(&root, latest_slab_id).unwrap_or(true) {
-            latest_sealed_legacy_slab_with(&slabs, |id| slab_path(&root, id).is_file())
+            latest_sealed_legacy_slab_with(&slabs, |id| slab_path_of(&root, None, id).is_file())
                 .unwrap_or_else(|| latest_slab_id.saturating_add(1))
         } else {
             latest_slab_id
@@ -2384,7 +2387,7 @@ impl BlockStore {
             // A raw slab installed in a reserved range is immutable. Only the cursor
             // captured when reserving that range can still be writable below the bound.
             Some((high, legacy_cursor)) if block_slab_id <= high => {
-                if slab_path(&root, legacy_cursor).is_file() {
+                if slab_path_of(&root, None, legacy_cursor).is_file() {
                     legacy_cursor
                 } else {
                     high.max(latest_slab_id).saturating_add(1)
@@ -2394,13 +2397,13 @@ impl BlockStore {
         };
         let block_slab_id = if owned_highest_id != 0
             && block_slab_id <= owned_highest_id
-            && !slab_path(&root, block_slab_id).is_file()
+            && !slab_path_of(&root, None, block_slab_id).is_file()
         {
             owned_highest_id.saturating_add(1)
         } else {
             block_slab_id
         };
-        let block_slab_id = if !slab_path(&root, block_slab_id).is_file() {
+        let block_slab_id = if !slab_path_of(&root, None, block_slab_id).is_file() {
             namespace.highwater.filter(|high| block_slab_id <= *high)
                 .map_or(block_slab_id, |high| high.saturating_add(1))
         } else { block_slab_id };
@@ -2425,7 +2428,7 @@ impl BlockStore {
                 }
             }
         }
-        let mut write_offset = slab_path(&root, block_slab_id)
+        let mut write_offset = slab_path_of(&root, None, block_slab_id)
             .metadata()
             .map(|metadata| metadata.len())
             .unwrap_or_default();
@@ -2458,7 +2461,7 @@ impl BlockStore {
             if readable_prefix < write_offset {
                 if let Ok(file) = OpenOptions::new()
                     .write(true)
-                    .open(slab_path(&root, block_slab_id))
+                    .open(slab_path_of(&root, None, block_slab_id))
                 {
                     if file.set_len(readable_prefix).is_ok() {
                         crate::durability_metrics::record_barrier("block_store_open");
@@ -2747,7 +2750,7 @@ impl BlockStore {
         let mut plans = Vec::new();
         for ticket in &tickets {
             let id = ticket.completion().slab();
-            if id == active || self.catalog().protects_writer_slab(id) || slab_path(&root, id).try_exists()? { continue; }
+            if id == active || self.catalog().protects_writer_slab(id) || slab_path_of(&root, None, id).try_exists()? { continue; }
             if self.catalog().read_pins.contains_key(&id) {
                 return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: id,
                     reason: "a retained physical incarnation cannot be rebound as lazy" });
@@ -2764,7 +2767,7 @@ impl BlockStore {
             }
             // If the slab is materialized locally (already fetched / a real local slab), its
             // existing descriptor reflects real on-disk bytes and is authoritative — leave it.
-            if slab_path(&root, slab.block_slab_id).exists() {
+            if slab_path_of(&root, None, slab.block_slab_id).exists() {
                 continue;
             }
             let mut inner = self.catalog();
@@ -2813,7 +2816,15 @@ impl BlockStore {
     /// on-demand fetch. A no-op when the slab already exists locally or no source is
     /// attached; in the latter case the normal read path surfaces the miss.
     pub(crate) fn has_local_slab(&self, id: u64) -> std::io::Result<bool> {
-        slab_path(&self.read_view.root, id).try_exists()
+        self.slab_file(id).try_exists()
+    }
+
+    /// The file of slab `id` as this store addresses it, for callers that hold only the id.
+    ///
+    /// Lock-free: it takes no catalog lock. A per-shard layout resolves the owner here from the
+    /// catalog's owner index; every slab lives at the store root today, so it passes `None`.
+    pub(super) fn slab_file(&self, id: u64) -> std::path::PathBuf {
+        slab_path_of(&self.read_view.root, None, id)
     }
 
     /// The slab ids under the store root that this store's namespace binds. See
@@ -2843,7 +2854,7 @@ impl BlockStore {
             return Err(error);
         }
         if ticket.read_authorizes(self, id) {
-            let file = std::fs::File::open(slab_path(&self.read_view.root, id))?;
+            let file = std::fs::File::open(self.slab_file(id))?;
             ticket.require_open_root(self, &file)?;
             return Ok(());
         }
@@ -3361,7 +3372,7 @@ impl BlockStore {
             // "too young to destroy", it is NOT FOR DESTROYING, and waiting longer would not
             // make it safe. It also must not be left where it is -- quarantine is a rename out
             // of the store, so the reader that needs it cannot reach it until the file is back.
-            let root_exists = slab_path(&root, id).try_exists()?;
+            let root_exists = self.slab_file(id).try_exists()?;
             let live_now = {
                 let inner = self.catalog();
                 inner.slabs.protected(id) || (inner.block_slab_id == id && root_exists)
@@ -3729,7 +3740,7 @@ impl BlockStore {
             let incarnation = self.slab_read_guard(block_slab_id)?;
             // Taken BEFORE the read: a file that grows in between is then recorded under the
             // shorter length, and the next call sees a mismatch and counts it again.
-            let signature = std::fs::metadata(slab_path(&root, block_slab_id))
+            let signature = std::fs::metadata(self.slab_file(block_slab_id))
                 .ok()
                 .and_then(|meta| meta.modified().ok().map(|modified| (self.store_id(), incarnation.generation(), meta.len(), modified)));
             if let Some(signature) = signature {
@@ -3961,7 +3972,7 @@ fn roll_slab_inner(
     let next_from_disk = inner.unlocked(|| {
         drop(previous_file);
         std::fs::create_dir_all(&root)?;
-        let prev_path = slab_path(&root, previous_block_slab_id);
+        let prev_path = slab_path_of(&root, None, previous_block_slab_id);
         match OpenOptions::new().append(true).open(&prev_path) {
             Ok(prev) => {
             crate::durability_metrics::record_barrier("block_store_slab_roll_prev");

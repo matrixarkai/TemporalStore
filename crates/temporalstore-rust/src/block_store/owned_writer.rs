@@ -316,7 +316,7 @@ pub(super) fn check_imported_slab_owner(
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if let Some(owner) = owner {
-                match File::open(slab_path(root, id)) {
+                match File::open(slab_path_of(root, Some(owner), id)) {
                     Ok(mut file) => {
                         let mut existing = [0; OWNED_SLAB_HEADER_LEN];
                         if file.read_exact(&mut existing).is_err()
@@ -440,7 +440,7 @@ impl OwnedWriter {
         let previous = self.id();
         let previous_block_slab_id = previous.unwrap_or(id);
         let header = encode_slab_owner(id, owner);
-        let path = slab_path(root, id);
+        let path = slab_path_of(root, Some(owner), id);
         if path.try_exists()? {
             return Err(Error::new(ErrorKind::AlreadyExists, "slab ID already exists").into());
         }
@@ -510,7 +510,7 @@ impl OwnedWriter {
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .open(slab_path(root, id))?;
+            .open(slab_path_of(root, Some(owner), id))?;
         let mut actual = [0; OWNED_SLAB_HEADER_LEN];
         file.read_exact(&mut actual)?;
         if actual.as_slice() != expected_header {
@@ -613,7 +613,7 @@ impl OwnedWriter {
                 slab.file.sync_data()?;
                 // Data precedes the committed cursor so recovery can enforce
                 // a lower bound independently of the extent manifest.
-                if !slab_path(root, slab.id).try_exists()? {
+                if !slab_path_of(root, Some(slab.owner), slab.id).try_exists()? {
                     return Err(
                         Error::new(ErrorKind::NotFound, "active owned slab is missing").into(),
                     );
@@ -664,7 +664,8 @@ pub(super) fn recover_owned_writers(
             let owner = match fs::read(entry.path()) {
                 Ok(reservation) => slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?,
                 Err(error) => {
-                    let HeaderName::Owner(owner) = read_header_name(&slab_path(root, id), id) else {
+                    // owner: resolved by the per-shard layout
+                    let HeaderName::Owner(owner) = read_header_name(&slab_path_of(root, None, id), id) else {
                         return Err(error.into());
                     };
                     failed.entry(owner).or_insert_with(|| format!(
@@ -706,7 +707,7 @@ pub(super) fn recover_owned_writers(
                     failed.entry(owner).or_insert_with(|| format!(
                         "{}: slab {id} no longer names its reserving shard {owner}", invalid_cursor()));
                 }
-            } else if slab_path(root, id).exists() {
+            } else if slab_path_of(root, Some(owner), id).exists() {
                 return Err(invalid_cursor().into());
             }
         } else if let Some(owner) = name.strip_prefix("slab_writer_") {
@@ -854,7 +855,7 @@ impl BlockStore {
             sync_writer_directory(&root)?;
         }
         for id in purged {
-            if slab_path(&root, id).try_exists()? {
+            if self.slab_file(id).try_exists()? {
                 continue;
             }
             match fs::remove_file(reservation_path(&root, id)) {
@@ -936,7 +937,7 @@ impl BlockStore {
             drop(batch.write_candidate(self, &ticket, header)?);
             batch.execute(self, &ticket)?;
             durable_namespace::sync_names(&self.read_view.root, true, false)?;
-            let file = OpenOptions::new().read(true).append(true).open(slab_path(&self.read_view.root, id))?;
+            let file = OpenOptions::new().read(true).append(true).open(slab_path_of(&self.read_view.root, Some(shard_id), id))?;
             let mut inner = self.catalog();
             set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Active);
             let mut row = inner.slabs.get_mut(&id).expect("new owned slab descriptor");

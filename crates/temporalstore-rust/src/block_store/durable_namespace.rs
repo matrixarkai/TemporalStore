@@ -597,7 +597,8 @@ fn ensure_alias(
             return Ok(false);
         }
         let allowed = match (&plan.action, plan.after.object()) {
-            (Action::Install, Some(candidate)) if path == slab_path(root, plan.id) => {
+            // owner: resolved by the per-shard layout
+            (Action::Install, Some(candidate)) if path == slab_path_of(root, None, plan.id) => {
                 same_file(&object(root, plan.id, candidate), path)?
             }
             _ => false,
@@ -647,19 +648,22 @@ fn rollback(
     let mut trash_changed = false;
     match &plan.before {
         Binding::Root { token } => {
-            root_changed |= ensure_alias(root, plan, token, &slab_path(root, plan.id))?
+            // owner: resolved by the per-shard layout
+            root_changed |= ensure_alias(root, plan, token, &slab_path_of(root, None, plan.id))?
         }
         Binding::Quarantine { token, name, .. } => {
             let changed = ensure_alias(root, plan, token, &delayed_destroy_dir(root).join(name))?;
             root_changed |= changed;
             trash_changed |= changed;
             if let Some(candidate) = plan.after.object() {
-                root_changed |= remove_alias(root, plan.id, candidate, &slab_path(root, plan.id))?;
+                // owner: resolved by the per-shard layout
+                root_changed |= remove_alias(root, plan.id, candidate, &slab_path_of(root, None, plan.id))?;
             }
         }
         _ => {
             if let Some(candidate) = plan.after.object() {
-                root_changed |= remove_alias(root, plan.id, candidate, &slab_path(root, plan.id))?;
+                // owner: resolved by the per-shard layout
+                root_changed |= remove_alias(root, plan.id, candidate, &slab_path_of(root, None, plan.id))?;
             }
         }
     }
@@ -797,7 +801,8 @@ fn migrate(
                         "legacy root and quarantine have ambiguous incarnation authority",
                     ));
                 };
-                require_alias(root, id, token, &slab_path(root, id))?;
+                // owner: resolved by the per-shard layout
+                require_alias(root, id, token, &slab_path_of(root, None, id))?;
             }
             legacy_paths.push((id, name, entry.path()));
         }
@@ -807,7 +812,8 @@ fn migrate(
         *counts.entry(*id).or_default() += 1;
     }
     for &id in &roots {
-        let token = migrate_anchor(root, id, &slab_path(root, id))?;
+        // owner: resolved by the per-shard layout
+        let token = migrate_anchor(root, id, &slab_path_of(root, None, id))?;
         catalog.current.insert(id, Binding::Root { token });
     }
     for (id, name, path) in legacy_paths {
@@ -886,7 +892,8 @@ fn verify_committed(root: &Path, catalog: &Catalog) -> Result<(bool, bool), Bloc
     // `Catalog::binds_root`.
     for (&id, binding) in &catalog.current {
         if let Binding::Root { token } = binding {
-            root_changed |= ensure_committed_alias(root, id, token, &slab_path(root, id))?;
+            // owner: resolved by the per-shard layout
+            root_changed |= ensure_committed_alias(root, id, token, &slab_path_of(root, None, id))?;
         }
     }
     for entry in catalog.history.values() {
@@ -931,7 +938,8 @@ fn rebuild_from_anchors(
     let mut catalog = Catalog::default();
     let roots = slab_ids_at(root)?;
     for &id in &roots {
-        match proven(id, &slab_path(root, id))? {
+        // owner: resolved by the per-shard layout
+        match proven(id, &slab_path_of(root, None, id))? {
             Some(token) => {
                 catalog.current.insert(id, Binding::Root { token });
             }
@@ -1194,7 +1202,7 @@ impl BlockStore {
                 &self.read_view.root,
                 id,
                 token,
-                &slab_path(&self.read_view.root, id),
+                &slab_path_of(&self.read_view.root, None, id),
             )?;
             ticket.bind_durable(self, &binding)?;
             return ticket.confirm_namespace(self);
@@ -1548,13 +1556,13 @@ impl Batch {
                 };
                 #[cfg(test)]
                 slab_operations::error("unlink")?;
-                remove_alias(root, id, token, &slab_path(root, id))?;
+                remove_alias(root, id, token, &store.slab_file(id))?;
             }
             Action::Install => {
                 let Binding::Root { token } = &plan.after else {
                     return Err(invalid("invalid install target"));
                 };
-                let path = slab_path(root, id);
+                let path = store.slab_file(id);
                 if path.try_exists()? {
                     let Binding::Root { token: old } = &plan.before else {
                         return Err(invalid("unbound root blocks installation"));
@@ -1576,19 +1584,19 @@ impl Batch {
                 if destination.try_exists()? {
                     return Err(invalid("quarantine locator already exists"));
                 }
-                require_alias(root, id, token, &slab_path(root, id))?;
-                fs::rename(slab_path(root, id), destination)?;
+                require_alias(root, id, token, &store.slab_file(id))?;
+                fs::rename(store.slab_file(id), destination)?;
             }
             Action::Restore => {
                 let Binding::Quarantine { token, name, .. } = &plan.before else {
                     return Err(invalid("invalid restore source"));
                 };
-                if slab_path(root, id).try_exists()? {
+                if store.slab_file(id).try_exists()? {
                     return Err(invalid("restore destination is occupied"));
                 }
                 let source = delayed_destroy_dir(root).join(name);
                 require_alias(root, id, token, &source)?;
-                fs::rename(source, slab_path(root, id))?;
+                fs::rename(source, store.slab_file(id))?;
             }
             Action::Purge { entry } => {
                 #[cfg(test)]
