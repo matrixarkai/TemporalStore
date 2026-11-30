@@ -4172,18 +4172,22 @@ fn the_periodic_loop_actually_reclaims_the_write_ahead_log() {
         after < before,
         "the periodic loop must reclaim the sealed pieces the dump covers: {before} records before, {after} after"
     );
-    let frontier = engine
-        .storage_dump_wal_sequence(1)
-        .expect("the cadence releases a dump, so a dump frontier exists");
+    // THE RETAIN POINT IS THE PLAN'S, NOT THE DUMP FRONTIER. The plan holds the log from the oldest
+    // record a dirty bucket still needs, which can sit well below the newest dump's sequence; the
+    // pass truncates to that point and no further. Measured on this fixture: frontier 1256, sealed
+    // pieces ending 210..1230 correctly kept.
+    let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+    assert!(plan.safe_to_reclaim, "the plan refused after the rounds: {:?}", plan.blocker_reasons);
+    let retain = plan.retain_from_wal_sequence;
     let below: Vec<u64> = engine
         .write_ahead_log_store()
         .sealed_piece_last_sequences_for_test(1)
         .into_iter()
-        .filter(|last| *last < frontier)
+        .filter(|last| *last < retain)
         .collect();
     assert!(
         below.is_empty(),
-        "every sealed piece wholly below the dump frontier {frontier} must be dropped; left with last sequences {below:?}"
+        "every sealed piece wholly below the retain point {retain} must be dropped; left with last sequences {below:?}"
     );
     assert_eq!(
         engine.write_ahead_log_store().gc_epoch_for_test(1),
@@ -13298,8 +13302,13 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
         (wal_records, readable, index_records, manifests)
     }
 
+    // SMALL PIECES, so the gated rounds have sealed pieces to drop. The periodic pass drops only
+    // whole sealed pieces and never rewrites the active one; at the shipped 256 KiB roll these 600
+    // records sit in the active piece alone and no round may take any of them.
+    crate::wal::set_wal_segment_bytes_for_test(Some(4 * 1024));
     let (ungated_wal, ungated_readable, ungated_index, ungated_manifests) = run(u64::MAX);
     let (gated_wal, gated_readable, gated_index, gated_manifests) = run(1);
+    crate::wal::set_wal_segment_bytes_for_test(None);
     eprintln!("ungated wal={ungated_wal} index={ungated_index} manifests={ungated_manifests}; gated wal={gated_wal} index={gated_index} manifests={gated_manifests}");
     assert_eq!(ungated_readable, SPACE, "a reopen lost keys under a gate no round crossed");
     assert_eq!(gated_readable, SPACE, "a reopen lost keys under a gate every round crossed");
