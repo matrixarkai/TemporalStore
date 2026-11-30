@@ -3783,8 +3783,15 @@ fn default_storage_manager_stage_enabled() -> bool {
     true
 }
 
+/// ZERO: no memory limit is configured, so the eviction stage does not run.
+///
+/// Eviction runs only when an operator sets a limit, either this threshold or
+/// `index_resident_limit_bytes`. The periodic loop (`StorageManagerOptions`) already ships both
+/// at 0. The one-shot cycle shipped 1, a one-byte bar that any loaded shard is over, so a cycle
+/// asked for through the admin route evicted on every shard while the loop on the same server
+/// did not.
 fn default_storage_manager_eviction_threshold() -> u64 {
-    1
+    0
 }
 
 /// What one stage of a maintenance round walked, in this engine's own units.
