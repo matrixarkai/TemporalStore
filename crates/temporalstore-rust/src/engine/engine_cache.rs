@@ -346,6 +346,11 @@ impl EngineCache {
         total
     }
 
+    /// Each stripe's resident memory bytes, in stripe order: how evenly the stripes fill.
+    pub fn stripe_memory_bytes(&self) -> Vec<u64> {
+        self.stripes.iter().map(|stripe| stripe.pressure_snapshot().memory_bytes as u64).collect()
+    }
+
     pub fn item_count_for_tier(&self, tier: CacheTier) -> usize {
         self.stripes.iter().map(|stripe| stripe.item_count_for_tier(tier)).sum()
     }
@@ -599,6 +604,61 @@ mod tests {
         busy.join().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
         assert!(other_keys.iter().all(|record| stripe_of(1, record, 8) != busy_stripe));
+    }
+
+    /// A HOT SHARD'S KEYS LAND ON EVERY STRIPE, NOT ONE, AND THE STRIPES FILL EVENLY UNDER A SKEWED
+    /// LOAD. Shard 1 writes 90% of 4,000 records and shards 2-4 the rest. Shard 1's keys reach all 16
+    /// stripes, and no stripe holds more than twice the mean resident bytes. Prints the per-stripe
+    /// spread as `STRIPE_OCCUPANCY min=.. mean=.. max=..`.
+    #[test]
+    fn a_hot_shards_keys_land_on_every_stripe_under_a_skewed_load() {
+        let (_dir, cache) = striped(256 << 20, 16);
+        let value = vec![3u8; 1024];
+        for i in 0..4_000 {
+            let shard = if i % 10 == 0 { 2 + (i / 10) % 3 } else { 1 };
+            cache.put_memory_only(key(shard, &format!("rec-{i}")), value.clone());
+        }
+        let hot_stripes = cache.keys_for_shard(1).iter().map(|key| stripe_of(1, &key.record_key, 16)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(hot_stripes.len(), 16, "the hot shard's keys reached only {} of 16 stripes", hot_stripes.len());
+        let bytes = cache.stripe_memory_bytes();
+        let (min, max) = (*bytes.iter().min().unwrap(), *bytes.iter().max().unwrap());
+        let mean = bytes.iter().sum::<u64>() / bytes.len() as u64;
+        println!("STRIPE_OCCUPANCY min={min} mean={mean} max={max} stripes={}", bytes.len());
+        assert!(max <= mean * 2, "one stripe holds {max} bytes, over twice the mean {mean}: {bytes:?}");
+    }
+
+    /// MEASUREMENT, not a gate: eight threads read and rewrite records of one shard through a cache
+    /// of 1 stripe and of 16. Prints `STRIPE_READ_MS stripes=<k> ms=<n>` for each.
+    #[test]
+    #[ignore = "measurement; run with --ignored --nocapture"]
+    fn measure_a_read_heavy_load_on_one_stripe_and_on_sixteen() {
+        for stripes in [1usize, 16] {
+            let (_dir, cache) = striped(256 << 20, stripes);
+            let records = (0..4_096).map(|i| format!("rec-{i}")).collect::<Arc<[String]>>();
+            for record in records.iter() {
+                cache.put_memory_only(key(1, record), vec![1u8; 256]);
+            }
+            let started = std::time::Instant::now();
+            let workers = (0..8)
+                .map(|worker| {
+                    let (cache, records) = (cache.clone(), records.clone());
+                    std::thread::spawn(move || {
+                        for i in 0..50_000usize {
+                            let record = &records[(i * 31 + worker * 977) % records.len()];
+                            if i % 10 == 0 {
+                                cache.put_memory_only(key(1, record), vec![2u8; 256]);
+                            } else {
+                                assert!(cache.get_memory_shared(&key(1, record)).is_some());
+                            }
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            println!("STRIPE_READ_MS stripes={stripes} ms={}", started.elapsed().as_millis());
+        }
     }
 
     /// The stripe of a record is fixed: the same in every call and every process.
