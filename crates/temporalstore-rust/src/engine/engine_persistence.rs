@@ -1263,6 +1263,14 @@ impl TemporalEngine {
         self.run_index_prefix_step(plan.shard_id, &pending, limit, max_entries).map(Some)
     }
 
+    /// Whether a periodic index-prefix cut is published and waiting to be resumed. Reads the
+    /// checkpoint publication map; takes no shard guard.
+    pub(crate) fn periodic_index_prefix_pending(&self, shard_id: ShardId) -> bool {
+        self.checkpoint_publications
+            .current_catalog_prefix(shard_id)
+            .is_some_and(|pending| pending.periodic_cut.is_some())
+    }
+
     pub(crate) fn resume_periodic_index_prefix(
         &self,
         shard_id: ShardId,

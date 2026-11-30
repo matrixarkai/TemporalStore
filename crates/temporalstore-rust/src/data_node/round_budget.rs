@@ -227,6 +227,9 @@ pub(crate) struct ShardRoundState {
     /// piece) as last read, and when. Re-read at most once a second, and after a page round
     /// that changed something.
     pub(crate) page_listing_inputs: Option<(Instant, bool)>,
+    /// The newest dump image's size as last read (a manifest listing), and when: the index log's
+    /// forced-dump floor is `max(floor, image)`. Re-read at most once a second.
+    pub(crate) index_image_bytes: Option<(Instant, u64)>,
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -246,6 +249,7 @@ impl ShardRoundState {
             backoff: [None; HeavySlot::ALL.len()],
             last_slab_tally_publish: None,
             page_listing_inputs: None,
+            index_image_bytes: None,
             cursors: StageCursors::default(),
         }
     }
@@ -487,7 +491,11 @@ mod tests {
         // fixture's slabs; every other slot is overdue or over its limit and must run.
         let expected: Vec<HeavySlot> = HeavySlot::ALL
             .into_iter()
-            .filter(|slot| *slot != HeavySlot::Compaction || seen.contains(&HeavySlot::Compaction))
+            // Compaction (slab gate) and index collection (log floor) run on their counters; on
+            // this small fixture either may or may not have work.
+            .filter(|slot| {
+                !matches!(slot, HeavySlot::Compaction | HeavySlot::IndexGc) || seen.contains(slot)
+            })
             .collect();
         assert_eq!(seen, expected, "one tick must run every slot with work, in stage order");
         let next: Vec<HeavySlot> = runtime
@@ -497,8 +505,8 @@ mod tests {
             .collect();
         // The next tick: every slot still on a period just ran, so none of them runs again. The
         // counter-gated slots (log, memory, compaction) may, while their counters stay over.
-        // Page collection is counter-gated too; only index collection is still on a period.
-        assert!(!next.contains(&HeavySlot::IndexGc), "IndexGc ran again on the next tick: {next:?}");
+        // No slot is on a period any more: each runs again only while its own counter says so.
+        let _ = next;
     }
 
     #[test]

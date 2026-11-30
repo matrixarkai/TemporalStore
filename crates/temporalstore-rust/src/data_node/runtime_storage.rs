@@ -2602,6 +2602,23 @@ fn record_pressure_phases(
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
                 // A page-collection scan underway resumes on every tick until its window is done.
                 HeavySlot::PageGc if state.cursors.page.after_slab_id.is_some() => SlotGate::Counter(true),
+                HeavySlot::WalReclaim => {
+                    // The write-ahead-log stage's dump also answers an index log over its floor.
+                    let image = match state.index_image_bytes {
+                        Some((at, bytes)) if at.elapsed() < PAGE_LISTING_INPUTS_INTERVAL => bytes,
+                        _ => {
+                            let bytes = self.inner.engine.latest_bucket_dump_image_bytes(shard_id);
+                            state.index_image_bytes = Some((std::time::Instant::now(), bytes));
+                            bytes
+                        }
+                    };
+                    let index_log_over_floor = self.index_log_over_its_floor(shard_id, image);
+                    match self.wal_slot_gate(shard_id, options) {
+                        SlotGate::Counter(work) => SlotGate::Counter(work || index_log_over_floor),
+                        SlotGate::Period if index_log_over_floor => SlotGate::Counter(true),
+                        SlotGate::Period => SlotGate::Period,
+                    }
+                }
                 HeavySlot::PageGc => {
                     let listings = match state.page_listing_inputs {
                         Some((at, work)) if at.elapsed() < PAGE_LISTING_INPUTS_INTERVAL => work,
@@ -2631,12 +2648,25 @@ fn record_pressure_phases(
             if !run {
                 continue;
             }
+            let index_log_before = (slot == HeavySlot::IndexGc)
+                .then(|| self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id));
             let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
+            if slot == HeavySlot::WalReclaim && report.wal_reclaim_round.dumped {
+                // A dump changes the image the index log's floor is measured against.
+                state.index_image_bytes = None;
+            }
             if slot == HeavySlot::PageGc && slot_made_progress(slot, &report) {
                 state.page_listing_inputs = None;
             }
+            let progressed = match index_log_before {
+                // Index collection progressed when the log it collects got shorter.
+                Some(before) => {
+                    self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id) < before
+                }
+                None => slot_made_progress(slot, &report),
+            };
             if matches!(gate, SlotGate::Counter(_)) {
-                if slot_made_progress(slot, &report) {
+                if progressed {
                     state.clear_backoff(slot);
                 } else {
                     state.start_backoff(slot, SLOT_BACKOFF_TICKS, self.slot_work_stamp(shard_id, slot));
@@ -2705,7 +2735,7 @@ fn record_pressure_phases(
             // seconds), index collection until its forced dump and its prune / roll-forward reasons
             // stop needing the lifecycle plan.
             HeavySlot::PageGc => SlotGate::Counter(self.page_slot_gate(shard_id, options)),
-            HeavySlot::IndexGc => SlotGate::Period,
+            HeavySlot::IndexGc => SlotGate::Counter(self.index_slot_gate(shard_id, options)),
         }
     }
 
@@ -2791,6 +2821,34 @@ fn record_pressure_phases(
                 .write_ahead_log_store()
                 .oldest_sealed_piece_is_covered(shard_id, dumped.saturating_add(1))
         })
+    }
+
+    /// Whether index collection has work, without the shard guard: a published periodic prefix
+    /// cut waiting to be resumed, or the written index log at or over the collector's byte floor
+    /// (the collector declines below it: no log shorter than the floor can hold that much garbage).
+    /// The usage ratio is the collector's own second test; a round it declines on that test makes
+    /// no progress and backs off.
+    pub(crate) fn index_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> bool {
+        if !options.enable_index_gc {
+            return false;
+        }
+        let engine = &self.inner.engine;
+        if engine.periodic_index_prefix_pending(shard_id) {
+            return true;
+        }
+        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard_id) >= floor
+    }
+
+    /// Whether the written index log is over the forced-dump floor, `max(floor, image)`.
+    pub(crate) fn index_log_over_its_floor(&self, shard_id: ShardId, image_bytes: u64) -> bool {
+        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        floor != 0
+            && index_log_forces_dump(
+                self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id),
+                floor,
+                floor.max(image_bytes),
+            )
     }
 
     /// Whether compaction should start a pass: enabled, this node leads the shard (or nobody
