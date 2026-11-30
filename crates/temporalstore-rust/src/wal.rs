@@ -4304,6 +4304,57 @@ impl LocalWriteAheadLogStore {
         Ok(report)
     }
 
+    /// Whether a whole-sealed-pieces pass at `retain_from_sequence` would drop at least one piece:
+    /// the rule `drop_covered_wal_segments` applies, asked of the OLDEST sealed piece only (the pass
+    /// stops at the first piece it keeps, so the oldest decides whether it drops anything).
+    ///
+    /// Covered when the next piece's first record is at or below the floor, else when the piece's
+    /// own last record is below it, or it holds no record. Takes no lock: one directory listing,
+    /// the next piece's first record, and only when that cannot settle it the piece's tail, whose
+    /// answer is kept per sealed piece because a sealed piece is never written again. An unreadable
+    /// piece answers `true`, so the pass runs and reports the error itself.
+    pub fn oldest_sealed_piece_is_covered(&self, shard_id: ShardId, retain_from_sequence: u64) -> bool {
+        let root = self.inner.root.as_path();
+        let active = write_ahead_log_path(root, shard_id);
+        let paths = wal_segment_paths(root, shard_id);
+        let Some(index) = paths.iter().position(|path| *path != active && path.exists()) else {
+            return false;
+        };
+        let path = &paths[index];
+        let covered_by_next = paths.get(index + 1).is_some_and(|next| {
+            first_wal_sequence_in(next)
+                .ok()
+                .flatten()
+                .is_some_and(|first_next| first_next <= retain_from_sequence)
+        });
+        if covered_by_next {
+            return true;
+        }
+        let cached = SEALED_PIECE_LAST_SEQUENCE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .copied();
+        let last = match cached {
+            Some(last) => last,
+            None => match last_wal_sequence_in(path) {
+                Ok((last, _)) => {
+                    let mut cache = SEALED_PIECE_LAST_SEQUENCE
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Forget pieces this shard no longer has, so the cache stays the size of the log.
+                    cache.retain(|cached_path, _| {
+                        cached_path.parent() != path.parent() || paths.contains(cached_path)
+                    });
+                    cache.insert(path.clone(), last);
+                    last
+                }
+                Err(_) => return true,
+            },
+        };
+        last == 0 || last < retain_from_sequence
+    }
+
     /// The roll epoch of this shard's active piece. A pass that rewrites the active piece moves
     /// it; a pass that only unlinks sealed pieces must not.
     #[cfg(test)]
@@ -5089,6 +5140,12 @@ impl Default for LocalWriteAheadLogStore {
         store
     }
 }
+
+/// The last record sequence of each sealed piece `oldest_sealed_piece_is_covered` has walked. A
+/// sealed piece is never written again, so its tail is read once; a piece that is unlinked drops
+/// out the next time its shard's pieces are listed.
+static SEALED_PIECE_LAST_SEQUENCE: std::sync::LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Read at most `size` bytes from `path`, starting at `physical`.
 /// Drop whole pieces that hold nothing worth keeping.
