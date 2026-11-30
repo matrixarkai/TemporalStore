@@ -241,6 +241,12 @@ fn undecodable_and_nonmonotonic_records_never_create_a_gate_cache() {
         } else {
             b"not an index record".to_vec()
         };
+        // THE RECORD IS ON DISK WHEN THE STREAM OPENS. The stream keeps the active piece's length
+        // from its own appends, so a frame written behind a live stream is not one it can see --
+        // and no production path writes the active piece except the stream. An undecodable or
+        // out-of-order frame reaches the gate the way it can in a deployment: already in the file
+        // when the stream opens, read by the gate's first, cold walk of the piece.
+        drop(store);
         let path = index_log_path(dir.path(), SHARD);
         OpenOptions::new()
             .append(true)
@@ -248,6 +254,7 @@ fn undecodable_and_nonmonotonic_records_never_create_a_gate_cache() {
             .unwrap()
             .write_all(&crate::log_framing::encode_record(&payload))
             .unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
         for _ in 0..2 {
             let (summary, reads) = measured(&store, 4);
             assert_eq!(summary.records, 9);
@@ -433,4 +440,52 @@ fn warm_collection_still_refuses_complete_corrupt_records() {
         );
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn a_quiet_read_of_the_active_length_asks_the_filesystem_nothing() {
+    // The gate and both log-length readers run on every maintenance round. Each used to `stat`
+    // the piece being written; the length is now maintained by the appends that write it. So a
+    // round with no writes reads it from memory, however many times it asks.
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    for item in 0..50 {
+        append(&store, item);
+    }
+    let on_disk = index_log_path(dir.path(), SHARD).metadata().unwrap().len();
+    let before = active_len_stats_on_this_thread();
+    for _ in 0..100 {
+        let summary = store.gate_summary(SHARD, 10);
+        assert!(summary.bytes >= on_disk, "the gate counts the active piece: {summary:?}");
+        assert!(store.log_len_bytes(SHARD) >= on_disk);
+        assert!(store.log_len_bytes_unflushed(SHARD) >= on_disk);
+    }
+    assert_eq!(
+        active_len_stats_on_this_thread() - before,
+        0,
+        "after appends, 300 length reads must not stat the active piece"
+    );
+
+    // CONTROL: a store reopened on the same directory holds no length. Once its tail is verified
+    // the first read takes ONE stat and keeps the answer, and the reads after it take none. If the
+    // counter could not see a stat, this would read 0 as well and the assertion above would prove
+    // nothing.
+    drop(store);
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert!(reopened.last_sequence_unflushed(SHARD) > 0, "the reopened log has records");
+    let before = active_len_stats_on_this_thread();
+    let first = reopened.log_len_bytes_unflushed(SHARD);
+    assert_eq!(active_len_stats_on_this_thread() - before, 1, "the first read establishes the length");
+    for _ in 0..50 {
+        assert_eq!(reopened.log_len_bytes_unflushed(SHARD), first);
+        reopened.gate_summary(SHARD, 10);
+    }
+    assert_eq!(active_len_stats_on_this_thread() - before, 1, "and every later read reuses it");
+
+    // An append after the reopen moves the maintained length with the file (checked against the
+    // file on every read in test builds), still without a stat.
+    append(&reopened, 50);
+    let grown = reopened.log_len_bytes_unflushed(SHARD);
+    assert!(grown > first, "the append grew the log: {first} -> {grown}");
+    assert_eq!(active_len_stats_on_this_thread() - before, 1);
 }
