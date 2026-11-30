@@ -2143,15 +2143,20 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
         let state = state.unwrap();
         assert_eq!(state.applied_wal_sequence, Some(5));
         let dirty = state.bucket_index.bucket_map.dirty_buckets();
-        for ((key, _, _, _, _, _, address, _), &bucket) in suffix.iter().zip(&suffix_buckets) {
+        for ((key, sequence, _, _, _, _, address, _), &bucket) in suffix.iter().zip(&suffix_buckets) {
             let node = state.bucket_index.bucket_map.get(&bucket).expect("actual replayed owner");
             assert!(node.dirty() && !node.deleted() && dirty.contains(&bucket));
             assert!(node.dirty_generation > generations.get(&bucket).copied().unwrap_or_default());
             assert!(node.block_index.values().any(|block| block.address == *address && block.dirty()));
-            // Recorded-outcome replay files dirty owners/blocks, not request dirty keys or
-            // first-log claims. Unknown claims must refuse reclaim, never mean covered.
-            assert!(!state.dirty_objects.contains(*key));
-            assert_eq!(node.first_dirty_wal_sequence, 0);
+            // Recorded-outcome replay states the claim of the record it replays: the key is
+            // pending (logically dirty) and its owner's first-log claim is that record's sequence,
+            // the earliest actual tail write (the image loaded clean, so nothing earlier holds
+            // it). These records produced no IndexLog receipt, so that claim stays 0, and a
+            // replayed owner without a manifest still cannot count as covered: the plan below
+            // must refuse until the tail is dumped. `a_durable_manifest_is_cleaned_before_its_
+            // real_wal_suffix_is_replayed` (reclaim_dump.rs) pins the same claims.
+            assert!(state.dirty_objects.contains(*key), "{key} replayed but not pending");
+            assert_eq!(node.first_dirty_wal_sequence, *sequence, "{key}: claim is not its own record");
             assert_eq!(node.first_dirty_index_log_sequence, 0);
         }
     });
