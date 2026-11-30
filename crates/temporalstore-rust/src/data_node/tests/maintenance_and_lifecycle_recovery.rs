@@ -69,13 +69,13 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
     for phase in [
         "prepare",
         "reclaim_wal",
-        "reclaim_memory",
         "expire",
         "reclaim_page",
         "compact_pages",
         "reclaim_index",
         "reap_metrics",
         "evict",
+        "cache_budget",
     ] {
         let ran = report.executed_stages.iter().any(|stage| stage == phase);
         let declined = report
@@ -439,9 +439,9 @@ fn switching_reclaim_off_stops_the_reclaim_however_large_the_log() {
 /// every per-phase counter moved.
 ///
 /// Asserted as "at least once each" rather than "once per loop". Measured over four loops:
-/// prepare 4, reclaim_wal 1, reclaim_memory 3, expire 4, reclaim_page 4, compact 4, index_gc 4 --
-/// reclaim_wal ran once because after it reclaimed there was nothing left, and reclaim_memory is
-/// pressure-dependent. Pinning either to the loop count would pin this fixture's luck.
+/// prepare 4, reclaim_wal 1, expire 4, reclaim_page 4, compact 4, index_gc 4 -- reclaim_wal ran
+/// once because after it reclaimed there was nothing left. Pinning it to the loop count would pin
+/// this fixture's luck.
 #[test]
 fn the_running_scheduler_reaches_every_phase() {
     let dir = tempfile::tempdir().unwrap();
@@ -459,11 +459,8 @@ fn the_running_scheduler_reaches_every_phase() {
     // this test makes. The claim is that the LOOP reaches every phase, so the fixture names a
     // trigger it can reach. That the field is still read on the shipped path is pinned separately,
     // by `the_shipped_dump_gate_decides_on_bytes_and_the_record_trigger_is_still_configurable`.
-    // THE CACHE BOUND, PUT BACK EXPLICITLY, for the same reason: the cache-drop phase ships OFF and
-    // waits for an operator to set a bound, so a fixture that wants the loop to reach it names one.
     let options = StorageManagerOptions {
         min_undumped_wal_records: 1_000,
-        cache_memory_bytes_pressure: 1,
         ..StorageManagerOptions::default()
     };
     // Pressure of several kinds, so a phase that declines for want of work is distinguishable
@@ -525,7 +522,6 @@ fn the_running_scheduler_reaches_every_phase() {
     for (phase, runs) in [
         ("prepare", stats.storage_manager_prepare_runs),
         ("reclaim_wal", stats.storage_manager_reclaim_wal_runs),
-        ("reclaim_memory", stats.storage_manager_reclaim_memory_runs),
         ("expire", stats.storage_manager_expire_runs),
         ("reclaim_page", stats.storage_manager_reclaim_block_runs),
         ("compact", stats.storage_manager_compact_runs),
@@ -1645,8 +1641,6 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
             min_undumped_wal_records: 1,
             stale_block_slab_pressure: 1,
             reclaimable_physical_bytes_pressure: 1,
-            cache_memory_bytes_pressure: 1,
-            cache_disk_bytes_pressure: 1,
             ..StorageManagerOptions::default()
         },
     );
@@ -1655,7 +1649,6 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     for stage in [
         "prepare",
         "reclaim_wal",
-        "reclaim_memory",
         "expire",
         "reclaim_page",
         "compact_pages",
@@ -1672,13 +1665,12 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     }
     assert!(report.pressure.dirty_bucket_count >= 1);
     assert!(report.pressure.undumped_wal_records >= 1);
-    // Nine since the evict stage was wired: eight that ship on, plus evict, which reports a
-    // decision every round whether or not it is enabled.
+    // Nine: seven that ship on, plus evict and cache_budget, which each report a decision every
+    // round whether or not they are enabled.
     assert_eq!(report.pressure_decisions.len(), 9, "{report:?}");
     for stage in [
         "prepare",
         "reclaim_wal",
-        "reclaim_memory",
         "expire",
         "reclaim_page",
         "compact_pages",
@@ -1709,19 +1701,6 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
         .trigger_reasons
         .iter()
         .any(|reason| reason == "undumped_wal_pressure"));
-    let reclaim_memory = report
-        .pressure_decisions
-        .iter()
-        .find(|decision| decision.stage == "reclaim_memory")
-        .unwrap();
-    assert!(reclaim_memory
-        .signals
-        .iter()
-        .any(|signal| signal.name == "cache_memory_bytes"));
-    assert!(reclaim_memory
-        .signals
-        .iter()
-        .any(|signal| signal.name == "cache_disk_bytes"));
     let compact_blocks = report
         .pressure_decisions
         .iter()
@@ -1755,7 +1734,6 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     assert_eq!(stats.storage_manager_loops, 1);
     assert_eq!(stats.storage_manager_prepare_runs, 1);
     assert_eq!(stats.storage_manager_reclaim_wal_runs, 1);
-    assert_eq!(stats.storage_manager_reclaim_memory_runs, 1);
     assert_eq!(stats.storage_manager_expire_runs, 1);
     assert_eq!(stats.storage_manager_reclaim_block_runs, 1);
     assert_eq!(stats.storage_manager_compact_runs, 1);
@@ -1907,8 +1885,7 @@ fn a_wal_gated_dirty_set_dumps_from_the_capped_stages_and_never_from_reclaim_ind
         }
     }
     assert_eq!(dirty.last().copied(), Some(0), "the capped stages must drain the dirty set: {dirty:?}");
-    // Bounded: no new writes, so the set only shrinks, and by at most one capped bucket from each
-    // of the two capped stages (reclaim_wal and reclaim_memory) per round.
+    // Bounded: no new writes, so the set only shrinks, and by at most two capped buckets per round.
     for pair in dirty.windows(2) {
         assert!(pair[1] <= pair[0] && pair[0] - pair[1] <= 2,
                 "a round dumped more than the two capped stages allow: {dirty:?}");
@@ -1974,8 +1951,6 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
                 min_undumped_wal_records: 1,
                 stale_block_slab_pressure: 1,
                 reclaimable_physical_bytes_pressure: 1,
-                cache_memory_bytes_pressure: 1,
-                cache_disk_bytes_pressure: 1,
                 ..StorageManagerOptions::default()
             },
         );
@@ -1986,7 +1961,6 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
     let required_stages = [
         "prepare",
         "reclaim_wal",
-        "reclaim_memory",
         "expire",
         "reclaim_page",
         "compact_pages",
@@ -2029,12 +2003,6 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
         report
             .pressure_decisions
             .iter()
-            .any(|decision| decision.stage == "reclaim_memory" && decision.pressure_active)
-    }));
-    assert!(reports.iter().any(|report| {
-        report
-            .pressure_decisions
-            .iter()
             .any(|decision| decision.stage == "compact_pages" && decision.pressure_active)
     }));
     assert!(runtime.dirty_objects().is_empty());
@@ -2044,10 +2012,6 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
     assert_eq!(stats.storage_manager_prepare_runs, reports.len() as u64);
     assert_eq!(
         stats.storage_manager_reclaim_wal_runs,
-        reports.len() as u64
-    );
-    assert_eq!(
-        stats.storage_manager_reclaim_memory_runs,
         reports.len() as u64
     );
     assert_eq!(stats.storage_manager_expire_runs, reports.len() as u64);
@@ -3671,7 +3635,6 @@ fn what_each_maintenance_stage_costs() {
         for (name, off) in [
             ("prepare", StorageManagerOptions { enable_prepare: false, ..Default::default() }),
             ("reclaim_wal", StorageManagerOptions { enable_wal_reclaim: false, ..Default::default() }),
-            ("reclaim_memory", StorageManagerOptions { enable_memory_reclaim: false, ..Default::default() }),
             ("expire", StorageManagerOptions { enable_expire: false, ..Default::default() }),
             ("reclaim_page", StorageManagerOptions { enable_block_gc: false, ..Default::default() }),
             ("compact_pages", StorageManagerOptions { enable_block_compaction: false, ..Default::default() }),
@@ -3770,7 +3733,7 @@ fn the_eviction_count_budget_bounds_the_first_batch_and_zero_does_no_work() {
                 assert!(resident > 1);
                 let frontier = runtime.engine().storage_dump_wal_sequence(1);
                 let round = runtime.run_storage_manager_once(1, StorageManagerOptions {
-                    enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+                    enable_prepare: false, enable_wal_reclaim: false,
                     enable_expire: false, enable_block_gc: false, enable_index_gc: false,
                     enable_block_compaction: false, enable_metrics_reap: false,
                     enable_evict: true,
@@ -4989,7 +4952,6 @@ time(s) and the WAL reclaim plan {wal_builds} time(s); each walks the shard"
         for (name, off) in [
             ("prepare", StorageManagerOptions { enable_prepare: false, ..Default::default() }),
             ("reclaim_wal", StorageManagerOptions { enable_wal_reclaim: false, ..Default::default() }),
-            ("reclaim_memory", StorageManagerOptions { enable_memory_reclaim: false, ..Default::default() }),
             ("expire", StorageManagerOptions { enable_expire: false, ..Default::default() }),
             ("reclaim_page", StorageManagerOptions { enable_block_gc: false, ..Default::default() }),
             ("compact_pages", StorageManagerOptions { enable_block_compaction: false, ..Default::default() }),
@@ -5303,7 +5265,6 @@ fn the_dump_cap_bounds_a_stage_but_not_a_round() {
     let (before, after) = dirty_after_one_round(
         keys,
         StorageManagerOptions {
-            enable_memory_reclaim: false,
             enable_index_gc: false,
             ..cadence()
         },
@@ -6831,19 +6792,16 @@ fn the_maintenance_round_runs_its_stages_in_order() {
     let stages = report.executed_stages.clone();
 
     // The order the design intends. Some of these are pressure-gated and legitimately skip a
-    // round -- `reclaim_memory` does exactly that on this fixture -- so the check is on the
-    // stages that RAN, in the order they ran. Requiring all nine made the guard fail for a
-    // reason that had nothing to do with ordering.
+    // round, so the check is on the stages that RAN, in the order they ran. Requiring all of them
+    // made the guard fail for a reason that had nothing to do with ordering.
     let expected = [
         "prepare",
         "reclaim_wal",
-        // Expire and evict come BEFORE the blanket cache invalidation, not after it: the
-        // invalidation zeroes the very number eviction's gate reads, so running it first meant
-        // eviction never opened its gate at all. See
-        // `eviction_opens_its_gate_when_the_cache_is_still_there`.
+        // Expire then evict: the round's memory relief, before the stages that rewrite blocks.
         "expire",
         "evict",
-        "reclaim_memory",
+        // The cache-class table budget: its own stage, after evict, and not memory relief.
+        "cache_budget",
         "reclaim_page",
         "reclaim_index",
         "compact_pages",
@@ -6875,149 +6833,6 @@ fn the_maintenance_round_runs_its_stages_in_order() {
 }
 
 
-/// Who actually drops the shard cache during a maintenance round? Prints.
-///
-///   cargo test -p temporalstore-rust --lib what_drops_the_shard_cache \
-///       -- --ignored --nocapture --test-threads=1
-///
-/// `run_gc_inner` opens by calling `invalidate_shard`, which empties the whole shard. But
-/// `reclaim_memory` ALSO passes `invalidate_cache: true` and runs earlier in the round, so on any
-/// round where that stage fires the cache is already gone by the time block GC looks at it. This
-/// prints, per round, which stages ran, how warm the cache was, and what each invalidation
-/// actually removed -- so the size of the block-GC drop is measured rather than assumed.
-#[test]
-#[ignore]
-fn what_drops_the_shard_cache() {
-    const BATCH: usize = 300;
-    const ROUNDS: usize = 8;
-    const KEYSPACE: usize = 100;
-
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    let runtime = DataNodeRuntime::new_without_workers_with_options(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 0,
-            max_queue_depth: 4,
-            max_background_queue_depth: 2,
-        },
-    );
-    let options = StorageManagerOptions::default();
-
-    eprintln!("  round  warm_bytes  mem_ran  gc_ran  gc_cache_removed  slabs_removed");
-    let mut written = 0usize;
-    for round in 0..ROUNDS {
-        let engine = runtime.engine();
-        for index in 0..BATCH {
-            engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringSet {
-                    key: format!("whodrops-{:06}", (written + index) % KEYSPACE),
-                    value: vec![b'v'; 96],
-                },
-            });
-        }
-        written += BATCH;
-        for key_index in 0..KEYSPACE {
-            engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet {
-                    key: format!("whodrops-{:06}", key_index),
-                },
-            });
-        }
-        let warm = engine.cache().stats().memory_bytes;
-        let report = runtime.run_storage_manager_once(1, options.clone());
-        let mem_ran = report
-            .executed_stages
-            .iter()
-            .any(|stage| stage == "reclaim_memory");
-        let gc_ran = report
-            .executed_stages
-            .iter()
-            .any(|stage| stage == "reclaim_page");
-        let gc_removed = report
-            .gc_report
-            .as_ref()
-            .map(|gc| gc.cache_entries_removed)
-            .unwrap_or(0);
-        let slabs = report
-            .gc_report
-            .as_ref()
-            .map(|gc| gc.block_slabs_removed)
-            .unwrap_or(0);
-        eprintln!(
-            "  {round:>5}  {warm:>10}  {mem_ran:>7}  {gc_ran:>6}  {gc_removed:>16}  {slabs:>13}"
-        );
-    }
-
-    // Scenario two: reclaim_memory SKIPPED.
-    //
-    // That stage is pressure-gated. When it fires it invalidates the whole shard itself, which is
-    // why block GC's own drop removes nothing above. The question this scenario answers is what
-    // block GC does on a round where the earlier stage did NOT run and the cache is still warm.
-    eprintln!("  -- with reclaim_memory disabled --");
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    let runtime = DataNodeRuntime::new_without_workers_with_options(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 0,
-            max_queue_depth: 4,
-            max_background_queue_depth: 2,
-        },
-    );
-    let options = StorageManagerOptions {
-        enable_memory_reclaim: false,
-        ..StorageManagerOptions::default()
-    };
-    let mut written = 0usize;
-    for round in 0..ROUNDS {
-        let engine = runtime.engine();
-        for index in 0..BATCH {
-            engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringSet {
-                    key: format!("whodrops2-{:06}", (written + index) % KEYSPACE),
-                    value: vec![b'v'; 96],
-                },
-            });
-        }
-        written += BATCH;
-        for key_index in 0..KEYSPACE {
-            engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet {
-                    key: format!("whodrops2-{:06}", key_index),
-                },
-            });
-        }
-        let warm = engine.cache().stats().memory_bytes;
-        let report = runtime.run_storage_manager_once(1, options.clone());
-        let mem_ran = report
-            .executed_stages
-            .iter()
-            .any(|stage| stage == "reclaim_memory");
-        let gc_ran = report
-            .executed_stages
-            .iter()
-            .any(|stage| stage == "reclaim_page");
-        let gc_removed = report
-            .gc_report
-            .as_ref()
-            .map(|gc| gc.cache_entries_removed)
-            .unwrap_or(0);
-        let slabs = report
-            .gc_report
-            .as_ref()
-            .map(|gc| gc.block_slabs_removed)
-            .unwrap_or(0);
-        eprintln!(
-            "  {round:>5}  {warm:>10}  {mem_ran:>7}  {gc_ran:>6}  {gc_removed:>16}  {slabs:>13}"
-        );
-    }
-}
-
 /// A block-GC round invalidates the slabs it reclaimed, not the whole shard's cache.
 ///
 /// `run_gc_inner` opened by calling `invalidate_shard`, which empties every memory, pmem and disk
@@ -7025,12 +6840,8 @@ fn what_drops_the_shard_cache() {
 /// will be reclaimed -- so it takes everything, including on a round that goes on to reclaim
 /// nothing at all. The storage-manager cycle has always invalidated per reclaimed slab instead.
 ///
-/// `enable_memory_reclaim: false` is load-bearing, not incidental. `reclaim_memory` passes
-/// `invalidate_cache: true` and runs earlier in the round, so when it fires it empties the shard
-/// itself and block GC's drop removes nothing -- measured, zero entries on every round. Two earlier
-/// versions of this guard passed under mutation for exactly that reason: they were watching a
-/// cache that an earlier stage had already emptied. Disabling that stage is what isolates the
-/// behaviour under test. `what_drops_the_shard_cache` prints both arrangements.
+/// No earlier stage of the round drops the shard cache, so the cache block GC sees is the one the
+/// fixture warmed.
 ///
 /// The assertion is the invariant that separates them: a round that reclaimed NOTHING must
 /// invalidate nothing. Measured, whole-shard drops 200-400 entries on such a round.
@@ -7051,7 +6862,6 @@ fn a_block_gc_round_invalidates_only_what_it_reclaimed() {
         },
     );
     let options = StorageManagerOptions {
-        enable_memory_reclaim: false,
         ..StorageManagerOptions::default()
     };
 
@@ -7212,7 +7022,7 @@ fn how_long_eviction_takes_to_converge() {
     const KEYS: usize = 4_000;
     const ROUNDS: usize = 10;
 
-    fn arm(memory_reclaim: bool) {
+    fn arm() {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -7246,13 +7056,12 @@ fn how_long_eviction_takes_to_converge() {
         let start = runtime.engine().cache().stats().memory_bytes;
         let threshold = (start / 4).max(1);
         eprintln!(
-            "  -- enable_memory_reclaim={memory_reclaim}  start={start}  threshold={threshold} --"
+            "  -- start={start}  threshold={threshold} --"
         );
         eprintln!("  round  gate_open  before  after  victims  cooldown  skipped");
 
         let options = StorageManagerOptions {
             enable_evict: true,
-            enable_memory_reclaim: memory_reclaim,
             eviction_memory_pressure_threshold: threshold,
             // The shipped bound pinned away: this fixture is about the WIDE gate's threshold.
             index_resident_limit_bytes: 0,
@@ -7299,8 +7108,7 @@ fn how_long_eviction_takes_to_converge() {
         }
     }
 
-    arm(true);
-    arm(false);
+    arm();
 }
 
 /// The round reports what eviction did, including when it declined to do anything.
@@ -7311,9 +7119,9 @@ fn how_long_eviction_takes_to_converge() {
 /// it run" for `executed_stages`. So the one stage whose purpose is relieving memory was the one
 /// stage whose outcome nobody could see.
 ///
-/// That is not cosmetic. On the shipped configuration this stage NEVER opens its gate:
-/// `reclaim_memory` runs earlier in the round and invalidates the whole shard cache, and
-/// eviction's threshold is compared against exactly that cache, so it reads 0 and skips with
+/// That was not cosmetic. On the shipped configuration of the time this stage NEVER opened its
+/// gate: a whole-shard cache invalidation ran earlier in the round, and eviction's threshold was
+/// compared against exactly that cache, so it read 0 and skipped with
 /// `memory_pressure_below_threshold` every time. Measured over ten rounds in
 /// `how_long_eviction_takes_to_converge`. With the report discarded there was no way to learn this
 /// from a running server -- `executed_stages` says "evict" either way.
@@ -7778,16 +7586,12 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
 /// Eviction opens its gate, because the cache it measures still exists when it looks.
 ///
 /// `apply_storage_eviction` compares `eviction_memory_pressure_threshold` against the shard's
-/// cache bytes. The `reclaim_memory` stage is a blanket whole-shard cache invalidation, and it
-/// used to run FIRST -- so eviction read 0 and skipped with `memory_pressure_below_threshold`
-/// every round, whatever the threshold was. Measured over ten rounds in #1536: the gate never
-/// opened once. Eviction had never evicted anything on a default server, and `executed_stages`
-/// said "evict" either way.
+/// cache bytes. A blanket whole-shard cache invalidation stage used to run FIRST -- so eviction
+/// read 0 and skipped with `memory_pressure_below_threshold` every round, whatever the threshold
+/// was. Measured over ten rounds in #1536: the gate never opened once. Eviction had never evicted
+/// anything on a default server, and `executed_stages` said "evict" either way.
 ///
-/// The confusing part is the name. The `ReclaimMemory` our stage is named after CONTAINS expire
-/// and evict and invalidates no cache at all -- there, those two ARE the memory relief. Our
-/// blanket invalidation is a separate mechanism with no counterpart, so there was never an
-/// ordering to match, only an input not to destroy.
+/// That invalidation stage is gone: expire then evict is the whole of the round's memory relief.
 #[test]
 fn eviction_opens_its_gate_when_the_cache_is_still_there() {
     const KEYS: usize = 1_000;
@@ -8549,7 +8353,6 @@ fn what_an_index_gc_round_costs() {
         let options = StorageManagerOptions {
             enable_prepare: false,
             enable_wal_reclaim: false,
-            enable_memory_reclaim: false,
             enable_expire: false,
             enable_block_gc: false,
             enable_block_compaction: false,
@@ -9968,13 +9771,11 @@ fn a_shard_whose_memory_is_index_not_cache_is_no_longer_reported_as_unloaded() {
         pressure.bucket_index_resident_bytes
     );
 
-    // `cache_memory_bytes` stays CACHE-ONLY on purpose. It gates `reclaim_memory`, which relieves
-    // memory by invalidating cached blocks and cannot touch the index; folding index bytes into it
-    // would make that stage fire on a debt it has no way to pay, every round, for ever.
+    // `cache_memory_bytes` stays CACHE-ONLY on purpose: it is the cache's own figure, and the
+    // index term belongs to the eviction gate.
     assert_ne!(
         pressure.cache_memory_bytes, pressure.eviction_memory_pressure_bytes,
-        "the cache gate and the eviction gate have become one number; reclaim_memory will now \
-         fire on index pressure it cannot relieve"
+        "the cache figure and the eviction gate have become one number"
     );
 }
 
@@ -11441,7 +11242,7 @@ fn purge_only_rounds_report_physical_work_with_both_index_modes() {
                 DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
             );
             let options = StorageManagerOptions {
-                enable_prepare: false, enable_wal_reclaim: false, enable_memory_reclaim: false,
+                enable_prepare: false, enable_wal_reclaim: false,
                 enable_expire: false, enable_evict: false, enable_block_compaction: false,
                 enable_block_gc: true, enable_index_gc: index_stage, enable_metrics_reap: false,
                 stale_block_slab_pressure: usize::MAX,

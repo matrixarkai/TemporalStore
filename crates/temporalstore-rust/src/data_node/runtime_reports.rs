@@ -65,7 +65,6 @@ impl DataNodeRuntime {
             storage_manager_last_shard_id: stats.storage_manager_last_shard_id,
             storage_manager_prepare_runs: stats.storage_manager_prepare_runs,
             storage_manager_reclaim_wal_runs: stats.storage_manager_reclaim_wal_runs,
-            storage_manager_reclaim_memory_runs: stats.storage_manager_reclaim_memory_runs,
             storage_manager_expire_runs: stats.storage_manager_expire_runs,
             storage_manager_reclaim_block_runs: stats.storage_manager_reclaim_block_runs,
             storage_manager_compact_runs: stats.storage_manager_compact_runs,

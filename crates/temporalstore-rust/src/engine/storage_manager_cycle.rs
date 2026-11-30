@@ -983,9 +983,7 @@ impl TemporalEngine {
                 "weighted_slot_object_eviction+memory_pressure_gate+bucket_index_resident+batch_limit"
                     .to_string(),
             // The index term belongs HERE and only here among the stages: evict is the one stage
-            // that can release it. `reclaim_memory` invalidates cached blocks and leaves the index
-            // exactly where it was, so reporting index bytes as its pressure would name a debt it
-            // has no way to pay.
+            // that can release it.
             pressure_score: pressure_signals
                 .memory_cache_pressure_score
                 .saturating_add(pressure_signals.disk_cache_bytes)

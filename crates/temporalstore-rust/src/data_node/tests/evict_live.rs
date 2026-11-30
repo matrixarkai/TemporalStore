@@ -1419,7 +1419,6 @@ fn the_periodic_loop_reaches_the_index_resident_bound() {
     let base = StorageManagerOptions {
         enable_evict: true,
         enable_wal_reclaim: false,
-        enable_memory_reclaim: false,
         enable_block_gc: false,
         enable_index_gc: false,
         index_resident_limit_bytes: 0,

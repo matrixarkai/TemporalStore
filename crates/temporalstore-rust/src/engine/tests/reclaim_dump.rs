@@ -155,7 +155,7 @@ fn dump_stage_ownership_case(periodic: bool) {
         if periodic {
             let report = runtime.run_storage_manager_once(RECLAIM_DUMP_SHARD,
                 crate::data_node::StorageManagerOptions {
-                    enable_prepare: false, enable_memory_reclaim: false,
+                    enable_prepare: false,
                     enable_wal_reclaim: dump, enable_block_gc: pages,
                     enable_expire: false, enable_evict: false,
                     enable_block_compaction: false, enable_index_gc: false,
@@ -1518,7 +1518,6 @@ fn fresh_string_dump_case(periodic: bool, cap: usize, dry_run: bool) {
                 min_undumped_wal_bytes: 0,
                 max_dump_buckets_per_round: cap,
                 enable_prepare: false,
-                enable_memory_reclaim: false,
                 enable_evict: false,
                 enable_expire: false,
                 enable_block_gc: false,

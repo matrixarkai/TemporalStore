@@ -50,7 +50,6 @@ fn wal_stage_only() -> StorageManagerOptions {
         min_undumped_wal_records: 1,
         min_undumped_wal_bytes: 1,
         enable_prepare: false,
-        enable_memory_reclaim: false,
         enable_expire: false,
         enable_block_gc: false,
         enable_block_compaction: false,

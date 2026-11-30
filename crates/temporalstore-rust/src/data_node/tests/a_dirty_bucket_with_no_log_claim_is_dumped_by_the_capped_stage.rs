@@ -75,7 +75,6 @@ fn a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage() {
     let wal_stage_only = StorageManagerOptions {
         max_dump_buckets_per_round: CAP,
         enable_prepare: false,
-        enable_memory_reclaim: false,
         enable_expire: false,
         enable_block_gc: false,
         enable_block_compaction: false,

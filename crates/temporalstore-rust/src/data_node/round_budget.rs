@@ -184,7 +184,6 @@ pub(crate) fn options_for_slot(
     options.enable_prepare = false;
     options.enable_expire = false;
     options.enable_wal_reclaim = false;
-    options.enable_memory_reclaim = false;
     options.enable_evict = false;
     options.index_resident_limit_bytes = 0;
     options.enable_block_gc = false;
@@ -199,7 +198,6 @@ pub(crate) fn options_for_slot(
     match slot {
         HeavySlot::WalReclaim => options.enable_wal_reclaim = base.enable_wal_reclaim,
         HeavySlot::Memory => {
-            options.enable_memory_reclaim = base.enable_memory_reclaim;
             options.enable_evict = base.enable_evict;
             options.index_resident_limit_bytes = base.index_resident_limit_bytes;
             // The metrics reap is not a slot's stage: the tick runs it on every tick, after the
@@ -357,7 +355,6 @@ mod tests {
                 options.enable_prepare,
                 options.enable_expire,
                 options.enable_wal_reclaim,
-                options.enable_memory_reclaim,
                 options.enable_evict,
                 options.enable_block_gc,
                 options.enable_index_gc,
@@ -366,8 +363,9 @@ mod tests {
             ];
             let count = on.iter().filter(|flag| **flag).count();
             let expected = match slot {
-                // Memory reclaim and eviction; the metrics reap runs on every tick, not in a slot.
-                HeavySlot::Memory => 1 + base.enable_evict as usize,
+                // Eviction only (the cache-budget stage shares its flag); the metrics reap runs on
+                // every tick, not in a slot.
+                HeavySlot::Memory => base.enable_evict as usize,
                 // A bounded stage: no legacy flag is on for it.
                 HeavySlot::Compaction => 0,
                 _ => 1,
@@ -460,7 +458,7 @@ mod tests {
         for (slot, report) in runtime.run_storage_manager_tick(1, &options, &mut state, period) {
             let allowed: &[&str] = match slot {
                 HeavySlot::WalReclaim => &["reclaim_wal"],
-                HeavySlot::Memory => &["reclaim_memory", "evict", "reap_metrics"],
+                HeavySlot::Memory => &["evict", "cache_budget", "reap_metrics"],
                 HeavySlot::PageGc => &["reclaim_page"],
                 HeavySlot::IndexGc => &["reclaim_index"],
                 HeavySlot::Compaction => &["compact_pages"],

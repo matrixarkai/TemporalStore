@@ -2411,7 +2411,6 @@ jobs:
             data_node::tests::part3::a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses \
             data_node::tests::part3::the_periodic_loop_actually_reclaims_the_index_log \
             data_node::tests::loop_report::the_loop_report_prices_every_stage_it_reaches \
-            data_node::tests::loop_report::a_warm_cache_survives_a_default_round_and_an_explicit_bound_still_drops_it \
             data_node::tests::loop_report::the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps \
             data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
@@ -3071,20 +3070,19 @@ jobs:
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-loop.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (expire, evict and cache-bound stage guards, hard gate)
+      - name: cargo test (expire and evict stage guards, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
           # A shard's round expires only that shard's keys, the expire and evict counts are each stage's
-          # own runs, the runtime counts what expiry removed, the cache-bound
-          # stage drops the cache and dumps nothing, a long run of due cold keys does not starve a hot
-          # one, and a shard that finishes recovery has its due keys removed by its own next round.
+          # own runs, the runtime counts what expiry removed, a long run of due cold keys does not
+          # starve a hot one, and a shard that finishes recovery has its due keys removed by its own
+          # next round.
           # Pinned by exact name: they ran only in the advisory suite above.
           for t in \
             data_node::tests::loop_report::a_shards_round_expires_only_that_shards_keys \
             data_node::tests::loop_report::the_expire_and_evict_counts_are_each_stages_own_runs \
             data_node::tests::loop_report::the_runtime_counts_the_keys_the_expire_stage_removed \
-            data_node::tests::loop_report::the_cache_bound_stage_drops_the_cache_and_dumps_nothing \
             engine::tests::expiry_scale::a_long_run_of_due_cold_keys_does_not_starve_a_due_hot_key \
             engine::maintenance_log::tests::dense_bucket_deletions_reuse_owner_names_across_logged_frames \
             engine::maintenance_log::tests::dense_bucket_deletions_by_handle_name_no_bucket \

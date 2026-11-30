@@ -40,7 +40,6 @@ fn options() -> StorageManagerOptions {
     StorageManagerOptions {
         min_undumped_wal_records: 1,
         max_dump_buckets_per_round: 4,
-        enable_memory_reclaim: false,
         enable_expire: false,
         enable_block_gc: false,
         enable_block_compaction: false,
