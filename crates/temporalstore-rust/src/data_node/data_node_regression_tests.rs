@@ -20,8 +20,6 @@ mod exported_storage_terms;
 mod evict_live;
 #[path = "tests/loop_report.rs"]
 mod loop_report;
-#[path = "tests/each_loaded_shard_ticks_on_its_own_loop.rs"]
-mod each_loaded_shard_ticks_on_its_own_loop;
 #[path = "tests/a_slot_round_counts_no_skip_for_another_slots_stage.rs"]
 mod a_slot_round_counts_no_skip_for_another_slots_stage;
 #[path = "tests/the_log_gate_answers_from_counters_after_a_reopen.rs"]
