@@ -310,6 +310,7 @@ pub(crate) const KIND_CODES: &[&str] = &[
     "control_counter",
     "control_change",
     "control_selection",
+    "control_uuid",
 ];
 
 fn kind_code(kind: &str) -> Option<u32> {

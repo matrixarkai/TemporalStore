@@ -166,6 +166,8 @@ mod a_sequence_query_decodes_each_row_where_it_sits;
 mod a_compaction_does_not_lose_a_dirty_objects_dump;
 #[path = "tests/a_counter_increment_writes_its_series_when_due.rs"]
 mod a_counter_increment_writes_its_series_when_due;
+#[path = "tests/a_control_state_series_is_written_at_the_dump.rs"]
+mod a_control_state_series_is_written_at_the_dump;
 #[path = "tests/a_family_key_shares_its_base_keys_bucket.rs"]
 mod a_family_key_shares_its_base_keys_bucket;
 #[path = "tests/a_manifest_is_fingerprinted_once_not_once_per_plan.rs"]

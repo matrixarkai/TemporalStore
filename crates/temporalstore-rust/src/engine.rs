@@ -10050,29 +10050,17 @@ thread_local! {
 /// cap of 10,000 points (`feature_max_size`) a release build spent 3.16 million instructions on one
 /// increment, against 61 thousand with the block due-only.
 ///
-/// The block is still written on the first increment of a key, which anchors the object in the
-/// bucket index, and on a deterministic share of the rest: one in `len / 16` (at least 16), chosen
-/// by a hash of the key, the timestamp and the result so a replay picks the same ones. The cost of an
-/// increment is then about sixteen entries' worth whatever the series holds, in expectation.
-/// All five counter arms stage that outcome (`record_counter_result`): each adds into one bucket of
-/// one series and states the total it left there. The one write that has no total to state, a
-/// repeated `uuid` on `ControlStateSetAndGetWithOptions`, still writes its block.
-fn control_state_block_is_due(key: &str, timestamp_ms: u64, resulting: i64, len: usize) -> bool {
+/// NO WRITE IS DUE. A control-state series -- counter, distinct and selection alike -- is written
+/// at the dump, as part of the image the dump captures, and never at write time. Every counter arm
+/// stages its result as an outcome (`record_counter_result`), a repeated `uuid` changes no point,
+/// and the first write of a `uuid` stages its dedup entry (`control_uuid`), so the log carries every
+/// change between two dumps. The test switch puts the old every-write block back, as a differential.
+fn control_state_block_is_due() -> bool {
     #[cfg(test)]
     if ALWAYS_WRITE_COUNTER_BLOCK.with(std::cell::Cell::get) {
         return true;
     }
-    let interval = (len as u64 / 16).max(16);
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in key
-        .bytes()
-        .chain(timestamp_ms.to_le_bytes())
-        .chain(resulting.to_le_bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (hash >> 24) % interval == 0
+    false
 }
 
 fn persist_control_state_block_after_increment(
@@ -10084,18 +10072,10 @@ fn persist_control_state_block_after_increment(
     start_routing_bucket: u32,
     end_routing_bucket: u32,
     async_storage: bool,
-    timestamp_ms: u64,
-    resulting: i64,
 ) -> bool {
     // The same bound, BEFORE the decision: a write that skips the block still trims the series.
     trim_control_state_series(shard, key, shard.control_state_max_size);
-    let len = shard.control_state().get(key).map_or(0, BTreeMap::len);
-    let anchored = shard
-        .bucket_index
-        .objects
-        .get(&storage_bucket_internals::StoredModelKind::ControlState)
-        .is_some_and(|table| table.contains_key(key));
-    if anchored && len > 0 && !control_state_block_is_due(key, timestamp_ms, resulting, len) {
+    if !control_state_block_is_due() {
         return true;
     }
     persist_control_state_block(

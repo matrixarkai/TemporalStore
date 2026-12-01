@@ -362,15 +362,14 @@ fn copy_dir_cut_log(from: &std::path::Path, to: &std::path::Path, cut: usize) {
 /// increment that wrote no series block, and after one that did.
 #[test]
 fn a_counter_log_cut_mid_record_recovers_a_prefix_of_its_increments() {
-    // Find, once, a step that wrote no block and one that did, past the first sixteen.
+    // No increment writes a block: the series is written at the dump (see
+    // `a_control_state_series_is_written_at_the_dump`), so the log carries every one of them.
     let probe = tempfile::tempdir().unwrap();
     let (_, wrote) = drive_and_drop(probe.path(), 120);
-    assert!(wrote[0], "the first increment of a key must write its block");
-    let quiet = (20..wrote.len()).find(|&step| !wrote[step]).expect("no increment skipped its block");
-    let due = (20..wrote.len()).find(|&step| wrote[step]).expect("no later increment wrote its block");
+    assert!(wrote.iter().all(|wrote| !wrote), "an increment wrote a series block");
     drop(probe);
 
-    for (label, step) in [("first increment", 0usize), ("increment without a block", quiet), ("increment with a block", due)] {
+    for (label, step) in [("first increment", 0usize), ("a later increment", 40usize), ("a much later increment", 100usize)] {
         let steps = step + 1;
         let dir = tempfile::tempdir().unwrap();
         let (states, _) = drive_and_drop(dir.path(), steps);
