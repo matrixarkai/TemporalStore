@@ -3499,6 +3499,22 @@ impl LocalIndexLogStore {
         log_len_bytes_locked(&mut inner, shard_id)
     }
 
+    /// COMMIT THE SHARD'S INDEX LOG: write every queued record and make the active piece durable,
+    /// reporting a failure rather than logging it. The batch path writes queued frames without a
+    /// sync, so a record written but not synced can still be lost with the machine. A purge takes
+    /// this before it destroys anything, so no queued re-point is lost behind a slab it unlinks.
+    pub(crate) fn commit_queued(&self, shard_id: ShardId) -> Result<(), IndexLogError> {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
+        let (active, _) = active_index_log(&inner.root, shard_id);
+        if active.exists() {
+            storage::open_append(&active)?.sync_data().map_err(IndexLogError::Io)?;
+            inner.active_durability(&active).sync_directory().map_err(IndexLogError::Io)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::log_len_bytes`] WITHOUT finishing the queue first: the bytes already written, not
     /// counting records still queued. For pressure gauges and metrics, which only need to know how
     /// long the log is roughly, and which must not do the writers' batch I/O under the stream lock

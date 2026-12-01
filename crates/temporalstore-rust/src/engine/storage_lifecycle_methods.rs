@@ -1975,6 +1975,21 @@ impl TemporalEngine {
                 return Err(Status::error("page_gc_quarantine_unavailable", error.to_string()));
             }
         }
+        // THE INDEX IS COMMITTED BEFORE THE PURGE DESTROYS ANYTHING. A move's re-point can still be
+        // queued, or written but not synced, when the slab it moved off is purged; lost with the
+        // machine after the unlink, the reloaded index would name a slab that is gone. Every loaded
+        // shard, since the purge is store-wide. A failed commit destroys nothing this round.
+        #[cfg(test)]
+        let skip_commit = std::env::var_os("TS_PLANT_PURGE_SKIPS_INDEX_COMMIT").is_some();
+        #[cfg(not(test))]
+        let skip_commit = false;
+        if !skip_commit {
+            for shard in self.loaded_shard_ids() {
+                self.index_log_store.commit_queued(shard).map_err(|error| {
+                    Status::error("index_commit_before_purge_failed", error.to_string())
+                })?;
+            }
+        }
         let min_age_ms = request
             .block_gc_delayed_destroy_grace_ms
             .max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS);
