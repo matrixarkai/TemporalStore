@@ -114,6 +114,28 @@ pub(super) const INDEX_LOG_SUFFIX: &str = "bin";
 /// empty log rather than an error -- and an empty index log is a silently emptier shard.
 pub(super) const LEGACY_INDEX_LOG_SUFFIX: &str = "jsonl";
 
+/// Where a shard's truncation mark is kept: beside its log, under a name no piece parser reads.
+pub(crate) fn truncation_mark_path(root: &Path, shard_id: ShardId) -> PathBuf {
+    root.join(format!("shard-{shard_id}.indexmark"))
+}
+
+/// The shard's truncation mark as last written, or 0 when none was.
+pub(super) fn read_truncation_mark(root: &Path, shard_id: ShardId) -> u64 {
+    fs::read_to_string(truncation_mark_path(root, shard_id))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Written by rename so a reader sees the old mark or the new one, never half of one. No barrier:
+/// a lost mark only means reading again records a dump already reflects.
+pub(super) fn write_truncation_mark(root: &Path, shard_id: ShardId, mark: u64) -> io::Result<()> {
+    let path = truncation_mark_path(root, shard_id);
+    let temp = path.with_extension("indexmark.tmp");
+    fs::write(&temp, mark.to_string())?;
+    fs::rename(&temp, &path)
+}
+
 pub(super) fn index_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
     // Counted here as well as in `active_index_log`, and BEFORE the branches, so the probe is
     // "how many times was the active piece resolved, by any route" rather than "by the new
