@@ -1429,6 +1429,35 @@ mod tests {
     }
 
     #[test]
+    fn a_collected_owned_slab_is_recorded_in_its_shards_meta_across_a_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let log = crate::index_log::LocalIndexLogStore::new(logs.path());
+        let sink = log.clone();
+        store.set_slab_meta_sink(move |shard, slabs| {
+            sink.set_slabs(shard, slabs).map(|_| ()).map_err(|error| format!("{error:?}"))
+        });
+        let old = store
+            .append_block_of_object_for_shard(7, b"retire", None, None, 0)
+            .unwrap()
+            .block_slab_id();
+        store.roll_slab_for_shard(7).unwrap();
+        let removal = store.gc_slabs_before_with_live_refs_delayed_destroy(u64::MAX, []).unwrap();
+        assert!(removal.delayed_destroy_block_slab_ids.contains(&old));
+        drop(store);
+        drop(log);
+
+        let reopened = crate::index_log::LocalIndexLogStore::new(logs.path());
+        let meta = reopened.latest_slab_catalog(7).unwrap().expect("shard 7 has a slab record");
+        assert!(
+            meta.slabs.iter().any(|slab| slab.block_slab_id == old
+                && slab.state == crate::index_log::SlabCatalogState::DelayedDestroy),
+            "the collection's state change is in the shard's meta: {meta:?}"
+        );
+    }
+
+    #[test]
     fn a_roll_whose_slab_record_fails_writes_no_new_slab() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());

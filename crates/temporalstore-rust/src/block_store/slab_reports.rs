@@ -16,6 +16,21 @@ fn slab_state_to_catalog_state(state: BlockStoreSlabState) -> crate::index_log::
     }
 }
 
+/// One owned slab as the durable entry a shard's index-log meta records.
+fn owned_slab_entry(slab: &BlockStoreSlabDescriptor) -> crate::index_log::SlabCatalogEntry {
+    crate::index_log::SlabCatalogEntry {
+        block_slab_id: slab.block_slab_id,
+        state: slab_state_to_catalog_state(slab.state),
+        physical_bytes: slab.physical_bytes,
+        logical_bytes: slab.logical_bytes,
+        created_unix_ms: slab.created_unix_ms,
+        updated_unix_ms: slab.updated_unix_ms,
+        first_block_id: slab.first_block_id,
+        last_block_id: slab.last_block_id,
+        version: 0,
+    }
+}
+
 fn catalog_state_to_slab_state(state: crate::index_log::SlabCatalogState) -> BlockStoreSlabState {
     match state {
         crate::index_log::SlabCatalogState::Active => BlockStoreSlabState::Active,
@@ -113,18 +128,39 @@ impl BlockStore {
             .slabs
             .values()
             .filter(|slab| slab.owner_shard_id == Some(shard_id))
-            .map(|slab| crate::index_log::SlabCatalogEntry {
-                block_slab_id: slab.block_slab_id,
-                state: slab_state_to_catalog_state(slab.state),
-                physical_bytes: slab.physical_bytes,
-                logical_bytes: slab.logical_bytes,
-                created_unix_ms: slab.created_unix_ms,
-                updated_unix_ms: slab.updated_unix_ms,
-                first_block_id: slab.first_block_id,
-                last_block_id: slab.last_block_id,
-                version: 0,
-            })
+            .map(|slab| owned_slab_entry(&slab))
             .collect()
+    }
+
+    /// Records, for every shard whose owned slabs differ from what was last recorded for it, the
+    /// shard's slab list as `snapshot` holds it. A shard whose last slab is gone records an empty
+    /// list. Called with the publisher lock held and no block store lock.
+    pub(super) fn record_changed_shards(
+        &self,
+        publisher: &mut catalog_publication::ManifestPublisher,
+        snapshot: &std::collections::BTreeMap<u64, BlockStoreSlabDescriptor>,
+    ) -> Result<(), BlockStoreError> {
+        if !self.slab_meta_sink.is_set() {
+            return Ok(());
+        }
+        let mut owned: std::collections::BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>> =
+            std::collections::BTreeMap::new();
+        for slab in snapshot.values() {
+            if let Some(shard) = slab.owner_shard_id {
+                owned.entry(shard).or_default().push(owned_slab_entry(slab));
+            }
+        }
+        for shard in publisher.recorded_shards() {
+            owned.entry(shard).or_default();
+        }
+        for (shard, slabs) in owned {
+            if publisher.recorded_for(shard) == Some(&slabs) {
+                continue;
+            }
+            self.slab_meta_sink.record(shard, slabs.clone())?;
+            publisher.note_recorded(shard, slabs);
+        }
+        Ok(())
     }
 
     /// Records each shard's slab list through `recorder` whenever one of its slabs changes. A
@@ -138,7 +174,16 @@ impl BlockStore {
     }
 
     pub(super) fn record_shard_slabs(&self, shard_id: u64) -> Result<(), BlockStoreError> {
-        self.slab_meta_sink.record(shard_id, self.shard_slab_catalog(shard_id))
+        // Serialized with the publication records, so a record taken from an older snapshot
+        // never lands after this one.
+        let owner = self.manifest_publisher.clone();
+        let mut publisher = owner.lock().expect("slab manifest publisher poisoned");
+        let slabs = self.shard_slab_catalog(shard_id);
+        self.slab_meta_sink.record(shard_id, slabs.clone())?;
+        if self.slab_meta_sink.is_set() {
+            publisher.note_recorded(shard_id, slabs);
+        }
+        Ok(())
     }
 
     /// MANIFEST-CONFORMANCE FOLD recovery: seed the slab catalog from a folded `SlabCatalogEntry` snapshot

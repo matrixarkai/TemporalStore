@@ -8,6 +8,23 @@ use std::sync::MutexGuard;
 #[derive(Debug, Default)]
 pub(super) struct ManifestPublisher {
     durable_generation: u64,
+    /// Each shard's owned slab list as last recorded in its index-log meta. Changed only under the
+    /// publisher lock, so records reach the meta in the order their snapshots were taken.
+    recorded: std::collections::BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>>,
+}
+
+impl ManifestPublisher {
+    pub(super) fn recorded_shards(&self) -> Vec<u64> {
+        self.recorded.keys().copied().collect()
+    }
+
+    pub(super) fn recorded_for(&self, shard: u64) -> Option<&Vec<crate::index_log::SlabCatalogEntry>> {
+        self.recorded.get(&shard)
+    }
+
+    pub(super) fn note_recorded(&mut self, shard: u64, slabs: Vec<crate::index_log::SlabCatalogEntry>) {
+        self.recorded.insert(shard, slabs);
+    }
 }
 
 pub(super) struct CatalogGuard<'a> {
@@ -63,6 +80,9 @@ impl<'a> CatalogGuard<'a> {
         publication_hook("captured");
         let mut stats = BlockStoreStats::default();
         let result = slab_manifest::persist_slab_manifest_with_identity(&root, &snapshot, &namespace, &mut stats);
+        // Every change to a shard's owned slabs reaches that shard's index-log meta, with no
+        // block store lock held.
+        let recorded = result.as_ref().ok().map(|_| self.store.record_changed_shards(&mut publisher, &snapshot));
         self.resume();
         if result.is_ok() {
             publisher.durable_generation = generation;
@@ -70,7 +90,8 @@ impl<'a> CatalogGuard<'a> {
             self.stats.slab_manifest_writes = self.stats.slab_manifest_writes
                 .saturating_add(stats.slab_manifest_writes);
         }
-        result
+        result?;
+        recorded.unwrap_or(Ok(()))
     }
 }
 
