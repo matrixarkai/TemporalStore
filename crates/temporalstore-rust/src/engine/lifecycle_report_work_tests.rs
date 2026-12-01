@@ -350,12 +350,12 @@ fn operational_dump_keeps_follower_and_snapshot_index_gc_fences() {
     }
 }
 
-/// The removable share the collection is triggered on is a share of the log's BYTES. The fixture
-/// leaves a dumped prefix below the floor and a tail of writes above it, whose records differ in
-/// size, so a share counted in records and one weighed in bytes come apart; the report must carry
-/// the byte share, exactly, and decide the trigger from it.
+/// The live share the collection is triggered on is the shard's LIVE ITEMS at the average size an
+/// item has taken in the log -- not the share of the log's bytes below the retain floor. The
+/// fixture leaves a dumped prefix below the floor and a tail of large writes above it, so the two
+/// measures come apart; the report must carry the live-item share, exactly, and decide from it.
 #[test]
-fn the_index_gate_weighs_the_removable_share_in_bytes() {
+fn the_index_gate_weighs_live_items_not_the_bytes_below_the_floor() {
     crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
     struct FullRecordReset;
     impl Drop for FullRecordReset {
@@ -394,24 +394,61 @@ fn the_index_gate_weighs_the_removable_share_in_bytes() {
             ..Default::default()
         };
         let gc = engine.storage_index_gc_report(&plan, &wal_plan, Some(&operational), &cycle);
-        let live_bytes = gc.bytes_before - gc.removable_bytes_before;
-        let live_records = gc.records_before - gc.removable_records_before_budget;
-        let by_bytes = live_bytes * 10_000 / gc.bytes_before.max(1);
-        let by_records = live_records as u64 * 10_000 / gc.records_before.max(1) as u64;
-        // CONTROL: the two weighings differ on this fixture, so the equality below can only be
-        // met by the byte share.
-        assert!(
-            gc.removable_bytes_before > 0 && gc.removable_bytes_before < gc.bytes_before,
-            "the fixture must leave part of the log removable: {gc:?}"
+        let live_items = engine
+            .shards
+            .with_state(1, |shard| shard.map(|shard| shard.index_live_item_count()).unwrap_or(0));
+        let expected = crate::index_log::live_share(
+            engine.index_log_store.appended_item_totals(1),
+            live_items,
+            gc.bytes_before,
+            trigger,
+            0,
         );
-        assert_ne!(by_bytes, by_records, "the fixture's record and byte shares coincide: {gc:?}");
-        assert_eq!(gc.usage_ratio_basis_points, by_bytes, "the share is not weighed in bytes: {gc:?}");
+        let by_bytes_below_floor =
+            crate::engine::live_share_basis_points(gc.removable_bytes_before, gc.bytes_before);
+        // CONTROLS: the measure is live (items were appended and some are live), and the old
+        // measure gives a different number here, so the equality below can only be met by the
+        // live-item share.
+        assert!(live_items > 0, "the fixture must leave live items");
+        assert!(engine.index_log_store.appended_item_totals(1).items > 0, "no item-carrying record was counted");
+        assert_ne!(
+            expected.live_basis_points, by_bytes_below_floor,
+            "the fixture's two measures coincide: {gc:?}"
+        );
+        assert_eq!(gc.usage_ratio_basis_points, expected.live_basis_points, "the share is not the live-item share: {gc:?}");
         assert_eq!(
-            gc.usage_ratio_triggered,
-            live_bytes * 10_000 <= trigger * gc.bytes_before,
-            "the trigger at {trigger} bp was not decided from the byte share: {gc:?}"
+            gc.usage_ratio_triggered, expected.share_triggered,
+            "the trigger at {trigger} bp was not decided from the live-item share: {gc:?}"
         );
     }
+}
+
+/// WHAT ONE LIVE-ITEM COUNT COSTS at 100,000 keys: the pass over the shard's buckets the
+/// collection's trigger makes past its cheap exits. A printer, run by name; it asserts only that
+/// the count saw the keys, so the figure it prints is a count of something.
+#[test]
+#[ignore = "prints the cost of one live-item count at 100,000 keys; run by name"]
+fn what_one_live_item_count_costs_at_one_hundred_thousand_keys() {
+    const KEYS: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for i in 0..KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("live-{i:06}"), value: vec![b'v'; 64] },
+        });
+        assert!(response.status.ok);
+    }
+    let count = || engine.shards.with_state(1, |shard| shard.map(|shard| shard.index_live_item_count()).unwrap_or(0));
+    let mut items = count();
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..20 {
+        let started = std::time::Instant::now();
+        items = count();
+        best = best.min(started.elapsed());
+    }
+    println!("LIVE_ITEM_COUNT keys={KEYS} items={items} best_us={}", best.as_micros());
+    assert!(items > 0, "the count saw no item at {KEYS} keys: the trigger would read every log as garbage");
 }
 
 /// A collection unlinks only index-log pieces wholly below the retain floor, and everything below
@@ -447,7 +484,8 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
                 });
                 assert!(response.status.ok);
             }
-            engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+            // A dump that COMPLETES and clears what it captured, so the retain floor is known.
+            engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
             round += 1;
         }
         let before = read_all(&engine);
@@ -553,12 +591,21 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
         crate::engine::reset_live_block_scan_entries();
         crate::snapshot_probe::reset();
         let wal_builds_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
+        // Every key here is written once, so the log is wholly live and the live-item trigger
+        // rightly skips it. Admit it at 10,000 to reach the work past the gate.
         let past = crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
-            engine.apply_periodic_index_gc(request, None, 4)
+            crate::engine::with_periodic_index_gc_trigger_for_test(10_000, || {
+                engine.apply_periodic_index_gc(request, None, 4)
+            })
         });
         let past_visits = crate::engine::live_block_scan_entries();
         let past_wal_builds = crate::engine::calling_thread_wal_reclaim_plan_builds() - wal_builds_before;
-        let past_floor = past.retain_from_index_log_sequence.expect("past the gate the floor is computed");
+        // An undumped store has dirty buckets whose claims are not all known, so past the gate the
+        // floor may honestly read as not known; a dumped one must compute it.
+        let Some(past_floor) = past.retain_from_index_log_sequence else {
+            assert!(!dumped, "past the gate a dumped store computes the floor: {past:?}");
+            continue;
+        };
         assert!(past_floor <= wal.retain_from_index_log_sequence,
             "the floor {past_floor} is above the whole plan's {}: {past:?}", wal.retain_from_index_log_sequence);
         if claims_known {

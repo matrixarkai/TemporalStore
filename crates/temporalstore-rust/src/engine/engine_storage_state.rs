@@ -13620,6 +13620,22 @@ impl ShardState {
         self.dirty_objects.contains(object_key)
     }
 
+    /// The index items the shard holds: every block its resident buckets index. What the
+    /// index-log collection's trigger weighs against the log's length.
+    ///
+    /// One pass over the buckets -- no total is maintained yet, so the collection asks for this
+    /// only past its cheap exits (a log under the byte threshold, an unknown floor). A RELEASED
+    /// bucket's blocks are not in memory and are not counted, which reads the log as less live
+    /// than it is: the round may come sooner than it needs to, never remove more, because what it
+    /// removes is still bounded by the retain floor.
+    pub(crate) fn index_live_item_count(&self) -> u64 {
+        self.bucket_index
+            .bucket_map
+            .iter()
+            .map(|(_, bucket)| bucket.block_index.len() as u64)
+            .sum()
+    }
+
     /// Every block of a resident bucket with its dirtiness, for tests.
     #[cfg(test)]
     pub(crate) fn block_dirtiness_in(&self, routing_bucket: u32) -> Vec<(u64, BlockDirtiness)> {

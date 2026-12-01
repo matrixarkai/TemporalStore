@@ -119,7 +119,11 @@ pub(crate) use storage_lifecycle_methods::{
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_bytes_threshold_for_test;
 #[cfg(test)]
+pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_trigger_for_test;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{live_share_at_most, live_share_basis_points};
+#[cfg(test)]
+pub(crate) use storage_lifecycle_methods::PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::PlantExclusiveClaimCount;
 pub use storage_lifecycle_methods::{
