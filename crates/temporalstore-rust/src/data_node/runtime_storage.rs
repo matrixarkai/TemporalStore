@@ -5500,6 +5500,54 @@ mod wal_dump_stage_tests {
         assert_eq!(differ, 0, "the planted run changed {differ} read(s)");
     }
 
+    /// A quiet store: old strings in the log, everything dumped, no writes, then `ticks` rounds of
+    /// the log-dump slot at the shipped options. Returns (log-resident strings before the ticks,
+    /// dumps the ticks started).
+    fn quiet_store_ticks(plant: bool, ticks: usize) -> (usize, u64) {
+        let _value_once = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(root.path());
+        for item in 0..2_000 {
+            write(&engine, item);
+        }
+        WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(plant));
+        // One dump through the byte gate opened, so the ticks start from a clean dirty set.
+        let forced = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            ..Default::default()
+        };
+        let first = runtime.run_wal_reclaim_slot_for_test(SHARD, &forced);
+        assert!(first.status.ok && first.wal_reclaim_round.dumped, "{first:?}");
+        let resident = engine.wal_resident_block_count(SHARD);
+        let options = StorageManagerOptions::default();
+        let before = dumps();
+        for _ in 0..ticks {
+            let report = runtime.run_wal_reclaim_slot_for_test(SHARD, &options);
+            assert!(report.status.ok, "{report:?}");
+        }
+        WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(false));
+        (resident, dumps() - before)
+    }
+
+    /// A QUIET STORE DOES NOT DUMP. With old strings still in the log and no write, the shipped
+    /// gate has nothing to answer: eight rounds start no dump. The shape this replaced moved
+    /// strings inside every dump, the move left buckets dirty with no log claim, and that opened
+    /// the next round's dump, so the stage dumped back to back with no writes at all.
+    /// PLANT: `WAL_STAGE_MOVES_STRINGS_FOR_PLANT`; `a_quiet_store_planted_to_move_strings_keeps_dumping`.
+    #[test]
+    fn a_quiet_store_with_old_strings_in_the_log_does_not_dump() {
+        let (resident, dumps) = quiet_store_ticks(false, 8);
+        // NON-VACUITY: the old strings are there for a move to find.
+        assert!(resident > 0, "CONTROL: no string was log-resident after the first dump");
+        assert_eq!(dumps, 0, "a quiet store started {dumps} dump(s) in 8 rounds");
+    }
+
+    #[test]
+    fn a_quiet_store_planted_to_move_strings_keeps_dumping() {
+        let (_, dumps) = quiet_store_ticks(true, 8);
+        assert!(dumps >= 2, "PLANT: the move inside the dump started only {dumps} dump(s) in 8 rounds");
+    }
+
     /// PLANT: asking the round's snapshot before the gate is the shape the stage replaced, and the
     /// first test's assertion must see it.
     #[test]
