@@ -318,6 +318,16 @@ thread_local! {
     pub(super) static FINISH_WITHOUT_IMAGE: std::cell::Cell<bool> = const {
         std::cell::Cell::new(true)
     };
+    /// PLANT: a merge waits on other objects' log registrations again, so it takes the image
+    /// finish whenever any exist. The test that a merge ends on its records must go red with it.
+    pub(super) static MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+    /// PLANT: a merge's relocation records are counted written but never appended. A reopen then
+    /// finds the object on its old blocks, which the merge test must report.
+    pub(super) static MERGE_RECORDS_NOT_APPENDED_FOR_PLANT: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
 }
 
 /// What one guarded step of a pass hands back: its result, or a finished pass whose image is to be
@@ -1768,10 +1778,23 @@ impl TemporalEngine {
     /// Whether this pass's finish can write its image outside the shard guard: no log-resident
     /// block registration to retire, because retiring one needs the served state under the guard
     /// after the image is durable (`publish_compacted_container_index`).
+    ///
+    /// A MERGE IS NOT HELD BACK BY OTHER OBJECTS' REGISTRATIONS. The image finish chooses which
+    /// registrations to retire by walking every live block, so a drain with any registration in the
+    /// shard takes it. A merge moves only blocks the size-tiered hint picked, and the hint never
+    /// picks an object with a block still held by the log, so a merge has no registration of its own
+    /// to retire (the two lists above stay empty). Registrations other objects hold are retired by
+    /// the next image finish that walks them. Without this, every merge after a burst of writes paid
+    /// a whole-shard image for a few blocks of one object.
     fn finish_can_publish_off_guard(&self, shard_id: ShardId, pass: &SlicedPass) -> bool {
+        #[cfg(test)]
+        let merge_waits = MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let merge_waits = false;
         pass.retired_container_wal_blocks.is_empty()
             && pass.relocated_wal_blocks.is_empty()
-            && !crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id)
+            && ((pass.merge_blocks.is_some() && !merge_waits)
+                || !crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id))
     }
 
     /// The guarded half of an off-guard finish: complete the index, refresh the flags, and capture
@@ -2354,6 +2377,11 @@ impl TemporalEngine {
         #[cfg(test)]
         if !sync_block_store && FAIL_FINAL_RELOCATION_APPEND.with(|fail| fail.replace(false)) {
             pass.records_failed += blocks;
+            return;
+        }
+        #[cfg(test)]
+        if pass.merge_blocks.is_some() && MERGE_RECORDS_NOT_APPENDED_FOR_PLANT.with(std::cell::Cell::get) {
+            pass.records_written += blocks;
             return;
         }
         match self.index_log_store.append_relocation(shard_id, from, to, elements) {
