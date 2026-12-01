@@ -1135,6 +1135,10 @@ impl TemporalEngine {
     ) -> LoadShardResponse {
         let slot = self.pass_slot(request.shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
+        // NO TRIM UNTIL THE FLOOR IS COMPUTED. The load re-registers log-resident values as it
+        // replays, and until a refresh computes the floor from them a trim would read "no floor"
+        // as unconstrained. Every trim path refreshes first, which makes the floor known again.
+        self.wal_store.mark_block_retention_floor_unknown(request.shard_id);
         self.load_shard_with_shared_tail_reserved(request, replay_tail)
     }
 

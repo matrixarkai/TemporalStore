@@ -1348,6 +1348,35 @@ impl Drop for WriteAheadLogReadLease {
     }
 }
 
+/// The floor a trim may use: 0 (remove nothing) while the shard's floor is unknown, otherwise the
+/// registered floor and the read leases. A bare log no engine loaded is never unknown.
+fn trim_floor(
+    inner: &WriteAheadLogInner,
+    readers: Option<&GroupCommitCoordinator>,
+    shard: ShardId,
+) -> Option<u64> {
+    if block_retention_floor_is_unknown(inner, shard) {
+        return Some(0);
+    }
+    retained_block_floor(inner, readers, shard)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: an absent floor reads as unconstrained again, the shape this replaced. Per thread, so
+    /// a plant test never loosens a trim running beside it.
+    pub(crate) static ABSENT_FLOOR_IS_UNCONSTRAINED_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn block_retention_floor_is_unknown(inner: &WriteAheadLogInner, shard: ShardId) -> bool {
+    #[cfg(test)]
+    if ABSENT_FLOOR_IS_UNCONSTRAINED_FOR_PLANT.with(std::cell::Cell::get) {
+        return false;
+    }
+    inner.block_retention_floor_unknown.contains(&shard)
+}
+
 fn retained_block_floor(
     inner: &WriteAheadLogInner,
     readers: Option<&GroupCommitCoordinator>,
@@ -1564,6 +1593,7 @@ impl ShardWriter {
                 verified_len_by_shard: HashMap::new(),
                 gc_epoch_by_shard: HashMap::new(),
                 block_retention_floor_by_shard: HashMap::new(),
+                block_retention_floor_unknown: HashSet::new(),
                 manifest_floor_revision: 0,
                 base_by_shard: HashMap::new(),
                 prealloc_physical_by_shard: HashMap::new(),
@@ -1717,6 +1747,12 @@ struct WriteAheadLogInner {
     // GC clamps its retain floor to this. Absent = no shard has WAL-resident blocks, and GC is
     // unconstrained, which is the behaviour when nothing registers a floor.
     block_retention_floor_by_shard: HashMap<ShardId, u64>,
+    /// Shards whose block-retention floor has not been computed since an engine loaded them. A
+    /// missing entry in `block_retention_floor_by_shard` used to mean both "nothing is registered"
+    /// and "nobody has looked", and the second read as unconstrained: a trim then freed records
+    /// that live registrations still point at. While a shard is here its floor reads as 0, so no
+    /// trim removes anything; setting or clearing the floor (an explicit "known") takes it out.
+    block_retention_floor_unknown: HashSet<ShardId>,
     /// Invalidates floor refreshes captured before a candidate manifest was adopted.
     manifest_floor_revision: u64,
     // Cached (reclaim base, header length) per shard so turning a record's physical offset into
@@ -3961,6 +3997,15 @@ impl LocalWriteAheadLogStore {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner_raw();
         inner.block_retention_floor_by_shard.insert(shard_id, sequence);
+        inner.block_retention_floor_unknown.remove(&shard_id);
+    }
+
+    /// The shard's floor is not known yet: until it is set or cleared, no trim removes a record.
+    /// An engine calls this when it loads a shard, before anything can trim its log.
+    pub(crate) fn mark_block_retention_floor_unknown(&self, shard_id: ShardId) {
+        let writer = self.shard_writer(shard_id);
+        let mut inner = writer.lock_inner_raw();
+        inner.block_retention_floor_unknown.insert(shard_id);
     }
 
     /// The shard's block-retention floor, if one is registered.
@@ -4041,6 +4086,8 @@ impl LocalWriteAheadLogStore {
                 inner.block_retention_floor_by_shard.remove(&shard_id);
             }
         }
+        // Computed, so known: an absent entry now means nothing is registered.
+        inner.block_retention_floor_unknown.remove(&shard_id);
         Ok(())
     }
 
@@ -4065,6 +4112,8 @@ impl LocalWriteAheadLogStore {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner_raw();
         inner.block_retention_floor_by_shard.remove(&shard_id);
+        // An explicit "nothing is registered": known.
+        inner.block_retention_floor_unknown.remove(&shard_id);
     }
 
     /// Bytes reclaimed from the head of this shard's log so far.
@@ -4468,7 +4517,7 @@ impl LocalWriteAheadLogStore {
             shard_writer_phase("reclaim_plan", shard_id);
             WalAppendLock::acquire(&mut inner, shard_id)?;
             flush_pending_locked(&mut inner, shard_id)?;
-            let floor = retained_block_floor(&inner, Some(&coordinator), shard_id);
+            let floor = trim_floor(&inner, Some(&coordinator), shard_id);
             match plan_gc_locked(&mut inner, shard_id, retain_from_sequence, self.flat_append(), floor, &mut tally)? {
                 Some(planned) => planned,
                 None => {
@@ -4599,7 +4648,7 @@ impl LocalWriteAheadLogStore {
         flush_pending_locked(&mut inner, shard_id)?;
         inner.point_readers.clear_shard(shard_id);
         let epoch_now = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0);
-        let floor_now = retained_block_floor(&inner, Some(&coordinator), shard_id)
+        let floor_now = trim_floor(&inner, Some(&coordinator), shard_id)
             .unwrap_or(u64::MAX);
         let record_end_now = active_record_end(&mut inner, shard_id);
         // Refused, not repaired: a roll renamed the piece this pass copied from, or a reader
@@ -5138,6 +5187,12 @@ impl LocalWriteAheadLogStore {
             .into_iter()
             .filter_map(|piece| piece.starts_at.map(|base| (base, piece.path)))
             .collect::<BTreeMap<u64, PathBuf>>();
+        // WHILE THE FLOOR IS UNKNOWN THE REGISTRATIONS MAY NOT BE EITHER: drop nothing.
+        if let Some(writer) = self.existing_shard_writer(shard_id) {
+            if block_retention_floor_is_unknown(&writer.lock_inner_raw(), shard_id) {
+                return Ok((0, 0));
+            }
+        }
         let limit = wal_reclaim_max_segments_per_pass();
         let mut dropped = 0usize;
         let mut freed = 0u64;

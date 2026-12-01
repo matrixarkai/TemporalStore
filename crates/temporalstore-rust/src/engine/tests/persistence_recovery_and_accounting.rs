@@ -11536,6 +11536,8 @@ fn reclaim_leaves_every_surviving_record_readable_and_the_shard_rebuildable() {
             .expect("flush")
             .last_sequence;
         let anchor = crate::wal::DurableIndexAnchor::proven_durable_through(1, flushed_through);
+        // A trim with no floor on purpose: a loaded shard's floor starts unknown, so say so.
+        engine.write_ahead_log_store().clear_block_retention_floor(1);
         let report = engine
             .write_ahead_log_store()
             .gc_before_sequence(1, flushed_through, &anchor)
@@ -20371,6 +20373,8 @@ fn restore_round_trip_counts(
         // replays nothing cannot pass by re-running the prefix.
         let anchor =
             crate::wal::DurableIndexAnchor::proven_durable_through(SHARD, manifest.wal_sequence);
+        // A trim with no floor on purpose: a loaded shard's floor starts unknown, so say so.
+        engine.wal_store().clear_block_retention_floor(SHARD);
         engine
             .wal_store()
             .gc_before_sequence(SHARD, manifest.wal_sequence.saturating_add(1), &anchor)
@@ -20610,6 +20614,8 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
     // durable. This is what makes the wrong manifest UNRECOVERABLE rather than merely slower: a
     // replay restarted below this point has no records to read.
     let anchor = crate::wal::DurableIndexAnchor::proven_durable_through(SHARD, anchored.wal_sequence);
+    // A trim with no floor on purpose: a loaded shard's floor starts unknown, so say so.
+    engine.wal_store().clear_block_retention_floor(SHARD);
     engine
         .wal_store()
         .gc_before_sequence(SHARD, anchored.wal_sequence.saturating_add(1), &anchor)
