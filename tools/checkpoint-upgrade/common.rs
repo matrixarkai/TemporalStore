@@ -159,8 +159,7 @@ fn checkpoint(engine: &TemporalEngine, root: &Path, version: u32, expected: &Led
     engine.flush_shard_index(SHARD);
     let bytes = fs::read(root.join("index/shard-1.index.json"))?;
     header(&bytes, version)?;
-    let manifest = engine.create_bucket_dump_manifest(SHARD, Vec::<u32>::new())
-        .map_err(|status| format!("dump failed: {status:?}"))?;
+    let manifest = publish_fixture_checkpoint(engine)?;
     engine.validate_bucket_dump_manifest(&manifest).map_err(|status| format!("manifest invalid: {status:?}"))?;
     header(&manifest.index_bytes, version)?;
     check(manifest.wal_sequence > 0, "checkpoint has no positive cut")?;
