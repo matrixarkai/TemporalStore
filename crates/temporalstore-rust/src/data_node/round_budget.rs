@@ -172,6 +172,17 @@ impl HeavySlot {
             .position(|slot| *slot == self)
             .expect("every slot is in ALL")
     }
+
+    /// The stage this slot runs, under the name the per-stage timing table keys it by.
+    pub(crate) fn stage_name(self) -> &'static str {
+        match self {
+            HeavySlot::WalReclaim => "reclaim_wal",
+            HeavySlot::Memory => "evict",
+            HeavySlot::PageGc => "reclaim_page",
+            HeavySlot::IndexGc => "reclaim_index",
+            HeavySlot::Compaction => "compact_pages",
+        }
+    }
 }
 
 /// `base` with everything switched off except the stages of `slot`, and each of those only if

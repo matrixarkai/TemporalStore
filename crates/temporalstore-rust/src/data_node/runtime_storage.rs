@@ -2602,6 +2602,7 @@ fn record_pressure_phases(
                 stats.storage_manager_slab_tally_publish_us_max.max(took_us);
         }
         let mut ran = Vec::new();
+        let mut idle: Vec<(&'static str, u64)> = Vec::new();
         // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
         // memory, slabs, index, compaction. A slot runs when its period is due, when its last step
         // said `More`, or when an O(1) counter says it has work now; a slot with no work costs
@@ -2658,6 +2659,14 @@ fn record_pressure_phases(
                 SlotGate::Period => state.is_due(slot, now),
             };
             if !run {
+                // AN IDLE STAGE IS STILL A ROUND OF ITS SERIES. Asking the gate is the time the
+                // stage spent this tick, as a stage invoked on every tick spends it checking its
+                // own threshold and returning; without this a quiet shard exported no row at all,
+                // and a scrape could not tell an idle stage from one that never ran. Only a stage
+                // that is switched on counts. The run counters still count only work.
+                if stage_enabled(options, slot.stage_name()) == Some(true) {
+                    idle.push((slot.stage_name(), now.elapsed().as_micros() as u64));
+                }
                 continue;
             }
             let index_log_before = (slot == HeavySlot::IndexGc)
@@ -2690,6 +2699,15 @@ fn record_pressure_phases(
                 }
             }
             ran.push((slot, report));
+        }
+        if !idle.is_empty() {
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            for (stage, us) in idle {
+                let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
+                timing.rounds_executed += 1;
+                timing.total_us = timing.total_us.saturating_add(us);
+                timing.max_us = timing.max_us.max(us);
+            }
         }
         // THE METRICS REAP RUNS ON EVERY TICK AND LAST, after every heavy slot: it reads only
         // counters and one bounded slice of buckets, so it needs no slot of its own. Its report
