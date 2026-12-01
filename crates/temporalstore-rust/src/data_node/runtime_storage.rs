@@ -374,7 +374,7 @@ impl DataNodeRuntime {
             }
         }
         let after_dump_started = std::time::Instant::now();
-        if response.report.dump_manifest.is_some() {
+        if let Some(manifest) = response.report.dump_manifest.as_ref() {
             let mut stats = self
                 .inner
                 .stats
