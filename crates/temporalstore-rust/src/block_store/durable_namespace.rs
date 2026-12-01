@@ -809,6 +809,39 @@ fn migrate_anchor(root: &Path, id: u64, path: &Path) -> Result<String, BlockStor
     Ok(token)
 }
 
+/// Older owned writers stored the slab at the root while recording its owner in a reservation.
+/// Publish the shard-directory name before dropping the root name so an interrupted move can resume.
+fn migrate_legacy_owned_slab_paths(root: &Path) -> Result<(), BlockStoreError> {
+    for id in owned_writer::owned_format_ids(root)? {
+        let old_path = slab_path_of(root, None, id);
+        let metadata = match crate::served_storage::symlink_metadata(&old_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() {
+            return Err(invalid("legacy owned slab is not a regular file"));
+        }
+        let owner = owned_writer::stored_slab_owner(root, id)?
+            .ok_or_else(|| invalid("legacy owned slab reservation disappeared"))?;
+        owned_writer::validate_legacy_slab_owner(&old_path, id, owner)?;
+        let new_path = slab_path_of(root, Some(owner), id);
+        let shard_dir = new_path.parent().expect("owned slab has a shard directory");
+        crate::served_storage::create_dir_all(shard_dir)?;
+        if !crate::served_storage::try_exists(&new_path)? {
+            hard_link(&old_path, &new_path)?;
+        }
+        if !same_file(&old_path, &new_path)? {
+            return Err(invalid("legacy owned slab conflicts with the shard-directory file"));
+        }
+        sync_dir(shard_dir)?;
+        sync_dir(root)?;
+        crate::served_storage::remove(&old_path)?;
+        sync_dir(root)?;
+    }
+    Ok(())
+}
+
 fn migrate(
     root: &Path,
     slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
@@ -1115,6 +1148,9 @@ pub(super) fn open(
     )
     .into());
     let enabled = marker_enabled(root, tally)?;
+    if !enabled {
+        migrate_legacy_owned_slab_paths(root)?;
+    }
     let raw = match read_block_store_file(&slab_manifest_path(root), tally) {
         Ok(bytes) => Some(bytes.into_bytes_charged_to_the_process_only()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

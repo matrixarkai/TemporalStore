@@ -384,6 +384,17 @@ fn invalid_cursor() -> Error {
     Error::new(ErrorKind::InvalidData, "invalid slab writer cursor")
 }
 
+pub(super) fn validate_legacy_slab_owner(
+    path: &Path,
+    id: u64,
+    owner: u64,
+) -> Result<(), BlockStoreError> {
+    match read_header_name(path, id) {
+        HeaderName::Owner(named) if named == owner => Ok(()),
+        _ => Err(invalid_cursor().into()),
+    }
+}
+
 fn sync_writer_directory(root: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     durable_namespace::note_owned_directory_barrier();

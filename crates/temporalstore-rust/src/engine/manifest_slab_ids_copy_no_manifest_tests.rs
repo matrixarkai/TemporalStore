@@ -31,7 +31,12 @@ fn engine_with_two_dumps(root: &std::path::Path) -> TemporalEngine {
             });
             assert!(response.status.ok, "{:?}", response.status);
         }
-        engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+        engine.materialize_synthetic_blocks(1);
+        let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+        assert!(!manifest.block_slab_ids.is_empty(), "the fixture must name a slab");
+        // Current dumps keep the frontier in the index log. This fixture exercises
+        // the retained manifest files an older producer or an install can leave behind.
+        engine.persist_bucket_dump_manifest(&manifest).unwrap();
     }
     engine
 }
