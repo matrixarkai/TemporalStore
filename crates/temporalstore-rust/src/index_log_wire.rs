@@ -135,6 +135,9 @@ pub struct ProtoSlabInfo {
     pub first_block_id: Option<u64>,
     #[prost(uint64, optional, tag = "14")]
     pub last_block_id: Option<u64>,
+    /// The owning shard; absent for a slab no shard owns.
+    #[prost(uint64, optional, tag = "15")]
+    pub owner_shard_id: Option<u64>,
 }
 
 /// Slab lifecycle state, numbered as the schema numbers it.
@@ -344,6 +347,7 @@ impl ProtoSlabInfo {
             first_block_id: entry.first_block_id,
             last_block_id: entry.last_block_id,
             version: entry.version,
+            owner_shard_id: entry.owner_shard_id,
             ..ProtoSlabInfo::default()
         }
     }
@@ -372,6 +376,7 @@ impl ProtoSlabInfo {
             first_block_id: self.first_block_id,
             last_block_id: self.last_block_id,
             version: self.version,
+            owner_shard_id: self.owner_shard_id,
         })
     }
 }

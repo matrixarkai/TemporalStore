@@ -1221,7 +1221,7 @@ impl TemporalEngine {
         let (meta_sequence, catalog_gc) = self.checkpoint_publications.publish(&publication, || {
             fs::create_dir_all(&self.index_dir)?;
             atomic_write_bytes(&self.index_path(shard_id), &index_bytes)?;
-            let slabs = self.block_store.slab_catalog(anchor);
+            let slabs = self.block_store.shard_meta_slab_catalog(shard_id, anchor);
             let meta = crate::index_log::MetaItem {
                 version: 1,
                 start_wal_sequence: anchor,

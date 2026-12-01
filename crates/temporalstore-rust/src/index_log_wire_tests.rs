@@ -72,7 +72,7 @@ fn corpus_items() -> Vec<IndexItem> {
 }
 
 fn catalog() -> Vec<SlabCatalogEntry> {
-    let entry = |id: u64, state, created| SlabCatalogEntry {
+    let entry = |id: u64, state, created| SlabCatalogEntry { owner_shard_id: None,
         block_slab_id: id,
         state,
         physical_bytes: id * 1_000 + 1,
