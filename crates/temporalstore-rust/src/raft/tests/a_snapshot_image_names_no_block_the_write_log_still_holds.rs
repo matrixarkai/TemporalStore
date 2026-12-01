@@ -19,8 +19,9 @@
 //!
 //! The guarantee is stated on the peer: rebuilt from the image, it names no slab for which
 //! `is_wal_resident` holds, and it reads every value back as the leader does. The plant skips the
-//! drain, and the peer must then fail: it refuses to rebuild, names a log-resident slab, or reads a
-//! value differently.
+//! drain, and then no peer may read every value: the leader refuses to read a log-resident slab for
+//! transfer so the image never ships, or the peer refuses to rebuild, names a log-resident slab, or
+//! reads a value differently.
 
 use super::*;
 
@@ -206,9 +207,9 @@ fn a_peer_rebuilt_from_a_snapshot_image_reads_every_value_without_the_write_ahea
     }
 }
 
-/// THE PLANT: the same export with the drain skipped. The peer must then refuse to rebuild, name a
-/// log-resident slab, or read some kind differently -- or the test above could pass for a reason
-/// other than the drain.
+/// THE PLANT: the same export with the drain skipped. The leader must then refuse to ship the image,
+/// or the peer must refuse to rebuild, name a log-resident slab, or read some kind differently -- or
+/// the test above could pass for a reason other than the drain.
 #[test]
 fn without_the_drain_a_peer_rebuilt_from_the_image_cannot_read_every_value() {
     let _everywhere = ValueOnceEverywhere::on();
@@ -218,7 +219,16 @@ fn without_the_drain_a_peer_rebuilt_from_the_image_cannot_read_every_value() {
     crate::engine::skip_portable_checkpoint_drain_for_test(true);
     let snapshot = cluster.create_snapshot();
     crate::engine::skip_portable_checkpoint_drain_for_test(false);
-    let snapshot = snapshot.expect("create_snapshot must succeed");
+    let snapshot = match snapshot {
+        // The image names a log-resident slab and the leader refuses to read it for transfer: the
+        // image never ships, which is the failure the drain prevents.
+        Err(RaftError::SnapshotReadUnavailable { block_slab_id: Some(id), .. })
+            if crate::wal_record::is_wal_resident(id) =>
+        {
+            return;
+        }
+        other => other.expect("create_snapshot must succeed or refuse a log-resident slab"),
+    };
     match crate::raft::rebuild_snapshot_engine(&snapshot) {
         // Refusing to rebuild an image that needs a log is a failure the drain prevents, too.
         Err(_) => {}
