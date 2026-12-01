@@ -1574,8 +1574,16 @@ fn quarantine_rounds(
     let mut rounds = Vec::new();
     for round in 0..10usize {
         if round < write_rounds {
+            // EACH WRITING ROUND GETS ITS OWN SLAB, AND REWRITES THE SAME KEYS. A slab seals only at
+            // the slab target (a gibibyte), so without this roll every round lands on the writer's one
+            // open slab and no slab ever dies. Rewriting the same keys leaves the previous round's
+            // slab with nothing live, which is the slab collection sets aside in quarantine.
+            engine
+                .block_store()
+                .roll_slab_for_shard(1)
+                .expect("sealing the previous round's slab");
             for write in 0..writes {
-                let index = (round * writes + write) % keys;
+                let index = write % keys;
                 let response = engine.execute(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {

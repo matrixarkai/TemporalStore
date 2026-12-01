@@ -25,6 +25,11 @@ const WINDOW: usize = 2;
 
 /// Repeated writes over a small keyspace with a maintenance round after each batch leave behind
 /// slabs no live block points at. Block collection is off while seeding so they accumulate.
+///
+/// Every batch but the last is sealed on its own slab: a slab seals only at the slab target (a
+/// gibibyte), so without the rolls every batch lands on the writer's one open slab, which the gates
+/// exclude, and there is nothing sealed to collect or compact. The last batch stays on the open slab,
+/// so a test that seals it itself (`roll_slab_for_shard` after seeding) seals a slab with live data.
 fn seeded() -> DataNodeRuntime {
     seeded_over(100)
 }
@@ -48,8 +53,14 @@ fn seeded_over(keyspace: usize) -> DataNodeRuntime {
         ..StorageManagerOptions::default()
     };
     let mut written = 0usize;
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let engine = runtime.engine();
+        if round > 0 {
+            engine
+                .block_store()
+                .roll_slab_for_shard(SHARD)
+                .expect("sealing the previous batch's slab");
+        }
         for index in 0..BATCH {
             engine.execute(ExecuteRequest {
                 shard_id: SHARD,
