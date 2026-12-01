@@ -1377,6 +1377,12 @@ fn record_pressure_phases(
                     record_wal_stage_phase_us(&self.inner, phase, us);
                 }
             }
+            // And inside the dump's capture: one entry per phase of the dump itself.
+            for (key, us) in &response.report.storage_lifecycle_metrics {
+                if let Some(phase) = key.strip_prefix("timing_dump_phase_").and_then(|rest| rest.strip_suffix("_us")) {
+                    record_wal_stage_phase_us(&self.inner, &format!("dump.capture.{phase}"), *us);
+                }
+            }
             let after_dump_started = std::time::Instant::now();
             if let Some(manifest) = response.report.dump_manifest.as_ref() {
                 clear_dirty_shard_buckets(

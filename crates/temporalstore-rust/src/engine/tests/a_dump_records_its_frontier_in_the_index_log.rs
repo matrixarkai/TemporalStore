@@ -478,3 +478,31 @@ fn a_log_trim_after_a_dump_keeps_every_value_once_key() {
     assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the log floor");
     assert_eq!(run(false), 0, "a log trim after a dump that left the base lost value-once keys");
 }
+
+/// A COMPLETING DUMP ENCODES NO IMAGE, AN EXPORT STILL DOES. The storage manager's dump writes no
+/// base and no manifest file, so the whole-shard encode it used to make is skipped; a dump taken
+/// for export or merge still carries the image its reader decodes. Every key reads back after a
+/// reopen either way, and the dump reports where its time went.
+#[test]
+fn a_completing_dump_encodes_no_image_and_an_export_still_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("image-{item:02}"), &[b'i'; 48]);
+    }
+    let exported = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    assert!(!exported.index_bytes.is_empty(), "an export must carry its image");
+    let completed = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    assert!(completed.index_bytes.is_empty(), "a completing dump encoded an image nothing reads");
+    let phases = crate::engine::bucket_dump_manifest_methods::take_last_dump_phases();
+    assert!(
+        phases.iter().any(|(phase, _)| phase == "capture_checkpoint_clone_under_read_guard"),
+        "the dump reported no capture phase: {phases:?}",
+    );
+    assert!(durable(&engine).is_some(), "the completing dump recorded no frontier");
+    drop(engine);
+    let reopened = open(dir.path());
+    for item in 0..16 {
+        assert_eq!(get(&reopened, &format!("image-{item:02}")), Some(vec![b'i'; 48]), "image-{item:02}");
+    }
+}

@@ -1858,6 +1858,9 @@ impl TemporalEngine {
         let after_us = after_started.elapsed().as_micros() as u64;
         report.storage_lifecycle_metrics.insert("timing_plan_us".to_string(), plan_us);
         report.storage_lifecycle_metrics.insert("timing_dump_us".to_string(), capture_us);
+        for (phase, us) in super::bucket_dump_manifest_methods::take_last_dump_phases() {
+            *report.storage_lifecycle_metrics.entry(format!("timing_dump_phase_{phase}_us")).or_default() += us;
+        }
         report.storage_lifecycle_metrics.insert("timing_after_dump_us".to_string(), after_us);
         report
     }
