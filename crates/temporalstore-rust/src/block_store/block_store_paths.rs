@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -57,7 +56,7 @@ pub(super) fn shard_of_dir_name(name: &str) -> Option<u64> {
 /// Every shard directory under the store root. A missing root has none.
 pub(super) fn shard_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
-    let entries = match std::fs::read_dir(root) {
+    let entries = match crate::served_storage::list(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(dirs),
         Err(error) => return Err(error),
@@ -100,7 +99,7 @@ pub(super) fn delayed_destroy_path(root: &Path, block_slab_id: u64) -> PathBuf {
 
 pub(super) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = crate::served_storage::open_read(parent) {
             dir.sync_all()?;
             DIRECTORY_FSYNCS.fetch_add(1, Ordering::Relaxed);
         }
@@ -113,15 +112,15 @@ pub(super) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 /// needs nothing.
 pub(super) fn ensure_slab_dir(root: &Path, path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else { return Ok(()) };
-    if parent == root || parent.try_exists()? {
+    if parent == root || crate::served_storage::try_exists(parent)? {
         return Ok(());
     }
-    std::fs::create_dir_all(parent)?;
+    crate::served_storage::create_dir_all(parent)?;
     sync_required_dir(root)
 }
 
 pub(super) fn sync_dir(path: &Path) -> std::io::Result<()> {
-    if let Ok(dir) = File::open(path) {
+    if let Ok(dir) = crate::served_storage::open_read(path) {
         dir.sync_all()?;
         DIRECTORY_FSYNCS.fetch_add(1, Ordering::Relaxed);
     }
@@ -129,7 +128,7 @@ pub(super) fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn sync_required_dir(path: &Path) -> std::io::Result<()> {
-    let dir = File::open(path)?;
+    let dir = crate::served_storage::open_read(path)?;
     if !dir.metadata()?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -146,14 +145,14 @@ pub(super) fn now_unix_ms() -> u64 {
 }
 
 pub(super) fn file_created_unix_ms(path: &Path) -> Option<u64> {
-    path.metadata()
+    crate::served_storage::metadata(path)
         .ok()
         .and_then(|metadata| metadata.created().ok())
         .and_then(system_time_unix_ms)
 }
 
 pub(super) fn file_modified_unix_ms(path: &Path) -> Option<u64> {
-    path.metadata()
+    crate::served_storage::metadata(path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(system_time_unix_ms)

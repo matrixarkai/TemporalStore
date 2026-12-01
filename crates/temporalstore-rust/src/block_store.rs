@@ -2112,7 +2112,7 @@ struct BlockStoreInner {
     read_pins: BTreeMap<u64, usize>,
     root: PathBuf,
     root_created: bool,
-    active_append_file: Option<std::fs::File>,
+    active_append_file: Option<crate::served_storage::StorageFile>,
     // Set when a relaxed (bulk) append deferred its fsync + manifest persist;
     // cleared by sync_durable(). See bulk_relaxed_durability().
     relaxed_dirty: bool,

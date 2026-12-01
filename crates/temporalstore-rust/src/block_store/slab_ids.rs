@@ -31,9 +31,9 @@ pub(crate) fn move_slab_to_delayed_destroy_unsynced(
 ) -> Result<PathBuf, BlockStoreError> {
     let source = locate_slab_file(root, block_slab_id);
     let trash_dir = delayed_destroy_dir(root);
-    std::fs::create_dir_all(&trash_dir)?;
+    crate::served_storage::create_dir_all(&trash_dir)?;
     let destination = delayed_destroy_path(root, block_slab_id);
-    std::fs::rename(&source, &destination)?;
+    crate::served_storage::rename(&source, &destination)?;
     Ok(destination)
 }
 
@@ -91,10 +91,10 @@ pub(crate) fn restore_slab_from_delayed_destroy_unsynced(
     quarantined_path: &Path,
 ) -> Result<bool, BlockStoreError> {
     let destination = locate_slab_file(root, block_slab_id);
-    if destination.exists() {
+    if crate::served_storage::exists(&destination) {
         return Ok(false);
     }
-    std::fs::rename(quarantined_path, &destination)?;
+    crate::served_storage::rename(quarantined_path, &destination)?;
     Ok(true)
 }
 
@@ -110,7 +110,7 @@ pub(crate) fn delayed_destroy_slab_reports_at(
 ) -> Result<Vec<BlockStoreDelayedDestroySlabReport>, BlockStoreError> {
     let trash_dir = delayed_destroy_dir(root);
     let mut reports = Vec::new();
-    if !trash_dir.exists() {
+    if !crate::served_storage::exists(&trash_dir) {
         return Ok(reports);
     }
     // COUNTED BECAUSE NOBODY COULD SAY HOW MANY OF THESE A ROUND TAKES. This walk stats every
@@ -119,7 +119,7 @@ pub(crate) fn delayed_destroy_slab_reports_at(
     // call graph is how the number was arrived at, and a read is a hypothesis -- so each walk
     // says so instead. The lock is nanoseconds against a directory read.
     crate::durability_metrics::record_scan("block_store_trash_dir_walk", 1);
-    for entry in std::fs::read_dir(trash_dir)? {
+    for entry in crate::served_storage::list(trash_dir)? {
         let entry = entry?;
         if let Some(id) = delayed_destroy_slab_id_from_name(&entry.file_name()) {
             let metadata = entry.metadata().ok();
@@ -196,7 +196,7 @@ pub(crate) fn compact_extract_slab_offset(address: u64) -> u32 {
 /// from a walk over an empty directory.
 pub(crate) fn slab_ids_at(root: &Path) -> Result<Vec<u64>, BlockStoreError> {
     let mut ids = Vec::new();
-    if !root.exists() {
+    if !crate::served_storage::exists(root) {
         return Ok(ids);
     }
     crate::durability_metrics::record_scan("block_store_root_dir_walk", 1);
@@ -205,7 +205,7 @@ pub(crate) fn slab_ids_at(root: &Path) -> Result<Vec<u64>, BlockStoreError> {
     let mut dirs = vec![root.to_path_buf()];
     let mut first = true;
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir)? {
+        for entry in crate::served_storage::list(&dir)? {
             let entry = entry?;
             entries_walked += 1;
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -240,12 +240,12 @@ pub(crate) fn locate_slab_file(root: &Path, id: u64) -> PathBuf {
         return super::slab_path_of(root, Some(owner), id);
     }
     let at_root = super::slab_path_of(root, None, id);
-    if at_root.exists() {
+    if crate::served_storage::exists(&at_root) {
         return at_root;
     }
     for dir in super::paths::shard_dirs(root).unwrap_or_default() {
         let candidate = dir.join(format!("block_segment_{id:020}.seg"));
-        if candidate.exists() {
+        if crate::served_storage::exists(&candidate) {
             return candidate;
         }
     }
