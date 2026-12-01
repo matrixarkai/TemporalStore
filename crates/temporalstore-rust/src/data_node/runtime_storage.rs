@@ -2539,7 +2539,9 @@ fn record_pressure_phases(
                             let mut state = ShardRoundState::new(std::time::Instant::now(), period);
                             run_tick_loop(&loop_stop, tick, || {
                                 runtime.with_shard_runner_slot(shard_id, || {
-                                    runtime.run_storage_manager_tick(shard_id, &options, &mut state, period)
+                                    runtime.run_storage_manager_tick_until(
+                                        shard_id, &options, &mut state, period, &loop_stop,
+                                    )
                                 });
                             });
                         });
@@ -2575,6 +2577,21 @@ fn record_pressure_phases(
         state: &mut ShardRoundState,
         period: Duration,
     ) -> Vec<(HeavySlot, StorageManagerLoopReport)> {
+        self.run_storage_manager_tick_until(shard_id, options, state, period, &AtomicBool::new(false))
+    }
+
+    /// [`Self::run_storage_manager_tick`], ending the tick at the next stage boundary once `stop`
+    /// is set: a stopping loop finishes the stage it is in and starts no other. A failed prepare
+    /// also ends the tick, after it is counted and timed: the stages after it would work against a
+    /// shard whose next slab could not be made.
+    pub(crate) fn run_storage_manager_tick_until(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        state: &mut ShardRoundState,
+        period: Duration,
+        stop: &AtomicBool,
+    ) -> Vec<(HeavySlot, StorageManagerLoopReport)> {
         #[cfg(test)]
         tick_probe::note(shard_id);
         if self.inner.engine.shard_is_recovering(shard_id) {
@@ -2587,22 +2604,34 @@ fn record_pressure_phases(
         let mut timed: Vec<(&'static str, u64)> = Vec::new();
         let prepare_started = std::time::Instant::now();
         if options.enable_prepare {
-            if let Err(error) = self.inner.engine.block_store().prepare_next_slab_for_shard(
+            let prepared = self.inner.engine.block_store().prepare_next_slab_for_shard(
                 shard_id,
                 crate::storage_config::effective_block_slab_target_bytes(),
-            ) {
+            );
+            #[cfg(test)]
+            let prepared = if tick_probe::prepare_fails(shard_id) {
+                Err(std::io::Error::other("planted prepare failure").into())
+            } else {
+                prepared
+            };
+            let failed = prepared.is_err();
+            if let Err(error) = prepared {
                 tracing::warn!(
                     %error,
                     "storage manager could not pre-allocate the next data slab; \
-                     the next append will roll inline"
+                     the next append will roll inline, and this tick ends here"
                 );
             }
-            self.inner
-                .stats
-                .lock()
-                .expect("runtime stats lock poisoned")
-                .storage_manager_prepare_runs += 1;
+            {
+                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                stats.storage_manager_prepare_runs += 1;
+                stats.storage_manager_prepare_failures += u64::from(failed);
+            }
             timed.push(("prepare", prepare_started.elapsed().as_micros() as u64));
+            if failed {
+                self.record_tick_timings(timed);
+                return Vec::new();
+            }
         }
         // THE SLAB TALLY THE SLAB-COLLECTION AND COMPACTION GATES READ is checked at most once a
         // second. When every loaded shard forwards its tally to the store's kept table, the gates
@@ -2627,6 +2656,11 @@ fn record_pressure_phases(
         }
         let mut ran = Vec::new();
         for slot in HeavySlot::ALL {
+            // A STOPPING LOOP STARTS NO FURTHER STAGE: the check sits at every stage boundary.
+            if stop.load(Ordering::Relaxed) {
+                self.record_tick_timings(timed);
+                return ran;
+            }
             // MEMORY RECLAIM IS EXPIRE, THEN EVICT, AFTER THE WRITE-AHEAD LOG: expiry is the first
             // half of the memory stage, one bounded sweep on every tick.
             if slot == HeavySlot::Memory && options.enable_expire {
@@ -2648,6 +2682,10 @@ fn record_pressure_phases(
                     stats.expired_records_removed += removed as u64;
                 }
                 timed.push(("expire", started.elapsed().as_micros() as u64));
+                if stop.load(Ordering::Relaxed) {
+                    self.record_tick_timings(timed);
+                    return ran;
+                }
             }
             if let Some(report) = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed) {
                 ran.push((slot, report));
@@ -2656,7 +2694,7 @@ fn record_pressure_phases(
         // THE METRICS REAP IS THE LAST STAGE OF EVERY TICK: it reads only counters and one bounded
         // slice of buckets. Its report rides on the last slot that ran; on a tick where none ran it
         // still advances its cursor.
-        if options.enable_metrics_reap {
+        if options.enable_metrics_reap && !stop.load(Ordering::Relaxed) {
             let started = std::time::Instant::now();
             let reap = self.metrics_reap_step(shard_id, options);
             timed.push(("reap_metrics", started.elapsed().as_micros() as u64));
@@ -2664,16 +2702,22 @@ fn record_pressure_phases(
                 report.metrics_reap = Some(reap);
             }
         }
-        if !timed.is_empty() {
-            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-            for (stage, us) in timed {
-                let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
-                timing.rounds_executed += 1;
-                timing.total_us = timing.total_us.saturating_add(us);
-                timing.max_us = timing.max_us.max(us);
-            }
-        }
+        self.record_tick_timings(timed);
         ran
+    }
+
+    /// Write one tick's stage timings, one round per entry, under a single stats lock.
+    fn record_tick_timings(&self, timed: Vec<(&'static str, u64)>) {
+        if timed.is_empty() {
+            return;
+        }
+        let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        for (stage, us) in timed {
+            let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
+            timing.rounds_executed += 1;
+            timing.total_us = timing.total_us.saturating_add(us);
+            timing.max_us = timing.max_us.max(us);
+        }
     }
 
     /// One heavy stage's call on this tick. The stage asks its own gate first: a slot with no work
@@ -5033,5 +5077,17 @@ pub(crate) mod tick_probe {
     pub(crate) fn stop() {
         *TICKS.lock().unwrap() = None;
         *SLOW.lock().unwrap() = None;
+    }
+
+    /// The shard whose prepare a test makes fail, if any. Keyed by shard, so a test that sets it
+    /// for its own shard id leaves every other test's shards alone.
+    static FAIL_PREPARE: Mutex<Option<ShardId>> = Mutex::new(None);
+
+    pub(crate) fn fail_prepare(shard_id: Option<ShardId>) {
+        *FAIL_PREPARE.lock().unwrap() = shard_id;
+    }
+
+    pub(crate) fn prepare_fails(shard_id: ShardId) -> bool {
+        *FAIL_PREPARE.lock().unwrap() == Some(shard_id)
     }
 }
