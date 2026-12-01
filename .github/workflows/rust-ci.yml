@@ -604,7 +604,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 21 ]
+          [ "$passed_tests" = 23 ]
 
       - name: Retain node-local wal cursor controls evidence
         if: always()
