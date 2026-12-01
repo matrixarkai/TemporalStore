@@ -1660,6 +1660,49 @@ fn record_pressure_phases(
         } else {
             None
         };
+        // THE PURGE RUNS BEFORE COLLECTION: slabs set aside long enough ago are destroyed first,
+        // then this round sets new ones aside.
+        // THE PURGE BELONGS TO THIS STAGE, and to no other: it destroys slabs this stage set aside.
+        //
+        // A QUARANTINED SLAB IS WORK ONLY WHEN IT CAN BE ACTED ON. The plan lists every slab in
+        // quarantine, but the purge destroys none before the grace has passed and restores one only
+        // when the live set names it; a store that has already checked the quarantine against the
+        // live set, with nothing old enough, is asked nothing the purge would answer differently, so
+        // the call (and the walk behind it) is skipped. Under steady overwrite load a quarantine is
+        // never empty, so reading "any slab" as work would walk the shard every round. A retention
+        // owner can name a quarantined slab with no new arrival, so with one configured the purge
+        // always runs, and when a slab CAN mature the restore check still reads the walked live set.
+        if options.enable_block_gc {
+            let quarantine_waits = options.block_gc_shared_store_cursors.is_empty()
+                && !self.inner.engine.has_registered_replay_readers(shard_id)
+                && options.raft_snapshot_refs.is_empty()
+                && options.block_gc_checkpoint_floor_slab_id.is_none()
+                && options.block_gc_raft_install_floor_slab_id.is_none()
+                && self.inner.engine.quarantine_waits_for_age(
+                    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+                );
+            if !quarantine_waits {
+                let purge_started = std::time::Instant::now();
+                let purge = self
+                    .inner
+                    .engine
+                    .purge_storage_delayed_destroy(&StorageLifecycleRequest {
+                        shard_id,
+                        purge_delayed_destroy: true,
+                        follower_replay_cursors: options.follower_replay_cursors.clone(),
+                        block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+                        block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+                        block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+                        block_gc_raft_install_floor_slab_id: options
+                            .block_gc_raft_install_floor_slab_id,
+                        block_gc_delayed_destroy_grace_ms:
+                            crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+                        ..StorageLifecycleRequest::default()
+                    });
+                super::task_execution::record_gc_phase(&self.inner, "purge", purge_started);
+                block_purge_report = Some(purge);
+            }
+        }
         if options.enable_block_gc && scan_page_slabs && stale_block_pressure {
             // THE HIGHEST STALE SLAB, plus one. The predicate downstream is
             // `block_slab_id < retain_from_block_slab_id` (`block_store_gc.rs`), so a floor of
@@ -1733,47 +1776,6 @@ fn record_pressure_phases(
             skipped_stages.push("reclaim_page_disabled".to_string());
         } else {
             skipped_stages.push("reclaim_page_no_pressure".to_string());
-        }
-        // THE PURGE BELONGS TO THIS STAGE, and to no other: it destroys slabs this stage set aside.
-        //
-        // A QUARANTINED SLAB IS WORK ONLY WHEN IT CAN BE ACTED ON. The plan lists every slab in
-        // quarantine, but the purge destroys none before the grace has passed and restores one only
-        // when the live set names it; a store that has already checked the quarantine against the
-        // live set, with nothing old enough, is asked nothing the purge would answer differently, so
-        // the call (and the walk behind it) is skipped. Under steady overwrite load a quarantine is
-        // never empty, so reading "any slab" as work would walk the shard every round. A retention
-        // owner can name a quarantined slab with no new arrival, so with one configured the purge
-        // always runs, and when a slab CAN mature the restore check still reads the walked live set.
-        if options.enable_block_gc {
-            let quarantine_waits = options.block_gc_shared_store_cursors.is_empty()
-                && !self.inner.engine.has_registered_replay_readers(shard_id)
-                && options.raft_snapshot_refs.is_empty()
-                && options.block_gc_checkpoint_floor_slab_id.is_none()
-                && options.block_gc_raft_install_floor_slab_id.is_none()
-                && self.inner.engine.quarantine_waits_for_age(
-                    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
-                );
-            if !quarantine_waits {
-                let purge_started = std::time::Instant::now();
-                let purge = self
-                    .inner
-                    .engine
-                    .purge_storage_delayed_destroy(&StorageLifecycleRequest {
-                        shard_id,
-                        purge_delayed_destroy: true,
-                        follower_replay_cursors: options.follower_replay_cursors.clone(),
-                        block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
-                        block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                        block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
-                        block_gc_raft_install_floor_slab_id: options
-                            .block_gc_raft_install_floor_slab_id,
-                        block_gc_delayed_destroy_grace_ms:
-                            crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
-                        ..StorageLifecycleRequest::default()
-                    });
-                super::task_execution::record_gc_phase(&self.inner, "purge", purge_started);
-                block_purge_report = Some(purge);
-            }
         }
         let purged_or_restored = block_purge_report.as_ref().is_some_and(|purge| purge.processed_block_slabs > 0);
         let retired_wal = page_log_reclaim.as_ref().is_some_and(|reclaim| {
@@ -4512,8 +4514,19 @@ impl BlockGcStage<'_> {
             cursor.victim = None;
             if relocation_on {
                 let move_started = std::time::Instant::now();
-                let moved = engine.relocate_wal_piece_values(shard, first_sequence, last_sequence);
+                // One bounded step per call, like a slab's: the same value and byte caps, and the
+                // piece stays the victim until it holds no log-resident value.
+                let (moved, complete) = engine.relocate_wal_piece_values_bounded(
+                    shard,
+                    first_sequence,
+                    last_sequence,
+                    RECLAIM_STEP_MAX_SLOTS,
+                    RECLAIM_STEP_MAX_BYTES,
+                );
                 super::task_execution::record_gc_phase(&self.runtime.inner, "relocate_log", move_started);
+                if !complete {
+                    cursor.victim = Some(ReclaimVictim::LogPiece { first_sequence, last_sequence });
+                }
                 budget.spend(moved as u64);
                 return (
                     StageStep { progress: StageProgress::More, work_done: moved as u64, status: Status::ok() },

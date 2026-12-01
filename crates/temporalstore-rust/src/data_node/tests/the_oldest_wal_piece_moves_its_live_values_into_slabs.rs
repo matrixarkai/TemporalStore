@@ -142,3 +142,50 @@ fn the_oldest_wal_piece_moves_its_live_values_into_slabs_and_then_goes_whole() {
     let gone = missing(&reopened);
     assert!(gone.is_empty(), "{} keys wrong or missing after the restart, first {:?}", gone.len(), &gone[..gone.len().min(5)]);
 }
+
+/// THE PIECE'S MOVE IS A BOUNDED STEP. With a cap of one value, or of one byte (the step stops after
+/// the value that reaches the byte cap), every step moves exactly one value, the steps together move
+/// every live value the piece held, and only the last step reports the piece complete. Every key
+/// still reads its value afterwards.
+#[test]
+fn the_oldest_wal_piece_moves_in_bounded_steps() {
+    let _on = crate::engine::value_once_in_test(true);
+    let _size = SegmentSize;
+    crate::wal::set_wal_segment_bytes_for_test(Some(SEGMENT_BYTES));
+    for (max_values, max_bytes) in [(1_usize, u64::MAX), (usize::MAX, 1_u64)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        for item in 0..KEYS {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: key_at(item), value: value_for(item) },
+            });
+            assert!(response.status.ok, "write {item}: {:?}", response.status);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        let oldest = engine.write_ahead_log_store().sealed_wal_piece_live(1)[0];
+        assert!(oldest.values >= 2, "CONTROL: the oldest piece holds {} live values; a split needs two", oldest.values);
+        let mut steps = Vec::new();
+        loop {
+            let (moved, complete) = engine.relocate_wal_piece_values_bounded(
+                1,
+                oldest.piece.first_sequence,
+                oldest.piece.last_sequence,
+                max_values,
+                max_bytes,
+            );
+            steps.push((moved, complete));
+            if complete {
+                break;
+            }
+            assert!(steps.len() as u64 <= oldest.values + 1, "the move never completed: {steps:?}");
+        }
+        assert!(steps.iter().all(|(moved, _)| *moved == 1), "a step moved other than one value: {steps:?}");
+        assert_eq!(steps.len() as u64, oldest.values, "the steps did not move the piece's values: {steps:?}");
+        let after = engine.write_ahead_log_store().sealed_wal_piece_live(1);
+        let same = after.iter().find(|live| live.piece == oldest.piece).expect("the piece is still listed");
+        assert_eq!((same.values, same.bytes), (0, 0), "values are still registered against the piece: {same:?}");
+        let gone = missing(&engine);
+        assert!(gone.is_empty(), "{} keys wrong or missing after the bounded move", gone.len());
+    }
+}
