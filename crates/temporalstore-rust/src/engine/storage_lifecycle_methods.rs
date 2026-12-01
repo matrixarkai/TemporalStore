@@ -4,6 +4,10 @@
 //! Storage lifecycle / WAL-reclaim / eviction methods for TemporalEngine, split from engine.rs.
 use super::*;
 
+/// Victim buckets one release hold of an eviction batch takes at most. The shipped batch is 10, so
+/// a shipped batch is one hold; a batch with no limit takes one hold per this many victims.
+pub(crate) const EVICTION_RELEASE_BUCKETS_PER_HOLD: usize = 16;
+
 #[cfg(test)]
 thread_local! {
     /// Eviction batches whose strict release pass (the one that keeps no inline values) ran. It
@@ -4094,12 +4098,18 @@ impl TemporalEngine {
         // and removes the records below.
         let mut release = storage_bucket_internals::BucketReleaseOutcome::default();
         if !delete_drop && !victims.is_empty() {
-            let candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
-            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(candidates.len());
-            self.shards.with_state_mut(shard_id, |shard| {
+            let all_candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
+            let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(all_candidates.len());
+            // ONE COUNTED, CAPPED HOLD PER `EVICTION_RELEASE_BUCKETS_PER_HOLD` CANDIDATES. At the
+            // shipped batch of 10 that is one hold, as before; an unbounded batch (a limit of 0)
+            // takes several instead of one hold over every victim.
+            for candidates in all_candidates.chunks(EVICTION_RELEASE_BUCKETS_PER_HOLD) {
+            let chunk = self.shards.with_state_mut_capped(shard_id, "evict_release", |shard, visited| {
+                let mut release = storage_bucket_internals::BucketReleaseOutcome::default();
                 let Some(shard) = shard else {
-                    return;
+                    return release;
                 };
+                visited.add(candidates.len() as u64);
                 #[cfg(test)]
                 EVICTION_RELEASE_WINDOWS.with(|count| count.set(count.get() + 1));
                 // The inline pass first. Its outcome is the round's answer unless the strict pass
@@ -4135,8 +4145,15 @@ impl TemporalEngine {
                     release.refused_buckets = remaining.refused_buckets;
                     release.refusals = remaining.refusals;
                 }
+                release
             });
-            // The detached block lists are dropped AFTER the window, never under the guard.
+            release.released_buckets.extend(chunk.released_buckets);
+            release.released_blocks += chunk.released_blocks;
+            release.refused_buckets += chunk.refused_buckets;
+            release.refusals.add(&chunk.refusals);
+            }
+            release.released_buckets.sort_unstable();
+            // The detached block lists are dropped AFTER the windows, never under the guard.
             drop(retired);
         }
         let mut dropped_object_count = 0usize;

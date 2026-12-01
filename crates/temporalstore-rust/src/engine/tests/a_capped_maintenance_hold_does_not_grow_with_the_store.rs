@@ -222,3 +222,94 @@ fn the_eviction_and_stale_slab_holds_are_counted_and_do_no_io() {
     }
     assert_eq!(io, 0, "durability IO inside a counted eviction or stale-slab hold");
 }
+
+/// One maintenance expire round over a store where every key is due: its `expire_sweep` holds,
+/// the buckets it walked, the keys it removed, and the durability IO done under a hold.
+fn expire_round(keys: usize) -> (u64, u64, usize, usize, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path());
+    for chunk in (0..keys).collect::<Vec<_>>().chunks(500) {
+        let commands = chunk
+            .iter()
+            .map(|i| Command::StringSetEx { key: format!("due-{i}"), value: vec![*i as u8; 16], ttl_ms: 1 })
+            .collect();
+        assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    reset_capped_steps();
+    crate::snapshot_probe::reset();
+    set_hold_probe(true);
+    let report = engine.sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
+        shard_id: 1,
+        max_hot_buckets_per_round: crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
+        max_cold_buckets_per_round: 0,
+        load_cold_buckets: false,
+    }).expect("the expire round failed");
+    set_hold_probe(false);
+    let io = crate::snapshot_probe::counts().io_under_shard_guard;
+    let (holds, largest) = capped_step_report()
+        .into_iter()
+        .find(|row| row.step == "expire_sweep")
+        .map(|row| (row.holds, row.entries_max))
+        .expect("the expire round took no counted hold");
+    (holds, largest, report.hot_buckets_scanned, report.expired_records_removed, io)
+}
+
+/// THE EXPIRE ROUND'S HOLDS DO NOT GROW WITH THE STORE. Every key is due, so the round's 100
+/// buckets hold about 100 / 1,024 of the store: about 200 due keys at the small store and about
+/// 1,000 at the large one. One hold used to take them all. Each hold now takes at most
+/// `EXPIRE_DUE_ENTRIES_PER_HOLD`, so the large round takes more holds of the same largest size, and
+/// the round still walks all 100 buckets and removes every key in them.
+#[test]
+fn the_expire_rounds_holds_do_not_grow_with_the_store() {
+    use crate::engine::recovery_sweep_compact::EXPIRE_DUE_ENTRIES_PER_HOLD as CAP;
+    let hot = crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND;
+    let (small_holds, small_largest, small_walked, small_removed, small_io) = expire_round(SMALL);
+    let (large_holds, large_largest, large_walked, large_removed, large_io) = expire_round(LARGE);
+    assert_eq!((small_walked, large_walked), (hot, hot), "a round did not walk its {hot} buckets");
+    assert!(small_removed > 0, "DENOMINATOR: the small round removed nothing");
+    assert!(
+        large_removed > CAP,
+        "DENOMINATOR: the large round removed {large_removed} keys, not more than one hold's {CAP}",
+    );
+    // A hold reads one entry past its cap to learn the bucket is unfinished.
+    for (keys, largest) in [(SMALL, small_largest), (LARGE, large_largest)] {
+        assert!(largest as usize <= CAP + 1, "an expire hold read {largest} entries at {keys} keys (cap {CAP})");
+    }
+    assert!(large_holds > 1, "the large round's {large_removed} due keys were taken in {large_holds} hold");
+    assert_eq!((small_io, large_io), (0, 0), "durability IO inside a counted expire hold");
+    println!(
+        "expire: {small_holds} holds (largest {small_largest}) removing {small_removed} at {SMALL} keys, \
+         {large_holds} holds (largest {large_largest}) removing {large_removed} at {LARGE}"
+    );
+}
+
+/// AN EVICTION BATCH RELEASES IN COUNTED HOLDS OF AT MOST `EVICTION_RELEASE_BUCKETS_PER_HOLD`
+/// VICTIMS. A batch of 40 takes one hold per 16 victims it selected, each reporting its victims.
+#[test]
+fn an_eviction_batch_releases_in_counted_holds_of_bounded_size() {
+    use crate::engine::storage_lifecycle_methods::EVICTION_RELEASE_BUCKETS_PER_HOLD as PER_HOLD;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path());
+    let commands = (0..2_000)
+        .map(|i| Command::StringSet { key: format!("key-{i}"), value: vec![i as u8; 64] })
+        .collect();
+    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    engine.use_sampled_eviction_for_test();
+    reset_capped_steps();
+    crate::snapshot_probe::reset();
+    set_hold_probe(true);
+    let report = engine.apply_storage_eviction(1, 0, 40, true, false);
+    set_hold_probe(false);
+    let selected = report.selected_victims.len();
+    assert!(selected > 0, "DENOMINATOR: the batch selected no victim: {report:?}");
+    let (holds, largest) = capped_step_report()
+        .into_iter()
+        .find(|row| row.step == "evict_release")
+        .map(|row| (row.holds, row.entries_max))
+        .expect("the release took no counted hold");
+    assert_eq!(holds as usize, selected.div_ceil(PER_HOLD), "{selected} victims in {holds} holds");
+    assert_eq!(largest as usize, selected.min(PER_HOLD));
+    assert_eq!(crate::snapshot_probe::counts().io_under_shard_guard, 0,
+        "durability IO inside a counted release hold");
+}
