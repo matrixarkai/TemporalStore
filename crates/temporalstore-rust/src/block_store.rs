@@ -1958,6 +1958,10 @@ impl std::fmt::Debug for SlabMetaSink {
 }
 
 impl SlabMetaSink {
+    fn is_set(&self) -> bool {
+        self.0.read().expect("slab meta sink poisoned").is_some()
+    }
+
     fn record(
         &self,
         shard_id: u64,
