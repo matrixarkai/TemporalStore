@@ -275,6 +275,16 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_slab_tally_publish_us_total: u64,
     #[serde(default)]
     pub storage_manager_slab_tally_publish_us_max: u64,
+    /// The memory stage as one figure: expire, then evict, timed together on each tick where
+    /// either is switched on, idle calls included. Not a row of `storage_manager_stage_timing`,
+    /// whose rows tile the tick and already hold `expire` and `evict` apart; summing those rows
+    /// does not count this twice. The cache-budget stage that shares the memory slot is left out.
+    #[serde(default)]
+    pub storage_manager_reclaim_memory_runs: u64,
+    #[serde(default)]
+    pub storage_manager_reclaim_memory_us_total: u64,
+    #[serde(default)]
+    pub storage_manager_reclaim_memory_us_max: u64,
     /// Times the tick read slab collection's directory-listing inputs.
     #[serde(default)]
     pub storage_manager_slab_listing_reads: u64,
@@ -2504,6 +2514,9 @@ struct MutableRuntimeStats {
     storage_manager_slab_tally_publishes: u64,
     storage_manager_slab_tally_publish_us_total: u64,
     storage_manager_slab_tally_publish_us_max: u64,
+    storage_manager_reclaim_memory_runs: u64,
+    storage_manager_reclaim_memory_us_total: u64,
+    storage_manager_reclaim_memory_us_max: u64,
     storage_manager_slab_listing_reads: u64,
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,

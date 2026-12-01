@@ -2629,6 +2629,12 @@ fn record_pressure_phases(
         for slot in HeavySlot::ALL {
             // MEMORY RECLAIM IS EXPIRE, THEN EVICT, AFTER THE WRITE-AHEAD LOG: expiry is the first
             // half of the memory stage, one bounded sweep on every tick.
+            //
+            // The two halves are also timed as ONE figure, the memory stage's own latency, from
+            // before expire to after evict, on every tick where either is switched on.
+            let memory_started = (slot == HeavySlot::Memory
+                && (options.enable_expire || options.enable_evict))
+                .then(std::time::Instant::now);
             if slot == HeavySlot::Memory && options.enable_expire {
                 let started = std::time::Instant::now();
                 let removed = self
@@ -2649,7 +2655,25 @@ fn record_pressure_phases(
                 }
                 timed.push(("expire", started.elapsed().as_micros() as u64));
             }
-            if let Some(report) = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed) {
+            let report = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed);
+            if let Some(started) = memory_started {
+                // The memory slot's step also runs the cache-budget stage after evict. That stage
+                // is not memory reclaim, so its own span comes off the figure.
+                let cache_budget_us: u64 = report.as_ref().map_or(0, |report| {
+                    report.stage_spans.iter()
+                        .filter(|span| span.stage == "cache_budget")
+                        .map(|span| span.duration_us)
+                        .sum()
+                });
+                let us = (started.elapsed().as_micros() as u64).saturating_sub(cache_budget_us);
+                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                stats.storage_manager_reclaim_memory_runs += 1;
+                stats.storage_manager_reclaim_memory_us_total =
+                    stats.storage_manager_reclaim_memory_us_total.saturating_add(us);
+                stats.storage_manager_reclaim_memory_us_max =
+                    stats.storage_manager_reclaim_memory_us_max.max(us);
+            }
+            if let Some(report) = report {
                 ran.push((slot, report));
             }
         }
@@ -4494,6 +4518,31 @@ mod maintenance_expiry_budget_routes {
         assert_eq!(runtime.stats().expired_records_removed, 0);
         assert_eq!(engine.write_ahead_log_store().stats(1).writes, writes);
         assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 8);
+    }
+
+    /// THE MEMORY STAGE IS TIMED AS ONE FIGURE, apart from the tiled rows. One tick with expire on
+    /// records one reclaim_memory run and still one `expire` row; with expire and evict both off
+    /// it records none. The figure is not a row of the stage timing, so a sum of the rows does
+    /// not count it twice.
+    #[test]
+    fn a_tick_times_expire_and_evict_as_one_reclaim_memory_figure() {
+        let root = tempfile::tempdir().unwrap();
+        let (_engine, runtime) = fixture(root.path());
+        let period = Duration::from_secs(3600);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        runtime.run_storage_manager_tick(1, &options(), &mut state, period);
+        let stats = runtime.stats();
+        assert_eq!(stats.storage_manager_reclaim_memory_runs, 1);
+        assert!(stats.storage_manager_reclaim_memory_us_max <= stats.storage_manager_reclaim_memory_us_total);
+        assert_eq!(stats.storage_manager_stage_timing.get("expire").map(|row| row.rounds_executed), Some(1));
+        assert!(!stats.storage_manager_stage_timing.contains_key("reclaim_memory"));
+
+        let off = StorageManagerOptions { enable_expire: false, enable_evict: false, ..options() };
+        runtime.run_storage_manager_tick(1, &off, &mut state, period);
+        assert_eq!(
+            runtime.stats().storage_manager_reclaim_memory_runs, 1,
+            "a tick with expire and evict both off timed the memory stage",
+        );
     }
 }
 

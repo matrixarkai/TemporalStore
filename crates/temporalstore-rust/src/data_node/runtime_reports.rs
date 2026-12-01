@@ -92,6 +92,9 @@ impl DataNodeRuntime {
             storage_manager_slab_tally_publishes: stats.storage_manager_slab_tally_publishes,
             storage_manager_slab_tally_publish_us_total: stats.storage_manager_slab_tally_publish_us_total,
             storage_manager_slab_tally_publish_us_max: stats.storage_manager_slab_tally_publish_us_max,
+            storage_manager_reclaim_memory_runs: stats.storage_manager_reclaim_memory_runs,
+            storage_manager_reclaim_memory_us_total: stats.storage_manager_reclaim_memory_us_total,
+            storage_manager_reclaim_memory_us_max: stats.storage_manager_reclaim_memory_us_max,
             storage_manager_slab_listing_reads: stats.storage_manager_slab_listing_reads,
             storage_manager_retention_owners_configured: stats
                 .storage_manager_retention_owners_configured,
