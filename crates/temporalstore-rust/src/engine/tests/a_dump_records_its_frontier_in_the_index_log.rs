@@ -90,6 +90,19 @@ fn the_recorded_frontier_survives_a_reopen() {
     assert_eq!(durable(&reopened), Some(recorded), "the index log lost the dumped frontier across a reopen");
 }
 
+/// What a reopened key reads as, for a loss count: anything but its bytes is a loss.
+fn read_back(engine: &TemporalEngine, key: &str) -> Option<Vec<u8>> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: key.to_string() },
+    });
+    match response.response {
+        CommandResponse::Bytes { value } => value,
+        // A lost value answers with a failed read, not with bytes: that is a loss, not a panic.
+        _ => None,
+    }
+}
+
 fn get(engine: &TemporalEngine, key: &str) -> Option<Vec<u8>> {
     let response = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -505,4 +518,303 @@ fn a_completing_dump_encodes_no_image_and_an_export_still_does() {
     for item in 0..16 {
         assert_eq!(get(&reopened, &format!("image-{item:02}")), Some(vec![b'i'; 48]), "image-{item:02}");
     }
+}
+
+/// A DUMPED CONTAINER KEEPS ITS ELEMENTS ACROSS A LOG TRIM AND A RELOAD. A hash's fields and a
+/// set's members are written, dumped (no base), the log is reclaimed, and the shard reopened: the
+/// load folds the bucket records, and the element rows must come back with them.
+///
+/// Plant: `DROP_CARRIED_CONTAINER_ELEMENTS`, a record that carries no element row.
+#[test]
+fn a_dumped_container_keeps_its_elements_across_a_trim_and_a_reload() {
+    fn run_command(engine: &TemporalEngine, command: Command) -> CommandResponse {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+        response.response
+    }
+    let run = |plant: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open(dir.path());
+            for item in 0..8 {
+                run_command(&engine, Command::HashSet {
+                    key: "elems-hash".into(), field: format!("f{item:02}"), value: vec![b'h'; 24],
+                });
+                run_command(&engine, Command::SetAdd { key: "elems-set".into(), member: format!("m{item:02}").into_bytes() });
+            }
+            crate::engine::bucket_dump_manifest_methods::DROP_CARRIED_CONTAINER_ELEMENTS.with(|cell| cell.set(plant));
+            dump_everything(&engine, true);
+            crate::engine::bucket_dump_manifest_methods::DROP_CARRIED_CONTAINER_ELEMENTS.with(|cell| cell.set(false));
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let _ = engine.apply_storage_wal_reclaim(plan);
+        }
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        let mut lost = 0;
+        for item in 0..8 {
+            match run_command(&reopened, Command::HashGet { key: "elems-hash".into(), field: format!("f{item:02}") }) {
+                CommandResponse::Bytes { value: Some(value) } if value == vec![b'h'; 24] => {}
+                _ => lost += 1,
+            }
+        }
+        match run_command(&reopened, Command::SetMembers { key: "elems-set".into() }) {
+            CommandResponse::Members { members } => {
+                lost += (0..8).filter(|item| !members.contains(&format!("m{item:02}").into_bytes())).count();
+            }
+            _ => lost += 8,
+        }
+        lost
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the carried rows");
+    assert_eq!(run(false), 0, "a reload after a dump and a log trim lost container elements");
+}
+
+/// A VALUE MOVED OUT OF THE LOG IS IN THE NEXT DUMP'S RECORD. Value-once strings are written and
+/// dumped (the record names their log placements), then moved into blocks, dumped again and the log
+/// reclaimed: the reload must find each value at its new address, because the second dump's record
+/// carries it.
+///
+/// Plant: `MOVED_KEY_LEFT_CLEAN`, a move that leaves its key out of the dirty set.
+#[test]
+fn a_value_moved_out_of_the_log_is_in_the_next_dumps_record() {
+    let run = |plant: bool| {
+        let _resident = crate::engine::value_once_in_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open(dir.path());
+            for item in 0..16 {
+                set(&engine, &format!("moved-{item:02}"), &[b'v'; 48]);
+            }
+            dump_everything(&engine, true);
+            crate::engine::lifecycle::MOVED_KEY_LEFT_CLEAN.with(|cell| cell.set(plant));
+            let moved = engine.relocate_wal_piece_values(1, 0, u64::MAX);
+            crate::engine::lifecycle::MOVED_KEY_LEFT_CLEAN.with(|cell| cell.set(false));
+            assert!(moved > 0, "vacuous: no value moved out of the log");
+            dump_everything(&engine, true);
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let report = engine.apply_storage_wal_reclaim(plan);
+            assert!(report.wal_records_removed > 0, "vacuous: the reclaim removed no log record");
+        }
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        (0..16).filter(|item| read_back(&reopened, &format!("moved-{item:02}")) != Some(vec![b'v'; 48])).count()
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the moved key");
+    assert_eq!(run(false), 0, "a value moved out of the log was lost after a dump, a trim and a reload");
+}
+
+/// A WRITE BETWEEN A DUMP'S CAPTURE AND ITS CLEAR SURVIVES A TRIM AND A RELOAD. Every key is written,
+/// then overwritten from inside the dump (after its capture, before its clear); a second dump runs,
+/// the log is reclaimed and the shard reopened, and every key must read the newer value.
+///
+/// A GUARD, NOT A PLANT-PROVEN TEST. The recorded frontier never passes the dump's capture (the
+/// dumped log id is where the dump started), but on this path the late writes leave their keys
+/// dirty, so the first dump records no frontier at all and nothing can be trimmed past them; no
+/// switch makes this test lose a key. It holds the outcome, not the cap.
+#[test]
+fn a_write_between_a_dumps_capture_and_its_clear_survives_a_trim_and_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let engine = open(dir.path());
+        for item in 0..16 {
+            set(&engine, &format!("late-{item:02}"), &[b'a'; 48]);
+        }
+        // The hook is 'static; the engine outlives the dump call that runs it.
+        let engine_at = &engine as *const TemporalEngine as usize;
+        let seen = fired.clone();
+        crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                let engine = unsafe { &*(engine_at as *const TemporalEngine) };
+                for item in 0..16 {
+                    set(engine, &format!("late-{item:02}"), &[b'b'; 48]);
+                }
+            }));
+        });
+        dump_everything(&engine, true);
+        dump_everything(&engine, true);
+        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+        let _ = engine.apply_storage_wal_reclaim(plan);
+    }
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "vacuous: no write landed between the capture and the clear");
+    let reopened = open(dir.path());
+    let lost = (0..16).filter(|item| read_back(&reopened, &format!("late-{item:02}")) != Some(vec![b'b'; 48])).count();
+    assert_eq!(lost, 0, "a write between a dump's capture and its clear was lost after a trim and a reload");
+}
+
+
+fn open_log_carried(dir: &std::path::Path) -> TemporalEngine {
+    let engine = open(dir);
+    let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+    assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: 1, config }).ok);
+    engine
+}
+
+const CONTAINER_KINDS: [&str; 4] = ["hash", "set", "zset", "list"];
+
+fn run_ok(engine: &TemporalEngine, command: Command) -> CommandResponse {
+    let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+    assert!(response.status.ok, "{:?}", response.status);
+    response.response
+}
+
+fn container_key(kind: &str, item: usize) -> String {
+    format!("{kind}-{item:02}")
+}
+
+fn write_container(engine: &TemporalEngine, kind: &str, item: usize) {
+    for element in 0..4 {
+        let member = format!("m{element}").into_bytes();
+        let key = container_key(kind, item);
+        run_ok(engine, match kind {
+            "hash" => Command::HashSet { key, field: format!("f{element}"), value: member },
+            "set" => Command::SetAdd { key, member },
+            "zset" => Command::ZSetAdd { key, member, score: element as f64 },
+            _ => Command::ListPush { key, member, left: false },
+        });
+    }
+}
+
+/// Whole object, in a form independent of a set's iteration order; a failed read is its own value.
+fn read_container(engine: &TemporalEngine, kind: &str, item: usize) -> String {
+    let key = container_key(kind, item);
+    let command = match kind {
+        "hash" => Command::HashGetAll { key },
+        "set" => Command::SetMembers { key },
+        "zset" => Command::ZSetRange { key, start: 0, stop: -1, rev: false },
+        _ => Command::ListRange { key, start: 0, stop: -1 },
+    };
+    let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+    if !response.status.ok {
+        return format!("FAILED {:?}", response.status);
+    }
+    match response.response {
+        CommandResponse::Members { mut members, .. } => {
+            members.sort();
+            format!("{members:?}")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// A REMOVE AND AN OVERWRITE BETWEEN TWO DUMPS SURVIVE A TRIM AND A RELOAD, for every container
+/// kind. Elements are written and dumped; then one element is removed and one overwritten (a hash
+/// field deleted and another rewritten, a set member removed and another added, a sorted-set member
+/// removed and another re-scored, a list item rewritten in place and the head popped); a second
+/// dump, a log reclaim, a reopen. A removed element must not come back from the first record's rows
+/// and an overwritten one must read its new value. One hash is deleted whole and one set emptied by
+/// removes between the dumps: neither may come back.
+///
+/// Plant: `KEEP_SUPERSEDED_ELEMENT_ROWS`, a load that keeps an older record's element rows for a
+/// key a newer record names (a deleted hash field came back this way).
+#[test]
+fn a_remove_and_an_overwrite_between_two_dumps_survive_a_trim_and_a_reload() {
+    let run = |plant: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        {
+            let engine = open_log_carried(dir.path());
+            for kind in CONTAINER_KINDS {
+                for item in 0..4 {
+                    write_container(&engine, kind, item);
+                }
+            }
+            dump_everything(&engine, true);
+            for kind in CONTAINER_KINDS {
+                for item in 0..4 {
+                    let key = container_key(kind, item);
+                    match kind {
+                        "hash" => {
+                            run_ok(&engine, Command::HashDelete { key: key.clone(), field: "f0".into() });
+                            run_ok(&engine, Command::HashSet { key, field: "f1".into(), value: b"new".to_vec() });
+                        }
+                        "set" => {
+                            run_ok(&engine, Command::SetRemove { key: key.clone(), member: b"m0".to_vec() });
+                            run_ok(&engine, Command::SetAdd { key, member: b"m9".to_vec() });
+                        }
+                        "zset" => {
+                            run_ok(&engine, Command::ZSetRemove { key: key.clone(), member: b"m0".to_vec() });
+                            run_ok(&engine, Command::ZSetAdd { key, member: b"m1".to_vec(), score: 9.0 });
+                        }
+                        _ => {
+                            run_ok(&engine, Command::ListSet { key: key.clone(), index: 1, member: b"new".to_vec() });
+                            run_ok(&engine, Command::ListPop { key, left: true });
+                        }
+                    }
+                    // A whole container deleted, so the newer record may not name it at all; and a
+                    // set emptied by removes.
+                    if kind == "hash" && item == 1 {
+                        run_ok(&engine, Command::CommonDelete { key: container_key(kind, item) });
+                    }
+                    if kind == "set" && item == 2 {
+                        for member in ["m1", "m2", "m3", "m9"] {
+                            run_ok(&engine, Command::SetRemove { key: container_key(kind, item), member: member.as_bytes().to_vec() });
+                        }
+                    }
+                    let before = read_container(&engine, kind, item);
+                    // The deleted hash may answer as absent; it must answer the same after the reload.
+                    let deleted = kind == "hash" && item == 1;
+                    assert!(deleted || !before.starts_with("FAILED"), "{kind}-{item}: {before}");
+                    expected.push((kind, item, before));
+                }
+            }
+            dump_everything(&engine, true);
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let _ = engine.apply_storage_wal_reclaim(plan);
+        }
+        crate::engine::persistence::KEEP_SUPERSEDED_ELEMENT_ROWS.with(|cell| cell.set(plant));
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_log_carried(dir.path())));
+        crate::engine::persistence::KEEP_SUPERSEDED_ELEMENT_ROWS.with(|cell| cell.set(false));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        let changed: Vec<_> = expected
+            .iter()
+            .filter(|(kind, item, before)| read_container(&reopened, kind, *item) != *before)
+            .map(|(kind, item, _)| format!("{kind}-{item}"))
+            .collect();
+        println!("plant={plant} changed={changed:?}");
+        changed.len()
+    };
+    assert!(run(true) > 0, "the plant changed nothing, so this test cannot see a superseded element row");
+    assert_eq!(run(false), 0, "an element removed or overwritten between two dumps changed across a trim and a reload");
+}
+
+/// A CONTAINER MOVED OUT OF THE LOG BY A DUMP IS IN THAT DUMP'S RECORD, though nothing wrote to it.
+/// Containers are written on the log-carried path and captured clean by a dump that moves nothing,
+/// so their elements stay log-resident; the next dump moves them into blocks before its capture,
+/// then the log is reclaimed and the shard reopened. Every object must read as it did.
+///
+/// Plant: `MOVED_KEY_LEFT_CLEAN`, a container move that leaves its key out of the dirty set.
+#[test]
+fn a_container_moved_by_a_dump_is_in_that_dumps_record() {
+    let run = |plant: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        {
+            let engine = open_log_carried(dir.path());
+            for kind in CONTAINER_KINDS {
+                for item in 0..4 {
+                    write_container(&engine, kind, item);
+                    expected.push((kind, item, read_container(&engine, kind, item)));
+                }
+            }
+            engine.wal_store.flush(1).unwrap();
+            // A dump that moves nothing: its clear leaves every container clean and log-resident.
+            let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+            engine.clear_dumped_bucket_dirty_state(1, &manifest);
+            let resident = engine.wal_resident_block_count(1);
+            assert!(resident > 0, "vacuous: nothing is log-resident for the next dump to move");
+            crate::engine::lifecycle::MOVED_KEY_LEFT_CLEAN.with(|cell| cell.set(plant));
+            dump_everything(&engine, true);
+            crate::engine::lifecycle::MOVED_KEY_LEFT_CLEAN.with(|cell| cell.set(false));
+            assert!(engine.wal_resident_block_count(1) < resident, "vacuous: the dump moved no container");
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let _ = engine.apply_storage_wal_reclaim(plan);
+        }
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open_log_carried(dir.path())));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        expected.iter().filter(|(kind, item, before)| read_container(&reopened, kind, *item) != *before).count()
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the container mover's dirty mark");
+    assert_eq!(run(false), 0, "a container moved by a dump was lost after a trim and a reload");
 }

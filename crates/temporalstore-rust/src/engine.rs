@@ -6373,6 +6373,35 @@ fn command_touched_container_elements(
 pub(super) const CARRIED_CONTAINER_FIELDS: [&str; 4] =
     ["set_elements", "zset_elements", "list_elements", "hash_fields"];
 
+/// Every element of each of `keys` that is a container: what a dump record carries so the load's
+/// fold restores the element rows of the keys it dumped.
+fn every_container_element_of(shard: &ShardState, keys: &[String]) -> Vec<TouchedContainerElement> {
+    let mut elements = Vec::new();
+    for key in keys {
+        if let Some(fields) = shard.bucket_index.hashes.get(key) {
+            for (field, _) in fields {
+                elements.push(TouchedContainerElement::Hash { key: key.clone(), field: field.to_string() });
+            }
+        }
+        if let Some(members) = shard.bucket_index.sets.get(key) {
+            for member in members.keys() {
+                elements.push(TouchedContainerElement::Set { key: key.clone(), member: member.clone() });
+            }
+        }
+        if let Some(members) = shard.bucket_index.zsets.get(key) {
+            for member in members.keys() {
+                elements.push(TouchedContainerElement::ZSet { key: key.clone(), member: member.clone() });
+            }
+        }
+        if let Some(entries) = shard.bucket_index.lists.get(key) {
+            for sequence in entries.keys() {
+                elements.push(TouchedContainerElement::List { key: key.clone(), sequence: *sequence });
+            }
+        }
+    }
+    elements
+}
+
 fn capture_container_element_states(
     shard: &ShardState,
     touched: &[TouchedContainerElement],

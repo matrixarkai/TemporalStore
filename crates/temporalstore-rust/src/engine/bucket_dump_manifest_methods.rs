@@ -90,6 +90,9 @@ thread_local! {
     /// The plant for the log floor: the recorded frontier ignores the oldest log record the
     /// captured state still names, so a trim may free values a bucket record points at.
     pub(super) static DROP_THE_CAPTURED_LOG_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the container rows: a bucket record carries no element row, so a reload that
+    /// folds it finds its containers empty.
+    pub(super) static DROP_CARRIED_CONTAINER_ELEMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fault seam: stop `apply_bucket_dump_manifest_prune_with_retention_refs` dead between its two
@@ -556,7 +559,28 @@ impl TemporalEngine {
                         routing_bucket,
                         dumped_wal_sequence,
                         items: super::collect_command_index_items(&dump_index_state, &keys, start, end),
-                        key_states: super::capture_key_states(&dump_index_state, &keys),
+                        key_states: {
+                            // AND EVERY ELEMENT ROW OF EACH CONTAINER KEY. The fold restores a
+                            // hash's fields and a set's, sorted set's or list's members from the
+                            // carried rows (`fold_carried_container_elements`); the blocks alone
+                            // do not rebuild them. A base image carried these rows, and a dump
+                            // writes no base, so without them a reload after the log is trimmed
+                            // finds the container empty.
+                            let mut key_states = super::capture_key_states(&dump_index_state, &keys);
+                            #[cfg(test)]
+                            let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
+                            #[cfg(not(test))]
+                            let carry = true;
+                            if carry {
+                                let elements = super::every_container_element_of(&dump_index_state, &keys);
+                                key_states.extend(
+                                    super::capture_container_element_states(&dump_index_state, &elements)
+                                        .into_iter()
+                                        .map(crate::index_log::KeyState::from),
+                                );
+                            }
+                            key_states
+                        },
                     })
                 })
                 .collect()
@@ -845,7 +869,14 @@ impl TemporalEngine {
                 #[cfg(test)]
                 let captured_wal_floor =
                     if DROP_THE_CAPTURED_LOG_FLOOR.with(std::cell::Cell::get) { None } else { captured_wal_floor };
+                // AND NEVER PAST WHAT THE DUMP CAPTURED. The frontier comes from the claims at the
+                // clear, which runs after the capture: a write landing between the two is in no
+                // record, so a frontier above the capture's own position would let the log be trimmed
+                // past it. The dumped log id is where the dump started.
+                // An unknown capture position blocks the trim, as the records it wrote say 0.
+                let capture_cap = image_wal_anchor.unwrap_or(0);
                 let wal_sequence = frontier.wal_sequence
+                    .min(capture_cap)
                     .min(captured_wal_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
                 // The dumped buckets' own records, then the meta: the order the storage manager
                 // keeps, each slot's index record before the dumped log id.
