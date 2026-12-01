@@ -307,8 +307,10 @@ impl SingleNodeMeta {
                 cache_budgets: Vec::new(),
             });
         }
+        let raft_reports_changed =
+            !raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states));
         if !allow_route_changes
-            && (!raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states))
+            && (raft_reports_changed
                 || (request.boot_time_ms != 0
                     && request.boot_time_ms != server.reported_boot_time_ms
                     && !server.reboot_detected))
@@ -363,7 +365,8 @@ impl SingleNodeMeta {
         // an old build that never sends them.
         server.reports_shard_states =
             server.reports_shard_states || !request.shard_states.is_empty();
-        if !server.reboot_detected {
+        // An unchanged report cannot supersede any previously recorded role.
+        if raft_reports_changed && !server.reboot_detected {
             for incoming in &mut request.shard_states {
                 let Some(role) = incoming.raft_role else { continue };
                 let newer = server.shard_states.iter().find(|previous| {
@@ -381,7 +384,9 @@ impl SingleNodeMeta {
                 }
             }
         }
-        let changed_raft_reports = if !raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states)) {
+        let changed_raft_reports = if raft_reports_changed
+            && !raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states))
+        {
             Some((
                 raft_reports(&server.shard_states).map(|report| report.0).collect::<Vec<_>>(),
                 raft_reports(&request.shard_states).map(|report| report.0).collect::<Vec<_>>(),
