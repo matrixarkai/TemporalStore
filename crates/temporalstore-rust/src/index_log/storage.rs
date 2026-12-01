@@ -79,8 +79,9 @@ pub(crate) fn truncation_mark_path(root: &Path, shard_id: ShardId) -> PathBuf {
 
 /// The shard's truncation mark as last written, or 0 when none was.
 pub(super) fn read_truncation_mark(root: &Path, shard_id: ShardId) -> u64 {
-    fs::read_to_string(truncation_mark_path(root, shard_id))
+    crate::served_storage::read(truncation_mark_path(root, shard_id))
         .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(0)
 }
@@ -90,8 +91,11 @@ pub(super) fn read_truncation_mark(root: &Path, shard_id: ShardId) -> u64 {
 pub(super) fn write_truncation_mark(root: &Path, shard_id: ShardId, mark: u64) -> io::Result<()> {
     let path = truncation_mark_path(root, shard_id);
     let temp = path.with_extension("indexmark.tmp");
-    fs::write(&temp, mark.to_string())?;
-    fs::rename(&temp, &path)
+    {
+        use std::io::Write as _;
+        create(&temp)?.write_all(mark.to_string().as_bytes())?;
+    }
+    rename(&temp, &path)
 }
 
 pub(super) fn index_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
