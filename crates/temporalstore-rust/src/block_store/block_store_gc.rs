@@ -498,11 +498,15 @@ impl BlockStore {
         scan_after_slab_id: Option<u64>,
         max_scan_slabs: usize,
     ) -> Result<BlockStoreCandidateWindow, BlockStoreError> {
+        // THE DIRECTORY IS LISTED BEFORE THE CATALOG LOCK IS TAKEN, and each candidate's file is
+        // sized after it is released: a slab roll, a seal and every catalog publication need this
+        // lock, and none of them should wait on the file system for a collection window.
+        let listed = slab_ids_at(&self.read_view.root)?;
         let inner = self.inner.lock().expect("block store lock poisoned");
         inner.check_owned_recovery()?;
         let published_live = self.live_tally(&inner);
         let live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
-        let slab_ids = slab_ids_at(&inner.root)?
+        let slab_ids = listed
             .into_iter()
             .filter(|id| inner.namespace.binds_root(*id))
             .collect::<Vec<_>>();
@@ -536,11 +540,12 @@ impl BlockStore {
                     .saturating_add(bytes);
             }
         }
-        let mut candidates = Vec::new();
         let now = now_unix_ms();
         let mut examined = 0usize;
         let mut last_examined = None;
         let mut scan_complete = true;
+        // Pass one, under the lock: which slabs are candidates. In memory only.
+        let mut chosen = Vec::new();
         for block_slab_id in slab_ids {
             if scan_after_slab_id.is_some_and(|after| block_slab_id <= after) {
                 continue;
@@ -556,9 +561,25 @@ impl BlockStore {
                 }
                 examined += 1;
                 last_examined = Some(block_slab_id);
-                let bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
-                    .map(|metadata| metadata.len())
-                    .unwrap_or_default();
+                chosen.push(block_slab_id);
+            }
+        }
+        // Between the passes, unlocked: each candidate's file size.
+        drop(inner);
+        let sizes: BTreeMap<u64, u64> = chosen
+            .iter()
+            .map(|id| (*id, crate::served_storage::metadata(self.slab_file(*id)).map(|metadata| metadata.len()).unwrap_or_default()))
+            .collect();
+        // Pass two, under the lock again: the candidates' figures, from the catalog and the tally.
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let published_live = self.live_tally(&inner);
+        let mut candidates = Vec::new();
+        for block_slab_id in chosen {
+            let below_retention_floor = true;
+            let is_current = false;
+            let is_live = false;
+            {
+                let bytes = sizes.get(&block_slab_id).copied().unwrap_or_default();
                 let descriptor = inner.slabs.get(&block_slab_id);
                 let slab = descriptor.as_deref();
                 let created_unix_ms = slab.and_then(|slab| slab.created_unix_ms);
