@@ -2,6 +2,7 @@
 //! slab another shard already owns.
 
 use super::*;
+use crate::types::CommandResponse;
 
 fn request(shard_id: u64) -> crate::control::LoadShardRequest {
     crate::control::LoadShardRequest {
@@ -46,4 +47,40 @@ fn a_shard_whose_meta_claims_another_shards_slab_fails_to_load() {
         .find(|slab| slab.block_slab_id == other_shards)
         .and_then(|slab| slab.owner_shard_id);
     assert_eq!(owner, Some(2), "the refused load leaves the slab with its owner");
+}
+
+#[test]
+fn every_key_reads_back_after_a_reopen_that_adopts_the_shards_slabs() {
+    const KEYS: usize = 300;
+    let dir = tempfile::tempdir().unwrap();
+    let open = |dir: &std::path::Path| {
+        TemporalEngine::with_local_dirs(64 * 1024 * 1024, dir.join("cache"), dir.join("blocks"), dir.join("indexes"))
+    };
+    let engine = open(dir.path());
+    assert!(engine.load_shard_with(request(1)).status.ok);
+    for round in 0..3u8 {
+        for i in 0..KEYS {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("k-{i}"), value: vec![round; 64] },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        }
+        engine.block_store().roll_slab_for_shard(1).unwrap();
+    }
+    engine.unload_shard(1);
+    drop(engine);
+
+    let engine = open(dir.path());
+    let reloaded = engine.load_shard_with(request(1));
+    assert!(reloaded.status.ok, "the reopen adopts the shard's own slabs: {:?}", reloaded.status);
+    let lost = (0..KEYS)
+        .filter(|i| {
+            engine
+                .execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: format!("k-{i}") } })
+                .response
+                != (CommandResponse::Bytes { value: Some(vec![2; 64]) })
+        })
+        .count();
+    assert_eq!(lost, 0, "{lost} of {KEYS} keys lost across the reopen");
 }
