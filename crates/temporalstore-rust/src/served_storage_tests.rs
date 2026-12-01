@@ -488,6 +488,97 @@ fn a_new_owner_fences_before_it_sweeps_so_an_old_owner_cannot_name_a_swept_objec
     assert!(!seen.reload_ok, "and the record now names a deleted object, so the root no longer loads");
 }
 
+/// How many of a file's bytes have reached the store (its extents, not what is held unwritten).
+fn written_len(path: &Path) -> u64 {
+    let (served, name) = super::served(path).expect("served");
+    let file = served.file_named(&name).unwrap();
+    let written = served.lock().files[&file].len();
+    written
+}
+
+struct Batched {
+    written_after_small: u64,
+    seen_after_small: Vec<u8>,
+    written_after_sync: u64,
+    written_after_batch: u64,
+    after_crash: Vec<u8>,
+}
+
+/// A batched root: a small append, a sync, a batch's worth, an unsynced tail, then a crash and a
+/// reload.
+fn appends_on_a_batched_root() -> Batched {
+    let store = matrixobject();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("served");
+    let path = root.join("slab");
+    serve_root_from_object_store_batched(&root, Arc::clone(&store), "batch/").unwrap();
+    let mut file = open_append(&path).unwrap();
+    file.write_all(b"abc").unwrap();
+    let written_after_small = written_len(&path);
+    let seen_after_small = read(&path).unwrap();
+    file.sync_data().unwrap();
+    let written_after_sync = written_len(&path);
+    file.write_all(&vec![7u8; COMMIT_BATCH_BYTES]).unwrap();
+    let written_after_batch = written_len(&path);
+    file.write_all(b"tail").unwrap();
+    drop_serving_root_unwritten(&root);
+    serve_root_from_object_store_batched(&root, Arc::clone(&store), "batch/").unwrap();
+    let after_crash = read(&path).unwrap();
+    stop_serving_root(&root);
+    Batched { written_after_small, seen_after_small, written_after_sync, written_after_batch, after_crash }
+}
+
+#[test]
+fn a_batched_root_writes_appends_at_a_sync_or_a_full_batch_and_a_crash_keeps_every_synced_byte() {
+    let seen = appends_on_a_batched_root();
+    assert_eq!(seen.written_after_small, 0, "a small append waits for the sync");
+    assert_eq!(seen.seen_after_small, b"abc", "while it waits, a reader in this process sees it");
+    assert_eq!(seen.written_after_sync, 3, "the sync writes it");
+    assert_eq!(seen.written_after_batch, 3 + COMMIT_BATCH_BYTES as u64, "a full batch is written without a sync");
+    let mut expected = b"abc".to_vec();
+    expected.extend(vec![7u8; COMMIT_BATCH_BYTES]);
+    assert_eq!(seen.after_crash, expected, "after a crash, every synced byte is there and the unsynced tail is not");
+}
+
+#[test]
+fn a_batched_root_writes_appends_at_a_sync_or_a_full_batch_and_a_crash_keeps_every_synced_byte_goes_red_under_its_plant() {
+    let _plant = plants::Armed::new(&plants::PLANT_SYNC_LEAVES_UNWRITTEN);
+    let seen = appends_on_a_batched_root();
+    assert_eq!(seen.written_after_sync, 0, "a sync that writes nothing leaves a synced append out of the store");
+}
+
+#[test]
+fn a_batched_root_holds_small_appends_back() {
+    let seen = appends_on_a_batched_root();
+    assert_eq!(seen.written_after_small, 0, "one request per sync, not one per record");
+}
+
+#[test]
+fn a_batched_root_holds_small_appends_back_goes_red_under_its_plant() {
+    let _plant = plants::Armed::new(&plants::PLANT_WRITE_EVERY_APPEND);
+    let seen = appends_on_a_batched_root();
+    assert_eq!(seen.written_after_small, 3, "writing every append at once sends one request per record");
+}
+
+#[test]
+fn a_batched_root_writes_what_it_holds_before_a_truncation_and_when_it_stops() {
+    let store = matrixobject();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("served");
+    let path = root.join("slab");
+    serve_root_from_object_store_batched(&root, Arc::clone(&store), "stops/").unwrap();
+    let mut file = open_append(&path).unwrap();
+    file.write_all(b"0123456789").unwrap();
+    file.set_len(4).unwrap();
+    assert_eq!(read(&path).unwrap(), b"0123", "a truncation cuts held bytes like written ones");
+    file.write_all(b"xy").unwrap();
+    stop_serving_root(&root);
+    serve_root_from_object_store_batched(&root, Arc::clone(&store), "stops/").unwrap();
+    assert_eq!(read(&path).unwrap(), b"0123xy", "stopping writes what the root still held");
+    remove(&path).unwrap();
+    stop_serving_root(&root);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The slab files reach storage only through this module.
 // ---------------------------------------------------------------------------------------------
