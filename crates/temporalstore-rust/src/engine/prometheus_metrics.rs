@@ -105,6 +105,18 @@ mod scrape_cache_lifecycle_tests {
         (parked, worker)
     }
 
+    /// The engine's scrape carries the durability and scan counters, so a server's /metrics does.
+    #[test]
+    fn the_engine_scrape_carries_the_counted_scans() {
+        let (_root, engine) = fixture();
+        crate::durability_metrics::record_scan("engine_scrape_probe_only_this_test_uses", 5);
+        let scrape = engine.prometheus_metrics();
+        assert!(
+            scrape.lines().any(|line| line == "temporalstore_durability_events_total{name=\"engine_scrape_probe_only_this_test_uses\"} 5"),
+            "the engine scrape does not carry the counted scans"
+        );
+    }
+
     #[test]
     fn unload_releases_the_cached_listing_without_a_later_scrape() {
         let (_root, engine) = fixture();
@@ -437,6 +449,7 @@ impl TemporalEngine {
             "temporalstore_read_block_errors_total {}\n",
             super::block_read_failure::total()
         ));
+        crate::durability_metrics::append_prometheus(&mut out);
         out.push_str("# HELP temporalstore_shard_records Number of records by shard and kind.\n");
         out.push_str("# TYPE temporalstore_shard_records gauge\n");
         out.push_str("# HELP temporalstore_cache_operations_total Cache operation counters by shard and kind.\n");

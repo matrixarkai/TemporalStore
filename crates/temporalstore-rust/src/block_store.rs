@@ -3866,6 +3866,10 @@ impl BlockStore {
                 .into_bytes_charged_to_the_process_only();
             #[cfg(test)]
             SLAB_COUNT_FULL_READS.with(|cell| cell.set(cell.get() + 1));
+            // A census miss reads the WHOLE slab to recount it. Counted outside tests too, with
+            // the bytes it read, so a timed run can say how many of these a round paid for.
+            crate::durability_metrics::record_scan("block_store_slab_count_full_read", 1);
+            crate::durability_metrics::record_scan("block_store_slab_count_full_read_bytes", bytes.len() as u64);
             let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;
             let (block_count, physical_bytes) =
                 crate::block_store::record::count_slab_blocks(&bytes, block_slab_id, owned_format);
