@@ -488,11 +488,14 @@ fn an_idle_compaction_step_is_timed_and_counts_no_run() {
     assert_eq!(stats.compaction_runs, 0, "an idle step counted a finished pass");
 }
 
-/// EVERY SLOT'S STAGE IS TIMED ON EVERY TICK, AN IDLE ONE INCLUDED. A quiet shard with the shipped
-/// options closes every slot's gate, and a closed gate used to skip the stage without a trace, so a
-/// quiet server exported no stage row at all. Three ticks must now give each enabled stage three
-/// rounds, and still count no storage-manager run. Planted fault: dropping the idle record leaves
-/// the stage rows absent and turns this red.
+/// EVERY STAGE IS CALLED AND TIMED ON EVERY TICK, AN IDLE ONE INCLUDED. A quiet shard with the
+/// shipped options gives no stage any work, and each still makes its call and records a round of
+/// its series. Slab collection is called directly, with no slot gate in front of it, and its idle
+/// call answers from memory: three ticks must add three of its gate rows and take no pressure
+/// snapshot. The first tick is a warm-up, because a fresh slab-collection cursor builds one round
+/// to record the log front it compares against. Planted faults: dropping the idle record leaves
+/// the stage rows short; putting a slot gate back in front of slab collection leaves its gate
+/// rows unmoved. Either turns this red.
 #[test]
 fn a_tick_with_every_gate_closed_still_times_every_stage() {
     use super::round_budget::{HeavySlot, ShardRoundState};
@@ -502,6 +505,18 @@ fn a_tick_with_every_gate_closed_still_times_every_stage() {
     let options = StorageManagerOptions::default();
     let period = std::time::Duration::from_secs(30);
     let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let rounds = |runtime: &DataNodeRuntime, stage: &str| {
+        runtime.stats().storage_manager_stage_timing.get(stage).map_or(0, |timing| timing.rounds_executed)
+    };
+    // Warm-up: a fresh slab-collection cursor builds one round.
+    runtime.run_storage_manager_tick(1, &options, &mut state, period);
+    let stages: Vec<&str> = HeavySlot::ALL
+        .into_iter()
+        .map(|slot| slot.stage_name())
+        .chain(["prepare", "expire", "reap_metrics", "reclaim_page.gate", "pressure_snapshot"])
+        .collect();
+    let before: Vec<u64> = stages.iter().map(|stage| rounds(&runtime, stage)).collect();
+    let runs_before = runtime.stats().storage_manager_runs;
     for tick in 0..3 {
         let ran = runtime.run_storage_manager_tick(1, &options, &mut state, period);
         assert!(
@@ -510,23 +525,19 @@ fn a_tick_with_every_gate_closed_still_times_every_stage() {
             ran.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
         );
     }
-    let stats = runtime.stats();
-    // The heavy stages, idle here, and the three that run on every tick whatever their input:
-    // prepare, expire and the metrics reap. Every one is a round of its series on every tick.
-    let stages = HeavySlot::ALL
-        .into_iter()
-        .map(|slot| slot.stage_name())
-        .chain(["prepare", "expire", "reap_metrics"]);
-    for stage in stages {
-        let timing = stats
-            .storage_manager_stage_timing
-            .get(stage)
-            .cloned()
-            .unwrap_or_else(|| panic!("no row for stage {stage} after three ticks"));
-        assert_eq!(timing.rounds_executed, 3, "{stage}: {timing:?}");
-        assert!(timing.max_us <= timing.total_us, "{stage}: {timing:?}");
+    for (stage, before) in stages.iter().zip(before) {
+        let added = rounds(&runtime, stage) - before;
+        // The pressure snapshot belongs to a built round: an idle call takes none.
+        let expected = if *stage == "pressure_snapshot" { 0 } else { 3 };
+        assert_eq!(added, expected, "{stage}: {added} rounds over three quiet ticks, expected {expected}");
     }
-    assert_eq!(stats.storage_manager_runs, 0, "an idle tick counted a storage-manager run");
+    let stats = runtime.stats();
+    for stage in &stages {
+        if let Some(timing) = stats.storage_manager_stage_timing.get(*stage) {
+            assert!(timing.max_us <= timing.total_us, "{stage}: {timing:?}");
+        }
+    }
+    assert_eq!(stats.storage_manager_runs, runs_before, "an idle tick counted a storage-manager run");
 }
 
 #[test]

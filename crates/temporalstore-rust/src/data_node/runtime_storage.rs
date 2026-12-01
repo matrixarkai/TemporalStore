@@ -2735,19 +2735,37 @@ fn record_pressure_phases(
         slot: HeavySlot,
         timed: &mut Vec<(&'static str, u64)>,
     ) -> Option<StorageManagerLoopReport> {
+        // SLAB COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
+        // decides inside its own call: an idle call answers from memory (the store gate, the
+        // quarantine age, the recorded log front) and builds no round, a slab being emptied takes
+        // one bounded step, and a due collection builds its round. The call is timed under the
+        // stage's name unless it built a round, which times itself; it is reported as having run
+        // only when it collected, destroyed or retired something.
+        if slot == HeavySlot::PageGc {
+            if !options.enable_block_gc {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let stage = BlockGcStage { runtime: self };
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let context = StageContext { options, plan: None };
+            let (_, report) = stage.run(shard_id, &mut state.cursors.page, &mut budget, &context);
+            self.note_round_overrun(started.elapsed(), period);
+            let round_timed_itself = report
+                .stage_spans
+                .iter()
+                .any(|span| span.stage == "reclaim_page" && span.executed);
+            if !round_timed_itself {
+                timed.push(("reclaim_page", started.elapsed().as_micros() as u64));
+            }
+            return slot_made_progress(slot, &report).then_some(report);
+        }
         {
             let now = std::time::Instant::now();
             let gate = match slot {
                 // A compaction pass underway resumes on every tick until it is done; a new pass
                 // starts on the tick its gate opens.
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
-                // A slab-collection scan underway resumes on every tick until its window is done, and
-                // a slab being emptied takes a step on every tick until its move completes.
-                HeavySlot::PageGc
-                    if state.cursors.page.after_slab_id.is_some() || state.cursors.page.victim.is_some() =>
-                {
-                    SlotGate::Counter(true)
-                }
                 HeavySlot::WalReclaim => {
                     // The write-ahead-log stage's dump also answers an index log over its floor.
                     let image = match state.index_image_bytes {
@@ -2764,17 +2782,6 @@ fn record_pressure_phases(
                         SlotGate::Period if index_log_over_floor => SlotGate::Counter(true),
                         SlotGate::Period => SlotGate::Period,
                     }
-                }
-                HeavySlot::PageGc => {
-                    let listings = match state.slab_listing_inputs {
-                        Some((at, work)) if at.elapsed() < SLAB_LISTING_INPUTS_INTERVAL => work,
-                        _ => {
-                            let work = self.slab_listing_inputs(shard_id, options);
-                            state.slab_listing_inputs = Some((std::time::Instant::now(), work));
-                            work
-                        }
-                    };
-                    SlotGate::Counter(listings || self.slab_live_fraction_gate(options))
                 }
                 _ => self.slot_gate(shard_id, options, slot),
             };
@@ -2808,9 +2815,6 @@ fn record_pressure_phases(
             if slot == HeavySlot::WalReclaim && report.wal_reclaim_round.dumped {
                 // A dump changes the image the index log's floor is measured against.
                 state.index_image_bytes = None;
-            }
-            if slot == HeavySlot::PageGc && slot_made_progress(slot, &report) {
-                state.slab_listing_inputs = None;
             }
             let progressed = match index_log_before {
                 // Index collection progressed when the log it collects got shorter.
