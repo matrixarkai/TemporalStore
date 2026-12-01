@@ -137,6 +137,16 @@ pub(crate) struct StageCursors {
     pub(crate) compaction: super::compaction_stage::CompactionCursor,
     pub(crate) page: BlockGcCursor,
     pub(crate) index: IndexGcCursor,
+    pub(crate) wal: WalDumpCursor,
+}
+
+/// What the log-dump stage keeps between ticks: the newest dump image's size and when it was read.
+/// The index log's forced-dump floor is max(1 MiB, that size), and reading it is a directory listing,
+/// so it is read only once the index log is over the 1 MiB floor and then reused for a second; a
+/// dump the stage takes forgets it.
+#[derive(Default, Debug, Clone, Copy)]
+pub(crate) struct WalDumpCursor {
+    pub(crate) image_bytes: Option<(std::time::Instant, u64)>,
 }
 
 /// What the index-log collection stage keeps between ticks.
