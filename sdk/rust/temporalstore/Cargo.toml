@@ -22,7 +22,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = ["proxy"]
 direct = []
-proxy = []
+proxy = ["dep:ureq"]
 
 [[bin]]
 name = "matrixark_rust_proxy"
@@ -37,3 +37,4 @@ required-features = ["proxy"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
+ureq = { version = "3.5.2", default-features = false, optional = true }
