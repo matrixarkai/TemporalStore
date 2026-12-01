@@ -4800,13 +4800,17 @@ impl BlockGcStage<'_> {
         // configured, both are read from memory here. So the call answers from counters and
         // returns, as a stage called on every tick must: no pressure snapshot, no plan, no listing.
         let log_front = engine.log_front_inputs(shard);
+        // Something other than the dump frontier holds the front of the log: a follower or replay
+        // reader, a snapshot reference, a checkpoint floor. Its release moves no figure the idle
+        // check compares, so a round taken while it held proves nothing about the round after.
+        let held = !context.options.follower_replay_cursors.is_empty()
+            || !context.options.raft_snapshot_refs.is_empty()
+            || !context.options.block_gc_shared_store_cursors.is_empty()
+            || context.options.block_gc_checkpoint_floor_slab_id.is_some()
+            || context.options.block_gc_raft_install_floor_slab_id.is_some()
+            || engine.has_registered_replay_readers(shard);
         if options.enable_block_gc && !scan_page_slabs && cursor.after_slab_id.is_none() {
-            let retention_inputs = !context.options.follower_replay_cursors.is_empty()
-                || !context.options.raft_snapshot_refs.is_empty()
-                || !context.options.block_gc_shared_store_cursors.is_empty()
-                || context.options.block_gc_checkpoint_floor_slab_id.is_some()
-                || context.options.block_gc_raft_install_floor_slab_id.is_some()
-                || engine.has_registered_replay_readers(shard);
+            let retention_inputs = held;
             // Planted: every idle call builds the round again
             // (`an_idle_slab_collection_call_takes_no_pressure_snapshot` must fail).
             #[cfg(test)]
@@ -4866,7 +4870,21 @@ impl BlockGcStage<'_> {
                 None => Vec::new(),
             };
         }
-        cursor.log_front_seen = report.status.ok.then_some(log_front);
+        // THE FRONT IS RECORDED ONLY WHEN THE ROUND'S TRIM WAS FREE TO RUN. A round that ran while a
+        // retention input held the log, or whose trim the plan refused, trimmed nothing it could
+        // have; recording the front then let every later call take the idle path on a quiet store,
+        // and the pieces stayed until the next dump. A failed round asks again too.
+        let refused = report
+            .page_log_reclaim
+            .as_ref()
+            .is_some_and(|trim| !trim.plan.safe_to_reclaim || !trim.plan.blocker_reasons.is_empty());
+        let free = report.status.ok && !held && !refused;
+        // Planted: the front is recorded after every round that ended ok
+        // (`a_quiet_store_trims_the_log_on_the_call_after_a_follower_releases_it` must fail).
+        #[cfg(test)]
+        let free = free
+            || (report.status.ok && std::env::var_os("TS_PLANT_LOG_FRONT_RECORDED_UNCONDITIONALLY").is_some());
+        cursor.log_front_seen = free.then_some(log_front);
         let (mut progress, work_done, status) = match report.gc_report.as_ref() {
             None => {
                 cursor.after_slab_id = None;
@@ -5993,6 +6011,98 @@ mod page_gate_is_timed {
             assert!(gate.max_us <= gate.total_us, "{gate:?}");
             assert!(timing.get("reclaim_page").is_none(), "a declined step must not claim a collection row");
         }
+    }
+
+    /// A QUIET STORE TRIMS THE LOG ON THE CALL AFTER A FOLLOWER RELEASES IT. One cursor is kept
+    /// across every call, as the tick keeps it. A round taken while a follower cursor holds the log
+    /// trims nothing; the follower then releases, and nothing else moves (no write, no dump). The
+    /// very next call must build a round and drop the rolled pieces the dump covers, not answer
+    /// idle from a log front it recorded while the log was held. Planted fault
+    /// `TS_PLANT_LOG_FRONT_RECORDED_UNCONDITIONALLY`: the front is recorded after the held round,
+    /// the next call goes idle, and nothing is dropped.
+    #[test]
+    fn a_quiet_store_trims_the_log_on_the_call_after_a_follower_releases_it() {
+        use crate::engine::reports::BucketDumpFollowerReplayCursor;
+        use crate::types::{Command, ExecuteRequest};
+
+        struct RestoreWalRoll;
+        impl Drop for RestoreWalRoll {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+            }
+        }
+        let _roll = RestoreWalRoll;
+        crate::wal::set_wal_segment_bytes_for_test(Some(1024));
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        for version in 0..2u8 {
+            for index in 0..64u8 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("release-{index:04}"),
+                        value: vec![version.wrapping_add(index); 64],
+                    },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+        }
+        let wal = engine.write_ahead_log_store();
+        wal.flush(1).unwrap();
+        let info = wal.info(1).unwrap();
+        let pieces = crate::wal::wal_piece_extents_for_test(info.path.parent().unwrap(), 1);
+        assert!(pieces.iter().filter(|(_, named, _, _)| named.is_some()).count() >= 2, "CONTROL: no rolled piece");
+
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let dump_options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "CONTROL: the dump did not complete: {dump:?}");
+        engine.publish_block_slab_live_bytes();
+
+        // ONE cursor for every call.
+        let mut cursor = BlockGcCursor::default();
+        let mut call = |options: &StorageManagerOptions| {
+            let context = StageContext { options, plan: None };
+            let (_, report) = BlockGcStage { runtime: &runtime }.run(
+                1, &mut cursor, &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX), &context,
+            );
+            assert!(report.status.ok, "{report:?}");
+            report
+        };
+        let mut options = StorageManagerOptions { enable_block_gc: true, ..Default::default() };
+        options.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
+            shard_id: 1, follower_id: "release-reader".into(), ..Default::default()
+        });
+        let held = call(&options).page_log_reclaim.expect("CONTROL: the held round ran no trim");
+        assert!(held.plan.follower_cursor_block_count > 0, "CONTROL: the follower did not hold the log: {held:?}");
+        assert_eq!(held.wal_segments_dropped, 0, "CONTROL: a held round dropped pieces");
+        assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()), "CONTROL: a piece went while held");
+
+        options.follower_replay_cursors.clear();
+        let released = call(&options);
+        let trim = released
+            .page_log_reclaim
+            .expect("the call after the release answered idle and trimmed nothing");
+        assert!(trim.wal_segments_dropped > 0, "the call after the release dropped no piece: {trim:?}");
+        assert!(
+            pieces.iter().any(|(path, named, _, _)| named.is_some() && !path.is_file()),
+            "every rolled piece is still on disk after the release"
+        );
     }
 
     /// THE DURABLE DUMP SEQUENCE SURVIVES A RESTART WITH NO NEW DUMP. A completed dump records its

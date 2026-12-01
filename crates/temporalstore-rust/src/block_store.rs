@@ -3387,13 +3387,6 @@ impl BlockStore {
         let mut budget_exhausted = false;
         let trash_exists = inner.unlocked(|| Ok(trash_dir.try_exists()?))?;
         if !trash_exists {
-            // NO QUARANTINE DIRECTORY IS AN EMPTY QUARANTINE, and is known to be one. Without saying
-            // so, a store that never set a slab aside never read as waiting, and every idle call of
-            // the slab stage purged again to find nothing.
-            if inner.quarantine_epoch == start_epoch {
-                inner.quarantine_known_empty = true;
-                inner.quarantine_checked_arrivals = arrivals_seen;
-            }
             return Ok(BlockStorePurgeDelayedDestroyReport {
                 max_slabs_per_round,
                 ..Default::default()
