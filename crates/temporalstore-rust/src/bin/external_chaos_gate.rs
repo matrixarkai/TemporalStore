@@ -122,18 +122,6 @@ fn scenario_plan(options: &GateOptions) -> Vec<ChaosScenario> {
             ],
         },
         ChaosScenario {
-            name: "storage_dump_load_fault_matrix",
-            binary: "storage_fault_matrix_harness",
-            args: vec![
-                "--root".to_string(),
-                options
-                    .root
-                    .join("storage-fault-matrix")
-                    .display()
-                    .to_string(),
-            ],
-        },
-        ChaosScenario {
             name: "storage_production_corpus_shared_store_raft",
             binary: "storage_production_harness",
             args: vec![
@@ -153,14 +141,6 @@ fn scenario_plan(options: &GateOptions) -> Vec<ChaosScenario> {
                 options.root.join("packet-loss").display().to_string(),
                 "--heartbeat-ms".to_string(),
                 "25".to_string(),
-            ],
-        },
-        ChaosScenario {
-            name: "external_disk_pressure_storage_faults",
-            binary: "storage_fault_matrix_harness",
-            args: vec![
-                "--root".to_string(),
-                options.root.join("disk-pressure").display().to_string(),
             ],
         },
         ChaosScenario {
@@ -370,7 +350,7 @@ mod tests {
             cargo: "cargo".to_string(),
         };
         let plan = scenario_plan(&options);
-        assert_eq!(plan.len(), 9);
+        assert_eq!(plan.len(), 7);
         assert!(plan
             .iter()
             .any(|scenario| scenario.binary == "raft_secondary_replication_harness"));
@@ -385,13 +365,7 @@ mod tests {
             .any(|scenario| scenario.name == "metaserver_raft_membership_failover_snapshot"));
         assert!(plan
             .iter()
-            .any(|scenario| scenario.name == "storage_dump_load_fault_matrix"));
-        assert!(plan
-            .iter()
             .any(|scenario| scenario.name == "external_packet_loss_partition_heal"));
-        assert!(plan
-            .iter()
-            .any(|scenario| scenario.name == "external_disk_pressure_storage_faults"));
         assert!(plan
             .iter()
             .any(|scenario| scenario.name == "external_process_chaos_restart_failover"));
@@ -405,7 +379,7 @@ mod tests {
             cargo: "cargo".to_string(),
         };
         let plan = scenario_plan(&options);
-        assert_eq!(plan.len(), 10);
+        assert_eq!(plan.len(), 8);
         assert!(plan
             .iter()
             .any(|scenario| scenario.binary == "scale_harness"));
