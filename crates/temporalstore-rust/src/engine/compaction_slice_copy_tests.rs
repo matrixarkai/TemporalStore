@@ -859,6 +859,47 @@ fn the_slab_mover_steps_one_slab_off_bounded_by_buckets_and_bytes() {
     }
 }
 
+/// A DIRECT COMPACTION OF A SHARD WITH LIVE BLOCKS ON ITS WRITER'S SLAB SUCCEEDS. The pass appends to
+/// that slab, so it is the pass's target and is not drained: the operator's compact request moves
+/// every other live block and leaves the writer's slab where it is. Naming the writer's slab in the
+/// drain set made the pass refuse (`compaction_target_is_draining`).
+#[test]
+fn a_direct_compaction_with_live_blocks_on_the_writer_slab_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (mut expected, drain) = seed(&engine);
+    // Live blocks on the writer's slab too.
+    for i in 0..32 {
+        let key = format!("on-writer-{i}");
+        let value = value_of(i, 3);
+        assert!(engine
+            .execute(ExecuteRequest { shard_id: 1, command: Command::StringSet { key: key.clone(), value: value.clone() } })
+            .status
+            .ok);
+        expected.insert(key, value);
+    }
+    let writer = engine.block_store.writer_slab_for_shard(1).unwrap().expect("the writer has a slab");
+    let on_writer = engine.shards.with_state(1, |owner_state| {
+        collect_live_block_entries(owner_state.unwrap())
+            .into_iter()
+            .filter(|entry| entry.address.block_slab_id() == writer)
+            .count()
+    });
+    assert!(on_writer > 0, "CONTROL: no live block on the writer's slab, so this proves nothing");
+    let report = engine.compact_shard_blocks(1).expect("a direct compaction refused");
+    assert!(report.rewritten_block_refs > 0, "the direct compaction moved nothing");
+    assert_eq!(engine.block_store.writer_slab_for_shard(1).unwrap(), Some(writer), "the pass changed the writer's slab");
+    engine.shards.with_state(1, |owner_state| {
+        let left = collect_live_block_entries(owner_state.unwrap())
+            .into_iter()
+            .filter(|entry| drain.contains(&entry.address.block_slab_id()))
+            .count();
+        assert_eq!(left, 0, "the direct compaction left live blocks on the sealed slabs");
+    });
+    assert!(wrong_keys(&engine, &expected).is_empty(), "a key changed across the direct compaction");
+    assert_tally_agrees(&engine, "after the direct compaction");
+}
+
 /// THE SIZE-TIERED MERGE HINT, case by case. Blocks are given oldest first as (length, held only by
 /// the log). Tiers are 1 KiB, 2 KiB, 4 KiB, ...; a tier merges once it holds more than two blocks; a
 /// block in the log stops the hint.

@@ -2636,7 +2636,18 @@ fn expiry_scan_budget(limit: usize) -> usize {
     ) -> Result<ShardCompactionReport, Status> {
         let drain_block_slab_ids = match drain_block_slab_ids {
             Some(drain) => drain,
-            None => self.live_block_slab_ids(shard_id).into_iter().collect(),
+            // EVERY LIVE SLAB BUT THE ONE THE SHARD'S WRITER IS FILLING. A pass appends what it moves
+            // to that slab, so it is the pass's target and can never be one it drains: naming it here
+            // made every direct compaction of a shard with live blocks on its writer's slab refuse
+            // (`compaction_target_is_draining`). Blocks already on the writer's slab stay where they are,
+            // as a write's do.
+            None => {
+                let writer = self.block_store.writer_slab_for_shard(shard_id).ok().flatten();
+                self.live_block_slab_ids(shard_id)
+                    .into_iter()
+                    .filter(|slab| Some(*slab) != writer)
+                    .collect()
+            }
         };
         let diagnostics = self
             .shards
