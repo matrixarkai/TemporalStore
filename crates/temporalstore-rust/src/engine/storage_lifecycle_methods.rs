@@ -135,6 +135,15 @@ mod eviction_owner_recency_tests;
 pub(crate) static DIRTY_DRAIN_VISITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// The same count for the calling thread only. The drain runs on the thread that asked for the
+    /// dump, so a test reads its own dump here; the process-wide count above also moves with every
+    /// other test's dump and is reset by none of them.
+    pub(crate) static DIRTY_DRAIN_VISITS_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Bucket-recency entries COPIED on the way into an eviction round, across every call.
 ///
 /// The round used to clone the whole `bucket_recency` map before looking at which selection path
@@ -1656,6 +1665,8 @@ impl TemporalEngine {
                 // removes: it visits the cleared buckets' key sets and nothing else.
                 let dropped = shard.dirty_objects.drain_buckets(&cleared_buckets);
                 DIRTY_DRAIN_VISITS.fetch_add(dropped as u64, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                DIRTY_DRAIN_VISITS_ON_THIS_THREAD.with(|count| count.set(count.get() + dropped as u64));
             }
             // THE DUMP RECORDS WHERE IT LEFT THE LOGS, once, here -- after the clear, under the
             // same write hold -- and the index collection reads it instead of recomputing it from
