@@ -392,7 +392,8 @@ fn main() {
         eprintln!(
             "matrixark_storage_manager_scheduler interval_ms={storage_manager_interval_ms} \
              tick_ms={storage_manager_tick_ms} \
-             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc              evict_enabled={}",
+             phases=prepare,reclaim,expire,evict,page_gc,compaction,index_gc \
+             evict_enabled={}",
             storage_manager_options.enable_evict
         );
         if storage_manager_tick_ms == 0 {
