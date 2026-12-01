@@ -9,7 +9,7 @@ mod scalar_pressure_tests;
 
 use super::round_budget::{
     options_for_slot, BoundedStage, HeavySlot, BlockGcCursor, IndexGcCursor, ReclaimVictim, ShardRoundState, StageBudget,
-    StageContext, StageProgress, StageStep,
+    StageContext, StageProgress, StageStep, WalDumpCursor,
 };
 use super::*;
 use std::sync::atomic::Ordering;
@@ -299,6 +299,123 @@ impl DataNodeRuntime {
 }
 
 impl DataNodeRuntime {
+    /// THE LOG STAGE'S DUMP, ONE IMPLEMENTATION for the round's `reclaim_wal` block and for
+    /// [`WalDumpStage`]: the periodic value move, the dump through the lifecycle apply (its plan,
+    /// capture and write), the clear, and the stage's counters and phase rows. The caller has
+    /// already decided the stage is due.
+    fn wal_stage_dump(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        gate_pressure: bool,
+        index_log_over_floor: bool,
+        detailed_report: bool,
+    ) -> (StorageManagerWalReclaimRound, StorageLifecycleReport) {
+        #[cfg(test)]
+        WAL_STAGE_DUMP_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
+        let dump_started = std::time::Instant::now();
+        // Publish relocated addresses before the dump captures their generations.
+        let moved_blocks = self.inner.engine.materialize_periodic_resident_blocks(
+            shard_id, options.max_dump_buckets_per_round,
+        );
+        wal_reclaim_round.moved_blocks = moved_blocks;
+        record_wal_stage_phase(&self.inner, "move", dump_started);
+        let dump_call_started = std::time::Instant::now();
+        // INTERIM: AT THE SHIPPED CAP, EVERY DIRTY BUCKET. A dump still writes the shard's WHOLE
+        // index image however few buckets it selects, so a capped dump costs what an uncapped
+        // one does and the cap only multiplies image writes; capped at the shipped 200, a 100k
+        // run's dump floor fell behind its writes and the log stopped trimming. Until a dump
+        // writes only the buckets it selects, a round at the shipped cap dumps them all. A cap a
+        // caller set explicitly is still honoured. The planted switch
+        // `TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP` keeps the shipped cap.
+        let shipped_cap = options.max_dump_buckets_per_round
+            == crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND;
+        #[cfg(test)]
+        let shipped_cap = shipped_cap && std::env::var_os("TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP").is_none();
+        let dump_cap = if shipped_cap { 0 } else { options.max_dump_buckets_per_round };
+        let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
+            item_amplification_full_dump_ppm: 0,
+            shard_id,
+            selected_dump_buckets: Vec::new(),
+            max_dump_buckets_per_round: dump_cap,
+            // Opened only by an unclaimed bucket or by an index log over its floor:
+            // thresholds of zero, which the plan's own gate (`dump_gate_delays`) reads
+            // as "never wait".
+            min_undumped_wal_records: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_records } else { 0 },
+            min_undumped_wal_bytes: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_bytes } else { 0 },
+            purge_delayed_destroy: false,
+            purge_delayed_destroy_slab_ids: None,
+            prune_bucket_dump_manifests: false,
+            roll_forward_bucket_dump_installs: false,
+            follower_replay_cursors: options.follower_replay_cursors.clone(),
+            block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+            block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+            block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+            block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+            block_gc_delayed_destroy_grace_ms: 0,
+            warm_cache: false,
+        }, detailed_report);
+        record_wal_stage_phase(&self.inner, "dump", dump_call_started);
+        // Inside the dump call: its plan, its capture and write, and the rest of the step.
+        for (phase, key) in [
+            ("dump.plan", "timing_plan_us"),
+            ("dump.capture", "timing_dump_us"),
+            ("dump.after", "timing_after_dump_us"),
+        ] {
+            if let Some(us) = response.report.storage_lifecycle_metrics.get(key).copied() {
+                record_wal_stage_phase_us(&self.inner, phase, us);
+            }
+        }
+        // And inside the dump's capture: one entry per phase of the dump itself.
+        for (key, us) in &response.report.storage_lifecycle_metrics {
+            if let Some(phase) = key.strip_prefix("timing_dump_phase_").and_then(|rest| rest.strip_suffix("_us")) {
+                record_wal_stage_phase_us(&self.inner, &format!("dump.capture.{phase}"), *us);
+            }
+        }
+        let after_dump_started = std::time::Instant::now();
+        if let Some(manifest) = response.report.dump_manifest.as_ref() {
+            clear_dirty_shard_buckets(
+                &self.inner.dirty,
+                &self.inner.engine,
+                shard_id,
+                &manifest.bucket_ids,
+            );
+            let mut stats = self
+                .inner
+                .stats
+                .lock()
+                .expect("runtime stats lock poisoned");
+            stats.dump_runs += 1;
+            stats.storage_manager_reclaim_wal_runs += 1;
+            if !gate_pressure {
+                // The gate stayed shut: the index log asked, or else an unclaimed bucket did.
+                if index_log_over_floor {
+                    stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
+                } else {
+                    stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty += 1;
+                }
+            }
+            let unclaimed = response.report.plan.selected_unclaimed_dump_buckets as u64;
+            stats.storage_manager_dump_unclaimed_buckets =
+                stats.storage_manager_dump_unclaimed_buckets.saturating_add(unclaimed);
+            stats.storage_manager_dump_unclaimed_buckets_last_round = unclaimed;
+            let dump_us = dump_started.elapsed().as_micros() as u64;
+            stats.storage_manager_dump_buckets = stats
+                .storage_manager_dump_buckets
+                .saturating_add(manifest.bucket_ids.len() as u64);
+            stats.storage_manager_dump_logical_bytes = stats
+                .storage_manager_dump_logical_bytes
+                .saturating_add(manifest.logical_bytes);
+            stats.storage_manager_dump_us_total =
+                stats.storage_manager_dump_us_total.saturating_add(dump_us);
+            stats.storage_manager_dump_us_max = stats.storage_manager_dump_us_max.max(dump_us);
+        }
+        wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
+        record_wal_stage_phase(&self.inner, "clear", after_dump_started);
+        (wal_reclaim_round, response.report)
+    }
+
     fn reclaim_page_log(
         &self,
         shard_id: ShardId,
@@ -946,6 +1063,8 @@ fn record_pressure_phases(
         options: &StorageManagerOptions,
         detailed_report: bool,
     ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan, [(&'static str, u64); 5]) {
+        #[cfg(test)]
+        PRESSURE_SNAPSHOT_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let phase_started = std::time::Instant::now();
         let (plan, undumped_wal_bytes) = self
             .inner
@@ -1324,106 +1443,10 @@ fn record_pressure_phases(
         // This stage publishes dumps. Physical log retirement belongs to slab collection.
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
-            let dump_started = std::time::Instant::now();
-            // Publish relocated addresses before the dump captures their generations.
-            let moved_blocks = self.inner.engine.materialize_periodic_resident_blocks(
-                shard_id, options.max_dump_buckets_per_round,
-            );
-            wal_reclaim_round.moved_blocks = moved_blocks;
-            record_wal_stage_phase(&self.inner, "move", dump_started);
-            let dump_call_started = std::time::Instant::now();
-            // INTERIM: AT THE SHIPPED CAP, EVERY DIRTY BUCKET. A dump still writes the shard's WHOLE
-            // index image however few buckets it selects, so a capped dump costs what an uncapped
-            // one does and the cap only multiplies image writes; capped at the shipped 200, a 100k
-            // run's dump floor fell behind its writes and the log stopped trimming. Until a dump
-            // writes only the buckets it selects, a round at the shipped cap dumps them all. A cap a
-            // caller set explicitly is still honoured. The planted switch
-            // `TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP` keeps the shipped cap.
-            let shipped_cap = options.max_dump_buckets_per_round
-                == crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND;
-            #[cfg(test)]
-            let shipped_cap = shipped_cap && std::env::var_os("TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP").is_none();
-            let dump_cap = if shipped_cap { 0 } else { options.max_dump_buckets_per_round };
-            let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
-                item_amplification_full_dump_ppm: 0,
-                shard_id,
-                selected_dump_buckets: Vec::new(),
-                max_dump_buckets_per_round: dump_cap,
-                // Opened only by an unclaimed bucket or by an index log over its floor:
-                // thresholds of zero, which the plan's own gate (`dump_gate_delays`) reads
-                // as "never wait".
-                min_undumped_wal_records: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_records } else { 0 },
-                min_undumped_wal_bytes: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_bytes } else { 0 },
-                purge_delayed_destroy: false,
-                purge_delayed_destroy_slab_ids: None,
-                prune_bucket_dump_manifests: false,
-                roll_forward_bucket_dump_installs: false,
-                follower_replay_cursors: options.follower_replay_cursors.clone(),
-                block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
-                block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
-                block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
-                block_gc_delayed_destroy_grace_ms: 0,
-                warm_cache: false,
-            }, detailed_report);
-            record_wal_stage_phase(&self.inner, "dump", dump_call_started);
-            // Inside the dump call: its plan, its capture and write, and the rest of the step.
-            for (phase, key) in [
-                ("dump.plan", "timing_plan_us"),
-                ("dump.capture", "timing_dump_us"),
-                ("dump.after", "timing_after_dump_us"),
-            ] {
-                if let Some(us) = response.report.storage_lifecycle_metrics.get(key).copied() {
-                    record_wal_stage_phase_us(&self.inner, phase, us);
-                }
-            }
-            // And inside the dump's capture: one entry per phase of the dump itself.
-            for (key, us) in &response.report.storage_lifecycle_metrics {
-                if let Some(phase) = key.strip_prefix("timing_dump_phase_").and_then(|rest| rest.strip_suffix("_us")) {
-                    record_wal_stage_phase_us(&self.inner, &format!("dump.capture.{phase}"), *us);
-                }
-            }
-            let after_dump_started = std::time::Instant::now();
-            if let Some(manifest) = response.report.dump_manifest.as_ref() {
-                clear_dirty_shard_buckets(
-                    &self.inner.dirty,
-                    &self.inner.engine,
-                    shard_id,
-                    &manifest.bucket_ids,
-                );
-                let mut stats = self
-                    .inner
-                    .stats
-                    .lock()
-                    .expect("runtime stats lock poisoned");
-                stats.dump_runs += 1;
-                stats.storage_manager_reclaim_wal_runs += 1;
-                if !gate_pressure {
-                    // The gate stayed shut: the index log asked, or else an unclaimed bucket did.
-                    if index_log_over_floor {
-                        stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
-                    } else {
-                        stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty += 1;
-                    }
-                }
-                let unclaimed = response.report.plan.selected_unclaimed_dump_buckets as u64;
-                stats.storage_manager_dump_unclaimed_buckets =
-                    stats.storage_manager_dump_unclaimed_buckets.saturating_add(unclaimed);
-                stats.storage_manager_dump_unclaimed_buckets_last_round = unclaimed;
-                let dump_us = dump_started.elapsed().as_micros() as u64;
-                stats.storage_manager_dump_buckets = stats
-                    .storage_manager_dump_buckets
-                    .saturating_add(manifest.bucket_ids.len() as u64);
-                stats.storage_manager_dump_logical_bytes = stats
-                    .storage_manager_dump_logical_bytes
-                    .saturating_add(manifest.logical_bytes);
-                stats.storage_manager_dump_us_total =
-                    stats.storage_manager_dump_us_total.saturating_add(dump_us);
-                stats.storage_manager_dump_us_max = stats.storage_manager_dump_us_max.max(dump_us);
-            }
-            wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
-            lifecycle_report = Some(response.report);
-            record_wal_stage_phase(&self.inner, "clear", after_dump_started);
+            let (round, report) =
+                self.wal_stage_dump(shard_id, &options, gate_pressure, index_log_over_floor, detailed_report);
+            wal_reclaim_round = round;
+            lifecycle_report = Some(report);
             executed_stages.push("reclaim_wal".to_string());
         } else if !options.enable_wal_reclaim {
             skipped_stages.push("reclaim_wal_disabled".to_string());
@@ -5064,6 +5087,248 @@ fn index_step_report(
         report.skipped_stages = vec!["reclaim_index_idle".to_string()];
     }
     report
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pressure snapshots built on this thread (each one builds a lifecycle plan).
+    pub(crate) static PRESSURE_SNAPSHOT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Log-stage dumps started on this thread (each one builds the dump's lifecycle plan).
+    pub(crate) static WAL_STAGE_DUMP_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// PLANT: the log-dump stage asks the round's pressure snapshot before its gate, the shape the
+    /// stage replaced. `an_idle_log_dump_tick_builds_no_snapshot_and_no_plan` must fail with it on.
+    pub(crate) static WAL_DUMP_STAGE_ASKS_THE_ROUND_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// THE LOG-DUMP STAGE, CALLED ON EVERY TICK AND IDLE FROM COUNTERS ALONE.
+///
+/// It answers "is a dump due" the way the dump gate of the log has to be answered: from the
+/// undumped log above the oldest dirty claim (the shard's published dirty count and oldest claim and
+/// the log's byte marks), a dirty bucket that names no claim, and the index log over its forced-dump
+/// floor -- no pressure snapshot, no lifecycle plan, no shard walk. Only a due stage dumps, through
+/// the same [`DataNodeRuntime::wal_stage_dump`] the round uses, so the two cannot drift.
+///
+/// THE DUMP CAP IS STILL THE INTERIM ONE. A dump captures the shard's whole index image however few
+/// buckets it selects, so at the shipped cap the dump takes every dirty bucket (#3752); the 200-bucket
+/// cap returns when a dump captures only the buckets it selects.
+pub(crate) struct WalDumpStage<'a> {
+    pub(crate) runtime: &'a DataNodeRuntime,
+}
+
+impl WalDumpStage<'_> {
+    pub(crate) fn run(
+        &self,
+        shard: ShardId,
+        cursor: &mut WalDumpCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> (StageStep, StorageManagerLoopReport) {
+        let started = std::time::Instant::now();
+        let options = context.options;
+        let runtime = self.runtime;
+        let idle = || {
+            (
+                StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() },
+                wal_dump_step_report(shard, started, StorageManagerWalReclaimRound::default(), None),
+            )
+        };
+        if !options.enable_wal_reclaim {
+            return idle();
+        }
+        #[cfg(test)]
+        if WAL_DUMP_STAGE_ASKS_THE_ROUND_FOR_PLANT.with(std::cell::Cell::get) {
+            let _ = runtime.storage_manager_pressure_snapshot_with_report_details(shard, options, false);
+        }
+        let engine = &runtime.inner.engine;
+        let (gate_pressure, unclaimed_dirty) = if engine.dirty_bucket_count(shard) == 0 {
+            (false, false)
+        } else if engine.oldest_dirty_claim(shard).is_none() {
+            // A dirty bucket with no log claim: the published front of the claim-ordered dirty set
+            // reads nothing exactly then. It adds nothing to the undumped figures, and only a dump
+            // clears it.
+            (false, true)
+        } else {
+            let bytes = engine.undumped_wal_bytes(shard);
+            let records = engine.undumped_wal_records(shard);
+            let byte_gate = options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
+            (records >= options.min_undumped_wal_records.max(1) || byte_gate, false)
+        };
+        #[cfg(test)]
+        let unclaimed_dirty = unclaimed_dirty && std::env::var_os("TS_PLANT_NO_UNCLAIMED_TRIGGER").is_none();
+        // The index log over its forced-dump floor, max(1 MiB, the newest image). Its length is the
+        // ledger's (no IO); the image size is a listing, read only past the 1 MiB floor and reused
+        // for a second.
+        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        let index_log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
+        let index_log_over_floor = floor != 0 && index_log_bytes >= floor && {
+            let image = match cursor.image_bytes {
+                Some((at, bytes)) if at.elapsed() < SLAB_LISTING_INPUTS_INTERVAL => bytes,
+                _ => {
+                    let bytes = engine.latest_bucket_dump_image_bytes(shard);
+                    cursor.image_bytes = Some((std::time::Instant::now(), bytes));
+                    bytes
+                }
+            };
+            index_log_forces_dump(index_log_bytes, floor, floor.max(image))
+        };
+        #[cfg(test)]
+        let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
+        if !(gate_pressure || unclaimed_dirty || index_log_over_floor) {
+            return idle();
+        }
+        let (round, report) =
+            runtime.wal_stage_dump(shard, options, gate_pressure, index_log_over_floor, false);
+        if round.dumped {
+            // A dump changes the image the index log's floor is measured against.
+            cursor.image_bytes = None;
+        }
+        let buckets = report.dump_manifest.as_ref().map_or(0, |manifest| manifest.bucket_ids.len() as u64);
+        budget.spend(buckets);
+        (
+            StageStep { progress: StageProgress::Done, work_done: buckets, status: Status::ok() },
+            wal_dump_step_report(shard, started, round, Some(report)),
+        )
+    }
+}
+
+impl BoundedStage for WalDumpStage<'_> {
+    type Cursor = WalDumpCursor;
+    const NAME: &'static str = "reclaim_wal";
+
+    fn step(
+        &self,
+        shard: ShardId,
+        cursor: &mut WalDumpCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> StageStep {
+        self.run(shard, cursor, budget, context).0
+    }
+}
+
+/// The loop report of a log-dump stage call: it builds no round, so it carries only what ran.
+fn wal_dump_step_report(
+    shard_id: ShardId,
+    started: std::time::Instant,
+    round: StorageManagerWalReclaimRound,
+    lifecycle: Option<StorageLifecycleReport>,
+) -> StorageManagerLoopReport {
+    let worked = lifecycle.is_some();
+    let mut report = reclaim_step_report(shard_id, Status::ok(), started, false);
+    if worked {
+        report.executed_stages = vec!["reclaim_wal".to_string()];
+        report.skipped_stages = Vec::new();
+    } else {
+        report.skipped_stages = vec!["reclaim_wal_idle".to_string()];
+    }
+    report.wal_reclaim_round = round;
+    report.lifecycle_report = lifecycle;
+    report
+}
+
+#[cfg(test)]
+mod wal_dump_stage_tests {
+    use super::*;
+
+    const SHARD: u64 = 1;
+
+    fn runtime_over(root: &std::path::Path) -> (TemporalEngine, DataNodeRuntime) {
+        let engine = TemporalEngine::with_local_dirs(64 << 20,
+            root.join("cache"), root.join("blocks"), root.join("indexes"));
+        engine.load_shard(SHARD);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4,
+                max_background_queue_depth: 2 });
+        (engine, runtime)
+    }
+
+    fn write(engine: &TemporalEngine, item: usize) {
+        assert!(engine.execute(crate::types::ExecuteRequest { shard_id: SHARD,
+            command: crate::types::Command::StringSet {
+                key: format!("wal-dump-stage-{item:07}"), value: vec![b'w'; 64],
+            },
+        }).status.ok);
+    }
+
+    fn call(runtime: &DataNodeRuntime, cursor: &mut WalDumpCursor, options: &StorageManagerOptions)
+        -> (StageProgress, StorageManagerLoopReport)
+    {
+        let mut budget = StageBudget::new(Duration::from_millis(10), u64::MAX);
+        let context = StageContext { options, plan: None };
+        let (step, report) = WalDumpStage { runtime }.run(SHARD, cursor, &mut budget, &context);
+        (step.progress, report)
+    }
+
+    fn snapshots() -> u64 {
+        PRESSURE_SNAPSHOT_BUILDS.with(std::cell::Cell::get)
+    }
+
+    fn dumps() -> u64 {
+        WAL_STAGE_DUMP_CALLS.with(std::cell::Cell::get)
+    }
+
+    fn idle_ticks_build_nothing(plant: bool) -> (u64, u64) {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(root.path());
+        for item in 0..32 {
+            write(&engine, item);
+        }
+        // NON-VACUITY: the shard is dirty, so only the byte gate keeps the stage idle.
+        assert!(engine.dirty_bucket_count(SHARD) > 0, "CONTROL: the writes dirtied no bucket");
+        let options = StorageManagerOptions::default();
+        assert!(engine.undumped_wal_bytes(SHARD) < options.min_undumped_wal_bytes,
+            "CONTROL: the fixture is over the shipped byte gate");
+        let mut cursor = WalDumpCursor::default();
+        WAL_DUMP_STAGE_ASKS_THE_ROUND_FOR_PLANT.with(|cell| cell.set(plant));
+        let (snapshots_before, dumps_before) = (snapshots(), dumps());
+        for tick in 0..3 {
+            let (progress, report) = call(&runtime, &mut cursor, &options);
+            assert_eq!(progress, StageProgress::Idle, "tick {tick} was not idle");
+            assert!(report.skipped_stages.iter().any(|stage| stage == "reclaim_wal_idle"));
+        }
+        WAL_DUMP_STAGE_ASKS_THE_ROUND_FOR_PLANT.with(|cell| cell.set(false));
+        (snapshots() - snapshots_before, dumps() - dumps_before)
+    }
+
+    /// AN IDLE TICK BUILDS NOTHING: a dirty shard under the byte gate answers idle three times
+    /// without a pressure snapshot or a dump's plan.
+    #[test]
+    fn an_idle_log_dump_tick_builds_no_snapshot_and_no_plan() {
+        let (snapshots, dumps) = idle_ticks_build_nothing(false);
+        assert_eq!(snapshots, 0, "an idle tick built {snapshots} pressure snapshot(s)");
+        assert_eq!(dumps, 0, "an idle tick started {dumps} dump(s)");
+    }
+
+    /// PLANT: asking the round's snapshot before the gate is the shape the stage replaced, and the
+    /// first test's assertion must see it.
+    #[test]
+    fn a_log_dump_stage_that_asks_the_round_builds_a_snapshot_every_idle_tick() {
+        let (snapshots, _) = idle_ticks_build_nothing(true);
+        assert_eq!(snapshots, 3, "PLANT: the stage asked the round and built {snapshots} snapshot(s)");
+    }
+
+    /// A DUE TICK DUMPS, THEN THE STAGE IS IDLE AGAIN: over a one-byte gate the stage dumps through
+    /// the shared dump, clears the dirty set, and the next tick answers idle with nothing built.
+    #[test]
+    fn a_due_log_dump_tick_dumps_and_the_next_is_idle() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(root.path());
+        for item in 0..32 {
+            write(&engine, item);
+        }
+        let options = StorageManagerOptions { min_undumped_wal_bytes: 1, ..StorageManagerOptions::default() };
+        let mut cursor = WalDumpCursor::default();
+        let before = snapshots();
+        let (progress, report) = call(&runtime, &mut cursor, &options);
+        assert_eq!(progress, StageProgress::Done);
+        assert!(report.wal_reclaim_round.dumped, "the due tick did not dump: {:?}", report.wal_reclaim_round);
+        assert!(report.executed_stages.iter().any(|stage| stage == "reclaim_wal"));
+        assert_eq!(engine.dirty_bucket_count(SHARD), 0, "the dump left buckets dirty");
+        let (progress, _) = call(&runtime, &mut cursor, &options);
+        assert_eq!(progress, StageProgress::Idle, "the tick after the dump was not idle");
+        assert_eq!(snapshots() - before, 0, "the stage built a pressure snapshot");
+    }
 }
 
 #[cfg(test)]
