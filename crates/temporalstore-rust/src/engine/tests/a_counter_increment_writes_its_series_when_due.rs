@@ -363,7 +363,7 @@ fn copy_dir_cut_log(from: &std::path::Path, to: &std::path::Path, cut: usize) {
 #[test]
 fn a_counter_log_cut_mid_record_recovers_a_prefix_of_its_increments() {
     // No increment writes a block: the series is written at the dump (see
-    // `a_control_state_series_is_written_at_the_dump`), so the log carries every one of them.
+    // `a_control_state_series_reopens_after_a_dump_and_a_crash`), so the log carries every one.
     let probe = tempfile::tempdir().unwrap();
     let (_, wrote) = drive_and_drop(probe.path(), 120);
     assert!(wrote.iter().all(|wrote| !wrote), "an increment wrote a series block");
@@ -674,11 +674,11 @@ fn a_log_cut_mid_record_recovers_a_prefix_of_the_writes_of_every_counter_arm() {
     for arm in 0..4usize {
         let probe = tempfile::tempdir().unwrap();
         let (_, wrote) = drive(probe.path(), arm, 120);
-        assert!(wrote[0], "arm {arm}: the first write of a key must write its block");
-        let quiet = (20..wrote.len()).find(|&step| !wrote[step]).unwrap_or_else(|| panic!("arm {arm}: no write skipped its block"));
-        let due = (20..wrote.len()).find(|&step| wrote[step]).unwrap_or_else(|| panic!("arm {arm}: no later write wrote its block"));
+        // No write writes a block: the series is written at the dump (see
+        // `a_control_state_series_reopens_after_a_dump_and_a_crash`), so the log carries every one.
+        assert!(wrote.iter().all(|wrote| !wrote), "arm {arm}: a write wrote a series block");
         drop(probe);
-        for (label, step) in [("first write", 0usize), ("write without a block", quiet), ("write with a block", due)] {
+        for (label, step) in [("first write", 0usize), ("a later write", 40usize), ("a much later write", 100usize)] {
             let dir = tempfile::tempdir().unwrap();
             let (states, _) = drive(dir.path(), arm, step + 1);
             let full = states.len() - 1;

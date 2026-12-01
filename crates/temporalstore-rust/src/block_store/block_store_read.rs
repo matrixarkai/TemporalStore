@@ -385,7 +385,7 @@ impl BlockStore {
                 }
             }
         }
-        std::fs::create_dir_all(&root)?;
+        crate::served_storage::create_dir_all(&root)?;
         if !ticket.begin_irreversible() {
             return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
                 "slab replacement authority changed").into());
@@ -464,7 +464,7 @@ impl BlockStore {
 }
 
 fn verify_owned_import_prefix(path: &std::path::Path, incoming: &[u8]) -> std::io::Result<Option<u64>> {
-    let mut existing = match std::fs::File::open(path) {
+    let mut existing = match crate::served_storage::open_read(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),

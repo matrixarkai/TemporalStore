@@ -8,6 +8,13 @@ use super::*;
 // scope here. Anonymous, because only the methods are wanted.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 
+#[cfg(test)]
+thread_local! {
+    /// Planted: the dump writes no control-state series block, so a key no block ever named is not
+    /// anchored in the bucket index and the dump carries nothing for it.
+    pub(crate) static DUMP_SKIPS_CONTROL_STATE_SERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) struct ResidentStringCapture {
     handle: super::shard_state_registry::ShardStateHandle<ShardState>,
     pub(super) addresses: Vec<(std::sync::Arc<str>, crate::block_store::ElementEntry, u64)>,
@@ -1294,7 +1301,14 @@ impl TemporalEngine {
         // metadata refinement over the lossless disk-derived catalog, making the per-write
         // slab-manifest file unnecessary as the catalog's source of truth.
         if let Some(meta) = catalog {
-            let _ = self.block_store.install_slab_catalog(&meta.slabs);
+            if let Err(error) = self.block_store.adopt_shard_slabs(request.shard_id, &meta.slabs) {
+                return LoadShardResponse {
+                    status: Status::error(
+                        "slab_catalog_refused",
+                        format!("shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id),
+                    ),
+                };
+            }
         }
         let fresh_source = loaded.is_none()
             && replay_watermark == 0
@@ -2909,6 +2923,10 @@ impl TemporalEngine {
         self.materialize_resident_blocks_where(shard_id, |object_id| retiring.contains(&object_id))
     }
 
+    /// TEST ONLY. The oldest log-resident strings into blocks, a bounded count of them. No stage
+    /// runs it: a dump leaves strings in the log and the log-piece relocation moves them. Tests use
+    /// it to build a moved state, and `WAL_STAGE_MOVES_STRINGS_FOR_PLANT` puts it back in the dump.
+    #[cfg(test)]
     pub(crate) fn materialize_periodic_resident_blocks(
         &self,
         shard_id: ShardId,
@@ -3079,6 +3097,67 @@ impl TemporalEngine {
                 retired += 1;
             }
             retired
+        })
+    }
+
+    /// Writes the series block of every dirty control-state key in the given routing buckets, so
+    /// the dump of those buckets anchors each key in the bucket index and its image names a block
+    /// holding the whole series. Returns how many blocks it wrote. An empty set means every bucket.
+    ///
+    /// A CONTROL-STATE SERIES IS WRITTEN AT THE DUMP, NOT ON THE WRITE PATH. A counter write stages
+    /// the total it left in one bucket as a `control_counter` outcome and writes no block, so between
+    /// two dumps the log is the only durable copy of what changed. Without this a key that no block
+    /// ever named was not in the bucket index, the dump carried nothing for it, and once the reclaim
+    /// freed the log behind that dump a reopen served only the points written after it.
+    ///
+    /// Called for the buckets about to be captured, BEFORE the capture, like the container move; the
+    /// blocks it writes are buffered and made durable by the dump's barrier.
+    pub(super) fn write_control_state_series_in_buckets(
+        &self,
+        shard_id: ShardId,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        #[cfg(test)]
+        if DUMP_SKIPS_CONTROL_STATE_SERIES.with(std::cell::Cell::get) {
+            return 0;
+        }
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        let cache = self.cache.for_shard(shard_id);
+        handle.with_write(|state| {
+            let Some(shard) = state else {
+                return 0;
+            };
+            if shard.control_state().is_empty() {
+                return 0;
+            }
+            let (start, end) = shard.routing_range();
+            let dirty: Vec<String> = if buckets.is_empty() {
+                shard.dirty_objects.iter().map(str::to_string).collect()
+            } else {
+                buckets
+                    .iter()
+                    .flat_map(|bucket| shard.dirty_objects.keys_in_bucket(*bucket))
+                    .collect()
+            };
+            let mut written = 0usize;
+            for key in dirty {
+                if !shard.control_state().contains_key(key.as_str()) {
+                    continue;
+                }
+                super::trim_control_state_series(shard, &key, shard.control_state_max_size);
+                let Some(series) = shard.control_state().get(key.as_str()) else {
+                    continue;
+                };
+                let bytes = super::control_state_block::encode_control_state_block(series);
+                if super::append_control_state_block(
+                    &cache, &self.block_store, shard_id, shard, &key, &bytes, start, end, true,
+                ) {
+                    written += 1;
+                }
+            }
+            written
         })
     }
 

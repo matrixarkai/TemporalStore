@@ -140,14 +140,10 @@ pub(crate) struct StageCursors {
     pub(crate) wal: WalDumpCursor,
 }
 
-/// What the log-dump stage keeps between ticks: the newest dump image's size and when it was read.
-/// The index log's forced-dump floor is max(1 MiB, that size), and reading it is a directory listing,
-/// so it is read only once the index log is over the 1 MiB floor and then reused for a second; a
-/// dump the stage takes forgets it.
+/// What the log-dump stage keeps between ticks: nothing. Its index-log trigger is a fixed floor
+/// read from the ledger each tick.
 #[derive(Default, Debug, Clone, Copy)]
-pub(crate) struct WalDumpCursor {
-    pub(crate) image_bytes: Option<(std::time::Instant, u64)>,
-}
+pub(crate) struct WalDumpCursor {}
 
 /// What the index-log collection stage keeps between ticks.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

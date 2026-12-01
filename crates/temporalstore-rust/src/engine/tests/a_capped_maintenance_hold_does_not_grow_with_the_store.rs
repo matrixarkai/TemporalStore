@@ -214,10 +214,27 @@ fn a_finish_that_captures_the_whole_shard_is_counted_as_a_store_sized_hold() {
     println!("image finish hold {install} entries, records-only {capped}, at {SMALL} keys");
 }
 
+/// `len` pseudo-random bytes for value `seed`, the same each call: a compressor cannot shrink them.
+fn incompressible_value(seed: usize, len: usize) -> Vec<u8> {
+    let mut x = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        })
+        .collect()
+}
+
 /// LARGE VALUES HIT THE BYTE CAP BEFORE THE BUCKET CAP. 120 values of 48 KiB, about one a bucket:
 /// the round's 200 buckets would take them all in one install, 5.6 MiB of copying. The 1 MiB byte
 /// cap stops a round after about 22 of them -- one bucket over is allowed,
 /// since a bucket is taken whole -- and every value still moves and reads back.
+///
+/// The cap counts the bytes a block takes on its slab, the bytes the round copies, and blocks are
+/// stored compressed. So the values are pseudo-random: a value of one repeated byte stores in a few
+/// hundred bytes, all 120 fit under 1 MiB, and the cap is never reached.
 #[test]
 fn large_values_hit_the_byte_cap_before_the_bucket_cap() {
     const VALUES: usize = 120;
@@ -228,7 +245,7 @@ fn large_values_hit_the_byte_cap_before_the_bucket_cap() {
     for chunk in (0..VALUES).collect::<Vec<_>>().chunks(20) {
         let commands = chunk
             .iter()
-            .map(|i| Command::StringSet { key: format!("large-{i}"), value: vec![*i as u8; VALUE_BYTES] })
+            .map(|i| Command::StringSet { key: format!("large-{i}"), value: incompressible_value(*i, VALUE_BYTES) })
             .collect();
         assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
     }
@@ -256,7 +273,7 @@ fn large_values_hit_the_byte_cap_before_the_bucket_cap() {
         });
         match response.response {
             CommandResponse::Bytes { value: Some(bytes) } => {
-                assert_eq!(bytes, vec![i as u8; VALUE_BYTES], "large-{i} read back wrong");
+                assert_eq!(bytes, incompressible_value(i, VALUE_BYTES), "large-{i} read back wrong");
             }
             other => panic!("large-{i} did not read back: {other:?}"),
         }

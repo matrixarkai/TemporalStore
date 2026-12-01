@@ -17,7 +17,7 @@ fn source() -> (tempfile::NamedTempFile, Vec<u8>) {
 #[cfg(unix)]
 fn validated_layout_reuses_footer_work_without_retaining_payload() {
     let (file, payload) = source();
-    let mut opened = file.reopen().unwrap();
+    let mut opened = crate::served_storage::open_read(file.path()).unwrap();
     let version = super::super::super::point_readers::stamp(&opened.metadata().unwrap());
     let cache = Cache::default();
     let cold = PointReader::with_layout_cache(&mut opened, 0, version, &cache)
@@ -44,7 +44,7 @@ fn validated_layout_reuses_footer_work_without_retaining_payload() {
 fn changed_file_version_revalidates_corrupt_footer_and_truncation() {
     let (mut file, _) = source();
     let cache = Cache::default();
-    let mut opened = file.reopen().unwrap();
+    let mut opened = crate::served_storage::open_read(file.path()).unwrap();
     let version = super::super::super::point_readers::stamp(&opened.metadata().unwrap());
     PointReader::with_layout_cache(&mut opened, 0, version, &cache).unwrap().unwrap();
     let encoded = std::fs::read(file.path()).unwrap();
@@ -67,7 +67,7 @@ fn changed_file_version_revalidates_corrupt_footer_and_truncation() {
 fn layout_cache_bounds_entries_and_separates_file_identity_and_offsets() {
     let (file, _) = source();
     let cache = Cache::default();
-    let version = super::super::super::point_readers::stamp(&file.as_file().metadata().unwrap()).unwrap();
+    let version = super::super::super::point_readers::stamp(&crate::served_storage::metadata(file.path()).unwrap()).unwrap();
     for offset in 0..10_000 {
         cache.insert(version, offset, 8192, 4000);
         let state = cache.state.lock().unwrap();
@@ -80,7 +80,7 @@ fn layout_cache_bounds_entries_and_separates_file_identity_and_offsets() {
     assert!(!cache.contains(version, 9999, 8193, 4000));
     let mut other = tempfile::NamedTempFile::new().unwrap();
     other.write_all(&std::fs::read(file.path()).unwrap()).unwrap();
-    let other_version = super::super::super::point_readers::stamp(&other.as_file().metadata().unwrap()).unwrap();
+    let other_version = super::super::super::point_readers::stamp(&crate::served_storage::metadata(other.path()).unwrap()).unwrap();
     assert_ne!(version, other_version);
     assert!(!cache.contains(other_version, 9999, 8192, 4000));
     assert!(!Cache::default().contains(version, 9999, 8192, 4000));
@@ -90,7 +90,7 @@ fn layout_cache_bounds_entries_and_separates_file_identity_and_offsets() {
 fn unstamped_point_reads_keep_validating_the_transport() {
     let (file, _) = source();
     let cache = Cache::default();
-    let mut opened = file.reopen().unwrap();
+    let mut opened = crate::served_storage::open_read(file.path()).unwrap();
     let cold = PointReader::with_layout_cache(&mut opened, 0, None, &cache)
         .unwrap().unwrap().physical_bytes;
     let again = PointReader::with_layout_cache(&mut opened, 0, None, &cache)

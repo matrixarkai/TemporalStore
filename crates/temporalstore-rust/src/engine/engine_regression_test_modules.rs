@@ -164,8 +164,8 @@ mod a_sequence_query_decodes_each_row_where_it_sits;
 mod a_compaction_does_not_lose_a_dirty_objects_dump;
 #[path = "tests/a_counter_increment_writes_its_series_when_due.rs"]
 mod a_counter_increment_writes_its_series_when_due;
-#[path = "tests/a_control_state_series_is_written_at_the_dump.rs"]
-mod a_control_state_series_is_written_at_the_dump;
+#[path = "tests/a_control_state_series_reopens_after_a_dump_and_a_crash.rs"]
+mod a_control_state_series_reopens_after_a_dump_and_a_crash;
 #[path = "tests/a_family_key_shares_its_base_keys_bucket.rs"]
 mod a_family_key_shares_its_base_keys_bucket;
 #[path = "tests/a_manifest_is_fingerprinted_once_not_once_per_plan.rs"]
@@ -288,6 +288,8 @@ mod the_dump_door_reads_the_index_stamp;
 mod no_door_delivers_a_sequence_map;
 #[path = "tests/hash_container_reload_authority.rs"]
 mod hash_container_reload_authority;
+#[path = "tests/a_shard_load_refuses_a_slab_another_shard_owns.rs"]
+mod a_shard_load_refuses_a_slab_another_shard_owns;
 #[path = "tests/decoded_index_packing.rs"]
 mod decoded_index_packing;
 #[path = "tests/two_level_resident_shape.rs"]

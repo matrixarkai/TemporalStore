@@ -25,10 +25,11 @@
 //!
 //! - does NOT bound what the sweep READS (both loops read the piece being written to its end);
 //! - does NOT bound how long the sweep holds `inner`, which is the lock `append_index_bytes` takes;
-//! - does bound what the sweep REMOVES, and therefore makes the rewrite COPY MORE, not less.
+//! - does bound what the sweep REMOVES.
 //!
-//! That is the inversion the note on the parameter already describes at 40,000 records in
-//! milliseconds. [`an_entry_budget_copies_more_and_reads_exactly_as_much`] states it in counts.
+//! It used to make the rewrite COPY MORE, not less: every record the budget kept was copied into a
+//! new piece. A truncation now moves a mark instead of rewriting, so neither arm copies anything,
+//! and [`an_entry_budget_copies_more_and_reads_exactly_as_much`] now pins that in counts.
 //!
 //! WHAT DOES BOUND EITHER SWEEP is the rolling threshold. Whole sealed pieces are unlinked by
 //! name without being opened, so the walk and the rewrite see only the piece being written --
@@ -380,34 +381,22 @@ fn an_entry_budget_copies_more_and_reads_exactly_as_much() {
         "the budgeted round did not report its budget exhausted, so it never reached it"
     );
 
-    // COPIES: STRICTLY MORE. This is the whole finding. Asserted as a strict inequality on
-    // counts and echoed on bytes, which is what the operator pays.
-    assert!(
-        budgeted.frames_copied > unbudgeted.frames_copied,
-        "the budgeted round copied {} frames and the unbudgeted one {}; the inversion this test \
-         exists to name has gone",
-        budgeted.frames_copied,
-        unbudgeted.frames_copied
-    );
-    assert!(
-        budgeted_report.bytes_copied > unbudgeted_report.bytes_copied,
-        "the budgeted round copied {} B and the unbudgeted one {} B",
-        budgeted_report.bytes_copied,
-        unbudgeted_report.bytes_copied
-    );
-    println!(
-        "  INVERSION: budget {BUDGET} removed {} records ({} fewer) and copied {} B \
-         ({} B MORE) than no budget at all, having read the same {} frames",
-        budgeted_report.records_removed,
-        unbudgeted_report
-            .records_removed
-            .saturating_sub(budgeted_report.records_removed),
-        budgeted_report.bytes_copied,
-        budgeted_report
-            .bytes_copied
-            .saturating_sub(unbudgeted_report.bytes_copied),
-        budgeted.frames_read,
-    );
+    // COPIES: NONE, IN EITHER ARM. A truncation moves the mark; it does not rewrite the piece
+    // being written, so a budget that keeps more records no longer copies more of them.
+    for (label, cost, report) in [
+        ("unbudgeted", unbudgeted, unbudgeted_report),
+        ("budgeted", budgeted, budgeted_report),
+        ("control", control, control_report),
+    ] {
+        assert_eq!(
+            (cost.frames_copied, report.bytes_copied),
+            (0, 0),
+            "the {label} round copied {} frames ({} B); a truncation must move the mark and copy nothing",
+            cost.frames_copied,
+            report.bytes_copied
+        );
+        assert!(report.rewrite_skipped, "the {label} round rewrote the piece being written: {report:?}");
+    }
 
     // THE CONTROL ARM, asserted by name with its own failure message. Below the budget the
     // budgeted call and the unbudgeted one must be the same round -- and it must NOT report its

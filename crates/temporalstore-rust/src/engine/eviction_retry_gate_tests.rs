@@ -18,32 +18,25 @@ fn engine_at(path: &std::path::Path) -> TemporalEngine {
     TemporalEngine::with_local_dirs(1 << 20, path.join("cache"), path.join("blocks"), path.join("indexes"))
 }
 
-fn put_node(engine: &TemporalEngine, text: &str) {
-    let node = serde_json::from_value(serde_json::json!({
-        "node_hash": 7,
-        "canonical_name": text,
-        "l0": text,
-    }))
-    .unwrap();
-    assert!(engine
-        .execute_durable(ExecuteRequest {
-            shard_id: 1,
-            command: Command::ContextUpsertNode { tenant_hash: 1, node: Box::new(node) },
-        })
-        .status
-        .ok);
-}
-
-/// NO DUMP, NO MODEL-MAP REFUSAL: NO RETRY. The victim is refused inline (a context node
-/// block is not a kind a release can rebuild), nothing could change that, so the round must not
-/// run the strict pass, and it still reports the refusal.
+/// NO DUMP, NO MODEL-MAP REFUSAL: NO RETRY. The victim is refused inline (a feature block is not
+/// a kind a release can rebuild), nothing could change that, so the round must not run the strict
+/// pass, and it still reports the refusal.
 #[test]
 fn no_dump_preserves_first_refusal_without_a_retry_lock() {
     let _physical = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path());
     engine.load_shard(1);
-    put_node(&engine, "initial value");
+    assert!(engine
+        .execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "feature-victim".into(),
+                points: vec![crate::FeaturePoint { timestamp_ms: 1_000, value: vec![7] }],
+            },
+        })
+        .status
+        .ok);
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
     EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
     let report = engine.apply_storage_eviction(1, 0, 1, false, false);
@@ -59,11 +52,10 @@ fn no_dump_preserves_first_refusal_without_a_retry_lock() {
     engine.cache().invalidate_shard(1).unwrap();
     let response = engine.execute(ExecuteRequest {
         shard_id: 1,
-        command: Command::ContextGetNode { tenant_hash: 1, node_hash: 7 },
+        command: Command::FeatureQuery { key: "feature-victim".into(), start_ms: 0, end_ms: u64::MAX, count: None },
     });
     assert!(response.status.ok, "{:?}", response.status);
-    assert!(matches!(response.response, CommandResponse::ContextNode { node: Some(node), .. }
-        if node.canonical_name == "initial value" && node.l0 == "initial value"));
+    assert!(format!("{:?}", response.response).contains("1000"), "{:?}", response.response);
 }
 
 /// A MODEL-MAP REFUSAL STILL RUNS THE RETRY, AND THE RETRY RELEASES. Two block handles in one

@@ -161,7 +161,7 @@ impl BlockStore {
             if dirty {
                 let path = slab_path_of(&inner.root, None, inner.block_slab_id);
                 inner.unlocked(|| {
-                    OpenOptions::new().append(true).open(&path)?.sync_data()?;
+                    crate::served_storage::open_append_existing(&path)?.sync_data()?;
                     Ok(())
                 })?;
             }
@@ -227,7 +227,7 @@ impl BlockStore {
         inner.check_owned_recovery()?;
         if !inner.root_created {
             let root = inner.root.clone();
-            inner.unlocked(|| Ok(std::fs::create_dir_all(&root)?))?;
+            inner.unlocked(|| Ok(crate::served_storage::create_dir_all(&root)?))?;
             inner.root_created = true;
         }
         let slab_target_bytes = effective_block_slab_target_bytes();
@@ -253,7 +253,7 @@ impl BlockStore {
             let id = inner.block_slab_id;
             inner.unlocked(|| self.create_legacy_root(id))?;
             let path = slab_path_of(&inner.root, None, inner.block_slab_id);
-            let file = inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?;
+            let file = inner.unlocked(|| Ok(crate::served_storage::open_append_existing(path)?))?;
             inner.active_append_file = Some(file);
         }
         // CHECKED, NOT SATURATED. The slab target is capped so `write_offset` fits in the
@@ -316,7 +316,7 @@ impl BlockStore {
         }
         let mut retired = Vec::new();
         let _legacy = self.lock_legacy_writer()?;
-        let mut file = None::<std::fs::File>;
+        let mut file = None::<crate::served_storage::StorageFile>;
         let mut inner = self.catalog();
         inner.check_owned_recovery()?;
         if records.is_empty() {
@@ -324,7 +324,7 @@ impl BlockStore {
         }
         if !inner.root_created {
             let root = inner.root.clone();
-            inner.unlocked(|| Ok(std::fs::create_dir_all(&root)?))?;
+            inner.unlocked(|| Ok(crate::served_storage::create_dir_all(&root)?))?;
             inner.root_created = true;
         }
         let slab_target_bytes = effective_block_slab_target_bytes();
@@ -359,7 +359,7 @@ impl BlockStore {
                 let id = inner.block_slab_id;
                 inner.unlocked(|| self.create_legacy_root(id))?;
                 let path = slab_path_of(&inner.root, None, inner.block_slab_id);
-                file = Some(inner.unlocked(|| Ok(OpenOptions::new().append(true).open(path)?))?);
+                file = Some(inner.unlocked(|| Ok(crate::served_storage::open_append_existing(path)?))?);
             }
             // Checked, not saturated -- see the single-record path.
             let address = ElementEntry::try_from_parts(inner.block_slab_id, inner.write_offset, record.bytes.len() as u64, Some(block_id), object_id)?;

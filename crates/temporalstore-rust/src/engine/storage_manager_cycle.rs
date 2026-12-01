@@ -103,6 +103,14 @@ impl StageSpan {
 /// price. At the measured ~18 microseconds per block read that is about 9 ms.
 pub(super) const RECOVERY_READABLE_PROBE_PER_ROUND: usize = 512;
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the explicit cycle moves every log-resident string into a block before its dump.
+    /// `an_explicit_cycle_planted_to_move_strings_moves_them` requires the move with it on.
+    pub(crate) static CYCLE_MOVES_STRINGS_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl TemporalEngine {
     pub fn run_storage_manager_cycle(
         &self,
@@ -485,23 +493,20 @@ impl TemporalEngine {
 
         // Materialize before the dump captures its index. Moving blocks afterwards changes the
         // live bucket generation and leaves the durable manifest unable to authorize reclaim.
-        let wal_resident_blocks_before = self.wal_resident_block_count(request.shard_id);
-        let wal_resident_blocks_materialised = if request.enable_wal_reclaim
+        // THE CYCLE MOVES NO STRING OUT OF THE LOG before its dump: a log-resident string stays in
+        // the log until the slab collection stage's log-piece victim relocates it. PLANT:
+        // `CYCLE_MOVES_STRINGS_FOR_PLANT` moves every one first, as the cycle once did.
+        #[cfg(test)]
+        let wal_resident_blocks_materialised = if CYCLE_MOVES_STRINGS_FOR_PLANT.with(std::cell::Cell::get)
+            && request.enable_wal_reclaim
             && !request.dry_run
-            && wal_resident_blocks_before > 0
         {
-            let per_round = if request.max_dump_buckets_per_round == 0 {
-                usize::MAX
-            } else {
-                request.max_dump_buckets_per_round
-            };
-            self.materialize_oldest_resident_blocks(
-                request.shard_id,
-                wal_resident_blocks_before.saturating_sub(per_round),
-            )
+            self.materialize_oldest_resident_blocks(request.shard_id, 0)
         } else {
             0
         };
+        #[cfg(not(test))]
+        let wal_resident_blocks_materialised = 0usize;
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_materialize_before_lifecycle");
         let mut lifecycle_report = if request.dry_run {
@@ -1261,57 +1266,6 @@ impl TemporalEngine {
             ..StorageManagerStageReport::default()
         });
 
-        // THE ROUND ALREADY APPLIED THE LIFECYCLE, at `reclaim_wal` above, and this report used to
-        // apply it a SECOND time: `create_dump_manifest` was `request.enable_wal_reclaim`, true on
-        // every shipped round, and the true arm of `storage_merged_dump_load_policy_report` calls
-        // `apply_storage_lifecycle`. So one round dumped twice, and the two stages that did it are
-        // the two largest in the round.
-        //
-        // The plan-only arm is enough for everything this report reads: it needs A manifest, and it
-        // already falls back to the newest one on disk -- which the apply above has just written.
-        //
-        // WHAT THE NAIVE VERSION GOT WRONG, measured rather than assumed. Passing `false` alone
-        // took `dump_manifest_created` to FALSE on every row, because that second apply was what
-        // set it; the on-disk fallback supplies the manifest but not the flag. `policy_ready` did
-        // not move. So the flag is taken from the apply that actually happened, which the round is
-        // holding in `lifecycle_report`, rather than earned by doing the work twice.
-        let mut merged_dump_load_policy =
-            self.storage_merged_dump_load_policy_report(StorageMergedDumpLoadPolicyRequest {
-                lifecycle: plan_request.clone(),
-                create_dump_manifest: false,
-                install_dump_manifest: false,
-            });
-        if lifecycle_report
-            .as_ref()
-            .and_then(|report| report.dump_manifest.as_ref())
-            .is_some()
-        {
-            merged_dump_load_policy.dump_manifest_created = true;
-        }
-        // Its own stage, because it is its own work: this report runs a lifecycle plan, an apply
-        // and a recovery-boundary report (which reads every live block).
-        //
-        // `stage_clock` measures from the PREVIOUS stage's push, so before this entry existed
-        // every millisecond of that landed on `compact`. Compaction then read as the most
-        // expensive stage of the round at 32,000 records -- about 1.7 s -- while reporting
-        // `skipped=true` and moving zero blocks, because it was being charged for work it does
-        // not do. A stage report that names the wrong stage is worse than no stage report: it
-        // sends whoever reads it to optimise the wrong function, which is exactly what it did.
-        #[cfg(test)]
-        observe_owner_stage(self, request.shard_id, "after_merged_policy");
-        let merged_dump_load_policy_span = StageSpan::close(&mut stage_clock);
-        stages.push(StorageManagerStageReport {
-            duration_ms: merged_dump_load_policy_span.duration_ms,
-            duration_us: merged_dump_load_policy_span.duration_us,
-            walk: merged_dump_load_policy_span.walk,
-            stage: "merged_dump_load_policy".to_string(),
-            enabled: true,
-            applied: true,
-            skipped: false,
-            reason: "dump-load policy: plan, apply and recovery boundary".to_string(),
-            ..StorageManagerStageReport::default()
-        });
-
         // Use the same victims as the periodic scheduler. Multiple fully live slabs, or
         // collector-only slabs, do not justify copying otherwise unchanged live blocks.
         let drain_block_slab_ids = compaction_drain_block_slab_ids(&plan.reclaim_candidates);
@@ -1368,7 +1322,7 @@ impl TemporalEngine {
                 .unwrap_or(bucket_physical_bytes),
             live_bytes: bucket_logical_bytes,
             stale_bytes: reclaim_stale_bytes,
-            selected_block_slab_ids: drain_block_slab_ids.into_iter().collect(),
+            selected_block_slab_ids: drain_block_slab_ids.iter().copied().collect(),
             compacted_block_slab_id: compaction_report
                 .as_ref()
                 .map(|report| report.compacted_block_slab_id),
@@ -1378,23 +1332,6 @@ impl TemporalEngine {
                 .unwrap_or_default(),
             ..StorageManagerStageReport::default()
         });
-
-        let compaction_policy_applied =
-            request.dry_run || plan.reclaim_candidates.is_empty() || compaction_report.is_some();
-        if compaction_policy_applied {
-            merged_dump_load_policy
-                .blockers
-                .retain(|blocker| blocker != "compaction");
-        } else if !merged_dump_load_policy
-            .blockers
-            .iter()
-            .any(|blocker| blocker == "compaction")
-        {
-            merged_dump_load_policy
-                .blockers
-                .push("compaction".to_string());
-        }
-        merged_dump_load_policy.policy_ready = merged_dump_load_policy.blockers.is_empty();
 
         let reap_metrics_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("reap_metrics".to_string());
@@ -1445,8 +1382,7 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             && native_stage_order
                 .iter()
                 .all(|stage| stages.iter().any(|report| &report.stage == stage))
-            && stages.iter().all(|stage| stage.enabled)
-            && merged_dump_load_policy.policy_ready;
+            && stages.iter().all(|stage| stage.enabled);
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "before_return");
         StorageManagerCycleReport {
@@ -1462,7 +1398,6 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             pressure_signals,
             stages,
             plan,
-            merged_dump_load_policy,
             lifecycle_report,
             expiry_report,
             compaction_report,
@@ -1471,189 +1406,6 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             eviction_report,
             block_gc_dependency_plan,
             errors,
-        }
-    }
-
-    pub fn storage_merged_dump_load_policy_report(
-        &self,
-        request: StorageMergedDumpLoadPolicyRequest,
-    ) -> StorageMergedDumpLoadPolicyReport {
-        let mut lifecycle_request = request.lifecycle.clone();
-        lifecycle_request.roll_forward_bucket_dump_installs = true;
-        let lifecycle = if request.create_dump_manifest {
-            self.apply_storage_lifecycle(lifecycle_request.clone())
-        } else {
-            let plan = self.storage_lifecycle_plan(lifecycle_request.clone());
-            let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_follower_cursors(
-                lifecycle_request.shard_id,
-                lifecycle_request.follower_replay_cursors.clone(),
-            );
-            StorageLifecycleReport {
-                shard_id: lifecycle_request.shard_id,
-                plan,
-                manifest_prune_plan,
-                install_roll_forward_reports: self
-                    .bucket_dump_install_roll_forward_reports(lifecycle_request.shard_id),
-                object_lifecycle: self
-                    .storage_object_lifecycle_snapshot(lifecycle_request.shard_id),
-                ..StorageLifecycleReport::default()
-            }
-        };
-        // The report reads the checkpoint but never mutates its embedded index image.
-        let cached_manifest = if lifecycle.dump_manifest.is_none() {
-            latest_bucket_dump_manifest_shared_at(&self.index_dir, lifecycle_request.shard_id)
-        } else {
-            None
-        };
-        let manifest = lifecycle.dump_manifest.as_ref().or(cached_manifest.as_deref());
-        // Sampled, not the whole store. This report is here for the two
-        // dump sequences and the two replay sequences, none of which reads a block -- but it also
-        // CARRIES `stale_index_block_refs` / `unreadable_page_bytes`, so the readability check is
-        // bounded rather than skipped: corruption is still found, across rounds instead of all in
-        // one. Measured at 32,000 records the unbounded version was 575 ms and 32,000 reads,
-        // about a fifth of the round.
-        let boundary = self.storage_recovery_boundary_report_sampled(
-            lifecycle_request.shard_id,
-            RECOVERY_READABLE_PROBE_PER_ROUND,
-        );
-        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_follower_cursors(
-            lifecycle_request.shard_id,
-            lifecycle_request.follower_replay_cursors.clone(),
-        );
-        // Report the roll-forward recoveries that the lifecycle pass above actually
-        // performed. Re-deriving them from the current interrupted-install set here
-        // would return empty, because apply_storage_lifecycle already rolled the
-        // interrupted installs forward (and cleared their markers).
-        let install_roll_forward_reports = lifecycle.install_roll_forward_reports.clone();
-        // Sampled, because this round is not installing anything: `install_dump_manifest` is
-        // false here, the result feeds a reported readiness flag and gates nothing destructive,
-        // and the unbounded form read every block the manifest names -- the last whole-store pass
-        // left in a round. A real install still uses the unbounded one, where a sample could let
-        // a dump with unreadable blocks through.
-        let load_preflight = manifest.as_ref().map(|manifest| {
-            if request.install_dump_manifest {
-                self.bucket_dump_install_preflight_report(manifest)
-            } else {
-                self.bucket_dump_install_preflight_report_sampled(
-                    manifest,
-                    RECOVERY_READABLE_PROBE_PER_ROUND,
-                )
-            }
-        });
-        let install_status = if request.install_dump_manifest {
-            manifest
-                .as_ref()
-                .map(|manifest| match self.install_bucket_dump_manifest(manifest) {
-                    Ok(()) => Status::ok(),
-                    Err(status) => status,
-                })
-        } else {
-            None
-        };
-        // Safe means nothing is left unservable, NOT that no cursor exists. A cursor anchored on
-        // a manifest the plan retains is served by that manifest. Only one that precedes every
-        // manifest has nothing to replay from. Emptiness stopped being the right test the moment
-        // every cursor is recorded rather than only those that kept an extra manifest -- read as
-        // emptiness, index GC would be blocked by the mere existence of a healthy follower.
-        let follower_retention_safe = !manifest_prune_plan.follower_blocks.iter().any(|block| {
-            block.reason == crate::engine::bucket_dump_io::FOLLOWER_PRECEDES_EVERY_MANIFEST
-        }) && !manifest_prune_plan.raft_snapshot_blocks.iter().any(|block| {
-            block.reason == crate::engine::bucket_dump_io::RAFT_SNAPSHOT_PRECEDES_EVERY_MANIFEST
-        });
-        let load_preflight_safe = load_preflight
-            .as_ref()
-            .map(|preflight| preflight.install_safe)
-            .unwrap_or(false);
-        let load_installed = install_status
-            .as_ref()
-            .map(|status| status.ok)
-            .unwrap_or(!request.install_dump_manifest);
-        let replay_boundary_safe = manifest
-            .as_ref()
-            .map(|manifest| {
-                // The replay base is the dumped checkpoint (which covers up to its own
-                // sequence) plus the retained WAL tail above it. Once the WAL is
-                // legitimately reclaimed past a dump (the dumped-log-id anchor + WAL
-                // truncate step), latest_safe_* -- and thus selected_replay_* -- can sit
-                // below the manifest; the manifest checkpoint still covers it, so gate on
-                // the dump frontier rather than the possibly-reclaimed WAL tail.
-                boundary.latest_dump_wal_sequence >= manifest.wal_sequence
-                    && boundary.latest_dump_index_log_sequence >= manifest.index_log_sequence
-            })
-            .unwrap_or(false);
-        let index_gc_ready = install_roll_forward_reports.iter().all(|report| {
-            report.can_roll_forward || report.can_retry_install || report.reason == "commit_ready"
-        });
-
-        let mut blockers = Vec::new();
-        if manifest.is_none() {
-            blockers.push("missing_dump_manifest".to_string());
-        }
-        if !load_preflight_safe {
-            blockers.push("load_preflight_unsafe".to_string());
-        }
-        if !load_installed {
-            blockers.push("load_install_failed".to_string());
-        }
-        if !replay_boundary_safe {
-            blockers.push("replay_boundary_before_dump_manifest".to_string());
-        }
-        if !follower_retention_safe {
-            blockers.push("retention_cursor_blocks_index_gc".to_string());
-        }
-        if !index_gc_ready {
-            blockers.push("index_gc_not_ready".to_string());
-        }
-        let policy_ready = blockers.is_empty();
-        let (
-            manifest_id,
-            manifest_bucket_ids,
-            manifest_block_slab_ids,
-            manifest_wal_sequence,
-            manifest_index_log_sequence,
-        ) = manifest
-            .as_ref()
-            .map(|manifest| {
-                (
-                    Some(manifest.manifest_id.clone()),
-                    manifest.bucket_ids.clone(),
-                    manifest.block_slab_ids.clone(),
-                    manifest.wal_sequence,
-                    manifest.index_log_sequence,
-                )
-            })
-            .unwrap_or_default();
-
-        StorageMergedDumpLoadPolicyReport {
-            shard_id: lifecycle_request.shard_id,
-            policy_ready,
-            dump_manifest_created: lifecycle.dump_manifest.is_some(),
-            load_preflight_safe,
-            load_installed,
-            replay_boundary_safe,
-            // The boundary report no longer reads the manifest chain, so nothing here can find it
-            // broken; the field keeps the report's shape.
-            manifest_chain_valid: true,
-            follower_retention_safe,
-            index_gc_ready,
-            manifest_id,
-            manifest_bucket_ids,
-            manifest_block_slab_ids,
-            manifest_wal_sequence,
-            manifest_index_log_sequence,
-            selected_replay_wal_sequence: boundary.selected_replay_wal_sequence,
-            selected_replay_index_log_sequence: boundary.selected_replay_index_log_sequence,
-            lifecycle,
-            load_preflight,
-            install_status,
-            boundary,
-            manifest_prune_plan,
-            install_roll_forward_reports,
-            evidence: vec![
-                "merged dump/load policy coordinates dirty-slot dump selection, manifest checksum/generation validation, load preflight, recovery replay boundary, roll-forward markers, and follower-safe manifest retention".to_string(),
-                "policy report fails closed when manifest, load, replay, chain, retention, or index-GC evidence is unsafe".to_string(),
-            ],
-            blockers,
         }
     }
 }

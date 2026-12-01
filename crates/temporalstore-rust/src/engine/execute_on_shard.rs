@@ -5397,19 +5397,30 @@ pub(crate) fn execute_on_shard(
             let is_duplicate = if let Some(uuid) = uuid.as_ref().filter(|u| !u.is_empty()) {
                 let dedup_key = format!("{key}\u{1}{uuid}");
                 gc_control_state_uuid(shard, now);
-                let dup = matches!(shard.control_state_uuid().get(&dedup_key[..]), Some(expiry) if *expiry > now);
+                let live = shard
+                    .control_state_uuid()
+                    .get(&dedup_key[..])
+                    .copied()
+                    .filter(|expiry| *expiry > now);
+                let dup = live.is_some();
+                let expires_at = live.unwrap_or_else(|| now.saturating_add(CONTROL_STATE_UUID_DEDUP_MS));
                 if !dup {
-                    let expires_at = now.saturating_add(CONTROL_STATE_UUID_DEDUP_MS);
                     shard
                         .control_state_uuid_mut()
                         // `Arc<str>`, because the ledger is `ModelKey`-keyed now and joins the
                         // key adoption. One allocation here, at the only site that inserts.
                         .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
+                }
+                {
                     // THE DEDUP ENTRY IS DURABLE IN THE LOG, not only in the next dump's image: a
                     // crash before that dump would otherwise forget it, and a retry of this `uuid`
                     // after the restart would count twice. Replay installs it as written.
+                    //
+                    // A REPEAT RESTATES THE ENTRY IT MATCHED, with its own expiry. It changes no
+                    // point and writes no block, so this outcome is the whole of what its record
+                    // says, and replaying it installs the entry that is already there.
                     #[cfg(test)]
-                    let staged = !SKIP_CONTROL_UUID_OUTCOME.with(std::cell::Cell::get);
+                    let staged = dup || !SKIP_CONTROL_UUID_OUTCOME.with(std::cell::Cell::get);
                     #[cfg(not(test))]
                     let staged = true;
                     if staged {
@@ -5478,9 +5489,8 @@ pub(crate) fn execute_on_shard(
                         resulting,
                     );
                 }
-                // A repeated `uuid` changes no point, so it has nothing to state: its record carries
-                // no series block, and the first write's `control_uuid` outcome is what keeps it a
-                // repeat across a replay.
+                // A repeated `uuid` changes no point, so it has no total to state: its record carries
+                // no series block, only the `control_uuid` outcome restating the entry it matched.
                 None => {
                     persist_control_state_block_after_increment(
                         cache,

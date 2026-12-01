@@ -225,9 +225,13 @@ fn produce(root: &Path, case: &str) -> Result<Value> {
     }
     engine.write_ahead_log_store().flush(SHARD)?;
     let tail = scan(&engine)?;
+    // The reclaim keeps the record holding the highest sequence (see `reclaim`), so the log may
+    // still hold that one record at or below the cut; the tail is what was written after it.
+    let after_cut = tail.iter().filter(|record| record.sequence > cut).collect::<Vec<_>>();
+    check(tail.len() - after_cut.len() <= 1, "covered WAL records remain before the tail")?;
     let count = if case == "retained" { 3 } else { 0 };
-    check(tail.len() == count, "tail record count differs")?;
-    for (index, record) in tail.iter().enumerate() {
+    check(after_cut.len() == count, "tail record count differs")?;
+    for (index, record) in after_cut.iter().enumerate() {
         check(record.shard_id == SHARD && record.sequence == cut + index as u64 + 1, "tail is not the exact post-cut sequence")?;
         check(record.command.is_some() || !record.outcomes.is_empty(), "tail record describes no mutation")?;
     }

@@ -2112,7 +2112,7 @@ struct BlockStoreInner {
     read_pins: BTreeMap<u64, usize>,
     root: PathBuf,
     root_created: bool,
-    active_append_file: Option<std::fs::File>,
+    active_append_file: Option<crate::served_storage::StorageFile>,
     // Set when a relaxed (bulk) append deferred its fsync + manifest persist;
     // cleared by sync_durable(). See bulk_relaxed_durability().
     relaxed_dirty: bool,
@@ -2935,7 +2935,7 @@ impl BlockStore {
             return Err(error);
         }
         if ticket.read_authorizes(self, id) {
-            let file = std::fs::File::open(self.slab_file(id))?;
+            let file = crate::served_storage::open_read(self.slab_file(id))?;
             ticket.require_open_root(self, &file)?;
             return Ok(());
         }
@@ -3130,10 +3130,26 @@ impl BlockStore {
 
 
     pub(crate) fn has_delayed_destroy_slabs(&self) -> Result<bool, BlockStoreError> {
-        let root = self.inner.lock().expect("block store lock poisoned").root.clone();
+        let (root, epoch, arrivals) = {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            (inner.root.clone(), inner.quarantine_epoch, inner.quarantine_arrivals)
+        };
+        // AN EMPTY QUARANTINE IS RECORDED AS KNOWN EMPTY, when nothing entered or left it while it
+        // was listed. Without this a store that never set a slab aside never read as waiting, and
+        // every idle call of the slab stage listed the directory again to find nothing.
+        let known_empty = || {
+            let mut inner = self.inner.lock().expect("block store lock poisoned");
+            if inner.quarantine_epoch == epoch && inner.quarantine_arrivals == arrivals {
+                inner.quarantine_known_empty = true;
+                inner.quarantine_checked_arrivals = arrivals;
+            }
+        };
         let entries = match std::fs::read_dir(delayed_destroy_dir(&root)) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                known_empty();
+                return Ok(false);
+            }
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
@@ -3141,6 +3157,7 @@ impl BlockStore {
                 return Ok(true);
             }
         }
+        known_empty();
         Ok(false)
     }
 
@@ -3866,6 +3883,10 @@ impl BlockStore {
                 .into_bytes_charged_to_the_process_only();
             #[cfg(test)]
             SLAB_COUNT_FULL_READS.with(|cell| cell.set(cell.get() + 1));
+            // A census miss reads the WHOLE slab to recount it. Counted outside tests too, with
+            // the bytes it read, so a timed run can say how many of these a round paid for.
+            crate::durability_metrics::record_scan("block_store_slab_count_full_read", 1);
+            crate::durability_metrics::record_scan("block_store_slab_count_full_read_bytes", bytes.len() as u64);
             let owned_format = owned_writer::has_owned_format(&root, block_slab_id)?;
             let (block_count, physical_bytes) =
                 crate::block_store::record::count_slab_blocks(&bytes, block_slab_id, owned_format);

@@ -103,7 +103,7 @@ fn log_bytes_above_sequence(
     let mut end = 0u64;
     let mut found = false;
     for path in wal_segment_paths(root, shard_id) {
-        if !path.exists() {
+        if !crate::served_storage::exists(&path) {
             continue;
         }
         let (last, record_end) = last_wal_sequence_in(&path)?;
@@ -122,7 +122,9 @@ fn log_bytes_above_sequence(
 
 pub use crate::wal_outcome_kind::OutcomeKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use crate::served_storage::{StorageFile, StorageMetadata};
+#[cfg(test)]
+use std_files::*;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -135,6 +137,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::types::{Command, ShardId};
+
+/// The tests below still reach local files directly.
+#[cfg(test)]
+mod std_files {
+    pub(super) use std::fs::{self, File, OpenOptions};
+}
 
 #[derive(Debug, Error)]
 pub enum WriteAheadLogError {
@@ -1411,6 +1419,14 @@ mod shard_writer_tests;
 mod ready_writer_tests;
 
 #[cfg(test)]
+#[path = "wal/wal_reaches_storage_only_through_served_storage_tests.rs"]
+mod wal_storage_guard_tests;
+
+#[cfg(test)]
+#[path = "wal/wal_on_matrixobject_tests.rs"]
+mod wal_on_matrixobject_tests;
+
+#[cfg(test)]
 thread_local! {
     static SHARD_WRITER_PHASE: std::cell::RefCell<Option<(&'static str, Box<dyn FnOnce()>)>> = const { std::cell::RefCell::new(None) };
     static READY_AFTER_TAKE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -1581,6 +1597,7 @@ impl ShardWriter {
                 stats: WriteAheadLogStats::default(),
                 last_sequence_by_shard: HashMap::new(),
                 undumped_bytes_by_shard: HashMap::new(),
+                sealed_bytes_by_shard: HashMap::new(),
                 appended_bytes_by_shard: HashMap::new(),
                 byte_marks_by_shard: HashMap::new(),
                 undumped_objects_by_shard: HashMap::new(),
@@ -1665,7 +1682,7 @@ struct WriteAheadLogInner {
     ///
     /// Safe to hold open: `flock` guards against OTHER PROCESSES, and threads inside this one are
     /// already serialised by the mutex around this struct.
-    append_lock_by_shard: HashMap<ShardId, std::sync::Arc<File>>,
+    append_lock_by_shard: HashMap<ShardId, std::sync::Arc<StorageFile>>,
     /// Reused to frame each record, instead of allocating a frame per append.
     ///
     /// The frame is the payload plus about ten bytes, so allocating one per write allocated the
@@ -1688,6 +1705,9 @@ struct WriteAheadLogInner {
     /// saturates to zero, so the threshold never fires again. Counting growth is immune to that,
     /// and growth is what the threshold is about.
     undumped_bytes_by_shard: HashMap<ShardId, u64>,
+    /// The sealed pieces' total bytes, and the log directory's modification time it was summed
+    /// under. See `sealed_wal_bytes_cached`.
+    sealed_bytes_by_shard: HashMap<ShardId, (SystemTime, u64)>,
     /// Every byte appended for each shard since this process opened it. Never reset.
     ///
     /// `undumped_bytes_by_shard` is zeroed by ANY dump, including one capped at a few hundred
@@ -1953,7 +1973,7 @@ impl LocalWriteAheadLogStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let (ready_queue, ready_drain) = std::sync::mpsc::channel();
         let root = root.into();
-        let _ = fs::create_dir_all(&root);
+        let _ = crate::served_storage::create_dir_all(&root);
         Self {
             inner: Arc::new(WriterDirectory {
                 root,
@@ -2538,20 +2558,14 @@ impl LocalWriteAheadLogStore {
             // lock and the `inner` lock are both held throughout and the roll happens BEFORE the
             // batch, so nothing can seal and rename the piece underneath this handle.
             let batch_path = active_wal_path(&mut inner, shard_id);
-            let prealloc = wal_preallocate_enabled();
+            let prealloc = wal_preallocates(&inner.root);
             #[cfg(test)]
             WAL_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
             let mut batch_physical: u64 = 0;
             let mut batch_file = if prealloc {
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(batch_path.as_path())?
+                crate::served_storage::open_write_creating(batch_path.as_path())?
             } else {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(batch_path.as_path())?
+                crate::served_storage::open_append(batch_path.as_path())?
             };
             // A partial batch must not pair its new record end with an old sequence.
             inner.last_sequence_by_shard.remove(&shard_id);
@@ -2853,7 +2867,7 @@ impl LocalWriteAheadLogStore {
                 None => {
                     #[cfg(test)]
                     WAL_BARRIER_REOPENS.with(|opens| opens.set(opens.get() + 1));
-                    match OpenOptions::new().read(true).write(true).open(path.as_path()) {
+                    match crate::served_storage::open_read_write(path.as_path()) {
                         Ok(file) => file,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound && snapshot == 0 => {
                             return Ok(0);
@@ -3248,7 +3262,7 @@ impl LocalWriteAheadLogStore {
                 .copied()
                 .unwrap_or(0);
             let generation = inner.gc_epoch_by_shard.get(&shard_id).copied();
-            let file = match OpenOptions::new().read(true).write(true).open(path.as_path()) {
+            let file = match crate::served_storage::open_read_write(path.as_path()) {
                 Ok(file) => file,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound && snapshot == 0 => {
                     return Ok(());
@@ -3589,7 +3603,7 @@ impl LocalWriteAheadLogStore {
         // listing and the read still costs nothing: `read_wal_base` answers `(0, 0)` for an absent
         // file and the length test in the loop steps over it, which is exactly what the filter
         // used to do. See `read_wal_base`.
-        if segments.len() == 1 && !segments[0].path.exists() {
+        if segments.len() == 1 && !crate::served_storage::exists(&segments[0].path) {
             inner.stats.scans += 1;
             return Ok((Vec::new(), false, start_offset));
         }
@@ -3645,7 +3659,7 @@ impl LocalWriteAheadLogStore {
             // Also what skips a piece reclaimed since the listing above: an absent piece reads
             // as base zero with no length, so this says it ends before any window and the loop
             // moves on rather than opening a file that is gone. See `read_wal_base`.
-            let physical_len = path.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let physical_len = crate::served_storage::metadata(path).map(|meta| meta.len()).unwrap_or(0);
             let piece_len = if segments[index].starts_at.is_none() {
                 verified_active_end.map_or(physical_len, |end| end.min(physical_len))
             } else {
@@ -3801,7 +3815,7 @@ impl LocalWriteAheadLogStore {
         let inner = writer.lock_inner();
         let mut start = 0u64;
         for path in wal_segment_paths(&inner.root, shard_id) {
-            if !path.exists() {
+            if !crate::served_storage::exists(&path) {
                 continue;
             }
             let (last, record_end) = last_wal_sequence_in(&path)?;
@@ -3821,12 +3835,12 @@ impl LocalWriteAheadLogStore {
     pub fn flush(&self, shard_id: ShardId) -> Result<WriteAheadLogFlushReport, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner();
-        fs::create_dir_all(&inner.root)?;
+        crate::served_storage::create_dir_all(&inner.root)?;
         let path = active_wal_path(&mut inner, shard_id);
         // The record end comes back from this scan. It used to be discarded and the file's
         // LENGTH asked for instead -- see `note_durable_record_end` for why those differ.
         let (last_sequence, record_end) = last_wal_sequence_at(&inner.root, shard_id)?;
-        if !path.exists() {
+        if !crate::served_storage::exists(path.as_path()) {
             return Ok(WriteAheadLogFlushReport {
                 shard_id,
                 path: path.as_ref().clone(),
@@ -3835,7 +3849,7 @@ impl LocalWriteAheadLogStore {
                 synced: false,
             });
         }
-        let file = OpenOptions::new().read(true).write(true).open(path.as_path())?;
+        let file = crate::served_storage::open_read_write(path.as_path())?;
         crate::durability_metrics::record_barrier("engine_wal_flush");
         file.sync_all()?;
         sync_parent_dir(&path)?;
@@ -3898,7 +3912,7 @@ impl LocalWriteAheadLogStore {
                         });
                     }
                 }
-                let observer_metadata = (!owns_tail).then(|| path.metadata().ok()).flatten();
+                let observer_metadata = (!owns_tail).then(|| crate::served_storage::metadata(path.as_path()).ok()).flatten();
                 let (last_sequence, record_end) = match cached {
                     Some(pair) => pair,
                     None if owns_tail => reconcile_owned_wal_tail(&mut inner, shard_id)?,
@@ -3910,7 +3924,7 @@ impl LocalWriteAheadLogStore {
                 // Pin this file descriptor before leaving the namespace lock.
                 let file = match pending_file {
                     Some(file) => file,
-                    None => match OpenOptions::new().read(true).write(true).open(path.as_path()) {
+                    None => match crate::served_storage::open_read_write(path.as_path()) {
                         Ok(file) => file,
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                             return Ok(WriteAheadLogFlushReport {
@@ -4178,7 +4192,7 @@ impl LocalWriteAheadLogStore {
             // A caller asking by log id does not know how long the record is, so it asks for an
             // upper bound. Reading past the end of the piece would fail and report the record as
             // absent -- a read that should have succeeded -- so clamp to what that piece holds.
-            let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let length = crate::served_storage::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
             let available = length.saturating_sub(physical);
             if available == 0 {
                 return Ok(None);
@@ -4207,7 +4221,7 @@ impl LocalWriteAheadLogStore {
             let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
                 return Ok(None);
             };
-            (File::open(path)?, physical)
+            (crate::served_storage::open_read(path)?, physical)
         };
         #[cfg(test)]
         after_log_frames_opened();
@@ -4395,7 +4409,7 @@ impl LocalWriteAheadLogStore {
         let root = self.inner.root.as_path();
         let active = write_ahead_log_path(root, shard_id);
         let paths = wal_segment_paths(root, shard_id);
-        let Some(index) = paths.iter().position(|path| *path != active && path.exists()) else {
+        let Some(index) = paths.iter().position(|path| *path != active && crate::served_storage::exists(path)) else {
             return false;
         };
         let path = &paths[index];
@@ -4453,7 +4467,7 @@ impl LocalWriteAheadLogStore {
         let active = write_ahead_log_path(&root, shard_id);
         wal_segment_paths(&root, shard_id)
             .into_iter()
-            .filter(|path| *path != active && path.exists())
+            .filter(|path| *path != active && crate::served_storage::exists(path))
             .map(|path| last_wal_sequence_in(&path).map(|(last, _)| last).unwrap_or(0))
             .collect()
     }
@@ -4622,7 +4636,7 @@ impl LocalWriteAheadLogStore {
         }
 
         let temp_path = plan.path.with_extension("jsonl.tmp");
-        let mut temp = File::create(&temp_path)?;
+        let mut temp = crate::served_storage::create(&temp_path)?;
         // The base goes inside the file so it is swapped in by the same rename as the bytes
         // it describes. A base kept beside the file could survive a crash disagreeing with
         // them, and every address would then resolve to the wrong record.
@@ -4656,7 +4670,7 @@ impl LocalWriteAheadLogStore {
         // piece that no longer exists in that form. The next pass starts again from the new one.
         if epoch_now != plan.epoch || plan.effective_retain > floor_now || record_end_now < plan.record_end {
             drop(temp);
-            let _ = fs::remove_file(&temp_path);
+            let _ = crate::served_storage::remove(&temp_path);
             return Ok(declined(false, true));
         }
         // The bytes appended since the plan, which is all that can have changed: the prefix is
@@ -4680,18 +4694,18 @@ impl LocalWriteAheadLogStore {
         let readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
         if readers.floor().is_some_and(|floor| plan.effective_retain > floor) {
             drop(readers);
-            let _ = fs::remove_file(&temp_path);
+            let _ = crate::served_storage::remove(&temp_path);
             return Ok(declined(false, true));
         }
         let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
-        let rename = || fs::rename(&temp_path, plan.path.as_path());
+        let rename = || crate::served_storage::rename(&temp_path, plan.path.as_path());
         #[cfg(test)]
         let replaced = injected.and_then(|()| rename());
         #[cfg(not(test))]
         let replaced = rename();
         drop(readers);
         if let Err(error) = replaced {
-            let _ = fs::remove_file(&temp_path);
+            let _ = crate::served_storage::remove(&temp_path);
             return Err(error.into());
         }
         invalidate_active_wal_piece(&mut inner, shard_id);
@@ -4705,7 +4719,7 @@ impl LocalWriteAheadLogStore {
         inner
             .base_by_shard
             .insert(shard_id, (new_base, new_header_len));
-        let bytes_after = plan.path.metadata()?.len();
+        let bytes_after = crate::served_storage::metadata(plan.path.as_path())?.len();
         // The rewritten file ends exactly at its records: no reservation survives the rename,
         // and the record end IS the file length again. Leaving the old entries in place would
         // make the next append place its bytes against the pre-rewrite file.
@@ -4957,7 +4971,7 @@ impl LocalWriteAheadLogStore {
         // (a piece is only sealed after its barrier); the active piece counts only as far as
         // its last barrier reached.
         let sealed_bytes = wal_all_segment_bytes(&inner.root, shard_id)
-            .saturating_sub(path.metadata().map(|metadata| metadata.len()).unwrap_or(0));
+            .saturating_sub(crate::served_storage::metadata(path.as_path()).map(|metadata| metadata.len()).unwrap_or(0));
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -5007,9 +5021,16 @@ impl LocalWriteAheadLogStore {
     /// cache with what it found, which is the same seeding the append path performs on restart --
     /// making the scan once per shard per process instead of once per read.
     ///
-    /// `persistent_bytes` is computed exactly as `stats` computes it. The segment walk behind it
-    /// measured a flat 497 B, so there is nothing to win by changing it and a number to lose.
+    /// `persistent_bytes` is the same figure `stats` computes, sealed bytes plus the durable part
+    /// of the active piece, but the sealed bytes come from `sealed_wal_bytes_cached`: this is
+    /// called on every maintenance tick, and listing the directory and reading every sealed
+    /// piece's length there, under the lock every append needs, cost a stat per sealed piece per
+    /// tick.
     pub fn stats_without_rescan(&self, shard_id: ShardId) -> WriteAheadLogStats {
+        // The directory's time is read BEFORE the lock, so the one stat a tick pays is not paid
+        // while appends wait. A change landing between this read and the lock is caught one call
+        // later: it moved the time, so the next call no longer matches whatever this one keeps.
+        let modified = log_directory_modified(&self.inner.root);
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner();
         // CACHE FIRST, AND THE COUNTER ONLY MOVES WHEN A SCAN ACTUALLY HAPPENS. `stats`
@@ -5026,9 +5047,7 @@ impl LocalWriteAheadLogStore {
                 scanned
             }
         };
-        let path = active_wal_path(&mut inner, shard_id);
-        let sealed_bytes = wal_all_segment_bytes(&inner.root, shard_id)
-            .saturating_sub(path.metadata().map(|metadata| metadata.len()).unwrap_or(0));
+        let sealed_bytes = sealed_wal_bytes_cached(&mut inner, shard_id, modified);
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -5139,7 +5158,7 @@ impl LocalWriteAheadLogStore {
                     _ => continue,
                 },
             };
-            let Ok(metadata) = fs::metadata(&piece.path) else { continue };
+            let Ok(metadata) = crate::served_storage::metadata(&piece.path) else { continue };
             sealed.push(SealedWalPiece { base, first_sequence, last_sequence, bytes: metadata.len() });
         }
         sealed
@@ -5214,7 +5233,7 @@ impl LocalWriteAheadLogStore {
             // The piece's own name from the listing; a piece gone since the listing stops the walk,
             // so nothing after it can go out of order.
             let Some(path) = paths.get(&piece.base) else { break };
-            match fs::remove_file(path) {
+            match crate::served_storage::remove(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(error.into()),
@@ -5260,7 +5279,7 @@ impl LocalWriteAheadLogStore {
         let inner = writer.lock_inner();
         let path = write_ahead_log_path(&inner.root, shard_id);
         let (tail_sequence, _) = last_wal_sequence_at(&inner.root, shard_id)?;
-        if !path.exists() {
+        if !crate::served_storage::exists(&path) {
             let sealed_bytes = wal_all_segment_bytes(&inner.root, shard_id);
             return Ok(WriteAheadLogInfo {
                 shard_id,
@@ -5289,7 +5308,7 @@ impl LocalWriteAheadLogStore {
         // records SPLITTABLE; it cannot make arbitrary bytes valid UTF-8, and nothing should
         // require them to be.
         let (_, info_header_len) = read_wal_base(&path)?;
-        let info_len = path.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let info_len = crate::served_storage::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
         let mut info_at = info_header_len;
         loop {
             // The same first step the other walkers take. Without it a footer landed on flush
@@ -5326,7 +5345,7 @@ impl LocalWriteAheadLogStore {
         }
         // The whole log, not just its newest piece.
         let length_bytes = wal_all_segment_bytes(&inner.root, shard_id);
-        let sealed_bytes = length_bytes.saturating_sub(path.metadata()?.len());
+        let sealed_bytes = length_bytes.saturating_sub(crate::served_storage::metadata(&path)?.len());
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -5396,7 +5415,7 @@ fn drop_covered_wal_segments(
         if limit > 0 && dropped >= limit {
             break;
         }
-        if path == active || !path.exists() {
+        if path == active || !crate::served_storage::exists(&path) {
             continue;
         }
         // Prove it from the NEXT piece's first record when that is possible. Records ascend
@@ -5423,8 +5442,8 @@ fn drop_covered_wal_segments(
                 break;
             }
         }
-        freed = freed.saturating_add(path.metadata().map(|meta| meta.len()).unwrap_or(0));
-        fs::remove_file(&path)?;
+        freed = freed.saturating_add(crate::served_storage::metadata(&path).map(|meta| meta.len()).unwrap_or(0));
+        crate::served_storage::remove(&path)?;
         dropped += 1;
     }
     if dropped > 0 {
@@ -5464,12 +5483,12 @@ fn plan_gc_locked<'t>(
     retained_floor: Option<u64>,
     tally: &'t mut WalReadTally,
 ) -> Result<Option<(WalGcPlan, CountedWalFile<'t>)>, WriteAheadLogError> {
-    fs::create_dir_all(&inner.root)?;
+    crate::served_storage::create_dir_all(&inner.root)?;
     let path = active_wal_path(inner, shard_id);
-    if !path.exists() {
+    if !crate::served_storage::exists(path.as_path()) {
         return Ok(None);
     }
-    let bytes_before = path.metadata()?.len();
+    let bytes_before = crate::served_storage::metadata(path.as_path())?.len();
     let scans_before = inner.stats.append_full_scans;
     // The same resolution an append makes: warm, it is the cached pair after one stat and, under
     // preallocation, one byte read; cold, it is the whole-log scan, which also repairs a torn tail.
@@ -5751,11 +5770,11 @@ pub fn set_wal_segment_bytes_for_test(threshold: Option<u64>) {
 fn log_id_after_sealed(root: &Path, shard_id: ShardId) -> Result<u64, WriteAheadLogError> {
     let mut end = 0;
     for path in wal_segment_paths(root, shard_id) {
-        if path == write_ahead_log_path(root, shard_id) || !path.exists() {
+        if path == write_ahead_log_path(root, shard_id) || !crate::served_storage::exists(&path) {
             continue;
         }
         let (base, header_len) = read_wal_base(&path)?;
-        let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let length = crate::served_storage::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
         end = end.max(base.saturating_add(length.saturating_sub(header_len)));
     }
     Ok(end)
@@ -5845,11 +5864,11 @@ fn publish_active_wal_header(
 ) -> std::io::Result<()> {
     // Publish only a complete header. The lifetime append lock owns the temporary name.
     if rolling {
-        File::create(path)?;
+        crate::served_storage::create(path)?;
         crate::fault::point("wal/roll/after_create");
     }
     let temp = path.with_extension("header.tmp");
-    let mut file = File::create(&temp)?;
+    let mut file = crate::served_storage::create(&temp)?;
     if rolling {
         #[cfg(test)]
         if WAL_REPLACEMENT_ERROR.with(|fault| fault.get() == Some("roll_header")) {
@@ -5862,7 +5881,7 @@ fn publish_active_wal_header(
     if sync {
         file.sync_all()?;
     }
-    fs::rename(&temp, path)
+    crate::served_storage::rename(&temp, path)
 }
 
 #[cfg(test)]
@@ -6066,7 +6085,7 @@ fn roll_wal_segment_if_due(
     // this deliberately ("the outgoing slab may hold relaxed (un-fsynced) bulk appends; make them
     // durable before we seal"); this one now does too.
     {
-        let file = OpenOptions::new().write(true).open(path.as_path())?;
+        let file = crate::served_storage::open_write(path.as_path())?;
         if record_end < length {
             file.set_len(record_end)?;
         }
@@ -6075,7 +6094,7 @@ fn roll_wal_segment_if_due(
     }
     let sealed = sealed_wal_path(&inner.root, shard_id, base);
     let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
-    fs::rename(path.as_path(), &sealed)?;
+    crate::served_storage::rename(path.as_path(), &sealed)?;
     invalidate_active_wal_piece(inner, shard_id);
     sync_parent_dir(&sealed)?;
     crate::fault::point("wal/roll/after_rename");
@@ -6107,17 +6126,35 @@ const WAL_PIECE_SUFFIX: &str = "bin";
 /// which is indistinguishable from an empty log and loses every record in it.
 const LEGACY_WAL_PIECE_SUFFIX: &str = "jsonl";
 
+/// Serve the log's `root` from `store`, under `prefix`.
+///
+/// Nothing is written under `root` on disk from here on; see `served_storage`. A new owner seals
+/// every file a previous owner may still be appending to, so an append that owner makes
+/// afterwards is refused.
+pub fn serve_wal_from_object_store(
+    root: &Path,
+    store: Arc<dyn temporalstore_snapshot::object_store::ObjectStore>,
+    prefix: &str,
+) -> std::io::Result<()> {
+    crate::served_storage::serve_root_from_object_store(root, store, prefix)
+}
+
+/// Stop serving the log's `root` from an object store. Its pieces stay where they are.
+pub fn stop_serving_wal(root: &Path) {
+    crate::served_storage::stop_serving_root(root)
+}
+
 fn write_ahead_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
     #[cfg(test)]
     WAL_PATH_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let renamed = root.join(format!("shard-{shard_id}.wal.{WAL_PIECE_SUFFIX}"));
-    if renamed.exists() {
+    if crate::served_storage::exists(&renamed) {
         return renamed;
     }
     // An existing store keeps the name it already has, so a rename never splits one shard's log
     // across two names. A store that has neither yet is new, and starts under the current one.
     let legacy = root.join(format!("shard-{shard_id}.wal.{LEGACY_WAL_PIECE_SUFFIX}"));
-    if legacy.exists() {
+    if crate::served_storage::exists(&legacy) {
         return legacy;
     }
     renamed
@@ -6238,9 +6275,69 @@ fn sealed_wal_start_log_id_with(path: &Path, parts: &SealedNameParts) -> Option<
 fn wal_all_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
     wal_segment_paths(root, shard_id)
         .into_iter()
-        .filter_map(|path| path.metadata().ok())
+        .filter_map(|path| crate::served_storage::metadata(&path).ok())
         .map(|metadata| metadata.len())
         .sum()
+}
+
+/// The log directory's modification time, or `None` when it cannot be read (nothing is then kept).
+fn log_directory_modified(root: &Path) -> Option<SystemTime> {
+    crate::served_storage::metadata(root).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// Bytes of this shard's sealed pieces only: every piece but the one being written.
+fn wal_sealed_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
+    wal_segment_pieces(root, shard_id)
+        .into_iter()
+        .filter(|piece| piece.starts_at.is_some())
+        .filter_map(|piece| crate::served_storage::metadata(&piece.path).ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+/// THE SEALED PIECES' BYTES, LISTED AGAIN ONLY WHEN THE LOG DIRECTORY HAS CHANGED.
+///
+/// A sealed piece never changes length: it is trimmed to its records and synced before the rename
+/// that seals it. So the sum can only move when a piece comes or goes, and every way one does -- a
+/// roll's rename, a trim's or a drop's unlink, a reclaim's temporary file and rename, a restore --
+/// is a change to the directory, which moves the directory's modification time. Appends to the
+/// piece being written do not. The cached sum is reused while that time is the one it was summed
+/// under, which costs one `stat` of the directory instead of a listing and a `stat` per piece.
+///
+/// A sum taken soon after the directory last changed is not kept. File-system timestamps come from
+/// a coarse clock, so a second change inside the same clock step would leave the time where it was
+/// and the stale sum would be reused. The sum is kept only once the time is older than
+/// `SEALED_BYTES_SETTLED`, far longer than any clock step. A time with no sub-second part means a
+/// file system that stores whole seconds, which gets a window of two whole seconds instead.
+fn sealed_wal_bytes_cached(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    modified: Option<SystemTime>,
+) -> u64 {
+    const SEALED_BYTES_SETTLED: std::time::Duration = std::time::Duration::from_millis(100);
+    const WHOLE_SECOND_SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+    if let (Some(modified), Some(&(at, bytes))) = (modified, inner.sealed_bytes_by_shard.get(&shard_id)) {
+        if at == modified {
+            return bytes;
+        }
+    }
+    let bytes = wal_sealed_segment_bytes(&inner.root, shard_id);
+    let settled = modified.filter(|modified| {
+        let whole_seconds = modified
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|since| since.subsec_nanos() == 0);
+        let window = if whole_seconds { WHOLE_SECOND_SETTLED } else { SEALED_BYTES_SETTLED };
+        SystemTime::now().duration_since(*modified).is_ok_and(|age| age >= window)
+    });
+    match settled {
+        Some(modified) => {
+            inner.sealed_bytes_by_shard.insert(shard_id, (modified, bytes));
+        }
+        None => {
+            inner.sealed_bytes_by_shard.remove(&shard_id);
+        }
+    }
+    bytes
 }
 
 fn wal_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
@@ -6268,11 +6365,11 @@ struct WalPiece {
 /// find out. Keeping them costs nothing and is what lets a walk decide from the name alone that a
 /// piece is behind it.
 fn wal_segment_pieces(root: &Path, shard_id: ShardId) -> Vec<WalPiece> {
-    wal_segment_pieces_from_entries(root, shard_id, fs::read_dir(root).into_iter().flatten().flatten())
+    wal_segment_pieces_from_entries(root, shard_id, crate::served_storage::list(root).into_iter().flatten().flatten())
 }
 
 fn wal_segment_pieces_from_entries(
-    root: &Path, shard_id: ShardId, entries: impl Iterator<Item = fs::DirEntry>,
+    root: &Path, shard_id: ShardId, entries: impl Iterator<Item = crate::served_storage::StorageEntry>,
 ) -> Vec<WalPiece> {
     #[cfg(test)]
     WAL_SEGMENT_LISTINGS.with(|listings| listings.set(listings.get() + 1));
@@ -6316,10 +6413,10 @@ pub(crate) fn wal_piece_extents_for_test(
 ) -> Vec<(PathBuf, Option<u64>, u64, u64)> {
     wal_segment_pieces(root, shard_id)
         .into_iter()
-        .filter(|piece| piece.path.exists())
+        .filter(|piece| crate::served_storage::exists(&piece.path))
         .map(|piece| {
             let (base, header_len) = read_wal_base(&piece.path).unwrap_or((0, 0));
-            let length = piece.path.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let length = crate::served_storage::metadata(&piece.path).map(|meta| meta.len()).unwrap_or(0);
             let end = base.saturating_add(length.saturating_sub(header_len));
             (piece.path, piece.starts_at, base, end)
         })
@@ -6354,7 +6451,7 @@ struct LogFrameSpan {
     base: u64,
     header_len: u64,
     holds: u64,
-    file: Option<File>,
+    file: Option<StorageFile>,
 }
 
 /// Lists the pieces and opens each one a requested id lands in, up to `LOG_FRAME_OPENS_PER_HOLD`,
@@ -6374,11 +6471,11 @@ fn open_log_frames_locked(
 ) -> Result<(Vec<LogFrameSpan>, Vec<Option<usize>>), WriteAheadLogError> {
     let mut spans: Vec<(PathBuf, LogFrameSpan)> = Vec::new();
     for piece in wal_segment_pieces(root, shard_id) {
-        if !piece.path.exists() {
+        if !crate::served_storage::exists(&piece.path) {
             continue;
         }
         let (base, header_len) = read_wal_base(&piece.path)?;
-        let length = piece.path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let length = crate::served_storage::metadata(&piece.path).map(|metadata| metadata.len()).unwrap_or(0);
         if length <= header_len {
             continue;
         }
@@ -6401,7 +6498,7 @@ fn open_log_frames_locked(
                 if opened == LOG_FRAME_OPENS_PER_HOLD {
                     break;
                 }
-                span.file = Some(File::open(&*path)?);
+                span.file = Some(crate::served_storage::open_read(&*path)?);
                 opened += 1;
             }
         }
@@ -6426,11 +6523,11 @@ fn locate_log_id(
             continue;
         }
         let path = &piece.path;
-        if !path.exists() {
+        if !crate::served_storage::exists(path) {
             continue;
         }
         let (base, header_len) = read_wal_base(&path)?;
-        let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let length = crate::served_storage::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
         if length <= header_len {
             continue;
         }
@@ -6474,13 +6571,9 @@ impl WalAppendLock {
         }
         #[cfg(test)]
         shard_writer_phase("cold_open", shard_id);
-        fs::create_dir_all(&inner.root)?;
+        crate::served_storage::create_dir_all(&inner.root)?;
         let path = inner.root.join(format!("shard-{shard_id}.wal.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(path)?;
+        let file = crate::served_storage::open_read_write_creating(path)?;
         #[cfg(test)]
         WAL_LOCK_ACQUISITIONS.with(|count| count.set(count.get() + 1));
         try_lock_file_exclusive(&file)?;
@@ -6497,9 +6590,13 @@ thread_local! {
 }
 
 #[cfg(unix)]
-fn try_lock_file_exclusive(file: &File) -> Result<(), std::io::Error> {
+fn try_lock_file_exclusive(file: &StorageFile) -> Result<(), std::io::Error> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
+    // A served file has no descriptor; its root's directory record fences a second owner.
+    if file.as_raw_fd() < 0 {
+        return Ok(());
+    }
     loop {
         let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
         if rc == 0 {
@@ -6526,7 +6623,7 @@ unsafe extern "C" {
 
 /// Locks are advisory no-ops off unix.
 #[cfg(not(unix))]
-fn try_lock_file_exclusive(_file: &File) -> Result<(), std::io::Error> {
+fn try_lock_file_exclusive(_file: &StorageFile) -> Result<(), std::io::Error> {
     Ok(())
 }
 
@@ -6599,13 +6696,12 @@ fn resolve_last_sequence_for_append_known(
     // records stop rather than where the file ends -- the file may keep a zeros reservation
     // after them. The next append belongs at the record end; the fast path compares the file
     // against its physical size separately.
-    let reconciled_physical = active_wal_path(inner, shard_id)
-        .metadata()
+    let reconciled_physical = crate::served_storage::metadata(active_wal_path(inner, shard_id).as_path())
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     let record_end = active_record_end.min(reconciled_physical);
     inner.verified_len_by_shard.insert(shard_id, record_end);
-    if wal_preallocate_enabled() {
+    if wal_preallocates(&inner.root) {
         inner
             .prealloc_physical_by_shard
             .insert(shard_id, reconciled_physical);
@@ -6672,6 +6768,12 @@ fn wal_reclaim_max_segments_per_pass() -> usize {
 /// room and a plain file simply ends at its records).
 fn wal_preallocate_enabled() -> bool {
     crate::engine::env_flag_default_on("TS_WAL_PREALLOCATE")
+}
+
+/// Preallocation grows a piece past its records and writes behind its end, which an object
+/// cannot do, so a log under a served root appends instead.
+fn wal_preallocates(root: &Path) -> bool {
+    wal_preallocate_enabled() && !crate::served_storage::is_served(root)
 }
 
 /// TS_WAL_PREALLOCATE_CHUNK: how far past the write the file is grown when it runs out of room.
@@ -6779,7 +6881,7 @@ fn shard_uses_blocks(
         return Ok(*known);
     }
     let (_, header_len) = read_wal_base(path)?;
-    let empty = match path.metadata() {
+    let empty = match crate::served_storage::metadata(path) {
         Ok(meta) => meta.len() <= header_len,
         Err(_) => true,
     };
@@ -6946,12 +7048,12 @@ impl Drop for WalReadTally {
 /// read side opens a piece -- so the counting is not a call site anyone has to remember. It is
 /// what makes 957 MB of reading a QUANTITY rather than a residual.
 pub(crate) struct CountedWalFile<'a> {
-    file: File,
+    file: StorageFile,
     tally: &'a mut WalReadTally,
 }
 
 impl CountedWalFile<'_> {
-    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+    fn metadata(&self) -> std::io::Result<StorageMetadata> {
         self.file.metadata()
     }
 
@@ -7025,7 +7127,7 @@ fn open_wal_read<'a>(
     #[cfg(test)]
     WAL_READ_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
     Ok(CountedWalFile {
-        file: File::open(path)?,
+        file: crate::served_storage::open_read(path)?,
         tally,
     })
 }
@@ -7060,7 +7162,7 @@ fn open_wal_repair<'a>(
     #[cfg(test)]
     WAL_READ_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
     Ok(CountedWalFile {
-        file: OpenOptions::new().read(true).write(true).open(path)?,
+        file: crate::served_storage::open_read_write(path)?,
         tally,
     })
 }
@@ -7111,7 +7213,7 @@ thread_local! {
 fn wal_path_len(path: &Path) -> Option<u64> {
     #[cfg(test)]
     WAL_PATH_LEN_ASKS.with(|asks| asks.set(asks.get() + 1));
-    path.metadata().ok().map(|metadata| metadata.len())
+    crate::served_storage::metadata(path).ok().map(|metadata| metadata.len())
 }
 
 /// Where the shard's active piece's RECORDS end, without asking for the file's length.
@@ -7296,7 +7398,7 @@ fn flush_pending_locked(
 fn flush_pending_locked_file(
     inner: &mut WriteAheadLogInner,
     shard_id: ShardId,
-) -> Result<Option<File>, WriteAheadLogError> {
+) -> Result<Option<StorageFile>, WriteAheadLogError> {
     let Some(pending) = inner.pending_by_shard.get_mut(&shard_id) else {
         return Ok(None);
     };
@@ -7339,12 +7441,12 @@ fn write_batch_bytes(
     path: &Path,
     start: u64,
     bytes: &[u8],
-) -> Result<File, WriteAheadLogError> {
+) -> Result<StorageFile, WriteAheadLogError> {
     let _append_lock = WalAppendLock::acquire(inner, shard_id)?;
     #[cfg(test)]
     WAL_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
-    let file = OpenOptions::new().create(true).write(true).open(path)?;
-    if wal_preallocate_enabled() {
+    let file = crate::served_storage::open_write_creating(path)?;
+    if wal_preallocates(&inner.root) {
         let needed = start.saturating_add(bytes.len() as u64);
         let physical = file.metadata()?.len();
         let physical = if physical < needed {
@@ -7383,16 +7485,8 @@ fn write_batch_bytes(
     Ok(file)
 }
 
-#[cfg(unix)]
-fn write_all_at_offset(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
-}
-
-#[cfg(not(unix))]
-fn write_all_at_offset(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> {
-    let mut file = file.try_clone()?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)
+fn write_all_at_offset(file: &StorageFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
+    file.write_all_at(bytes, offset)
 }
 
 fn recycle_encode_scratch(inner: &mut WriteAheadLogInner, bytes: Vec<u8>) {
@@ -7416,7 +7510,7 @@ fn append_record_locked_on(
     record: &WriteAheadLogRecord,
     sync: bool,
     known_offset: Option<u64>,
-    reuse: Option<(&mut std::fs::File, &mut u64)>,
+    reuse: Option<(&mut StorageFile, &mut u64)>,
 ) -> Result<WriteAheadLogAppendReport, WriteAheadLogError> {
     // This primitive places a record at the end of the records ON DISK. Buffered group-commit
     // records that are not on disk yet would be overwritten by it, so they are written first -- and
@@ -7432,15 +7526,15 @@ fn append_record_locked_on(
     let mut offset = match known_offset {
         Some(offset) => offset,
         None => match inner.verified_len_by_shard.get(&record.shard_id) {
-            Some(&record_end) if wal_preallocate_enabled() => record_end,
+            Some(&record_end) if wal_preallocates(&inner.root) => record_end,
             _ => {
-                if wal_preallocate_enabled() && path.exists() {
+                if wal_preallocates(&inner.root) && crate::served_storage::exists(path.as_path()) {
                     // Cold under the gate: the file may end in a reservation another process
                     // left, so ask the tail scan where the records stop.
                     let (_, record_end) = reconcile_owned_wal_tail(inner, record.shard_id)?;
                     record_end
                 } else {
-                    path.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+                    crate::served_storage::metadata(path.as_path()).map(|metadata| metadata.len()).unwrap_or(0)
                 }
             }
         },
@@ -7520,10 +7614,10 @@ fn append_record_locked_on(
             // blocks, whose slots this log has not reached, close normally.
         }
     }
-    let prealloc = wal_preallocate_enabled();
+    let prealloc = wal_preallocates(&inner.root);
     let mut opened;
     let mut carried_physical: Option<&mut u64> = None;
-    let file: &mut std::fs::File = match reuse {
+    let file: &mut StorageFile = match reuse {
         Some((handle, physical)) => {
             carried_physical = Some(physical);
             handle
@@ -7534,9 +7628,9 @@ fn append_record_locked_on(
             opened = if prealloc {
                 // Positioned write, not O_APPEND: with a reservation, the physical end of the
                 // file is zeros, and O_APPEND would put this record after them.
-                OpenOptions::new().create(true).write(true).open(path.as_path())?
+                crate::served_storage::open_write_creating(path.as_path())?
             } else {
-                OpenOptions::new().create(true).append(true).open(path.as_path())?
+                crate::served_storage::open_append(path.as_path())?
             };
             &mut opened
         }
@@ -7588,7 +7682,7 @@ fn append_record_locked_on(
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // Without preallocation the file is opened for append, so the footer needs its own
             // positioned handle: a footer belongs at a computed offset, never at the end.
-            let mut positioned = OpenOptions::new().write(true).open(path.as_path())?;
+            let mut positioned = crate::served_storage::open_write(path.as_path())?;
             positioned.seek(SeekFrom::Start(*at))?;
             positioned.write_all(slot)?;
             positioned.flush()?;
@@ -7749,7 +7843,7 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
     // explicitly at the same time.
     #[cfg(test)]
     WAL_SEGMENT_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
-    if !path.exists() {
+    if !crate::served_storage::exists(path) {
         return Ok((0, 0));
     }
     let mut tally = WalReadTally::start();
@@ -7766,7 +7860,7 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
 
 /// Read the base from the same descriptor that will serve the record. A concurrent rename
 /// must not combine an old path header with the bytes of its replacement.
-fn read_wal_base_from_file(file: &mut File) -> Result<(u64, u64), WriteAheadLogError> {
+fn read_wal_base_from_file(file: &mut StorageFile) -> Result<(u64, u64), WriteAheadLogError> {
     #[cfg(test)]
     WAL_SEGMENT_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
     file.seek(SeekFrom::Start(0))?;
@@ -7837,7 +7931,7 @@ pub(crate) const WAL_BASE_HEADER_PROBE_BYTES: usize = 256;
 /// the CONTROL the bounded reader is compared against field by field, so the comparison is
 /// against the code that actually ran rather than against a copy of it in a test, which drifts.
 fn read_wal_base_buffered(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
-    if !path.exists() {
+    if !crate::served_storage::exists(path) {
         return Ok((0, 0));
     }
     let mut tally = WalReadTally::start();
@@ -7895,22 +7989,21 @@ fn last_wal_sequence_at(root: &Path, shard_id: ShardId) -> Result<(u64, u64), Wr
 
 // An observer never seeds the owning cache. On Unix also reject a path
 // replacement between its read-only scan, file open, and completion.
-fn same_observed_wal_piece(before: Option<&fs::Metadata>, file: &File) -> bool {
+fn same_observed_wal_piece(before: Option<&StorageMetadata>, file: &StorageFile) -> bool {
     same_observed_wal_metadata(before, file.metadata().ok().as_ref())
 }
 
-fn same_observed_wal_path(before: Option<&fs::Metadata>, path: &Path) -> bool {
-    same_observed_wal_metadata(before, path.metadata().ok().as_ref())
+fn same_observed_wal_path(before: Option<&StorageMetadata>, path: &Path) -> bool {
+    same_observed_wal_metadata(before, crate::served_storage::metadata(path).ok().as_ref())
 }
 
 #[cfg(unix)]
-fn same_observed_wal_metadata(before: Option<&fs::Metadata>, after: Option<&fs::Metadata>) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    before.zip(after).is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+fn same_observed_wal_metadata(before: Option<&StorageMetadata>, after: Option<&StorageMetadata>) -> bool {
+    before.zip(after).is_some_and(|(a, b)| a.identity() == b.identity())
 }
 
 #[cfg(not(unix))]
-fn same_observed_wal_metadata(before: Option<&fs::Metadata>, after: Option<&fs::Metadata>) -> bool {
+fn same_observed_wal_metadata(before: Option<&StorageMetadata>, after: Option<&StorageMetadata>) -> bool {
     before.is_some() && after.is_some()
 }
 
@@ -8141,7 +8234,7 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
 /// None on anything unusual -- no header, no first record, a head that will not decode -- because
 /// every caller treats None as "cannot tell, go and look properly". It must never guess.
 fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError> {
-    if !path.exists() {
+    if !crate::served_storage::exists(path) {
         return Ok(None);
     }
     let (_, header_len) = read_wal_base(path)?;
@@ -8510,7 +8603,7 @@ fn last_wal_sequence_in(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
 }
 
 fn scan_wal_piece_tail(path: &Path, repair_owned_active: bool) -> Result<(u64, u64), WriteAheadLogError> {
-    if !path.exists() {
+    if !crate::served_storage::exists(path) {
         return Ok((0, 0));
     }
     if crate::log_framing::binary_frame_enabled() {
@@ -8666,7 +8759,7 @@ fn current_time_ms() -> u64 {
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        let opened = File::open(parent);
+        let opened = crate::served_storage::open_read(parent);
         #[cfg(unix)]
         let dir = opened?;
         #[cfg(not(unix))]

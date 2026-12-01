@@ -1370,9 +1370,9 @@ fn what_an_eviction_round_costs_on_a_large_store_in_both_victim_regimes() {
 /// CAN A ROUND KEEP UP WITH THE STORE IT IS DRAINING? Measured over real rounds, not extrapolated.
 ///
 /// The question a small store cannot answer. A round gives back at most `batch_limit` buckets
-/// however large the store is; what it COSTS is proportional to the store. So the cost of one
-/// unit of relief is the store divided by the batch, and draining a store of B buckets takes
-/// B/batch rounds each visiting every live address -- the sum, not the count, is what grows.
+/// however large the store is. Its cost used to be proportional to the store (every round visited
+/// every live address); a release now names its blocks from the wanted buckets' owners, so the
+/// cost of one unit of relief must stay flat between the two sizes.
 ///
 /// WHAT IS MEASURED HERE, with the dump on so the actuator actually releases:
 ///   * how many blocks a round releases, over `ROUNDS` consecutive rounds;
@@ -1386,7 +1386,7 @@ fn what_an_eviction_round_costs_on_a_large_store_in_both_victim_regimes() {
 /// and what accrues while it runs, at two sizes.
 #[cfg(feature = "alloc-probe")]
 #[test]
-fn an_eviction_round_cannot_keep_up_with_the_store_it_is_draining() {
+fn an_eviction_rounds_release_cost_does_not_grow_with_the_store_it_is_draining() {
     // HOW MANY, stated rather than implied. Each round here runs with the dump on, and a dump
     // manifest embeds a whole-shard index image, so the arm is bounded by what that costs at
     // 200,000 records rather than by what would settle an asymptote. Twelve rounds establishes
@@ -1522,11 +1522,13 @@ fn an_eviction_round_cannot_keep_up_with_the_store_it_is_draining() {
         large_cost / small_cost,
         ratio(SMALL as u64, LARGE as u64),
     );
+    // A RELEASE NO LONGER WALKS THE STORE: the batch names its blocks from the wanted buckets'
+    // owners, so the price of one unit of relief must not grow with the corpus. It read 0 visits
+    // at both sizes when this guard was turned around; the bound allows a small per-bucket term.
     assert!(
-        large_cost > small_cost * 2.0,
+        large_cost <= small_cost * 2.0 + 64.0,
         "the cost of releasing one block was {small_cost:.0} visits at {} records and \
-         {large_cost:.0} at {}; this guard records that it tracks the store, and a flat reading \
-         means the whole-store pass has been bounded",
+         {large_cost:.0} at {}; a release has started tracking the store again",
         small.records,
         large.records
     );
