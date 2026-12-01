@@ -734,11 +734,15 @@ impl BlockStore {
                 .map(|live| live.live_bytes)
                 .unwrap_or_default();
             let holds_tallied_live_bytes = tallied_live_bytes > 0;
+            // A bound slab with no catalog row belongs to a shard that has not loaded: nothing in
+            // this store can say whether its blocks are live, so it is kept until its shard adopts it.
+            let is_catalogued = inner.slabs.contains_key(&block_slab_id);
             if below_retention_floor
                 && !is_current
                 && !is_live
                 && is_selected
                 && !holds_tallied_live_bytes
+                && is_catalogued
                 && ticket.begin_irreversible()
             {
                 drop(inner);
