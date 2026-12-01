@@ -2909,6 +2909,10 @@ impl TemporalEngine {
         self.materialize_resident_blocks_where(shard_id, |object_id| retiring.contains(&object_id))
     }
 
+    /// TEST ONLY. The oldest log-resident strings into blocks, a bounded count of them. No stage
+    /// runs it: a dump leaves strings in the log and the log-piece relocation moves them. Tests use
+    /// it to build a moved state, and `WAL_STAGE_MOVES_STRINGS_FOR_PLANT` puts it back in the dump.
+    #[cfg(test)]
     pub(crate) fn materialize_periodic_resident_blocks(
         &self,
         shard_id: ShardId,

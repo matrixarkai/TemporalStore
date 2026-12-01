@@ -10,8 +10,12 @@
 //! 100k-key run kept every WAL segment from its fill to its end.
 //!
 //! The fixture makes that state without timing: a fill, a completing dump of half the buckets, a
-//! rewrite of the first half, a completing dump of the second half. Every fill value has moved into a
-//! block, the first half is dirty again with an index claim of 0, and no moment had an empty dirty set.
+//! rewrite of the first half, a completing dump of the second half, the relocation of the fill's log
+//! pieces, and a second dump of the second half. A dump moves no value: it records a frontier no
+//! higher than the oldest log record its captured state still names, so the fill leaves the log only
+//! once the collector has relocated the live values of its pieces into slabs and a dump has captured
+//! them. The first half is then dirty with WAL claims past the fill and an index claim of 0, and no
+//! moment had an empty dirty set.
 //!
 //! PLANT: `INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT` restores the old reading, and the round's plan must
 //! then refuse.
@@ -95,6 +99,14 @@ fn fixture(plant: bool) -> Fixture {
             latest[item] = 1;
         }
     }
+    dump(&engine, &second);
+    // THE FILL LEAVES THE LOG BY PIECE RELOCATION, the collector's log-piece victim step run to
+    // completion over the fill's sequences. The second half's fill values are still log-resident;
+    // relocation writes each live one as a block and re-files its bucket under the record it read, and
+    // a second dump of the second half captures them. The first half's fill values were superseded by
+    // its rewrites, which follow the fill and stay in the log, so the first half keeps their claims.
+    let moved = engine.relocate_wal_piece_values(SHARD, 1, fill_end);
+    assert!(moved > 0, "PRECONDITION: the fill's pieces still held live values to relocate");
     dump(&engine, &second);
     // CONTROL: buckets are still dirty, and every one of them holds an index claim of 0.
     let claims = engine.shards.with_state(SHARD, |state| {
