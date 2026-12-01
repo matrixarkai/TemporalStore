@@ -769,7 +769,11 @@ impl OwnedWriter {
             sync_writer_directory(root)?;
             slab.published = staged.offset;
         }
-        if slab.offset == staged.offset {
+        #[cfg(test)]
+        let clears_anyway = crate::block_store::append::FINISH_SYNC_CLEARS_DIRTY_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let clears_anyway = false;
+        if slab.offset == staged.offset || clears_anyway {
             slab.dirty = false;
         }
         self.pending_retirement.take();
@@ -2426,6 +2430,67 @@ mod tests {
         drop(store);
         assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"bytes the barrier covers");
         free.get().expect("CONTROL: the barrier fsynced nothing, so the writer was never dirty")
+    }
+
+    /// AN APPEND MADE DURING A BARRIER'S UNLOCKED FSYNC IS NOT CLAIMED BY THAT BARRIER. The hook
+    /// appends a second value while the first barrier's fsync runs: afterwards the slab must still be
+    /// dirty and the cursor must stand at the staged offset, below the new end. A second barrier then
+    /// publishes the end, and both values read back after a reopen. Returns whether the slab was still
+    /// dirty after the first barrier. PLANT: `FINISH_SYNC_CLEARS_DIRTY_FOR_PLANT` clears the dirty flag
+    /// whatever was appended, and the slab then reads clean with unsynced bytes past its cursor.
+    fn an_append_during_the_fsync_stays_dirty(plant: bool) -> bool {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(BlockStore::new(root.path()));
+        let first = append_deferred(&store, 7, b"written before the barrier");
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        let raced: Rc<RefCell<Option<ElementEntry>>> = Rc::new(RefCell::new(None));
+        let (hook_store, hook_raced) = (Arc::clone(&store), Rc::clone(&raced));
+        crate::block_store::append::DURING_BARRIER_FSYNC.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                *hook_raced.borrow_mut() = Some(append_deferred(&hook_store, 7, b"appended during the fsync"));
+            }));
+        });
+        crate::block_store::append::FINISH_SYNC_CLEARS_DIRTY_FOR_PLANT.with(|cell| cell.set(plant));
+        let synced = store.sync_durable_shard(7);
+        crate::block_store::append::FINISH_SYNC_CLEARS_DIRTY_FOR_PLANT.with(|cell| cell.set(false));
+        crate::block_store::append::DURING_BARRIER_FSYNC.with(|slot| slot.borrow_mut().take());
+        synced.unwrap();
+        let second = raced.borrow_mut().take().expect("CONTROL: the hook did not run, so nothing raced");
+        let (dirty_after_first, published, end) = {
+            let writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().expect("the writer has a slab");
+            (slab.dirty, slab.published, slab.offset)
+        };
+        if !plant {
+            assert!(published < end, "the first barrier published {published}, past the bytes it synced (end {end})");
+            store.sync_durable_shard(7).unwrap();
+            let writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert_eq!(slab.published, slab.offset, "the second barrier did not publish the new end");
+            assert!(!slab.dirty, "the second barrier left the slab dirty");
+        }
+        drop(entry);
+        drop(store);
+        let reopened = BlockStore::new(root.path());
+        assert_eq!(reopened.read(&first).unwrap(), b"written before the barrier");
+        if !plant {
+            assert_eq!(reopened.read(&second).unwrap(), b"appended during the fsync");
+        }
+        dirty_after_first
+    }
+
+    #[test]
+    fn an_append_made_during_a_barriers_fsync_is_left_dirty_for_the_next_barrier() {
+        assert!(an_append_during_the_fsync_stays_dirty(false),
+            "the first barrier cleared the dirty flag over bytes it never synced");
+    }
+
+    #[test]
+    fn a_barrier_planted_to_clear_dirty_anyway_leaves_the_raced_append_clean() {
+        assert!(!an_append_during_the_fsync_stays_dirty(true),
+            "PLANT: the slab stayed dirty although finish_sync cleared it unconditionally");
     }
 
     #[test]

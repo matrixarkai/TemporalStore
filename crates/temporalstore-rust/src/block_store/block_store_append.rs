@@ -18,6 +18,10 @@ thread_local! {
     /// `a_barrier_fsyncs_a_slab_with_its_writer_unlocked` must fail with it on.
     pub(crate) static FSYNC_UNDER_WRITER_LOCK_FOR_PLANT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// PLANT: the barrier clears a slab's dirty flag even when an append landed past the offset it
+    /// synced. `an_append_made_during_a_barriers_fsync_is_left_dirty_for_the_next_barrier` must fail.
+    pub(crate) static FINISH_SYNC_CLEARS_DIRTY_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Runs once on the barrier's thread at the moment a writer's slab is fsynced.
     pub(crate) static DURING_BARRIER_FSYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
