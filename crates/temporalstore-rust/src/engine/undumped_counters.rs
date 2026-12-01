@@ -25,8 +25,7 @@ enum Undumped {
     Unknown,
 }
 
-// Read by the maintenance loop's dump gate, which lands separately.
-#[cfg_attr(not(test), allow(dead_code))]
+// Read by the log stage's dump gate (`reclaim_wal`), every round.
 impl TemporalEngine {
     fn undumped_by_gauges(&self, shard_id: ShardId) -> Undumped {
         if self.dirty_bucket_count(shard_id) == 0 {
