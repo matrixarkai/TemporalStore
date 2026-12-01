@@ -188,3 +188,63 @@ fn each_sealed_piece_counts_the_live_values_registered_against_its_records() {
         assert_eq!(*live, model(&remaining, piece), "piece {piece:?} changed when another piece's values moved");
     }
 }
+
+/// THE SEALED BYTES ARE LISTED AGAIN WHEN THE LOG DIRECTORY CHANGES, AND NOT WHILE IT STANDS STILL.
+///
+/// `stats_without_rescan` runs on every maintenance tick. It keeps the sealed pieces' total from
+/// its last listing for as long as the log directory's modification time is the one that total was
+/// summed under. With that time set well into the past, a second call lists nothing and reports
+/// what the full `stats` reports. A roll then changes the directory, and the next call must report
+/// the new sealed bytes, again equal to `stats`. The plant reuses the cached total whatever the
+/// directory's time says and must turn this red on the roll.
+#[test]
+fn the_sealed_bytes_are_listed_again_only_when_the_log_directory_changed() {
+    let root = tempfile::tempdir().unwrap();
+    let _size = PieceSize;
+    set_wal_segment_bytes_for_test(Some(4 * 1024));
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let append = |from: u64, to: u64| {
+        for index in from..to {
+            store
+                .append_with_sync(
+                    SHARD,
+                    Command::StringSet { key: format!("c-{index:05}"), value: vec![b'v'; 200] },
+                    false,
+                )
+                .unwrap();
+        }
+        store.flush(SHARD).unwrap();
+    };
+    let backdate = || {
+        std::fs::File::open(root.path())
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+    };
+    let listings = || WAL_SEGMENT_LISTINGS.with(std::cell::Cell::get);
+
+    append(0, 200);
+    let sealed_before = store.sealed_wal_pieces(SHARD).len();
+    assert!(sealed_before >= 2, "only {sealed_before} sealed pieces; the roll size did not split the log");
+    backdate();
+    let filled = store.stats_without_rescan(SHARD);
+    assert_eq!(filled.persistent_bytes, store.stats(SHARD).persistent_bytes,
+        "the first call does not report what the full stats report");
+
+    // A STEADY DIRECTORY IS NOT LISTED AGAIN.
+    let before = listings();
+    let steady = store.stats_without_rescan(SHARD);
+    assert_eq!(listings() - before, 0, "a call over an unchanged directory listed the log's pieces");
+    assert_eq!(steady.persistent_bytes, filled.persistent_bytes, "an unchanged log reported a different size");
+
+    // A ROLL CHANGES THE DIRECTORY, AND THE NEXT CALL SEES THE NEW PIECES.
+    append(200, 400);
+    let sealed_after = store.sealed_wal_pieces(SHARD).len();
+    assert!(sealed_after > sealed_before, "the second batch sealed no new piece ({sealed_before} -> {sealed_after})");
+    let rolled = store.stats_without_rescan(SHARD);
+    let full = store.stats(SHARD);
+    assert!(full.persistent_bytes > filled.persistent_bytes, "CONTROL: the log did not grow across the roll");
+    assert_eq!(rolled.persistent_bytes, full.persistent_bytes,
+        "after a roll the cached sealed bytes were reused: {} reported, {} on disk",
+        rolled.persistent_bytes, full.persistent_bytes);
+}
