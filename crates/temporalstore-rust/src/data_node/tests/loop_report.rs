@@ -899,6 +899,25 @@ fn a_round_drains_what_is_due_within_its_time_budget_and_no_further() {
     let slice = one_slice.expired_records_removed;
     assert!(slice > 0 && slice < 1_000, "one slice removed {slice}, expected a bounded slice");
 
+    // THE BUCKET BOUND IS WHAT LIMITS THE SLICE, checked as numbers. Half the buckets per slice
+    // removes strictly fewer keys from the same fixture; with no practical bound one slice drains
+    // all 1,000, which the bounded assertion above would reject -- so that assertion can go red.
+    let slice_of = |buckets: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = seeded_runtime(dir.path(), 10);
+        make_due(&runtime, 1_000);
+        runtime
+            .run_storage_manager_once(1, StorageManagerOptions {
+                max_expire_hot_buckets_per_round: buckets,
+                expire_round_budget_micros: 0,
+                ..StorageManagerOptions::default()
+            })
+            .expired_records_removed
+    };
+    let half = slice_of(50);
+    assert!(half > 0 && half < slice, "50 buckets per slice removed {half}, 100 removed {slice}");
+    assert_eq!(slice_of(1_000_000), 1_000, "CONTROL: a slice with no practical bucket bound drains everything");
+
     // One microsecond: the first slice always runs, then the budget has elapsed.
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_runtime(dir.path(), 10);
@@ -1417,9 +1436,15 @@ fn a_dirty_round_lists_the_shards_live_blocks_no_more_than_the_bound() {
         // this small fixture writes, so they list nothing here.
         assert!(report.wal_reclaim_round.dumped, "dirty round {round} did not dump: {:?}", report.wal_reclaim_round);
         assert!(walked >= keys as u64 * 4, "the round listed only {walked} entries");
+        // PLANT: `TS_PLANT_DIRTY_ROUND_WALK_BOUND=3` sets the bound below the 4 listings this round
+        // makes, and must turn this test red; that is what shows the bound is live.
+        let bound = std::env::var("TS_PLANT_DIRTY_ROUND_WALK_BOUND")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DIRTY_ROUND_WALK_BOUND);
         assert!(
-            walked <= DIRTY_ROUND_WALK_BOUND * keys as u64,
-            "a dirty round listed {walked} entries = {:.1} listings of {keys} keys, bound {DIRTY_ROUND_WALK_BOUND}",
+            walked <= bound * keys as u64,
+            "a dirty round listed {walked} entries = {:.1} listings of {keys} keys, bound {bound}",
             walked as f64 / keys as f64
         );
         checked += 1;
