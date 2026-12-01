@@ -2708,12 +2708,11 @@ fn record_pressure_phases(
             if let Some(started) = memory_started {
                 // The memory slot's step also runs the cache-budget stage after evict. That stage
                 // is not memory reclaim, so its own span comes off the figure.
-                let cache_budget_us: u64 = report.as_ref().map_or(0, |report| {
-                    report.stage_spans.iter()
-                        .filter(|span| span.stage == "cache_budget")
-                        .map(|span| span.duration_us)
-                        .sum()
-                });
+                let cache_budget_us: u64 = timed
+                    .iter()
+                    .rev()
+                    .find(|(stage, _)| *stage == "cache_budget")
+                    .map_or(0, |(_, us)| *us);
                 let us = (started.elapsed().as_micros() as u64).saturating_sub(cache_budget_us);
                 let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                 stats.storage_manager_reclaim_memory_runs += 1;
@@ -2775,6 +2774,38 @@ fn record_pressure_phases(
         // one bounded step, and a due collection builds its round. The call is timed under the
         // stage's name unless it built a round, which times itself; it is reported as having run
         // only when it collected, destroyed or retired something.
+        // EVICT IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT, and the cache-budget
+        // stage right after it. Neither builds a round: with no memory limit evict returns before
+        // it reads anything, and below the limit it reads the cached resident total once. Each call
+        // is timed under its stage name, an idle one included. The slot counts as having run when
+        // eviction's pressure gate was open, as it did when a counter gated it; there is no backoff,
+        // since an over-limit shard evicts on every tick until it is under.
+        if slot == HeavySlot::Memory {
+            if !options.enable_evict {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let mut eviction = self.evict_step(shard_id, options);
+            if eviction.is_some() {
+                self.inner
+                    .stats
+                    .lock()
+                    .expect("runtime stats lock poisoned")
+                    .storage_manager_evict_runs += 1;
+            }
+            timed.push(("evict", started.elapsed().as_micros() as u64));
+            let budget_started = std::time::Instant::now();
+            let _ = self.cache_budget_step(shard_id, options, &mut eviction);
+            timed.push(("cache_budget", budget_started.elapsed().as_micros() as u64));
+            let gate_open = eviction.as_ref().is_some_and(|report| report.pressure_gate_open);
+            if !gate_open {
+                return None;
+            }
+            let mut report = reclaim_step_report(shard_id, Status::ok(), started, true);
+            report.executed_stages = vec!["evict".to_string(), "cache_budget".to_string()];
+            report.eviction = eviction;
+            return Some(report);
+        }
         if slot == HeavySlot::PageGc {
             if !options.enable_block_gc {
                 return None;
