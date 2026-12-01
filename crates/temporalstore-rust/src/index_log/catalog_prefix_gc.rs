@@ -9,7 +9,7 @@ use super::{
     SealedPieceFact,
 };
 use crate::types::ShardId;
-use super::storage::{self, StorageFile, StorageMetadata};
+use super::storage::{self, StorageFile};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -95,14 +95,15 @@ impl CatalogIndexGc {
         store: &LocalIndexLogStore,
         shard_id: ShardId,
         path: PathBuf,
-        metadata: &StorageMetadata,
         wal_anchor: u64,
         index_sequence: u64,
     ) -> Option<Self> {
+        // Measured through storage, so a root served from an object store answers the same way.
+        let metadata = storage::metadata(&path).ok()?;
         if !cfg!(unix) || !metadata.is_file() || wal_anchor == 0 || index_sequence == 0 {
             return None;
         }
-        let identity = CapturedPieceIdentity::of(metadata).ok()?;
+        let identity = CapturedPieceIdentity::of(&metadata).ok()?;
         let file = storage::open_read(&path).ok()?;
         if CapturedPieceIdentity::of(&file.metadata().ok()?).ok()? != identity {
             return None;

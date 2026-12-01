@@ -398,9 +398,8 @@ mod tests {
         let store = crate::index_log::LocalIndexLogStore::new(root.path().join("index"));
         let path = root.path().join("retained-root");
         std::fs::write(&path, b"retained file lifetime control").unwrap();
-        let metadata = std::fs::metadata(&path).unwrap();
         // This control exercises retained FD destruction, not manifest validity or GC admission.
-        let authority = CatalogIndexGc::published_manifest(&store, 1, path, &metadata, 1, 1).unwrap();
+        let authority = CatalogIndexGc::published_manifest(&store, 1, path, 1, 1).unwrap();
         let publications = Arc::new(CheckpointPublications::default());
         let captured = publications.capture(1);
         assert!(publications.publish(&captured, || Ok(())).unwrap().is_some());

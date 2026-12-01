@@ -1485,7 +1485,7 @@ fn object_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn wait<F>(future: F) -> F::Output
+pub(crate) fn wait<F>(future: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
