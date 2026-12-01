@@ -389,6 +389,9 @@ impl TemporalEngine {
         completion: Option<bool>,
     ) -> Result<BucketDumpManifest, Status> {
         let selected_buckets = selected_buckets.into_iter().collect::<BTreeSet<_>>();
+        // Where this dump's time goes, by the same phases the stall probe names; recorded on every
+        // exit, so a failed dump reports what it spent too.
+        let mut dump_phases = DumpPhases::start();
         let owner = self.shards.handle(shard_id)
             .ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
         #[cfg(test)]
@@ -432,6 +435,7 @@ impl TemporalEngine {
                 })?;
             }
         }
+        dump_phases.enter("dump: capture checkpoint (clone under read guard)");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
         let index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
@@ -474,6 +478,7 @@ impl TemporalEngine {
         if !empty_owners.ids.is_empty() {
             captured_bytes = None;
         }
+        dump_phases.enter("dump: summaries walk of the captured copy");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: summaries walk of the captured copy");
         let mut retained_objects = std::collections::HashSet::new();
@@ -524,6 +529,7 @@ impl TemporalEngine {
             .collect::<Vec<_>>();
         empty_owners.append_empty_coverage(&mut bucket_summaries);
         bucket_summaries.sort_by_key(|summary| summary.routing_bucket);
+        dump_phases.enter("dump: WAL-resident retirements");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: WAL-resident retirements");
         let retirements = self.prepare_checkpoint_wal_retirements(
@@ -569,11 +575,13 @@ impl TemporalEngine {
         }
         // Capture first, then sync, then publish. A writer can advance the served index
         // while the barrier runs; capturing afterwards could publish data it did not cover.
+        dump_phases.enter("dump: block store sync_durable");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
         self.block_store.sync_durable().map_err(|err| {
             Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
         })?;
+        dump_phases.enter("dump: wal flush");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: wal flush");
         self.wal_store.flush(shard_id).map_err(|err| {
@@ -650,9 +658,18 @@ impl TemporalEngine {
                 captured_bytes = None;
             }
         }
+        dump_phases.enter("dump: serialize_index");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: serialize_index");
-        let index_bytes = captured_bytes.unwrap_or_else(|| serialize_index(&dump_index_state));
+        // A COMPLETING DUMP SERIALIZES NO IMAGE: it writes no base and no manifest file, so the
+        // whole-shard encode would be read by nothing. A dump that is exported or merged still
+        // carries its image.
+        let index_bytes = if completion.is_some() && !bulk_capture {
+            Vec::new()
+        } else {
+            captured_bytes.unwrap_or_else(|| serialize_index(&dump_index_state))
+        };
+        dump_phases.enter("dump: sha256 of the image");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: sha256 of the image");
         let index_sha256 = sha256_hex_bytes(&index_bytes);
@@ -712,6 +729,7 @@ impl TemporalEngine {
         manifest.dump_generation_id = bucket_dump_generation_id(&manifest);
         let manifest_checksum = bucket_dump_manifest_checksum_in_place(&mut manifest)?;
         manifest.checksum = manifest_checksum;
+        dump_phases.enter("dump: persist manifest + mark_dumped");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
         // A successful physical manifest can carry forward validated scan progress.
@@ -741,6 +759,7 @@ impl TemporalEngine {
         bucket_dump_io::remember_published_capture(
             &self.index_dir, &manifest, metadata.as_ref(), coverage_digests.finish(), captured_wal_floor,
         );
+        dump_phases.enter("dump: retirement under the shard write lock");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
         self.finish_checkpoint_wal_retirements(
@@ -758,6 +777,7 @@ impl TemporalEngine {
         // lagging follower replay cursor or raft snapshot. That is the correct layer for GC
         // (this manifest-create path has no visibility into those consumers). A load installs no
         // manifest: it starts from the base image this dump makes durable below.
+        dump_phases.enter("after the dump (rest of the round)");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("after the dump (rest of the round)");
         if let Some(mark_items_dumped) = completion {
@@ -812,19 +832,10 @@ impl TemporalEngine {
                 // their replay anchor, and below the oldest log record they still name. Truncation
                 // is bounded by this frontier, so a crash that brings back these bytes finds every
                 // record they need to replay or to read.
-                let image = installable_image(&manifest).map_err(|err| {
-                    Status::error("slot_dump_failed", format!("dump image unreadable: {err}"))
-                })?;
-                // A partial manifest carries no image, and nothing is ever written over the base
-                // from one; the last recorded frontier stands.
-                if image.is_empty() {
-                    return Ok(manifest);
-                }
                 // A DUMP WRITES NO BASE. What it dumped is in its bucket records, which the load folds
                 // and the index collector keeps; the recorded frontier is the dumped log id, capped by
                 // the oldest log record the captured state still names (below), which covers every
                 // value the records leave in the log.
-                let _ = image;
                 // THE LOG FLOOR. A bucket record can name a value that is still log-resident (a
                 // value-once string or hash the dump did not move), and the base no longer bounds
                 // the frontier, so this term is what keeps a trim off those records: the captured
@@ -2693,4 +2704,57 @@ fn try_pass_lock<T>(slot: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<
         Err(std::sync::TryLockError::WouldBlock) => None,
         Err(std::sync::TryLockError::Poisoned(_)) => panic!("compaction pass lock poisoned"),
     }
+}
+
+/// The time one dump spent in each phase, handed to the caller that reports it.
+struct DumpPhases {
+    current: &'static str,
+    since: std::time::Instant,
+    spent: Vec<(String, u64)>,
+}
+
+impl DumpPhases {
+    fn start() -> Self {
+        Self { current: "start", since: std::time::Instant::now(), spent: Vec::new() }
+    }
+
+    fn enter(&mut self, next: &'static str) {
+        let now = std::time::Instant::now();
+        self.spent.push((phase_key(self.current), now.duration_since(self.since).as_micros() as u64));
+        self.current = next;
+        self.since = now;
+    }
+}
+
+impl Drop for DumpPhases {
+    fn drop(&mut self) {
+        let last = (phase_key(self.current), self.since.elapsed().as_micros() as u64);
+        let mut spent = std::mem::take(&mut self.spent);
+        spent.push(last);
+        LAST_DUMP_PHASES.with(|cell| *cell.borrow_mut() = spent);
+    }
+}
+
+/// `dump: serialize_index` -> `serialize_index`: lower case, one underscore per run of anything
+/// that is not a letter or digit.
+fn phase_key(phase: &str) -> String {
+    let phase = phase.strip_prefix("dump: ").unwrap_or(phase);
+    let mut key = String::new();
+    for ch in phase.chars() {
+        if ch.is_ascii_alphanumeric() {
+            key.push(ch.to_ascii_lowercase());
+        } else if !key.ends_with('_') {
+            key.push('_');
+        }
+    }
+    key.trim_matches('_').to_string()
+}
+
+thread_local! {
+    static LAST_DUMP_PHASES: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The phases of the last dump this thread ran, in order, and clears them.
+pub(super) fn take_last_dump_phases() -> Vec<(String, u64)> {
+    LAST_DUMP_PHASES.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
