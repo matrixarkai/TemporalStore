@@ -1166,12 +1166,7 @@ fn merge_candidate_of(
         .get(&kind)
         .and_then(|table| table.get_key_value(&**key))
         .and_then(|(_, slot)| slot.refs());
-    let looked_up = index
-        .object_block_lookup
-        .by_model
-        .get(kind.as_str())
-        .and_then(|table| table.get_key_value(&**key))
-        .map(|(_, refs)| refs);
+    let looked_up = index.object_block_lookup.get(kind.as_str(), key);
     let recorded = match kind.as_str() {
         "hash" => index.hashes.refs(key),
         "set" => index.sets.refs(key),
