@@ -813,21 +813,32 @@ impl TemporalEngine {
                 if image.is_empty() {
                     return Ok(manifest);
                 }
-                #[cfg(test)]
-                let stale_file;
-                #[cfg(test)]
-                let image: &[u8] = if STALE_BASE_AT_DUMP.with(std::cell::Cell::get) {
-                    stale_file = std::fs::read(self.index_path(shard_id)).unwrap_or_default();
-                    &stale_file
+                // ONLY A SHARD WITH NO BASE GETS ONE FROM A DUMP. Every later dump leaves the base as
+                // it is: what it dumped is in its bucket records above the base, which the load folds
+                // and the index collector keeps until a base at or above them is written (the catalog
+                // dump and the unload write one). So the recorded frontier is not capped by a base
+                // anchor; it is capped by the oldest log record the captured state still names, which
+                // covers every value the base and the records leave in the log.
+                let (base_anchor, base_floor) = if self.index_path(shard_id).exists() {
+                    (u64::MAX, None)
                 } else {
-                    image
+                    #[cfg(test)]
+                    let stale_file;
+                    #[cfg(test)]
+                    let image: &[u8] = if STALE_BASE_AT_DUMP.with(std::cell::Cell::get) {
+                        stale_file = std::fs::read(self.index_path(shard_id)).unwrap_or_default();
+                        &stale_file
+                    } else {
+                        image
+                    };
+                    self.persist_dump_image_durable(shard_id, image).map_err(|err| {
+                        Status::error("slot_dump_failed", format!("served index durability barrier failed: {err}"))
+                    })?
                 };
-                let (base_anchor, base_floor) = self.persist_dump_image_durable(shard_id, image).map_err(|err| {
-                    Status::error("slot_dump_failed", format!("served index durability barrier failed: {err}"))
-                })?;
                 let wal_sequence = frontier.wal_sequence
                     .min(base_anchor)
-                    .min(base_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
+                    .min(base_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)))
+                    .min(captured_wal_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
                 // The dumped buckets' own records, then the meta: the order the storage manager
                 // keeps, each slot's index record before the dumped log id.
                 self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {

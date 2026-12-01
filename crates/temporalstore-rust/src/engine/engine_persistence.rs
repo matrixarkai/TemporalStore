@@ -678,8 +678,12 @@ impl TemporalEngine {
         let mut dumped = std::collections::BTreeMap::<u32, u64>::new();
         let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
         let mut above_base: Vec<(u64, u64)> = Vec::new();
+        #[cfg(test)]
+        let ignore = IGNORE_BUCKET_RECORDS_AT_LOAD.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let ignore = false;
         let read = self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
-            if record.dumped_wal_sequence <= base_anchor {
+            if ignore || record.dumped_wal_sequence <= base_anchor {
                 return;
             }
             above_base.push((record.sequence, record.dumped_wal_sequence));
@@ -2316,6 +2320,12 @@ thread_local! {
     /// shard so a replay never reads another shard's map.
     static BUCKET_DUMPED_AT_LOAD: std::cell::RefCell<Option<(ShardId, std::collections::BTreeMap<u32, u64>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Plant: the load folds no bucket dump record.
+    pub(crate) static IGNORE_BUCKET_RECORDS_AT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

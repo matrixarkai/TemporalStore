@@ -2270,6 +2270,7 @@ jobs:
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_writes_one_record_per_dumped_bucket_before_its_frontier \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_bucket_record_above_an_older_base_is_folded_and_not_replayed \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::the_collector_keeps_a_bucket_record_above_the_base \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::a_later_dump_leaves_the_base_and_a_reload_finds_every_key \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::an_index_record_after_the_capture_stays_above_the_dumped_frontier \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_makes_its_moved_image_the_durable_base_and_the_log_is_reclaimed \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
