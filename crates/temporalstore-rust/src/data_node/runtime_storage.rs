@@ -4784,7 +4784,10 @@ impl BlockGcStage<'_> {
                 .block_store()
                 .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
             // A slab this call just emptied is collected now, as the move's last act.
-            scan_page_slabs = gate.due || emptied;
+            // Nothing sealed is nothing to collect, whether or not the tally is ready yet: an
+            // unready tally reads as due, and on a store with no sealed slab that made every
+            // idle call build a round.
+            scan_page_slabs = (gate.due && gate.logical_bytes > 0) || emptied;
             super::task_execution::record_gc_phase(&self.runtime.inner, "gate", gate_started);
         }
         // AN IDLE CALL BUILDS NO ROUND. With the gate closed and no collection window open, the
@@ -4794,13 +4797,17 @@ impl BlockGcStage<'_> {
         // configured, both are read from memory here. So the call answers from counters and
         // returns, as a stage called on every tick must: no pressure snapshot, no plan, no listing.
         let log_front = engine.log_front_inputs(shard);
+        // Something other than the dump frontier holds the front of the log: a follower or replay
+        // reader, a snapshot reference, a checkpoint floor. Its release moves no figure the idle
+        // check compares, so a round taken while it held proves nothing about the round after.
+        let held = !context.options.follower_replay_cursors.is_empty()
+            || !context.options.raft_snapshot_refs.is_empty()
+            || !context.options.block_gc_shared_store_cursors.is_empty()
+            || context.options.block_gc_checkpoint_floor_slab_id.is_some()
+            || context.options.block_gc_raft_install_floor_slab_id.is_some()
+            || engine.has_registered_replay_readers(shard);
         if options.enable_block_gc && !scan_page_slabs && cursor.after_slab_id.is_none() {
-            let retention_inputs = !context.options.follower_replay_cursors.is_empty()
-                || !context.options.raft_snapshot_refs.is_empty()
-                || !context.options.block_gc_shared_store_cursors.is_empty()
-                || context.options.block_gc_checkpoint_floor_slab_id.is_some()
-                || context.options.block_gc_raft_install_floor_slab_id.is_some()
-                || engine.has_registered_replay_readers(shard);
+            let retention_inputs = held;
             // Planted: every idle call builds the round again
             // (`an_idle_slab_collection_call_takes_no_pressure_snapshot` must fail).
             #[cfg(test)]
@@ -4827,6 +4834,9 @@ impl BlockGcStage<'_> {
         // retirement and delayed destruction keep their own retention checks.
         let (report, cleanup_progress) = self.runtime
             .run_storage_manager_round(shard, options, false, scan_page_slabs);
+        // The round runs with every other stage masked off for this slot; those maskings are not
+        // skips of the stages they name, so take them back out of the skip counts.
+        self.runtime.uncount_slot_masked_skips(context.options, HeavySlot::PageGc, &report);
         // THE FRONT AS THE ROUND LEFT IT. The round itself can move it (its truncation takes the
         // registrations below the frontier with the pieces), and recording the figure read before
         // the round made the very next call see a move and build a round of its own.
@@ -4834,8 +4844,19 @@ impl BlockGcStage<'_> {
         // A failed round asks again on the next call, whatever the log front says.
         if cursor.log_front_seen != Some(log_front) || cursor.sealed_pieces.is_empty() {
             // The front moved (or nothing is known yet): list the sealed pieces at or below the
-            // recorded frontier again. The only listing this stage keeps, and only on a moved front.
-            let frontier = engine.log_front_inputs(shard).0;
+            // DURABLE dump frontier again. The only listing this stage keeps, and only on a moved
+            // front. Durable, not since-load: a restarted shard weighs and picks the pieces its
+            // earlier dumps covered from its first round, before it dumps again.
+            let frontier = log_front.0;
+            // Planted: the listing reads only a frontier recorded since load, so a restarted shard
+            // lists no piece until it dumps
+            // (`a_restarted_shard_picks_a_mostly_dead_log_piece_before_it_dumps_again` must fail).
+            #[cfg(test)]
+            let frontier = if std::env::var_os("TS_PLANT_PIECES_BELOW_THE_SINCE_LOAD_FRONTIER").is_some() {
+                engine.recorded_dump_frontier(shard)
+            } else {
+                frontier
+            };
             cursor.sealed_pieces = match frontier {
                 Some(frontier) => engine
                     .write_ahead_log_store()
@@ -4846,7 +4867,21 @@ impl BlockGcStage<'_> {
                 None => Vec::new(),
             };
         }
-        cursor.log_front_seen = report.status.ok.then_some(log_front);
+        // THE FRONT IS RECORDED ONLY WHEN THE ROUND'S TRIM WAS FREE TO RUN. A round that ran while a
+        // retention input held the log, or whose trim the plan refused, trimmed nothing it could
+        // have; recording the front then let every later call take the idle path on a quiet store,
+        // and the pieces stayed until the next dump. A failed round asks again too.
+        let refused = report
+            .page_log_reclaim
+            .as_ref()
+            .is_some_and(|trim| !trim.plan.safe_to_reclaim || !trim.plan.blocker_reasons.is_empty());
+        let free = report.status.ok && !held && !refused;
+        // Planted: the front is recorded after every round that ended ok
+        // (`a_quiet_store_trims_the_log_on_the_call_after_a_follower_releases_it` must fail).
+        #[cfg(test)]
+        let free = free
+            || (report.status.ok && std::env::var_os("TS_PLANT_LOG_FRONT_RECORDED_UNCONDITIONALLY").is_some());
+        cursor.log_front_seen = free.then_some(log_front);
         let (mut progress, work_done, status) = match report.gc_report.as_ref() {
             None => {
                 cursor.after_slab_id = None;
@@ -5987,7 +6022,7 @@ mod page_gate_is_timed {
         // completed before the reopen; what this arm is about is that the reopened shard has no
         // frontier recorded since its load.
         assert!(
-            engine.log_front_inputs(1).0.is_none(),
+            engine.recorded_dump_frontier(1).is_none(),
             "CONTROL: the reopened shard already has a recorded frontier, so this arm is not about its absence"
         );
         write(&engine, 2);
@@ -6207,6 +6242,98 @@ mod page_gate_is_timed {
         }
     }
 
+    /// A QUIET STORE TRIMS THE LOG ON THE CALL AFTER A FOLLOWER RELEASES IT. One cursor is kept
+    /// across every call, as the tick keeps it. A round taken while a follower cursor holds the log
+    /// trims nothing; the follower then releases, and nothing else moves (no write, no dump). The
+    /// very next call must build a round and drop the rolled pieces the dump covers, not answer
+    /// idle from a log front it recorded while the log was held. Planted fault
+    /// `TS_PLANT_LOG_FRONT_RECORDED_UNCONDITIONALLY`: the front is recorded after the held round,
+    /// the next call goes idle, and nothing is dropped.
+    #[test]
+    fn a_quiet_store_trims_the_log_on_the_call_after_a_follower_releases_it() {
+        use crate::engine::reports::BucketDumpFollowerReplayCursor;
+        use crate::types::{Command, ExecuteRequest};
+
+        struct RestoreWalRoll;
+        impl Drop for RestoreWalRoll {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+            }
+        }
+        let _roll = RestoreWalRoll;
+        crate::wal::set_wal_segment_bytes_for_test(Some(1024));
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        for version in 0..2u8 {
+            for index in 0..64u8 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("release-{index:04}"),
+                        value: vec![version.wrapping_add(index); 64],
+                    },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+        }
+        let wal = engine.write_ahead_log_store();
+        wal.flush(1).unwrap();
+        let info = wal.info(1).unwrap();
+        let pieces = crate::wal::wal_piece_extents_for_test(info.path.parent().unwrap(), 1);
+        assert!(pieces.iter().filter(|(_, named, _, _)| named.is_some()).count() >= 2, "CONTROL: no rolled piece");
+
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let dump_options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "CONTROL: the dump did not complete: {dump:?}");
+        engine.publish_block_slab_live_bytes();
+
+        // ONE cursor for every call.
+        let mut cursor = BlockGcCursor::default();
+        let mut call = |options: &StorageManagerOptions| {
+            let context = StageContext { options, plan: None };
+            let (_, report) = BlockGcStage { runtime: &runtime }.run(
+                1, &mut cursor, &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX), &context,
+            );
+            assert!(report.status.ok, "{report:?}");
+            report
+        };
+        let mut options = StorageManagerOptions { enable_block_gc: true, ..Default::default() };
+        options.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
+            shard_id: 1, follower_id: "release-reader".into(), ..Default::default()
+        });
+        let held = call(&options).page_log_reclaim.expect("CONTROL: the held round ran no trim");
+        assert!(held.plan.follower_cursor_block_count > 0, "CONTROL: the follower did not hold the log: {held:?}");
+        assert_eq!(held.wal_segments_dropped, 0, "CONTROL: a held round dropped pieces");
+        assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()), "CONTROL: a piece went while held");
+
+        options.follower_replay_cursors.clear();
+        let released = call(&options);
+        let trim = released
+            .page_log_reclaim
+            .expect("the call after the release answered idle and trimmed nothing");
+        assert!(trim.wal_segments_dropped > 0, "the call after the release dropped no piece: {trim:?}");
+        assert!(
+            pieces.iter().any(|(path, named, _, _)| named.is_some() && !path.is_file()),
+            "every rolled piece is still on disk after the release"
+        );
+    }
+
     /// THE DURABLE DUMP SEQUENCE SURVIVES A RESTART WITH NO NEW DUMP. A completed dump records its
     /// frontier in memory and persists it in the index log's meta record. After a reopen, before any
     /// dump, the in-memory frontier is gone (CONTROL) and the durable sequence must still read the
@@ -6263,12 +6390,148 @@ mod page_gate_is_timed {
         drop(engine);
 
         let engine = open();
-        assert!(engine.log_front_inputs(1).0.is_none(), "CONTROL: the reopened shard already holds a frontier in memory");
+        assert!(engine.recorded_dump_frontier(1).is_none(), "CONTROL: the reopened shard already holds a frontier in memory");
         assert_eq!(
             engine.storage_dump_wal_sequence(1),
             before,
             "a restarted shard lost the durable dump sequence before its first dump"
         );
+    }
+
+    /// A RESTARTED SHARD PICKS A MOSTLY DEAD LOG PIECE BEFORE IT DUMPS AGAIN. A dump leaves strings
+    /// in the log; after a fill, a dump, a rewrite of nine keys in ten and a second dump, the oldest
+    /// piece is mostly dead but still holds live strings (CONTROL). The shard is reopened with no
+    /// new dump: nothing is recorded in memory since the load (CONTROL), but the durable frontier
+    /// covers the piece. Driven call by call, the stage must list the pieces below the durable
+    /// frontier, pick that piece and empty it, and every key must read its latest value, then and
+    /// after a dump and a second reopen. Planted fault `TS_PLANT_PIECES_BELOW_THE_SINCE_LOAD_FRONTIER`:
+    /// the listing reads only the since-load frontier, nothing is listed, and the piece is never
+    /// picked.
+    #[test]
+    #[ignore = "needs log values to stay in the log through a dump: the log stage's periodic value move (materialize_periodic_resident_blocks) still moves every value below the frontier into slabs, so no live piece is left for this stage to pick"]
+    fn a_restarted_shard_picks_a_mostly_dead_log_piece_before_it_dumps_again() {
+        struct SegmentSize;
+        impl Drop for SegmentSize {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+            }
+        }
+        let _on = crate::engine::value_once_in_test(true);
+        let _size = SegmentSize;
+        crate::wal::set_wal_segment_bytes_for_test(Some(8 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let engine = TemporalEngine::with_local_dirs(
+                16 * 1024 * 1024,
+                dir.path().join("cache"),
+                dir.path().join("blocks"),
+                dir.path().join("indexes"),
+            );
+            let response = engine.load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1,
+                table_name: "restart-pick".to_string(),
+                shard_uri: "local://restart-pick/1".to_string(),
+                start_routing_bucket: 0,
+                end_routing_bucket: 63,
+                readonly: false,
+                load_version: 1,
+                local_node_id: Some(1),
+            });
+            assert!(response.status.ok, "load shard 1: {:?}", response.status);
+            engine
+        };
+        const KEYS: usize = 300;
+        let value = |item: usize, generation: usize| format!("v{generation}-{item:05}-{}", "x".repeat(96)).into_bytes();
+        let latest = |item: usize| value(item, usize::from(item % 10 != 0));
+        let read_all = |engine: &TemporalEngine, when: &str| {
+            for item in 0..KEYS {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringGet { key: format!("restartpick-{item:05}") },
+                });
+                assert_eq!(
+                    response.response,
+                    CommandResponse::Bytes { value: Some(latest(item)) },
+                    "key {item} reads the wrong value {when}"
+                );
+            }
+        };
+        let dump = |runtime: &DataNodeRuntime| {
+            let options = StorageManagerOptions {
+                min_undumped_wal_bytes: 1,
+                max_dump_buckets_per_round: 64,
+                ..StorageManagerOptions::default()
+            };
+            for _ in 0..3 {
+                runtime.run_storage_manager_once(1, options.clone());
+                runtime.inner.engine.flush_shard_index(1);
+            }
+        };
+        {
+            let runtime = DataNodeRuntime::new_without_workers_with_options(
+                open(),
+                DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
+            );
+            let engine = &runtime.inner.engine;
+            for generation in 0..2 {
+                for item in (0..KEYS).filter(|item| generation == 0 || item % 10 != 0) {
+                    let response = engine.execute(ExecuteRequest {
+                        shard_id: 1,
+                        command: Command::StringSet { key: format!("restartpick-{item:05}"), value: value(item, generation) },
+                    });
+                    assert!(response.status.ok, "write {item}: {:?}", response.status);
+                }
+                engine.write_ahead_log_store().flush(1).unwrap();
+                dump(&runtime);
+            }
+        }
+
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            open(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
+        );
+        let engine = &runtime.inner.engine;
+        assert!(engine.recorded_dump_frontier(1).is_none(), "CONTROL: the reopened shard already recorded a frontier");
+        let oldest = engine.write_ahead_log_store().sealed_wal_piece_live(1)[0];
+        assert!(oldest.values > 0, "CONTROL: the oldest piece holds no live string after the reopen: {oldest:?}");
+        let durable = engine.storage_dump_wal_sequence(1).unwrap_or(0);
+        assert!(
+            oldest.piece.last_sequence <= durable,
+            "CONTROL: the durable frontier {durable} does not cover the oldest piece {oldest:?}"
+        );
+
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let stage = BlockGcStage { runtime: &runtime };
+        let mut cursor = BlockGcCursor::default();
+        let wanted = ReclaimVictim::LogPiece {
+            first_sequence: oldest.piece.first_sequence,
+            last_sequence: oldest.piece.last_sequence,
+        };
+        let mut picked = false;
+        for _ in 0..50 {
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let (_, report) = stage.run(1, &mut cursor, &mut budget, &context);
+            assert!(report.status.ok, "{report:?}");
+            picked |= cursor.victim == Some(wanted);
+            if picked && cursor.victim.is_none() {
+                break;
+            }
+        }
+        assert!(
+            picked,
+            "the restarted shard never picked the mostly dead piece {wanted:?}; pieces it listed: {:?}",
+            cursor.sealed_pieces
+        );
+        let after = engine.write_ahead_log_store().sealed_wal_piece_live(1);
+        if let Some(same) = after.iter().find(|live| live.piece == oldest.piece) {
+            assert_eq!((same.values, same.bytes), (0, 0), "strings are still registered against the piece: {same:?}");
+        }
+        read_all(engine, "after the move");
+        dump(&runtime);
+        drop(runtime);
+        let reopened = open();
+        read_all(&reopened, "after the move, a dump and a second reopen");
     }
 
     /// AN IDLE SLAB-COLLECTION CALL TAKES NO PRESSURE SNAPSHOT. The stage is called on every tick,

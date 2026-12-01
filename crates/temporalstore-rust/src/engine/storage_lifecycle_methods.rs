@@ -2198,38 +2198,43 @@ impl TemporalEngine {
         }
     }
 
-    /// What can move the front of this shard's log: the WAL sequence the last completed dump
-    /// recorded as durable, and the lowest sequence a live value is still registered against. Both
-    /// from memory (the shard's recorded frontier and the registration records), no listing.
+    /// What can move the front of this shard's log: the WAL sequence the completed dumps have made
+    /// durable, and the lowest sequence a live value is still registered against. Both without the
+    /// shard's lock: the first is the index log's cached meta record, which every completing dump
+    /// writes (and which survives a restart), the second the registration records. A stage asks this
+    /// on every tick, so it must not wait on a writer.
     pub(crate) fn log_front_inputs(&self, shard_id: ShardId) -> (Option<u64>, Option<u64>) {
-        let frontier = self.shards.with_state(shard_id, |shard| {
-            shard.and_then(|shard| shard.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence))
-        });
+        let frontier = self
+            .index_log_store
+            .dumped_wal_sequence(shard_id)
+            .ok()
+            .flatten()
+            .map(|(wal_sequence, _)| wal_sequence);
         (frontier, self.write_ahead_log_store().lowest_registered_sequence(shard_id))
+    }
+
+    /// The frontier the last completed dump recorded in memory since this shard was loaded, under
+    /// the shard's read lock. `None` on a shard that has not dumped since its load.
+    pub(crate) fn recorded_dump_frontier(&self, shard_id: ShardId) -> Option<u64> {
+        self.shards.with_state(shard_id, |shard| {
+            shard.and_then(|shard| shard.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence))
+        })
     }
 
     /// THE LOG SEQUENCE THE SHARD'S DUMPS HAVE MADE DURABLE, and the one place it is read.
     ///
-    /// The frontier the last completed dump recorded in memory, else the one every completing
-    /// dump persists in the index log's meta record (`IndexLogStore::dumped_wal_sequence`, cached
-    /// after its first read). A dump writes no manifest file, so a manifest is not consulted: it
-    /// read `None` after every dump. The persisted figure is what a restarted shard answers with
-    /// before its first dump; without it every caller read `None` until then.
+    /// The frontier every completing dump persists in the index log's meta record
+    /// (`IndexLogStore::dumped_wal_sequence`, cached and refreshed on each write), so it is current
+    /// on a running shard, survives a restart, and is read without the shard's lock: a stage asks
+    /// for it on every tick. A dump writes no manifest file, so a manifest is not consulted.
     pub(crate) fn storage_dump_wal_sequence(&self, shard_id: ShardId) -> Option<u64> {
-        let recorded = self.log_front_inputs(shard_id).0;
         // Planted: only the in-memory frontier, so a restarted shard reads `None` until it dumps
         // (`the_durable_dump_sequence_survives_a_restart_with_no_new_dump` must fail).
         #[cfg(test)]
         if std::env::var_os("TS_PLANT_DUMP_SEQUENCE_IGNORES_INDEX_LOG").is_some() {
-            return recorded;
+            return self.recorded_dump_frontier(shard_id);
         }
-        recorded.or_else(|| {
-            self.index_log_store
-                .dumped_wal_sequence(shard_id)
-                .ok()
-                .flatten()
-                .map(|(wal_sequence, _)| wal_sequence)
-        })
+        self.log_front_inputs(shard_id).0
     }
 
     /// A dirty generation absent from every dump cannot release its first or unknown log claim.
