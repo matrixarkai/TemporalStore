@@ -4678,6 +4678,20 @@ mod page_gate_is_timed {
         assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
 
         options.follower_replay_cursors.clear();
+        // PLANT: the dump recorded an index-log frontier of 0 while one unclaimed index record
+        // exists. Read as unrecorded, the round refuses, names why, and removes nothing; read as
+        // the value it is, the same round below trims the rolled WAL.
+        crate::engine::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT.with(|plant| plant.set(true));
+        let (_, planted) = step(&options);
+        crate::engine::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT.with(|plant| plant.set(false));
+        let planted = planted.page_log_reclaim.unwrap();
+        assert!(!planted.plan.safe_to_reclaim && planted.wal_segments_dropped == 0, "{planted:?}");
+        assert_eq!(planted.plan.durable_bucket_generation_frontier_index_log_sequence, 0, "{planted:?}");
+        assert!(
+            planted.plan.blocker_reasons.iter().any(|reason| reason == "index_log_frontier_unrecorded"),
+            "{planted:?}",
+        );
+        assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
         let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
         let (progress, released) = step(&options);
         assert_eq!(

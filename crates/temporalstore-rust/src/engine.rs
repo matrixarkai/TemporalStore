@@ -104,6 +104,8 @@ mod storage_lifecycle_methods;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 #[cfg(test)]
+pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
 };
