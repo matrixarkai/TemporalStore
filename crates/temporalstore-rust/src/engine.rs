@@ -176,6 +176,8 @@ pub use bucket_dump_manifest_methods::{loads_refused_on_unreadable_listing, unre
 #[cfg(test)]
 pub(crate) use bucket_dump_manifest_methods::fail_dump_manifest_listing_for_test;
 pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
+#[allow(unused_imports)]
+pub(crate) use recovery_sweep_compact::{RelocateCursor, RelocateStep};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::{set_slice_boundary_for_test, set_slice_copied_for_test};
 pub use recovery_sweep_compact::slab_live_publish_fallbacks;
