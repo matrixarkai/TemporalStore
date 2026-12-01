@@ -2812,6 +2812,25 @@ fn record_pressure_phases(
             report.eviction = eviction;
             return Some(report);
         }
+        // INDEX-LOG COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
+        // decides inside its own call, from counters first: a covered prefix continues, a log under
+        // the floor is idle, a log over the floor whose last attempt collected nothing is idle while
+        // the dump frontier stands, and otherwise it collects within its entry budget. No path builds
+        // a pressure snapshot or a plan. Every call is timed under the stage's name; the stage
+        // records only its phase rows. It counts as having run unless it answered idle.
+        if slot == HeavySlot::IndexGc {
+            if !options.enable_index_gc {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let stage = IndexGcStage { runtime: self };
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let context = StageContext { options, plan: None };
+            let (step, report) = stage.run(shard_id, &mut state.cursors.index, &mut budget, &context);
+            self.note_round_overrun(started.elapsed(), period);
+            timed.push(("reclaim_index", started.elapsed().as_micros() as u64));
+            return (step.progress != StageProgress::Idle).then_some(report);
+        }
         if slot == HeavySlot::PageGc {
             if !options.enable_block_gc {
                 return None;
