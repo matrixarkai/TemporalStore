@@ -1294,7 +1294,14 @@ impl TemporalEngine {
         // metadata refinement over the lossless disk-derived catalog, making the per-write
         // slab-manifest file unnecessary as the catalog's source of truth.
         if let Some(meta) = catalog {
-            let _ = self.block_store.adopt_shard_slabs(request.shard_id, &meta.slabs);
+            if let Err(error) = self.block_store.adopt_shard_slabs(request.shard_id, &meta.slabs) {
+                return LoadShardResponse {
+                    status: Status::error(
+                        "slab_catalog_refused",
+                        format!("shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id),
+                    ),
+                };
+            }
         }
         let fresh_source = loaded.is_none()
             && replay_watermark == 0
