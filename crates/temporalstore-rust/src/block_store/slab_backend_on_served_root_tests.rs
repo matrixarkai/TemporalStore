@@ -33,13 +33,13 @@ impl Served {
     fn new(store: &Arc<dyn ObjectStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("blocks");
-        serve_root_from_object_store(&root, Arc::clone(store), "shard-blocks/", None).unwrap();
+        serve_root_from_object_store(&root, Arc::clone(store), "shard-blocks/").unwrap();
         Self { root, _dir: dir }
     }
 
     fn reopen(&self, store: &Arc<dyn ObjectStore>) {
         stop_serving_root(&self.root);
-        serve_root_from_object_store(&self.root, Arc::clone(store), "shard-blocks/", None).unwrap();
+        serve_root_from_object_store(&self.root, Arc::clone(store), "shard-blocks/").unwrap();
     }
 }
 

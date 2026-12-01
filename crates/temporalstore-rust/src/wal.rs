@@ -6128,33 +6128,20 @@ const LEGACY_WAL_PIECE_SUFFIX: &str = "jsonl";
 
 /// Serve the log's `root` from `store`, under `prefix`.
 ///
-/// Nothing is written under `root` on disk from here on; see `served_storage`. A new owner takes
-/// over every active piece, so a previous owner that has not yet noticed it was replaced cannot
-/// append into a piece this owner names.
+/// Nothing is written under `root` on disk from here on; see `served_storage`. A new owner seals
+/// every file a previous owner may still be appending to, so an append that owner makes
+/// afterwards is refused.
 pub fn serve_wal_from_object_store(
     root: &Path,
     store: Arc<dyn temporalstore_snapshot::object_store::ObjectStore>,
     prefix: &str,
 ) -> std::io::Result<()> {
-    crate::served_storage::serve_root_from_object_store(root, store, prefix, Some(is_active_wal_name))
+    crate::served_storage::serve_root_from_object_store(root, store, prefix)
 }
 
 /// Stop serving the log's `root` from an object store. Its pieces stay where they are.
 pub fn stop_serving_wal(root: &Path) {
     crate::served_storage::stop_serving_root(root)
-}
-
-/// The piece a shard appends to, `shard-{id}.wal.bin` or `shard-{id}.wal.jsonl`. Sealed pieces
-/// and the lock file are never appended to, so they need no takeover.
-fn is_active_wal_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("shard-") else {
-        return false;
-    };
-    let active = format!(".wal.{WAL_PIECE_SUFFIX}");
-    let legacy = format!(".wal.{LEGACY_WAL_PIECE_SUFFIX}");
-    rest.strip_suffix(active.as_str())
-        .or_else(|| rest.strip_suffix(legacy.as_str()))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn write_ahead_log_path(root: &Path, shard_id: ShardId) -> PathBuf {

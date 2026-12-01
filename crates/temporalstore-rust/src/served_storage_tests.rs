@@ -32,14 +32,14 @@ impl Served {
     fn new(store: &Arc<dyn ObjectStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("served");
-        serve_root_from_object_store(&root, Arc::clone(store), "root/", None).unwrap();
+        serve_root_from_object_store(&root, Arc::clone(store), "root/").unwrap();
         Self { root, _dir: dir }
     }
 
     /// What a new owner does: forget everything held in memory and load the record again.
     fn reopen(&self, store: &Arc<dyn ObjectStore>) {
         stop_serving_root(&self.root);
-        serve_root_from_object_store(&self.root, Arc::clone(store), "root/", None).unwrap();
+        serve_root_from_object_store(&self.root, Arc::clone(store), "root/").unwrap();
     }
 }
 
@@ -135,7 +135,7 @@ fn a_second_owner_of_the_same_root_stops_the_first_at_its_next_naming_step() {
     create_dir_all(first.root.join("d")).unwrap();
     let second_dir = tempfile::tempdir().unwrap();
     let second_root = second_dir.path().join("served");
-    serve_root_from_object_store(&second_root, Arc::clone(&store), "root/", None).unwrap();
+    serve_root_from_object_store(&second_root, Arc::clone(&store), "root/").unwrap();
     create_dir_all(second_root.join("e")).unwrap();
     let stale = create_dir_all(first.root.join("f"));
     stop_serving_root(&second_root);
@@ -151,10 +151,10 @@ struct Owner {
 }
 
 impl Owner {
-    fn load(store: &Arc<dyn ObjectStore>, prefix: &str, take_over: Option<TakeOver>) -> Self {
+    fn load(store: &Arc<dyn ObjectStore>, prefix: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("served");
-        serve_root_from_object_store(&root, Arc::clone(store), prefix, take_over).unwrap();
+        serve_root_from_object_store(&root, Arc::clone(store), prefix).unwrap();
         Self { root, _dir: dir }
     }
 }
@@ -170,34 +170,111 @@ fn object_keys(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
     crate::durable_log::wait(async move { store.list(&prefix).await }).unwrap()
 }
 
-fn is_active(name: &str) -> bool {
-    name.ends_with(".active")
+struct LateAppend {
+    late_ok: bool,
+    log: Vec<u8>,
+    other: Vec<u8>,
+    log_extents: usize,
+}
+
+/// An owner appends to two files; a new owner loads the root and continues one of them; the old
+/// owner, not yet aware, appends again. A third load reads both files.
+fn an_old_owner_appends_after_a_new_owner_loads() -> LateAppend {
+    let store = matrixobject();
+    let old = Owner::load(&store, "take/");
+    let mut appending = open_append(old.root.join("log")).unwrap();
+    appending.write_all(b"abc").unwrap();
+    open_append(old.root.join("other")).unwrap().write_all(b"xyz").unwrap();
+
+    let new = Owner::load(&store, "take/");
+    let late_ok = appending.write_all(b"zz").is_ok();
+    open_append(new.root.join("log")).unwrap().write_all(b"de").unwrap();
+    drop(old);
+    stop_serving_root(&new.root);
+    serve_root_from_object_store(&new.root, Arc::clone(&store), "take/").unwrap();
+    let log = read(new.root.join("log")).unwrap();
+    let other = read(new.root.join("other")).unwrap();
+    let (served, name) = super::served(&new.root.join("log")).expect("served");
+    let file = served.file_named(&name).unwrap();
+    let log_extents = served.lock().files[&file].extents.len();
+    LateAppend { late_ok, log, other, log_extents }
 }
 
 #[test]
-fn a_new_owner_takes_over_an_active_file_and_the_old_owners_append_never_reaches_it() {
+fn every_append_an_old_owner_was_told_succeeded_is_in_the_file_after_a_new_owner_loads() {
+    let seen = an_old_owner_appends_after_a_new_owner_loads();
+    assert!(!seen.late_ok, "the new owner's seal moved the end, so the old owner's late append is refused");
+    assert_eq!(seen.log, b"abcde", "the file is what the old owner wrote before the load, then what the new owner wrote");
+    assert_eq!(seen.other, b"xyz", "a file nobody appended to after the load reads as it was");
+    assert_eq!(seen.log_extents, 2, "the old owner's bytes stay in their object; nothing was copied");
+}
+
+#[test]
+fn every_append_an_old_owner_was_told_succeeded_is_in_the_file_after_a_new_owner_loads_goes_red_under_its_plant() {
+    let _plant = plants::Armed::new(&plants::PLANT_SEAL_WITHOUT_MARK);
+    let seen = an_old_owner_appends_after_a_new_owner_loads();
+    assert!(seen.late_ok, "with nothing appended at the load, the old owner's late append lands where it expects");
+    assert_eq!(seen.log, b"abcde", "and is in no file: an append reported done is lost");
+}
+
+struct StoppedLoad {
+    stopped: bool,
+    stale_ok: bool,
+    log: Vec<u8>,
+}
+
+/// A load seals the open file and stops before it records where; the old owner appends again;
+/// then another load reads the file.
+fn a_load_that_stops_after_sealing() -> StoppedLoad {
     let store = matrixobject();
-    let old = Owner::load(&store, "take/", Some(is_active));
-    let mut appending = open_append(old.root.join("log.active")).unwrap();
+    let old = Owner::load(&store, "stop/");
+    let mut appending = open_append(old.root.join("log")).unwrap();
     appending.write_all(b"abc").unwrap();
-    let mut sealed = open_append(old.root.join("log.sealed")).unwrap();
-    sealed.write_all(b"xyz").unwrap();
-    let old_active = metadata(old.root.join("log.active")).unwrap().identity();
-    let old_sealed = metadata(old.root.join("log.sealed")).unwrap().identity();
-
-    let new = Owner::load(&store, "take/", Some(is_active));
-    // The control: only the file the predicate names moved.
-    assert_ne!(metadata(new.root.join("log.active")).unwrap().identity(), old_active, "the active file moved to a fresh object");
-    assert_eq!(metadata(new.root.join("log.sealed")).unwrap().identity(), old_sealed, "a sealed file stays where it is");
-
-    // The old owner still holds the old object and tries to append to it.
-    assert!(appending.write_all(b"zz").is_err(), "the old object is gone, so the append cannot land where the old owner expects");
+    let stopped = {
+        let _stop = plants::Armed::new(&plants::STOP_AFTER_SEALING);
+        let dir = tempfile::tempdir().unwrap();
+        serve_root_from_object_store(&dir.path().join("served"), Arc::clone(&store), "stop/").is_err()
+    };
+    let stale_ok = appending.write_all(b"zz").is_ok();
     drop(old);
-    stop_serving_root(&new.root);
-    serve_root_from_object_store(&new.root, Arc::clone(&store), "take/", Some(is_active)).unwrap();
-    assert_eq!(read(new.root.join("log.active")).unwrap(), b"abc", "the old owner's bytes are in no named file");
-    assert_eq!(read(new.root.join("log.sealed")).unwrap(), b"xyz");
-    assert_eq!(object_keys(&store, "take/").len(), 2, "whatever the old owner left is swept");
+    let next = Owner::load(&store, "stop/");
+    StoppedLoad { stopped, stale_ok, log: read(next.root.join("log")).unwrap() }
+}
+
+#[test]
+fn a_file_ends_at_the_seal_of_a_load_that_stopped_before_recording_it() {
+    let seen = a_load_that_stops_after_sealing();
+    assert!(seen.stopped);
+    assert!(!seen.stale_ok, "the stopped load's seal moved the end, so the old owner's append is refused");
+    assert_eq!(seen.log, b"abc", "the file ends where the stopped load's seal starts");
+}
+
+#[test]
+fn a_file_ends_at_the_seal_of_a_load_that_stopped_before_recording_it_goes_red_under_its_plant() {
+    let _plant = plants::Armed::new(&plants::PLANT_IGNORE_EARLIER_SEALS);
+    let seen = a_load_that_stops_after_sealing();
+    assert!(seen.stopped && !seen.stale_ok);
+    assert!(seen.log.starts_with(b"abc") && seen.log.len() > 3, "the earlier seal and the refused bytes read as part of the file");
+}
+
+#[test]
+fn a_file_reads_across_its_extents_and_a_truncation_cuts_inside_one() {
+    let store = matrixobject();
+    let served = Served::new(&store);
+    let path = served.root.join("f");
+    open_append(&path).unwrap().write_all(b"0123").unwrap();
+    served.reopen(&store);
+    open_append(&path).unwrap().write_all(b"4567").unwrap();
+    served.reopen(&store);
+    let mut file = open_append(&path).unwrap();
+    file.write_all(b"89").unwrap();
+    let mut buf = [0u8; 6];
+    file.read_exact_at(&mut buf, 2).unwrap();
+    assert_eq!(&buf, b"234567", "a read crosses from one extent into the next");
+    file.set_len(6).unwrap();
+    file.write_all(b"x").unwrap();
+    served.reopen(&store);
+    assert_eq!(read(&path).unwrap(), b"012345x");
 }
 
 // Each data-path scenario below is a helper that reports what it observed. The guarded test
@@ -268,19 +345,19 @@ struct StaleAppend {
 /// Two owners append to one file; the first appends last, from an end the second already moved.
 fn a_stale_append() -> StaleAppend {
     let store = matrixobject();
-    let first = Owner::load(&store, "two/", None);
+    let first = Owner::load(&store, "two/");
     let mut mine = open_append(first.root.join("f")).unwrap();
     mine.write_all(b"aa").unwrap();
     let mut other_file = open_append(first.root.join("g")).unwrap();
     other_file.write_all(b"g1").unwrap();
 
-    let second = Owner::load(&store, "two/", None);
+    let second = Owner::load(&store, "two/");
     let mut other = open_append(second.root.join("f")).unwrap();
     other.write_all(b"bb").unwrap();
 
     let stale_ok = mine.write_all(b"cc").is_ok();
     let fenced = super::served(&first.root).expect("first root served").0.fenced.load(Ordering::SeqCst);
-    // A file nobody else touched, whose end the first owner knows exactly.
+    // Another file of the first owner's: a fenced root takes no append to any file.
     let other_ok = other_file.write_all(b"g2").is_ok();
     let naming_ok = create_dir_all(first.root.join("d")).is_ok();
     let second_reads = read(second.root.join("f")).unwrap();
@@ -321,7 +398,7 @@ fn a_refused_swap(store: &Arc<dyn ObjectStore>) -> RefusedSwap {
     create_dir_all(first.root.join("d")).unwrap();
     open_append(first.root.join("kept")).unwrap().write_all(b"k").unwrap();
     let before = names(&first.root);
-    drop(Owner::load(store, "root/", None));
+    drop(Owner::load(store, "root/"));
     let refused = create_dir_all(first.root.join("x")).is_err();
     RefusedSwap { before, after: names(&first.root), refused, x_exists: exists(first.root.join("x")), first }
 }
@@ -364,10 +441,12 @@ struct SweepRace {
 /// between the fencing swap and the sweep.
 fn an_old_owner_names_during_a_load() -> SweepRace {
     let store = matrixobject();
-    let old = Arc::new(ServedRoot::load(Arc::clone(&store), "sweep/", None).unwrap());
+    let old = Arc::new(ServedRoot::load(Arc::clone(&store), "sweep/").unwrap());
     let mut next = old.lock().clone();
-    let object = old.new_object(&mut next, Bytes::from_static(b"orphan"), None).unwrap();
-    next.files.insert("f".to_string(), object);
+    let object = old.new_object(&mut next, Bytes::from_static(b"orphan")).unwrap();
+    let file = next.new_file();
+    next.files.get_mut(&file).unwrap().extents.push(Extent { object, len: 6, sealed: false });
+    next.names.insert("f".to_string(), file);
     let published = Rc::new(Cell::new(None));
     {
         let (old, published) = (Arc::clone(&old), Rc::clone(&published));
@@ -379,11 +458,11 @@ fn an_old_owner_names_during_a_load() -> SweepRace {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("served");
-    let new_load_ok = serve_root_from_object_store(&root, Arc::clone(&store), "sweep/", None).is_ok();
+    let new_load_ok = serve_root_from_object_store(&root, Arc::clone(&store), "sweep/").is_ok();
     plants::BETWEEN_FENCE_AND_SWEEP.with(|slot| slot.borrow_mut().take());
     let swept = !object_keys(&store, "sweep/").iter().any(|key| old.object_of_key(key) == Some(object));
     stop_serving_root(&root);
-    let reload_ok = serve_root_from_object_store(&root, Arc::clone(&store), "sweep/", None).is_ok();
+    let reload_ok = serve_root_from_object_store(&root, Arc::clone(&store), "sweep/").is_ok();
     let f_named = reload_ok && exists(root.join("f"));
     stop_serving_root(&root);
     SweepRace { old_publish_ok: published.get(), old_fenced: old.fenced.load(Ordering::SeqCst), new_load_ok, swept, reload_ok, f_named }

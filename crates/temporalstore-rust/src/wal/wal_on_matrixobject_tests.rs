@@ -140,7 +140,7 @@ fn every_record_on_matrixobject_reads_back_after_a_new_owner_reopens_the_log() {
 }
 
 #[test]
-fn a_second_owner_takes_the_active_piece_over_so_the_first_cannot_add_to_the_log() {
+fn a_second_owner_seals_the_log_so_the_first_cannot_add_to_it() {
     let store = crate::served_storage::tests::matrixobject();
     let first = Served::new(&store);
     let wal = LocalWriteAheadLogStore::new(&first.root);
@@ -169,14 +169,4 @@ fn a_second_owner_takes_the_active_piece_over_so_the_first_cannot_add_to_the_log
         "the first owner's append after the takeover landed in a piece the directory names"
     );
     assert_eq!(replayed, expected, "a third owner did not read exactly the records both owners kept");
-}
-
-#[test]
-fn only_an_active_piece_is_taken_over() {
-    assert!(is_active_wal_name("shard-5.wal.bin"));
-    assert!(is_active_wal_name("shard-5.wal.jsonl"));
-    assert!(is_active_wal_name("shard-12.wal.bin"), "another shard's active piece is taken over too");
-    assert!(!is_active_wal_name("shard-5.wal.00000000000000004096.bin"), "a sealed piece is never appended to");
-    assert!(!is_active_wal_name("shard-5.wal.lock"));
-    assert!(!is_active_wal_name("directory"));
 }
