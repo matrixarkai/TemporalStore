@@ -159,6 +159,7 @@ impl BlockStore {
         let gate = evaluate_reclaim_gate(live_total, logical_total, tally.is_some(), threshold_basis_points);
         ReclaimPick {
             victim: if gate.due { lowest.map(|(_, id)| id) } else { None },
+            lowest: lowest.map(|(utility, id)| (id, utility as u64)),
             gate,
         }
     }

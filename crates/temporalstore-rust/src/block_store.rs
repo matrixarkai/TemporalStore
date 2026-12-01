@@ -1411,6 +1411,9 @@ pub struct ReclaimGate {
 pub struct ReclaimPick {
     pub gate: ReclaimGate,
     pub victim: Option<u64>,
+    /// The lowest-utility sealed slab and its utility in basis points, gate due or not, for a
+    /// caller that weighs slabs against other space under one gate.
+    pub lowest: Option<(u64, u64)>,
 }
 
 /// The overall space utility, in basis points, below which collection is worth running.
