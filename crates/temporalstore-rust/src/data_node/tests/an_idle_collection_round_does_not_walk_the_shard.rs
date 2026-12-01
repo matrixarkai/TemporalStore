@@ -291,15 +291,19 @@ fn a_manual_collection_drops_no_cache_entry_and_no_read_after_it_is_stale() {
     assert!(block_cache.stats().hits >= hits + 120, "the reads after the round missed the block cache: {:?}", block_cache.stats());
 }
 
-/// Removing a slab does not go looking for its cache entries. They are keyed by the slab's block
-/// addresses, nothing addresses a removed slab, and finding them was a scan of every cache key per
-/// removed slab. The arm caches the first slab's blocks, makes the slab dead, collects it, and
-/// requires the entries to be still there (the scan is the only thing that would drop them) while
-/// every read answers with the new value.
+/// Removing a slab does not go looking for its cache entries. Blocks are cached only in the block
+/// cache, keyed by the slab's block addresses; nothing addresses a removed slab, and finding them
+/// was a scan of every cache key per removed slab. The arm caches the first slab's blocks in an
+/// attached block cache, makes the slab dead, collects it, and requires the cache to hold exactly
+/// what it held (the scan is the only thing that would drop them) while every read answers with the
+/// new value.
 #[test]
 fn a_removed_slab_is_collected_without_scanning_the_cache_for_its_entries() {
     let (runtime, first_slab, retain_from) = runtime_with_slabs(3, 40);
     assert_tally_derived(&runtime);
+    let dir = tempfile::tempdir().unwrap();
+    let block_cache = crate::block_store::block_cache::BlockCache::for_test(dir.path());
+    runtime.engine().block_store().attach_block_cache(block_cache.clone());
     for key in 0..40 {
         let response = runtime.engine().execute(ExecuteRequest {
             shard_id: SHARD,
@@ -307,21 +311,14 @@ fn a_removed_slab_is_collected_without_scanning_the_cache_for_its_entries() {
         });
         assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 96]) });
     }
-    let segment = format!("segment-{first_slab:020}");
-    let cached_in_slab = |runtime: &DataNodeRuntime| {
-        runtime
-            .engine()
-            .cache()
-            .keys_for_shard_matching(SHARD, |key| {
-                key.namespace == "page" && key.record_key.as_ref() == segment
-            })
-            .len()
-    };
-    let cached_before = cached_in_slab(&runtime);
+    let filled = block_cache.stats().fills;
     assert!(
-        cached_before > 0,
-        "control: reading the first slab cached none of its blocks, so this arm proves nothing"
+        filled > 0,
+        "control: reading the first slab cached none of its blocks, so this arm proves nothing: {:?}",
+        block_cache.stats()
     );
+    let cached_before = block_cache.memory_used();
+    assert!(cached_before > 0, "control: the block cache holds nothing after {filled} fills");
     for key in 0..40 {
         let response = runtime.engine().execute(ExecuteRequest {
             shard_id: SHARD,
@@ -339,9 +336,9 @@ fn a_removed_slab_is_collected_without_scanning_the_cache_for_its_entries() {
     );
     assert!(!runtime.engine().block_store().slab_ids().unwrap().contains(&first_slab));
     assert_eq!(
-        cached_in_slab(&runtime),
+        block_cache.memory_used(),
         cached_before,
-        "the collection scanned the cache for the removed slab's entries"
+        "the collection dropped block cache entries of the removed slab"
     );
     for key in 0..40 {
         let response = runtime.engine().execute(ExecuteRequest {
