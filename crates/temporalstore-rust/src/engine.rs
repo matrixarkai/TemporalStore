@@ -1261,6 +1261,21 @@ impl TemporalEngine {
                 | Command::StringIncrBy { .. }
                 | Command::StringAppend { .. }
         );
+        // A HASH WRITE TAKES THE SAME PLACEMENT AS A STRING WRITE: its field frames (and a delete's
+        // tombstone) go into the engine record it acks on, and the dump moves them into blocks for
+        // the buckets it captures (`materialize_resident_container_blocks_in_buckets`). Every hash
+        // arm threads `defer_storage` into its append, so this decides placement for all of them.
+        // A frame of 8 KiB or more still writes its block at write time, as an asynchronous write
+        // of one does (`append_value_of_object`, `append_owned_value_of_object`).
+        let writes_hash_block = matches!(
+            &command,
+            Command::HashSet { .. }
+                | Command::HashMultiSet { .. }
+                | Command::HashMultiSetWithTtl { .. }
+                | Command::HashMultiSetIfTimestampOlder { .. }
+                | Command::HashIncrBy { .. }
+                | Command::HashDelete { .. }
+        );
         // No lock, and no copy unless the override changes it.
         let mut config = self.configs.get(request.shard_id).unwrap_or_default();
         if let Some(async_storage) = async_storage_override {
@@ -1279,7 +1294,7 @@ impl TemporalEngine {
         // The record has to carry the value rather than the command for that, which is what
         // `wal_data_only_enabled` decides; with it off, a replicated write keeps writing its block.
         let raft_write_uses_wal_placement = crate::wal::wal_data_only_enabled;
-        let value_once = writes_string_block
+        let value_once = (writes_string_block || writes_hash_block)
             && !config.async_storage
             && !bulk_ingest_mode()
             && !replaying_wal()

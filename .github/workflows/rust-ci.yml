@@ -3281,7 +3281,10 @@ jobs:
             engine::tests::a_dump_moves_every_kind_of_log_resident_block::a_container_only_log_carried_workload_reclaims_its_log_after_a_dump \
             engine::tests::a_set_with_a_live_member_always_lists_it::a_set_with_a_live_member_always_lists_it_with_synchronous_storage \
             engine::tests::a_set_with_a_live_member_always_lists_it::a_set_with_a_live_member_always_lists_it_with_blocks_carried_in_the_log \
-            engine::tests::a_set_with_a_live_member_always_lists_it::a_log_carried_set_leaves_the_log_without_a_compaction
+            engine::tests::a_set_with_a_live_member_always_lists_it::a_log_carried_set_leaves_the_log_without_a_compaction \
+            engine::tests::a_hash_write_keeps_its_value_in_the_log::a_synchronous_hash_write_writes_no_block_and_reopens_from_the_log \
+            engine::tests::a_hash_write_keeps_its_value_in_the_log::a_replicated_hash_write_keeps_its_value_in_the_log \
+            engine::tests::a_hash_write_keeps_its_value_in_the_log::a_dump_moves_the_hash_values_and_the_log_is_reclaimed_behind_it
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-every-kind.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
