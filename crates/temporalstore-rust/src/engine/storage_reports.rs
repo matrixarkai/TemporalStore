@@ -318,7 +318,6 @@ impl TemporalEngine {
             .unwrap_or_else(|| self.block_store.stats());
         let log_compatibility = self.storage_log_compatibility_report(shard_id);
         let block_format_compatibility = self.storage_block_format_compatibility_report(shard_id);
-        let bucket_dump_manifest_count = self.bucket_dump_manifest_count(shard_id);
         let interrupted_bucket_dump_install_count = boundary.interrupted_bucket_dump_installs.len();
         let undumped_wal_records = boundary
             .latest_safe_wal_sequence
@@ -345,9 +344,6 @@ impl TemporalEngine {
         if interrupted_bucket_dump_install_count > 0 {
             blockers.push("interrupted_slot_dump_installs".to_string());
         }
-        if !boundary.manifest_chain_issues.is_empty() {
-            blockers.push("broken_slot_dump_manifest_chain".to_string());
-        }
         if !slab_integrity.integrity_ok
             && !blockers
                 .iter()
@@ -368,9 +364,6 @@ impl TemporalEngine {
         }
         if !boundary.orphan_block_slab_ids.is_empty() {
             warnings.push("orphan_block_segments_pending_gc".to_string());
-        }
-        if bucket_dump_manifest_count == 0 && recovery.total_block_refs > 0 {
-            warnings.push("no_slot_dump_manifest_for_live_blocks".to_string());
         }
         if policy
             .max_dirty_buckets
@@ -400,12 +393,6 @@ impl TemporalEngine {
         {
             blockers.push("undumped_wal_records_exceed_policy".to_string());
         }
-        if policy.require_bucket_dump_manifest
-            && bucket_dump_manifest_count == 0
-            && recovery.total_block_refs > 0
-        {
-            blockers.push("slot_dump_manifest_required".to_string());
-        }
         if policy.block_on_warnings && !warnings.is_empty() {
             blockers.push("warnings_exceed_policy".to_string());
         }
@@ -429,7 +416,6 @@ impl TemporalEngine {
             prepared_bucket_dump_install_count: boundary.prepared_bucket_dump_install_count,
             installed_bucket_dump_install_count: boundary.installed_bucket_dump_install_count,
             unknown_bucket_dump_install_count: boundary.unknown_bucket_dump_install_count,
-            bucket_dump_manifest_count,
             cache_memory_bytes: cache.memory_bytes,
             cache_disk_bytes: cache.disk_bytes,
             block_store_bytes_written: block_store.bytes_written,
@@ -726,18 +712,15 @@ impl TemporalEngine {
         shard_id: ShardId,
         readable_probe_limit: usize,
     ) -> StorageRecoveryBoundaryReport {
-        let manifests =
-            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
-        let latest_dump_wal_sequence = manifests
-            .iter()
-            .map(|manifest| manifest.wal_sequence)
-            .max()
-            .unwrap_or_default();
-        let latest_dump_index_log_sequence = manifests
-            .iter()
-            .map(|manifest| manifest.index_log_sequence)
-            .max()
-            .unwrap_or_default();
+        // THE DUMPED FRONTIER IS THE ONE THE DUMP RECORDS IN THE INDEX LOG: `(wal, index_log)`,
+        // durable across a reopen. 0 when no dump has been recorded, or the log cannot be read --
+        // the same answer a shard that never dumped gives, so undumped is then the whole WAL.
+        let (latest_dump_wal_sequence, latest_dump_index_log_sequence) = self
+            .index_log_store
+            .dumped_wal_sequence(shard_id)
+            .ok()
+            .flatten()
+            .unwrap_or((0, 0));
         let latest_safe_wal_sequence = self.wal_store.stats(shard_id).last_sequence;
         let latest_safe_index_log_sequence = self.index_log_store.stats(shard_id).last_sequence;
         let live_block_slab_ids = self
@@ -754,10 +737,9 @@ impl TemporalEngine {
             .difference(&live_block_slab_ids)
             .copied()
             .collect::<Vec<_>>();
-        let latest_dump_buckets = manifests
-            .last()
-            .map(|manifest| manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>())
-            .unwrap_or_default();
+        // A dump clears the flag of every bucket it captures, so a dirty bucket is exactly one the
+        // newest dump does not cover; no bucket list is carried beside the frontier.
+        let latest_dump_buckets = BTreeSet::new();
         // WHICH BUCKETS THE NEWEST DUMP DOES NOT COVER: a dirty-BUCKET question, so it is asked of
         // the bucket's own flag rather than derived from a count of dirty OBJECTS. See
         // `dirty_bucket_nodes`. A bucket with no node reads the same either way, because the set
@@ -770,7 +752,6 @@ impl TemporalEngine {
             installed_bucket_dump_install_count,
             unknown_bucket_dump_install_count,
         ) = bucket_dump_install_phase_counts(&interrupted_bucket_dump_installs);
-        let manifest_chain_issues = bucket_dump_manifest_chain_issues(&manifests);
         let recovery =
             self.storage_recovery_report_without_boundary_sampled(shard_id, readable_probe_limit);
         let corrupt_block_slab_ids = recovery
@@ -801,7 +782,6 @@ impl TemporalEngine {
             prepared_bucket_dump_install_count,
             installed_bucket_dump_install_count,
             unknown_bucket_dump_install_count,
-            manifest_chain_issues,
             owner_mismatch_block_refs: recovery.owner_mismatch_block_refs,
             missing_owner_block_refs: recovery.missing_owner_block_refs,
             object_lifecycle,

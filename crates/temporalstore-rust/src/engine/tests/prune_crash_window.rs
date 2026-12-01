@@ -8,9 +8,8 @@
 //! free. It is not -- it decides what a crash BETWEEN them leaves behind.
 //!
 //! Unlink first, and the window contains manifests that are gone with survivors still pointing
-//! at them. `bucket_dump_manifest_chain_issues` reads that as `missing_parent_manifest` and
-//! `storage_production_readiness_report` raises a `broken_slot_dump_manifest_chain` blocker --
-//! the state the comment in `apply_bucket_dump_manifest_prune_with_retention_refs` itself calls
+//! at them: a dangling parent link, which `bucket_dump_manifest_chain_issues` reads as
+//! `missing_parent_manifest` -- the state the comment in `apply_bucket_dump_manifest_prune_with_retention_refs` itself calls
 //! indistinguishable from real corruption. No data is lost either way (each manifest embeds a
 //! complete index, and installing one never walks the chain), so the whole cost is a shard
 //! reported as corrupt for a reason that never happened.
@@ -119,8 +118,8 @@ fn parent_link_counts(engine: &TemporalEngine) -> (usize, usize) {
 ///
 /// Reproduces the old first phase directly -- unlink every manifest the plan names, detach
 /// nothing -- because that state is the claim under test and building it by hand is the only way
-/// to assert it once the production order no longer produces it. What a load sees is then
-/// asserted twice over: the chain-issue reason, and the readiness blocker that reason raises.
+/// to assert it once the production order no longer produces it. What is left is asserted as the
+/// dangling parent link itself.
 #[test]
 fn the_old_prune_order_leaves_invented_corruption_in_its_crash_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -174,34 +173,13 @@ fn the_old_prune_order_leaves_invented_corruption_in_its_crash_window() {
         dangling_after, 1,
         "the survivor's parent link must now dangle -- that is the window"
     );
-
-    let boundary = engine.storage_recovery_boundary_report(SHARD);
-    assert_eq!(
-        boundary.manifest_chain_issues.len(),
-        1,
-        "the dangling link must be reported, out of {} manifests still on disk",
-        manifests_on_disk(&engine).len()
-    );
-    assert_eq!(
-        boundary.manifest_chain_issues[0].reason, "missing_parent_manifest",
-        "and reported as the reason that is indistinguishable from real corruption"
-    );
-    let readiness = engine.storage_production_readiness_report(SHARD);
-    assert!(
-        readiness
-            .blockers
-            .iter()
-            .any(|blocker| blocker == "broken_slot_dump_manifest_chain"),
-        "a crash in the old window must raise the recovery blocker; blockers were {:?}",
-        readiness.blockers
-    );
 }
 
 /// HALF TWO: the order the prune runs in now, stopped at the same crash point by the seam.
 ///
 /// Asserts the seam actually stopped the prune (a seam that silently did nothing would let every
-/// assertion below pass for the wrong reason), then that the window is clean by all three of the
-/// measures half one caught it with, then that a fresh engine loads the shard and serves the
+/// assertion below pass for the wrong reason), then that no parent link dangles in the window,
+/// then that a fresh engine loads the shard and serves the
 /// value -- which is the whole point of the ordering.
 #[test]
 fn the_new_prune_order_has_a_clean_crash_window_and_the_shard_still_loads() {
@@ -268,21 +246,6 @@ fn the_new_prune_order_has_a_clean_crash_window_and_the_shard_still_loads() {
          {pruned} manifests bound for unlink, {with_link_after} links after"
     );
 
-    let boundary = engine.storage_recovery_boundary_report(SHARD);
-    assert!(
-        boundary.manifest_chain_issues.is_empty(),
-        "the new window must report no chain issue across {on_disk_after} manifests, got {:?}",
-        boundary.manifest_chain_issues
-    );
-    let readiness = engine.storage_production_readiness_report(SHARD);
-    assert!(
-        !readiness
-            .blockers
-            .iter()
-            .any(|blocker| blocker == "broken_slot_dump_manifest_chain"),
-        "and must raise no chain blocker; blockers were {:?}",
-        readiness.blockers
-    );
 
     // The consequence the ordering exists for: a shard that comes up.
     drop(engine);
@@ -293,14 +256,6 @@ fn the_new_prune_order_has_a_clean_crash_window_and_the_shard_still_loads() {
         dir.path().join("indexes"),
     );
     reopened.load_shard(SHARD);
-    assert_eq!(
-        reopened
-            .storage_recovery_boundary_report(SHARD)
-            .manifest_chain_issues
-            .len(),
-        0,
-        "a reopened shard must see a whole chain too"
-    );
     assert_eq!(
         reopened
             .execute(ExecuteRequest {

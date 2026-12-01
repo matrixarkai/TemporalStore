@@ -1398,56 +1398,6 @@ fn bucket_dump_install_roll_forward_retries_safe_prepare_marker() {
 }
 
 #[test]
-fn bucket_dump_recovery_reports_broken_manifest_parent_chain() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("cache"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
-    engine.load_shard(1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "chain".to_string(),
-            value: b"v1".to_vec(),
-        },
-    });
-    let parent = engine
-        .create_bucket_dump_manifest(1, Vec::new())
-        .expect("parent manifest should persist");
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "chain".to_string(),
-            value: b"v2".to_vec(),
-        },
-    });
-    let child = engine
-        .create_bucket_dump_manifest(1, Vec::new())
-        .expect("child manifest should persist");
-    assert_eq!(child.parent_manifest_id, Some(parent.manifest_id.clone()));
-
-    fs::remove_file(bucket_dump_manifest_path(
-        &engine.index_dir,
-        1,
-        &parent.manifest_id,
-    ))
-    .unwrap();
-    let boundary = engine.storage_recovery_boundary_report(1);
-    assert_eq!(boundary.manifest_chain_issues.len(), 1);
-    assert_eq!(
-        boundary.manifest_chain_issues[0].manifest_id,
-        child.manifest_id
-    );
-    assert_eq!(
-        boundary.manifest_chain_issues[0].reason,
-        "missing_parent_manifest"
-    );
-}
-
-#[test]
 fn bucket_dump_manifest_prune_keeps_latest_parent_chain_and_removes_obsolete_fork() {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
@@ -2847,6 +2797,71 @@ fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
     assert!(boundary.orphan_block_slab_ids.contains(&0));
 }
 
+/// The recovery boundary reads the dumped frontier the dump records in the index log.
+///
+/// Before a dump there is none, so every WAL record is undumped. After one, both dump sequences
+/// are the recorded pair and the readiness report's undumped count is only what came after it.
+/// A boundary that reads anything else -- the retired manifest listing reads 0 forever -- leaves
+/// `latest_dump_wal_sequence` at 0 and the undumped count at the whole WAL, and fails here.
+#[test]
+fn the_recovery_boundary_reads_the_recorded_dump_frontier() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let set = |key: &str| {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: key.to_string(),
+                value: b"v".to_vec(),
+            },
+        });
+        assert!(response.status.ok, "{key}: {:?}", response.status);
+    };
+    for n in 0..3 {
+        set(&format!("frontier-{n}"));
+    }
+
+    let before = engine.storage_production_readiness_report(1);
+    assert_eq!(before.boundary.latest_dump_wal_sequence, 0, "no dump yet");
+    assert!(before.boundary.latest_safe_wal_sequence > 0, "vacuous: nothing was written");
+    assert_eq!(
+        before.undumped_wal_records, before.boundary.latest_safe_wal_sequence,
+        "with no dump every WAL record is undumped"
+    );
+
+    engine
+        .create_bucket_dump_manifest_and_clear(1, Vec::new(), true)
+        .expect("dump");
+    let recorded = engine
+        .index_log_store
+        .dumped_wal_sequence(1)
+        .unwrap()
+        .expect("a completed dump records its frontier");
+    assert!(recorded.0 > 0, "vacuous: the recorded frontier is 0");
+    set("after-the-dump");
+
+    let after = engine.storage_production_readiness_report(1);
+    assert_eq!(after.boundary.latest_dump_wal_sequence, recorded.0);
+    assert_eq!(after.boundary.latest_dump_index_log_sequence, recorded.1);
+    assert_eq!(
+        after.undumped_wal_records,
+        after.boundary.latest_safe_wal_sequence - recorded.0,
+        "undumped is the WAL above the recorded frontier"
+    );
+    assert!(
+        after.undumped_wal_records < after.boundary.latest_safe_wal_sequence,
+        "a dump must leave less than the whole WAL undumped: {} of {}",
+        after.undumped_wal_records,
+        after.boundary.latest_safe_wal_sequence
+    );
+}
+
 #[test]
 fn storage_production_readiness_reports_warnings_without_blocking_dirty_shard() {
     let dir = tempfile::tempdir().unwrap();
@@ -3068,7 +3083,6 @@ fn storage_production_readiness_policy_can_block_dirty_dump_lag_and_missing_mani
         StorageProductionReadinessPolicy {
             max_dirty_buckets: Some(0),
             max_undumped_wal_records: Some(0),
-            require_bucket_dump_manifest: true,
             ..StorageProductionReadinessPolicy::default()
         },
     );
@@ -3083,9 +3097,6 @@ fn storage_production_readiness_policy_can_block_dirty_dump_lag_and_missing_mani
     assert!(report
         .blockers
         .contains(&"undumped_wal_records_exceed_policy".to_string()));
-    assert!(report
-        .blockers
-        .contains(&"slot_dump_manifest_required".to_string()));
 }
 
 #[test]
