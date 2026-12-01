@@ -2417,7 +2417,7 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
     assert!(!matrix.safe_to_reclaim, "{matrix:?}");
     assert_eq!(matrix.candidate_block_slab_ids, vec![0, 1]);
     assert_eq!(matrix.live_ref_block_count, 1);
-    assert_eq!(matrix.bucket_dump_manifest_block_count, 1);
+    assert_eq!(matrix.bucket_dump_manifest_block_count, 0, "a dump manifest holds no slab");
     assert_eq!(matrix.shared_store_cursor_block_count, 2);
     assert_eq!(matrix.raft_snapshot_ref_block_count, 2);
     assert_eq!(matrix.checkpoint_snapshot_floor_block_count, 2);
@@ -2425,7 +2425,6 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
     assert_eq!(matrix.delayed_destroy_grace_block_count, 1);
     for expected in [
         "live_block_ref",
-        "slot_dump_manifest",
         "shared_store_replay_cursor",
         "raft_snapshot_ref",
         "checkpoint_snapshot_floor",
@@ -2447,10 +2446,9 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
         None,
         0,
     );
-    assert!(!released.safe_to_reclaim, "{released:?}");
-    assert_eq!(released.bucket_dump_manifest_block_count, 1);
+    assert_eq!(released.bucket_dump_manifest_block_count, 0, "a dump manifest holds no slab");
     assert_eq!(released.delayed_destroy_grace_block_count, 0);
-    assert!(released
+    assert!(!released
         .blocker_reasons
         .contains(&"slot_dump_manifest".to_string()));
 }

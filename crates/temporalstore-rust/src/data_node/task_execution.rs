@@ -186,7 +186,6 @@ pub(super) fn gc_live_set_walks() -> u64 {
 fn live_block_slab_ids_for_collection(
     inner: &DataNodeRuntimeInner,
     retain_from_block_slab_id: u64,
-    manifest_block_slab_ids: &std::collections::BTreeSet<u64>,
 ) -> Vec<u64> {
     if let Some(from_tally) = inner.engine.live_block_slab_ids_from_tally() {
         if let Ok(on_disk) = inner.engine.block_store().slab_ids() {
@@ -196,7 +195,6 @@ fn live_block_slab_ids_for_collection(
                 *block_slab_id < retain_from_block_slab_id
                     && !active.contains(block_slab_id)
                     && !tally_live.contains(block_slab_id)
-                    && !manifest_block_slab_ids.contains(block_slab_id)
             });
             if !anything_collectable {
                 return tally_live.into_iter().collect();
@@ -218,7 +216,6 @@ fn live_block_slab_ids_for_collection(
                         *block_slab_id < retain_from_block_slab_id
                             && !active.contains(block_slab_id)
                             && !tally.contains(block_slab_id)
-                            && !manifest_block_slab_ids.contains(block_slab_id)
                     })
                     .collect()
             }) };
@@ -236,7 +233,6 @@ fn live_block_slab_ids_for_collection(
                     *block_slab_id < retain_from_block_slab_id
                         && !active.contains(block_slab_id)
                         && !tally_live.contains(block_slab_id)
-                        && !manifest_block_slab_ids.contains(block_slab_id)
                 })
                 .collect();
             if let Some(live) = live_block_slab_ids_from_owner_walks(inner, &candidates, tally_live) {
@@ -506,50 +502,17 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
             }
         }
     }
-    // The retained manifests first, because both ways of building the live set need them -- and
-    // before the slab block, so a listing that cannot be read stops it. FAIL CLOSED: a slab only a
-    // retained dump still names is live, and an unreadable listing cannot say which those are, so
-    // the round destroys nothing and says why. It used to read as an empty listing, taking every
-    // manifest-held slab out of the live set.
-    let manifest_listing = (status.ok && request.retain_block_slabs_from_id.is_some()).then(|| {
-        let phase_started = std::time::Instant::now();
-        let listing = inner.engine.bucket_dump_manifest_block_slab_ids(request.shard_id);
-        record_gc_phase(inner, "manifests", phase_started);
-        listing
-    });
-    let manifest_block_slab_ids: std::collections::BTreeSet<u64> = match manifest_listing {
-        Some(Ok(ids)) => ids,
-        Some(Err(err)) => {
-            status = Status::error(
-                "dump_manifest_unreadable",
-                format!(
-                    "slab collection refused for shard {}: the retained dump manifests could not be listed ({err}), so the slabs they hold cannot be told from garbage",
-                    request.shard_id
-                ),
-            );
-            std::collections::BTreeSet::new()
-        }
-        None => std::collections::BTreeSet::new(),
-    };
     if status.ok {
         if let Some(retain_from_block_slab_id) = request.retain_block_slabs_from_id {
             // One engine shares a single block_store across every shard it hosts, so a slab can
             // hold blocks from multiple shards. Retain slabs live in ANY loaded shard, not just
             // this request's shard; a per-shard live set would delete another shard's live blocks.
             let phase_started = std::time::Instant::now();
-            let mut live_block_slab_ids = live_block_slab_ids_for_collection(
+            let live_block_slab_ids = live_block_slab_ids_for_collection(
                 inner,
                 retain_from_block_slab_id,
-                &manifest_block_slab_ids,
             );
             record_gc_phase(inner, "live_set", phase_started);
-            // Retain any block slab still referenced by a durable bucket-dump manifest. The
-            // operator /gc RPC must not delete a slab a retained manifest needs: a lagging
-            // follower's replay or a snapshot-install reads it, and deleting it makes the
-            // manifest uninstallable (replica data loss). The gated storage-manager cycle
-            // already blocks this via storage_block_gc_dependency_plan; mirror that manifest
-            // guard here so the operator path cannot bypass it.
-            live_block_slab_ids.extend(manifest_block_slab_ids.iter().copied());
             // Quarantine or unlink, nothing else: `delayed_destroy` is the last argument below
             // and changes only what happens to a slab once it has been selected.
             //

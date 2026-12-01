@@ -724,9 +724,8 @@ impl TemporalEngine {
         // `storage_wal_reclaim_plan` / `run_storage_manager_cycle`), which retains from the
         // durable dump frontier -- the min anchor across durable manifests, held back by any
         // lagging follower replay cursor or raft snapshot. That is the correct layer for GC
-        // (this manifest-create path has no visibility into those consumers), and
-        // `install_latest_manifest_if_newer_on_load` bridges the on-disk base to the manifest
-        // anchor on reload, so fold(base + retained deltas) stays complete.
+        // (this manifest-create path has no visibility into those consumers). A load installs no
+        // manifest: it starts from the base image this dump makes durable below.
         #[cfg(test)]
         super::writer_stall_probe::set_phase("after the dump (rest of the round)");
         if let Some(mark_items_dumped) = completion {

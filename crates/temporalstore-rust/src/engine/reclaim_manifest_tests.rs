@@ -15,7 +15,7 @@ fn open(root: &std::path::Path) -> TemporalEngine {
 }
 
 #[test]
-fn reclaim_restores_a_slab_owned_by_an_unloaded_shards_dump() {
+fn reclaim_purges_a_slab_only_an_unloaded_shards_dump_names() {
     let dir = tempfile::tempdir().unwrap();
     {
         let engine = open(dir.path());
@@ -48,15 +48,15 @@ fn reclaim_restores_a_slab_owned_by_an_unloaded_shards_dump() {
         purge_delayed_destroy: true,
         ..Default::default()
     });
-    assert_eq!(report.restored_block_slab_ids, vec![0]);
-    assert!(report.purged_block_slab_ids.is_empty());
-    assert!(engine.block_store.slab_ids().unwrap().contains(&0));
-    let plan = engine.storage_block_gc_dependency_plan(1, [0], [], [], None, None, 0);
-    assert_eq!(plan.blocked_block_slab_ids, vec![0]);
+    // A dump manifest owns no slab: a load installs none, so the quarantined slab it names is
+    // purged like any other.
+    assert!(report.restored_block_slab_ids.is_empty(), "{report:?}");
+    assert_eq!(report.purged_block_slab_ids, vec![0]);
+    assert!(!engine.block_store.slab_ids().unwrap().contains(&0));
 }
 
 #[test]
-fn fallible_page_purge_keeps_mature_slab_when_manifest_listing_fails() {
+fn a_damaged_manifest_does_not_hold_a_quarantined_slab() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     engine.block_store.install_slab(0, b"stale").unwrap();
@@ -71,16 +71,16 @@ fn fallible_page_purge_keeps_mature_slab_when_manifest_listing_fails() {
     let request = StorageLifecycleRequest {
         shard_id: 1, purge_delayed_destroy: true, ..Default::default()
     };
-    assert!(engine.try_purge_storage_delayed_destroy(&request).is_err());
-    assert_eq!(engine.block_store.delayed_destroy_slab_ids().unwrap(), vec![0]);
-    fs::remove_file(broken).unwrap();
-    let recovered = engine.try_purge_storage_delayed_destroy(&request).unwrap();
-    assert_eq!(recovered.purged_block_slab_ids, vec![0]);
+    // A dump manifest owns no slab -- a load installs none -- so even a damaged one neither
+    // refuses the purge nor holds the quarantined slab.
+    let _ = broken;
+    let purged = engine.try_purge_storage_delayed_destroy(&request).unwrap();
+    assert_eq!(purged.purged_block_slab_ids, vec![0]);
     assert!(engine.block_store.delayed_destroy_slab_ids().unwrap().is_empty());
 }
 
 #[test]
-fn reclaim_refuses_a_damaged_manifest_without_discarding_recovery_candidates() {
+fn a_dump_manifest_is_no_collection_dependency() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     engine
@@ -100,17 +100,16 @@ fn reclaim_refuses_a_damaged_manifest_without_discarding_recovery_candidates() {
         1
     );
     assert!(list_reclaim_manifests_at(&engine.index_dir).is_err());
+    // Neither the damaged manifest nor the valid one naming slab 3 is a collection dependency:
+    // a load installs no manifest, so nothing reads the slabs one names.
     let plan = engine.storage_block_gc_dependency_plan(1, [3, 4], [], [], None, None, 0);
-    assert!(!plan.safe_to_reclaim);
-    assert!(plan.reclaimable_block_slab_ids.is_empty());
-    assert!(plan
+    assert!(!plan
         .blocker_reasons
         .iter()
-        .any(|reason| reason == "dump_manifest_unreadable"));
+        .any(|reason| reason == "dump_manifest_unreadable" || reason == "slot_dump_manifest"));
+    assert!(plan.blocked_block_slab_ids.is_empty(), "{plan:?}");
+    assert_eq!(plan.reclaimable_block_slab_ids, vec![3, 4]);
     fs::remove_file(path).unwrap();
-    let repaired = engine.storage_block_gc_dependency_plan(1, [3, 4], [], [], None, None, 0);
-    assert_eq!(repaired.blocked_block_slab_ids, vec![3]);
-    assert_eq!(repaired.reclaimable_block_slab_ids, vec![4]);
 }
 
 #[test]
