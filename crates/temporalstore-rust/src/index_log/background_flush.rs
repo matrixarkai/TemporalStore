@@ -169,6 +169,7 @@ struct TestPause {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::mpsc;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
