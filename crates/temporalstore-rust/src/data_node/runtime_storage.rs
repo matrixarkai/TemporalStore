@@ -415,7 +415,8 @@ pub(crate) struct EvictionLoopTerms {
     pub(crate) more_budget: bool,
     /// Usage exceeds the configured limit, or this is an explicit forced batch (threshold zero).
     pub(crate) still_over: bool,
-    /// The last batch took victims and was not in cooldown.
+    /// The last batch found victims. A batch that found some but freed nothing does not stop
+    /// the stage: the next batch is sampled afresh, and the count budget bounds the rounds.
     pub(crate) made_progress: bool,
 }
 
@@ -474,8 +475,11 @@ pub(crate) fn eviction_loop_terms_for_batch(
         pressure_gate_open: report.pressure_gate_open,
         more_budget: count_limit > taken && rounds < eviction_loop_round_limit(count_limit),
         still_over: threshold == 0 || report.pressure_after > threshold,
-        // A batch that freed nothing, or found nobody, means the next will not do better.
-        made_progress: !report.cooldown && !report.selected_victims.is_empty(),
+        // ONLY A BATCH THAT FOUND NOBODY STOPS THE STAGE. While usage is over the limit the stage
+        // keeps taking batches until the count budget is spent or the sampler returns no victim.
+        // A batch that found victims and freed nothing (`cooldown`) is not a stop: the next batch
+        // samples other buckets, and `more_budget` charges every batch, so the stage still ends.
+        made_progress: !report.selected_victims.is_empty(),
     }
 }
 
@@ -1371,15 +1375,12 @@ fn record_pressure_phases(
                 || options.index_resident_limit_bytes < options.eviction_memory_pressure_threshold);
         let mut eviction = options.enable_evict.then(|| {
             let engine = self.inner.storage_engine(shard_id);
+            // NO LIMIT, NO MEASUREMENT. With neither limit set the stage returns before it reads
+            // anything, so an idle call takes no shard guard; the report's byte fields stay 0.
             let Some(stage_threshold) = configured_limit else {
-                let resident = engine.bucket_index_resident_bytes(shard_id);
                 return crate::engine::reports::StorageEvictionReport {
                     shard_id,
                     mode: "evict_cache".to_string(),
-                    pressure_before: resident,
-                    pressure_after: resident,
-                    bucket_index_bytes_before: resident,
-                    bucket_index_bytes_after: resident,
                     batch_limit: options.eviction_batch_limit,
                     dump_before_evict: options.eviction_dump_before_evict,
                     skipped_reason: "no_memory_limit".to_string(),
@@ -4118,17 +4119,27 @@ mod eviction_loop_termination_guards {
         assert!(tally.victims.is_empty(), "{} victims from empty batches", tally.victims.len());
     }
 
-    /// A batch that freed nothing stops it too, by the other half of the same term.
+    /// A batch that found victims but freed nothing does NOT stop the stage: the next batch is
+    /// sampled afresh. Every batch in cooldown still ends the stage on the count budget.
     #[test]
-    fn a_batch_in_cooldown_stops_the_stage_without_another_round() {
+    fn a_batch_in_cooldown_does_not_stop_the_stage() {
         let mut calls = 0usize;
         let seed = StorageEvictionReport { cooldown: true, ..batch(1) };
         let tally = run_eviction_stage(0, BUDGET, seed, |_remaining| {
             calls += 1;
             batch(1)
         });
-        assert_eq!(tally.rounds, 0, "expected 0 further rounds after a cooldown batch");
-        assert_eq!(calls, 0, "the stage took {calls} more batches after a cooldown batch");
+        assert_eq!(calls, BUDGET - 1, "the stage stopped after a cooldown batch");
+        assert_eq!(tally.victims.len(), BUDGET);
+
+        let mut calls = 0usize;
+        let always_cool = StorageEvictionReport { cooldown: true, ..batch(1) };
+        let tally = run_eviction_stage(0, BUDGET, always_cool.clone(), |_remaining| {
+            calls += 1;
+            always_cool.clone()
+        });
+        assert_eq!(calls, BUDGET - 1, "a stage of cooldown batches must end on its count budget");
+        assert_eq!(tally.rounds, BUDGET - 1);
     }
 
     /// The productive case, on a number: a stage whose every batch takes one victim spends the
@@ -4206,17 +4217,18 @@ mod eviction_loop_termination_guards {
         );
     }
 
-    /// THE WIRING. Exactly one of three batch shapes reads as progress. The predicate's own unit
-    /// tests construct `EvictionLoopTerms` directly and so cannot see this step at all.
+    /// THE WIRING. Exactly one of three batch shapes stops the stage: the batch that found nobody.
+    /// The predicate's own unit tests construct `EvictionLoopTerms` directly and so cannot see
+    /// this step at all.
     #[test]
-    fn exactly_one_of_three_batch_shapes_reads_as_progress() {
+    fn exactly_one_of_three_batch_shapes_stops_the_stage() {
         let probes: [(&str, StorageEvictionReport, bool); 3] = [
             ("took a victim", batch(1), true),
             ("found nobody", batch(0), false),
             (
                 "in cooldown",
                 StorageEvictionReport { cooldown: true, ..batch(1) },
-                false,
+                true,
             ),
         ];
         let progressed = probes
@@ -4227,8 +4239,8 @@ mod eviction_loop_termination_guards {
             .count();
         assert_eq!(
             progressed,
-            1,
-            "expected exactly 1 of {} batch shapes to read as progress, got {progressed}",
+            2,
+            "expected exactly 2 of {} batch shapes to read as progress, got {progressed}",
             probes.len(),
         );
         for (name, report, expected) in &probes {
