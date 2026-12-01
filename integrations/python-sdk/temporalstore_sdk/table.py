@@ -104,15 +104,23 @@ class TableClient:
             with self._route_state_lock:
                 if self._topology is not None and monotonic() < self._expires_at:
                     return self._topology
-            options = {} if deadline is None else {"timeout_seconds": _remaining_batch_timeout(deadline)}
-            topology = self._metadata.table_topology(self._namespace, self._table, **options)
-            ttl = self._topology_ttl
-            if any(shard.uses_raft_route and not shard.primary_grpc for shard in topology.shards):
-                ttl = min(ttl, _ELECTION_TOPOLOGY_TTL_SECONDS)
-            with self._route_state_lock:
-                self._topology = topology
-                self._expires_at = monotonic() + ttl
-            return topology
+                previous = self._topology if self._expires_at else None
+            while True:
+                options = {} if deadline is None else {"timeout_seconds": _remaining_batch_timeout(deadline)}
+                if previous is not None:
+                    options["previous"] = previous
+                topology = self._metadata.table_topology(self._namespace, self._table, **options)
+                ttl = self._topology_ttl
+                if any(shard.uses_raft_route and not shard.primary_grpc for shard in topology.shards):
+                    ttl = min(ttl, _ELECTION_TOPOLOGY_TTL_SECONDS)
+                with self._route_state_lock:
+                    if previous is not None and topology is previous and self._expires_at == 0.0:
+                        # A failed route requires a full refresh even if its version still matches.
+                        previous = None
+                        continue
+                    self._topology = topology
+                    self._expires_at = monotonic() + ttl
+                    return topology
 
     def table_identity(self) -> tuple[int | None, int | None]:
         """Identify this table across route changes and distinguish a recreated table."""
