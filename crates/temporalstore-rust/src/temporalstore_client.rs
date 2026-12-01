@@ -743,12 +743,24 @@ pub struct GrpcPrimaryRoute {
 }
 
 #[derive(Debug)]
+struct CachedGrpcPrimaryRoute {
+    route: GrpcPrimaryRoute,
+    channel: std::sync::OnceLock<tonic::transport::Channel>,
+}
+
+impl CachedGrpcPrimaryRoute {
+    fn new(route: GrpcPrimaryRoute) -> Self {
+        Self { route, channel: std::sync::OnceLock::new() }
+    }
+}
+
+#[derive(Debug)]
 struct CachedGrpcTableRoutes {
     first_shard_id: ShardId,
     shard_count: u64,
     topology_version: u64,
     refreshed_at: Option<Instant>,
-    shards: HashMap<ShardId, GrpcPrimaryRoute>,
+    shards: HashMap<ShardId, Arc<CachedGrpcPrimaryRoute>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1216,6 +1228,10 @@ impl TemporalStoreTable {
     /// Resolve a table key to its advertised gRPC primary. For a replicated
     /// shard, use the elected leader and its load version from the same topology.
     pub fn resolve_grpc_primary(&self, key: &str) -> Result<GrpcPrimaryRoute, ClientError> {
+        self.resolve_shared_grpc_primary(key).map(|route| route.route.clone())
+    }
+
+    fn resolve_shared_grpc_primary(&self, key: &str) -> Result<Arc<CachedGrpcPrimaryRoute>, ClientError> {
         if let Some(cached) = self.cached_grpc_primary(key, true) {
             return cached;
         }
@@ -1229,7 +1245,7 @@ impl TemporalStoreTable {
         &self,
         key: &str,
         require_fresh: bool,
-    ) -> Option<Result<GrpcPrimaryRoute, ClientError>> {
+    ) -> Option<Result<Arc<CachedGrpcPrimaryRoute>, ClientError>> {
         let tables = self
             .client
             .inner

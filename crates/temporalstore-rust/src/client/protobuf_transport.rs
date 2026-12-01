@@ -63,7 +63,7 @@ pub(crate) struct ProtobufBatchExecuteReply {
 
 struct ProtobufShardBatch {
     shard_id: u64,
-    route: Option<GrpcPrimaryRoute>,
+    route: Option<Arc<CachedGrpcPrimaryRoute>>,
     positions: Vec<usize>,
     read_only: bool,
 }
@@ -174,7 +174,7 @@ impl TemporalStoreTable {
             .write()
             .expect("gRPC route cache lock poisoned");
         if let Some(table) = routes.get_mut(&self.combined_name) {
-            if table.shards.get(&route.shard_id) == Some(route) {
+            if table.shards.get(&route.shard_id).map(|cached| &cached.route) == Some(route) {
                 table.refreshed_at = None;
             }
         }
@@ -254,24 +254,24 @@ impl TemporalStoreTable {
             None => {
                 let table = self.clone();
                 let key = key.to_owned();
-                tokio::task::spawn_blocking(move || table.resolve_grpc_primary(&key))
+                tokio::task::spawn_blocking(move || table.resolve_shared_grpc_primary(&key))
                     .await
                     .map_err(|error| ClientError::Status(error.to_string()))
                     .and_then(|result| result)
             }
         }
         .map_err(|error| before_protobuf_dispatch(error, read))?;
-        let checked = route.load_version != 0;
+        let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/ExecuteChecked"
         } else {
             "/temporalstore.v1.TemporalStoreService/Execute"
         };
         let request = EncodedExecuteRequest {
-            shard_id: route.shard_id,
+            shard_id: route.route.shard_id,
             trace_id,
             command: command.clone(),
-            load_version: checked.then_some(route.load_version),
+            load_version: checked.then_some(route.route.load_version),
         };
         self.send_protobuf(
             &route,
@@ -477,26 +477,26 @@ impl TemporalStoreTable {
 
     async fn execute_protobuf_shard_batch(
         &self,
-        route: &GrpcPrimaryRoute,
+        route: &CachedGrpcPrimaryRoute,
         group: &ProtobufShardBatch,
         commands: &[Bytes],
         trace_id: u64,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        let checked = route.load_version != 0;
+        let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/BatchExecuteChecked"
         } else {
             "/temporalstore.v1.TemporalStoreService/BatchExecute"
         };
         let request = EncodedBatchExecuteRequest {
-            shard_id: route.shard_id,
+            shard_id: route.route.shard_id,
             trace_id,
             commands: group
                 .positions
                 .iter()
                 .map(|&index| commands[index].clone())
                 .collect(),
-            load_version: checked.then_some(route.load_version),
+            load_version: checked.then_some(route.route.load_version),
         };
         self.send_protobuf(
             route,
@@ -510,7 +510,7 @@ impl TemporalStoreTable {
 
     async fn send_protobuf<E, D>(
         &self,
-        route: &GrpcPrimaryRoute,
+        route: &CachedGrpcPrimaryRoute,
         request: E,
         path: &'static str,
         read_only: bool,
@@ -520,12 +520,19 @@ impl TemporalStoreTable {
         E: prost::Message + Send + 'static,
         D: prost::Message + Default + Send + 'static,
     {
-        let channel = self.client.grpc_channel(&route.address)?;
+        let channel = match route.channel.get() {
+            Some(channel) => channel.clone(),
+            None => {
+                let channel = self.client.grpc_channel(&route.route.address)?;
+                let _ = route.channel.set(channel.clone());
+                channel
+            }
+        };
         let mut client = Grpc::new(channel)
             .max_decoding_message_size(MESSAGE_LIMIT)
             .max_encoding_message_size(MESSAGE_LIMIT);
         if let Err(error) = client.ready().await {
-            self.invalidate_grpc_route(route);
+            self.invalidate_grpc_route(&route.route);
             return Err(before_protobuf_dispatch(
                 ClientError::Status(error.to_string()),
                 read_only,
@@ -550,7 +557,7 @@ impl TemporalStoreTable {
             })
         });
         if invalidate {
-            self.invalidate_grpc_route(route);
+            self.invalidate_grpc_route(&route.route);
         }
         response.map(tonic::Response::into_inner).map_err(|error| {
             if read_only {
@@ -801,11 +808,11 @@ mod tests {
         {
             let mut routes = client.inner.grpc_routes.write().unwrap();
             let routes = routes.get_mut("kvcache/model").unwrap();
-            let mut second = routes.shards[&75].clone();
+            let mut second = routes.shards[&75].route.clone();
             second.shard_id = 76;
             second.load_version = 23;
             second.address = second_address;
-            assert!(routes.shards.insert(76, second).is_none());
+            assert!(routes.shards.insert(76, Arc::new(CachedGrpcPrimaryRoute::new(second))).is_none());
             routes.refreshed_at = Some(std::time::Instant::now());
         }
 

@@ -296,11 +296,11 @@ impl TemporalStoreClient {
                 let address = endpoint?.grpc_addr.as_ref()?.clone();
                 Some((
                     shard.shard_id,
-                    GrpcPrimaryRoute {
+                    Arc::new(CachedGrpcPrimaryRoute::new(GrpcPrimaryRoute {
                         shard_id: shard.shard_id,
                         address,
                         load_version,
-                    },
+                    })),
                 ))
             })
             .collect();
