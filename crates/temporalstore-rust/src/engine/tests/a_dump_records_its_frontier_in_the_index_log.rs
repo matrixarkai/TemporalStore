@@ -330,3 +330,48 @@ fn an_unknown_claim_is_bounded_by_the_recorded_frontier() {
         "the floor rose above the recorded frontier ({wal}, {index_log}): {plan:?}",
     );
 }
+
+/// A BUCKET RECORD ABOVE AN OLDER BASE IS FOLDED, AND THE WRITES IT REFLECTS ARE NOT REPLAYED. The
+/// second dump's records sit above the first dump's base; with that base restored and the recorded
+/// frontier set back to the first dump's, the load folds the records and the replay passes over
+/// every outcome they already reflect, while every key still reads its latest value.
+///
+/// Plant: `NO_BUCKET_REPLAY_SKIP` set true below, a replay that applies every record above its
+/// watermark; this test must then fail on the skip count.
+#[test]
+fn a_bucket_record_above_an_older_base_is_folded_and_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("folded-{item:02}"), &[b'a'; 48]);
+    }
+    dump_everything(&engine, true);
+    let first = durable(&engine).expect("the first dump records its frontier");
+    let base_path = engine.index_path(1);
+    let first_base = std::fs::read(&base_path).expect("the first dump wrote a base");
+    for item in 0..16 {
+        set(&engine, &format!("folded-{item:02}"), &[b'b'; 48]);
+    }
+    dump_everything(&engine, true);
+    let mut records = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    assert!(
+        records.iter().any(|record| record.dumped_wal_sequence > first.0),
+        "vacuous: no bucket record above the first dump's frontier",
+    );
+    engine.index_log_store.set_dumped_wal_sequence(1, first.0, first.1).unwrap();
+    drop(engine);
+    std::fs::write(&base_path, &first_base).unwrap();
+
+    crate::engine::engine_persistence::NO_BUCKET_REPLAY_SKIP.with(|skip| skip.set(false));
+    let reopened = open(dir.path());
+    let skipped = crate::engine::engine_persistence::BUCKET_REPLAY_SKIPPED.with(std::cell::Cell::get);
+    for item in 0..16 {
+        assert_eq!(
+            get(&reopened, &format!("folded-{item:02}")),
+            Some(vec![b'b'; 48]),
+            "folded-{item:02} after the fold and the replay",
+        );
+    }
+    assert!(skipped >= 16, "the replay passed over {skipped} outcomes; every second-round write is in a folded record");
+}

@@ -3500,6 +3500,11 @@ impl TemporalEngine {
 
         let _guard = WalReplayGuard::enter();
         let replay_range = self.shard_routing_range(shard_id);
+        // What the load folded from bucket dump records: an outcome for a key whose bucket a folded
+        // record reflects at or past this record's sequence is already in the index, and is passed
+        // over. Registration, the config cursor and the continuity check still see every record.
+        let bucket_dumped = super::engine_persistence::take_bucket_dumped_at_load(shard_id);
+        let bucket_of = self.routing_bucket_resolver(shard_id);
         let mut expected = watermark.saturating_add(1);
         let mut replayed_through = watermark;
         let mut wal_resident_updates = HashMap::<u64, crate::engine::state::WalResidentBlock>::new();
@@ -3707,6 +3712,15 @@ impl TemporalEngine {
                     })?;
                     let bindings = super::block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
                     for item in &record.outcomes {
+                        if bucket_dumped
+                            .get(&bucket_of(item.object_key.as_str()))
+                            .is_some_and(|folded| *folded >= record.sequence)
+                        {
+                            #[cfg(test)]
+                            super::engine_persistence::BUCKET_REPLAY_SKIPPED
+                                .with(|skipped| skipped.set(skipped.get() + 1));
+                            continue;
+                        }
                         let selected = item.resolved_address()
                             .and_then(|address| bindings.get(&(item.object_id, super::live_block_key(&address))))
                             .map(|index| std::slice::from_ref(&record.staged_blocks[*index]))
