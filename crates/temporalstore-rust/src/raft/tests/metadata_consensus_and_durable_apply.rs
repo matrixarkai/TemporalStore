@@ -4387,3 +4387,71 @@ fn a_bad_last_record_in_the_last_segment_is_truncated() {
         "the last good record must come back"
     );
 }
+
+#[test]
+fn metaserver_raft_keeps_reported_data_leadership_after_metadata_failover() {
+    use crate::meta::{AddTableRequest, DataRaftShardRole, GetTableTopologyRequest,
+        RegisterServerRequest, RegisterShardRequest, ServerHeartbeatRequest, ServerShardServingState};
+    let meta = MetaRaftCluster::new([10, 11, 12]);
+    assert!(meta.add_table(AddTableRequest {
+        namespace: "ns".into(),
+        table_name: "table".into(),
+        first_shard_id: 1,
+        shard_count: 1,
+        replica_count: 1,
+        partition_version: 0,
+        serving_options: Default::default(),
+    }).status.ok);
+    assert!(meta.register_server(RegisterServerRequest {
+        server_addr: "data:1000".into(),
+        grpc_addr: Some("data:2000".into()),
+        node_id: 1,
+        location: String::new(),
+        binary_version: String::new(),
+        numa_nodes: Vec::new(),
+        registered_at_ms: 0,
+    }).status.ok);
+    assert!(meta.register(RegisterShardRequest {
+        shard_id: 1,
+        server_addr: "data:1000".into(),
+        registered_at_ms: 0,
+    }).status.ok);
+    let heartbeat = ServerHeartbeatRequest {
+        server_addr: "data:1000".into(),
+        boot_time_ms: 1,
+        binary_version: String::new(),
+        shard_loads: Vec::new(),
+        shard_stat_loads: Vec::new(),
+        runtime_load: Default::default(),
+        shard_states: vec![ServerShardServingState {
+            shard_id: 1,
+            loaded: true,
+            load_version: 7,
+            table_name: "table".into(),
+            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true }),
+            ..Default::default()
+        }],
+    };
+    let topology = || meta.get_table_topology(GetTableTopologyRequest {
+        namespace: "ns".into(),
+        table_name: "table".into(),
+        client_location: String::new(),
+        old_topology_version: 0,
+    });
+    let prior = meta.commit_index(11).unwrap();
+    assert!(meta.server_heartbeat(heartbeat.clone()).status.ok);
+    assert_eq!(meta.commit_index(11).unwrap(), prior + 1);
+    let before = topology();
+    assert_eq!(
+        before.shards[0].raft_route.as_ref().unwrap().endpoint.as_ref().unwrap()
+            .grpc_addr.as_deref(),
+        Some("data:2000"),
+    );
+
+    assert!(meta.server_heartbeat(heartbeat).status.ok);
+    assert_eq!(meta.commit_index(11).unwrap(), prior + 1);
+    meta.set_alive(10, false).unwrap();
+    let after = topology();
+    assert_eq!(after.table, before.table);
+    assert_eq!(after.shards[0].raft_route, before.shards[0].raft_route);
+}

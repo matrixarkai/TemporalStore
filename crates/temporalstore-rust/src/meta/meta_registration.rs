@@ -233,7 +233,22 @@ impl SingleNodeMeta {
         }
     }
 
-    pub fn server_heartbeat(&self, mut request: ServerHeartbeatRequest) -> ServerHeartbeatResponse {
+    pub fn server_heartbeat(&self, request: ServerHeartbeatRequest) -> ServerHeartbeatResponse {
+        self.apply_server_heartbeat(request, true).expect("route changes allowed")
+    }
+
+    pub(crate) fn server_heartbeat_if_route_unchanged(
+        &self,
+        request: ServerHeartbeatRequest,
+    ) -> Result<ServerHeartbeatResponse, ServerHeartbeatRequest> {
+        self.apply_server_heartbeat(request, false)
+    }
+
+    fn apply_server_heartbeat(
+        &self,
+        mut request: ServerHeartbeatRequest,
+        allow_route_changes: bool,
+    ) -> Result<ServerHeartbeatResponse, ServerHeartbeatRequest> {
         // Folded before the lock is taken. These are summaries of the lists the
         // request carries, and they used to be computed inside the critical
         // section -- so every topology read waited behind a walk of one
@@ -266,22 +281,31 @@ impl SingleNodeMeta {
         self.counters.server_heartbeat_total.fetch_add(1, Ordering::Relaxed);
         let topology_version = state.topology_version;
         let Some(server) = state.servers.get_mut(&request.server_addr) else {
-            return ServerHeartbeatResponse {
+            return Ok(ServerHeartbeatResponse {
                 status: Status::error("not_found", "server not found"),
                 forbid_auto_register: false,
                 topology_version,
                 server_state: "unknown".to_string(),
                 cache_budgets: Vec::new(),
-            };
+            });
         };
         if server.state == MetaEntityState::Frozen {
-            return ServerHeartbeatResponse {
+            return Ok(ServerHeartbeatResponse {
                 status: Status::error("resource_frozen", "server frozen"),
                 forbid_auto_register: true,
                 topology_version,
                 server_state: MetaEntityState::Frozen.as_str().to_string(),
                 cache_budgets: Vec::new(),
-            };
+            });
+        }
+        if !allow_route_changes
+            && (!raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states))
+                || (request.boot_time_ms != 0
+                    && server.reported_boot_time_ms != 0
+                    && request.boot_time_ms != server.reported_boot_time_ms
+                    && !server.reboot_detected))
+        {
+            return Err(request);
         }
         server.last_heartbeat_ms = now_ms();
         // Reboot detection. The metaserver anchors on the first non-zero boot
@@ -384,7 +408,7 @@ impl SingleNodeMeta {
         if let Some((previous, current)) = changed_raft_reports {
             update_data_raft_reporters(&mut state, &request.server_addr, &previous, &current);
         }
-        ServerHeartbeatResponse {
+        Ok(ServerHeartbeatResponse {
             status: Status::ok(),
             forbid_auto_register: false,
             topology_version: state.topology_version,
@@ -393,6 +417,25 @@ impl SingleNodeMeta {
                 &state,
                 &request.server_addr,
             ),
+        })
+    }
+
+    pub(crate) fn server_route_heartbeat_response(&self, addr: &str, status: Status) -> ServerHeartbeatResponse {
+        let state = self.inner.read().expect("meta lock poisoned");
+        let server_state = state.servers.get(addr)
+            .map_or("unknown", |server| server.state.as_str())
+            .to_string();
+        let cache_budgets = if status.ok {
+            super::partitioning::cache_budgets_for_server(&state, addr)
+        } else {
+            Vec::new()
+        };
+        ServerHeartbeatResponse {
+            forbid_auto_register: !status.ok && status.code != "not_found",
+            status,
+            topology_version: state.topology_version,
+            server_state,
+            cache_budgets,
         }
     }
 

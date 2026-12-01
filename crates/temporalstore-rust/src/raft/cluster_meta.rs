@@ -108,7 +108,14 @@ impl MetaRaftCluster {
                 server_state: String::new(),
                 cache_budgets: Vec::new(),
             },
-            |meta| meta.server_heartbeat(request),
+            |meta| match meta.server_heartbeat_if_route_unchanged(request) {
+                Ok(reply) => reply,
+                Err(request) => {
+                    let addr = request.server_addr.clone();
+                    let status = self.mutation_status(MetaMutation::UpdateServerRoute(request));
+                    meta.server_route_heartbeat_response(&addr, status)
+                }
+            },
         )
     }
 
