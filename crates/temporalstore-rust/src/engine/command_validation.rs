@@ -688,7 +688,7 @@ pub(super) fn scan_limit_error(command: &Command) -> Option<Status> {
 }
 
 pub(super) fn validate_command_preconditions(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,

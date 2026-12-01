@@ -661,7 +661,7 @@ impl CompactionRewriteStats {
 /// Compaction fills nothing: a block enters the cache when a read misses and reads it, and only
 /// then. So the only entry this can find is one a read put there.
 pub(super) fn block_memory_resident(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     shard_id: ShardId,
     address: &ElementEntry,
     routing_bucket: Option<u32>,
@@ -1132,7 +1132,7 @@ fn cold_through_round_load(address: &ElementEntry, element: Option<&str>, cold: 
 /// `read_block_bytes`, with the test seam in front of it. Compiles to a direct call outside
 /// tests: the hook exists only under `cfg(test)`, so no production round pays for it.
 fn read_block_bytes_for_compaction(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -1388,7 +1388,7 @@ mod deferred_container_key_tests {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compact_container_blocks_batched<'a>(
     block_store: &BlockStore,
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
     object_key: &str,
@@ -1546,7 +1546,7 @@ pub(crate) fn take_round_writes_for_test() -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_container_blocks_batched<'a>(
     block_store: &BlockStore,
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
     // THE OBJECT THESE BLOCKS BELONG TO, and one value for the whole call rather than one per
@@ -1688,7 +1688,7 @@ pub(super) fn stage_container_blocks_batched<'a>(
 /// frame existed -- `select_container_element` answers `NotFramed` for the second and the funnel
 /// hands back the whole block, which for an unframed block IS the element.
 fn read_block_bytes_for_container_element(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -1840,7 +1840,7 @@ pub fn reset_container_batch_counts() {
 /// forcing every arm to allocate, or forcing that arm to collect the whole walk into a `Vec` first.
 pub(super) fn compact_block_addresses<'a>(
     block_store: &BlockStore,
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
     addresses: impl IntoIterator<Item = (u32, std::borrow::Cow<'a, str>, &'a mut ElementEntry)>,
@@ -1855,7 +1855,7 @@ pub(super) fn compact_block_addresses<'a>(
 /// in `round`, which the caller writes once for the whole round.
 pub(super) fn stage_block_addresses<'a>(
     block_store: &BlockStore,
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
     addresses: impl IntoIterator<Item = (u32, std::borrow::Cow<'a, str>, &'a mut ElementEntry)>,
@@ -1907,7 +1907,7 @@ pub(super) fn stage_block_addresses<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compact_feature_block_addresses(
     block_store: &BlockStore,
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     shard_id: ShardId,
     model_id: &str,
     // The object these series blocks belong to. One series is one object, so this is one value for

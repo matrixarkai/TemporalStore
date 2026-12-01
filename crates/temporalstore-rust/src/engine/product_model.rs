@@ -17,7 +17,7 @@ use crate::types::{
     FeatureFilter, FeatureFilterOp, ControlStateFamily,
     ControlStateSelectionType, SequenceFeatureRow, ShardId,
 };
-use crate::engine::ResidentStore;
+use matrixcache::MultiLayerCache;
 
 use super::packed_blocks::{decode_feature_block_strict, feature_point_in_place, PointRead};
 use super::state::PackedFeatureBlockDecode;
@@ -27,7 +27,7 @@ use super::{
     read_block_shared_keyed, BlockKeys, ShardState,
 };
 pub(super) fn read_sequence_row(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -83,7 +83,7 @@ impl SequenceBlockReader {
 /// instant answers nothing and counts nothing -- the two cases `PointRead` keeps apart.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_sequence_row_in_place(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -143,7 +143,7 @@ pub(super) fn filter_op_holds<T: PartialOrd>(op: &FeatureFilterOp, lhs: T, rhs: 
 }
 
 pub(super) fn sequence_rows_in_range(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,

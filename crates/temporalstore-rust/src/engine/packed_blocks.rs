@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::block_store::{ElementEntry, BlockStoreError, BlockStore};
 use crate::types::{FeaturePoint, ShardId};
-use crate::engine::ResidentStore;
+use matrixcache::MultiLayerCache;
 
 use super::constants::{FEATURE_BLOCK_BINARY_MAGIC, FEATURE_BLOCK_MAGIC};
 use super::state::PackedFeatureBlockDecode;
@@ -384,7 +384,7 @@ pub(super) fn addresses_no_point_names(
 }
 
 pub(super) fn append_timestamped_kv_blocks(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     kind: &str,
@@ -416,7 +416,7 @@ pub(super) fn append_timestamped_kv_blocks(
 /// the write created. Without it a record states where a block landed and not what it became.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_timestamped_kv_blocks_keyed(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     kind: &str,
@@ -445,7 +445,7 @@ pub(super) fn append_timestamped_kv_blocks_keyed(
 
 #[allow(clippy::too_many_arguments)]
 fn append_timestamped_kv_blocks_inner(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     kind: &str,
@@ -657,7 +657,7 @@ fn split_at_checked(bytes: &[u8], at: usize) -> Option<(&[u8], &[u8])> {
 }
 
 pub(super) fn read_feature_point(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -738,7 +738,7 @@ impl CachedFeatureBlock {
 }
 
 pub(super) fn read_feature_point_cached(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -870,7 +870,7 @@ pub(super) fn feature_point_in_place<R>(
 /// Same answer as [`read_feature_point`], see [`with_feature_point_value`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_feature_value_with<R>(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     timestamp_ms: u64,
@@ -1006,7 +1006,7 @@ impl FeatureRangeReader {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn with_point<R>(
         &mut self,
-        cache: &ResidentStore,
+        cache: &MultiLayerCache,
         block_store: &BlockStore,
         shard_id: ShardId,
         timestamp_ms: u64,

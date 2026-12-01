@@ -55,7 +55,7 @@ fn refuse(key: &str, message: impl std::fmt::Display) -> Status {
 /// in the cached block, so the block's other points are not decoded into vectors of their own and
 /// the block is not held in a table for a second read.
 fn stored_value(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     series: &impl TimestampedSeries,
@@ -110,7 +110,7 @@ struct NewestStored {
 /// exist (or whose deadline has passed).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_cell_merge(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     series: Option<&impl TimestampedSeries>,

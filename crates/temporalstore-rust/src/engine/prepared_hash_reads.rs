@@ -50,7 +50,7 @@ pub(in crate::engine) struct PreparedHashRead(ReadSource);
 impl PreparedHashRead {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine) fn prepare(
-        cache: &ResidentStore,
+        cache: &MultiLayerCache,
         shard_id: ShardId,
         shard: &ShardState,
         key: &str,
@@ -184,7 +184,7 @@ impl PreparedHashRead {
 
     pub(in crate::engine) fn load(
         self,
-        cache: &ResidentStore,
+        cache: &MultiLayerCache,
         blocks: &BlockStore,
         shard: ShardId,
         bucket: u32,

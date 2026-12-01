@@ -22,7 +22,7 @@ fn assert_pressure(runtime: &DataNodeRuntime, engine: &TemporalEngine) {
 }
 
 #[test]
-fn scalar_pressure_matches_full_stats_with_resident_puts_and_releases() {
+fn scalar_pressure_matches_full_stats_with_real_pins_and_writeback_mutations() {
     let root = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         1 << 20, root.path().join("cache"), root.path().join("blocks"),
@@ -37,12 +37,18 @@ fn scalar_pressure_matches_full_stats_with_resident_puts_and_releases() {
     let cache = engine.cache().for_shard(1);
     let key = matrixcache::CacheKey::string(1, "resident");
     cache.put(key.clone(), vec![7; 64]).unwrap();
+    let pin = cache.acquire(&key).unwrap().unwrap();
+    assert!(cache.stats().pinned_entries > 0);
     assert_pressure(&runtime, &engine);
-    let second = matrixcache::CacheKey::string(1, "second");
-    cache.put(second.clone(), vec![3; 20]).unwrap();
+    let queued = matrixcache::CacheKey::string(1, "queued");
+    cache.enqueue_async_writeback(queued.clone(), vec![3; 20]).unwrap();
     assert_pressure(&runtime, &engine);
-    cache.put(second, vec![4; 37]).unwrap();
+    cache.enqueue_async_writeback(queued, vec![4; 37]).unwrap();
+    let pending = cache.stats();
+    assert_eq!(pending.async_writeback_queue_depth, 1);
+    assert_eq!(pending.async_writeback_queue_bytes, 37);
     assert_pressure(&runtime, &engine);
-    cache.invalidate(&key).unwrap();
+    drop(pin);
+    cache.remove(&key).unwrap();
     assert_pressure(&runtime, &engine);
 }
