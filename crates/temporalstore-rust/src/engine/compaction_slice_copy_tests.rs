@@ -757,3 +757,72 @@ fn a_pass_the_tally_can_gate_does_not_roll_under_the_guard() {
     let counted = super::compaction_slices::ROLLS_UNDER_GUARD_ON_THIS_THREAD.with(|count| count.get()) - before;
     assert_eq!(counted, 0, "a pass whose tally answered before the guard still rolled under it");
 }
+
+/// A CLIENT WRITE SHARES THE SLAB A PASS FILLS. The pass appends what it moves to the writer's slab,
+/// so a write made while a slice copies lands on the same slab as the pass's output. Neither may be
+/// taken for the other: after the pass finishes, block reclaim deletes the drained slabs, and a
+/// restart reopens the shard, the new key, the overwritten keys and every untouched key all read back.
+#[test]
+fn a_client_write_into_the_slab_a_pass_fills_survives_the_pass_reclaim_and_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (mut expected, drain) = seed(&engine);
+    let writer_slab = engine.block_store.writer_slab_for_shard(1).unwrap().expect("the writer has a slab");
+    assert!(!drain.contains(&writer_slab), "CONTROL: the writer's slab must not be a drain slab");
+    let late: Vec<(String, Vec<u8>)> = std::iter::once(("late-key".to_string(), vec![7u8; 96]))
+        .chain((0..KEYS).step_by(7).map(|i| (format!("key-{i}"), value_of(i, 5))))
+        .collect();
+    let mut finished_in_time = false;
+    let (result, _) = pass_with_a_parked_slice(&engine, drain.clone(), true, || {
+        finished_in_time = timed_writes(&engine, late.clone());
+    });
+    assert!(finished_in_time, "a client write waited for a slice that was copying its blocks");
+    result.expect("the pass failed");
+    expected.extend(late);
+    // CONTROL: the client write really went to the slab the pass was filling.
+    let late_slab = engine.shards.with_state(1, |owner_state| {
+        owner_state
+            .and_then(|shard| shard.string_address("late-key"))
+            .expect("the late key has an address")
+            .block_slab_id()
+    });
+    assert_eq!(late_slab, writer_slab, "CONTROL: the client write did not land on the pass's slab");
+    assert_eq!(
+        engine.block_store.writer_slab_for_shard(1).unwrap(),
+        Some(writer_slab),
+        "the pass changed the writer's slab"
+    );
+    assert!(wrong_keys(&engine, &expected).is_empty(), "a key is wrong after the pass");
+    assert_tally_agrees(&engine, "after the pass");
+
+    // Block reclaim, the path that deletes slabs in service, removes the drained slabs and only them.
+    let mut gone = false;
+    for _ in 0..8 {
+        let cycle = engine.run_storage_manager_cycle(crate::engine::reports::StorageManagerCycleRequest {
+            shard_id: 1, enable_prepare: false, enable_wal_reclaim: false,
+            enable_evict: false, enable_expire: false, enable_block_reclaim: true,
+            enable_block_compaction: false, enable_index_gc: false,
+            min_undumped_wal_records: u64::MAX, min_undumped_wal_bytes: u64::MAX,
+            max_dump_buckets_per_round: 0,
+            ..crate::engine::reports::StorageManagerCycleRequest::default()
+        });
+        assert!(cycle.errors.is_empty(), "block reclaim failed: {:?}", cycle.errors);
+        let present = engine.block_store.slab_ids().unwrap();
+        assert!(present.contains(&writer_slab), "block reclaim deleted the slab the pass filled");
+        if drain.iter().all(|slab| !present.contains(slab)) {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "block reclaim left a drained slab behind");
+    assert!(wrong_keys(&engine, &expected).is_empty(), "a key is wrong after block reclaim");
+
+    drop(engine);
+    let restarted = open(dir.path());
+    assert_eq!(
+        wrong_keys(&restarted, &expected),
+        Vec::<String>::new(),
+        "a key is wrong after a restart"
+    );
+    assert_tally_agrees(&restarted, "after a restart");
+}
