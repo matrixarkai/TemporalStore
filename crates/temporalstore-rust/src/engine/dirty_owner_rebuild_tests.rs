@@ -37,11 +37,13 @@ fn prime_reclaim_anchor(engine: &TemporalEngine) {
     // fresh shard has no durable recovery anchor. Publish only this predecessor;
     // the writes under test must remain dirty and outside its generation.
     string(engine, LIVE, b"durable predecessor of the tested writes");
-    let manifest = engine.create_bucket_dump_manifest(SHARD, vec![bucket(engine, LIVE)])
-        .expect("real durable predecessor manifest");
-    engine.validate_bucket_dump_manifest(&manifest).expect("valid predecessor");
+    let manifest = engine
+        .create_bucket_dump_manifest_and_clear(SHARD, vec![bucket(engine, LIVE)], true)
+        .expect("durable predecessor dump");
     assert!(manifest.wal_sequence > 0 && manifest.index_log_sequence > 0);
-    engine.clear_dumped_bucket_dirty_state(SHARD, &manifest);
+    // Fold the predecessor into the base so an outstanding dump record does
+    // not impose an earlier index retention floor than the claims under test.
+    engine.flush_shard_index(SHARD);
     let published = state(engine);
     assert!(published.logical.is_empty() && published.flags.is_empty());
     assert!(published.claims.is_empty(), "only the predecessor's debt was retired");
@@ -151,6 +153,10 @@ fn compact(engine: &TemporalEngine, expected_path: u8) {
     });
     LAST_ROUND_INDEX_UPDATE.with(|cell| cell.set(0));
     compaction_view_rebuild_tests::reset();
+    if engine.block_store.writer_slab_for_shard(SHARD).unwrap().is_some() {
+        // Direct compaction leaves the active writer's slab alone.
+        engine.block_store.roll_slab_for_shard(SHARD).unwrap();
+    }
     let report = engine.compact_shard_blocks(SHARD).expect("real compaction");
     assert!(report.rewritten_block_refs > 0, "the round must move actual blocks");
     assert!(report.relocated_bytes > 0);
