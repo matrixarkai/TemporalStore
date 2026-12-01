@@ -641,7 +641,12 @@ impl TemporalEngine {
     }
 
     /// Fold every bucket dump record whose dumped WAL sequence is above the base's anchor, oldest
-    /// first, and return the highest dumped WAL sequence folded per routing bucket.
+    /// first, and return, per KEY a record names, the highest dumped WAL sequence folded for it.
+    ///
+    /// A record reflects only the keys it names: a bucket stamped dumped through a sequence says
+    /// nothing about a key in it that was clean when the dump ran, such as a string still held in
+    /// the log. The replay therefore passes over a log record only for a key a folded record
+    /// named, never for a whole bucket.
     ///
     /// Each record is an authoritative replace of the keys it names: their blocks and per-key
     /// state as the dump captured them, a key with no blocks left being removed. A record at or
@@ -651,9 +656,9 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
-    ) -> Result<std::collections::BTreeMap<u32, u64>, Status> {
+    ) -> Result<FoldedBucketDumps, Status> {
         let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
-        let mut dumped = std::collections::BTreeMap::<u32, u64>::new();
+        let mut dumped = FoldedBucketDumps::default();
         let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
         let mut above_base: Vec<(u64, u64)> = Vec::new();
         #[cfg(test)]
@@ -709,8 +714,7 @@ impl TemporalEngine {
                     carried_container_elements.push(blob.clone());
                 }
             }
-            let folded = dumped.entry(record.routing_bucket).or_insert(0);
-            *folded = (*folded).max(record.dumped_wal_sequence);
+            dumped.note(&covered, record.routing_bucket, record.dumped_wal_sequence);
         });
         if let Err(err) = read {
             return Err(Status::error(
@@ -720,7 +724,7 @@ impl TemporalEngine {
         }
         // What the collector must keep from here: every record this fold needed.
         self.index_log_store.note_bucket_dumps_above_base(shard_id, above_base);
-        if dumped.is_empty() {
+        if dumped.by_key.is_empty() {
             return Ok(dumped);
         }
         // The same finish the delta fold runs, once over the whole fold: the carried elements
@@ -2329,12 +2333,62 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
     }
 }
 
+/// What the load folded from bucket dump records: for each key a folded record NAMED, the highest
+/// dumped WAL sequence of a record that named it. A log record for such a key at or below that
+/// sequence is already reflected in the index and the replay passes over it. A key no record named
+/// is replayed whatever its bucket was stamped with, because a bucket stamp covers only the keys
+/// its dump captured.
+#[derive(Default)]
+pub(super) struct FoldedBucketDumps {
+    by_key: std::collections::HashMap<String, u64>,
+    /// Plant only: the highest dumped sequence per routing bucket, which the replay once treated as
+    /// covering every key in the bucket.
+    #[cfg(test)]
+    by_bucket: std::collections::BTreeMap<u32, u64>,
+}
+
+impl FoldedBucketDumps {
+    fn note(&mut self, named: &std::collections::BTreeSet<String>, routing_bucket: u32, dumped_wal_sequence: u64) {
+        for key in named {
+            let folded = self.by_key.entry(key.clone()).or_insert(0);
+            *folded = (*folded).max(dumped_wal_sequence);
+        }
+        #[cfg(test)]
+        {
+            let folded = self.by_bucket.entry(routing_bucket).or_insert(0);
+            *folded = (*folded).max(dumped_wal_sequence);
+        }
+        #[cfg(not(test))]
+        let _ = routing_bucket;
+    }
+
+    /// The dumped WAL sequence through which a folded record reflects this key, if one names it.
+    pub(super) fn reflected_through(&self, key: &str, bucket_of: &impl Fn(&str) -> u32) -> Option<u64> {
+        #[cfg(test)]
+        if WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT.with(std::cell::Cell::get) {
+            return self.by_bucket.get(&bucket_of(key)).copied();
+        }
+        #[cfg(not(test))]
+        let _ = bucket_of;
+        self.by_key.get(key).copied()
+    }
+}
+
 thread_local! {
-    /// What the load just folded from bucket dump records, per routing bucket, handed to the WAL
-    /// replay that follows it on the same thread. Taken (and so cleared) by the replay; keyed by
-    /// shard so a replay never reads another shard's map.
-    static BUCKET_DUMPED_AT_LOAD: std::cell::RefCell<Option<(ShardId, std::collections::BTreeMap<u32, u64>)>> =
+    /// What the load just folded from bucket dump records, handed to the WAL replay that follows it
+    /// on the same thread. Taken (and so cleared) by the replay; keyed by shard so a replay never
+    /// reads another shard's map.
+    static BUCKET_DUMPED_AT_LOAD: std::cell::RefCell<Option<(ShardId, FoldedBucketDumps)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the replay passes over a log record for ANY key in a bucket a folded record stamped
+    /// at or past it, named or not, as it once did. The reopen tests in
+    /// `a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element` require every key
+    /// back with it off and the strings and hash fields lost with it on.
+    pub(crate) static WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2358,21 +2412,21 @@ thread_local! {
     pub(crate) static BUCKET_REPLAY_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn stash_bucket_dumped_at_load(shard_id: ShardId, dumped: std::collections::BTreeMap<u32, u64>) {
+fn stash_bucket_dumped_at_load(shard_id: ShardId, dumped: FoldedBucketDumps) {
     BUCKET_DUMPED_AT_LOAD.with(|cell| *cell.borrow_mut() = Some((shard_id, dumped)));
 }
 
-/// The per-bucket map the load stashed for this shard, or an empty one.
-pub(super) fn take_bucket_dumped_at_load(shard_id: ShardId) -> std::collections::BTreeMap<u32, u64> {
+/// What the load folded for this shard, or nothing.
+pub(super) fn take_bucket_dumped_at_load(shard_id: ShardId) -> FoldedBucketDumps {
     let taken = BUCKET_DUMPED_AT_LOAD.with(|cell| cell.borrow_mut().take());
     #[cfg(test)]
     BUCKET_REPLAY_SKIPPED.with(|skipped| skipped.set(0));
     #[cfg(test)]
     if NO_BUCKET_REPLAY_SKIP.with(std::cell::Cell::get) {
-        return std::collections::BTreeMap::new();
+        return FoldedBucketDumps::default();
     }
     match taken {
         Some((stashed_for, dumped)) if stashed_for == shard_id => dumped,
-        _ => std::collections::BTreeMap::new(),
+        _ => FoldedBucketDumps::default(),
     }
 }

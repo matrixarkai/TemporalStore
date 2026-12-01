@@ -3692,9 +3692,10 @@ impl TemporalEngine {
 
         let _guard = WalReplayGuard::enter();
         let replay_range = self.shard_routing_range(shard_id);
-        // What the load folded from bucket dump records: an outcome for a key whose bucket a folded
-        // record reflects at or past this record's sequence is already in the index, and is passed
-        // over. Registration, the config cursor and the continuity check still see every record.
+        // What the load folded from bucket dump records: an outcome for a key a folded record NAMED,
+        // at or below that record's dumped sequence, is already in the index and is passed over. A
+        // key no record named is replayed, whatever its bucket was stamped with. Registration, the
+        // config cursor and the continuity check still see every record.
         let bucket_dumped = super::persistence::take_bucket_dumped_at_load(shard_id);
         let bucket_of = self.routing_bucket_resolver(shard_id);
         let mut expected = watermark.saturating_add(1);
@@ -3905,8 +3906,8 @@ impl TemporalEngine {
                     let bindings = super::block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
                     for item in &record.outcomes {
                         if bucket_dumped
-                            .get(&bucket_of(item.object_key.as_str()))
-                            .is_some_and(|folded| *folded >= record.sequence)
+                            .reflected_through(item.object_key.as_str(), &bucket_of)
+                            .is_some_and(|folded| folded >= record.sequence)
                         {
                             #[cfg(test)]
                             super::persistence::BUCKET_REPLAY_SKIPPED
