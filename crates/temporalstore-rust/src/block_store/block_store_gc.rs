@@ -181,6 +181,15 @@ impl BlockStore {
             .collect()
     }
 
+    pub(crate) fn has_quarantined_slab_for_owner(&self, shard_id: u64) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let has_quarantined_slab = inner.slabs.values().any(|slab| {
+            slab.state == BlockStoreSlabState::DelayedDestroy
+                && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
+        });
+        has_quarantined_slab
+    }
+
     /// How much of each slab is still live, for EVERY slab -- not just the collectable ones.
     ///
     /// This is the answer to "does `utility_basis_points` stop being uniformly zero", and it has
