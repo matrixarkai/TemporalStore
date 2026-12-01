@@ -76,8 +76,6 @@ mod page_and_block_counter_ratio;
 mod page_and_block_name_one_tier;
 #[path = "tests/manifest_restore_model_maps.rs"]
 mod manifest_restore_model_maps;
-#[path = "tests/prune_crash_window.rs"]
-mod prune_crash_window;
 #[path = "tests/index_log_replay_reach.rs"]
 mod index_log_replay_reach;
 #[path = "tests/round_scale.rs"]

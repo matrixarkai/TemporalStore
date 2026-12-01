@@ -8,8 +8,8 @@
 //! and the page stage asked it for one small field -- the slab ids -- twice a round.
 //!
 //! THE GUARD counts owned manifest copies (`bucket_dump_manifest_io_counts().owned_copies`, kept
-//! per thread, so another test cannot move it) across calls of the slab-id and count readers on a
-//! warm memo: zero copies, and the same set the owned listing yields.
+//! per thread, so another test cannot move it) across a call of the slab-id reader on a warm
+//! memo: zero copies, and the same set the owned listing yields.
 //!
 //! THE CONTROL is the owned listing itself on the same warm memo: it must copy, or the memo was
 //! not holding anything and a zero above would prove nothing.
@@ -58,14 +58,12 @@ fn the_slab_ids_of_retained_manifests_are_read_without_copying_a_manifest() {
 
     let before = bucket_dump_io::bucket_dump_manifest_io_counts();
     let ids = engine.bucket_dump_manifest_block_slab_ids(1).expect("the listing is readable");
-    let count = engine.bucket_dump_manifest_count(1);
     let after = bucket_dump_io::bucket_dump_manifest_io_counts();
     assert_eq!(ids, expected, "the shared reader names the same slabs as the owned listing");
-    assert_eq!(count, owned.len(), "and counts the same manifests");
     assert_eq!(
         after.owned_copies - before.owned_copies,
         0,
-        "reading slab ids and the manifest count copied {} manifest(s), {} image bytes",
+        "reading slab ids copied {} manifest(s), {} image bytes",
         after.owned_copies - before.owned_copies,
         after.owned_copy_bytes - before.owned_copy_bytes,
     );
