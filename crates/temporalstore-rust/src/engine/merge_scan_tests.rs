@@ -49,7 +49,6 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
                 shard_id: 1,
                 config: Config { version: 2, async_storage: false, ..Config::default() },
             })
-            .status
             .ok
     );
     engine
