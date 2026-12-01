@@ -3445,10 +3445,11 @@ fn record_pressure_phases(
         } else {
             Default::default()
         };
-        let durability_barriers: std::collections::BTreeMap<String, u64> =
+        // The site names are `&'static str`, so the report borrows them: a tick copies no string.
+        let durability_barriers: std::collections::BTreeMap<std::borrow::Cow<'static, str>, u64> =
             crate::durability_metrics::snapshot()
                 .into_iter()
-                .map(|(site, count)| (site.to_string(), count))
+                .map(|(site, count)| (std::borrow::Cow::Borrowed(site), count))
                 .collect();
         let wal_store = engine.write_ahead_log_store();
         let undumped = self.undumped_wal_from_counters(shard_id).unwrap_or((0, 0));
