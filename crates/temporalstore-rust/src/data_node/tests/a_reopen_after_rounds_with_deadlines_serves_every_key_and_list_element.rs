@@ -457,6 +457,22 @@ fn a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element(
     drive(Route::OnDemandCycle);
 }
 
+/// PLANT for the cycle test above: the replay passes over a log record for every key in a bucket
+/// a folded dump record stamped, named or not. The strings no dump named, which the cycle leaves in
+/// the log, are then never rebuilt, so the same drive must report them missing. It also proves the
+/// drive reaches that case at all: a run that passed with the plant on would be a vacuous guard.
+#[test]
+fn a_reopen_planted_to_skip_whole_buckets_loses_strings_no_dump_named() {
+    crate::engine::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT.with(|cell| cell.set(true));
+    let result = drive_with(Route::OnDemandCycle, ALL);
+    crate::engine::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT.with(|cell| cell.set(false));
+    let failure = result.expect_err("the whole-bucket skip must lose strings no dump named");
+    assert!(
+        failure.contains("strings did not come back"),
+        "the plant lost something other than the strings: {failure}"
+    );
+}
+
 /// Which kind of write a failing run needs: the same drive with one kind removed at a time.
 ///
 ///   cargo test --release -p temporalstore-rust --lib which_writes_a_failing_reopen_needs -- --ignored --nocapture
