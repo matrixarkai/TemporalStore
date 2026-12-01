@@ -165,7 +165,7 @@ pub(crate) fn read_block_store_file<'a>(
     path: &Path,
     tally: &'a mut BlockStoreReadTally,
 ) -> io::Result<CountedSlabRead<'a>> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::served_storage::read(path)?;
     Ok(CountedSlabRead::of(bytes, tally))
 }
 
@@ -230,35 +230,6 @@ impl<'a> CountedSlabRead<'a> {
     }
 }
 
-/// A positioned read: it names its own offset instead of moving the descriptor's, so it needs
-/// nothing from a shared cursor and two of them on one file cannot disturb each other.
-#[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt as _;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(not(unix))]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = file.try_clone()?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buf)
-}
-
-#[cfg(unix)]
-fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::os::unix::fs::FileExt as _;
-    file.read_at(buf, offset)
-}
-
-#[cfg(not(unix))]
-fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = file.try_clone()?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.read(buf)
-}
 
 /// One slab's worth of storage, addressed by the id the block store already uses.
 ///
@@ -385,12 +356,9 @@ impl<'a> LocalSlabBackend<'a> {
 impl SlabBackend for LocalSlabBackend<'_> {
     fn append(&self, slab_id: u64, bytes: &[u8]) -> io::Result<u64> {
         use std::io::Write as _;
-        std::fs::create_dir_all(self.root)?;
+        crate::served_storage::create_dir_all(self.root)?;
         let path = self.path(slab_id);
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        let mut file = crate::served_storage::open_append(&path)?;
         // The offset is read from the file rather than tracked by the caller, so a slab that
         // grew underneath us is not silently written over.
         let offset = file.metadata()?.len();
@@ -406,9 +374,9 @@ impl SlabBackend for LocalSlabBackend<'_> {
         length: u64,
         tally: &'a mut BlockStoreReadTally,
     ) -> io::Result<CountedSlabRead<'a>> {
-        let file = std::fs::File::open(self.path(slab_id))?;
+        let file = crate::served_storage::open_read(self.path(slab_id))?;
         let mut bytes = vec![0_u8; length as usize];
-        read_exact_at(&file, &mut bytes, offset)?;
+        file.read_exact_at(&mut bytes, offset)?;
         Ok(CountedSlabRead::of(bytes, tally))
     }
 
@@ -419,9 +387,9 @@ impl SlabBackend for LocalSlabBackend<'_> {
         length: u64,
         tally: &'a mut BlockStoreReadTally,
     ) -> io::Result<CountedSlabRead<'a>> {
-        let file = std::fs::File::open(self.path(slab_id))?;
+        let file = crate::served_storage::open_read(self.path(slab_id))?;
         let mut bytes = vec![0_u8; length as usize];
-        let read = read_at(&file, &mut bytes, offset)?;
+        let read = file.read_at(&mut bytes, offset)?;
         bytes.truncate(read);
         Ok(CountedSlabRead::of(bytes, tally))
     }
@@ -435,18 +403,16 @@ impl SlabBackend for LocalSlabBackend<'_> {
     }
 
     fn len(&self, slab_id: u64) -> io::Result<u64> {
-        Ok(std::fs::metadata(self.path(slab_id))?.len())
+        Ok(crate::served_storage::metadata(self.path(slab_id))?.len())
     }
 
     fn truncate(&self, slab_id: u64, length: u64) -> io::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(self.path(slab_id))?;
+        let file = crate::served_storage::open_write(self.path(slab_id))?;
         file.set_len(length)
     }
 
     fn remove(&self, slab_id: u64) -> io::Result<()> {
-        std::fs::remove_file(self.path(slab_id))
+        crate::served_storage::remove(self.path(slab_id))
     }
 
     fn slab_ids(&self) -> io::Result<Vec<u64>> {
@@ -454,14 +420,12 @@ impl SlabBackend for LocalSlabBackend<'_> {
     }
 
     fn sync(&self, slab_id: u64) -> io::Result<()> {
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(self.path(slab_id))?;
+        let file = crate::served_storage::open_append_existing(self.path(slab_id))?;
         file.sync_all()
     }
 
     fn exists(&self, slab_id: u64) -> bool {
-        self.path(slab_id).exists()
+        crate::served_storage::exists(self.path(slab_id))
     }
 }
 
@@ -577,3 +541,7 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }
+
+#[cfg(test)]
+#[path = "slab_files_on_matrixobject_tests.rs"]
+mod on_matrixobject_tests;
