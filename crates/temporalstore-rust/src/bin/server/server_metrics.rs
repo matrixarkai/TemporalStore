@@ -168,12 +168,14 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
     out.push_str("temporalstore_data_node_runtime_running_shards ");
     out.push_str(&stats.running_shard_count.to_string());
     out.push('\n');
-    out.push_str("# HELP temporalstore_data_node_dirty_objects Dirty object count.\n");
+    // The name is kept for dashboards; the figure is dirty routing BUCKETS summed over loaded
+    // shards, read from the engine (the data node keeps no per-key dirty set).
+    out.push_str("# HELP temporalstore_data_node_dirty_objects Dirty routing bucket count across loaded shards.\n");
     out.push_str("# TYPE temporalstore_data_node_dirty_objects gauge\n");
     out.push_str("temporalstore_data_node_dirty_objects ");
     out.push_str(&stats.dirty_object_count.to_string());
     out.push('\n');
-    out.push_str("# HELP temporalstore_data_node_dirty_shards Dirty shard count.\n");
+    out.push_str("# HELP temporalstore_data_node_dirty_shards Loaded shards holding a dirty routing bucket.\n");
     out.push_str("# TYPE temporalstore_data_node_dirty_shards gauge\n");
     out.push_str("temporalstore_data_node_dirty_shards ");
     out.push_str(&stats.dirty_shard_count.to_string());

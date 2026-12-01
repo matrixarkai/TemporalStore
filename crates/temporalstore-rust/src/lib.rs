@@ -170,7 +170,7 @@ pub use control::{
 pub use data_node::{
     CompactionRequest, CompactionResponse, DataNodeLifecycleReport, DataNodePreflightReport,
     DataNodeRuntime, DataNodeRuntimeOptions, DataNodeRuntimeStats, DataNodeShardLifecycleState,
-    DataNodeTaskKind, DataNodeTaskOutput, DataNodeTaskStatus, DirtyObjectInfo, DumpShardRequest,
+    DataNodeTaskKind, DataNodeTaskOutput, DataNodeTaskStatus, DirtyShardInfo, DumpShardRequest,
     DumpShardResponse, GcRequest, GcResponse, RequestController, SharedWalSink, ShardWorkerInfo,
     StorageLifecycleResponse, StorageLifecycleScheduler,
 };

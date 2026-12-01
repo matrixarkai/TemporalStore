@@ -39,7 +39,6 @@ pub(super) fn task_timeout_output(kind: DataNodeTaskKind) -> DataNodeTaskOutput 
             status,
             shard_id: 0,
             index_bytes: 0,
-            dirty_objects_flushed: 0,
             bucket_dump_manifest: None,
         }),
         DataNodeTaskKind::Compact => DataNodeTaskOutput::Compact(CompactionResponse {
@@ -111,7 +110,6 @@ pub(super) fn task_canceled_output(task: &QueuedTask, message: &str) -> DataNode
             status,
             shard_id,
             index_bytes: 0,
-            dirty_objects_flushed: 0,
             bucket_dump_manifest: None,
         }),
         DataNodeTaskKind::Compact => DataNodeTaskOutput::Compact(CompactionResponse {

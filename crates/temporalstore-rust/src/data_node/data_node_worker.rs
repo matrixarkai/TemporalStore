@@ -152,15 +152,7 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                     response: CommandResponse::Empty,
                 });
             }
-            let response = inner.engine.execute(request.clone());
-            if response.status.ok && is_write_command(&request.command) {
-                mark_dirty(
-                    &inner.dirty,
-                    request.shard_id,
-                    command_key(&request.command).as_deref(),
-                );
-            }
-            DataNodeTaskOutput::Execute(response)
+            DataNodeTaskOutput::Execute(inner.engine.execute(request.clone()))
         }
         TaskRequest::CheckedExecute(request) => {
             let _generation = inner.shard_generation_lock(request.shard_id)
@@ -179,15 +171,7 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                     },
                 });
             }
-            let response = inner.engine.execute_checked(request.clone());
-            if response.status.ok && is_write_command(&request.command) {
-                mark_dirty(
-                    &inner.dirty,
-                    request.shard_id,
-                    command_key(&request.command).as_deref(),
-                );
-            }
-            DataNodeTaskOutput::CheckedExecute(response)
+            DataNodeTaskOutput::CheckedExecute(inner.engine.execute_checked(request.clone()))
         }
         TaskRequest::Dump(request) => {
             if cancellation.is_requested() {
@@ -224,13 +208,8 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
             };
             let bucket_dump_manifest = inner
                 .engine
-                .create_bucket_dump_manifest(request.shard_id, selected_buckets.clone())
+                .create_bucket_dump_manifest(request.shard_id, selected_buckets)
                 .ok();
-            // Only clear the worker's scheduling dirty set when the dump actually succeeded.
-            // A failed dump (durability barrier / capture error) returns None and leaves the
-            // engine dirty + the reclaim frontier unadvanced (apply_storage_lifecycle skips its
-            // dirty-clear on None); clearing the worker set here would stop re-scheduling these
-            // still-undumped buckets on a persistently failing disk.
             // The manifest already carries the serialized index, and the response only wants
             // its length. Exporting the index a second time just to measure it serialized the
             // whole thing twice per dump - 403 KB per 4k records here, and it grows with the
@@ -243,16 +222,6 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                     .map(|bytes| bytes.len())
                     .unwrap_or_default(),
             };
-            let dirty_objects_flushed = if bucket_dump_manifest.is_some() {
-                clear_dirty_shard_buckets(
-                    &inner.dirty,
-                    &inner.engine,
-                    request.shard_id,
-                    &selected_buckets,
-                )
-            } else {
-                0
-            };
             inner
                 .stats
                 .lock()
@@ -262,7 +231,6 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                 status: Status::ok(),
                 shard_id: request.shard_id,
                 index_bytes,
-                dirty_objects_flushed,
                 bucket_dump_manifest,
             })
         }

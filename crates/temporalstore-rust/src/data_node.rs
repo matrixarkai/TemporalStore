@@ -357,7 +357,8 @@ pub struct DataNodePreflightReport {
     pub topology_validation: DataNodeTopologyValidationReport,
     pub queued_workers: Vec<ShardWorkerInfo>,
     pub dirty_shards: Vec<ShardId>,
-    pub dirty_objects: Vec<DirtyObjectInfo>,
+    /// Per-shard dirty routing-bucket counts (see [`DataNodeRuntime::dirty_objects`]).
+    pub dirty_objects: Vec<DirtyShardInfo>,
     pub degraded_reasons: Vec<String>,
 }
 
@@ -983,12 +984,11 @@ pub struct ShardWorkerInfo {
     pub worker_threads: usize,
 }
 
+/// One loaded shard's dirty routing-bucket count, read from the engine's dirty set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DirtyObjectInfo {
+pub struct DirtyShardInfo {
     pub shard_id: ShardId,
-    pub key: String,
-    pub object_id: u64,
-    pub last_dirty_at_ms: u64,
+    pub dirty_buckets: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1003,7 +1003,6 @@ pub struct DumpShardResponse {
     pub status: Status,
     pub shard_id: ShardId,
     pub index_bytes: usize,
-    pub dirty_objects_flushed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_dump_manifest: Option<BucketDumpManifest>,
 }
@@ -2119,12 +2118,6 @@ pub struct DataNodeRuntime {
 }
 
 #[derive(Debug)]
-pub struct DirtyDumpScheduler {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-#[derive(Debug)]
 pub struct ExpirySweepScheduler {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -2148,24 +2141,6 @@ pub struct StorageManagerRuntime {
     paused: Arc<AtomicBool>,
     report: Arc<Mutex<StorageManagerRuntimeReport>>,
     handle: Option<JoinHandle<()>>,
-}
-
-impl DirtyDumpScheduler {
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for DirtyDumpScheduler {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 impl ExpirySweepScheduler {
@@ -2387,7 +2362,6 @@ struct DataNodeRuntimeInner {
     queue_signal: Condvar,
     jobs: Mutex<HashMap<u64, DataNodeTaskStatus>>,
     canceled: Mutex<BTreeSet<u64>>,
-    dirty: DirtyTracker,
     stats: Mutex<MutableRuntimeStats>,
     meta_heartbeat: Mutex<DataNodeMetaHeartbeatReport>,
     lifecycle: Mutex<HashMap<ShardId, DataNodeShardLifecycleState>>,
@@ -2733,18 +2707,6 @@ impl RuntimeQueues {
         false
     }
 
-    fn has_pending_dump(&self, shard_id: ShardId) -> bool {
-        self.by_shard
-            .get(&shard_id)
-            .map(|queue| {
-                queue
-                    .background
-                    .iter()
-                    .any(|task| matches!(task.request, TaskRequest::Dump(_)))
-            })
-            .unwrap_or(false)
-    }
-
     fn has_pending_storage_manager(&self, shard_id: ShardId) -> bool {
         self.by_shard
             .get(&shard_id)
@@ -2762,12 +2724,6 @@ impl ShardTaskQueues {
     fn is_empty(&self) -> bool {
         self.foreground.is_empty() && self.background.is_empty()
     }
-}
-
-#[derive(Debug)]
-struct DirtyObjectState {
-    object_id: u64,
-    last_dirty_at_ms: u64,
 }
 
 impl DataNodeRuntime {
@@ -2803,7 +2759,6 @@ impl DataNodeRuntime {
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
             canceled: Mutex::default(),
-            dirty: DirtyTracker::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
             lifecycle: Mutex::default(),
@@ -2961,7 +2916,6 @@ impl DataNodeRuntime {
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
             canceled: Mutex::default(),
-            dirty: DirtyTracker::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
             lifecycle: Mutex::default(),
@@ -3117,35 +3071,18 @@ impl DataNodeRuntime {
         }
         let shared_wal_sink = self.inner.shared_wal_sink.get();
         if shared_wal_sink.is_none() {
-            let shard_id = request.shard_id;
-            let conditional = matches!(
-                &request.command,
-                Command::HashMultiSetIfTimestampOlder { .. }
-            );
-            let dirty_key = if is_write_command(&request.command) {
-                command_key(&request.command)
-            } else {
-                None
-            };
+            // A successful write takes no data-node lock of its own: the engine already files
+            // the written routing bucket in its claim-ordered dirty set, and that is the only
+            // dirty state a dump consults.
+            #[cfg(test)]
+            let planted_write = is_write_command(&request.command);
             let response = self.inner.engine.execute(request);
-            if response.status.ok
-                && (!conditional
-                    || matches!(
-                        &response.response,
-                        CommandResponse::Integer { value } if *value > 0
-                    ))
-            {
-                mark_dirty(&self.inner.dirty, shard_id, dirty_key.as_deref());
-            }
+            #[cfg(test)]
+            note_planted_dirty_mark(response.status.ok && planted_write);
             return response;
         }
         let mut response = self.inner.engine.execute(request.clone());
         if command_was_applied(&request.command, &response) {
-            mark_dirty(
-                &self.inner.dirty,
-                request.shard_id,
-                command_key(&request.command).as_deref(),
-            );
             if let Some(sink) = shared_wal_sink {
                 if !sink.publish_owned_write(request.shard_id, request.command) {
                     mark_shared_write_unconfirmed(&mut response);
@@ -3174,35 +3111,10 @@ impl DataNodeRuntime {
         }
         let shared_wal_sink = self.inner.shared_wal_sink.get();
         if shared_wal_sink.is_none() {
-            let shard_id = request.shard_id;
-            let conditional = matches!(
-                &request.command,
-                Command::HashMultiSetIfTimestampOlder { .. }
-            );
-            let dirty_key = if is_write_command(&request.command) {
-                command_key(&request.command)
-            } else {
-                None
-            };
-            let response = self.inner.engine.execute_checked(request);
-            if response.status.ok
-                && (!conditional
-                    || matches!(
-                        &response.response.response,
-                        CommandResponse::Integer { value } if *value > 0
-                    ))
-            {
-                mark_dirty(&self.inner.dirty, shard_id, dirty_key.as_deref());
-            }
-            return response;
+            return self.inner.engine.execute_checked(request);
         }
         let mut response = self.inner.engine.execute_checked(request.clone());
         if response.status.ok && command_was_applied(&request.command, &response.response) {
-            mark_dirty(
-                &self.inner.dirty,
-                request.shard_id,
-                command_key(&request.command).as_deref(),
-            );
             if let Some(sink) = shared_wal_sink {
                 if !sink.publish_owned_write(request.shard_id, request.command) {
                     mark_shared_write_unconfirmed(&mut response.response);
@@ -3252,10 +3164,8 @@ impl DataNodeRuntime {
             && crate::wal::wal_data_only_enabled()
             && unique_fields
         {
-            let shard_id = request.shard_id;
-            let (response, applied_keys) =
+            let (response, _applied_keys) =
                 self.inner.engine.batch_execute_packed_hash_rows(request);
-            mark_dirty_keys(&self.inner.dirty, shard_id, applied_keys);
             return SharedWriteExecution::Compact(response);
         }
 
@@ -3314,10 +3224,8 @@ impl DataNodeRuntime {
             && crate::wal::wal_data_only_enabled()
             && unique_fields
         {
-            let shard_id = request.shard_id;
-            let (response, applied_keys) =
+            let (response, _applied_keys) =
                 self.inner.engine.batch_execute_shared_hash_rows(request);
-            mark_dirty_keys(&self.inner.dirty, shard_id, applied_keys);
             return SharedWriteExecution::Compact(response);
         }
 
@@ -3362,24 +3270,9 @@ impl DataNodeRuntime {
         }
         let shared_wal_sink = self.inner.shared_wal_sink.get();
         if shared_wal_sink.is_none() {
-            let shard_id = request.shard_id;
-            let dirty_keys = write_command_keys(&request.commands);
-            let response = self.inner.engine.batch_execute(request);
-            mark_dirty_for_successful_keys(
-                &self.inner.dirty,
-                shard_id,
-                &dirty_keys,
-                &response.responses,
-            );
-            return response;
+            return self.inner.engine.batch_execute(request);
         }
         let mut response = self.inner.engine.batch_execute(request.clone());
-        mark_dirty_for_successful_commands(
-            &self.inner.dirty,
-            request.shard_id,
-            &request.commands,
-            &response.responses,
-        );
         self.mirror_writes(request.shard_id, request.commands, &mut response.responses);
         response
     }
@@ -3638,27 +3531,10 @@ impl DataNodeRuntime {
         }
         let shared_wal_sink = self.inner.shared_wal_sink.get();
         if shared_wal_sink.is_none() {
-            let shard_id = request.shard_id;
-            let dirty_keys = write_command_keys(&request.commands);
-            let response = self.inner.engine.batch_execute_checked(request);
-            if response.status.ok {
-                mark_dirty_for_successful_keys(
-                    &self.inner.dirty,
-                    shard_id,
-                    &dirty_keys,
-                    &response.response.responses,
-                );
-            }
-            return response;
+            return self.inner.engine.batch_execute_checked(request);
         }
         let mut response = self.inner.engine.batch_execute_checked(request.clone());
         if response.status.ok {
-            mark_dirty_for_successful_commands(
-                &self.inner.dirty,
-                request.shard_id,
-                &request.commands,
-                &response.response.responses,
-            );
             self.mirror_writes(
                 request.shard_id,
                 request.commands,
@@ -3802,12 +3678,30 @@ impl DataNodeRuntime {
         canceled
     }
 
-    pub fn dirty_objects(&self) -> Vec<DirtyObjectInfo> {
-        self.inner.dirty.objects()
+    /// Per loaded shard, how many routing buckets the engine holds dirty (written since their
+    /// last dump). Shards with no dirty bucket are left out. The name is kept for the
+    /// `/server/dirty_objects` endpoint; the unit is buckets, not keys.
+    pub fn dirty_objects(&self) -> Vec<DirtyShardInfo> {
+        self.inner
+            .engine
+            .loaded_shard_ids()
+            .into_iter()
+            .filter_map(|shard_id| {
+                let dirty_buckets = self.inner.engine.dirty_bucket_count(shard_id);
+                (dirty_buckets > 0).then_some(DirtyShardInfo {
+                    shard_id,
+                    dirty_buckets,
+                })
+            })
+            .collect()
     }
 
+    /// The loaded shards that hold at least one dirty routing bucket in the engine.
     pub fn dirty_shards(&self) -> Vec<ShardId> {
-        dirty_shards(&self.inner.dirty)
+        self.dirty_objects()
+            .into_iter()
+            .map(|info| info.shard_id)
+            .collect()
     }
 
     pub fn shard_worker_info(&self, shard_id: ShardId) -> ShardWorkerInfo {
@@ -3833,32 +3727,6 @@ impl DataNodeRuntime {
                 shard_id: *shard_id,
                 worker_index: *shard_id as usize % worker_threads,
                 worker_threads,
-            })
-            .collect()
-    }
-
-    pub fn schedule_dirty_shard_dumps(
-        &self,
-        controller: RequestController,
-    ) -> Vec<DataNodeTaskStatus> {
-        self.dirty_shards()
-            .into_iter()
-            .filter(|shard_id| {
-                !self
-                    .inner
-                    .queue
-                    .lock()
-                    .expect("runtime queue lock poisoned")
-                    .has_pending_dump(*shard_id)
-            })
-            .map(|shard_id| {
-                self.submit_dump(
-                    DumpShardRequest {
-                        shard_id,
-                        selected_routing_buckets: Vec::new(),
-                    },
-                    controller,
-                )
             })
             .collect()
     }

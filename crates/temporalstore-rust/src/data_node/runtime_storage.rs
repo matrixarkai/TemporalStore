@@ -374,13 +374,7 @@ impl DataNodeRuntime {
             }
         }
         let after_dump_started = std::time::Instant::now();
-        if let Some(manifest) = response.report.dump_manifest.as_ref() {
-            clear_dirty_shard_buckets(
-                &self.inner.dirty,
-                &self.inner.engine,
-                shard_id,
-                &manifest.bucket_ids,
-            );
+        if response.report.dump_manifest.is_some() {
             let mut stats = self
                 .inner
                 .stats
@@ -3421,30 +3415,6 @@ fn record_pressure_phases(
         StorageLifecycleResponse {
             status: Status::ok(),
             report,
-        }
-    }
-
-    pub fn start_dirty_dump_scheduler(
-        &self,
-        interval: Duration,
-        controller: RequestController,
-    ) -> DirtyDumpScheduler {
-        let runtime = self.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let scheduler_stop = Arc::clone(&stop);
-        let sleep_interval = interval.max(Duration::from_millis(1));
-        let handle = thread::spawn(move || {
-            while !scheduler_stop.load(Ordering::Relaxed) {
-                thread::sleep(sleep_interval);
-                if scheduler_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                runtime.schedule_dirty_shard_dumps(controller);
-            }
-        });
-        DirtyDumpScheduler {
-            stop,
-            handle: Some(handle),
         }
     }
 

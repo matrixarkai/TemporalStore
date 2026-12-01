@@ -383,11 +383,11 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     let mut block_gc_scan_examined_slabs = 0usize;
     let mut block_gc_scan_last_block_slab_id = None;
     let mut block_gc_scan_complete = true;
-    // GC must NOT touch the dirty-scheduling tracker. GC (block/index reclaim) never
+    // GC must NOT touch the engine's dirty-bucket set. GC (block/index reclaim) never
     // clears dirty buckets -- a bucket leaves the dirty set only via a completed
     // dump/replay that clears its dirty flag. Clearing it here (at task start, before
-    // any GC work and regardless of whether GC then fails) dropped the re-dump scheduling
-    // state, so schedule_dirty_shard_dumps would stop scheduling those still-undumped objects.
+    // any GC work and regardless of whether GC then fails) would drop the re-dump state,
+    // so the dump stage would stop selecting those still-undumped buckets.
     let collected_objects = 0;
     // What the cache held in memory before this round, so the round can note only the heap it
     // actually freed for the background trimmer (see the end of this function).
