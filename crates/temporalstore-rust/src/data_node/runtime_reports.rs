@@ -6,10 +6,25 @@
 use super::*;
 
 impl DataNodeRuntime {
-    /// QUEUE FIRST, THEN DIRTY, THEN STATS. The order is the point, not the contents.
+    /// (dirty routing buckets summed over loaded shards, shards holding at least one).
     ///
-    /// This holds three of the runtime's mutexes at once so the report is one cut rather than
-    /// three readings taken at different instants. Holding three is only safe while every other
+    /// These feed the `dirty_object_count` / `dirty_shard_count` report fields, whose names are
+    /// kept so the `temporalstore_data_node_dirty_objects` gauge keeps its name. The first figure
+    /// counts dirty BUCKETS in the engine, not keys: the data node keeps no per-key dirty set.
+    fn dirty_bucket_totals(&self) -> (usize, usize) {
+        let per_shard = self.dirty_objects();
+        let buckets: u64 = per_shard.iter().map(|info| info.dirty_buckets).sum();
+        (usize::try_from(buckets).unwrap_or(usize::MAX), per_shard.len())
+    }
+
+    /// QUEUE FIRST, THEN STATS. The order is the point, not the contents.
+    ///
+    /// The dirty figures are read from the engine's per-shard gauges BEFORE either runtime lock
+    /// is taken: they are atomics the engine publishes on each write, so they need no runtime
+    /// lock and are not part of the cut below.
+    ///
+    /// This holds the runtime's mutexes at once so the report is one cut rather than
+    /// readings taken at different instants. Holding three is only safe while every other
     /// site that holds two of them agrees on the order, and the rest of the runtime takes
     /// `queue` before `stats`: `submit` holds `queue` across the two rejection paths that charge
     /// `stats`, and `cancel_job` holds `jobs` then `queue` and charges `stats` inside both.
@@ -24,12 +39,12 @@ impl DataNodeRuntime {
     /// takes it rather than where it reads best here. The guard
     /// `the_data_node_runtime_locks_have_one_global_order` walks these files for exactly this.
     pub fn stats(&self) -> DataNodeRuntimeStats {
+        let (dirty_object_count, dirty_shard_count) = self.dirty_bucket_totals();
         let queue = self
             .inner
             .queue
             .lock()
             .expect("runtime queue lock poisoned");
-        let (dirty_object_count, dirty_shard_count) = self.inner.dirty.counts();
         let stats = self
             .inner
             .stats
@@ -477,7 +492,6 @@ impl DataNodeRuntime {
     }
 
     pub fn shard_serving_states(&self) -> Vec<ServerShardServingState> {
-        let dirty_by_shard = self.inner.dirty.counts_by_shard();
         let queue = self
             .inner
             .queue
@@ -537,10 +551,9 @@ impl DataNodeRuntime {
                     storage: stats.storage.clone(),
                     block_store_bytes_written: stats.block_store.bytes_written,
                     wal_sequence: stats.write_ahead_log.last_sequence,
-                    dirty_object_count: dirty_by_shard
-                        .get(&stats.shard_id)
-                        .copied()
-                        .unwrap_or_default() as u64,
+                    // Dirty routing BUCKETS from the engine; the field name is kept for its
+                    // readers. The data node keeps no per-key dirty set.
+                    dirty_object_count: self.inner.engine.dirty_bucket_count(stats.shard_id),
                     dirty_bucket_count: stats.object_manager.dirty_bucket_count as u64,
                 }
             })

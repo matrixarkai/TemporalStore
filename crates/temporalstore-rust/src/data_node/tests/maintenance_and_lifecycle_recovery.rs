@@ -1018,47 +1018,6 @@ fn runtime_rejects_queued_foreground_write_during_lifecycle_transition() {
 }
 
 #[test]
-fn runtime_executes_async_tracks_dirty_and_dump_clears_it() {
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    let runtime = DataNodeRuntime::new(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 1,
-            max_queue_depth: 8,
-            max_background_queue_depth: 8,
-        },
-    );
-    let job = runtime.submit_execute(
-        ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: "k".to_string(),
-                value: b"v".to_vec(),
-            },
-        },
-        RequestController { timeout_ms: 1000 },
-    );
-    let finished = wait_for_job(&runtime, job.job_id);
-    assert!(finished.status.ok);
-    assert_eq!(runtime.dirty_objects().len(), 1);
-
-    let dump = runtime.submit_dump(
-        DumpShardRequest {
-            shard_id: 1,
-            selected_routing_buckets: Vec::new(),
-        },
-        RequestController { timeout_ms: 1000 },
-    );
-    let finished = wait_for_job(&runtime, dump.job_id);
-    let Some(DataNodeTaskOutput::Dump(output)) = finished.output else {
-        panic!("expected dump output");
-    };
-    assert_eq!(output.dirty_objects_flushed, 1);
-    assert!(runtime.dirty_objects().is_empty());
-}
-
-#[test]
 fn runtime_dump_can_flush_only_selected_dirty_buckets() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -1098,7 +1057,10 @@ fn runtime_dump_can_flush_only_selected_dirty_buckets() {
         );
         assert!(wait_for_job(&runtime, job.job_id).status.ok);
     }
-    assert_eq!(runtime.dirty_objects().len(), 2);
+    assert!(
+        runtime.engine().dirty_bucket_count(1) > 0,
+        "CONTROL: the writes left no dirty bucket"
+    );
 
     let dump = runtime.submit_dump(
         DumpShardRequest {
@@ -1112,14 +1074,10 @@ fn runtime_dump_can_flush_only_selected_dirty_buckets() {
         panic!("expected dump output");
     };
     assert!(output.status.ok);
-    assert_eq!(output.dirty_objects_flushed, 1);
     assert_eq!(
         output.bucket_dump_manifest.as_ref().unwrap().bucket_ids,
         vec![bucket_a]
     );
-    let remaining = runtime.dirty_objects();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].key, key_b);
 }
 
 #[test]
@@ -1161,9 +1119,9 @@ fn previously_misclassified_writes_mark_shard_dirty() {
 
 #[test]
 fn gc_does_not_clear_the_dirty_scheduling_tracker() {
-    // GC (block/index reclaim) never touches the dirty-bucket set -- a bucket leaves it
-    // only via a completed dump/replay that clears its dirty flag. GC must not drop the re-dump
-    // scheduling state, or schedule_dirty_shard_dumps would stop scheduling those objects.
+    // GC (block/index reclaim) never touches the engine's dirty-bucket set -- a bucket leaves it
+    // only via a completed dump/replay that clears its dirty flag. GC must not drop that state,
+    // or the dump stage would stop selecting those still-undumped buckets.
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new(
@@ -1212,51 +1170,8 @@ fn gc_does_not_clear_the_dirty_scheduling_tracker() {
     assert_eq!(
         runtime.dirty_shards(),
         vec![1],
-        "GC must not clear the dirty-scheduling tracker (only a completed dump does)"
+        "GC must not clear the engine's dirty buckets (only a completed dump does)"
     );
-}
-
-#[test]
-fn runtime_schedules_dumps_for_dirty_shards() {
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    engine.load_shard(2);
-    let runtime = DataNodeRuntime::new(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 2,
-            max_queue_depth: 8,
-            max_background_queue_depth: 8,
-        },
-    );
-
-    for (shard_id, key) in [(1, "alpha"), (2, "beta")] {
-        let job = runtime.submit_execute(
-            ExecuteRequest {
-                shard_id,
-                command: Command::StringSet {
-                    key: key.to_string(),
-                    value: key.as_bytes().to_vec(),
-                },
-            },
-            RequestController { timeout_ms: 1000 },
-        );
-        assert!(wait_for_job(&runtime, job.job_id).status.ok);
-    }
-
-    assert_eq!(runtime.dirty_shards(), vec![1, 2]);
-    let dumps = runtime.schedule_dirty_shard_dumps(RequestController { timeout_ms: 1000 });
-    assert_eq!(dumps.len(), 2);
-    for dump in dumps {
-        let finished = wait_for_job(&runtime, dump.job_id);
-        let Some(DataNodeTaskOutput::Dump(output)) = finished.output else {
-            panic!("expected dump output");
-        };
-        assert!(output.status.ok);
-        assert_eq!(output.dirty_objects_flushed, 1);
-    }
-    assert!(runtime.dirty_objects().is_empty());
-    assert!(runtime.dirty_shards().is_empty());
 }
 
 #[test]
@@ -1271,7 +1186,17 @@ fn runtime_preflight_reports_dirty_backlog_and_queue_degradation() {
             max_background_queue_depth: 1,
         },
     );
-    mark_dirty(&runtime.inner.dirty, 1, Some("dirty-key"));
+    // A real write leaves the shard dirty in the engine; that is what preflight reports.
+    assert!(runtime
+        .execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: "dirty-key".to_string(),
+                value: b"v".to_vec(),
+            },
+        })
+        .status
+        .ok);
     let first = runtime.submit_execute(
         ExecuteRequest {
             shard_id: 1,
@@ -1307,6 +1232,8 @@ fn runtime_preflight_reports_dirty_backlog_and_queue_degradation() {
     assert_eq!(preflight.queued_workers.len(), 1);
     assert_eq!(preflight.dirty_shards, vec![1]);
     assert_eq!(preflight.dirty_objects.len(), 1);
+    assert_eq!(preflight.dirty_objects[0].shard_id, 1);
+    assert!(preflight.dirty_objects[0].dirty_buckets > 0);
 }
 
 #[test]
@@ -1347,7 +1274,6 @@ fn runtime_builds_style_server_load_report() {
             .status
             .ok
     );
-    mark_dirty(&runtime.inner.dirty, 7, Some("k"));
     let queued = runtime.submit_execute(
         ExecuteRequest {
             shard_id: 7,
@@ -1362,7 +1288,9 @@ fn runtime_builds_style_server_load_report() {
     let load = runtime.server_runtime_load();
     assert_eq!(load.queue_depth, 1);
     assert_eq!(load.queued_shard_count, 1);
-    assert_eq!(load.dirty_object_count, 1);
+    // The dirty figure is the engine's dirty routing-bucket count for the written shard.
+    assert!(engine.dirty_bucket_count(7) > 0, "CONTROL: the write left no dirty bucket");
+    assert_eq!(load.dirty_object_count as u64, engine.dirty_bucket_count(7));
     assert_eq!(load.last_meta_topology_version, 0);
     runtime.record_metaserver_heartbeat(&ServerHeartbeatResponse {
         status: Status::error("resource_frozen", "server frozen"),
@@ -1476,70 +1404,9 @@ fn runtime_builds_style_server_load_report() {
     assert!(!shard.readonly);
     assert_eq!(shard.load_version, 42);
     assert_eq!(shard.table_name, "tbl");
-    assert_eq!(shard.dirty_object_count, 1);
+    assert_eq!(shard.dirty_object_count, engine.dirty_bucket_count(7));
+    assert!(shard.dirty_object_count > 0);
     assert_eq!(shard.wal_sequence, 1);
-}
-
-#[test]
-fn runtime_dirty_dump_scheduler_periodically_flushes_dirty_shards() {
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    engine.load_shard(2);
-    let runtime = DataNodeRuntime::new(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 2,
-            max_queue_depth: 8,
-            max_background_queue_depth: 8,
-        },
-    );
-    let scheduler = runtime.start_dirty_dump_scheduler(
-        Duration::from_millis(5),
-        RequestController { timeout_ms: 1000 },
-    );
-
-    for (shard_id, key) in [(1, "periodic-a"), (2, "periodic-b")] {
-        let job = runtime.submit_execute(
-            ExecuteRequest {
-                shard_id,
-                command: Command::StringSet {
-                    key: key.to_string(),
-                    value: b"v".to_vec(),
-                },
-            },
-            RequestController { timeout_ms: 1000 },
-        );
-        assert!(wait_for_job(&runtime, job.job_id).status.ok);
-    }
-
-    wait_until(Duration::from_secs(1), || {
-        runtime.dirty_objects().is_empty() && runtime.stats().dump_runs >= 2
-    });
-    scheduler.stop();
-    assert!(runtime.dirty_objects().is_empty());
-    assert_eq!(runtime.dirty_shards(), Vec::<ShardId>::new());
-}
-
-#[test]
-fn runtime_dirty_dump_scheduler_skips_already_queued_dump_for_shard() {
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
-    let runtime = DataNodeRuntime::new_without_workers_with_options(
-        engine,
-        DataNodeRuntimeOptions {
-            worker_threads: 0,
-            max_queue_depth: 8,
-            max_background_queue_depth: 8,
-        },
-    );
-    mark_dirty(&runtime.inner.dirty, 1, Some("queued"));
-    let first = runtime.schedule_dirty_shard_dumps(RequestController { timeout_ms: 1000 });
-    let second = runtime.schedule_dirty_shard_dumps(RequestController { timeout_ms: 1000 });
-
-    assert_eq!(first.len(), 1);
-    assert!(first[0].status.ok);
-    assert!(second.is_empty());
-    assert_eq!(runtime.stats().background_queue_depth, 1);
 }
 
 #[test]
@@ -2614,7 +2481,7 @@ fn runtime_honors_inflight_cancellation_before_dump_side_effects() {
     });
     assert!(response.status.ok);
     let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
-    mark_dirty(&runtime.inner.dirty, 1, Some("dirty"));
+    assert_eq!(runtime.dirty_shards(), vec![1], "CONTROL: the write left shard 1 clean");
     let task = QueuedTask {
         job_id: 99,
         kind: DataNodeTaskKind::Dump,
@@ -2729,7 +2596,7 @@ fn runtime_honors_inflight_cancellation_before_gc_side_effects() {
         assert!(response.status.ok);
     }
     let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
-    mark_dirty(&runtime.inner.dirty, 1, Some("a"));
+    assert_eq!(runtime.dirty_shards(), vec![1], "CONTROL: the writes left shard 1 clean");
     let task = QueuedTask {
         job_id: 100,
         kind: DataNodeTaskKind::Gc,

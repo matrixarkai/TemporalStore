@@ -90,7 +90,10 @@ Runtime queues, dirty state, and lifecycle snapshots on the data node.
 `temporalstore_data_node_runtime_queue_depth` and its background counterpart are the backpressure
 signal — foreground rising means requests are queuing, background rising means maintenance is
 falling behind. `_dirty_objects` is unflushed state, so a rising floor there is a durability
-question, not a performance one.
+question, not a performance one. Despite its name it counts dirty routing BUCKETS (written since
+their last dump) summed over loaded shards, read from the engine; `_dirty_shards` counts the
+loaded shards holding at least one. `GET /server/dirty_objects` returns the same figures per shard
+as `[{"shard_id": .., "dirty_buckets": ..}]`.
 
 **Alerts:** `TemporalStoreDataNodeReadinessBlocked`, `TemporalStoreDataNodeRuntimeQueueHigh`,
 `TemporalStoreLifecycleSnapshotFailures`.

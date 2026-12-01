@@ -47,13 +47,12 @@ impl DataNodeRuntime {
             return self.batch_hash_timestamp_set(request.into_owned());
         }
         let shard = request.shard_id;
-        let (response, keys) = if interleaved {
+        let (response, _keys) = if interleaved {
             self.inner.engine.batch_execute_interleaved_hash_rows(request, ||
                 validate_foreground_write_allowed_inner(&self.inner, shard, std::slice::from_ref(&marker)))
         } else {
             self.inner.engine.batch_execute_borrowed_hash_rows(request)
         };
-        mark_dirty_keys(&self.inner.dirty, shard, keys);
         response
     }
 }

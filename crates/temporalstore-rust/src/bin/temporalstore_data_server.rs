@@ -884,6 +884,9 @@ fn main() {
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
             }
+            // Per loaded shard, its dirty routing-bucket count from the engine:
+            // `[{"shard_id": .., "dirty_buckets": ..}]`, clean shards omitted. The path keeps its
+            // name; the data node keeps no per-key dirty set to list.
             ("GET", "/server/dirty_objects") => json_response(200, &runtime.dirty_objects()),
             ("GET", "/server/queued_shard_workers") => {
                 json_response(200, &runtime.queued_shard_worker_infos())
