@@ -2279,6 +2279,9 @@ jobs:
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_container_moved_by_a_dump_is_in_that_dumps_record \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_completing_dump_encodes_no_image_and_an_export_still_does \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::an_index_record_after_the_capture_stays_above_the_dumped_frontier \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_waits_for_the_log_up_to_its_anchor_and_a_crash_after_it_loses_nothing \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_whose_anchor_is_in_a_new_piece_loses_nothing_to_a_crash \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::under_synchronous_acknowledgement_a_dump_syncs_nothing_in_the_log \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
               block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
               block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \
