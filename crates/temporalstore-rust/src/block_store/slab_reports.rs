@@ -219,11 +219,46 @@ impl BlockStore {
         &self,
         catalog: &[crate::index_log::SlabCatalogEntry],
     ) -> Result<bool, BlockStoreError> {
+        self.install_catalog_rows(catalog)
+    }
+
+    /// A shard's load adopts the slabs its meta lists. A row the meta names as this shard's
+    /// takes the shard as its owner; a row the meta names as another shard's is skipped. A slab
+    /// already owned by a different shard is refused before anything changes.
+    pub fn adopt_shard_slabs(
+        &self,
+        shard_id: u64,
+        catalog: &[crate::index_log::SlabCatalogEntry],
+    ) -> Result<bool, BlockStoreError> {
+        let rows = catalog
+            .iter()
+            .filter(|entry| entry.owner_shard_id.is_none() || entry.owner_shard_id == Some(shard_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.install_catalog_rows(&rows)
+    }
+
+    fn install_catalog_rows(
+        &self,
+        catalog: &[crate::index_log::SlabCatalogEntry],
+    ) -> Result<bool, BlockStoreError> {
         let mut retired = Vec::new();
         let ids = catalog.iter().map(|entry| entry.block_slab_id).collect::<BTreeSet<_>>();
         let mut tickets = ids.into_iter().map(|id| self.slab_operation(id)).collect::<Result<Vec<_>, _>>()?;
         self.recover_namespace(&tickets)?;
         let mut inner = self.catalog();
+        for entry in catalog {
+            let (Some(named), Some(slab)) = (entry.owner_shard_id, inner.slabs.get(&entry.block_slab_id)) else {
+                continue;
+            };
+            if let Some(held) = slab.owner_shard_id.filter(|held| *held != named) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("slab {} is owned by shard {held}, its meta names shard {named}", entry.block_slab_id),
+                )
+                .into());
+            }
+        }
         let mut changed = false;
         for entry in catalog {
             let state = catalog_state_to_slab_state(entry.state);
@@ -245,6 +280,7 @@ impl BlockStore {
                     }
                     slab.first_block_id = slab.first_block_id.or(entry.first_block_id);
                     slab.last_block_id = slab.last_block_id.or(entry.last_block_id);
+                    slab.owner_shard_id = slab.owner_shard_id.or(entry.owner_shard_id);
                     changed |= *slab != before;
             } else {
                     // A slab the disk scan did not surface (e.g. a purged/reclaimed slab with no

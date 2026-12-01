@@ -1471,6 +1471,43 @@ mod tests {
     }
 
     #[test]
+    fn a_shard_adopts_the_slabs_its_meta_names_and_refuses_another_shards() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.append(b"shared").unwrap();
+        let mine = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        let other_shards = store.roll_slab_for_shard(8).unwrap().new_block_slab_id;
+        let mut listed = store.shard_meta_slab_catalog(7, 3);
+        let unowned = listed
+            .iter()
+            .find(|slab| slab.owner_shard_id.is_none())
+            .map(|slab| slab.block_slab_id)
+            .expect("the shared writer's slab has no owner");
+        for slab in listed.iter_mut().filter(|slab| slab.block_slab_id == unowned) {
+            slab.owner_shard_id = Some(7);
+        }
+        assert!(store.adopt_shard_slabs(7, &listed).unwrap(), "naming an owner changes the row");
+        let owners = store.slab_descriptors();
+        let owner_of = |id: u64| owners.iter().find(|slab| slab.block_slab_id == id).unwrap().owner_shard_id;
+        assert_eq!(owner_of(unowned), Some(7));
+        assert_eq!(owner_of(mine), Some(7));
+        assert_eq!(owner_of(other_shards), Some(8));
+        let mut gone = store.shard_meta_slab_catalog(8, 3);
+        gone.retain(|slab| slab.block_slab_id == other_shards);
+        gone[0].block_slab_id = other_shards + 1_000;
+        assert!(!store.adopt_shard_slabs(7, &gone).unwrap(), "a row the meta names as another shard's is skipped");
+        assert!(store.slab_descriptors().iter().all(|slab| slab.block_slab_id != other_shards + 1_000));
+
+        let mut claimed = store.shard_meta_slab_catalog(8, 3);
+        let before = store.slab_descriptors();
+        for slab in claimed.iter_mut() {
+            slab.owner_shard_id = Some(9);
+        }
+        assert!(store.adopt_shard_slabs(9, &claimed).is_err(), "shard 8's slab is not shard 9's");
+        assert_eq!(store.slab_descriptors(), before, "a refused adoption changes nothing");
+    }
+
+    #[test]
     fn a_roll_whose_slab_record_fails_writes_no_new_slab() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());

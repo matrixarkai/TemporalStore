@@ -1294,7 +1294,7 @@ impl TemporalEngine {
         // metadata refinement over the lossless disk-derived catalog, making the per-write
         // slab-manifest file unnecessary as the catalog's source of truth.
         if let Some(meta) = catalog {
-            let _ = self.block_store.install_slab_catalog(&meta.slabs);
+            let _ = self.block_store.adopt_shard_slabs(request.shard_id, &meta.slabs);
         }
         let fresh_source = loaded.is_none()
             && replay_watermark == 0
