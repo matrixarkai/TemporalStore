@@ -13,6 +13,9 @@ thread_local! {
     /// Planted: the dump writes no control-state series block, so a key no block ever named is not
     /// anchored in the bucket index and the dump carries nothing for it.
     pub(crate) static DUMP_SKIPS_CONTROL_STATE_SERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Planted: the dump writes the series block into the log, as a write under the async config
+    /// does, so the block has no placement and the dump refuses.
+    pub(crate) static DUMP_WRITES_SERIES_INTO_THE_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct ResidentStringCapture {
@@ -3151,9 +3154,21 @@ impl TemporalEngine {
                     continue;
                 };
                 let bytes = super::control_state_block::encode_control_state_block(series);
-                if super::append_control_state_block(
-                    &cache, &self.block_store, shard_id, shard, &key, &bytes, start, end, true,
-                ) {
+                // A SLAB BLOCK, NOT A LOG BLOCK. The dump thread appends no record, so a block
+                // addressed into the log would be named by the bucket index with no placement
+                // behind it, and the dump would refuse every round ("resident model entry has no
+                // placement"). Written physically it needs none, and the dump's barrier makes it
+                // durable. The append also stages the bytes for "the next record"; nothing here
+                // will carry them, so drop them rather than leave them for an unrelated write.
+                #[cfg(test)]
+                let into_the_log = DUMP_WRITES_SERIES_INTO_THE_LOG.with(std::cell::Cell::get);
+                #[cfg(not(test))]
+                let into_the_log = false;
+                let appended = super::append_control_state_block(
+                    &cache, &self.block_store, shard_id, shard, &key, &bytes, start, end, into_the_log,
+                );
+                let _ = super::block_in_wal::take_staged();
+                if appended {
                     written += 1;
                 }
             }
