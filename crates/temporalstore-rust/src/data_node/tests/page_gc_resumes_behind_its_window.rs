@@ -139,7 +139,7 @@ fn a_bounded_collection_resumes_and_removes_what_one_unbounded_pass_removes() {
         "DENOMINATOR: only {unbounded_removed} slab(s) were collectable, so a window of {WINDOW} \
          could not be told from no window: {unbounded_steps:?}"
     );
-    assert_eq!(unbounded_cursor, BlockGcCursor::default());
+    assert_eq!((unbounded_cursor.after_slab_id, unbounded_cursor.victim), (None, None));
 
     let (steps, cursor) = drive(&windowed_options);
     eprintln!("  windowed steps: {steps:?}");
@@ -166,7 +166,7 @@ fn a_bounded_collection_resumes_and_removes_what_one_unbounded_pass_removes() {
         removed, unbounded_removed,
         "the steps together must remove what one unbounded pass removes: {steps:?}"
     );
-    assert_eq!(cursor, BlockGcCursor::default(), "a finished scan leaves no cursor behind");
+    assert_eq!((cursor.after_slab_id, cursor.victim), (None, None), "a finished scan leaves no cursor behind");
 }
 
 /// A store that is mostly live, with one stale slab, has collectable garbage but a utility above the
@@ -251,9 +251,11 @@ fn compaction_starts_a_pass_on_the_tick_its_slab_gate_opens() {
     );
     let mut fresh = ShardRoundState::new(Instant::now(), period);
     let ran = stale.run_storage_manager_tick(SHARD, &options, &mut fresh, period);
+    // Slabs are emptied by the slab-collection stage now, one at a time, so the tick the gate opens
+    // on is a tick that stage runs on.
     assert!(
-        ran.iter().any(|(slot, _)| *slot == HeavySlot::Compaction),
-        "the slab gate was due and compaction did not run on a tick no period was due: {:?}",
+        ran.iter().any(|(slot, _)| *slot == HeavySlot::PageGc),
+        "the slab gate was due and slab collection did not run on a tick no period was due: {:?}",
         ran.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
     );
 

@@ -2086,9 +2086,14 @@ impl TemporalEngine {
         (frontier, self.write_ahead_log_store().lowest_registered_sequence(shard_id))
     }
 
+    /// The log sequence the shard's dumps have made durable: the newest dump manifest's, and, since
+    /// a dump writes no manifest file, the frontier the last completed dump recorded in memory.
+    /// Without the second, every caller read `None` after every dump: the slab stage never
+    /// truncated the log, and the quiet-round memo and the undumped-bytes fallback read 0.
     pub(crate) fn storage_dump_wal_sequence(&self, shard_id: ShardId) -> Option<u64> {
         latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
             .map(|manifest| manifest.wal_sequence)
+            .or_else(|| self.log_front_inputs(shard_id).0)
     }
 
     /// A dirty generation absent from every dump cannot release its first or unknown log claim.

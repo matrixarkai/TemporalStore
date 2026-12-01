@@ -4721,6 +4721,10 @@ impl BlockGcStage<'_> {
         // retirement and delayed destruction keep their own retention checks.
         let (report, cleanup_progress) = self.runtime
             .run_storage_manager_round(shard, options, false, scan_page_slabs);
+        // THE FRONT AS THE ROUND LEFT IT. The round itself can move it (its truncation takes the
+        // registrations below the frontier with the pieces), and recording the figure read before
+        // the round made the very next call see a move and build a round of its own.
+        let log_front = engine.log_front_inputs(shard);
         // A failed round asks again on the next call, whatever the log front says.
         if cursor.log_front_seen != Some(log_front) || cursor.sealed_pieces.is_empty() {
             // The front moved (or nothing is known yet): list the sealed pieces at or below the
@@ -5641,7 +5645,13 @@ mod page_gate_is_timed {
         // Reopened: the dump is durable, but no frontier is recorded since this load, and the new
         // writes leave dirty buckets whose claims a fallback plan would read.
         let engine = open();
-        assert!(engine.storage_dump_wal_sequence(1).unwrap_or(0) > 0, "CONTROL: no dump on record");
+        // A dump writes no manifest file now, so "a dump is on record" is the dump above having
+        // completed before the reopen; what this arm is about is that the reopened shard has no
+        // frontier recorded since its load.
+        assert!(
+            engine.log_front_inputs(1).0.is_none(),
+            "CONTROL: the reopened shard already has a recorded frontier, so this arm is not about its absence"
+        );
         write(&engine, 2);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
             engine.clone(),
