@@ -192,9 +192,9 @@ impl DataNodeRuntime {
     /// `enable_block_compaction` and on this node not knowing itself a follower: every call scans
     /// the next [`crate::engine::MERGE_SCAN_BUCKETS_PER_STEP`] routing buckets from its cursor,
     /// reading the index under the read guard with no block read, and asks the size-tiered hint which
-    /// blocks of each container object to merge. A call that finds none is idle and still timed.
-    ///
-    /// The merge itself follows in its own change; until then a candidate is reported, not merged.
+    /// blocks of each container object to merge. Every candidate the scan found is then merged
+    /// (`merge_object_blocks`): its chosen blocks' elements are re-batched onto the writer's slab and
+    /// the index swapped where they are unchanged. A call that finds none is idle and still timed.
     pub(crate) fn run_compaction_step(
         &self,
         shard_id: ShardId,
@@ -214,13 +214,21 @@ impl DataNodeRuntime {
                     crate::engine::MERGE_SCAN_BUCKETS_PER_STEP,
                 )
                 .candidates
-                .len()
         } else {
-            0
+            Vec::new()
         };
-        let step = StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() };
+        let (merged, status) = self.merge_candidates(shard_id, &candidates);
+        let step = StageStep {
+            progress: if merged > 0 { StageProgress::Done } else { StageProgress::Idle },
+            work_done: merged as u64,
+            status,
+        };
         {
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            if merged > 0 {
+                stats.storage_manager_compact_runs += 1;
+                stats.compaction_runs += merged as u64;
+            }
             // THE SCRAPE'S PER-STAGE TIMING IS FED FROM A ROUND'S SPANS, AND A TICK STEP RETURNS
             // NONE. Without this a tick-mode server ran compaction and exported no series for it,
             // so its busy time and longest step were invisible. One entry per step, an IDLE one
@@ -242,14 +250,16 @@ impl DataNodeRuntime {
             _ => state.finished(round_budget::HeavySlot::Compaction, now, period),
         }
         self.note_round_overrun(started.elapsed(), period);
-        let skipped = if !enabled {
-            "compact_pages_disabled"
-        } else if candidates > 0 {
-            "compact_pages_merge_pending"
+        let (executed_stages, skipped_stages) = if merged > 0 {
+            (vec!["compact_pages".to_string()], Vec::new())
+        } else if !enabled {
+            (Vec::new(), vec!["compact_pages_disabled".to_string()])
+        } else if !candidates.is_empty() {
+            // Candidates found but none merged: another pass held the shard this tick.
+            (Vec::new(), vec!["compact_pages_merge_pending".to_string()])
         } else {
-            "compact_pages_idle"
+            (Vec::new(), vec!["compact_pages_idle".to_string()])
         };
-        let (executed_stages, skipped_stages) = (Vec::new(), vec![skipped.to_string()]);
         StorageManagerLoopReport {
             shard_id,
             pressure: StorageManagerPressureSnapshot::default(),
@@ -269,5 +279,23 @@ impl DataNodeRuntime {
             wal_reclaim_round: StorageManagerWalReclaimRound::default(),
             page_log_reclaim: None,
         }
+    }
+
+    /// Merge every candidate a scan found, in order; returns how many merged and the first failure.
+    /// A candidate another pass held the shard for is left for a later scan to find again.
+    pub(crate) fn merge_candidates(
+        &self,
+        shard_id: ShardId,
+        candidates: &[crate::engine::MergeCandidate],
+    ) -> (usize, Status) {
+        let mut merged = 0;
+        for candidate in candidates {
+            match self.inner.engine.merge_object_blocks(shard_id, candidate) {
+                Ok(true) => merged += 1,
+                Ok(false) => {}
+                Err(status) => return (merged, status),
+            }
+        }
+        (merged, Status::ok())
     }
 }

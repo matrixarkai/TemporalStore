@@ -306,6 +306,10 @@ pub(super) struct CompactionRewriteStats {
     /// the dead space, so moving it recovers nothing and costs a read, an append and a share of
     /// an index record.
     drain_block_slab_ids: Option<BTreeSet<u64>>,
+    /// THE BLOCKS A PER-OBJECT MERGE FOLDS, by `(slab, offset)`, or `None` for a relocation. When set,
+    /// an address moves exactly when its block is one of these, wherever it sits -- on the writer's
+    /// slab too, which is where an object's newest small blocks are -- and the drain set is not asked.
+    merge_blocks: Option<std::collections::HashSet<(u64, u64)>>,
     /// Blocks left where they are because emptying their slab was not asked for.
     ///
     /// NOT work left behind, and the distinction is the termination argument: a later round will
@@ -474,8 +478,20 @@ impl CompactionRewriteStats {
             budget_bytes: self.budget_bytes,
             budget_block_refs: self.budget_block_refs,
             drain_block_slab_ids: self.drain_block_slab_ids.clone(),
+            merge_blocks: self.merge_blocks.clone(),
             ..Self::default()
         }
+    }
+
+    /// The same round as a per-object merge of exactly `blocks`, or unchanged for `None`.
+    pub(super) fn with_merge_blocks(mut self, blocks: Option<std::collections::HashSet<(u64, u64)>>) -> Self {
+        self.merge_blocks = blocks;
+        self
+    }
+
+    /// Whether this round is a per-object merge.
+    pub(super) fn is_merge(&self) -> bool {
+        self.merge_blocks.is_some()
     }
 
     /// Whether this address should move, charging the budget when it should.
@@ -492,16 +508,25 @@ impl CompactionRewriteStats {
     /// closes.
     pub(super) fn should_relocate(&mut self, address: &ElementEntry) -> bool {
         self.decisions = self.decisions.saturating_add(1);
-        if address.block_slab_id() == self.target_block_slab_id {
-            return false;
-        }
-        if self
-            .drain_block_slab_ids
-            .as_ref()
-            .is_some_and(|drain| !drain.contains(&address.block_slab_id()))
-        {
-            self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(1);
-            return false;
+        if let Some(blocks) = &self.merge_blocks {
+            // A MERGE moves exactly the blocks it folds. A block it has just written has a new offset,
+            // so it is never asked about twice.
+            if !blocks.contains(&(address.block_slab_id(), address.offset())) {
+                self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(1);
+                return false;
+            }
+        } else {
+            if address.block_slab_id() == self.target_block_slab_id {
+                return false;
+            }
+            if self
+                .drain_block_slab_ids
+                .as_ref()
+                .is_some_and(|drain| !drain.contains(&address.block_slab_id()))
+            {
+                self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(1);
+                return false;
+            }
         }
         if address.length() > self.budget_bytes || self.budget_block_refs == 0 {
             self.skipped_by_budget = self.skipped_by_budget.saturating_add(1);
@@ -1614,6 +1639,7 @@ pub(super) fn stage_container_blocks_batched<'a>(
             && (items.len() >= CONTAINER_BATCH_ELEMENT_CAP
                 || batch_bytes + item_bytes > target_bytes)
         {
+            plant_merge_drop(rewrite_stats, &mut items);
             blocks_folded += stage_container_batch(
                 model_id,
                 spelling,
@@ -1637,6 +1663,7 @@ pub(super) fn stage_container_blocks_batched<'a>(
     }
 
     if !items.is_empty() {
+        plant_merge_drop(rewrite_stats, &mut items);
         blocks_folded += stage_container_batch(
             model_id,
             spelling,
@@ -1750,6 +1777,23 @@ fn stage_container_batch<'a>(
     *batch_bytes = 0;
     *cold_in_batch = false;
     folded
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a merge folds a batch without its last element while still pointing that element at
+    /// the batch, so the element is lost. The merge test must go red with it on.
+    pub(crate) static MERGE_DROPS_AN_ELEMENT_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The plant behind [`MERGE_DROPS_AN_ELEMENT_FOR_PLANT`]; does nothing outside a test build.
+fn plant_merge_drop(stats: &CompactionRewriteStats, items: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    #[cfg(test)]
+    if stats.is_merge() && items.len() > 1 && MERGE_DROPS_AN_ELEMENT_FOR_PLANT.with(|plant| plant.get()) {
+        items.pop();
+    }
+    let _ = (stats, items);
 }
 
 /// Batches written and blocks folded into them, so a guard can assert a round actually batched.

@@ -44,18 +44,15 @@ struct CapturedPortableSource {
     retained_slabs: crate::block_store::BlockStoreReadSnapshot,
     block_slab_ids: BTreeSet<u64>,
     pending: BTreeSet<(u64, u64, u64)>,
-    largest: u64,
 }
 
-fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeSet<(u64, u64, u64)>, u64), std::io::Error> {
+fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeSet<(u64, u64, u64)>), std::io::Error> {
     let mut ids = BTreeSet::new();
     let mut pending = BTreeSet::new();
-    let mut largest = 0;
     let mut observe = |slab, offset, length| {
         ids.insert(slab);
         if crate::wal_record::is_wal_resident(slab) {
             pending.insert((slab, offset, length));
-            largest = largest.max(length);
         }
     };
     {
@@ -84,7 +81,7 @@ fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeS
         for marker in bucket.tombstone_elements.iter() { observe(marker.block.0, marker.block.1, marker.block.2); }
     }
     snapshot.object_block_layouts.visit_stored_block_locations(observe);
-    Ok((ids, pending, largest))
+    Ok((ids, pending))
 }
 
 /// Rewrite the physical locations of a decoded, detached checkpoint image.
@@ -194,7 +191,7 @@ impl TemporalEngine {
                 snapshot
             };
             storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
-            let (block_slab_ids, pending, largest) = portable_dependencies(&snapshot)?;
+            let (block_slab_ids, pending) = portable_dependencies(&snapshot)?;
             let mut retained = crate::block_store::BlockStoreReadSnapshot::new(&self.block_store);
             for id in block_slab_ids.iter().copied().filter(|id| !crate::wal_record::is_wal_resident(*id)) {
                 let authority = self.block_store.capture_slab_read(id)
@@ -202,7 +199,7 @@ impl TemporalEngine {
                 retained.pin(authority)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
             }
-            Ok(CapturedPortableSource { snapshot, retained_slabs: retained, block_slab_ids, pending, largest })
+            Ok(CapturedPortableSource { snapshot, retained_slabs: retained, block_slab_ids, pending })
         })
     }
 
@@ -235,7 +232,7 @@ impl TemporalEngine {
         }
         let mut previous_pending = None;
         loop {
-            let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending, largest } =
+            let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending } =
                 self.capture_portable_source(shard_id, stamp_local_frontier)?;
             // This cursor belongs to the receiver's previous local image and is
             // never a statement about the producer's new checkpoint stream.
@@ -272,7 +269,6 @@ impl TemporalEngine {
             // durability barrier, as a SLICED pass: each slice holds the shard guard only to choose
             // and install its keys, the copy runs with no guard held, and the pass publishes once at
             // the end. A whole-shard hold here grew with the store.
-            let _ = largest;
             self.compact_shard_blocks_draining_sliced(shard_id, drain, COMPACTION_ROUND_BUCKETS)
                 .map_err(|err| std::io::Error::other(err.message))?;
         }

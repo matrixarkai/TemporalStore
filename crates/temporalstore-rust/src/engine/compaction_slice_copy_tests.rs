@@ -859,6 +859,94 @@ fn the_slab_mover_steps_one_slab_off_bounded_by_buckets_and_bytes() {
     }
 }
 
+/// The distinct blocks the live index names for one object.
+fn blocks_of(engine: &TemporalEngine, object_key: &str) -> usize {
+    engine.shards.with_state(1, |owner_state| {
+        collect_live_block_entries(owner_state.unwrap())
+            .into_iter()
+            .filter(|entry| &*entry.object_key == object_key)
+            .map(|entry| (entry.address.block_slab_id(), entry.address.offset()))
+            .collect::<BTreeSet<_>>()
+            .len()
+    })
+}
+
+/// A hash field read that reports a failed read as missing instead of failing the test.
+fn try_hash_field(engine: &TemporalEngine, field: &str) -> Option<Vec<u8>> {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::HashGet { key: "catalog".into(), field: field.to_string() },
+    });
+    match (response.status.ok, response.response) {
+        (true, CommandResponse::Bytes { value }) => value,
+        _ => None,
+    }
+}
+
+/// The fields of the seeded hash that do not read back their value.
+fn wrong_fields(engine: &TemporalEngine) -> Vec<usize> {
+    (0..FIELDS)
+        .filter(|i| try_hash_field(engine, &format!("f-{i}")) != Some(vec![*i as u8; 64]))
+        .collect()
+}
+
+/// One merge of the seeded hash, with or without the planted element drop. Returns the engine, its
+/// directory, the hash's block count before and after, and the fields that read back wrong.
+fn merge_the_seeded_hash(plant: bool) -> (TemporalEngine, tempfile::TempDir, usize, usize, Vec<usize>) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    seed_hash(&engine);
+    let before = blocks_of(&engine, "catalog");
+    assert!(
+        before > super::compaction_slices::MERGE_MAX_BLOCKS_PER_TIER,
+        "CONTROL: the hash holds {before} blocks, too few for a tier to overflow"
+    );
+    let mut cursor = None;
+    let mut candidates = Vec::new();
+    loop {
+        let scan = engine.merge_scan_step(1, &mut cursor, crate::engine::MERGE_SCAN_BUCKETS_PER_STEP);
+        candidates.extend(scan.candidates);
+        if scan.wrapped {
+            break;
+        }
+    }
+    let candidate = candidates
+        .into_iter()
+        .find(|candidate| &*candidate.object_key == "catalog")
+        .expect("CONTROL: the hint did not pick the hash's small blocks");
+    assert_eq!(candidate.blocks.len(), before, "the hint picked {} of {before} blocks", candidate.blocks.len());
+    super::compaction::MERGE_DROPS_AN_ELEMENT_FOR_PLANT.with(|drop| drop.set(plant));
+    let merged = engine.merge_object_blocks(1, &candidate);
+    super::compaction::MERGE_DROPS_AN_ELEMENT_FOR_PLANT.with(|drop| drop.set(false));
+    assert!(merged.expect("the merge failed"), "the merge did not run");
+    let after = blocks_of(&engine, "catalog");
+    let wrong = wrong_fields(&engine);
+    (engine, dir, before, after, wrong)
+}
+
+/// THE MERGE FOLDS AN OBJECT'S SMALL BLOCKS AND KEEPS EVERY ELEMENT. Twelve fields written one by
+/// one are twelve small blocks, one size tier holding more than two, so the hint picks all twelve;
+/// the merge re-batches them into fewer blocks, every field reads back its value, the tally agrees,
+/// and a restart serves the same.
+#[test]
+fn the_merge_folds_an_objects_small_blocks_and_keeps_every_element() {
+    let (engine, dir, before, after, wrong) = merge_the_seeded_hash(false);
+    assert!(wrong.is_empty(), "the merge lost or changed fields {wrong:?}");
+    assert!(after < before, "the merge left the hash on {after} blocks, from {before}");
+    assert_tally_agrees(&engine, "after the merge");
+    drop(engine);
+    let restarted = open(dir.path());
+    assert_eq!(wrong_fields(&restarted), Vec::<usize>::new(), "a field is wrong after a restart");
+}
+
+/// THE PLANT: the merge folds a batch without its last element while still pointing that element at
+/// the batch. Some field must then read back wrong, or the test above could pass while losing one.
+#[test]
+fn with_the_planted_drop_the_merge_loses_an_element() {
+    let (_engine, _dir, _before, _after, wrong) = merge_the_seeded_hash(true);
+    assert!(!wrong.is_empty(), "with the planted drop every field still read back, so the merge test proves nothing");
+}
+
 /// A DIRECT COMPACTION OF A SHARD WITH LIVE BLOCKS ON ITS WRITER'S SLAB SUCCEEDS. The pass appends to
 /// that slab, so it is the pass's target and is not drained: the operator's compact request moves
 /// every other live block and leaves the writer's slab where it is. Naming the writer's slab in the
