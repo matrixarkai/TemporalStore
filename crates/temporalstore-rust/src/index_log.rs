@@ -13,7 +13,12 @@ use thiserror::Error;
 mod background_flush;
 mod catalog_prefix_gc;
 mod storage;
-use storage::{StorageFile, StorageMetadata};
+use storage::{
+    active_index_log, index_log_path, index_log_segment_paths, index_log_total_bytes,
+    sealed_index_log_path, sealed_index_log_span, sync_parent_dir, sync_parent_dir_observed,
+    CapturedPieceIdentity, IndexSegmentSpan, StorageFile, StorageMetadata, INDEX_LOG_SUFFIX,
+    INDEX_SEGMENT_UNREFLECTED, LEGACY_INDEX_LOG_SUFFIX,
+};
 pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 #[cfg(test)]
 pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
@@ -3155,12 +3160,8 @@ impl FailedIndexAppend {
     fn check_target(&self, max_len: u64) -> std::io::Result<()> {
         let held = self.file.metadata()?;
         let named = storage::metadata(&self.path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if held.dev() != named.dev() || held.ino() != named.ino() {
-                return Err(std::io::Error::other("Index rollback file identity changed"));
-            }
+        if !storage::same_piece(&held, &named) {
+            return Err(std::io::Error::other("Index rollback file identity changed"));
         }
         if held.len() != named.len() || held.len() < self.prefix_end || held.len() > max_len {
             return Err(std::io::Error::other("Index rollback length changed"));
@@ -6142,65 +6143,6 @@ impl Default for LocalIndexLogStore {
     }
 }
 
-/// The suffix an index log is written with.
-///
-/// Its records are binary -- the same framing the write-ahead log uses, a frame magic then a
-/// payload -- and have been since the log stopped encoding JSON. A store written before this
-/// carries the older name, which claimed a format it no longer held.
-const INDEX_LOG_SUFFIX: &str = "bin";
-
-/// What the same file used to be called. Still read, never written.
-///
-/// Dropping it rather than keeping it would find no index log where one exists, which reads as an
-/// empty log rather than an error -- and an empty index log is a silently emptier shard.
-const LEGACY_INDEX_LOG_SUFFIX: &str = "jsonl";
-
-fn index_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
-    // Counted here as well as in `active_index_log`, and BEFORE the branches, so the probe is
-    // "how many times was the active piece resolved, by any route" rather than "by the new
-    // route". A change that put the append back on this function would otherwise read as free.
-    #[cfg(test)]
-    probe::APPEND_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let renamed = root.join(format!("shard-{shard_id}.indexlog.{INDEX_LOG_SUFFIX}"));
-    if storage::exists(&renamed) {
-        return renamed;
-    }
-    // An existing store keeps the name it already has, so one shard's log is never split across
-    // two names. A store with neither is new, and starts under the current one.
-    let legacy = root.join(format!("shard-{shard_id}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
-    if storage::exists(&legacy) {
-        return legacy;
-    }
-    renamed
-}
-
-/// The file the shard's log is being written to, AND how many bytes are in it, in ONE probe.
-///
-/// [`index_log_path`] answers the first question with `exists()`, and the roll then asked
-/// `metadata()` for the second -- of the same path, a syscall later. `Path::exists()` IS
-/// `metadata().is_ok()`, so the existence answer was already inside the length answer and the
-/// append was buying it twice. This asks once and returns both.
-///
-/// The three-way answer is [`index_log_path`]'s, unchanged: the current name when it is there,
-/// the legacy name when only that is, and the current name when neither is -- so one shard's
-/// log is still never split across two names.
-///
-/// A length of 0 means an empty file OR no file, and both are "nothing to seal", which is the
-/// only thing the caller asks the length for.
-fn active_index_log(root: &Path, shard_id: ShardId) -> (PathBuf, u64) {
-    #[cfg(test)]
-    probe::APPEND_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let renamed = root.join(format!("shard-{shard_id}.indexlog.{INDEX_LOG_SUFFIX}"));
-    if let Ok(metadata) = storage::metadata(&renamed) {
-        return (renamed, metadata.len());
-    }
-    let legacy = root.join(format!("shard-{shard_id}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
-    if let Ok(metadata) = storage::metadata(&legacy) {
-        return (legacy, metadata.len());
-    }
-    (renamed, 0)
-}
-
 #[cfg(test)]
 thread_local! {
     /// Times THIS THREAD had `active_piece_len` ask the filesystem for the active piece's length
@@ -6388,32 +6330,6 @@ pub fn set_index_log_segment_bytes_for_test(threshold: Option<u64>) {
     INDEX_SEGMENT_BYTES_OVERRIDE.with(|value| value.set(threshold));
 }
 
-/// What a sealed piece of the index log holds -- read from its NAME, not from the file.
-///
-/// Reclaim decides entirely from these three numbers, so deciding costs a `read_dir` entry rather
-/// than a pass over the piece. They are written when the piece is sealed, which happens after a
-/// complete append, so each one is final.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IndexSegmentSpan {
-    /// The first sequence in the piece.
-    start: u64,
-    /// One PAST the last sequence in the piece: the piece holds `start..end`.
-    ///
-    /// NOT the record count, though it used to be. Sequences are assigned `last + 1` with no
-    /// holes, but the post-dump sweep rewrites the piece being WRITTEN and keeps an interior
-    /// subset of it, so once that piece is sealed its span is wider than its contents. `end -
-    /// start` is therefore an UPPER BOUND on how many records the piece holds -- see the note on
-    /// the two sweeps that report it.
-    end: u64,
-    /// The highest WAL anchor the dumped base must reach before this whole piece is reflected.
-    ///
-    /// Normally the highest anchor any record in the piece carries. [`INDEX_SEGMENT_UNREFLECTED`]
-    /// when some record in the piece carries NO anchor and still carries content the fold would
-    /// apply: no dump reflects such a record, so no anchor makes the piece droppable and the
-    /// piece must say so in the one number the sweep reads.
-    max_applied_wal: u64,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IndexReadMode {
     Locked,
@@ -6454,42 +6370,6 @@ struct CapturedRelocationPiece {
     span: IndexSegmentSpan,
     identity: CapturedPieceIdentity,
     reflection: PieceReflection,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CapturedPieceIdentity {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-}
-
-impl CapturedPieceIdentity {
-    fn permits_append(&self, after: &Self) -> bool {
-        #[cfg(unix)]
-        {
-            self.device == after.device && self.inode == after.inode && after.len >= self.len
-        }
-        #[cfg(not(unix))]
-        {
-            after.len >= self.len
-        }
-    }
-
-    fn of(metadata: &StorageMetadata) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Ok(Self {
-            len: metadata.len(),
-            modified: metadata.modified()?,
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
-        })
-    }
 }
 
 #[derive(Default)]
@@ -6684,28 +6564,6 @@ fn note_active_append(
     }
 }
 
-/// The anchor a piece names when nothing can prove the dumped base reflects it.
-///
-/// A SATURATED anchor rather than a fourth field in the name, and the difference is a
-/// compatibility window. `max_applied_wal` has exactly one consumer -- the `>` in
-/// the reflected sweep -- and `u64::MAX` is 20 digits, which is what `{:020}`
-/// already writes, so the name keeps its shape, its length and its three-field parse. A binary
-/// that predates this reads the name, finds the piece, folds it, and asks the SAME comparison,
-/// so it declines to unlink it too. A fourth field would instead make the piece fail
-/// [`sealed_index_log_span`]'s `if parts.next().is_some()` check on such a binary, and a piece
-/// that does not parse is not stale -- it is INVISIBLE, which loses more than the hole this
-/// closes. The saturation is safe in the other direction as well: a piece that named this by
-/// some other route is merely retained.
-const INDEX_SEGMENT_UNREFLECTED: u64 = u64::MAX;
-
-fn sealed_index_log_path(root: &Path, shard_id: ShardId, span: IndexSegmentSpan) -> PathBuf {
-    // Zero-padded so the names sort into log order, which is the order the pieces are read in.
-    root.join(format!(
-        "shard-{shard_id}.indexlog.{:020}-{:020}-{:020}.{INDEX_LOG_SUFFIX}",
-        span.start, span.end, span.max_applied_wal
-    ))
-}
-
 /// Add one sealed piece's share to a gate summary: the records its name says it holds, how many of
 /// them sit below the floor, and the bytes those occupy (the piece's length scaled by the removable
 /// share, exact for a piece wholly below or wholly above the floor).
@@ -6726,31 +6584,6 @@ fn add_sealed_piece(
             .removable_bytes
             .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
     }
-}
-
-/// Whether this file is a sealed piece of the given shard's index log, and what it holds.
-///
-/// The piece being written has no numbers in its name, so it is not one of these.
-fn sealed_index_log_span(path: &Path, shard_id: ShardId) -> Option<IndexSegmentSpan> {
-    let name = path.file_name()?.to_str()?;
-    let middle = name.strip_prefix(&format!("shard-{shard_id}.indexlog."))?;
-    // Either suffix is a piece of the log. A store part-way through the rename holds both, and
-    // reading only one of them would silently skip whichever half it did not recognise.
-    let middle = middle
-        .strip_suffix(&format!(".{INDEX_LOG_SUFFIX}"))
-        .or_else(|| middle.strip_suffix(&format!(".{LEGACY_INDEX_LOG_SUFFIX}")))?;
-    let mut parts = middle.split('-');
-    let start = parts.next()?.parse().ok()?;
-    let end = parts.next()?.parse().ok()?;
-    let max_applied_wal = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(IndexSegmentSpan {
-        start,
-        end,
-        max_applied_wal,
-    })
 }
 
 /// Every file that makes up a shard's index log, oldest first, with the one being written last.
@@ -6812,33 +6645,6 @@ pub(crate) fn delta_record_is_reflected_by(record: &IndexDeltaRecord, base_ancho
     #[cfg(test)]
     probe::note_fold_decision(record, base_anchor, reflected);
     reflected
-}
-
-fn index_log_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
-    #[cfg(test)]
-    probe::DIR_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut sealed = storage::list(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter_map(|path| sealed_index_log_span(&path, shard_id).map(|span| (span.start, path)))
-        .collect::<Vec<_>>();
-    sealed.sort_by_key(|(start, _)| *start);
-    let mut paths = sealed.into_iter().map(|(_, path)| path).collect::<Vec<_>>();
-    paths.push(index_log_path(root, shard_id));
-    #[cfg(test)]
-    probe::PIECE_PATHS.fetch_add(paths.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    paths
-}
-
-/// Bytes of every piece of this shard's index log, sealed pieces included.
-fn index_log_total_bytes(root: &Path, shard_id: ShardId) -> u64 {
-    index_log_segment_paths(root, shard_id)
-        .into_iter()
-        .filter_map(|path| storage::metadata(&path).ok())
-        .map(|metadata| metadata.len())
-        .sum()
 }
 
 /// What the piece being written holds, by walking it.
@@ -7080,23 +6886,6 @@ pub(crate) fn delta_record_carries_content_of<K>(record: &IndexDeltaRecord<K>) -
         || record.meta.is_some()
         || !record.key_states.is_empty()
         || record.upsert.replacement_keys().is_some()
-}
-
-fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
-    sync_parent_dir_observed(path).map(|_| ())
-}
-
-fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
-    if let Some(parent) = path.parent() {
-        // A DIRECTORY handle, opened only to `fsync` it: no byte is ever read through it, so
-        // it takes no tally. Spelled in full for the same reason the two creates above are.
-        if let Ok(dir) = storage::open_read(parent) {
-            crate::durability_metrics::record_barrier("engine_index_log_dir");
-            dir.sync_all()?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]
