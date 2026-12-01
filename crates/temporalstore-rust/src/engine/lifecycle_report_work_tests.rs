@@ -252,6 +252,25 @@ fn execution_plan_uses_dirty_metadata_without_block_summaries() {
             assert!(execution.bucket_summaries.is_none());
             assert!(detailed.bucket_summaries.is_some());
             detailed.bucket_summaries = None;
+            // A CAPPED EXECUTION PLAN READS ONLY THE DIRTY BUCKETS ITS CAP CAN REACH (#3640): the
+            // oldest claims first, a slice of unclaimed buckets and a slice of claimed ones, each at
+            // most the cap. The detailed plan lists every dirty bucket. So the dirty LISTS differ by
+            // design; the dump decision and the count must not.
+            let reach = 2 * 4;
+            assert!(
+                execution.dirty_buckets.len() <= reach,
+                "the capped plan read {} dirty buckets, more than its cap reaches ({reach})",
+                execution.dirty_buckets.len()
+            );
+            assert!(
+                execution.dirty_buckets.iter().all(|bucket| detailed.dirty_buckets.contains(bucket)),
+                "the capped plan read a dirty bucket the detailed plan does not have: {:?} vs {:?}",
+                execution.dirty_buckets, detailed.dirty_buckets
+            );
+            assert_eq!(execution.dirty_bucket_count, detailed.dirty_bucket_count, "count={count}");
+            assert_eq!(execution.selected_dump_buckets, detailed.selected_dump_buckets, "count={count}");
+            // Everything else is the same plan.
+            detailed.dirty_buckets = execution.dirty_buckets.clone();
             assert_eq!(execution, detailed);
             // The detailed summaries are folded from refs copied out under the owner read, not from
             // an inversion of the shard's block identities, so neither plan builds one any more. The
