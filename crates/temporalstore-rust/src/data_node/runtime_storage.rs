@@ -5500,16 +5500,30 @@ mod wal_dump_stage_tests {
         assert_eq!(differ, 0, "the planted run changed {differ} read(s)");
     }
 
-    /// A quiet store: old strings in the log, everything dumped, no writes, then `ticks` rounds of
-    /// the log-dump slot at the shipped options. Returns (log-resident strings before the ticks,
-    /// dumps the ticks started).
-    fn quiet_store_ticks(plant: bool, ticks: usize) -> (usize, u64) {
+    /// A quiet store: old strings and hash fields in the log, everything dumped, no writes, then
+    /// `ticks` rounds of the log-dump slot at the shipped options. Returns (log-resident blocks
+    /// before the first dump, after it, dumps the ticks started).
+    fn quiet_store_ticks(plant: bool, ticks: usize) -> (usize, usize, u64) {
         let _value_once = crate::engine::value_once_in_test(true);
         let root = tempfile::tempdir().unwrap();
         let (engine, runtime) = runtime_over(root.path());
+        // Containers written on the log-carried path keep their elements in the log until a dump
+        // moves them, so the first dump below runs the container mover.
+        let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+        assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: SHARD, config }).ok);
         for item in 0..2_000 {
             write(&engine, item);
         }
+        for item in 0..64usize {
+            for field in 0..4usize {
+                assert!(engine.execute(crate::types::ExecuteRequest { shard_id: SHARD,
+                    command: crate::types::Command::HashSet {
+                        key: format!("quiet-hash-{item:03}"), field: format!("f{field}"), value: vec![b'h'; 24],
+                    },
+                }).status.ok);
+            }
+        }
+        let before_dump = engine.wal_resident_block_count(SHARD);
         WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(plant));
         // One dump through the byte gate opened, so the ticks start from a clean dirty set.
         let forced = StorageManagerOptions {
@@ -5526,25 +5540,29 @@ mod wal_dump_stage_tests {
             assert!(report.status.ok, "{report:?}");
         }
         WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(false));
-        (resident, dumps() - before)
+        (before_dump, resident, dumps() - before)
     }
 
-    /// A QUIET STORE DOES NOT DUMP. With old strings still in the log and no write, the shipped
-    /// gate has nothing to answer: eight rounds start no dump. The shape this replaced moved
-    /// strings inside every dump, the move left buckets dirty with no log claim, and that opened
-    /// the next round's dump, so the stage dumped back to back with no writes at all.
+    /// A QUIET STORE DOES NOT DUMP. With old strings and hash fields in the log and no write, the
+    /// shipped gate has nothing to answer: eight rounds start no dump. The shape this replaced
+    /// moved strings inside every dump, the move left buckets dirty with no log claim, and that
+    /// opened the next round's dump, so the stage dumped back to back with no writes at all. The
+    /// first dump moves the hash fields, and the container mover marks their keys dirty before
+    /// that dump's capture, so the same dump clears them and they cannot open the next one.
     /// PLANT: `WAL_STAGE_MOVES_STRINGS_FOR_PLANT`; `a_quiet_store_planted_to_move_strings_keeps_dumping`.
     #[test]
     fn a_quiet_store_with_old_strings_in_the_log_does_not_dump() {
-        let (resident, dumps) = quiet_store_ticks(false, 8);
-        // NON-VACUITY: the old strings are there for a move to find.
+        let (before_dump, resident, dumps) = quiet_store_ticks(false, 8);
+        eprintln!("before_dump={before_dump} after_dump={resident} dumps={dumps}");
+        // NON-VACUITY: the first dump ran the container mover, and the old strings stayed.
+        assert!(resident < before_dump, "CONTROL: the first dump moved no hash field ({before_dump} then {resident})");
         assert!(resident > 0, "CONTROL: no string was log-resident after the first dump");
         assert_eq!(dumps, 0, "a quiet store started {dumps} dump(s) in 8 rounds");
     }
 
     #[test]
     fn a_quiet_store_planted_to_move_strings_keeps_dumping() {
-        let (_, dumps) = quiet_store_ticks(true, 8);
+        let (_, _, dumps) = quiet_store_ticks(true, 8);
         assert!(dumps >= 2, "PLANT: the move inside the dump started only {dumps} dump(s) in 8 rounds");
     }
 
