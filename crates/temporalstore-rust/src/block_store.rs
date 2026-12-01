@@ -2429,15 +2429,15 @@ impl BlockStore {
             Ok(outcome) => (outcome, namespace_error),
             Err(error) => (Default::default(), Some(error.to_string())),
         };
-        let (owned_writers, mut owned_highest_id, mut owned_recovery_error, failed_owners) =
-            match if recovery_error.is_none() { owned_writer::recover_owned_writers(&root, &mut slabs, &namespace) }
+        // The open reads only the NAMES of the owned slabs' reservations and cursors: it fences
+        // allocation and notes which shards have a writer to resume. Their rows, their slab
+        // inspection and their writers come in when each shard's load adopts them.
+        let (mut owned_highest_id, mut owned_recovery_error, unadopted_owners) =
+            match if recovery_error.is_none() { owned_writer::scan_owned_names(&root) }
                 else { Err(std::io::Error::other("physical identity recovery failed").into()) } {
-                Ok(recovered) => (recovered.writers, recovered.highest, None, recovered.failed),
-                Err(error) => (BTreeMap::new(), 0, Some(error.to_string()), BTreeMap::new()),
+                Ok(names) => (names.highest, None, names.cursors),
+                Err(error) => (0, Some(error.to_string()), BTreeSet::new()),
             };
-        // A shard whose cursor did not recover leaves the catalog as the manifest had it: the
-        // open neither truncates a slab nor rewrites the manifest on its behalf.
-        let writer_damaged = !failed_owners.is_empty();
         // Reads are fenced only when physical identity could not be recovered: without it a
         // file under a slab's name cannot be trusted to be that slab. A writer cursor or restore
         // watermark that fails recovery fences writes alone, and every readable byte stays
@@ -2517,7 +2517,6 @@ impl BlockStore {
         let open_file_bytes_read = loaded_bytes.saturating_add(reconciled.file_bytes_read);
         let open_file_reads = loaded_reads.saturating_add(reconciled.file_reads);
         manifest_rebuilt |= slab_manifest_reconciled_on_open;
-        manifest_rebuilt |= !owned_writers.is_empty();
         ensure_slab_descriptor(
             &mut slabs,
             &root,
@@ -2534,7 +2533,7 @@ impl BlockStore {
             .get(&block_slab_id)
             .map(|slab| slab.readable_prefix_physical_bytes);
         if let Some(readable_prefix) =
-            active_readable_prefix.filter(|_| owned_recovery_error.is_none() && !writer_damaged)
+            active_readable_prefix.filter(|_| owned_recovery_error.is_none())
         {
             if readable_prefix < write_offset {
                 if let Ok(file) = OpenOptions::new()
@@ -2569,7 +2568,7 @@ impl BlockStore {
                 slab_operations::Operations::default()
             }
         };
-        if manifest_rebuilt && owned_recovery_error.is_none() && !writer_damaged {
+        if manifest_rebuilt && owned_recovery_error.is_none() {
             if let Err(error) = slab_manifest::persist_slab_manifest_with_identity(&root, &slabs.snapshot(), &namespace, &mut stats) {
                 owned_recovery_error = Some(error.to_string());
             }
@@ -2585,7 +2584,7 @@ impl BlockStore {
             owners: slabs.owner_index(),
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
-            owned_writers, options, owned_recovery_error, failed_owners,
+            options, owned_recovery_error, unadopted_owners,
         ));
         let write_accounting = Arc::new(AppendAccounting::default());
         write_accounting.attach_directory(&owned_directory);

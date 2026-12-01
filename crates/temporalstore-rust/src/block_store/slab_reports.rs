@@ -225,6 +225,12 @@ impl BlockStore {
     /// A shard's load adopts the slabs its meta lists. A row the meta names as this shard's
     /// takes the shard as its owner; a row the meta names as another shard's is skipped. A slab
     /// already owned by a different shard is refused before anything changes.
+    ///
+    /// The store's open builds no row for a shard's slabs and resumes no shard's writer, so the
+    /// shard's first adoption in this store's lifetime also brings them in: a slab reserved for
+    /// the shard with no row in its meta refuses the load before anything changes, the writer
+    /// slab and the active slabs are read and verified, and the writer resumes at its cursor. A
+    /// later adoption of the same shard only refines its rows.
     pub fn adopt_shard_slabs(
         &self,
         shard_id: u64,
@@ -235,7 +241,27 @@ impl BlockStore {
             .filter(|entry| entry.owner_shard_id.is_none() || entry.owner_shard_id == Some(shard_id))
             .cloned()
             .collect::<Vec<_>>();
-        self.install_catalog_rows(&rows)
+        if self.owned_directory.has_adopted(shard_id) {
+            return self.install_catalog_rows(&rows);
+        }
+        let reserved = self.check_shard_reservations(shard_id, &rows)?;
+        // The shard's rows this adoption adds. A refused adoption takes them out again, so a
+        // shard that did not load leaves no row the collector could act on.
+        let inner = self.catalog();
+        let added = rows
+            .iter()
+            .filter(|entry| entry.owner_shard_id == Some(shard_id))
+            .map(|entry| entry.block_slab_id)
+            .filter(|id| !inner.slabs.contains_key(id))
+            .collect::<BTreeSet<_>>();
+        drop(inner);
+        let adopted = self.install_catalog_rows(&rows).and_then(|installed| {
+            self.recover_shard_writer(shard_id, &reserved).map(|recovered| installed || recovered)
+        });
+        if adopted.is_err() {
+            self.withdraw_adopted_rows(shard_id, &added);
+        }
+        adopted
     }
 
     fn install_catalog_rows(
@@ -370,6 +396,10 @@ impl BlockStore {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
             for id in self.bound_slab_ids_at(&root)? {
+                // A slab with no row belongs to a shard that has not adopted it yet.
+                if !slabs.contains_key(&id) {
+                    continue;
+                }
                 let _incarnation = self.slab_read_guard(id)?;
                 let bytes = LocalSlabBackend::with_owners(&root, &self.read_view.owners)
                     .read_all(id, &mut tally)?
