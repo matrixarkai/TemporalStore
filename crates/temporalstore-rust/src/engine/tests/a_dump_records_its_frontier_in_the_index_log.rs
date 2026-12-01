@@ -418,3 +418,70 @@ fn the_collector_keeps_a_bucket_record_above_the_base() {
     let kept = plan(false);
     assert!(kept <= oldest_above, "the plan retains from {kept} and would collect bucket record {oldest_above}");
 }
+
+/// A LATER DUMP LEAVES THE BASE ALONE, AND A RELOAD AFTER THE LOG IS RECLAIMED FINDS EVERY KEY. The
+/// first dump of a fresh shard writes its base; the second writes only its bucket records and its
+/// frontier, the reclaim truncates the log past the base's anchor, and the reload builds the shard
+/// from the base and the records. A string and a set are both checked, so a container's members
+/// are recovered from the records too.
+///
+/// Plant: `IGNORE_BUCKET_RECORDS_AT_LOAD`, a load that folds no record: the second round's writes
+/// are then in neither the base nor the log.
+#[test]
+fn a_later_dump_leaves_the_base_and_a_reload_finds_every_key() {
+    fn members(engine: &TemporalEngine, key: &str) -> Vec<Vec<u8>> {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command: Command::SetMembers { key: key.into() } });
+        assert!(response.status.ok, "{key}: {:?}", response.status);
+        match response.response {
+            CommandResponse::Members { members } => members,
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    fn add(engine: &TemporalEngine, key: &str, member: &str) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::SetAdd { key: key.into(), member: member.as_bytes().to_vec() },
+        });
+        assert!(response.status.ok, "{key}: {:?}", response.status);
+    }
+    let run = |plant: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_after_first, removed) = {
+            let engine = open(dir.path());
+            for item in 0..16 {
+                set(&engine, &format!("later-{item:02}"), &[b'a'; 48]);
+            }
+            add(&engine, "later-set", "one");
+            dump_everything(&engine, true);
+            let base_after_first = std::fs::read(engine.index_path(1)).expect("the first dump writes the base");
+            for item in 0..16 {
+                set(&engine, &format!("later-{item:02}"), &[b'b'; 48]);
+            }
+            add(&engine, "later-set", "two");
+            dump_everything(&engine, true);
+            assert_eq!(
+                std::fs::read(engine.index_path(1)).unwrap(),
+                base_after_first,
+                "the second dump rewrote the base",
+            );
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let report = engine.apply_storage_wal_reclaim(plan);
+            (base_after_first, report.wal_records_removed)
+        };
+        let _ = base_after_first;
+        assert!(removed > 0, "vacuous: the reclaim removed no log record");
+        crate::engine::engine_persistence::IGNORE_BUCKET_RECORDS_AT_LOAD.with(|cell| cell.set(plant));
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+        crate::engine::engine_persistence::IGNORE_BUCKET_RECORDS_AT_LOAD.with(|cell| cell.set(false));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        let mut lost = (0..16)
+            .filter(|item| get(&reopened, &format!("later-{item:02}")) != Some(vec![b'b'; 48]))
+            .count();
+        if members(&reopened, "later-set") != vec![b"one".to_vec(), b"two".to_vec()] {
+            lost += 1;
+        }
+        lost
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the records being folded");
+    assert_eq!(run(false), 0, "a reload after a dump that left the base alone lost keys");
+}
