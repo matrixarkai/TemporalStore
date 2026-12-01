@@ -509,6 +509,142 @@ pub(crate) struct EvictionStageTally {
     pub(crate) last: crate::engine::reports::StorageEvictionReport,
 }
 
+impl DataNodeRuntime {
+    /// THE EVICT STAGE, ONE CALL. Expire then evict is the memory stage; this is its second half,
+    /// callable on its own so a caller that runs the memory stage every tick does not have to go
+    /// through the whole round (which builds the pressure snapshot and its plan first). `None` when
+    /// evict is switched off. With no memory limit it returns `no_memory_limit` before it reads
+    /// anything; below the limit it reads the cached resident total once and returns.
+    pub(crate) fn evict_step(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+    ) -> Option<crate::engine::reports::StorageEvictionReport> {
+        if !options.enable_evict {
+            return None;
+        }
+        let configured_limit = crate::engine::reports::configured_eviction_memory_limit(
+            options.eviction_memory_pressure_threshold, options.index_resident_limit_bytes,
+        );
+        let index_bound_is_the_gate = options.index_resident_limit_bytes > 0
+            && (options.eviction_memory_pressure_threshold == 0
+                || options.index_resident_limit_bytes < options.eviction_memory_pressure_threshold);
+        let engine = self.inner.storage_engine(shard_id);
+        // NO LIMIT, NO MEASUREMENT. With neither limit set the stage returns before it reads
+        // anything, so an idle call takes no shard guard; the report's byte fields stay 0.
+        let Some(stage_threshold) = configured_limit else {
+            return Some(crate::engine::reports::StorageEvictionReport {
+                shard_id,
+                mode: "evict_cache".to_string(),
+                batch_limit: options.eviction_batch_limit,
+                dump_before_evict: options.eviction_dump_before_evict,
+                skipped_reason: "no_memory_limit".to_string(),
+                ..Default::default()
+            });
+        };
+        if options.eviction_count_limit == 0 || options.eviction_batch_limit == 0 {
+            let resident = engine.bucket_index_resident_bytes(shard_id);
+            let gate_open = resident > stage_threshold;
+            return Some(crate::engine::reports::StorageEvictionReport {
+                shard_id,
+                mode: if index_bound_is_the_gate { "index_resident_bound" } else { "evict_cache" }.to_string(),
+                pressure_before: resident,
+                pressure_after: resident,
+                bucket_index_bytes_before: resident,
+                bucket_index_bytes_after: resident,
+                memory_pressure_threshold: stage_threshold,
+                pressure_gate_open: gate_open,
+                batch_limit: options.eviction_batch_limit,
+                dump_before_evict: options.eviction_dump_before_evict,
+                cooldown: gate_open,
+                skipped_reason: if gate_open && options.eviction_count_limit == 0 {
+                    "eviction_count_limit"
+                } else if gate_open {
+                    "eviction_batch_limit"
+                } else if index_bound_is_the_gate {
+                    "index_resident_below_bound"
+                } else {
+                    "memory_pressure_below_threshold"
+                }.to_string(),
+                ..Default::default()
+            });
+        }
+        // ONE batch function for both arms, so the repeat path cannot call a different gate
+        // from the first one. It did not, and could not, when there was only one gate; with
+        // two it is the obvious way to get a stage that opens on one and loops on the other.
+        let batch = |budget: usize| {
+            if index_bound_is_the_gate {
+                engine.apply_index_resident_bound(
+                    shard_id,
+                    options.index_resident_limit_bytes,
+                    budget,
+                )
+            } else {
+                engine.apply_storage_eviction(
+                    shard_id,
+                    options.eviction_memory_pressure_threshold,
+                    budget,
+                    options.eviction_dump_before_evict,
+                    // NEVER, AND THERE IS NO LONGER A SETTING THAT COULD MAKE IT TRUE. This
+                    // took `options.eviction_delete_drop`, and `delete_drop` calls
+                    // `delete_record` on every live object in its victim buckets and then
+                    // writes a `CommonDelete` tombstone per key -- so it does not drop a
+                    // resident copy, it removes the model-map entry that is the only thing
+                    // pointing at the payload block, and makes the removal survive replay.
+                    // Measured on 600 acknowledged keys: 18 deleted, 18 missing cold, still
+                    // missing after a reload. Relieving memory pressure must never destroy the
+                    // only reachable copy of live data. The literal is the route's absence.
+                    false,
+                )
+            }
+        };
+        // The bar `still_over` is read against has to be the one the gate used, or the stage
+        // keeps taking batches against a number nobody set. At the bound this term stops being
+        // vacuous for the first time: a non-zero bar can actually be reached.
+        let bounded_batch = |remaining_budget: usize| {
+            let limit = options.eviction_batch_limit.min(remaining_budget);
+            batch(limit)
+        };
+        let first = bounded_batch(options.eviction_count_limit);
+        Some(run_eviction_stage(
+            stage_threshold,
+            options.eviction_count_limit,
+            first,
+            bounded_batch,
+        )
+        .into_stage_report())
+    }
+
+    /// THE CACHE-BUDGET STAGE, ONE CALL, run right after evict when evict is switched on. What it
+    /// deletes is added to `eviction`'s dropped-object count. Returns the budget signal, if the
+    /// shard has a budget.
+    pub(crate) fn cache_budget_step(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        eviction: &mut Option<crate::engine::reports::StorageEvictionReport>,
+    ) -> Option<StorageManagerPressureSignal> {
+        let cache_reclaim = options.enable_evict.then(|| {
+            self.inner.reclaim_cache_budget(
+                shard_id,
+                options.eviction_batch_limit.min(options.eviction_count_limit),
+            )
+        }).flatten();
+        cache_reclaim.map(|(budget, bytes, reclaimed)| {
+            if let Some(report) = eviction.as_mut().filter(|_| reclaimed != 0) {
+                report.dropped_object_count = report.dropped_object_count.saturating_add(reclaimed);
+                report.skipped_reason.clear();
+            }
+            StorageManagerPressureSignal {
+                name: "cache_live_payload_bytes".to_string(),
+                observed: bytes,
+                threshold: budget.bytes,
+                over_threshold: bytes > budget.bytes,
+            }
+        })
+    }
+}
+
 impl EvictionStageTally {
     /// The stage's report: counts accumulated, `pressure_before` from the FIRST batch and
     /// `pressure_after` from the last.
@@ -1373,92 +1509,7 @@ fn record_pressure_phases(
         let index_bound_is_the_gate = options.index_resident_limit_bytes > 0
             && (options.eviction_memory_pressure_threshold == 0
                 || options.index_resident_limit_bytes < options.eviction_memory_pressure_threshold);
-        let mut eviction = options.enable_evict.then(|| {
-            let engine = self.inner.storage_engine(shard_id);
-            // NO LIMIT, NO MEASUREMENT. With neither limit set the stage returns before it reads
-            // anything, so an idle call takes no shard guard; the report's byte fields stay 0.
-            let Some(stage_threshold) = configured_limit else {
-                return crate::engine::reports::StorageEvictionReport {
-                    shard_id,
-                    mode: "evict_cache".to_string(),
-                    batch_limit: options.eviction_batch_limit,
-                    dump_before_evict: options.eviction_dump_before_evict,
-                    skipped_reason: "no_memory_limit".to_string(),
-                    ..Default::default()
-                };
-            };
-            if options.eviction_count_limit == 0 || options.eviction_batch_limit == 0 {
-                let resident = engine.bucket_index_resident_bytes(shard_id);
-                let gate_open = resident > stage_threshold;
-                return crate::engine::reports::StorageEvictionReport {
-                    shard_id,
-                    mode: if index_bound_is_the_gate { "index_resident_bound" } else { "evict_cache" }.to_string(),
-                    pressure_before: resident,
-                    pressure_after: resident,
-                    bucket_index_bytes_before: resident,
-                    bucket_index_bytes_after: resident,
-                    memory_pressure_threshold: stage_threshold,
-                    pressure_gate_open: gate_open,
-                    batch_limit: options.eviction_batch_limit,
-                    dump_before_evict: options.eviction_dump_before_evict,
-                    cooldown: gate_open,
-                    skipped_reason: if gate_open && options.eviction_count_limit == 0 {
-                        "eviction_count_limit"
-                    } else if gate_open {
-                        "eviction_batch_limit"
-                    } else if index_bound_is_the_gate {
-                        "index_resident_below_bound"
-                    } else {
-                        "memory_pressure_below_threshold"
-                    }.to_string(),
-                    ..Default::default()
-                };
-            }
-            // ONE batch function for both arms, so the repeat path cannot call a different gate
-            // from the first one. It did not, and could not, when there was only one gate; with
-            // two it is the obvious way to get a stage that opens on one and loops on the other.
-            let batch = |budget: usize| {
-                if index_bound_is_the_gate {
-                    engine.apply_index_resident_bound(
-                        shard_id,
-                        options.index_resident_limit_bytes,
-                        budget,
-                    )
-                } else {
-                    engine.apply_storage_eviction(
-                        shard_id,
-                        options.eviction_memory_pressure_threshold,
-                        budget,
-                        options.eviction_dump_before_evict,
-                        // NEVER, AND THERE IS NO LONGER A SETTING THAT COULD MAKE IT TRUE. This
-                        // took `options.eviction_delete_drop`, and `delete_drop` calls
-                        // `delete_record` on every live object in its victim buckets and then
-                        // writes a `CommonDelete` tombstone per key -- so it does not drop a
-                        // resident copy, it removes the model-map entry that is the only thing
-                        // pointing at the payload block, and makes the removal survive replay.
-                        // Measured on 600 acknowledged keys: 18 deleted, 18 missing cold, still
-                        // missing after a reload. Relieving memory pressure must never destroy the
-                        // only reachable copy of live data. The literal is the route's absence.
-                        false,
-                    )
-                }
-            };
-            // The bar `still_over` is read against has to be the one the gate used, or the stage
-            // keeps taking batches against a number nobody set. At the bound this term stops being
-            // vacuous for the first time: a non-zero bar can actually be reached.
-            let bounded_batch = |remaining_budget: usize| {
-                let limit = options.eviction_batch_limit.min(remaining_budget);
-                batch(limit)
-            };
-            let first = bounded_batch(options.eviction_count_limit);
-            run_eviction_stage(
-                stage_threshold,
-                options.eviction_count_limit,
-                first,
-                bounded_batch,
-            )
-            .into_stage_report()
-        });
+        let mut eviction = self.evict_step(shard_id, &options);
         if eviction.is_some() {
             executed_stages.push("evict".to_string());
             self.inner
@@ -1510,24 +1561,7 @@ fn record_pressure_phases(
         // project owner's decision. Same gate and same arguments as when it ran inside evict; what
         // it deletes is still added to the eviction report's dropped-object count, and its budget
         // signal is reported on this stage's own pressure decision.
-        let cache_reclaim = options.enable_evict.then(|| {
-            self.inner.reclaim_cache_budget(
-                shard_id,
-                options.eviction_batch_limit.min(options.eviction_count_limit),
-            )
-        }).flatten();
-        let cache_budget_signal = cache_reclaim.map(|(budget, bytes, reclaimed)| {
-            if let Some(report) = eviction.as_mut().filter(|_| reclaimed != 0) {
-                report.dropped_object_count = report.dropped_object_count.saturating_add(reclaimed);
-                report.skipped_reason.clear();
-            }
-            StorageManagerPressureSignal {
-                name: "cache_live_payload_bytes".to_string(),
-                observed: bytes,
-                threshold: budget.bytes,
-                over_threshold: bytes > budget.bytes,
-            }
-        });
+        let cache_budget_signal = self.cache_budget_step(shard_id, &options, &mut eviction);
         if options.enable_evict {
             executed_stages.push("cache_budget".to_string());
         } else {
