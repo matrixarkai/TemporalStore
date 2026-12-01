@@ -79,13 +79,16 @@ fn remove_generation(engine: &TemporalEngine, generation: u8) {
     }
 }
 
+/// Generation 1 on one slab, generation 2 and the removals of generation 1 on the next, and the
+/// shard's writer then on a third. The rolls are the SHARD'S writer: a shard appends through its own
+/// writer, so rolling the store's legacy writer seals nothing this shard wrote to.
 fn populated(root: &std::path::Path) -> TemporalEngine {
     let engine = open(root);
     write_generation(&engine, 1);
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     write_generation(&engine, 2);
     remove_generation(&engine, 1);
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     engine
 }
 
@@ -249,8 +252,16 @@ fn the_kept_table_equals_the_walk_through_expire_drained_compaction_and_purge() 
     // collects, and only then is every live block expected off the drained slabs.
     let _ = engine.dump_index_catalog(1);
     agree(&engine, "after the index dump that records the removals");
-    engine.block_store().roll_slab().unwrap();
-    let current = engine.block_store().current_block_slab_id();
+    // Seal the slab the SHARD'S writer is filling and drain every slab but the one it fills next. The
+    // store's legacy writer is not the one this shard appends through, so naming its slab as current
+    // left the shard's own open slab in the drain set, and a pass rightly leaves the writer's slab
+    // alone.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
+    let current = engine
+        .block_store()
+        .writer_slab_for_shard(1)
+        .unwrap()
+        .expect("the shard's writer has a slab after the roll");
     let drain: std::collections::BTreeSet<u64> = engine
         .block_store()
         .slab_ids()
