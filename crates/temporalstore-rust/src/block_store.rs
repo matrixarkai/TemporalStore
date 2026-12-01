@@ -3130,10 +3130,26 @@ impl BlockStore {
 
 
     pub(crate) fn has_delayed_destroy_slabs(&self) -> Result<bool, BlockStoreError> {
-        let root = self.inner.lock().expect("block store lock poisoned").root.clone();
+        let (root, epoch, arrivals) = {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            (inner.root.clone(), inner.quarantine_epoch, inner.quarantine_arrivals)
+        };
+        // AN EMPTY QUARANTINE IS RECORDED AS KNOWN EMPTY, when nothing entered or left it while it
+        // was listed. Without this a store that never set a slab aside never read as waiting, and
+        // every idle call of the slab stage listed the directory again to find nothing.
+        let known_empty = || {
+            let mut inner = self.inner.lock().expect("block store lock poisoned");
+            if inner.quarantine_epoch == epoch && inner.quarantine_arrivals == arrivals {
+                inner.quarantine_known_empty = true;
+                inner.quarantine_checked_arrivals = arrivals;
+            }
+        };
         let entries = match std::fs::read_dir(delayed_destroy_dir(&root)) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                known_empty();
+                return Ok(false);
+            }
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
@@ -3141,6 +3157,7 @@ impl BlockStore {
                 return Ok(true);
             }
         }
+        known_empty();
         Ok(false)
     }
 
