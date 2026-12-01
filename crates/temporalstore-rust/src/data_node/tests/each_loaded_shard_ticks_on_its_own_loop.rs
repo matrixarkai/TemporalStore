@@ -134,3 +134,75 @@ fn a_standalone_node_loop_runs_a_round_that_writes_a_slab() {
         blocks.display()
     );
 }
+
+/// The stage rows a runtime has recorded, by name and round count.
+fn stage_rounds(runtime: &DataNodeRuntime) -> std::collections::BTreeMap<String, u64> {
+    runtime
+        .stats()
+        .storage_manager_stage_timing
+        .into_iter()
+        .map(|(stage, timing)| (stage, timing.rounds_executed))
+        .collect()
+}
+
+/// A FAILED PREPARE ENDS THE TICK. It is counted and timed, and no later stage runs on that tick:
+/// no expire, no heavy stage, no metrics reap. The control: the next tick, with prepare working
+/// again, runs them. Shard 9, which no other test in this file uses, so the planted failure touches
+/// no other test. Planted fault: carrying on after the failure records the later stages' rows on
+/// the failed tick and turns this red.
+#[test]
+fn a_failed_prepare_ends_the_tick() {
+    use crate::data_node::round_budget::ShardRoundState;
+    let engine = TemporalEngine::default();
+    engine.load_shard(9);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+
+    tick_probe::fail_prepare(Some(9));
+    runtime.run_storage_manager_tick(9, &options, &mut state, period);
+    tick_probe::fail_prepare(None);
+    let stats = runtime.stats();
+    assert_eq!(stats.storage_manager_prepare_failures, 1, "the planted failure was not counted");
+    assert_eq!(stats.storage_manager_prepare_runs, 1);
+    let rows = stage_rounds(&runtime);
+    assert_eq!(rows.get("prepare"), Some(&1), "the failed prepare must still be timed: {rows:?}");
+    assert_eq!(rows.len(), 1, "a stage ran after the failed prepare: {rows:?}");
+
+    // CONTROL: prepare works again, so the next tick runs the rest.
+    runtime.run_storage_manager_tick(9, &options, &mut state, period);
+    let rows = stage_rounds(&runtime);
+    assert_eq!(runtime.stats().storage_manager_prepare_failures, 1);
+    for stage in ["expire", "reclaim_wal", "reap_metrics"] {
+        assert_eq!(rows.get(stage), Some(&1), "CONTROL: {stage} did not run on a clean tick: {rows:?}");
+    }
+}
+
+/// A STOPPING LOOP STARTS NO FURTHER STAGE. With the stop flag already set, the tick finishes the
+/// stage it is in (prepare) and starts none after it. The control: the same tick with the flag
+/// clear runs them. Planted fault: dropping the stage-boundary check runs every stage on a stopping
+/// tick and turns this red.
+#[test]
+fn a_stopping_tick_starts_no_further_stage() {
+    use crate::data_node::round_budget::ShardRoundState;
+    use std::sync::atomic::AtomicBool;
+    let engine = TemporalEngine::default();
+    engine.load_shard(10);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+
+    let ran = runtime.run_storage_manager_tick_until(10, &options, &mut state, period, &AtomicBool::new(true));
+    assert!(ran.is_empty(), "a stopping tick ran a heavy slot");
+    let rows = stage_rounds(&runtime);
+    assert_eq!(rows.get("prepare"), Some(&1), "the stage in progress (prepare) finishes: {rows:?}");
+    assert_eq!(rows.len(), 1, "a stage started after the stop: {rows:?}");
+
+    runtime.run_storage_manager_tick_until(10, &options, &mut state, period, &AtomicBool::new(false));
+    let rows = stage_rounds(&runtime);
+    for stage in ["expire", "reclaim_wal", "reap_metrics"] {
+        assert_eq!(rows.get(stage), Some(&1), "CONTROL: {stage} did not run on a running tick: {rows:?}");
+    }
+}
