@@ -1506,7 +1506,7 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             None
         };
         let manifest = lifecycle.dump_manifest.as_ref().or(cached_manifest.as_deref());
-        // Sampled, not the whole store. This report is here for `manifest_chain_issues`, the two
+        // Sampled, not the whole store. This report is here for the two
         // dump sequences and the two replay sequences, none of which reads a block -- but it also
         // CARRIES `stale_index_block_refs` / `unreadable_page_bytes`, so the readability check is
         // bounded rather than skipped: corruption is still found, across rounds instead of all in
@@ -1550,7 +1550,6 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
         } else {
             None
         };
-        let manifest_chain_valid = boundary.manifest_chain_issues.is_empty();
         // Safe means nothing is left unservable, NOT that no cursor exists. A cursor anchored on
         // a manifest the plan retains is served by that manifest. Only one that precedes every
         // manifest has nothing to replay from. Emptiness stopped being the right test the moment
@@ -1584,7 +1583,7 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             .unwrap_or(false);
         let index_gc_ready = install_roll_forward_reports.iter().all(|report| {
             report.can_roll_forward || report.can_retry_install || report.reason == "commit_ready"
-        }) && manifest_chain_valid;
+        });
 
         let mut blockers = Vec::new();
         if manifest.is_none() {

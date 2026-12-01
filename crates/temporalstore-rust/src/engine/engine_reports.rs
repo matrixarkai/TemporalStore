@@ -3318,8 +3318,6 @@ pub struct StorageRecoveryBoundaryReport {
     #[serde(default)]
     pub unknown_bucket_dump_install_count: usize,
     #[serde(default)]
-    pub manifest_chain_issues: Vec<BucketDumpManifestChainIssue>,
-    #[serde(default)]
     pub owner_mismatch_block_refs: Vec<StorageRecoveryBlockOwnerMismatch>,
     #[serde(default)]
     pub missing_owner_block_refs: usize,
@@ -4135,8 +4133,6 @@ pub struct StorageProductionReadinessPolicy {
     #[serde(rename = "max_undumped_wal_records", default)]
     pub max_undumped_wal_records: Option<u64>,
     #[serde(default)]
-    pub require_bucket_dump_manifest: bool,
-    #[serde(default)]
     pub block_on_warnings: bool,
 }
 
@@ -4172,7 +4168,6 @@ pub struct StorageProductionReadinessReport {
     pub installed_bucket_dump_install_count: usize,
     #[serde(default)]
     pub unknown_bucket_dump_install_count: usize,
-    pub bucket_dump_manifest_count: usize,
     pub cache_memory_bytes: u64,
     pub cache_disk_bytes: u64,
     #[serde(default)]

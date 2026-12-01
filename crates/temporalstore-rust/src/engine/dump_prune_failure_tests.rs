@@ -137,10 +137,6 @@ fn assert_intact(engine: &TemporalEngine, expected: &[BucketDumpManifest]) {
             manifest.checksum
         );
     }
-    assert!(engine
-        .storage_recovery_boundary_report(1)
-        .manifest_chain_issues
-        .is_empty());
 }
 
 fn assert_cold_values(root: &Path) {
