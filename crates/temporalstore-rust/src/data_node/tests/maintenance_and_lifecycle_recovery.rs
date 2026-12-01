@@ -8256,7 +8256,9 @@ fn does_the_periodic_loop_reach_compaction() {
         // every key so that slab holds nothing live at all.
         engine
             .block_store()
-            .roll_slab()
+            // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
+            // legacy writer would leave the writes above on the shard's still-open slab.
+            .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
         for index in 0..KEYS {
             engine.execute(ExecuteRequest {
@@ -8508,7 +8510,9 @@ fn what_the_retain_floor_authorises() {
         }
         engine
             .block_store()
-            .roll_slab()
+            // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
+            // legacy writer would leave the writes above on the shard's still-open slab.
+            .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
         for index in 0..KEYS {
             engine.execute(ExecuteRequest {
@@ -8614,7 +8618,9 @@ fn why_a_stale_slab_below_the_floor_survives() {
         }
         engine
             .block_store()
-            .roll_slab()
+            // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
+            // legacy writer would leave the writes above on the shard's still-open slab.
+            .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
         for index in 0..KEYS {
             engine.execute(ExecuteRequest {
@@ -8724,7 +8730,9 @@ fn an_idle_shard_stops_accumulating_slabs() {
         // (`compacted_rounds > 0`) is what stopped being reachable on the old fixture.
         engine
             .block_store()
-            .roll_slab()
+            // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
+            // legacy writer would leave the writes above on the shard's still-open slab.
+            .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
         for index in 0..KEYS / 2 {
             engine.execute(ExecuteRequest {
@@ -10442,6 +10450,14 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
         });
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
+    // SEAL THE CORPUS. Compaction is gated on the space utility of SEALED slabs, and a slab seals
+    // only at the slab target (a gibibyte), so without this roll the whole corpus sits on the
+    // writer's open slab, the gate reads nothing, and compaction never runs. The roll is the shard's
+    // own writer, the one these writes went through.
+    engine
+        .block_store()
+        .roll_slab_for_shard(1)
+        .expect("sealing the corpus's slab should succeed");
     // Overwrite a third, so the collectors have genuine garbage. Without it every collector
     // correctly does nothing and a flat column proves only that nothing happened.
     for index in 0..records / 3 {
@@ -10466,6 +10482,10 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
     let options = StorageManagerOptions {
         // The index stage dumps through the byte gate, so this fixture crosses it.
         min_undumped_wal_bytes: 1,
+        // The overwrites hole a third of the sealed corpus, leaving it about two thirds live: above
+        // the default half, so the gate would stay closed. This run measures a compactor settling,
+        // not where the threshold sits, so the gate is set where this corpus is due.
+        compaction_space_utility_threshold_basis_points: 7_000,
         ..StorageManagerOptions::default()
     };
     // THE DUMP DRAIN IS A SECOND DRAIN. Every dump is capped per round, so the buckets the writes
