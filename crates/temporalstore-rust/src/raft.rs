@@ -4228,11 +4228,8 @@ struct RaftClusterInner {
     wal_coalesce: bool,
     /// Whether replication runs through the per-follower senders.
     ///
-    /// FALSE. The senders were correctness-clean on a live cluster where the fan-out was not,
-    /// but two throughput anomalies are open -- the text-body arm lost about a third under
-    /// concurrency, and the binary-body arm amplified the leader's log writes -- so the proven
-    /// default stays until both are run down on hardware. Four tests turn it on, each of one
-    /// cluster, because each IS the pipeline's invariant and must not silently test the default.
+    /// Enabled for fresh clusters and WAL recovery so concurrent proposals can share follower
+    /// replication work. Targeted tests explicitly select this path to exercise its invariants.
     follower_pipeline: bool,
     /// Whether proposers run concurrently through those senders, rather than one at a time.
     ///
@@ -4358,7 +4355,7 @@ impl RaftCluster {
                 membership_evidence: RaftMembershipRuntimeEvidence::default(),
                 last_durable_fingerprint: BTreeMap::new(),
                 wal_coalesce: true,
-                follower_pipeline: false,
+                follower_pipeline: true,
                 pipeline_concurrent_propose: true,
                 leader_ready_barrier: false,
                 overlap_leader_barrier: false,
@@ -4583,7 +4580,7 @@ impl RaftCluster {
                 membership_evidence,
                 last_durable_fingerprint: BTreeMap::new(),
                 wal_coalesce: true,
-                follower_pipeline: false,
+                follower_pipeline: true,
                 pipeline_concurrent_propose: true,
                 leader_ready_barrier: false,
                 overlap_leader_barrier: false,
