@@ -206,3 +206,47 @@ fn a_stopping_tick_starts_no_further_stage() {
         assert_eq!(rows.get(stage), Some(&1), "CONTROL: {stage} did not run on a running tick: {rows:?}");
     }
 }
+
+/// THE METRICS REAP PUBLISHES THE BACKLOG ON EVERY TICK, A QUIET ONE INCLUDED. A shard with
+/// writes and the shipped options runs no heavy slot on a tick (its log is far below the dump
+/// gate), and the backlog gauges a scrape reads used to be set only by a slot's round, so they
+/// stayed at zero while the log grew. After one quiet tick they must hold what the counters say.
+/// Planted fault: dropping the publish leaves them at zero and turns this red.
+#[test]
+fn a_quiet_tick_publishes_the_backlog_gauges() {
+    use crate::data_node::round_budget::ShardRoundState;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(11);
+    for index in 0..200 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 11,
+            command: Command::StringSet { key: format!("reap-{index:05}"), value: vec![b'r'; 64] },
+        });
+        assert!(response.status.ok, "write {index}: {:?}", response.status);
+    }
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    let before = runtime.stats();
+    assert_eq!(before.storage_manager_loop_index_log_bytes, 0, "CONTROL: nothing published yet");
+    // Slab collection off: a fresh slab-collection cursor builds one round, and a round sets these
+    // gauges too, which would hide a reap that publishes nothing.
+    let options = StorageManagerOptions { enable_block_gc: false, ..StorageManagerOptions::default() };
+    let period = Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let ran = runtime.run_storage_manager_tick(11, &options, &mut state, period);
+    assert!(ran.is_empty(), "CONTROL: a slot ran, so this tick was not quiet: {:?}",
+        ran.iter().map(|(slot, _)| *slot).collect::<Vec<_>>());
+    let stats = runtime.stats();
+    let index_log = runtime.engine().index_log_store().log_len_bytes_unflushed(11);
+    assert!(index_log > 0, "CONTROL: the writes must have grown the index log");
+    assert_eq!(stats.storage_manager_loop_index_log_bytes, index_log, "the index-log gauge was not published");
+    let (records, bytes) = runtime.undumped_wal_from_counters(11).unwrap_or((0, 0));
+    assert_eq!(stats.storage_manager_loop_undumped_wal_records, records);
+    assert_eq!(stats.storage_manager_loop_wal_bytes, bytes);
+    assert!(stats.storage_manager_loop_dirty_buckets > 0, "the dirty-bucket gauge was not published");
+}
