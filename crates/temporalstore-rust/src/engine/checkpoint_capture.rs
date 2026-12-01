@@ -234,6 +234,7 @@ fn capture_core(source: &CoreIndex) -> (CoreIndex, CapturedBuckets, CapturedLook
         kind_pool,
         object_element_name_block_refs,
         released_buckets,
+        released_block_states,
         bucket_owners,
         hashes,
         sets,
