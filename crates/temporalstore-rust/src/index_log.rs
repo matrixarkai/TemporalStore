@@ -8342,7 +8342,9 @@ mod tests {
         else { panic!("sealed prefix was not offered") };
         assert_eq!(first.frames_read, 200);
         assert!(matches!(log.adopt_catalog_prefix_gc(&proof, first).unwrap(), CatalogPrefixStep::Pending));
-        assert_eq!(log.record_count(7).unwrap(), 206);
+        // The 200 records this step read are truncated by the mark at once; the piece holding
+        // them goes when the cursor reaches its end.
+        assert_eq!(log.record_count(7).unwrap(), 6);
 
         let later = log.append_delta(
             7, vec![block_item(1, "late", false)], vec![], Some(206), None, false, true,

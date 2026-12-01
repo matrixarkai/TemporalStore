@@ -118,16 +118,24 @@ fn collection_rewrites_and_sequence_holes_invalidate_the_gate() {
         } else {
             store.gc_before_sequence_limited(SHARD, 7, 2).unwrap();
         }
-        assert!(!store
+        // The reflected collection rewrites the piece being written, so its cached record
+        // boundaries go. The bounded one moves the truncation mark and leaves the file as it is,
+        // so the boundaries still describe it and the gate takes what lies under the mark off them.
+        let cached = store
             .stream(SHARD)
             .lock()
             .unwrap()
             .active_gate_records_by_shard
-            .contains_key(&SHARD));
+            .contains_key(&SHARD);
+        assert_eq!(cached, !reflected, "reflected={reflected}");
         let expected = LocalIndexLogStore::new(dir.path()).gate_summary(SHARD, 7);
         assert!(expected.records > 0 && expected.records < before.records);
         let (actual, reads) = measured(&store, 7);
-        assert!(reads.0 > 0, "a rewritten piece must be read again");
+        if reflected {
+            assert!(reads.0 > 0, "a rewritten piece must be read again");
+        } else {
+            assert_eq!(reads, (0, 0), "a truncation by the mark must not make the gate read the piece again");
+        }
         assert_eq!(values(actual), values(expected));
         let (again, reads) = measured(&store, 7);
         assert_eq!(values(again), values(expected));
