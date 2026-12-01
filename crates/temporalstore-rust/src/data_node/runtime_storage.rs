@@ -4220,7 +4220,7 @@ mod eviction_loop_terms_tests {
     #[test]
     fn the_shipped_configuration_has_no_implicit_memory_limit() {
         let options = StorageManagerOptions::default();
-        assert!(options.enable_evict);
+        assert!(!options.enable_evict, "evict ships off until an operator turns it on");
         assert_eq!(options.eviction_memory_pressure_threshold, 0);
         assert_eq!(options.index_resident_limit_bytes, 0);
         assert_eq!(crate::engine::reports::configured_eviction_memory_limit(

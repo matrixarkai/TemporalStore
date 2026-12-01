@@ -379,22 +379,32 @@ fn main() {
             .ok()
             .as_deref(),
     );
+    // MATRIXARK_STORAGE_MANAGER_ENABLE_EVICT=1 turns the evict stage on. It ships off: eviction
+    // bounds memory an operator has chosen to bound, and nothing is bounded by default.
+    let storage_manager_options = temporalstore_rust::data_node::StorageManagerOptions {
+        enable_evict: matches!(
+            std::env::var("MATRIXARK_STORAGE_MANAGER_ENABLE_EVICT").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on")
+        ),
+        ..temporalstore_rust::data_node::StorageManagerOptions::default()
+    };
     let _storage_manager_scheduler = (storage_manager_interval_ms > 0).then(|| {
         eprintln!(
             "matrixark_storage_manager_scheduler interval_ms={storage_manager_interval_ms} \
              tick_ms={storage_manager_tick_ms} \
-             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc"
+             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc              evict_enabled={}",
+            storage_manager_options.enable_evict
         );
         if storage_manager_tick_ms == 0 {
             runtime.start_storage_manager_scheduler_for_all_shards(
                 std::time::Duration::from_millis(storage_manager_interval_ms),
-                temporalstore_rust::data_node::StorageManagerOptions::default(),
+                storage_manager_options.clone(),
             )
         } else {
             runtime.start_storage_manager_tick_scheduler_for_all_shards(
                 std::time::Duration::from_millis(storage_manager_tick_ms),
                 std::time::Duration::from_millis(storage_manager_interval_ms),
-                temporalstore_rust::data_node::StorageManagerOptions::default(),
+                storage_manager_options.clone(),
             )
         }
     });

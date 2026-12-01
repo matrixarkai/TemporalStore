@@ -1814,8 +1814,8 @@ fn the_shipped_defaults_release_blocks_and_keep_every_record_when_the_bound_is_c
         // --- REGIME. ---
         let defaults = StorageManagerOptions::default();
         assert!(
-            defaults.enable_evict,
-            "the stage ships off, so this is not the shipped configuration"
+            !defaults.enable_evict,
+            "the stage ships off; this fixture turns it on, as an operator would"
         );
         let resident_before = engine.bucket_index_resident_bytes(1);
         assert!(
@@ -1838,8 +1838,9 @@ fn the_shipped_defaults_release_blocks_and_keep_every_record_when_the_bound_is_c
             defaults.eviction_memory_pressure_threshold
         );
 
-        // THE SHIPPED DEFAULTS WITH EXACTLY ONE FIELD MOVED.
+        // THE SHIPPED DEFAULTS WITH THE STAGE TURNED ON AND THE BOUND LOWERED.
         let options = StorageManagerOptions {
+            enable_evict: true,
             index_resident_limit_bytes: limit,
             ..StorageManagerOptions::default()
         };

@@ -1234,7 +1234,8 @@ pub struct StorageManagerOptions {
     /// Zero turns the per-bucket gauges off and leaves the rest of the reap running.
     #[serde(default = "default_reap_metrics_max_buckets_per_round")]
     pub reap_metrics_max_buckets_per_round: usize,
-    /// Enable pressure-driven eviction. With no nonzero memory limit configured, it does no work.
+    /// Enable pressure-driven eviction. Off by default; with no nonzero memory limit configured,
+    /// it does no work.
     #[serde(default)]
     pub enable_evict: bool,
     /// Resident-index bytes above which eviction acts. Zero disables this limit.
@@ -1552,11 +1553,12 @@ impl Default for StorageManagerOptions {
             enable_index_gc: true,
             enable_metrics_reap: true,
             reap_metrics_max_buckets_per_round: default_reap_metrics_max_buckets_per_round(),
-            // ON, with every stage above it, and the ninth of nine to get there. See the field
-            // doc. This flag and `index_resident_limit_bytes` below are ONE decision: alone, at
-            // the threshold of 0 on the next line, this is an always-open gate, and the bound is
-            // what closes it.
-            enable_evict: true,
+            // OFF. Eviction acts only when an operator configures memory to bound, and none is
+            // configured by default, so the stage ships off. A server turns it on with
+            // MATRIXARK_STORAGE_MANAGER_ENABLE_EVICT=1. When on, the gate is the shard's resident
+            // bucket index measured against `index_resident_limit_bytes` below: there is no
+            // per-shard allocator total, and the resident index is the memory a release frees.
+            enable_evict: false,
             // STILL 0, and still meaning "evicts whenever it runs" -- but no longer the bar the
             // shipped round is compared against, because the bound below is higher and the loop
             // takes the higher of the two. Left at 0 rather than raised because a constant
@@ -1568,8 +1570,7 @@ impl Default for StorageManagerOptions {
             // the unbounded side. 0 here was mine (#1467) and I justified it as "preserve current
             // behaviour", which was the weaker reading: the choice was never change-vs-no-change,
             // it was between a considered value that already existed next door and an accidental
-            // one. Reached on every shipped round now that the stage is on, where it used to be
-            // reachable only by an operator turning `enable_evict` on by hand.
+            // one. Reached on every round of a server that turns `enable_evict` on.
             eviction_batch_limit: crate::engine::reports::DEFAULT_EVICTION_BATCH_LIMIT,
             // ON, and the one of the two objections to `enable_evict` that measurement settles.
             //
@@ -1583,11 +1584,8 @@ impl Default for StorageManagerOptions {
             // SHIPPED SETTINGS: nothing". Defaulting the dump on is what makes the stage do the
             // thing its name claims when anyone turns it on.
             //
-            // NO LONGER INERT. When this was set, `enable_evict` above was still false and no
-            // shipped round's behaviour moved; it changed only what an operator got from turning
-            // the stage on by hand. The stage now ships on, so this is the setting every shipped
-            // round carries -- and it is the half that recovers anything, which is why the stage
-            // being on is worth having.
+            // With `enable_evict` off by default this moves no shipped round; it is the setting
+            // every round of a server that turns the stage on carries.
             //
             // It does not reach the arm the shipped default actually takes: `apply_index_resident_bound`
             // releases with the dump on and the drop off unconditionally. Both match these
@@ -1599,7 +1597,7 @@ impl Default for StorageManagerOptions {
             // memory, and no setting reaches it now. See the retirement note on the struct.
             eviction_count_limit: DEFAULT_EVICTION_COUNT_LIMIT,
             // THE CYCLE REQUEST'S VALUE, not 0, and the other half of the `enable_evict` decision
-            // above. 0 meant DISABLED, and with the stage now on, disabled would leave the wide
+            // above. 0 meant DISABLED, and with the stage turned on, disabled would leave the wide
             // gate at a threshold of 0 as the only bar -- an always-open gate on every loaded
             // shard. 64 MiB of this shard's own resident index is roughly 1.7 M keys in one shard;
             // see the field doc for the derivation and the fixtures it moved.

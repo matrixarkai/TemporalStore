@@ -4937,11 +4937,9 @@ time(s) and the WAL reclaim plan {wal_builds} time(s); each walks the shard"
             );
         }
 
-        // `enable_evict` used to be the ONE stage flag that defaulted to false, so a subtract-one
-        // row for it would have toggled nothing. It now defaults ON, and what is special about it
-        // instead is its BOUND: the shipped `index_resident_limit_bytes` is the higher bar, so the
-        // default round declines under it and the row above measures a refusal. This arm pins the
-        // bound away, so it still measures what an ACTING evict stage walks.
+        // `enable_evict` is the one stage flag that defaults to false, so a subtract-one row for
+        // it toggles nothing. This arm turns it on and pins the bound away, so it measures what an
+        // ACTING evict stage walks.
         let (with_evict, evict_stages) = scan_once(
             objects,
             StorageManagerOptions {
