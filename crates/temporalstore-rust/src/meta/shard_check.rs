@@ -445,7 +445,7 @@ impl SingleNodeMeta {
         let moves = checker.plan_moves(&mut report, &shard_owners, &live_servers);
         self.metrics.record_divergence(&report);
         if !report.diverged.is_empty() {
-            let mut state = self.inner.write().expect("meta lock poisoned");
+            let mut state = self.write_topology_state();
             for divergence in &report.diverged {
                 record_topology_event(
                     &mut state,

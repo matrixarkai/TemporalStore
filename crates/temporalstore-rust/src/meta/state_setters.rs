@@ -38,13 +38,14 @@ impl SingleNodeMeta {
         next: MetaEntityState,
         at_ms: u64,
     ) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(server) = state.servers.get_mut(&request.endpoint) else {
             return AckResponse {
                 status: Status::error("not_found", "server not found"),
             };
         };
         let now = at_ms;
+        let state_changed = server.state != next;
         server.state = next;
         match next {
             MetaEntityState::Frozen => {
@@ -60,12 +61,19 @@ impl SingleNodeMeta {
             MetaEntityState::Dropped => {}
         }
         stamp_dropped_since(&mut state, &dropped_key("server", &request.endpoint), next, now);
-        record_topology_event(
+        let topology_version = record_topology_event(
             &mut state,
             "server_state",
             format!("server:{}", request.endpoint),
             format!("state={},reason={}", next.as_str(), request.reason.as_str()),
         );
+        if state_changed {
+            // A server can be selected for placement even before it owns a shard.
+            // Version the table reply whenever the eligible server set changes.
+            for table in state.tables.values_mut() {
+                table.info.topology_version = topology_version;
+            }
+        }
         AckResponse {
             status: Status::ok(),
         }
@@ -144,7 +152,7 @@ impl SingleNodeMeta {
                 status: Status::error("bad_request", "namespace and table_name are required"),
             };
         }
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let key = table_key(&request.namespace, &request.table_name);
         let Some(existing) = state.tables.get(&key).map(|table| table.info.state) else {
             return AckResponse {

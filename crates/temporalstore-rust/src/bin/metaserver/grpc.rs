@@ -8,7 +8,7 @@ use std::net::TcpListener;
 use temporalstore_rust::meta::{
     GetTableTopologyRequest, ListShardsRequest, ProxyHeartbeatRequest, RegisterProxyRequest,
     RegisterServerRequest, RegisterShardRequest, ServerEndpoint, ServerHeartbeatRequest,
-    TableTopologyResponse, TopologyVersionRequest,
+    SharedTableTopologyResponse, TopologyVersionRequest,
 };
 use temporalstore_rust::metaserver_files_proto::{
     numa_node_from_proto, server_runtime_load_from_proto, server_shard_serving_state_from_proto,
@@ -63,8 +63,8 @@ impl v1::metadata_service_server::MetadataService for MetadataRpc {
         let backend = self.backend.clone();
         let response = tokio::task::spawn_blocking(move || {
             let topology = match &backend {
-                MetaBackend::Single(meta) => meta.get_table_topology(query),
-                MetaBackend::Raft(runtime) => runtime.cluster().get_table_topology(query),
+                MetaBackend::Single(meta) => meta.get_shared_table_topology(query),
+                MetaBackend::Raft(runtime) => runtime.cluster().get_shared_table_topology(query),
             };
             let response = topology_response(topology);
             backend.record_topology_bytes(response.encoded_len());
@@ -345,15 +345,15 @@ fn wire_status(status: temporalstore_rust::types::Status) -> v1::Status {
     }
 }
 
-fn wire_endpoint(endpoint: ServerEndpoint) -> v1::MetadataServerEndpoint {
+fn wire_endpoint(endpoint: &ServerEndpoint) -> v1::MetadataServerEndpoint {
     v1::MetadataServerEndpoint {
-        server_addr: endpoint.server_addr,
-        grpc_addr: endpoint.grpc_addr,
-        location: endpoint.location,
+        server_addr: endpoint.server_addr.clone(),
+        grpc_addr: endpoint.grpc_addr.clone(),
+        location: endpoint.location.clone(),
     }
 }
 
-fn topology_response(topology: TableTopologyResponse) -> v1::MetadataTableTopologyResponse {
+fn topology_response(topology: SharedTableTopologyResponse) -> v1::MetadataTableTopologyResponse {
     let mut response = v1::MetadataTableTopologyResponse {
         status: Some(wire_status(topology.status)),
         unchanged: topology.unchanged,
@@ -368,7 +368,7 @@ fn topology_response(topology: TableTopologyResponse) -> v1::MetadataTableTopolo
     }
     response.shards = topology
         .shards
-        .into_iter()
+        .iter()
         .map(|route| {
             let elected = route.raft_route.as_ref();
             let (primary_addr, primary_grpc, load_version) = match elected {
@@ -393,7 +393,7 @@ fn topology_response(topology: TableTopologyResponse) -> v1::MetadataTableTopolo
                 shard_id: route.shard_id,
                 primary_addr,
                 primary_grpc,
-                replica_addrs: route.replicas,
+                replica_addrs: route.replicas.clone(),
                 replica_grpc: route
                     .replica_endpoints
                     .iter()
@@ -403,17 +403,18 @@ fn topology_response(topology: TableTopologyResponse) -> v1::MetadataTableTopolo
                 uses_raft_route: elected.is_some(),
                 start_bucket: route.start_bucket,
                 end_bucket: route.end_bucket,
-                placement_primary: route.primary,
-                placement_endpoint: route.primary_endpoint.map(wire_endpoint),
+                placement_primary: route.primary.clone(),
+                placement_endpoint: route.primary_endpoint.as_ref().map(wire_endpoint),
                 replica_endpoints: route
                     .replica_endpoints
-                    .into_iter()
+                    .iter()
                     .map(wire_endpoint)
                     .collect(),
                 placement_load_version: route.load_version,
                 elected_endpoint: route
                     .raft_route
-                    .and_then(|elected| elected.endpoint)
+                    .as_ref()
+                    .and_then(|elected| elected.endpoint.as_ref())
                     .map(wire_endpoint),
             }
         })

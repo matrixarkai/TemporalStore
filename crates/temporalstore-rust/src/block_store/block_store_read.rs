@@ -404,7 +404,7 @@ impl BlockStore {
         batch.execute(self, ticket)?;
         #[cfg(test)]
         slab_operations::error("install_directory_sync")?;
-        durable_namespace::sync_names(&root, true, false)?;
+        durable_namespace::sync_names_for(&root, batch.plan_owners(), true, false)?;
         let created = file_modified_unix_ms(&path).or_else(|| file_created_unix_ms(&path));
         let mut inner = self.catalog();
         if let Some(max_block_id) = slab_summary.last_block_id {

@@ -4,6 +4,7 @@
 use super::*;
 use crate::sdk::v1;
 use bytes::Bytes;
+use futures_util::{stream, StreamExt};
 use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
 use prost::Message;
 use tonic::client::Grpc;
@@ -11,6 +12,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Channel, Endpoint};
 
 const MESSAGE_LIMIT: usize = 40 * 1024 * 1024;
+const MAX_CONCURRENT_SHARD_BATCHES: usize = 8;
 
 // Embedded protobuf messages and byte strings use the same wire type. Keep
 // the command serialized so relays can forward the original nested message.
@@ -61,7 +63,7 @@ pub(crate) struct ProtobufBatchExecuteReply {
 
 struct ProtobufShardBatch {
     shard_id: u64,
-    route: Option<GrpcPrimaryRoute>,
+    route: Option<Arc<CachedGrpcPrimaryRoute>>,
     positions: Vec<usize>,
     read_only: bool,
 }
@@ -164,6 +166,21 @@ impl TemporalStoreClient {
 }
 
 impl TemporalStoreTable {
+    pub(crate) async fn refresh_protobuf_topology_after_backend_error(
+        &self,
+    ) -> Result<(), ClientError> {
+        let table = self.clone();
+        tokio::task::spawn_blocking(move || {
+            table.client.sync_table_topology_after_backend_error(
+                table.namespace,
+                table.table_name,
+            )
+        })
+        .await
+        .map_err(|error| ClientError::Status(error.to_string()))?
+        .map(|_| ())
+    }
+
     fn invalidate_grpc_route(&self, route: &GrpcPrimaryRoute) {
         let mut routes = self
             .client
@@ -172,7 +189,7 @@ impl TemporalStoreTable {
             .write()
             .expect("gRPC route cache lock poisoned");
         if let Some(table) = routes.get_mut(&self.combined_name) {
-            if table.shards.get(&route.shard_id) == Some(route) {
+            if table.shards.get(&route.shard_id).map(|cached| &cached.route) == Some(route) {
                 table.refreshed_at = None;
             }
         }
@@ -252,24 +269,24 @@ impl TemporalStoreTable {
             None => {
                 let table = self.clone();
                 let key = key.to_owned();
-                tokio::task::spawn_blocking(move || table.resolve_grpc_primary(&key))
+                tokio::task::spawn_blocking(move || table.resolve_shared_grpc_primary(&key))
                     .await
                     .map_err(|error| ClientError::Status(error.to_string()))
                     .and_then(|result| result)
             }
         }
         .map_err(|error| before_protobuf_dispatch(error, read))?;
-        let checked = route.load_version != 0;
+        let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/ExecuteChecked"
         } else {
             "/temporalstore.v1.TemporalStoreService/Execute"
         };
         let request = EncodedExecuteRequest {
-            shard_id: route.shard_id,
+            shard_id: route.route.shard_id,
             trace_id,
             command: command.clone(),
-            load_version: checked.then_some(route.load_version),
+            load_version: checked.then_some(route.route.load_version),
         };
         self.send_protobuf(
             &route,
@@ -303,8 +320,7 @@ impl TemporalStoreTable {
             responses: vec![Bytes::new(); commands.len()],
             ..Default::default()
         };
-        let mut response_bytes = 0usize;
-        for group in groups {
+        let shard_batches = stream::iter(groups).map(|group| async move {
             let result = if let Some(route) = &group.route {
                 self.execute_protobuf_shard_batch(route, &group, commands, trace_id)
                     .await
@@ -317,6 +333,18 @@ impl TemporalStoreTable {
                     ..Default::default()
                 })
             };
+            (group, result)
+        });
+        let shard_batches = shard_batches.buffered(MAX_CONCURRENT_SHARD_BATCHES);
+        futures_util::pin_mut!(shard_batches);
+        let mut response_bytes = 0usize;
+        let mut reply_too_large = false;
+        while let Some((group, result)) = shard_batches.next().await {
+            // Drain every dispatched shard even when the aggregate reply cannot
+            // fit, so the reply size does not determine which writes execute.
+            if reply_too_large {
+                continue;
+            }
             let (status, responses) = match result {
                 Ok(result) => {
                     reply.topology_version = reply.topology_version.max(result.topology_version);
@@ -359,15 +387,18 @@ impl TemporalStoreTable {
                 });
                 response_bytes += response.len() + 8;
                 if response_bytes > response_limit.saturating_sub(1024) {
-                    reply.status = Some(protobuf_status(
-                        "resource_exhausted",
-                        "batch reply exceeds message limit after executing commands",
-                    ));
+                    reply_too_large = true;
                     reply.responses.clear();
-                    return Ok(reply);
+                    break;
                 }
                 reply.responses[index] = response;
             }
+        }
+        if reply_too_large {
+            reply.status = Some(protobuf_status(
+                "resource_exhausted",
+                "batch reply exceeds message limit after executing commands",
+            ));
         }
         Ok(reply)
     }
@@ -461,26 +492,26 @@ impl TemporalStoreTable {
 
     async fn execute_protobuf_shard_batch(
         &self,
-        route: &GrpcPrimaryRoute,
+        route: &CachedGrpcPrimaryRoute,
         group: &ProtobufShardBatch,
         commands: &[Bytes],
         trace_id: u64,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        let checked = route.load_version != 0;
+        let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/BatchExecuteChecked"
         } else {
             "/temporalstore.v1.TemporalStoreService/BatchExecute"
         };
         let request = EncodedBatchExecuteRequest {
-            shard_id: route.shard_id,
+            shard_id: route.route.shard_id,
             trace_id,
             commands: group
                 .positions
                 .iter()
                 .map(|&index| commands[index].clone())
                 .collect(),
-            load_version: checked.then_some(route.load_version),
+            load_version: checked.then_some(route.route.load_version),
         };
         self.send_protobuf(
             route,
@@ -494,7 +525,7 @@ impl TemporalStoreTable {
 
     async fn send_protobuf<E, D>(
         &self,
-        route: &GrpcPrimaryRoute,
+        route: &CachedGrpcPrimaryRoute,
         request: E,
         path: &'static str,
         read_only: bool,
@@ -504,12 +535,19 @@ impl TemporalStoreTable {
         E: prost::Message + Send + 'static,
         D: prost::Message + Default + Send + 'static,
     {
-        let channel = self.client.grpc_channel(&route.address)?;
+        let channel = match route.channel.get() {
+            Some(channel) => channel.clone(),
+            None => {
+                let channel = self.client.grpc_channel(&route.route.address)?;
+                let _ = route.channel.set(channel.clone());
+                channel
+            }
+        };
         let mut client = Grpc::new(channel)
             .max_decoding_message_size(MESSAGE_LIMIT)
             .max_encoding_message_size(MESSAGE_LIMIT);
         if let Err(error) = client.ready().await {
-            self.invalidate_grpc_route(route);
+            self.invalidate_grpc_route(&route.route);
             return Err(before_protobuf_dispatch(
                 ClientError::Status(error.to_string()),
                 read_only,
@@ -534,7 +572,7 @@ impl TemporalStoreTable {
             })
         });
         if invalidate {
-            self.invalidate_grpc_route(route);
+            self.invalidate_grpc_route(&route.route);
         }
         response.map(tonic::Response::into_inner).map_err(|error| {
             if read_only {
@@ -556,6 +594,7 @@ mod tests {
 
     struct CheckedEcho {
         batches: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, usize)>>>,
+        rendezvous: std::sync::Arc<(std::sync::Mutex<Option<u8>>, std::sync::Condvar)>,
     }
 
     impl TemporalStoreSdkExecutor for CheckedEcho {
@@ -591,6 +630,20 @@ mod tests {
             request: BatchExecuteRequest,
             load_version: u64,
         ) -> BatchExecuteResponse {
+            let (arrivals, ready) = &*self.rendezvous;
+            let mut arrivals = arrivals.lock().unwrap();
+            if let Some(count) = arrivals.as_mut() {
+                *count += 1;
+                ready.notify_all();
+                let (_arrivals, timeout) = ready
+                    .wait_timeout_while(arrivals, std::time::Duration::from_secs(2), |arrivals| {
+                        *arrivals == Some(1)
+                    })
+                    .unwrap();
+                assert!(!timeout.timed_out(), "shard batches must overlap");
+            } else {
+                drop(arrivals);
+            }
             self.batches.lock().unwrap().push((
                 request.shard_id,
                 load_version,
@@ -621,11 +674,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rendezvous = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let worker = tokio::spawn(
             Server::builder()
                 .add_service(
                     v1::temporal_store_service_server::TemporalStoreServiceServer::new(
-                        TemporalStoreTonicAdapter::new(CheckedEcho { batches: batches.clone() }),
+                        TemporalStoreTonicAdapter::new(CheckedEcho {
+                            batches: batches.clone(),
+                            rendezvous: rendezvous.clone(),
+                        }),
                     ),
                 )
                 .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
@@ -749,13 +806,28 @@ mod tests {
             .execute_routed_protobuf_batch(&commands, &mixed, 0, usize::MAX, true)
             .await
             .is_err());
+        let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second_address = second_listener.local_addr().unwrap().to_string();
+        let second_worker = tokio::spawn(
+            Server::builder()
+                .add_service(
+                    v1::temporal_store_service_server::TemporalStoreServiceServer::new(
+                        TemporalStoreTonicAdapter::new(CheckedEcho {
+                            batches: batches.clone(),
+                            rendezvous: rendezvous.clone(),
+                        }),
+                    ),
+                )
+                .serve_with_incoming(TcpIncoming::from_listener(second_listener, true, None).unwrap()),
+        );
         {
             let mut routes = client.inner.grpc_routes.write().unwrap();
             let routes = routes.get_mut("kvcache/model").unwrap();
-            let mut second = routes.shards[&75].clone();
+            let mut second = routes.shards[&75].route.clone();
             second.shard_id = 76;
             second.load_version = 23;
-            assert!(routes.shards.insert(76, second).is_none());
+            second.address = second_address;
+            assert!(routes.shards.insert(76, Arc::new(CachedGrpcPrimaryRoute::new(second))).is_none());
             routes.refreshed_at = Some(std::time::Instant::now());
         }
 
@@ -765,10 +837,12 @@ mod tests {
             commands[0].clone(), commands[1].clone(),
         ];
         let routing = [routing[0], routing[1], routing[0], routing[1]];
+        *rendezvous.0.lock().unwrap() = Some(0);
         let reply = table
             .execute_routed_protobuf_batch(&both, &routing, 0, usize::MAX, false)
             .await
             .unwrap();
+        assert_eq!(rendezvous.0.lock().unwrap().take(), Some(2));
         assert!(reply.status.unwrap().ok);
         let count_by_position: Vec<_> = reply.responses.into_iter().map(|response| {
             let response = v1::CommandResponse::decode(response).unwrap();
@@ -776,7 +850,19 @@ mod tests {
             response.count
         }).collect();
         assert_eq!(count_by_position, [73, 42, 73, 42]);
-        assert_eq!(batches.lock().unwrap().as_slice(), &[(75, 17, 2), (76, 23, 2)]);
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 2), (76, 23, 2)]);
+
+        let oversized = table
+            .execute_routed_protobuf_batch(&both, &routing, 0, 1024, false)
+            .await
+            .unwrap();
+        assert_eq!(oversized.status.unwrap().code, "resource_exhausted");
+        assert!(oversized.responses.is_empty());
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 2), (76, 23, 2)]);
 
         {
             let mut routes = client.inner.grpc_routes.write().unwrap();
@@ -803,6 +889,7 @@ mod tests {
         })
         .await
         .unwrap();
+        second_worker.abort();
         worker.abort();
     }
 

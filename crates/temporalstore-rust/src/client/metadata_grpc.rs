@@ -24,7 +24,7 @@ type DatanodeMetadataClient =
     v1::datanode_metadata_service_client::DatanodeMetadataServiceClient<Channel>;
 type ProxyMetadataClient = v1::proxy_metadata_service_client::ProxyMetadataServiceClient<Channel>;
 
-pub(super) fn runtime() -> Result<&'static Runtime, ClientError> {
+pub(crate) fn runtime() -> Result<&'static Runtime, ClientError> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -47,6 +47,10 @@ fn decode_status(status: Option<v1::Status>) -> Result<Status, ClientError> {
         code: status.code,
         message: status.message,
     })
+}
+
+fn metadata_answered(status: &Status) -> bool {
+    status.ok || !matches!(status.code.as_str(), "leader_unavailable" | "meta_not_ready")
 }
 
 fn decode_endpoint(endpoint: v1::MetadataServerEndpoint) -> ServerEndpoint {
@@ -97,6 +101,81 @@ fn decode_topology(
 }
 
 impl TemporalStoreClient {
+    pub(super) fn metadata_write_target<'a>(
+        &self,
+        targets: &'a str,
+        timeout_ms: u64,
+    ) -> Result<&'a str, ClientError> {
+        if !targets.contains(',') {
+            return Ok(targets);
+        }
+        let configured = targets
+            .split(',')
+            .map(str::trim)
+            .filter(|target| !target.is_empty());
+        let preferred = self
+            .inner
+            .meta_grpc_channel
+            .lock()
+            .expect("metadata channel lock poisoned")
+            .as_ref()
+            .and_then(|(address, _)| configured.clone().find(|target| *target == address));
+        let probe_timeout = (timeout_ms / configured.clone().count().max(1) as u64).max(1);
+        for target in preferred
+            .into_iter()
+            .chain(configured.filter(|entry| Some(*entry) != preferred))
+        {
+            if self
+                .metadata_leader_at(target, probe_timeout)
+                .is_ok_and(|leader| leader.status.ok && leader.is_local)
+            {
+                return Ok(target);
+            }
+        }
+        Err(ClientError::Status(
+            "no configured metaserver is the elected leader".into(),
+        ))
+    }
+
+    fn metadata_read_from_peers<T>(
+        &self,
+        targets: &str,
+        read: impl Fn(&str) -> Result<T, ClientError>,
+        answered: impl Fn(&T) -> bool,
+    ) -> Result<T, ClientError> {
+        if !targets.contains(',') {
+            return read(targets);
+        }
+        let preferred = self
+            .inner
+            .meta_grpc_channel
+            .lock()
+            .expect("metadata channel lock poisoned")
+            .as_ref()
+            .map(|(target, _)| target.clone());
+        let configured = targets
+            .split(',')
+            .map(str::trim)
+            .filter(|target| !target.is_empty());
+        let preferred = preferred
+            .as_deref()
+            .filter(|target| configured.clone().any(|entry| entry == *target));
+        let mut last = Err(ClientError::InvalidRequest(
+            "metadata peer list is empty".into(),
+        ));
+        for target in preferred
+            .into_iter()
+            .chain(configured.filter(|entry| Some(*entry) != preferred))
+        {
+            let result = read(target);
+            if result.as_ref().is_ok_and(&answered) {
+                return result;
+            }
+            last = result;
+        }
+        last
+    }
+
     fn metadata_rpc<T, F>(
         &self,
         target: &str,
@@ -155,6 +234,18 @@ impl TemporalStoreClient {
         target: &str,
         req: GetTableTopologyRequest,
     ) -> Result<TableTopologyResponse, ClientError> {
+        self.metadata_read_from_peers(
+            target,
+            |peer| self.get_table_topology_at(peer, req.clone()),
+            |reply| metadata_answered(&reply.status),
+        )
+    }
+
+    pub(super) fn get_table_topology_at(
+        &self,
+        target: &str,
+        req: GetTableTopologyRequest,
+    ) -> Result<TableTopologyResponse, ClientError> {
         let timeout_ms = self.inner.options.meta_sync_http_options().io_timeout_ms;
         let response = self.metadata_rpc(target, timeout_ms, move |channel, token| async move {
             let mut client =
@@ -174,6 +265,18 @@ impl TemporalStoreClient {
     }
 
     pub(super) fn get_topology_version_grpc(
+        &self,
+        target: &str,
+        old_topology_version: u64,
+    ) -> Result<TopologyVersionReport, ClientError> {
+        self.metadata_read_from_peers(
+            target,
+            |peer| self.get_topology_version_at(peer, old_topology_version),
+            |reply| metadata_answered(&reply.status),
+        )
+    }
+
+    fn get_topology_version_at(
         &self,
         target: &str,
         old_topology_version: u64,
@@ -230,6 +333,7 @@ impl TemporalStoreClient {
         target: &str,
         query: &RegisterServerRequest,
     ) -> Result<Status, ClientError> {
+        let target = self.metadata_write_target(target, self.inner.options.io_timeout_ms)?;
         let request = v1::MetadataRegisterServerRequest {
             server_addr: query.server_addr.clone(),
             grpc_addr: query.grpc_addr.clone(),
@@ -256,6 +360,7 @@ impl TemporalStoreClient {
         target: &str,
         query: &RegisterShardRequest,
     ) -> Result<Status, ClientError> {
+        let target = self.metadata_write_target(target, self.inner.options.io_timeout_ms)?;
         let request = v1::MetadataRegisterShardRequest {
             shard_id: query.shard_id,
             server_addr: query.server_addr.clone(),
@@ -278,6 +383,7 @@ impl TemporalStoreClient {
         target: &str,
         query: &ServerHeartbeatRequest,
     ) -> Result<ServerHeartbeatResponse, ClientError> {
+        let target = self.metadata_write_target(target, self.inner.options.io_timeout_ms)?;
         let request = v1::MetadataServerHeartbeatRequest {
             server_addr: query.server_addr.clone(),
             boot_time_ms: query.boot_time_ms,
@@ -331,6 +437,7 @@ impl TemporalStoreClient {
         timeout_ms: u64,
         query: RegisterProxyRequest,
     ) -> Result<AckResponse, ClientError> {
+        let target = self.metadata_write_target(target, timeout_ms)?;
         let status = self.metadata_rpc(target, timeout_ms, move |channel, token| async move {
             ProxyMetadataClient::new(channel)
                 .register_proxy(authenticated(
@@ -356,6 +463,7 @@ impl TemporalStoreClient {
         timeout_ms: u64,
         query: ProxyHeartbeatRequest,
     ) -> Result<ProxyHeartbeatResponse, ClientError> {
+        let target = self.metadata_write_target(target, timeout_ms)?;
         let reply = self.metadata_rpc(target, timeout_ms, move |channel, token| async move {
             ProxyMetadataClient::new(channel)
                 .heartbeat(authenticated(
@@ -390,6 +498,18 @@ impl TemporalStoreClient {
         target: &str,
         timeout_ms: u64,
     ) -> Result<MetaRaftLeaderResponse, ClientError> {
+        self.metadata_read_from_peers(
+            target,
+            |peer| self.metadata_leader_at(peer, timeout_ms),
+            |reply| metadata_answered(&reply.status),
+        )
+    }
+
+    fn metadata_leader_at(
+        &self,
+        target: &str,
+        timeout_ms: u64,
+    ) -> Result<MetaRaftLeaderResponse, ClientError> {
         let reply = self.metadata_rpc(target, timeout_ms, move |channel, token| async move {
             ProxyMetadataClient::new(channel)
                 .get_leader(authenticated(v1::MetadataLeaderRequest {}, token)?)
@@ -404,6 +524,18 @@ impl TemporalStoreClient {
     }
 
     pub(crate) fn metadata_shard_ids_grpc(
+        &self,
+        target: &str,
+        timeout_ms: u64,
+    ) -> Result<(Vec<u64>, bool), ClientError> {
+        self.metadata_read_from_peers(
+            target,
+            |peer| self.metadata_shard_ids_at(peer, timeout_ms),
+            |_| true,
+        )
+    }
+
+    fn metadata_shard_ids_at(
         &self,
         target: &str,
         timeout_ms: u64,
@@ -517,11 +649,14 @@ mod tests {
                 .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
         );
         tokio::task::spawn_blocking(move || {
+            // Port zero cannot be a listening peer. The SDK must reach the
+            // second address and reuse it for the next topology request.
+            let targets = format!("127.0.0.1:0,{target}");
             let client = TemporalStoreClient::with_options(ClientOptions {
                 connect_timeout_ms: 3_000,
                 io_timeout_ms: 3_000,
                 meta_sync_deadline_ms: 3_000,
-                ..ClientOptions::direct(target)
+                ..ClientOptions::direct(targets)
             });
             let table = client.open_table_from_meta("kvcache", "model").unwrap();
             assert_eq!(table.options().table_id, 13);
@@ -538,7 +673,8 @@ mod tests {
                 ),
                 (42, 43)
             );
-            assert!(client.inner.meta_grpc_channel.lock().unwrap().is_some());
+            let cached = client.inner.meta_grpc_channel.lock().unwrap();
+            assert_eq!(cached.as_ref().map(|(peer, _)| peer.as_str()), Some(target.as_str()));
         })
         .await
         .unwrap();

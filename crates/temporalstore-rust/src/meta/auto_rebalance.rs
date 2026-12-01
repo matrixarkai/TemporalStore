@@ -335,7 +335,7 @@ impl SingleNodeMeta {
             shard_id,
             server_addr: to_server.to_string(),
         }));
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         // What the shard knows about itself does not change because it changed
         // owner: it still prefers the location it was pinned to, and it has not
         // newly joined the cluster. Rebuilding the record around the new owner

@@ -656,15 +656,8 @@ fn ensure_alias(
     if temp.try_exists()? {
         remove_alias(root, plan.id, token, &temp)?;
     }
+    ensure_slab_dir(root, path)?;
     hard_link(&anchor, &temp)?;
-    // The first slab of a shard creates the shard's directory, made durable in the root before
-    // any slab is named inside it.
-    if let Some(parent) = path.parent() {
-        if !parent.try_exists()? {
-            fs::create_dir_all(parent)?;
-            sync_dir(root)?;
-        }
-    }
     fs::rename(&temp, path)?;
     Ok(true)
 }
@@ -1597,6 +1590,7 @@ impl Batch {
         let plan = self.checked_plan(store, ticket)?;
         let id = plan.id;
         let root = &store.read_view.root;
+        let path = || slab_path_of(root, plan.owner(), id);
         #[cfg(test)]
         slab_operations::error("identity_before_rename")?;
         #[cfg(test)]
@@ -1609,21 +1603,21 @@ impl Batch {
                 };
                 #[cfg(test)]
                 slab_operations::error("unlink")?;
-                remove_alias(root, id, token, &store.slab_file(id))?;
+                remove_alias(root, id, token, &path())?;
             }
             Action::Install => {
                 let Binding::Root { token } = &plan.after else {
                     return Err(invalid("invalid install target"));
                 };
-                let path = store.slab_file(id);
+                let path = path();
                 if path.try_exists()? {
                     let Binding::Root { token: old } = &plan.before else {
                         return Err(invalid("unbound root blocks installation"));
                     };
                     require_alias(root, id, old, &path)?;
                 }
-                ensure_slab_dir(root, &path)?;
                 let temp = temporary(root, plan);
+                ensure_slab_dir(root, &path)?;
                 hard_link(&object(root, id, token), &temp)?;
                 fs::rename(temp, path)?;
             }
@@ -1638,20 +1632,22 @@ impl Batch {
                 if destination.try_exists()? {
                     return Err(invalid("quarantine locator already exists"));
                 }
-                require_alias(root, id, token, &store.slab_file(id))?;
-                fs::rename(store.slab_file(id), destination)?;
+                let source = path();
+                require_alias(root, id, token, &source)?;
+                fs::rename(source, destination)?;
             }
             Action::Restore => {
                 let Binding::Quarantine { token, name, .. } = &plan.before else {
                     return Err(invalid("invalid restore source"));
                 };
-                if store.slab_file(id).try_exists()? {
+                let path = path();
+                if path.try_exists()? {
                     return Err(invalid("restore destination is occupied"));
                 }
                 let source = delayed_destroy_dir(root).join(name);
                 require_alias(root, id, token, &source)?;
-                ensure_slab_dir(root, &store.slab_file(id))?;
-                fs::rename(source, store.slab_file(id))?;
+                ensure_slab_dir(root, &path)?;
+                fs::rename(source, path)?;
             }
             Action::Purge { entry } => {
                 #[cfg(test)]

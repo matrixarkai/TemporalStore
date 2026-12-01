@@ -1577,7 +1577,7 @@ fn metaserver_raft_apply_health_reports_commit_to_apply_lag() {
     {
         let mut inner = meta.inner.write().expect("meta raft lock poisoned");
         let node = inner.nodes.get_mut(&11).unwrap();
-        node.applied.clear();
+        node.applied_index = 0;
     }
 
     let health = meta.apply_health(0);
@@ -1797,7 +1797,13 @@ fn metaserver_snapshot_bootstraps_lagging_meta_replica() {
     let snapshot = meta.create_snapshot().unwrap();
 
     meta.set_alive(12, true).unwrap();
+    let snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
     meta.install_snapshot(12, snapshot).unwrap();
+    let inner = meta.inner.read().unwrap();
+    assert!(inner.nodes[&12].meta.export_snapshot().shards.iter().any(
+        |(shard_id, location)| *shard_id == 9 && location.server_addr == "server-snapshot"
+    ));
+    drop(inner);
     assert_eq!(
         meta.get_shard_location(12, 9).unwrap(),
         Some(ShardLocation {
@@ -1812,13 +1818,11 @@ fn metaserver_snapshot_bootstraps_lagging_meta_replica() {
     assert_eq!(meta.commit_index(12).unwrap(), 1);
 }
 
-/// Start a meta raft runtime whose applied log is over the compaction threshold
-/// the moment anything is written, with `snapshot_check_interval_ms` as given.
-fn meta_runtime_for_snapshot_wiring(
+fn meta_runtime_options_for_snapshot_wiring(
     snapshot_check_interval_ms: u64,
     base_port: u16,
-) -> ProductionMetaRaftRuntime {
-    ProductionMetaRaftRuntime::start(ProductionMetaRaftRuntimeOptions {
+) -> ProductionMetaRaftRuntimeOptions {
+    ProductionMetaRaftRuntimeOptions {
         forbid_self_clearing_conviction: false,
         snapshot_check_interval_ms,
         engine: ProductionRaftEngineKind::TemporalRaft,
@@ -1845,8 +1849,32 @@ fn meta_runtime_for_snapshot_wiring(
         election_tick_ms: 2,
         failure_detector_interval_ms: 10_000,
         stale_server_after_ms: 0,
-    })
+    }
+}
+
+fn meta_runtime_for_snapshot_wiring(
+    snapshot_check_interval_ms: u64,
+    base_port: u16,
+) -> ProductionMetaRaftRuntime {
+    ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(
+        snapshot_check_interval_ms,
+        base_port,
+    ))
     .unwrap()
+}
+
+#[test]
+fn metaserver_raft_rejects_duplicate_peer_id_or_address() {
+    let valid = meta_runtime_options_for_snapshot_wiring(0, 17131);
+    assert!(valid.validate().is_ok());
+
+    let mut duplicate_id = valid.clone();
+    duplicate_id.nodes[1].node_id = duplicate_id.nodes[0].node_id;
+    assert!(matches!(duplicate_id.validate(), Err(RaftError::InvalidConfig(_))));
+
+    let mut duplicate_address = valid;
+    duplicate_address.nodes[1].addr = duplicate_address.nodes[0].addr.clone();
+    assert!(matches!(duplicate_address.validate(), Err(RaftError::InvalidConfig(_))));
 }
 
 #[test]
@@ -4358,4 +4386,102 @@ fn a_bad_last_record_in_the_last_segment_is_truncated() {
         proposals as u64 - 1,
         "the last good record must come back"
     );
+}
+
+#[test]
+fn metaserver_raft_keeps_reported_data_leadership_after_metadata_failover() {
+    use crate::meta::{AddTableRequest, DataRaftShardRole, GetTableTopologyRequest,
+        RegisterServerRequest, RegisterShardRequest, ServerHeartbeatRequest, ServerShardServingState};
+    let meta = MetaRaftCluster::new([10, 11, 12]);
+    assert!(meta.add_table(AddTableRequest {
+        namespace: "ns".into(),
+        table_name: "table".into(),
+        first_shard_id: 1,
+        shard_count: 1,
+        replica_count: 1,
+        partition_version: 0,
+        serving_options: Default::default(),
+    }).status.ok);
+    assert!(meta.register_server(RegisterServerRequest {
+        server_addr: "data:1000".into(),
+        grpc_addr: Some("data:2000".into()),
+        node_id: 1,
+        location: String::new(),
+        binary_version: String::new(),
+        numa_nodes: Vec::new(),
+        registered_at_ms: 0,
+    }).status.ok);
+    assert!(meta.register(RegisterShardRequest {
+        shard_id: 1,
+        server_addr: "data:1000".into(),
+        registered_at_ms: 0,
+    }).status.ok);
+    let heartbeat = ServerHeartbeatRequest {
+        server_addr: "data:1000".into(),
+        boot_time_ms: 1,
+        binary_version: String::new(),
+        shard_loads: Vec::new(),
+        shard_stat_loads: Vec::new(),
+        runtime_load: Default::default(),
+        shard_states: vec![ServerShardServingState {
+            shard_id: 1,
+            loaded: true,
+            load_version: 7,
+            table_name: "table".into(),
+            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true }),
+            ..Default::default()
+        }],
+    };
+    let topology = || meta.get_table_topology(GetTableTopologyRequest {
+        namespace: "ns".into(),
+        table_name: "table".into(),
+        client_location: String::new(),
+        old_topology_version: 0,
+    });
+    let prior = meta.commit_index(11).unwrap();
+    assert!(meta.server_heartbeat(heartbeat.clone()).status.ok);
+    assert_eq!(meta.commit_index(11).unwrap(), prior + 1);
+    let before = topology();
+    assert_eq!(
+        before.shards[0].raft_route.as_ref().unwrap().endpoint.as_ref().unwrap()
+            .grpc_addr.as_deref(),
+        Some("data:2000"),
+    );
+
+    assert!(meta.server_heartbeat(heartbeat).status.ok);
+    assert_eq!(meta.commit_index(11).unwrap(), prior + 1);
+    meta.set_alive(10, false).unwrap();
+    let after = topology();
+    assert_eq!(after.table, before.table);
+    assert_eq!(after.shards[0].raft_route, before.shards[0].raft_route);
+}
+
+#[test]
+fn metaserver_raft_detects_reboot_after_metadata_failover_without_shard_reports() {
+    use crate::meta::{RegisterServerRequest, ServerHeartbeatRequest};
+
+    let meta = MetaRaftCluster::new([10, 11, 12]);
+    assert!(meta.register_server(RegisterServerRequest {
+        server_addr: "data:1000".into(),
+        grpc_addr: None,
+        node_id: 1,
+        location: String::new(),
+        binary_version: String::new(),
+        numa_nodes: Vec::new(),
+        registered_at_ms: 0,
+    }).status.ok);
+    let mut heartbeat = ServerHeartbeatRequest {
+        server_addr: "data:1000".into(),
+        boot_time_ms: 1,
+        binary_version: String::new(),
+        shard_loads: Vec::new(),
+        shard_stat_loads: Vec::new(),
+        runtime_load: Default::default(),
+        shard_states: Vec::new(),
+    };
+    assert!(meta.server_heartbeat(heartbeat.clone()).status.ok);
+    meta.set_alive(10, false).unwrap();
+    heartbeat.boot_time_ms = 2;
+    assert!(meta.server_heartbeat(heartbeat).status.ok);
+    assert!(meta.list_servers().servers[0].reboot_detected);
 }

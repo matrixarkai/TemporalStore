@@ -52,7 +52,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_register_server(&self, request: RegisterServerRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.server_register_total.fetch_add(1, Ordering::Relaxed);
         if let Some(existing) = state.servers.get(&request.server_addr) {
             let now = now_ms();
@@ -91,8 +91,12 @@ impl SingleNodeMeta {
             .map(|server| server.registered_at_ms)
             .filter(|first| *first != 0)
             .unwrap_or(request.registered_at_ms);
-        let grpc_changed = state.servers.get(&request.server_addr)
-            .and_then(|server| server.grpc_addr.as_ref()) != request.grpc_addr.as_ref();
+        let placement_changed = state.servers.get(&request.server_addr).is_none_or(|server| {
+            server.state != MetaEntityState::Normal
+                || server.reboot_detected
+                || server.grpc_addr != request.grpc_addr
+                || server.location != request.location
+        });
         let server_addr = request.server_addr.clone();
         let previous_raft_shards = state.servers.get(&server_addr)
             .map(|server| raft_reports(&server.shard_states).map(|report| report.0).collect::<Vec<_>>())
@@ -154,7 +158,7 @@ impl SingleNodeMeta {
         if !previous_raft_shards.is_empty() {
             update_data_raft_reporters(&mut state, &server_addr, &previous_raft_shards, &[]);
         }
-        if grpc_changed {
+        if placement_changed {
             let topology_version = state.topology_version;
             for table in state.tables.values_mut() {
                 table.info.topology_version = topology_version;
@@ -187,7 +191,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_update_server(&self, request: UpdateServerRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(server) = state.servers.get(&request.server_addr) else {
             return AckResponse {
                 status: Status::error("server_not_found", "server not found"),
@@ -229,7 +233,31 @@ impl SingleNodeMeta {
         }
     }
 
-    pub fn server_heartbeat(&self, mut request: ServerHeartbeatRequest) -> ServerHeartbeatResponse {
+    pub fn server_heartbeat(&self, request: ServerHeartbeatRequest) -> ServerHeartbeatResponse {
+        self.apply_server_route_heartbeat(request, now_ms())
+    }
+
+    pub(crate) fn server_heartbeat_if_route_unchanged(
+        &self,
+        request: ServerHeartbeatRequest,
+    ) -> Result<ServerHeartbeatResponse, ServerHeartbeatRequest> {
+        self.apply_server_heartbeat(request, false, now_ms())
+    }
+
+    pub(super) fn apply_server_route_heartbeat(
+        &self,
+        request: ServerHeartbeatRequest,
+        at_ms: u64,
+    ) -> ServerHeartbeatResponse {
+        self.apply_server_heartbeat(request, true, at_ms).expect("route changes allowed")
+    }
+
+    fn apply_server_heartbeat(
+        &self,
+        mut request: ServerHeartbeatRequest,
+        allow_route_changes: bool,
+        at_ms: u64,
+    ) -> Result<ServerHeartbeatResponse, ServerHeartbeatRequest> {
         // Folded before the lock is taken. These are summaries of the lists the
         // request carries, and they used to be computed inside the critical
         // section -- so every topology read waited behind a walk of one
@@ -262,24 +290,34 @@ impl SingleNodeMeta {
         self.counters.server_heartbeat_total.fetch_add(1, Ordering::Relaxed);
         let topology_version = state.topology_version;
         let Some(server) = state.servers.get_mut(&request.server_addr) else {
-            return ServerHeartbeatResponse {
+            return Ok(ServerHeartbeatResponse {
                 status: Status::error("not_found", "server not found"),
                 forbid_auto_register: false,
                 topology_version,
                 server_state: "unknown".to_string(),
                 cache_budgets: Vec::new(),
-            };
+            });
         };
         if server.state == MetaEntityState::Frozen {
-            return ServerHeartbeatResponse {
+            return Ok(ServerHeartbeatResponse {
                 status: Status::error("resource_frozen", "server frozen"),
                 forbid_auto_register: true,
                 topology_version,
                 server_state: MetaEntityState::Frozen.as_str().to_string(),
                 cache_budgets: Vec::new(),
-            };
+            });
         }
-        server.last_heartbeat_ms = now_ms();
+        let raft_reports_changed =
+            !raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states));
+        if !allow_route_changes
+            && (raft_reports_changed
+                || (request.boot_time_ms != 0
+                    && request.boot_time_ms != server.reported_boot_time_ms
+                    && !server.reboot_detected))
+        {
+            return Err(request);
+        }
+        server.last_heartbeat_ms = server.last_heartbeat_ms.max(at_ms);
         // Reboot detection. The metaserver anchors on the first non-zero boot
         // time a registered server reports; a later heartbeat claiming a
         // different one means the process restarted in place. That matters even
@@ -307,13 +345,28 @@ impl SingleNodeMeta {
         }
         server.shard_loads = request.shard_loads;
         server.shard_stat_loads = request.shard_stat_loads;
+        let previous_load = &server.runtime_load;
+        let next_load = &request.runtime_load;
+        // Compare the load fields that affect placement. Telemetry counters
+        // can advance on every heartbeat without changing the published routes.
+        let load_changed = previous_load.degraded_reasons.is_empty()
+            != next_load.degraded_reasons.is_empty()
+            || previous_load.queue_depth != next_load.queue_depth
+            || previous_load.background_queue_depth != next_load.background_queue_depth
+            || previous_load.running_shard_count != next_load.running_shard_count
+            || previous_load.dirty_object_count != next_load.dirty_object_count
+            || previous_load.dirty_shard_count != next_load.dirty_shard_count
+            || server.load_key_count != load_key_count
+            || server.load_memory_bytes != load_memory_bytes
+            || server.worst_shard_state_penalty != worst_shard_state_penalty;
         server.runtime_load = request.runtime_load;
         // Sticky: once a server has been seen reporting shard states, a later
         // empty report is real information (it dropped everything) rather than
         // an old build that never sends them.
         server.reports_shard_states =
             server.reports_shard_states || !request.shard_states.is_empty();
-        if !server.reboot_detected {
+        // An unchanged report cannot supersede any previously recorded role.
+        if raft_reports_changed && !server.reboot_detected {
             for incoming in &mut request.shard_states {
                 let Some(role) = incoming.raft_role else { continue };
                 let newer = server.shard_states.iter().find(|previous| {
@@ -331,7 +384,9 @@ impl SingleNodeMeta {
                 }
             }
         }
-        let changed_raft_reports = if !raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states)) {
+        let changed_raft_reports = if raft_reports_changed
+            && !raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states))
+        {
             Some((
                 raft_reports(&server.shard_states).map(|report| report.0).collect::<Vec<_>>(),
                 raft_reports(&request.shard_states).map(|report| report.0).collect::<Vec<_>>(),
@@ -339,6 +394,9 @@ impl SingleNodeMeta {
         } else {
             None
         };
+        if load_changed || rebooted || server.shard_states != request.shard_states {
+            self.invalidate_topology_cache();
+        }
         server.shard_states = request.shard_states;
         // Summarised so the read path does not have to walk the lists. Folded
         // above, before the lock, over the same values these fields now hold.
@@ -363,7 +421,7 @@ impl SingleNodeMeta {
         if let Some((previous, current)) = changed_raft_reports {
             update_data_raft_reporters(&mut state, &request.server_addr, &previous, &current);
         }
-        ServerHeartbeatResponse {
+        Ok(ServerHeartbeatResponse {
             status: Status::ok(),
             forbid_auto_register: false,
             topology_version: state.topology_version,
@@ -372,6 +430,25 @@ impl SingleNodeMeta {
                 &state,
                 &request.server_addr,
             ),
+        })
+    }
+
+    pub(crate) fn server_route_heartbeat_response(&self, addr: &str, status: Status) -> ServerHeartbeatResponse {
+        let state = self.inner.read().expect("meta lock poisoned");
+        let server_state = state.servers.get(addr)
+            .map_or("unknown", |server| server.state.as_str())
+            .to_string();
+        let cache_budgets = if status.ok {
+            super::partitioning::cache_budgets_for_server(&state, addr)
+        } else {
+            Vec::new()
+        };
+        ServerHeartbeatResponse {
+            forbid_auto_register: !status.ok && status.code != "not_found",
+            status,
+            topology_version: state.topology_version,
+            server_state,
+            cache_budgets,
         }
     }
 
@@ -580,7 +657,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_add_namespace(&self, request: AddNamespaceRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.namespace_create_total.fetch_add(1, Ordering::Relaxed);
         let namespace = request.namespace;
         let created = !state.namespaces.contains_key(&namespace);
@@ -643,7 +720,7 @@ impl SingleNodeMeta {
         // readers blocked. That is affordable here and nowhere else: the only
         // callers are freeze, unfreeze and drop of a namespace -- operator
         // actions, never a background loop and never per-request.
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         let Some(current) = state.namespaces.get(&request.namespace).copied() else {
             return AckResponse {
                 status: Status::error("namespace_not_found", "namespace not found"),
@@ -678,7 +755,7 @@ impl SingleNodeMeta {
         next: MetaEntityState,
         at_ms: u64,
     ) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         Self::apply_namespace_state_locked(&mut state, &request, next, at_ms)
     }
 

@@ -89,6 +89,12 @@ fn client_status(error: ClientError) -> Status {
     Status::error(proxy_client_error_code(&error), error.to_string())
 }
 
+fn retryable_read_status(status: Option<&v1::Status>) -> bool {
+    status.is_some_and(|status| {
+        matches!(status.code.as_str(), "status_error" | "raft_not_leader" | "load_version_mismatch")
+    })
+}
+
 async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, Status> + Send + 'static,
 ) -> Result<T, Status> {
@@ -142,25 +148,23 @@ impl ProxyService {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let transport = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        // Keep the relay and the upstream gRPC channels on the same runtime.
+        let runtime = crate::client::grpc_runtime().map_err(io::Error::other)?;
+        let incoming = {
+            let _runtime = runtime.enter();
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            TcpIncoming::from_listener(listener, true, None).map_err(io::Error::other)?
+        };
         let proxy = self.clone();
-        thread::Builder::new()
-            .name("ts-proxy-grpc".to_string())
-            .spawn(move || {
-                if let Err(error) = transport.block_on(async move {
-                    let listener = tokio::net::TcpListener::from_std(listener)?;
-                    let incoming = TcpIncoming::from_listener(listener, true, None)?;
-                    Server::builder()
-                        .add_service(relay_service(proxy))
-                        .serve_with_incoming(incoming)
-                        .await?;
-                    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-                }) {
-                    tracing::error!(%address, %error, "temporalstore proxy gRPC listener failed");
-                }
-            })?;
+        runtime.spawn(async move {
+            if let Err(error) = Server::builder()
+                .add_service(relay_service(proxy))
+                .serve_with_incoming(incoming)
+                .await
+            {
+                tracing::error!(%address, %error, "temporalstore proxy gRPC listener failed");
+            }
+        });
         Ok(address)
     }
 
@@ -264,10 +268,22 @@ impl ProxyService {
         let routing = relay_routing(&command)?;
         let _admitted = self.admit_relay(&namespace, &[routing])?;
         let table = self.relay_table(namespace, table_name).await?;
-        let response = table
+        let mut response = table
             .execute_routed_protobuf(&command, routing, request.trace_id)
-            .await
-            .map_err(client_status)?;
+            .await;
+        if routing.1
+            && match &response {
+                Ok(reply) => retryable_read_status(reply.status.as_ref()),
+                Err(error) => matches!(error, ClientError::Status(_)),
+            }
+            && self.with_options(|options| options.refresh_route_on_backend_error)
+            && table.refresh_protobuf_topology_after_backend_error().await.is_ok()
+        {
+            response = table
+                .execute_routed_protobuf(&command, routing, request.trace_id)
+                .await;
+        }
+        let response = response.map_err(client_status)?;
         Ok(RelayEvent {
             status: response.status.clone(),
             topology_version: response.topology_version,
@@ -298,16 +314,24 @@ impl ProxyService {
             .collect::<Result<Vec<_>, _>>()?;
         let _admitted = self.admit_relay(&namespace, &routing)?;
         let table = self.relay_table(namespace, table_name).await?;
-        let reply = table
-            .execute_routed_protobuf_batch(
+        let execute = || {
+            table.execute_routed_protobuf_batch(
                 &request.commands,
                 &routing,
                 request.trace_id,
                 MESSAGE_LIMIT,
                 true,
             )
-            .await
-            .map_err(client_status)?;
+        };
+        let mut reply = execute().await;
+        if reply.as_ref().is_ok_and(|reply| retryable_read_status(reply.status.as_ref()))
+            && routing.iter().all(|(_, read)| *read)
+            && self.with_options(|options| options.refresh_route_on_backend_error)
+            && table.refresh_protobuf_topology_after_backend_error().await.is_ok()
+        {
+            reply = execute().await;
+        }
+        let reply = reply.map_err(client_status)?;
         Ok(RelayEvent {
             status: reply.status.clone(),
             topology_version: reply.topology_version,
@@ -534,7 +558,10 @@ mod tests {
     };
     use crate::sdk::{TemporalStoreSdkExecutor, TemporalStoreTonicAdapter};
 
-    struct Echo(Arc<std::sync::atomic::AtomicUsize>);
+    struct Echo {
+        batch_calls: Arc<std::sync::atomic::AtomicUsize>,
+        read_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     impl TemporalStoreSdkExecutor for Echo {
         fn execute_sdk(&self, _request: ExecuteRequest) -> ExecuteResponse {
@@ -547,6 +574,18 @@ mod tests {
             load_version: u64,
         ) -> ExecuteResponse {
             assert_eq!((request.shard_id, load_version), (75, 17));
+            if let Command::StringGet { key } = &request.command {
+                assert_eq!(key, "chunk");
+                let status = if self.read_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Status::error("load_version_mismatch", "stale test route")
+                } else {
+                    Status::ok()
+                };
+                return ExecuteResponse {
+                    status,
+                    response: crate::types::CommandResponse::Bytes { value: None },
+                };
+            }
             let Command::StringSet { key, value } = request.command else {
                 panic!("expected binary StringSet");
             };
@@ -562,7 +601,7 @@ mod tests {
             load_version: u64,
         ) -> BatchExecuteResponse {
             assert_eq!(request.commands.len(), 2);
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
             BatchExecuteResponse {
                 status: Status::ok(),
                 responses: request
@@ -587,13 +626,17 @@ mod tests {
         let primary_available = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let meta_primary_available = primary_available.clone();
         let batch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let datanode = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let datanode_addr = datanode.local_addr().unwrap().to_string();
         let datanode = tokio::spawn(
             Server::builder()
                 .add_service(
                     v1::temporal_store_service_server::TemporalStoreServiceServer::new(
-                        TemporalStoreTonicAdapter::new(Echo(batch_calls.clone())),
+                        TemporalStoreTonicAdapter::new(Echo {
+                            batch_calls: batch_calls.clone(),
+                            read_calls: read_calls.clone(),
+                        }),
                     ),
                 )
                 .serve_with_incoming(TcpIncoming::from_listener(datanode, true, None).unwrap()),
@@ -723,6 +766,19 @@ mod tests {
         assert_eq!(responses[1].value, second);
         assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
         assert!(stream.message().await.unwrap().is_none());
+
+        let mut frame = single("kvcache");
+        if let Some(v1::proxy_stream_request::Kind::Execute(request)) = frame.kind.as_mut() {
+            request.command = Some(v1::Command {
+                kind: Some(v1::command::Kind::StringGet(v1::StringGet {
+                    key: "chunk".to_string(),
+                })),
+            });
+        }
+        let frames = tonic::codegen::tokio_stream::iter([frame]);
+        let mut read = client.proxy_execute_stream(frames).await.unwrap().into_inner();
+        assert!(read.message().await.unwrap().unwrap().status.unwrap().ok);
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2);
 
         let callback = v1::ProxyRouteCallback {
             table_key: "kvcache/model".to_string(),

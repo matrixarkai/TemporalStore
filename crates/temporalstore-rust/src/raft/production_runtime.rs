@@ -3,53 +3,61 @@
 
 //! Production Raft/Meta-Raft runtime + timer-handle types and impls, split from raft.rs.
 use super::*;
+use openraft::async_runtime::WatchReceiver;
+
+fn validate_production_voters(
+    nodes: &[ProductionRaftNode],
+    local_node_id: RaftNodeId,
+) -> Result<(), RaftError> {
+    if nodes.is_empty() {
+        return Err(RaftError::InvalidConfig(
+            "production raft requires at least one node".to_string(),
+        ));
+    }
+    let mut node_ids = BTreeSet::new();
+    let mut node_addrs = BTreeSet::new();
+    for node in nodes {
+        if node.node_id == 0 {
+            return Err(RaftError::InvalidConfig(
+                "production raft node_id must be non-zero".to_string(),
+            ));
+        }
+        if node.addr.trim().is_empty() {
+            return Err(RaftError::InvalidConfig(format!(
+                "production raft node {} requires a non-empty addr",
+                node.node_id
+            )));
+        }
+        if !node_ids.insert(node.node_id) {
+            return Err(RaftError::InvalidConfig(format!(
+                "production raft node_id {} is duplicated",
+                node.node_id
+            )));
+        }
+        if !node_addrs.insert(node.addr.trim()) {
+            return Err(RaftError::InvalidConfig(format!(
+                "production raft addr {} is duplicated",
+                node.addr
+            )));
+        }
+    }
+    if !nodes
+        .iter()
+        .any(|node| node.node_id == local_node_id)
+    {
+        return Err(RaftError::InvalidConfig(
+            "local_node_id must be present in production raft nodes".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 impl ProductionRaftRuntimeOptions {
     pub fn validate(&self) -> Result<(), RaftError> {
         self.config
             .validate()
             .map_err(|err| RaftError::InvalidConfig(err.to_string()))?;
-        if self.nodes.is_empty() {
-            return Err(RaftError::InvalidConfig(
-                "production raft requires at least one node".to_string(),
-            ));
-        }
-        let mut node_ids = BTreeSet::new();
-        let mut node_addrs = BTreeSet::new();
-        for node in &self.nodes {
-            if node.node_id == 0 {
-                return Err(RaftError::InvalidConfig(
-                    "production raft node_id must be non-zero".to_string(),
-                ));
-            }
-            if node.addr.trim().is_empty() {
-                return Err(RaftError::InvalidConfig(format!(
-                    "production raft node {} requires a non-empty addr",
-                    node.node_id
-                )));
-            }
-            if !node_ids.insert(node.node_id) {
-                return Err(RaftError::InvalidConfig(format!(
-                    "production raft node_id {} is duplicated",
-                    node.node_id
-                )));
-            }
-            if !node_addrs.insert(node.addr.trim().to_string()) {
-                return Err(RaftError::InvalidConfig(format!(
-                    "production raft addr {} is duplicated",
-                    node.addr
-                )));
-            }
-        }
-        if !self
-            .nodes
-            .iter()
-            .any(|node| node.node_id == self.local_node_id)
-        {
-            return Err(RaftError::InvalidConfig(
-                "local_node_id must be present in production raft nodes".to_string(),
-            ));
-        }
+        validate_production_voters(&self.nodes, self.local_node_id)?;
         if self.wal_dir.trim().is_empty() {
             return Err(RaftError::InvalidConfig(
                 "production raft requires wal_dir".to_string(),
@@ -860,20 +868,7 @@ impl ProductionMetaRaftRuntimeOptions {
         self.config
             .validate()
             .map_err(|err| RaftError::InvalidConfig(err.to_string()))?;
-        if self.nodes.is_empty() {
-            return Err(RaftError::InvalidConfig(
-                "production meta raft requires at least one node".to_string(),
-            ));
-        }
-        if !self
-            .nodes
-            .iter()
-            .any(|node| node.node_id == self.local_node_id)
-        {
-            return Err(RaftError::InvalidConfig(
-                "local_node_id must be present in production meta raft nodes".to_string(),
-            ));
-        }
+        validate_production_voters(&self.nodes, self.local_node_id)?;
         if self.heartbeat_interval_ms == 0
             || self.election_tick_ms == 0
             || self.failure_detector_interval_ms == 0
@@ -905,6 +900,34 @@ impl ProductionMetaRaftRuntime {
         Ok(Self { options, cluster })
     }
 
+    pub fn start_networked(
+        options: ProductionMetaRaftRuntimeOptions,
+        store_dir: &std::path::Path,
+        token: String,
+    ) -> Result<Self, RaftError> {
+        options.validate()?;
+        let network = metadata_consensus_runtime::MetadataConsensus::start(
+            &options, store_dir, token,
+        )?;
+        let mut cluster = MetaRaftCluster::new_with_config(
+            [options.local_node_id], options.config.clone(),
+        )?;
+        cluster.network = Some(network);
+        Ok(Self { options, cluster })
+    }
+
+    pub fn is_peer_path(path: &str) -> bool {
+        metadata_consensus_runtime::MetadataConsensus::is_peer_path(path)
+    }
+
+    pub fn accepts_peer_token(&self, token: Option<&str>) -> bool {
+        self.cluster.network.as_ref().is_some_and(|network| network.accepts_peer_token(token))
+    }
+
+    pub fn receive_peer(&self, request: &crate::http::HttpRequest) -> Option<(u16, Vec<u8>)> {
+        self.cluster.network.as_ref().map(|network| network.receive(request))
+    }
+
     pub fn cluster(&self) -> MetaRaftCluster {
         self.cluster.clone()
     }
@@ -915,6 +938,13 @@ impl ProductionMetaRaftRuntime {
     /// addresses live only in the options -- so nothing could answer "where do
     /// I send a change" without them.
     pub fn leader_endpoint(&self) -> Option<(RaftNodeId, String)> {
+        if let Some(network) = &self.cluster.network {
+            let metrics = network.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            let leader = metrics.current_leader?;
+            let node = metrics.membership_config.nodes().find(|(id, _)| **id == leader)?.1;
+            return Some((leader, node.addr.clone()));
+        }
         let leader_id = self.status().leader_id;
         self.options
             .nodes
@@ -935,6 +965,16 @@ impl ProductionMetaRaftRuntime {
 
     pub fn validate_ready(&self) -> Result<(), RaftError> {
         self.options.validate()?;
+        if let Some(network) = &self.cluster.network {
+            return network.run(async {
+                tokio::time::timeout(
+                    Duration::from_secs(2), network.raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex),
+                ).await
+            })
+            .map_err(|_| RaftError::LeaderUnavailable)?
+            .map(|_| ())
+            .map_err(|_| RaftError::LeaderUnavailable);
+        }
         let status = self.status();
         if !status.has_majority {
             return Err(RaftError::NoMajority {
@@ -972,10 +1012,28 @@ impl ProductionMetaRaftRuntime {
                 "metaserver raft currently supports voter membership only, requested {role:?}"
             )));
         }
+        if let Some(network) = &self.cluster.network {
+            let report = network.change_membership(|voters| {
+                if !voters.insert(node_id) {
+                    return Err(RaftError::NodeAlreadyExists(node_id));
+                }
+                Ok(())
+            })?;
+            return Ok(network.scale_report(report));
+        }
         self.cluster.add_node_safely(node_id)
     }
 
     pub fn remove_node(&self, node_id: RaftNodeId) -> Result<RaftScaleChangeReport, RaftError> {
+        if let Some(network) = &self.cluster.network {
+            let report = network.change_membership(|voters| {
+                if !voters.remove(&node_id) {
+                    return Err(RaftError::NodeNotFound(node_id));
+                }
+                Ok(())
+            })?;
+            return Ok(network.scale_report(report));
+        }
         self.cluster.remove_node_safely(node_id)
     }
 
@@ -983,6 +1041,13 @@ impl ProductionMetaRaftRuntime {
         &self,
         new_voters: impl IntoIterator<Item = RaftNodeId>,
     ) -> Result<RaftMembershipChangeReport, RaftError> {
+        if let Some(network) = &self.cluster.network {
+            let new = new_voters.into_iter().collect();
+            return network.change_membership(move |voters| {
+                *voters = new;
+                Ok(())
+            });
+        }
         self.cluster.apply_membership_change_safely(new_voters)
     }
 
@@ -1095,6 +1160,9 @@ impl ProductionMetaRaftRuntime {
     }
 
     pub fn transfer_leader(&self, node_id: RaftNodeId) -> Result<(), RaftError> {
+        if let Some(network) = &self.cluster.network {
+            return network.transfer_leader(node_id);
+        }
         self.cluster.transfer_leader(node_id)
     }
 
@@ -1113,7 +1181,7 @@ impl ProductionMetaRaftRuntime {
             let mut last_failure_detector = InstantCompat::now();
             let mut last_snapshot_check = InstantCompat::now();
             while !stop_thread.load(Ordering::SeqCst) {
-                if snapshot_check_interval > 0
+                if cluster.network.is_none() && snapshot_check_interval > 0
                     && last_snapshot_check.elapsed()
                         >= Duration::from_millis(snapshot_check_interval)
                 {
@@ -1132,7 +1200,7 @@ impl ProductionMetaRaftRuntime {
                     }
                     last_snapshot_check = InstantCompat::now();
                 }
-                if last_heartbeat.elapsed() >= heartbeat_interval {
+                if cluster.network.is_none() && last_heartbeat.elapsed() >= heartbeat_interval {
                     let _ = cluster.failover_primary();
                     let _ = cluster.catch_up_live_followers();
                     last_heartbeat = InstantCompat::now();
@@ -1140,7 +1208,14 @@ impl ProductionMetaRaftRuntime {
                 if stale_server_after_ms > 0
                     && last_failure_detector.elapsed() >= failure_detector_interval
                 {
-                    let _ = cluster.freeze_stale_servers(stale_server_after_ms);
+                    let is_leader = cluster.network.as_ref().is_none_or(|network| {
+                        let metrics = network.raft.metrics();
+                        let metrics = metrics.borrow_watched();
+                        metrics.current_leader == Some(metrics.id)
+                    });
+                    if is_leader {
+                        let _ = cluster.freeze_stale_servers(stale_server_after_ms);
+                    }
                     last_failure_detector = InstantCompat::now();
                 }
                 thread::sleep(election_tick);

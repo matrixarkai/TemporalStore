@@ -43,9 +43,11 @@ listener. Use the `temporalstore.v1.ProxyService` client and include
 the shard and load version from its SDK's topology. It forwards the original
 serialized commands and pins reads to the primary on this listener.
 
-The gRPC listener requires `TS_META_GRPC_TARGET` to point to the metaserver's
-gRPC endpoint. The proxy uses protobuf for table lookup, topology checks,
-registration, heartbeats, metaserver leader lookup, and shard inventory.
+The gRPC listener requires `TS_META_GRPC_TARGET` to point to a metaserver gRPC
+endpoint. For a replicated metaserver, set it to a comma-separated list of the
+peers' gRPC endpoints on both proxies and data nodes. Read-only topology and
+inventory requests can fall back to the next reachable peer. Registration
+and heartbeats locate the elected leader before sending the request.
 
 The listener is plaintext. Bind it on a trusted network or terminate TLS at
 your ingress. Account scope matches the request namespace to the proxy's

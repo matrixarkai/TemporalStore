@@ -45,6 +45,10 @@ mod membership;
 mod readiness;
 mod cluster_snapshot;
 mod production_runtime;
+mod metadata_consensus_log;
+mod metadata_consensus_network;
+mod metadata_consensus_runtime;
+mod metadata_consensus_state;
 mod local_wal;
 pub(crate) mod follower_pipeline;
 pub(crate) mod wal_proto;
@@ -4224,11 +4228,8 @@ struct RaftClusterInner {
     wal_coalesce: bool,
     /// Whether replication runs through the per-follower senders.
     ///
-    /// FALSE. The senders were correctness-clean on a live cluster where the fan-out was not,
-    /// but two throughput anomalies are open -- the text-body arm lost about a third under
-    /// concurrency, and the binary-body arm amplified the leader's log writes -- so the proven
-    /// default stays until both are run down on hardware. Four tests turn it on, each of one
-    /// cluster, because each IS the pipeline's invariant and must not silently test the default.
+    /// Enabled for fresh clusters and WAL recovery so concurrent proposals can share follower
+    /// replication work. Targeted tests explicitly select this path to exercise its invariants.
     follower_pipeline: bool,
     /// Whether proposers run concurrently through those senders, rather than one at a time.
     ///
@@ -4354,7 +4355,7 @@ impl RaftCluster {
                 membership_evidence: RaftMembershipRuntimeEvidence::default(),
                 last_durable_fingerprint: BTreeMap::new(),
                 wal_coalesce: true,
-                follower_pipeline: false,
+                follower_pipeline: true,
                 pipeline_concurrent_propose: true,
                 leader_ready_barrier: false,
                 overlap_leader_barrier: false,
@@ -4579,7 +4580,7 @@ impl RaftCluster {
                 membership_evidence,
                 last_durable_fingerprint: BTreeMap::new(),
                 wal_coalesce: true,
-                follower_pipeline: false,
+                follower_pipeline: true,
                 pipeline_concurrent_propose: true,
                 leader_ready_barrier: false,
                 overlap_leader_barrier: false,
@@ -6257,9 +6258,10 @@ fn raft_log_bytes_after(log: &[RaftLogEntry], index: u64) -> u64 {
 }
 
 fn meta_log_bytes_after(log: &[MetaLogEntry], index: u64) -> u64 {
-    log.iter()
-        .filter(|entry| entry.index > index)
-        .map(|entry| json_size_bytes(&entry.command))
+    let start = log.partition_point(|entry| entry.index <= index);
+    log[start..]
+        .iter()
+        .map(|entry| entry.command_bytes.unwrap_or_else(|| json_size_bytes(&entry.command)))
         .sum()
 }
 
@@ -8176,6 +8178,10 @@ pub struct MetaState {
 struct MetaLogEntry {
     term: u64,
     index: u64,
+    #[serde(default)]
+    leader_time_ms: u64,
+    #[serde(skip)]
+    command_bytes: Option<u64>,
     command: MetaCommand,
 }
 
@@ -8184,6 +8190,8 @@ pub struct MetaRaftSnapshot {
     pub last_included_term: u64,
     pub last_included_index: u64,
     pub state: MetaState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetaSnapshot>,
 }
 
 #[derive(Debug)]
@@ -8194,7 +8202,7 @@ struct MetaRaftNode {
     commit_index: u64,
     alive: bool,
     log: Vec<MetaLogEntry>,
-    applied: BTreeSet<u64>,
+    applied_index: u64,
     installed_snapshot_index: u64,
     installed_snapshot_term: u64,
     state: MetaState,
@@ -8204,6 +8212,7 @@ struct MetaRaftNode {
 #[derive(Debug, Clone)]
 pub struct MetaRaftCluster {
     inner: Arc<RwLock<MetaRaftClusterInner>>,
+    network: Option<metadata_consensus_runtime::MetadataConsensus>,
 }
 
 #[derive(Debug)]
@@ -8223,7 +8232,7 @@ fn meta_node_status(node: &MetaRaftNode, leader_commit_index: u64) -> RaftNodeSt
         current_term: node.current_term,
         commit_index: node.commit_index,
         last_log_index: meta_node_last_log_or_snapshot_index(node),
-        applied_index: node.applied.iter().next_back().copied().unwrap_or_default(),
+        applied_index: node.applied_index,
         alive: node.alive,
         lag: leader_commit_index.saturating_sub(node.commit_index),
     }
@@ -8251,7 +8260,7 @@ fn new_meta_node(id: RaftNodeId, role: RaftRole) -> MetaRaftNode {
         commit_index: 0,
         alive: true,
         log: Vec::new(),
-        applied: BTreeSet::new(),
+        applied_index: 0,
         installed_snapshot_index: 0,
         installed_snapshot_term: 0,
         state: MetaState::default(),
@@ -8259,31 +8268,40 @@ fn new_meta_node(id: RaftNodeId, role: RaftRole) -> MetaRaftNode {
     }
 }
 
-fn append_meta_entry(node: &mut MetaRaftNode, entry: MetaLogEntry) {
-    if let Some(existing) = node.log.iter().find(|existing| existing.index == entry.index) {
+fn meta_node_log_term(node: &MetaRaftNode, index: u64) -> Option<u64> {
+    if index == node.installed_snapshot_index {
+        return Some(node.installed_snapshot_term);
+    }
+    node.log
+        .binary_search_by_key(&index, |entry| entry.index)
+        .ok()
+        .map(|position| node.log[position].term)
+}
+
+fn append_meta_entry(node: &mut MetaRaftNode, entry: MetaLogEntry) -> bool {
+    if entry.index <= node.commit_index {
+        return meta_node_log_term(node, entry.index) == Some(entry.term);
+    }
+    let last_index = meta_node_last_log_or_snapshot_index(node);
+    if entry.index > last_index.saturating_add(1) {
+        return false;
+    }
+    if entry.index > last_index {
+        node.log.push(entry);
+        return true;
+    }
+    let position = node.log.partition_point(|existing| existing.index < entry.index);
+    if let Some(existing) = node.log.get(position).filter(|existing| existing.index == entry.index) {
         // The rule the data path spells out, which this path did not have: an entry already
         // present with the SAME term IS the same entry, so a duplicate or reordered append is a
         // no-op. Truncating on a bare index collision deleted committed suffix entries.
         if existing.term == entry.term {
-            return;
+            return true;
         }
-        // And the same commit floor: a different term at or below the commit point would
-        // overwrite a committed entry.
-        if entry.index <= node.commit_index {
-            return;
-        }
-        node.log.retain(|existing| existing.index < entry.index);
-        // Rewind `applied` WITH the log. Leaving it behind means `applied.insert` returns false
-        // for the replacement entry's index, `apply_meta_committed` skips it, and the node keeps
-        // the superseded command having never run the one that replaced it.
-        node.applied.retain(|applied| *applied < entry.index);
-    } else if node.log.last().map(|last| last.index) >= Some(entry.index) {
-        // No entry at this index, but the log already reaches past it: a hole. Trim as before so
-        // the log stays ordered by index -- the trims and searches downstream assume that.
-        node.log.retain(|existing| existing.index < entry.index);
-        node.applied.retain(|applied| *applied < entry.index);
     }
+    node.log.truncate(position);
     node.log.push(entry);
+    true
 }
 
 fn current_time_ms() -> u64 {
@@ -8295,96 +8313,117 @@ fn current_time_ms() -> u64 {
 
 fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
     let mut last_status = None;
-    for entry in node
-        .log
-        .iter()
-        .filter(|entry| entry.index <= node.commit_index)
-    {
-        if node.applied.insert(entry.index) {
-            match &entry.command {
-                MetaCommand::PutShardLocation(location) => {
-                    node.state
-                        .shards
-                        .insert(location.shard_id, location.clone());
-                    last_status = Some(node.meta.apply_mutation(MetaMutation::RegisterShard(
-                        RegisterShardRequest {
-                            registered_at_ms: 0,
-                            shard_id: location.shard_id,
-                            server_addr: location.server_addr.clone(),
-                        },
-                    )));
-                }
-                MetaCommand::RemoveShard(shard_id) => {
-                    node.state.shards.remove(shard_id);
-                    last_status = Some(Status::ok());
-                }
-                MetaCommand::ApplyMutation(mutation) => {
-                    last_status = Some(node.meta.apply_mutation(mutation.clone()));
-                    match mutation {
-                        MetaMutation::RegisterShard(request) => {
-                            node.state.shards.insert(
-                                request.shard_id,
-                                ShardLocation {
-                                    registered_at_ms: 0,
-                                    preferred_location: String::new(),
-                                    state: crate::meta::MetaEntityState::Normal,
-                                    shard_id: request.shard_id,
-                                    server_addr: request.server_addr.clone(),
-                                    latest_snapshot: None,
-                                },
-                            );
-                        }
-                        MetaMutation::FinishLoad(request) if request.status.ok => {
-                            node.state.shards.insert(
-                                request.shard_id,
-                                ShardLocation {
-                                    registered_at_ms: 0,
-                                    preferred_location: String::new(),
-                                    state: crate::meta::MetaEntityState::Normal,
-                                    shard_id: request.shard_id,
-                                    server_addr: request.server_addr.clone(),
-                                    latest_snapshot: None,
-                                },
-                            );
-                        }
-                        MetaMutation::PublishShardSnapshot(request) => {
-                            if let Some(location) = node.state.shards.get_mut(&request.shard_id) {
-                                if location.latest_snapshot.as_ref().map_or(true, |existing| {
-                                    existing.last_log_index <= request.snapshot.last_log_index
-                                }) {
-                                    location.latest_snapshot = Some(request.snapshot.clone());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                MetaCommand::PersistSchedulerState(state) => match state.validate() {
-                    Ok(()) => {
-                        node.state.scheduler_state = Some(state.clone());
-                        last_status = Some(Status::ok());
-                    }
-                    Err(err) => {
-                        last_status =
-                            Some(Status::error("scheduler_state_rejected", err.to_string()));
-                    }
-                },
-            }
+    let start = node.log.partition_point(|entry| entry.index <= node.applied_index);
+    for entry in &node.log[start..] {
+        if entry.index > node.commit_index || entry.index != node.applied_index + 1 {
+            break;
         }
+        last_status = Some(node.state.apply(&node.meta, &entry.command, entry.leader_time_ms));
+        node.applied_index = entry.index;
     }
     last_status
 }
 
-fn install_meta_snapshot_state(node: &mut MetaRaftNode, snapshot: MetaRaftSnapshot) {
+impl MetaState {
+    fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
+        match command {
+            MetaCommand::PutShardLocation(location) => {
+                self.shards.insert(location.shard_id, location.clone());
+                meta.apply_mutation(MetaMutation::RegisterShard(
+                    RegisterShardRequest {
+                        registered_at_ms: 0,
+                        shard_id: location.shard_id,
+                        server_addr: location.server_addr.clone(),
+                    },
+                ))
+            }
+            MetaCommand::RemoveShard(shard_id) => {
+                self.shards.remove(shard_id);
+                Status::ok()
+            }
+            MetaCommand::ApplyMutation(mutation) => {
+                let at_ms = if leader_time_ms == 0 {
+                    current_time_ms()
+                } else {
+                    leader_time_ms
+                };
+                let status = meta.apply_mutation_at(mutation.clone(), at_ms);
+                match mutation {
+                    MetaMutation::RegisterShard(request) => {
+                        self.shards.insert(
+                            request.shard_id,
+                            ShardLocation {
+                                registered_at_ms: 0,
+                                preferred_location: String::new(),
+                                state: crate::meta::MetaEntityState::Normal,
+                                shard_id: request.shard_id,
+                                server_addr: request.server_addr.clone(),
+                                latest_snapshot: None,
+                            },
+                        );
+                    }
+                    MetaMutation::FinishLoad(request) if request.status.ok => {
+                        self.shards.insert(
+                            request.shard_id,
+                            ShardLocation {
+                                registered_at_ms: 0,
+                                preferred_location: String::new(),
+                                state: crate::meta::MetaEntityState::Normal,
+                                shard_id: request.shard_id,
+                                server_addr: request.server_addr.clone(),
+                                latest_snapshot: None,
+                            },
+                        );
+                    }
+                    MetaMutation::PublishShardSnapshot(request) => {
+                        if let Some(location) = self.shards.get_mut(&request.shard_id) {
+                            if location.latest_snapshot.as_ref().map_or(true, |existing| {
+                                existing.last_log_index <= request.snapshot.last_log_index
+                            }) {
+                                location.latest_snapshot = Some(request.snapshot.clone());
+                            }
+                        }
+                    }
+                    MetaMutation::InstallSnapshot(snapshot) if status.ok => {
+                        self.shards = snapshot.shards.iter()
+                            .map(|(&id, location)| (id, location.clone()))
+                            .collect();
+                        self.scheduler_state = None;
+                    }
+                    _ => {}
+                }
+                status
+            }
+            MetaCommand::PersistSchedulerState(state) => match state.validate() {
+                Ok(()) => {
+                    self.scheduler_state = Some(state.clone());
+                    Status::ok()
+                }
+                Err(err) => Status::error("scheduler_state_rejected", err.to_string()),
+            },
+        }
+    }
+}
+
+fn install_meta_snapshot_state(
+    node: &mut MetaRaftNode,
+    snapshot: MetaRaftSnapshot,
+) -> Result<(), RaftError> {
+    if let Some(metadata) = snapshot.metadata {
+        let status = node.meta.install_snapshot(metadata).status;
+        if !status.ok {
+            return Err(RaftError::InvalidConfig(status.message));
+        }
+    }
     node.state = snapshot.state;
     node.current_term = node.current_term.max(snapshot.last_included_term);
     node.commit_index = snapshot.last_included_index;
     node.log
         .retain(|entry| entry.index > snapshot.last_included_index);
-    node.applied.clear();
-    node.applied.extend(1..=snapshot.last_included_index);
+    node.applied_index = snapshot.last_included_index;
     node.installed_snapshot_index = snapshot.last_included_index;
     node.installed_snapshot_term = snapshot.last_included_term;
+    Ok(())
 }
 
 fn install_meta_leader_snapshot_tail(
@@ -8394,8 +8433,8 @@ fn install_meta_leader_snapshot_tail(
     leader_log: Vec<MetaLogEntry>,
     leader_commit_index: u64,
     leader_state: MetaState,
-    leader_meta: SingleNodeMeta,
-) {
+    metadata: MetaSnapshot,
+) -> Result<(), RaftError> {
     // Replacing a node's log means replacing the state machine that log built.
     //
     // A metaserver node carries TWO: the `MetaState` summary and `SingleNodeMeta`, the metadata
@@ -8404,32 +8443,26 @@ fn install_meta_leader_snapshot_tail(
     // commit point has reached the leader's, so an unreconciled store is not a spare copy but the
     // source every metadata read is served from.
     //
-    // The apply loop could not repair it: `apply_meta_committed` is guarded by
-    // `node.applied.insert(index)`, a set rather than a cursor, and the entries a joiner would
-    // replay have usually been compacted out of the log it is handed.
-    let node_applied_index = node.applied.iter().next_back().copied().unwrap_or_default();
-    if leader_commit_index < node_applied_index {
+    if leader_commit_index < node.commit_index {
         // Not a catch-up at all: this node has applied past the leader's commit point, so the
         // state it holds does not belong to the log being installed. Lowering the commit point
         // here is what the commit floor on the data path exists to refuse.
-        return;
+        return Ok(());
     }
-    if meta_node_last_log_or_snapshot_index(node) < leader_snapshot_index {
-        node.installed_snapshot_index = leader_snapshot_index;
-        node.installed_snapshot_term = leader_snapshot_term;
+    let status = node.meta.install_snapshot(metadata).status;
+    if !status.ok {
+        return Err(RaftError::InvalidConfig(status.message));
     }
+    node.installed_snapshot_index = leader_snapshot_index;
+    node.installed_snapshot_term = leader_snapshot_term;
     node.log = leader_log;
-    // Monotonic, like every other advance of this field: a commit point that can fall is a commit
-    // point that can fall below what has already been applied.
-    node.commit_index = node.commit_index.max(leader_commit_index);
+    node.commit_index = leader_commit_index;
     node.state = leader_state;
-    node.meta = leader_meta;
     // Both copies reflect the leader through ITS commit point, so that is exactly what this node
     // has now applied -- no more, which would skip a replacement, and no less, which would apply
     // one twice. The guard above is what makes this safe: it cannot erase an applied index.
-    node.applied.clear();
-    node.applied.extend(1..=leader_commit_index);
-    apply_meta_committed(node);
+    node.applied_index = leader_commit_index;
+    Ok(())
 }
 
 #[cfg(test)]

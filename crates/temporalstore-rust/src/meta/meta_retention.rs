@@ -340,7 +340,7 @@ impl SingleNodeMeta {
     /// Forget exactly what `plan` names. Takes the plan rather than recomputing
     /// one so that replay and the live round agree.
     pub(crate) fn apply_meta_purge(&self, plan: &MetaRetentionPlan) {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         for addr in &plan.proxies {
             state.proxies.remove(addr);
             state.dropped_since_ms.remove(&dropped_key("proxy", addr));

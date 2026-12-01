@@ -64,6 +64,18 @@ The `metaserver` binary uses `ProductionMetaRaftRuntime` when `TS_META_RAFT=1` o
 `/meta/raft/ready`. `TS_META_RAFT_NODES` accepts either `1,2,3` or
 `1=127.0.0.1:17101,2=127.0.0.1:17102,3=127.0.0.1:17103`.
 
+For a multi-node metaserver, start one process per voter. Give all processes the
+same `TS_META_RAFT_NODES` list of reachable HTTP addresses and the same
+`TS_META_RAFT_PEER_TOKEN`. Give each process its own `TS_META_RAFT_NODE_ID`,
+`TS_META_BIND_ADDR`, and persistent `TS_META_RAFT_STORE_DIR`. Use a private
+peer network for the HTTP Raft traffic.
+
+Query `GET /meta/raft/leader` on a reachable metaserver to find its current
+leader. Set `TS_META_GRPC_TARGET` on proxies and data nodes to the comma-separated
+gRPC endpoints advertised by all voters. The client can use the remaining
+endpoints to refresh routing and locate the leader after a peer becomes
+unreachable.
+
 Metaserver snapshots store the compacted `MetaState` plus the last included Raft
 index and term. A lagging metadata node can install a snapshot and serve the same
 shard route state as the leader. Stale metadata snapshots are rejected.

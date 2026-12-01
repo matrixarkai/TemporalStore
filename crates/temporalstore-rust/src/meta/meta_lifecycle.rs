@@ -5,6 +5,8 @@
 
 use super::*;
 
+const MAX_CACHED_TABLE_PLACEMENTS: usize = 64;
+
 /// One round of the simple failure detector, in the shape the metrics recorder
 /// takes.
 ///
@@ -30,6 +32,11 @@ fn simple_conviction_round(
 
 impl SingleNodeMeta {
     pub fn get_table_topology(&self, request: GetTableTopologyRequest) -> TableTopologyResponse {
+        self.get_shared_table_topology(request).into()
+    }
+
+    #[doc(hidden)]
+    pub fn get_shared_table_topology(&self, request: GetTableTopologyRequest) -> SharedTableTopologyResponse {
         let response = self.get_table_topology_answered(request);
         if !response.status.ok {
             // The request counter counts a refusal as a query like any other, so
@@ -43,7 +50,7 @@ impl SingleNodeMeta {
     fn get_table_topology_answered(
         &self,
         request: GetTableTopologyRequest,
-    ) -> TableTopologyResponse {
+    ) -> SharedTableTopologyResponse {
         // Timed around the whole answer, lock included: a client waiting on a
         // metaserver that is busy waits for the lock as surely as for the work,
         // and timing only the work would report the metaserver as fast while
@@ -58,7 +65,7 @@ impl SingleNodeMeta {
     fn get_table_topology_timed(
         &self,
         request: GetTableTopologyRequest,
-    ) -> TableTopologyResponse {
+    ) -> SharedTableTopologyResponse {
         self.counters.topology_query_total.fetch_add(1, Ordering::Relaxed);
         // Resolving a topology only reads. It took the exclusive lock solely to
         // count, which serialised every client's and every proxy's hottest call
@@ -68,26 +75,26 @@ impl SingleNodeMeta {
             .tables
             .get(&table_key(&request.namespace, &request.table_name))
         else {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::error("table_not_found", "table not found"),
                 table: None,
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             };
         };
         if table.info.state == MetaEntityState::Dropped {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::error("table_not_found", "table is dropped"),
                 table: Some(table.info.clone()),
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             };
         }
         if table.info.state == MetaEntityState::Frozen {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::error("resource_frozen", "table is frozen"),
                 table: Some(table.info.clone()),
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: false,
             };
         }
@@ -96,18 +103,18 @@ impl SingleNodeMeta {
         // slip through.
         match state.namespaces.get(&request.namespace).copied() {
             Some(MetaEntityState::Dropped) => {
-                return TableTopologyResponse {
+                return SharedTableTopologyResponse {
                     status: Status::error("table_not_found", "namespace is dropped"),
                     table: Some(table.info.clone()),
-                    shards: Vec::new(),
+                    shards: Arc::default(),
                     unchanged: false,
                 };
             }
             Some(MetaEntityState::Frozen) => {
-                return TableTopologyResponse {
+                return SharedTableTopologyResponse {
                     status: Status::error("resource_frozen", "namespace is frozen"),
                     table: Some(table.info.clone()),
-                    shards: Vec::new(),
+                    shards: Arc::default(),
                     unchanged: false,
                 };
             }
@@ -119,30 +126,51 @@ impl SingleNodeMeta {
             table_info.topology_version = state.topology_version;
         }
         if request.old_topology_version >= table_info.topology_version {
-            return TableTopologyResponse {
+            return SharedTableTopologyResponse {
                 status: Status::ok(),
                 table: Some(table_info),
-                shards: Vec::new(),
+                shards: Arc::default(),
                 unchanged: true,
             };
         }
-        let shards = build_shards(&state, &table.info, &request.client_location);
-        // A shard that is serving but holds fewer servers than the table asks
-        // for is under-replicated, and the answer goes out saying so without
-        // anything noticing. A shard with no primary is out of service on
-        // purpose and is not short, it is stopped.
-        let short = shards
-            .iter()
-            .filter(|shard| {
-                shard.primary.is_some()
-                    && (shard.replicas.len() as u64) < table.info.replica_count
-            })
-            .count();
-        self.metrics.record_placement(short);
-        TableTopologyResponse {
+        let key = (table.info.table_id, request.client_location);
+        let cached = {
+            let mut cache = self.topology_cache.lock().expect("topology cache lock poisoned");
+            // Caller-provided locations must not make the cache unbounded.
+            if let Some(entry) = cache.get(&key) {
+                Some(entry.clone())
+            } else if cache.len() < MAX_CACHED_TABLE_PLACEMENTS {
+                Some(cache.entry(key.clone()).or_default().clone())
+            } else {
+                None
+            }
+        };
+        let build = || {
+            let shards = build_shards(&state, &table.info, &key.1);
+            let under_replicated = shards
+                .iter()
+                .filter(|shard| {
+                    shard.primary.is_some()
+                        && (shard.replicas.len() as u64) < table.info.replica_count
+                })
+                .count();
+            CachedTableTopology {
+                shards: shards.into(),
+                under_replicated,
+            }
+        };
+        // Cold requests for the same placement share one build. Independent
+        // tables and locations can build without waiting on the cache lock.
+        let placement = match cached {
+            Some(entry) => entry.get_or_init(build).clone(),
+            None => build(),
+        };
+        drop(state);
+        self.metrics.record_placement(placement.under_replicated);
+        SharedTableTopologyResponse {
             status: Status::ok(),
             table: Some(table_info),
-            shards,
+            shards: placement.shards,
             unchanged: false,
         }
     }
@@ -585,7 +613,7 @@ impl SingleNodeMeta {
     }
 
     pub(super) fn apply_finish_load(&self, request: LoadFinishRequest) -> AckResponse {
-        let mut state = self.inner.write().expect("meta lock poisoned");
+        let mut state = self.write_topology_state();
         self.counters.load_finish_total.fetch_add(1, Ordering::Relaxed);
         if !request.status.ok {
             return AckResponse {

@@ -30,7 +30,7 @@ use temporalstore_rust::meta::{
 use temporalstore_rust::raft::{
     ProductionMetaRaftRuntime, ProductionMetaRaftRuntimeOptions, ProductionRaftEngineKind,
     ProductionRaftNode, RaftClusterStatus, RaftConfig, RaftFailoverReport,
-    RaftMembershipChangeReport, RaftNodeId,
+    RaftMembershipChangeReport, RaftNodeId, RaftReplicaRole,
 };
 use temporalstore_rust::rebalance::{
     DeterministicTaskScheduler, MembershipUpdateTaskPlan, RebalanceStep, SchedulerRunReport,
@@ -367,9 +367,18 @@ fn main() {
         info!("metaserver admin token required (TS_META_ADMIN_TOKEN is set)");
     }
     info!(%addr, "temporalstore metaserver listening");
+    let auth_backend = backend.clone();
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head: &RequestHead, transfer: &mut StreamTransfer| {
+            if ProductionMetaRaftRuntime::is_peer_path(&head.path) {
+                if matches!(&auth_backend, MetaBackend::Raft(runtime)
+                    if runtime.accepts_peer_token(head.bearer_token.as_deref()))
+                {
+                    return StreamAction::Declined;
+                }
+                return reject_auth(transfer, "missing or invalid metadata peer token");
+            }
             admin_auth_gate(admin_token.as_deref(), head, transfer)
         },
         move |request| handle(&backend, &scheduler, request),
@@ -412,9 +421,13 @@ fn admin_auth_gate(
     if admin_request_allowed(required, head) {
         return StreamAction::Declined;
     }
+    reject_auth(transfer, "missing or invalid admin token (TS_META_ADMIN_TOKEN)")
+}
+
+fn reject_auth(transfer: &mut StreamTransfer, message: &str) -> StreamAction {
     let body = serde_json::to_vec(&Status::error(
         "unauthorized",
-        "missing or invalid admin token (TS_META_ADMIN_TOKEN)",
+        message,
     ))
     .unwrap_or_default();
     let _ = transfer.drain_body();
@@ -1587,6 +1600,14 @@ fn handle(
     request: HttpRequest,
 ) -> (u16, Vec<u8>) {
     debug!(method = %request.method, path = %request.path, "serving request");
+    if ProductionMetaRaftRuntime::is_peer_path(&request.path) {
+        if let MetaBackend::Raft(runtime) = meta {
+            if let Some(reply) = runtime.receive_peer(&request) {
+                return reply;
+            }
+        }
+        return json_response(404, &Status::error("not_found", "metadata peer RPC disabled"));
+    }
     if let Some(response) = handle_master_service_route(meta, &request) {
         return response;
     }
@@ -1774,7 +1795,7 @@ fn handle(
             backend_call!(meta, freeze_server, req)
         }),
         ("POST", "/servers/unfreeze") => parse_or(&request.body, |req: StateChangeRequest| {
-            json_response(200, &backend_call!(meta, unfreeze_server, req))
+            backend_call!(meta, unfreeze_server, req)
         }),
         ("POST", "/servers/drop") => parse_or(&request.body, |req: StateChangeRequest| {
             backend_call!(meta, drop_server, req)
@@ -2412,14 +2433,19 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 
-fn runtime_options_from_env() -> ProductionMetaRaftRuntimeOptions {
-    ProductionMetaRaftRuntimeOptions {
+fn runtime_options_from_env() -> std::io::Result<ProductionMetaRaftRuntimeOptions> {
+    let peers = match std::env::var("TS_META_RAFT_NODES") {
+        Ok(peers) => peers,
+        Err(std::env::VarError::NotPresent) => "1".to_string(),
+        Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+    };
+    Ok(ProductionMetaRaftRuntimeOptions {
         // Checking is cheap; the byte threshold in RaftConfig decides whether a
         // snapshot is actually taken. Set to 0 to stop checking altogether.
         snapshot_check_interval_ms: env_u64("TS_META_RAFT_SNAPSHOT_CHECK_INTERVAL_MS", 30_000),
         engine: ProductionRaftEngineKind::TemporalRaft,
         local_node_id: env_u64("TS_META_RAFT_NODE_ID", 1),
-        nodes: parse_meta_raft_nodes(),
+        nodes: parse_meta_raft_nodes(&peers)?,
         config: RaftConfig::default(),
         heartbeat_interval_ms: env_u64("TS_META_RAFT_HEARTBEAT_INTERVAL_MS", 100),
         election_tick_ms: env_u64("TS_META_RAFT_ELECTION_TICK_MS", 50),
@@ -2432,67 +2458,33 @@ fn runtime_options_from_env() -> ProductionMetaRaftRuntimeOptions {
             "TS_META_FORBID_SELF_CLEARING_CONVICTION",
             false,
         ),
-    }
+    })
 }
 
-fn parse_meta_raft_nodes() -> Vec<ProductionRaftNode> {
-    std::env::var("TS_META_RAFT_NODES")
-        .ok()
-        .map(|value| {
-            value
-                .split(',')
-                .enumerate()
-                .filter_map(|(index, part)| parse_meta_raft_node(index, part.trim()))
-                .collect::<Vec<_>>()
+fn parse_meta_raft_nodes(peers: &str) -> std::io::Result<Vec<ProductionRaftNode>> {
+    peers
+        .split(',')
+        .enumerate()
+        .map(|(index, value)| {
+            parse_meta_raft_node(index, value.trim()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid TS_META_RAFT_NODES peer at position {}", index + 1),
+                )
+            })
         })
-        .filter(|nodes| !nodes.is_empty())
-        .unwrap_or_else(|| {
-            vec![
-                ProductionRaftNode {
-                    node_id: 1,
-                    addr: "127.0.0.1:17101".to_string(),
-                },
-                ProductionRaftNode {
-                    node_id: 2,
-                    addr: "127.0.0.1:17102".to_string(),
-                },
-                ProductionRaftNode {
-                    node_id: 3,
-                    addr: "127.0.0.1:17103".to_string(),
-                },
-            ]
-        })
+        .collect()
 }
-
-/// What to say about a metaserver raft group's node list, if anything.
-///
-/// A metaserver raft group is built entirely inside the process that starts it,
-/// and no meta raft entry is ever sent between processes. With one node that is
-/// simply the truth: the group is this process. With more, the list describes
-/// peers that will never be dialled -- and if a second metaserver is started
-/// from the same list it keeps its own metadata, makes the same node leader,
-/// and answers ok to writes the first never sees.
-///
-/// Returned rather than logged so it can be tested; the caller logs it.
-fn unreplicated_meta_raft_warning(nodes: &[ProductionRaftNode]) -> Option<String> {
-    if nodes.len() <= 1 {
-        return None;
-    }
-    Some(format!(
-        "metaserver raft is configured with {} nodes, but meta raft entries are never sent \
-         between processes: this group is built inside this process alone. One metaserver \
-         started from this list is consistent; a second one started from it keeps its own \
-         metadata and the two diverge silently.",
-        nodes.len()
-    ))
-}
-
 
 fn parse_meta_raft_node(index: usize, value: &str) -> Option<ProductionRaftNode> {
     if let Some((id, addr)) = value.split_once('=') {
+        let addr = addr.trim();
+        if addr.is_empty() {
+            return None;
+        }
         return Some(ProductionRaftNode {
             node_id: id.trim().parse().ok()?,
-            addr: addr.trim().to_string(),
+            addr: addr.to_string(),
         });
     }
     let node_id = value.parse::<RaftNodeId>().ok()?;
@@ -2516,6 +2508,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meta_raft_peer_list_rejects_partially_valid_membership() {
+        assert_eq!(parse_meta_raft_nodes("1,2=localhost:17102").unwrap().len(), 2);
+        for peers in ["", "1,invalid,3", "1,2=", "1,2,"] {
+            assert!(parse_meta_raft_nodes(peers).is_err());
+        }
+    }
 
     #[test]
     fn a_metaserver_that_cannot_serve_fails_its_readiness_probe() {
@@ -2862,29 +2862,6 @@ mod tests {
     }
 
     #[test]
-    fn a_meta_raft_group_says_it_does_not_span_processes() {
-        // The group is built inside the process that starts it and no meta raft
-        // entry is ever sent between processes, so a list of peers describes
-        // addresses that will never be dialled. One node is that truth stated
-        // plainly and needs nothing said; more than one is worth saying, because
-        // a second metaserver started from the same list diverges in silence.
-        let node = |node_id| ProductionRaftNode {
-            node_id,
-            addr: format!("10.0.0.{node_id}:17001"),
-        };
-        assert_eq!(unreplicated_meta_raft_warning(&[]), None);
-        assert_eq!(unreplicated_meta_raft_warning(&[node(1)]), None);
-
-        let warning = unreplicated_meta_raft_warning(&[node(1), node(2), node(3)])
-            .expect("three nodes is worth saying something about");
-        assert!(warning.contains("3"), "it should say how many: {warning}");
-        assert!(
-            warning.contains("diverge"),
-            "it should say what goes wrong: {warning}"
-        );
-    }
-
-    #[test]
     fn the_metaserver_says_which_node_leads_and_where() {
         // The raft status answers with a leader id and no address, and the
         // addresses are configured and then reported nowhere -- so nothing
@@ -2892,7 +2869,7 @@ mod tests {
         let raft = with_scheduler_env(
             &[(
                 "TS_META_RAFT_NODES",
-                "7=10.0.0.7:17001,8=10.0.0.8:17001,9=10.0.0.9:17001",
+                "7=10.0.0.7:17001",
             ), ("TS_META_RAFT_NODE_ID", "7")],
             MetaBackend::from_env,
         )

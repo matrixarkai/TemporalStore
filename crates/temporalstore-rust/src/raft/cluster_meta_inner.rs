@@ -59,39 +59,45 @@ impl MetaRaftClusterInner {
             .nodes
             .get(&leader_id)
             .ok_or(RaftError::LeaderUnavailable)?;
-        let leader_log = leader.log.clone();
         let leader_commit_index = leader.commit_index;
-        let leader_state = leader.state.clone();
-        let leader_snapshot_index = leader.installed_snapshot_index;
-        let leader_snapshot_term = leader.installed_snapshot_term;
-        let leader_meta = leader.meta.clone();
+        let leader_last_log_index = meta_node_last_log_or_snapshot_index(leader);
+        let behind = |node: &MetaRaftNode| {
+            node.applied_index < leader_commit_index
+                || meta_node_last_log_or_snapshot_index(node) < leader_last_log_index
+        };
         let mut caught_up = Vec::new();
-        for node in self
-            .nodes
-            .values_mut()
-            .filter(|node| node.alive && node.id != leader_id)
-        {
-            if node.commit_index < leader_commit_index
-                || node.log.last().map(|entry| entry.index).unwrap_or_default()
-                    < leader_log
-                        .last()
-                        .map(|entry| entry.index)
-                        .unwrap_or_default()
-            {
-                install_meta_leader_snapshot_tail(
-                    node,
-                    leader_snapshot_index,
-                    leader_snapshot_term,
-                    leader_log.clone(),
-                    leader_commit_index,
-                    leader_state.clone(),
-                    leader_meta.clone(),
-                );
-            }
-            if node.commit_index >= leader_commit_index {
+        let mut lagging = Vec::new();
+        for node in self.nodes.values().filter(|node| node.alive && node.id != leader_id) {
+            if behind(node) {
+                lagging.push(node.id);
+            } else {
                 caught_up.push(node.id);
             }
         }
+        if lagging.is_empty() {
+            return Ok(caught_up);
+        }
+        let leader_log = leader.log.clone();
+        let leader_state = leader.state.clone();
+        let leader_snapshot_index = leader.installed_snapshot_index;
+        let leader_snapshot_term = leader.installed_snapshot_term;
+        let metadata = leader.meta.export_snapshot();
+        for node_id in lagging {
+            let node = self.nodes.get_mut(&node_id).expect("lagging node still present");
+            install_meta_leader_snapshot_tail(
+                node,
+                leader_snapshot_index,
+                leader_snapshot_term,
+                leader_log.clone(),
+                leader_commit_index,
+                leader_state.clone(),
+                metadata.clone(),
+            )?;
+            if !behind(node) {
+                caught_up.push(node.id);
+            }
+        }
+        caught_up.sort_unstable();
         Ok(caught_up)
     }
 
