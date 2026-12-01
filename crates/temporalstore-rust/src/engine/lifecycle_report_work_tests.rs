@@ -337,6 +337,14 @@ fn operational_dump_keeps_follower_and_snapshot_index_gc_fences() {
 /// the byte share, exactly, and decide the trigger from it.
 #[test]
 fn the_index_gate_weighs_the_removable_share_in_bytes() {
+    crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
+    struct FullRecordReset;
+    impl Drop for FullRecordReset {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
+        }
+    }
+    let _full_records = FullRecordReset;
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     seed(&engine, 64);

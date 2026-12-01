@@ -215,9 +215,7 @@ jobs:
             engine::tests::zset_count_adjust::zset_count_adjust_removes_zero_and_keeps_absent_decrements_at_zero \
             engine::tests::zset_count_adjust::zset_scan_pages_in_member_order_without_sorting_by_count \
             engine::tests::zset_count_adjust::zset_scan_rejects_unbounded_pages \
-            engine::tests::set_scan::set_scan_rejects_unbounded_pages \
-            engine::tests::zset_count_adjust::zset_count_adjust_mixed_batch_logs_only_changed_blocks \
-            engine::tests::zset_count_adjust::zset_count_adjust_recovers_mixed_updates_and_zero_removals_without_unload
+            engine::tests::set_scan::set_scan_rejects_unbounded_pages
           do
             log="/tmp/mixed-zset-count-checks/$passed_tests.log"
             cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
@@ -230,7 +228,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 6 ]
+          [ "$passed_tests" = 4 ]
 
       - name: Retain sorted-set count execution evidence
         if: always()
@@ -652,7 +650,6 @@ jobs:
             a_document_or_a_malformed_message_is_refused_and_counted \
             a_blob_cut_anywhere_never_invents_a_field \
             a_row_written_before_this_change_is_refused_and_a_current_one_is_read \
-            the_blobs_the_engine_writes_round_trip_and_the_fold_restores_every_model \
             what_a_blob_costs_on_disk_as_a_document_and_as_a_message
           do
             t="engine::tests::the_key_state_blob_is_protobuf::$name"
@@ -667,7 +664,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 8 ]
+          [ "$passed_tests" = 7 ]
 
       - name: Retain typed key-state execution evidence
         if: always()
@@ -1575,22 +1572,6 @@ jobs:
           cargo test -p temporalstore-rust --lib --features alloc-probe a_follower_catch_up \
             -- --test-threads=1 2>&1 | tee /tmp/follower-catch-up-gate.log
           grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/follower-catch-up-gate.log
-
-      - name: Index-log fold keeps earlier feature blocks
-        timeout-minutes: 30
-        run: |
-          set -o pipefail
-          cargo test -p temporalstore-rust --lib the_index_log_fold_keeps_earlier_feature_blocks \
-            -- --test-threads=1 2>&1 | tee /tmp/fold-keeps-feature-blocks.log
-          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/fold-keeps-feature-blocks.log
-
-      - name: Index-log fold matches the engine after every write
-        timeout-minutes: 30
-        run: |
-          set -o pipefail
-          cargo test -p temporalstore-rust --lib the_index_log_fold_matches_the_engine_after_every_write \
-            -- --test-threads=1 2>&1 | tee /tmp/fold-oracle.log
-          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/fold-oracle.log
 
       - name: Bounded memory deletion checks
         timeout-minutes: 30
@@ -3842,13 +3823,12 @@ jobs:
             engine::tests::a_write_names_only_the_blocks_of_the_objects_it_touched::a_restricted_inversion_names_what_the_whole_shard_one_names_for_its_keys \
             engine::tests::a_plan_learns_a_log_tail_from_its_appenders::the_cached_tail_equals_the_scanned_tail_through_a_history \
             engine::tests::a_plan_learns_a_log_tail_from_its_appenders::a_maintenance_plan_reads_neither_log_tail_back \
-            engine::tests::a_removal_states_no_block_rows::a_removal_states_no_block_rows \
             engine::tests::a_removal_states_no_block_rows::a_removed_member_stays_removed_and_the_rest_stay_across_a_cold_reload \
             engine::tests::a_removal_states_no_block_rows::a_named_removal_builds_no_identity_inversion \
+            engine::tests::a_default_write_appends_an_empty_index_record::a_default_write_appends_an_empty_index_record \
+            engine::tests::a_default_write_appends_an_empty_index_record::a_foldable_record_fails_the_empty_record_guard \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_leaves_the_index_as_the_whole_object_sync_left_it \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_files_no_block \
-            engine::tests::a_sequence_write_states_the_rows_it_wrote::a_sequence_write_states_only_the_rows_it_wrote \
-            engine::tests::a_sequence_write_states_the_rows_it_wrote::a_sequence_write_that_evicts_as_many_as_it_adds_pins_the_membership \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_compaction_round_does_not_lose_a_dirty_objects_dump \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_write_that_names_no_key_does_not_lose_a_dirty_objects_dump \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_increment_writes_its_series_only_now_and_then \

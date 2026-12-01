@@ -1922,7 +1922,12 @@ impl TemporalEngine {
                 // stream. The whole base index is NOT rewritten per write (that O(store) path
                 // is gone); the base is materialized at compaction/unload, the funnel serves
                 // the live in-memory shard between them, and cold reload folds base + deltas.
-                let (items, upsert_record) = match upsert_element_names
+                // Collected only when something folds the record; see
+                // `command_index_record_is_foldable`.
+                let foldable = command_index_record_is_foldable();
+                let (items, upsert_record) = if !foldable {
+                    (Vec::new(), false)
+                } else { match upsert_element_names
                     .as_ref()
                 {
                     Some(element_names) => (
@@ -1949,7 +1954,7 @@ impl TemporalEngine {
                         ),
                         false,
                     ),
-                };
+                } };
                 // Capture the authoritative per-key state only when this write produced some
                 // that reconstruction from blocks cannot redo: a membership SHRINK, or a
                 // DEADLINE CHANGE. See `delta_key_state_change` for both halves and for why
@@ -1964,13 +1969,13 @@ impl TemporalEngine {
                 // key, so appending to a node that held 850 events serialized all 850 -- 8,647 of
                 // the 8,838 allocations a message write cost, and the reason filling a node cost
                 // the square of its length.
-                let key_state_changed = feature_trimmed_membership
+                let key_state_changed = foldable && (feature_trimmed_membership
                     || feature_range_replaced
                     || delta_key_state_change(
                         shard,
                         &delta_command_keys,
                         membership_before.as_slice(),
-                    );
+                    ));
                 let mut key_states = if key_state_changed {
                     capture_key_states(shard, &delta_command_keys)
                 } else {
@@ -1986,11 +1991,13 @@ impl TemporalEngine {
                 //
                 // It costs one blob per touched key holding one entry per touched element, so it
                 // does not reintroduce the whole-collection capture that gate exists to avoid.
-                key_states.extend(
-                    capture_container_element_states(shard, &touched_container_elements)
-                        .into_iter()
-                        .map(crate::index_log::KeyState::from),
-                );
+                if foldable {
+                    key_states.extend(
+                        capture_container_element_states(shard, &touched_container_elements)
+                            .into_iter()
+                            .map(crate::index_log::KeyState::from),
+                    );
+                }
                 // `durable` fsyncs the delta record before returning. Deferred on the raft
                 // apply path (raft log is the durability source) and, under the single-barrier
                 // default, on the single-node path too: the record is still written (so the
@@ -7939,6 +7946,31 @@ pub(super) fn wal_only_sync() -> bool {
 /// finds an explanation.
 pub(super) fn wal_single_barrier() -> bool {
     !wal_legacy_recovery()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A default-mode write appends the full record again (items and key states), as before. The
+    /// plant for `a_default_write_appends_an_empty_index_record`, and the fixture for the tests
+    /// whose subject needs records of real size or content (index-GC byte gates, collection cost).
+    pub(crate) static FULL_INDEX_RECORD_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a command's index-log record carries the blocks and key states it changed.
+///
+/// ONLY WHEN SOMETHING FOLDS IT. The default load is the base image, the relocation and catalog
+/// records above it, and a WAL replay from the base anchor; it applies no command's record. Only the
+/// legacy-recovery escape hatch folds them. A write in the default mode therefore appends an EMPTY
+/// record: it still advances the index-log sequence and still stamps its bucket's claim, so nothing
+/// that bounds either log moves, but it no longer collects, encodes and appends the items and key
+/// states nothing reads. A foreground write in the format this follows writes no index record at
+/// all; that last step waits for the claims to stop depending on this record.
+pub(super) fn command_index_record_is_foldable() -> bool {
+    #[cfg(test)]
+    if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
+    !wal_single_barrier()
 }
 
 /// Whether a synchronous string write keeps its value in its WAL record ALONE.
