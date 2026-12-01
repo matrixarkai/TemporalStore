@@ -3366,13 +3366,16 @@ impl TemporalEngine {
     pub fn loaded_shard_stats(&self) -> Vec<ShardStats> {
         let shard_ids = self.loaded_shard_ids();
         if shard_ids.is_empty() { return Vec::new(); }
-        // Capture global counters and slab totals once for the whole heartbeat.
+        // Capture global counters, slab totals, and cache stats once for the whole heartbeat.
         let block_store = self.block_store.stats();
         let slabs = self.block_store.slab_summary();
+        let cache = self.cache.stats();
         shard_ids
             .into_iter()
             .filter_map(|shard_id| {
-                self.shard_stats_with_block_store(shard_id, Some((block_store, slabs.clone())))
+                self.shard_stats_with_block_store(
+                    shard_id, Some((block_store, slabs.clone(), cache.clone())),
+                )
             })
             .collect()
     }
