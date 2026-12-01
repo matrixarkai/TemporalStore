@@ -4384,6 +4384,25 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
     );
 }
 
+/// PLANT for the guard below: with the trigger weighing the bytes below the retain floor again,
+/// the same loop must NOT reclaim -- a log whose every key was written and dumped once reads about
+/// 82% live under that measure, and no round runs. Red by the guard's own message, so this passes
+/// only if the guard fails for the reason the live-item trigger fixed.
+#[test]
+#[should_panic(expected = "the periodic loop must reclaim index-log records")]
+fn the_periodic_loop_does_not_reclaim_when_the_trigger_weighs_bytes_below_the_floor() {
+    use std::sync::atomic::Ordering;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::engine::PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = Reset;
+    crate::engine::PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR.store(true, Ordering::SeqCst);
+    the_periodic_loop_actually_reclaims_the_index_log();
+}
+
 #[test]
 fn the_periodic_loop_actually_reclaims_the_index_log() {
     // #1470 gave this loop its write-ahead log reclaim and left the index log open, because
