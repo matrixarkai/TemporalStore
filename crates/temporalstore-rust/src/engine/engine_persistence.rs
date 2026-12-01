@@ -237,28 +237,6 @@ impl TemporalEngine {
         self.index_dir.join(format!("shard-{shard_id}.index.json"))
     }
 
-    /// THE DUMP'S DURABILITY BARRIER ON THE SERVED INDEX: the image the dump captured -- after its
-    /// moves, so it names the moved values' block addresses -- becomes the base image, durably (file,
-    /// rename, directory). Returns the replay anchor and resident-block floor of exactly those bytes.
-    ///
-    /// Not the file as it stands: the movers change only the in-memory served index, and the
-    /// per-command rewrite of this file defers its fsync under the single-barrier default, so the file
-    /// can name log addresses the dump just retired or be newer than what survives a crash. A dump
-    /// records its frontier only from bytes this barrier made durable. Taken as a publication, so no
-    /// base writer interleaves; a later per-command rewrite replaces it as before.
-    pub(super) fn persist_dump_image_durable(
-        &self,
-        shard_id: ShardId,
-        image: &[u8],
-    ) -> std::io::Result<(u64, Option<u64>)> {
-        let path = self.index_path(shard_id);
-        self.checkpoint_publications.publish_current(shard_id, || {
-            fs::create_dir_all(&self.index_dir)?;
-            atomic_write_bytes_synced(&path, image, true)?;
-            Ok(base_checkpoint_anchor::recovery_bounds_of_bytes(image))
-        })
-    }
-
     /// Bytes of base index a dump of this shard would have to write, as the last completed dump
     /// left it on disk.
     ///
@@ -678,8 +656,12 @@ impl TemporalEngine {
         let mut dumped = std::collections::BTreeMap::<u32, u64>::new();
         let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
         let mut above_base: Vec<(u64, u64)> = Vec::new();
+        #[cfg(test)]
+        let ignore = IGNORE_BUCKET_RECORDS_AT_LOAD.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let ignore = false;
         let read = self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
-            if record.dumped_wal_sequence <= base_anchor {
+            if ignore || record.dumped_wal_sequence <= base_anchor {
                 return;
             }
             above_base.push((record.sequence, record.dumped_wal_sequence));
@@ -2316,6 +2298,12 @@ thread_local! {
     /// shard so a replay never reads another shard's map.
     static BUCKET_DUMPED_AT_LOAD: std::cell::RefCell<Option<(ShardId, std::collections::BTreeMap<u32, u64>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Plant: the load folds no bucket dump record.
+    pub(crate) static IGNORE_BUCKET_RECORDS_AT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
