@@ -1618,6 +1618,98 @@ fn record_pressure_phases(
 
 
 
+        // SLABS ARE EMPTIED HERE, IN SLAB COLLECTION, AS THE TICK EMPTIES THEM: one slab per round,
+        // the shard's sealed slab with the lowest kept live fraction, and only when the shard's sealed
+        // slabs together are below the space-utility threshold (`pick_reclaim_victim`, the one
+        // picker). Its live blocks move to the slab the writer is filling, through the sliced
+        // draining pass, before the relocation dump and collection run. Off for a node known to
+        // follow the shard, and whenever relocation or collection is switched off.
+        let relocate_leadership = self.shard_leadership(shard_id);
+        let relocate_leading = !relocate_leadership.is_known_not_leading();
+        let relocate_enabled = options.enable_block_gc && options.enable_block_compaction;
+        let relocate_pick = (relocate_enabled && relocate_leading).then(|| {
+            self.inner.engine.block_store().pick_reclaim_victim(
+                shard_id,
+                options.compaction_space_utility_threshold_basis_points,
+            )
+        });
+        let relocate_due = relocate_pick.as_ref().is_some_and(|pick| pick.gate.due);
+        let relocate_victim = relocate_pick.as_ref().and_then(|pick| pick.victim);
+        if let Some(victim) = relocate_victim {
+            let relocate_started = std::time::Instant::now();
+            let drain = std::collections::BTreeSet::from([victim]);
+            if detailed_report {
+                let response = run_compaction_inner_draining(
+                    &self.inner,
+                    CompactionRequest { shard_id },
+                    Some(drain),
+                );
+                if !response.status.ok {
+                    status = response.status.clone();
+                }
+                compaction_report = Some(response);
+            } else {
+                let relocate_status =
+                    task_execution::run_compaction_background_draining(&self.inner, shard_id, drain);
+                if !relocate_status.ok {
+                    status = relocate_status;
+                }
+            }
+            super::task_execution::record_gc_phase(&self.inner, "relocate", relocate_started);
+            self.inner
+                .stats
+                .lock()
+                .expect("runtime stats lock poisoned")
+                .storage_manager_compact_runs += 1;
+            executed_stages.push("reclaim_page_relocate".to_string());
+        }
+        let relocate_skip = if relocate_victim.is_some() {
+            None
+        } else if !relocate_enabled {
+            Some("reclaim_page_relocate_disabled".to_string())
+        } else if !relocate_leading {
+            Some(format!("reclaim_page_relocate_not_leading (role={})", relocate_leadership.as_str()))
+        } else if !relocate_due {
+            Some("reclaim_page_relocate_no_pressure".to_string())
+        } else {
+            Some("reclaim_page_relocate_nothing_to_relocate".to_string())
+        };
+        if let Some(skip) = &relocate_skip {
+            // The bare stage label, without the role detail the decision carries.
+            skipped_stages.push(skip.split(' ').next().unwrap_or(skip).to_string());
+        }
+        pressure_decisions.push(storage_manager_pressure_decision(
+            "reclaim_page_relocate",
+            relocate_enabled && relocate_leading,
+            relocate_due,
+            relocate_victim.is_some(),
+            vec![
+                storage_manager_pressure_signal("victim_picked", u64::from(relocate_victim.is_some()), 1),
+                storage_manager_pressure_signal(
+                    "leadership_permits_compaction",
+                    u64::from(relocate_leading),
+                    1,
+                ),
+                storage_manager_pressure_signal(
+                    "stale_page_segment_count",
+                    pressure.stale_block_slab_count as u64,
+                    options.stale_block_slab_pressure.max(1) as u64,
+                ),
+                storage_manager_pressure_signal(
+                    "reclaim_candidate_count",
+                    pressure.reclaim_candidate_count as u64,
+                    options.stale_block_slab_pressure.max(1) as u64,
+                ),
+                storage_manager_pressure_signal(
+                    "reclaimable_physical_bytes",
+                    pressure.reclaimable_physical_bytes,
+                    options.reclaimable_physical_bytes_pressure.max(1),
+                ),
+            ],
+            storage_manager_trigger_reasons(&[(relocate_due, "space_utility_below_threshold")]),
+            relocate_skip,
+        ));
+
         if options.enable_block_gc && scan_page_slabs && lifecycle_plan.reasons.iter()
             .any(|reason| reason == "slot_dump_refresh_after_relocation")
         {
@@ -2132,193 +2224,52 @@ fn record_pressure_phases(
             (!options.enable_index_gc).then(|| "reclaim_index_disabled".to_string()),
         ));
 
-        // Reclaim the index log BEFORE rewriting blocks, not after, so the stages run in the
-        // order the design intends: reclaim memory, reclaim blocks, reclaim the index, compact.
-        //
-        // This is an ALIGNMENT, not a throughput fix, and the probe beside it is what settles
-        // that. `what_the_stage_order_buys` runs the same eight-round overwrite fixture under
-        // both arrangements, with compaction firing in all eight rounds either way, and the two
-        // are identical to the record: 1,873 left in the log, 1,765 removed per round.
-        //
-        // The reason they are identical is worth keeping, because the opposite is intuitive:
-        // compaction rewrites live records into fresh blocks and appends an index record for
-        // each, so running it first looks like it should hand the reclaim a log it just grew.
-        // It does -- but those records are above the floor the reclaim computed, and a record
-        // above the floor is protected whichever order the two stages run in. Moving the reclaim
-        // earlier cannot collect them any sooner; it only stops them from being written until
-        // after it has finished. Neither order is unsafe and neither collects more.
-        // WHAT WOULD THIS ROUND RELOCATE? Asked before issuing a compaction, and not the same
-        // question as `stale_block_pressure`.
-        //
-        // `stale_block_pressure` counts reclaim candidates, and a candidate is any slab carrying
-        // dead space. That lumps together the slab compaction must empty and the slab compaction
-        // has ALREADY emptied -- and the second is its own residue: a round relocates a slab's
-        // live blocks onto a fresh one, and the vacated slab stays a candidate until the collector
-        // destroys it, which is the pressure that runs the next round. Measured on an idle
-        // 8,000-record shard: `compact_pages` executed in all twelve rounds with nobody writing,
-        // the whole live set rewritten every four rounds, and the index log growing 63 bytes a
-        // round for ever -- about 181 KB a day per idle shard at this cadence -- because each of
-        // those rounds persists a fresh index record. With compaction off over the identical
-        // fixture the index log grew by zero, which is what attributes it.
-        //
-        // The question below is answered PER OBJECT: does any object still hold a block on a slab
-        // someone wants emptied? A slab holding nothing but dead space answers no -- no object has
-        // a block there, nothing can be relocated off it, and destroying it is `reclaim_page`'s
-        // job, not this stage's. That is the distinction three shard-wide predicates could not
-        // make, which is why they were each refused by the suite (#1550, #1553): they asked about
-        // the shard's staleness, and the shard is stale either way.
-        //
-        // Costs no walk: `live_page_refs` per candidate is already in the plan this round built.
-        let compaction_relocatable_block_refs =
-            crate::engine::compaction_relocatable_block_refs(&lifecycle_plan.reclaim_candidates);
-        let compaction_has_work = compaction_relocatable_block_refs > 0;
-        // AND THE ROUND MOVES THAT, AND NOT THE REST OF THE SHARD.
-        //
-        // The count above and the set below are the same answer read two ways off the same plan:
-        // the count is what makes this round worth starting, the set is what the round is then
-        // allowed to touch. They were not always the same answer. The gate has asked the
-        // per-object question since the self-retrigger fix, but the round it issued relocated
-        // every live block in the shard -- so one overwritten record anywhere cost a rewrite of
-        // the WHOLE live set, over as many rounds of shard write lock as the ref budget needed,
-        // to recover that one block.
-        //
-        // Relocating a block off a slab that carries no dead space recovers nothing.
-        // `compact_block_addresses` copies its bytes verbatim, so it lands byte for byte what
-        // it was, on a slab that is now the one carrying the dead space -- same live bytes, one
-        // more emptied slab for the collector, one more share of an index record.
-        //
-        // Taking both off ONE plan snapshot also removes a smaller divergence: the gate and the
-        // selection used to be computed from different views of the shard, so a round could be
-        // started for a slab it then had no particular interest in draining.
-        let compaction_drain_block_slab_ids =
-            crate::engine::compaction_drain_block_slab_ids(&lifecycle_plan.reclaim_candidates);
-        // AND WHO IS ASKING? A node that does not lead this shard rewrites its full live set
-        // onto a fresh slab, copying every byte verbatim, for a layout its clients cannot see.
-        //
-        // The rewrite is node-local and it is NOT divergent -- compaction emits no replicated
-        // record and does not advance `applied_wal_sequence` (#1620), so the relocated addresses
-        // exist only in this node's durable index; replication ships commands, and a snapshot
-        // install builds a FRESH engine and replaces this one wholesale, so a follower's slab
-        // ids can neither collide with nor leak into the leader's. It is pure waste, and it
-        // scales with the shard rather than with the traffic.
-        //
-        // THREE states, and the third is the one that could break this. The server constructs
-        // this scheduler about eighty lines before it constructs raft, so for the first rounds
-        // -- and for ever on a standalone node, which is the shipped default -- there is nothing
-        // to ask. `is_known_not_leading` is therefore a POSITIVE test on the one state that is
-        // evidence: `Unknown` compacts, exactly as every deployment did before this existed. The
-        // negation (`!= Leading`) would have read "unknown" as "follower" and switched
-        // compaction off on every single-node store in the world, silently.
-        let leadership = self.shard_leadership(shard_id);
-        let leadership_permits_compaction = !leadership.is_known_not_leading();
-        // THE SAME GATE THE PERIODIC STAGE READS: the store's space utility under the threshold.
-        let compaction_utility_due = super::compaction_stage::compaction_space_utility_due(self, &options);
-        if options.enable_block_compaction
-            && leadership_permits_compaction
-            && compaction_utility_due
-            && compaction_has_work
-        {
-            if detailed_report {
-                let response = run_compaction_inner_draining(
-                    &self.inner,
-                    CompactionRequest { shard_id },
-                    Some(compaction_drain_block_slab_ids),
-                );
-                if !response.status.ok {
-                    status = response.status.clone();
-                }
-                compaction_report = Some(response);
-            } else {
-                let compaction_status = task_execution::run_compaction_background_draining(
-                    &self.inner, shard_id, compaction_drain_block_slab_ids,
-                );
-                if !compaction_status.ok {
-                    status = compaction_status;
-                }
-            }
+        // COMPACTION IS THE PER-OBJECT MERGE SCAN, as on the tick: gated only on its switch and on the
+        // node not following, it reads routing buckets of the index for container objects whose
+        // blocks the size-tiered hint would merge. A whole round keeps no cursor, so it scans from the
+        // first bucket. No block is read, and none is rewritten yet. Emptying slabs is slab
+        // collection's, above.
+        let compaction_leadership = self.shard_leadership(shard_id);
+        let compaction_leading = !compaction_leadership.is_known_not_leading();
+        let merge_candidates = if options.enable_block_compaction && compaction_leading {
+            let mut from_first_bucket = None;
             self.inner
-                .stats
-                .lock()
-                .expect("runtime stats lock poisoned")
-                .storage_manager_compact_runs += 1;
-            executed_stages.push("compact_pages".to_string());
-        } else if !options.enable_block_compaction {
-            skipped_stages.push("compact_pages_disabled".to_string());
-        } else if !leadership_permits_compaction {
-            skipped_stages.push("compact_pages_not_leading".to_string());
-        } else if !compaction_utility_due {
-            skipped_stages.push("compact_pages_no_pressure".to_string());
+                .engine
+                .merge_scan_step(shard_id, &mut from_first_bucket, crate::engine::MERGE_SCAN_BUCKETS_PER_STEP)
+                .candidates
+                .len()
         } else {
-            skipped_stages.push("compact_pages_nothing_to_relocate".to_string());
-        }
+            0
+        };
+        let compaction_skip = if !options.enable_block_compaction {
+            "compact_pages_disabled"
+        } else if !compaction_leading {
+            "compact_pages_not_leading"
+        } else if merge_candidates > 0 {
+            "compact_pages_merge_pending"
+        } else {
+            "compact_pages_idle"
+        };
+        skipped_stages.push(compaction_skip.to_string());
         spans.close("compact_pages", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "compact_pages",
-            options.enable_block_compaction && leadership_permits_compaction,
-            compaction_utility_due,
-            options.enable_block_compaction
-                && leadership_permits_compaction
-                && compaction_utility_due
-                && compaction_has_work,
+            options.enable_block_compaction && compaction_leading,
+            merge_candidates > 0,
+            false,
             vec![
-                storage_manager_pressure_signal(
-                    "relocatable_block_refs",
-                    compaction_relocatable_block_refs,
-                    1,
-                ),
-                // 1 for the two states that compact, 0 for the one that does not. Carried so an
-                // operator can tell "skipped because this node follows" from the three other
-                // reasons a round skips, without correlating against raft's own report.
+                storage_manager_pressure_signal("merge_candidates", merge_candidates as u64, 1),
                 storage_manager_pressure_signal(
                     "leadership_permits_compaction",
-                    u64::from(leadership_permits_compaction),
+                    u64::from(compaction_leading),
                     1,
                 ),
-                storage_manager_pressure_signal(
-                    "stale_page_segment_count",
-                    pressure.stale_block_slab_count as u64,
-                    options.stale_block_slab_pressure.max(1) as u64,
-                ),
-                storage_manager_pressure_signal(
-                    "reclaim_candidate_count",
-                    pressure.reclaim_candidate_count as u64,
-                    options.stale_block_slab_pressure.max(1) as u64,
-                ),
-                storage_manager_pressure_signal(
-                    "reclaimable_physical_bytes",
-                    pressure.reclaimable_physical_bytes,
-                    options.reclaimable_physical_bytes_pressure.max(1),
-                ),
             ],
-            storage_manager_trigger_reasons(&[
-                (
-                    pressure.stale_block_slab_count >= options.stale_block_slab_pressure.max(1),
-                    "stale_page_segment_pressure",
-                ),
-                (
-                    pressure.reclaim_candidate_count >= options.stale_block_slab_pressure.max(1),
-                    "reclaim_candidate_pressure",
-                ),
-                (
-                    pressure.reclaimable_physical_bytes
-                        >= options.reclaimable_physical_bytes_pressure.max(1),
-                    "reclaimable_physical_bytes_pressure",
-                ),
-                (compaction_utility_due, "space_utility_below_threshold"),
-            ]),
-            storage_manager_skip_reason(
-                options.enable_block_compaction,
-                compaction_utility_due,
-                "compact_pages",
-            )
-            .or_else(|| {
-                (!leadership_permits_compaction).then(|| {
-                    format!("compact_pages_not_leading (role={})", leadership.as_str())
-                })
-            })
-            .or_else(|| {
-                (!compaction_has_work)
-                    .then(|| "compact_pages_nothing_to_relocate".to_string())
+            storage_manager_trigger_reasons(&[(merge_candidates > 0, "merge_candidates")]),
+            Some(if compaction_skip == "compact_pages_not_leading" {
+                format!("compact_pages_not_leading (role={})", compaction_leadership.as_str())
+            } else {
+                compaction_skip.to_string()
             }),
         ));
 

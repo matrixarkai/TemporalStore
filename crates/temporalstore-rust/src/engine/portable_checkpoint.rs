@@ -269,14 +269,12 @@ impl TemporalEngine {
             drop(snapshot);
             drop(retained_slabs);
             // Reuse the model-aware rewrite, including packed-member ownership and its
-            // durability barrier. One oversized block must not stall every later round.
-            self.compact_shard_blocks_relocating(
-                shard_id,
-                COMPACTION_ROUND_BYTES.max(largest),
-                COMPACTION_ROUND_BLOCK_REFS,
-                Some(drain),
-            )
-            .map_err(|err| std::io::Error::other(err.message))?;
+            // durability barrier, as a SLICED pass: each slice holds the shard guard only to choose
+            // and install its keys, the copy runs with no guard held, and the pass publishes once at
+            // the end. A whole-shard hold here grew with the store.
+            let _ = largest;
+            self.compact_shard_blocks_draining_sliced(shard_id, drain, COMPACTION_ROUND_BUCKETS)
+                .map_err(|err| std::io::Error::other(err.message))?;
         }
     }
 }

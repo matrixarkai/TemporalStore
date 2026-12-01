@@ -1738,9 +1738,17 @@ impl TemporalEngine {
             // THE GATE AND THE PIN COME FROM THE MAINTAINED TALLY: O(slabs). No block is walked
             // here; the slices walk the buckets they reach.
             let tally = &shard.bucket_index.block_slab_live;
-            if !drain_block_slab_ids
+            // A drain of log-resident addresses (a portable checkpoint moving what only the log holds
+            // into blocks) names no slab file, and the per-slab tally keeps no count for it: the
+            // slices walk the buckets and find those blocks themselves, so the tally may not end
+            // such a pass before it starts.
+            let drains_the_log = drain_block_slab_ids
                 .iter()
-                .any(|slab| tally.tally(*slab).block_refs > 0)
+                .any(|id| crate::wal_record::is_wal_resident(*id));
+            if !drains_the_log
+                && !drain_block_slab_ids
+                    .iter()
+                    .any(|slab| tally.tally(*slab).block_refs > 0)
             {
                 return Ok(None);
             }

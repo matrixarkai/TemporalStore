@@ -112,6 +112,56 @@ fn every_capped_compaction_hold_is_the_same_size_at_two_store_sizes() {
     }
 }
 
+/// The largest per-hold entry count of each capped step over one ADMIN compaction of `keys` strings:
+/// the operator's compact request, which relocates every live block (`compact_shard_blocks`).
+fn admin_largest_holds(keys: usize) -> std::collections::BTreeMap<&'static str, u64> {
+    let _mode = FinishMode::records_only(true);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path());
+    for chunk in (0..keys).collect::<Vec<_>>().chunks(500) {
+        let commands = chunk
+            .iter()
+            .map(|i| Command::StringSet { key: format!("key-{i}"), value: vec![*i as u8; 64] })
+            .collect();
+        assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    }
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+    reset_capped_steps();
+    set_hold_probe(true);
+    let result = engine.compact_shard_blocks(1);
+    set_hold_probe(false);
+    let report = result.expect("the admin compaction failed");
+    assert!(report.rewritten_block_refs > 0, "DENOMINATOR: the admin compaction moved nothing");
+    for i in (0..keys).step_by(97) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("key-{i}") },
+        });
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![i as u8; 64]) }, "key-{i}");
+    }
+    capped_step_report().into_iter().map(|row| (row.step, row.entries_max)).collect()
+}
+
+/// THE ADMIN COMPACTION'S HOLDS DO NOT GROW WITH THE STORE EITHER. The operator's compact request
+/// relocates every live block; it runs the same sliced pass, so its largest scan and install holds
+/// are the same size at two store sizes, five times apart.
+#[test]
+fn the_admin_compactions_holds_are_the_same_size_at_two_store_sizes() {
+    let small = admin_largest_holds(SMALL);
+    let large = admin_largest_holds(LARGE);
+    for step in ["compaction_scan", "compaction_install"] {
+        let s = *small.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {SMALL} keys"));
+        let l = *large.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {LARGE} keys"));
+        assert!(s > 0, "{step}: its largest hold visited nothing, so this measures nothing");
+        assert!(
+            l <= s + s / 2,
+            "{step}: the admin compaction's largest hold visited {s} entries at {SMALL} keys and {l} at \
+             {LARGE}. A capped hold does not grow with the store"
+        );
+        println!("admin {step}: largest hold {s} entries at {SMALL} keys, {l} at {LARGE}");
+    }
+}
+
 /// THE IMAGE FALLBACK IS A HOLD THAT GROWS WITH THE STORE, AND IS COUNTED AS ONE. When the finish
 /// captures the shard's image under the guard, the hold reports the shard's object count, so the
 /// guard above would catch a release finish that took it; the counter says how often it ran.
