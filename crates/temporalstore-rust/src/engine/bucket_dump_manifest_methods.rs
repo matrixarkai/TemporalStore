@@ -393,17 +393,29 @@ impl TemporalEngine {
         // Summaries and physical coverage must describe the same captured image, including
         // when bulk export reads an older base instead of the live owner.
         let bulk_capture = bulk_ingest_mode();
-        // THE DUMPED BUCKETS' LOG-RESIDENT VALUES MOVE INTO BLOCKS FIRST, so the image captured below
-        // names a block address for each of them, and the log record stops being their only copy
-        // once this manifest is published. Without it a value written once stays in the log for
-        // good and holds the log's retention floor at its record. Only a completing dump moves, and
-        // only for the buckets it captures. See `materialize_resident_blocks_in_buckets`.
+        // THE DUMPED BUCKETS' LOG-RESIDENT CONTAINER ELEMENTS MOVE INTO BLOCKS FIRST, so the image
+        // captured below names a block address for each of them, and the log record stops being
+        // their only copy once this manifest is published. Only a completing dump moves, and only
+        // for the buckets it captures. See `materialize_resident_container_blocks_in_buckets`.
+        //
+        // A LOG-RESIDENT STRING STAYS IN THE LOG. The dump writes no block for it: the image names
+        // its log address, its registration keeps the log's retention floor at its record, and the
+        // log-piece relocation (`relocate_wal_piece_values_bounded`) is what moves it into a slab,
+        // when a sealed piece is worth reclaiming. A string is one value overwritten whole, so a
+        // block written at each dump is superseded by the next write and is only more to compact.
         if completion.is_some() && !bulk_capture {
             #[cfg(test)]
             super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
-            // Every kind: the strings, then the container elements (see
-            // `materialize_resident_container_blocks_in_buckets`).
-            let moved = self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets)
+            #[cfg(test)]
+            let strings_too = std::env::var_os("TS_PLANT_DUMP_MOVES_STRINGS").is_some();
+            #[cfg(not(test))]
+            let strings_too = false;
+            let strings_moved = if strings_too {
+                self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets)
+            } else {
+                0
+            };
+            let moved = strings_moved
                 + self.materialize_resident_container_blocks_in_buckets(shard_id, &selected_buckets);
             // The block copies are durable before anything else runs on the dropped registrations.
             // The publication barrier below would also cover them, but the order it relies on --

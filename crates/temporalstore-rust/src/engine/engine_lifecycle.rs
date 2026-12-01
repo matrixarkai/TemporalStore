@@ -2911,7 +2911,11 @@ impl TemporalEngine {
     /// 1,400 values against ~100k live ones, and the run's first segment was still on disk 75
     /// minutes later with 455 MB of log behind it.
     ///
-    /// Called by the dump for the buckets it is about to capture, BEFORE the capture, and for no
+    /// THE DUMP NO LONGER CALLS IT: a dump leaves log-resident strings in the log, and the log-piece
+    /// relocation moves them (`relocate_wal_piece_values_bounded`). What follows is the contract it
+    /// keeps for a caller that moves a dump's buckets before the capture, as the dump once did.
+    ///
+    /// Called for the buckets about to be captured, BEFORE the capture, and for no
     /// other buckets. A moved value re-dirties its bucket, and a bucket re-dirtied by a move but
     /// not dumped in the same round is the window a larger move outside the dump lost keys in on
     /// reopen; moving only what this dump captures leaves no such bucket. The dump then syncs the

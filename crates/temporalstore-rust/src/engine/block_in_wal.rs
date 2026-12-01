@@ -1008,7 +1008,18 @@ pub(super) fn min_registered_sequence(
     shard_id: ShardId,
     store: &LocalWriteAheadLogStore,
 ) -> Option<u64> {
+    #[cfg(test)]
+    if FLOOR_IGNORES_REGISTRATIONS.with(|cell| cell.get()) {
+        return None;
+    }
     store.registered_block_floor(block_store.store_id(), shard_id)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Planted: the reclaim floor forgets every registration, so the only copy of a log-resident
+    /// value can be truncated under a served index that still names it.
+    pub(crate) static FLOOR_IGNORES_REGISTRATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A necessary relocation-pressure signal, not permission to reclaim any record.
