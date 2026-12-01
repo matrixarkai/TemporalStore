@@ -197,7 +197,7 @@ pub(crate) struct ExpiryGuardNanos {
     /// Preparing deletion groups and applying their logged exact-record removals.
     pub delete: std::sync::atomic::AtomicU64,
     /// The record-cache pass. ONE `invalidate_records_all_batched` per round; it is handed
-    /// `&MultiLayerCache` and a key slice and touches NOTHING on the shard.
+    /// `&ResidentStore` and a key slice and touches NOTHING on the shard.
     pub invalidate: std::sync::atomic::AtomicU64,
     /// Bounded deletion WAL batches and the mirror hand-off, excluding in-memory apply time.
     pub wal_append: std::sync::atomic::AtomicU64,

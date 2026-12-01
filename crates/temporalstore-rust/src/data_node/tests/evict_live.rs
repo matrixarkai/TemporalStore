@@ -101,26 +101,29 @@ fn seeded_runtime(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     )
 }
 
-/// Read every seeded key back, so the record cache holds something.
+/// Read every seeded key back, and leave the engine cache holding a value for each.
 ///
-/// WHY THIS EXISTS AND WHY IT IS NOT OPTIONAL. The first version of the threshold measurements below
-/// read the cache terms straight off a freshly seeded store and got ZERO for both -- the write path
-/// does not populate the record cache, only the read path does. A "warm" arm that is really a
-/// write-only arm reports `cache_memory_bytes = 0` and makes any claim about what the cache term can
-/// reach vacuous. Every measurement here that names the cache asserts the warming worked.
+/// WHY THIS EXISTS AND WHY IT IS NOT OPTIONAL. The measurements below need cache bytes that the
+/// evict gate must be shown NOT to read; with no cache bytes every exclusion holds trivially at
+/// zero. A read fills only the block cache now (off by default, and outside the engine cache), so
+/// the reads alone leave `cache_memory_bytes = 0`. Each read's answer is therefore also put into the
+/// engine cache under the shard, which stands in for any cache occupancy the gate has to ignore.
+/// Every measurement here that names the cache asserts the warming worked.
 fn warm_cache_by_reading(engine: &TemporalEngine, shard_id: ShardId, prefix: &str, keys: usize) {
     for index in 0..keys {
+        let key = format!("{prefix}{index:06}");
         let response = engine.execute(ExecuteRequest {
             shard_id,
-            command: Command::StringGet {
-                key: format!("{prefix}{index:06}"),
-            },
+            command: Command::StringGet { key: key.clone() },
         });
-        assert!(
-            response.status.ok,
-            "warming read {prefix}{index:06}: {:?}",
-            response.status
-        );
+        assert!(response.status.ok, "warming read {key}: {:?}", response.status);
+        let CommandResponse::Bytes { value: Some(value) } = response.response else {
+            panic!("warming read {key} found no value");
+        };
+        engine
+            .cache()
+            .put(matrixcache::CacheKey::string(shard_id, &key), value)
+            .expect("warming put");
     }
 }
 
