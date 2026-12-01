@@ -123,3 +123,37 @@ fn a_cold_writer_seeds_its_meta_from_the_log_before_writing() {
     reopened.append_catalog_for_gc(SHARD, catalog(20), dumped_at).unwrap();
     assert_eq!(last_meta_record(&reopened).dumped_wal_sequence, 6);
 }
+
+#[test]
+fn a_slab_record_carries_the_dumped_frontier_and_bumps_the_slab_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    store.set_dumped_wal_sequence(SHARD, 40, 9).unwrap();
+    let entry = catalog(1).slabs[0].clone();
+    store.set_slabs(SHARD, vec![entry.clone()]).unwrap();
+    store.set_slabs(SHARD, vec![entry]).unwrap();
+    let reopened = LocalIndexLogStore::new(dir.path());
+    let meta = last_meta_record(&reopened);
+    assert_eq!(meta.slab_version, 2);
+    assert_eq!((meta.dumped_wal_sequence, meta.dumped_index_sequence), (40, 9));
+    assert_eq!(meta.slabs.len(), 1);
+    assert_eq!(meta.slabs[0].version, 2);
+    assert_eq!(reopened.latest_slab_catalog(SHARD).unwrap().unwrap().slab_version, 2);
+}
+
+#[test]
+fn an_engine_roll_records_the_new_slab_in_the_shards_meta() {
+    let engine = crate::engine::TemporalEngine::default();
+    engine.load_shard(SHARD);
+    let rolled = engine.block_store().roll_slab_for_shard(SHARD).unwrap();
+    let meta = engine
+        .index_log_store()
+        .latest_slab_catalog(SHARD)
+        .unwrap()
+        .expect("the roll wrote a slab record");
+    assert!(
+        meta.slabs.iter().any(|slab| slab.block_slab_id == rolled.new_block_slab_id
+            && slab.state == SlabCatalogState::Active),
+        "{meta:?}"
+    );
+}

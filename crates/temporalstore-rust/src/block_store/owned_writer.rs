@@ -1015,6 +1015,8 @@ impl BlockStore {
         plan.capture_new_reservation(&self.read_view.root, Some(shard_id))?;
         let batch = self.prepare_namespace(vec![plan], std::slice::from_mut(&mut ticket))?;
         let result = writer.roll_registered(&self.read_view.root, shard_id, id, lease.fork(), |header| {
+            // The shard's meta names the new slab before its file is written.
+            self.record_shard_slabs(shard_id)?;
             drop(batch.write_candidate(self, &ticket, header)?);
             batch.execute(self, &ticket)?;
             durable_namespace::sync_names_for(&self.read_view.root, [Some(shard_id)], true, false)?;
@@ -1058,6 +1060,8 @@ impl BlockStore {
         if result.is_ok() { ticket.confirm_namespace(self)?; }
         drop(inner);
         if result.is_ok() { batch.cleanup(self, std::slice::from_ref(&ticket))?; }
+        // And records the settled states: the outgoing slab is no longer the active one.
+        if result.is_ok() { self.record_shard_slabs(shard_id)?; }
         drop(lease);
         result
     }
@@ -1305,6 +1309,54 @@ impl BlockStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_roll_records_the_shards_slabs_before_the_new_slab_file_exists() {
+        use std::sync::{Arc, Mutex};
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (sink_seen, sink_root) = (Arc::clone(&seen), root.path().to_path_buf());
+        store.set_slab_meta_sink(move |shard, slabs| {
+            let ids: Vec<u64> = slabs.iter().map(|slab| slab.block_slab_id).collect();
+            let newest = *ids.iter().max().expect("a roll records at least the new slab");
+            let on_disk = slab_path_of(&sink_root, Some(shard), newest).exists();
+            sink_seen.lock().unwrap().push((shard, ids, on_disk));
+            Ok(())
+        });
+        let first = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        let second = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen.iter().all(|(shard, _, _)| *shard == 7), "{seen:?}");
+        let before = seen
+            .iter()
+            .find(|(_, ids, _)| ids.contains(&second))
+            .expect("the second slab was recorded");
+        assert!(!before.2, "the new slab is recorded before its file is written: {seen:?}");
+        assert!(before.1.contains(&first), "the record lists the shard's earlier slab too: {seen:?}");
+        assert!(seen.last().unwrap().2, "the settled record names a slab whose file exists: {seen:?}");
+    }
+
+    #[test]
+    fn a_roll_whose_slab_record_fails_writes_no_new_slab() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.set_slab_meta_sink(|_, _| Err("index log refused".into()));
+        assert!(store.roll_slab_for_shard(7).is_err());
+        let mut segments = Vec::new();
+        let mut pending = vec![root.path().to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "seg") {
+                    segments.push(path);
+                }
+            }
+        }
+        assert!(segments.is_empty(), "no slab file without its record: {segments:?}");
+    }
 
     #[test]
     fn rejected_single_record_does_not_acquire_the_owner_writer() {
