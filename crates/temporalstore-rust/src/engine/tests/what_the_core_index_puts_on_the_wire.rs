@@ -94,6 +94,10 @@ fn an_index_with_every_field_populated() -> CoreIndex {
     index.kind_pool.insert(Arc::clone(&model));
     index.object_element_name_block_refs = Some(3);
     index.released_buckets.insert(11);
+    index.released_block_states.insert(
+        11,
+        vec![("hash", Arc::from("a-released-hash"), (1, 0, 64, Some(0), Some(1)), true, false)],
+    );
     // THE CONSOLIDATED MAP, WHICH IS ON THE WIRE TOO NOW. One row under one kind is enough for
     // the key-set assertion below; what matters is that the field is not empty, so the control
     // cannot pass by the field simply having nothing to write.
@@ -179,6 +183,9 @@ fn every_field_of_the_core_index_declares_whether_it_reaches_the_wire() {
         object_element_name_block_refs,
         // SKIPPED, `#[serde(skip)]`. Which buckets have had their resident blocks released.
         released_buckets,
+        // SKIPPED, not serialized. The dirty and deleted bits of released container blocks, which
+        // belong to the release markers above and are memory only like them.
+        released_block_states,
         // SKIPPED, not serialized. Derived from the objects' refs and rebuilt when a shard is installed.
         bucket_owners: _,
     } = &index;
@@ -203,6 +210,7 @@ fn every_field_of_the_core_index_declares_whether_it_reaches_the_wire() {
         "skipped field must be populated"
     );
     assert!(!released_buckets.is_empty(), "skipped field must be populated");
+    assert!(!released_block_states.is_empty(), "skipped field must be populated");
 
     // ===========================================================================================
     // THE WIRE, OBSERVED. Six keys: the blocks, the objects whose slots name them, and the four
@@ -334,6 +342,10 @@ fn an_encode_then_decode_keeps_every_wire_field_and_drops_every_omitted_one() {
     assert!(
         after.released_buckets.is_empty(),
         "a skipped release record must not survive"
+    );
+    assert!(
+        after.released_block_states.is_empty(),
+        "the kept state of released blocks must not survive an encode"
     );
 
     // NOT ASSERTED, AND DELIBERATELY: a bucket's two first-dirty sequence numbers. The node's own
