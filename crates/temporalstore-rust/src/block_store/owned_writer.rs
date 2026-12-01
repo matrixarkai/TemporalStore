@@ -2284,6 +2284,52 @@ mod tests {
         assert_eq!(store.owned_directory.snapshot().unwrap().len(), 2);
     }
 
+    /// A SHARD'S BARRIER NEVER WAITS ON ANOTHER SHARD'S WRITER. Shard 8's writer lock is held while
+    /// shard 7's barrier runs: it must finish without it, and what it covered must read back after a
+    /// reopen. PLANT: `SHARD_BARRIER_SYNCS_EVERY_WRITER_FOR_PLANT` makes it store-wide again, and it
+    /// must then still be waiting when the timeout passes.
+    fn shard_barrier_finishes_while_another_writer_is_held(plant: bool) -> bool {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let mine = append_deferred(&store, 7, b"the dumping shard's bytes");
+        let _theirs = append_deferred(&store, 8, b"another shard's bytes");
+        let other = store.owned_directory.existing(8).unwrap().unwrap();
+        let finished = std::thread::scope(|scope| {
+            let held = other.lock().unwrap();
+            let (done_tx, done_rx) = mpsc::channel();
+            let store_ref = &store;
+            let sync = scope.spawn(move || {
+                crate::block_store::append::SHARD_BARRIER_SYNCS_EVERY_WRITER_FOR_PLANT.with(|cell| cell.set(plant));
+                done_tx.send(store_ref.sync_durable_shard(7)).unwrap();
+            });
+            let finished = done_rx.recv_timeout(Duration::from_secs(if plant { 2 } else { 10 }));
+            drop(held);
+            sync.join().unwrap();
+            match finished {
+                Ok(result) => { result.unwrap(); true }
+                Err(_) => { done_rx.recv().unwrap().unwrap(); false }
+            }
+        });
+        drop(other);
+        drop(store);
+        assert_eq!(BlockStore::new(root.path()).read(&mine).unwrap(), b"the dumping shard's bytes");
+        finished
+    }
+
+    #[test]
+    fn a_shard_barrier_never_waits_on_another_shards_writer() {
+        assert!(shard_barrier_finishes_while_another_writer_is_held(false),
+            "shard 7's barrier waited on shard 8's writer lock");
+    }
+
+    #[test]
+    fn a_store_wide_barrier_waits_on_every_writer() {
+        assert!(!shard_barrier_finishes_while_another_writer_is_held(true),
+            "PLANT: the store-wide barrier finished while another shard's writer was held");
+    }
+
     #[test]
     fn full_sync_snapshots_release_directory_before_waiting_for_a_writer() {
         use std::sync::mpsc;

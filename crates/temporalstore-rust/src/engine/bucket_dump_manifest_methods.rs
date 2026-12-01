@@ -430,7 +430,7 @@ impl TemporalEngine {
             // The publication barrier below would also cover them, but the order it relies on --
             // no log reclaim between the move and the publish -- is not this function's to promise.
             if moved > 0 {
-                self.block_store.sync_durable().map_err(|err| {
+                self.block_store.sync_durable_shard(shard_id).map_err(|err| {
                     Status::error("slot_dump_failed", format!("block durability barrier failed after moving log-resident values: {err}"))
                 })?;
             }
@@ -578,7 +578,8 @@ impl TemporalEngine {
         dump_phases.enter("dump: block store sync_durable");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
-        self.block_store.sync_durable().map_err(|err| {
+        // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
+        self.block_store.sync_durable_shard(shard_id).map_err(|err| {
             Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
         })?;
         dump_phases.enter("dump: wal flush");

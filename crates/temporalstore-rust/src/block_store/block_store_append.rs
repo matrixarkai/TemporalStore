@@ -11,6 +11,15 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a shard's barrier syncs every writer again, the store-wide shape it replaced.
+    /// `a_shard_barrier_never_waits_on_another_shards_writer` must fail with it on.
+    pub(crate) static SHARD_BARRIER_SYNCS_EVERY_WRITER_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl BlockStore {
     #[cfg(test)]
     pub(crate) fn with_after_next_sync_for_test<R>(
@@ -42,6 +51,24 @@ impl BlockStore {
         self.check_legacy_writer_callback()?;
         let owned_writers = self.owned_directory.snapshot()?;
         self.sync_durable_writers(owned_writers, true)
+    }
+
+    /// THE BARRIER ONE SHARD'S DUMP NEEDS: that shard's writer and the shared legacy writer, and no
+    /// other shard's. A shard's image names blocks its own writer appended (a relocation destination
+    /// is checked to belong to the selected writer, and slab files live in the shard's directory),
+    /// so the store-wide barrier made one shard's dump take every other shard's writer lock across
+    /// that writer's fsync, twice per dump, stalling appends on shards that were not dumping. The
+    /// commit is per shard now, as a partition's stream commit is.
+    pub fn sync_durable_shard(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        #[cfg(test)]
+        crate::snapshot_probe::note_io_under_guard();
+        #[cfg(test)]
+        if SHARD_BARRIER_SYNCS_EVERY_WRITER_FOR_PLANT.with(std::cell::Cell::get) {
+            return self.sync_durable();
+        }
+        self.check_legacy_writer_callback()?;
+        let writer = self.owned_directory.existing(shard_id)?;
+        self.sync_durable_writers(writer, true)
     }
 
     /// Commit locally relocated destinations without waiting for unrelated writers.
