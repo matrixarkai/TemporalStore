@@ -4826,7 +4826,10 @@ impl BlockGcStage<'_> {
             let retention_inputs = retention_inputs || std::env::var_os("TS_PLANT_IDLE_RECLAIM_BUILDS_ROUND").is_some();
             if !retention_inputs
                 && cursor.log_front_seen == Some(log_front)
-                && engine.quarantine_waits_for_age(crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS)
+                && (engine.quarantine_waits_for_age(crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS)
+                    // A round only purges quarantine owned by this shard (including unowned
+                    // slabs). An unknown store-wide age does not make an empty selection due.
+                    || !engine.block_store().has_quarantined_slab_for_owner(shard))
             {
                 let mut progress = StageProgress::Idle;
                 if relocation_on && cursor.victim.is_none() {
@@ -6587,6 +6590,32 @@ mod page_gate_is_timed {
                 "idle call {round} built a round: it took a pressure snapshot"
             );
         }
+    }
+
+    #[test]
+    fn slab_collection_skips_idle_shard_when_quarantine_age_is_unknown() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let mut cursor = BlockGcCursor {
+            log_front_seen: Some(engine.log_front_inputs(1)),
+            ..BlockGcCursor::default()
+        };
+        assert!(!engine.quarantine_waits_for_age(
+            crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+        ));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+        let (step, report) =
+            BlockGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context);
+
+        assert!(report.status.ok, "{report:?}");
+        assert_eq!(step.progress, StageProgress::Idle);
+        assert!(!runtime.stats().storage_manager_stage_timing.contains_key("pressure_snapshot"));
     }
 
     /// A MOSTLY DEAD LOG PIECE IS PICKED, AND ITS LIVE VALUES MOVE INTO SLABS. Values written once
