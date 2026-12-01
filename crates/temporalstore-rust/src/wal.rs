@@ -1581,6 +1581,7 @@ impl ShardWriter {
                 stats: WriteAheadLogStats::default(),
                 last_sequence_by_shard: HashMap::new(),
                 undumped_bytes_by_shard: HashMap::new(),
+                sealed_bytes_by_shard: HashMap::new(),
                 appended_bytes_by_shard: HashMap::new(),
                 byte_marks_by_shard: HashMap::new(),
                 undumped_objects_by_shard: HashMap::new(),
@@ -1688,6 +1689,9 @@ struct WriteAheadLogInner {
     /// saturates to zero, so the threshold never fires again. Counting growth is immune to that,
     /// and growth is what the threshold is about.
     undumped_bytes_by_shard: HashMap<ShardId, u64>,
+    /// The sealed pieces' total bytes, and the log directory's modification time it was summed
+    /// under. See `sealed_wal_bytes_cached`.
+    sealed_bytes_by_shard: HashMap<ShardId, (SystemTime, u64)>,
     /// Every byte appended for each shard since this process opened it. Never reset.
     ///
     /// `undumped_bytes_by_shard` is zeroed by ANY dump, including one capped at a few hundred
@@ -5007,9 +5011,16 @@ impl LocalWriteAheadLogStore {
     /// cache with what it found, which is the same seeding the append path performs on restart --
     /// making the scan once per shard per process instead of once per read.
     ///
-    /// `persistent_bytes` is computed exactly as `stats` computes it. The segment walk behind it
-    /// measured a flat 497 B, so there is nothing to win by changing it and a number to lose.
+    /// `persistent_bytes` is the same figure `stats` computes, sealed bytes plus the durable part
+    /// of the active piece, but the sealed bytes come from `sealed_wal_bytes_cached`: this is
+    /// called on every maintenance tick, and listing the directory and reading every sealed
+    /// piece's length there, under the lock every append needs, cost a stat per sealed piece per
+    /// tick.
     pub fn stats_without_rescan(&self, shard_id: ShardId) -> WriteAheadLogStats {
+        // The directory's time is read BEFORE the lock, so the one stat a tick pays is not paid
+        // while appends wait. A change landing between this read and the lock is caught one call
+        // later: it moved the time, so the next call no longer matches whatever this one keeps.
+        let modified = log_directory_modified(&self.inner.root);
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner();
         // CACHE FIRST, AND THE COUNTER ONLY MOVES WHEN A SCAN ACTUALLY HAPPENS. `stats`
@@ -5026,9 +5037,7 @@ impl LocalWriteAheadLogStore {
                 scanned
             }
         };
-        let path = active_wal_path(&mut inner, shard_id);
-        let sealed_bytes = wal_all_segment_bytes(&inner.root, shard_id)
-            .saturating_sub(path.metadata().map(|metadata| metadata.len()).unwrap_or(0));
+        let sealed_bytes = sealed_wal_bytes_cached(&mut inner, shard_id, modified);
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -6241,6 +6250,66 @@ fn wal_all_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
         .filter_map(|path| path.metadata().ok())
         .map(|metadata| metadata.len())
         .sum()
+}
+
+/// The log directory's modification time, or `None` when it cannot be read (nothing is then kept).
+fn log_directory_modified(root: &Path) -> Option<SystemTime> {
+    fs::metadata(root).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// Bytes of this shard's sealed pieces only: every piece but the one being written.
+fn wal_sealed_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
+    wal_segment_pieces(root, shard_id)
+        .into_iter()
+        .filter(|piece| piece.starts_at.is_some())
+        .filter_map(|piece| piece.path.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+/// THE SEALED PIECES' BYTES, LISTED AGAIN ONLY WHEN THE LOG DIRECTORY HAS CHANGED.
+///
+/// A sealed piece never changes length: it is trimmed to its records and synced before the rename
+/// that seals it. So the sum can only move when a piece comes or goes, and every way one does -- a
+/// roll's rename, a trim's or a drop's unlink, a reclaim's temporary file and rename, a restore --
+/// is a change to the directory, which moves the directory's modification time. Appends to the
+/// piece being written do not. The cached sum is reused while that time is the one it was summed
+/// under, which costs one `stat` of the directory instead of a listing and a `stat` per piece.
+///
+/// A sum taken soon after the directory last changed is not kept. File-system timestamps come from
+/// a coarse clock, so a second change inside the same clock step would leave the time where it was
+/// and the stale sum would be reused. The sum is kept only once the time is older than
+/// `SEALED_BYTES_SETTLED`, far longer than any clock step. A time with no sub-second part means a
+/// file system that stores whole seconds, which gets a window of two whole seconds instead.
+fn sealed_wal_bytes_cached(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    modified: Option<SystemTime>,
+) -> u64 {
+    const SEALED_BYTES_SETTLED: std::time::Duration = std::time::Duration::from_millis(100);
+    const WHOLE_SECOND_SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+    if let (Some(modified), Some(&(at, bytes))) = (modified, inner.sealed_bytes_by_shard.get(&shard_id)) {
+        if at == modified {
+            return bytes;
+        }
+    }
+    let bytes = wal_sealed_segment_bytes(&inner.root, shard_id);
+    let settled = modified.filter(|modified| {
+        let whole_seconds = modified
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|since| since.subsec_nanos() == 0);
+        let window = if whole_seconds { WHOLE_SECOND_SETTLED } else { SEALED_BYTES_SETTLED };
+        SystemTime::now().duration_since(*modified).is_ok_and(|age| age >= window)
+    });
+    match settled {
+        Some(modified) => {
+            inner.sealed_bytes_by_shard.insert(shard_id, (modified, bytes));
+        }
+        None => {
+            inner.sealed_bytes_by_shard.remove(&shard_id);
+        }
+    }
+    bytes
 }
 
 fn wal_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
