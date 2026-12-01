@@ -3318,13 +3318,18 @@ impl TemporalEngine {
             bytes_before,
             request.index_gc_usage_ratio_trigger_basis_points,
         );
-        // The same disjunction as before, with its cheap half first: a round whose dump committed
-        // buckets needs no plan to know it.
+        // THE GATE DECIDES FIRST. The byte threshold and the live share are read off maintained
+        // totals; a round they decline is over before anything else is asked. The commit check
+        // behind them may build a whole lifecycle plan, so on a log over the floor that the gate
+        // declines -- the steady state of a busy shard -- it built one every round to report a
+        // reason it then did not use. Its cheap half (this round's dump committed buckets) is still
+        // read first.
+        let triggered = threshold_triggered && usage_ratio_triggered;
         let dirty_buckets_committed_before_truncate = lifecycle_report
             .and_then(|report| report.dump_manifest.as_ref())
             .map(|manifest| !manifest.bucket_ids.is_empty())
             .unwrap_or(false)
-            || plan_selects_no_dump();
+            || (triggered && plan_selects_no_dump());
         let safe_to_truncate = wal_plan.safe_to_reclaim
             && removable_records_before_budget > 0
             && (!request.index_gc_commit_dirty_buckets_before_truncation
@@ -3390,14 +3395,14 @@ impl TemporalEngine {
             "durable WAL/index frontier not safe"
         } else if removable_records_before_budget == 0 {
             "no reclaimable index-log entries"
-        } else if request.index_gc_commit_dirty_buckets_before_truncation
-            && !dirty_buckets_committed_before_truncate
-        {
-            "dirty slots not committed before truncation"
         } else if !threshold_triggered {
             "index-log byte threshold not reached"
         } else if !usage_ratio_triggered {
             "index-log live share above the usage trigger"
+        } else if request.index_gc_commit_dirty_buckets_before_truncation
+            && !dirty_buckets_committed_before_truncate
+        {
+            "dirty slots not committed before truncation"
         } else if let Some(reason) = bounded_reason {
             reason
         } else if gc.is_none() {
