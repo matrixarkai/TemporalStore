@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::{io::Cursor, sync::Arc};
-
-use openraft::storage::{RaftStateMachine, Snapshot};
-use openraft::{
-    AnyError, BasicNode, Entry, EntryPayload, LogId, RaftSnapshotBuilder, SnapshotMeta,
-    StorageError, StorageIOError, StoredMembership,
+use std::{
+    io::{self, Cursor},
+    sync::Arc,
 };
+
+use futures_util::{Stream, TryStreamExt};
+
+use openraft::storage::{EntryResponder, RaftStateMachine, Snapshot};
+use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, StoredMembershipOf};
+use openraft::{EntryPayload, RaftSnapshotBuilder};
+use openraft_legacy::network_v1::SnapshotReceiverFactory;
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::metadata_consensus_log::{MetaConsensusLog, MetaConsensusTypes};
+use super::metadata_consensus_log::{LogId, MetaConsensusLog, MetaConsensusTypes};
 use super::{MetaSnapshot, MetaState, SingleNodeMeta, Status};
 
 const META: &[u8] = b"snapshot-meta";
 const DATA: &[u8] = b"snapshot-data";
-type StoreError = StorageError<u64>;
-type Meta = SnapshotMeta<u64, BasicNode>;
+type StoreError = io::Error;
+type Meta = SnapshotMetaOf<MetaConsensusTypes>;
+type Membership = StoredMembershipOf<MetaConsensusTypes>;
+type MetadataSnapshot = SnapshotOf<MetaConsensusTypes, Cursor<Vec<u8>>>;
 
 #[derive(Serialize, Deserialize)]
 struct SnapshotState {
@@ -28,8 +34,8 @@ struct SnapshotState {
 
 #[derive(Default)]
 struct AppliedState {
-    last_applied: Option<LogId<u64>>,
-    membership: StoredMembership<u64, BasicNode>,
+    last_applied: Option<LogId>,
+    membership: Membership,
     routes: MetaState,
 }
 
@@ -67,43 +73,33 @@ impl MetaConsensusState {
         let mut batch = WriteBatch::default();
         batch.put(META, encode(meta)?);
         batch.put(DATA, bytes);
-        self.log
-            .write(batch)
-            .await
-            .map_err(|error| StorageIOError::write_snapshot(None, error).into())
+        self.log.write(batch).await
     }
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
-    serde_json::to_vec(value)
-        .map_err(|error| StorageIOError::write_snapshot(None, AnyError::new(&error)).into())
+    serde_json::to_vec(value).map_err(io::Error::other)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
-    serde_json::from_slice(bytes)
-        .map_err(|error| StorageIOError::read_snapshot(None, AnyError::new(&error)).into())
+    serde_json::from_slice(bytes).map_err(io::Error::other)
 }
 
-fn read_snapshot(
-    log: &MetaConsensusLog,
-) -> Result<Option<Snapshot<MetaConsensusTypes>>, StoreError> {
+fn read_snapshot(log: &MetaConsensusLog) -> Result<Option<MetadataSnapshot>, StoreError> {
     let view = log.0.snapshot();
-    let read = |key| {
-        view.get(key)
-            .map_err(|error| StorageIOError::read_snapshot(None, AnyError::new(&error)))
-    };
+    let read = |key| view.get(key).map_err(io::Error::other);
     match (read(META)?, read(DATA)?) {
         (None, None) => Ok(None),
         (Some(meta), Some(bytes)) => Ok(Some(Snapshot {
             meta: decode(&meta)?,
-            snapshot: Box::new(Cursor::new(bytes)),
+            snapshot: Cursor::new(bytes),
         })),
         _ => Err(snapshot_error("metadata snapshot record is incomplete")),
     }
 }
 
 fn snapshot_error(message: impl ToString) -> StoreError {
-    StorageIOError::read_snapshot(None, AnyError::error(message.to_string())).into()
+    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
 fn restore(
@@ -123,15 +119,13 @@ fn restore(
 }
 
 impl RaftSnapshotBuilder<MetaConsensusTypes> for MetaConsensusState {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<MetaConsensusTypes>, StoreError> {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn build_snapshot(&mut self) -> Result<MetadataSnapshot, StoreError> {
         let state = self.state.lock().await;
         let meta = Meta {
             last_log_id: state.last_applied,
             last_membership: state.membership.clone(),
-            snapshot_id: state
-                .last_applied
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "empty".into()),
         };
         let bytes = encode(&SnapshotState {
             routes: state.routes.clone(),
@@ -140,29 +134,26 @@ impl RaftSnapshotBuilder<MetaConsensusTypes> for MetaConsensusState {
         self.save_snapshot(&meta, &bytes).await?;
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(bytes)),
+            snapshot: Cursor::new(bytes),
         })
     }
 }
 
 impl RaftStateMachine<MetaConsensusTypes> for MetaConsensusState {
     type SnapshotBuilder = Self;
+    type SnapshotData = Cursor<Vec<u8>>;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StoreError> {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, Membership), StoreError> {
         let state = self.state.lock().await;
         Ok((state.last_applied, state.membership.clone()))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Status>, StoreError>
+    async fn apply<S>(&mut self, mut entries: S) -> Result<(), StoreError>
     where
-        I: IntoIterator<Item = Entry<MetaConsensusTypes>> + Send,
-        I::IntoIter: Send,
+        S: Stream<Item = Result<EntryResponder<MetaConsensusTypes>, io::Error>> + Unpin + Send,
     {
         let mut state = self.state.lock().await;
-        let mut responses = Vec::new();
-        for entry in entries {
+        while let Some((entry, responder)) = entries.try_next().await? {
             let status = match entry.payload {
                 EntryPayload::Blank => Status::ok(),
                 EntryPayload::Normal(request) => {
@@ -171,28 +162,26 @@ impl RaftStateMachine<MetaConsensusTypes> for MetaConsensusState {
                         .apply(&self.view, &request.command, request.leader_time_ms)
                 }
                 EntryPayload::Membership(membership) => {
-                    state.membership = StoredMembership::new(Some(entry.log_id), membership);
+                    state.membership = Membership::new(Some(entry.log_id), membership);
                     Status::ok()
                 }
             };
             state.last_applied = Some(entry.log_id);
-            responses.push(status);
+            if let Some(responder) = responder {
+                responder.send(status);
+            }
         }
-        Ok(responses)
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(&mut self) -> Result<Box<Cursor<Vec<u8>>>, StoreError> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
     async fn install_snapshot(
         &mut self,
         meta: &Meta,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Cursor<Vec<u8>>,
     ) -> Result<(), StoreError> {
         let mut state = self.state.lock().await;
         let bytes = snapshot.into_inner();
@@ -207,9 +196,15 @@ impl RaftStateMachine<MetaConsensusTypes> for MetaConsensusState {
         restore(&self.view, &mut state, meta, payload)
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<MetaConsensusTypes>>, StoreError> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<MetadataSnapshot>, StoreError> {
         read_snapshot(&self.log)
+    }
+}
+
+impl SnapshotReceiverFactory<MetaConsensusTypes> for MetaConsensusState {
+    type SnapshotReceiver = Cursor<Vec<u8>>;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<Self::SnapshotReceiver, io::Error> {
+        Ok(Cursor::new(Vec::new()))
     }
 }

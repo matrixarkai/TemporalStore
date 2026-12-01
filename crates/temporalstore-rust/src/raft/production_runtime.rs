@@ -3,6 +3,7 @@
 
 //! Production Raft/Meta-Raft runtime + timer-handle types and impls, split from raft.rs.
 use super::*;
+use openraft::async_runtime::WatchReceiver;
 
 fn validate_production_voters(
     nodes: &[ProductionRaftNode],
@@ -939,7 +940,7 @@ impl ProductionMetaRaftRuntime {
     pub fn leader_endpoint(&self) -> Option<(RaftNodeId, String)> {
         if let Some(network) = &self.cluster.network {
             let metrics = network.raft.metrics();
-            let metrics = metrics.borrow();
+            let metrics = metrics.borrow_watched();
             let leader = metrics.current_leader?;
             let node = metrics.membership_config.nodes().find(|(id, _)| **id == leader)?.1;
             return Some((leader, node.addr.clone()));
@@ -967,7 +968,7 @@ impl ProductionMetaRaftRuntime {
         if let Some(network) = &self.cluster.network {
             return network.run(async {
                 tokio::time::timeout(
-                    Duration::from_secs(2), network.raft.ensure_linearizable(),
+                    Duration::from_secs(2), network.raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex),
                 ).await
             })
             .map_err(|_| RaftError::LeaderUnavailable)?
@@ -1159,10 +1160,8 @@ impl ProductionMetaRaftRuntime {
     }
 
     pub fn transfer_leader(&self, node_id: RaftNodeId) -> Result<(), RaftError> {
-        if self.cluster.network.is_some() {
-            return Err(RaftError::InvalidConfig(
-                "targeted metadata leader transfer is unavailable in this consensus engine".into(),
-            ));
+        if let Some(network) = &self.cluster.network {
+            return network.transfer_leader(node_id);
         }
         self.cluster.transfer_leader(node_id)
     }
@@ -1211,7 +1210,7 @@ impl ProductionMetaRaftRuntime {
                 {
                     let is_leader = cluster.network.as_ref().is_none_or(|network| {
                         let metrics = network.raft.metrics();
-                        let metrics = metrics.borrow();
+                        let metrics = metrics.borrow_watched();
                         metrics.current_leader == Some(metrics.id)
                     });
                     if is_leader {

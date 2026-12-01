@@ -8,12 +8,14 @@ use std::{
     sync::Arc,
 };
 
+use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
+use openraft_legacy::network_v1::{AppendEntriesResponse, ChunkedSnapshotReceiver};
 use tokio::runtime::{Handle, Runtime};
 
 use super::metadata_consensus_log::{MetaConsensusLog, MetaConsensusTypes, TimedMetaCommand};
 use super::metadata_consensus_network::{
-    MetaConsensusNetwork, PeerRequest, APPEND_PATH, SNAPSHOT_PATH, VOTE_PATH,
+    MetaConsensusNetwork, PeerRequest, APPEND_PATH, SNAPSHOT_PATH, TRANSFER_PATH, VOTE_PATH,
 };
 use super::metadata_consensus_state::MetaConsensusState;
 use super::{
@@ -32,7 +34,7 @@ pub(super) struct MetadataConsensus {
     configured_nodes: Arc<BTreeMap<u64, BasicNode>>,
     membership_change: Arc<tokio::sync::Mutex<()>>,
     runtime: Arc<Runtime>,
-    pub(super) raft: Raft<MetaConsensusTypes>,
+    pub(super) raft: Raft<MetaConsensusTypes, MetaConsensusState>,
     pub(super) state: MetaConsensusState,
 }
 
@@ -122,7 +124,10 @@ impl MetadataConsensus {
     }
 
     pub(super) fn is_peer_path(path: &str) -> bool {
-        matches!(path, APPEND_PATH | VOTE_PATH | SNAPSHOT_PATH)
+        matches!(
+            path,
+            APPEND_PATH | VOTE_PATH | SNAPSHOT_PATH | TRANSFER_PATH
+        )
     }
 
     pub(super) fn accepts_peer_token(&self, token: Option<&str>) -> bool {
@@ -151,9 +156,35 @@ impl MetadataConsensus {
             }};
         }
         match request.path.as_str() {
-            APPEND_PATH => receive!(append_entries),
+            APPEND_PATH => match serde_json::from_slice::<PeerRequest<_>>(&request.body) {
+                Ok(peer) if peer.target_id == self.local_id => {
+                    let result = self
+                        .run(self.raft.append_entries(peer.request))
+                        .map(AppendEntriesResponse::from);
+                    json_response(200, &result)
+                }
+                _ => json_response(
+                    400,
+                    &Status::error("bad_request", "invalid metadata peer request"),
+                ),
+            },
             VOTE_PATH => receive!(vote),
             SNAPSHOT_PATH => receive!(install_snapshot),
+            TRANSFER_PATH => match serde_json::from_slice::<PeerRequest<_>>(&request.body) {
+                Ok(peer) if peer.target_id == self.local_id => {
+                    match self.run(self.raft.handle_transfer_leader(peer.request)) {
+                        Ok(reply) => json_response(200, &reply),
+                        Err(_) => json_response(
+                            503,
+                            &Status::error("raft_unavailable", "metadata peer is unavailable"),
+                        ),
+                    }
+                }
+                _ => json_response(
+                    400,
+                    &Status::error("bad_request", "invalid metadata peer request"),
+                ),
+            },
             _ => json_response(
                 404,
                 &Status::error("not_found", "unknown metadata peer RPC"),
@@ -180,7 +211,7 @@ impl MetadataConsensus {
 
     pub(super) fn status(&self) -> RaftClusterStatus {
         let metrics = self.raft.metrics();
-        let metrics = metrics.borrow();
+        let metrics = metrics.borrow_watched();
         let voter_ids: std::collections::BTreeSet<_> =
             metrics.membership_config.voter_ids().collect();
         let majority = majority(voter_ids.len());
@@ -243,6 +274,39 @@ impl MetadataConsensus {
         }
     }
 
+    pub(super) fn transfer_leader(&self, target: u64) -> Result<(), RaftError> {
+        self.run(async {
+            let mut receiver = self.raft.metrics();
+            {
+                let metrics = receiver.borrow_watched();
+                if metrics.current_leader != Some(self.local_id) {
+                    return Err(RaftError::NotLeader {
+                        node_id: self.local_id,
+                    });
+                }
+                if !metrics.membership_config.voter_ids().any(|id| id == target) {
+                    return Err(RaftError::NodeNotFound(target));
+                }
+                if target == self.local_id {
+                    return Ok(());
+                }
+            }
+            self.raft
+                .trigger()
+                .transfer_leader(target)
+                .await
+                .map_err(raft_config_error)?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while receiver.borrow_watched().current_leader != Some(target) {
+                    receiver.changed().await.map_err(raft_config_error)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| RaftError::Transport("metadata leader transfer deadline elapsed".into()))?
+        })
+    }
+
     pub(super) fn change_membership(
         &self,
         change: impl FnOnce(&mut BTreeSet<u64>) -> Result<(), RaftError> + Send,
@@ -251,7 +315,7 @@ impl MetadataConsensus {
             let _membership_change = self.membership_change.lock().await;
             let (leader_id, old) = {
                 let receiver = self.raft.metrics();
-                let metrics = receiver.borrow();
+                let metrics = receiver.borrow_watched();
                 let leader_id = metrics.current_leader.ok_or(RaftError::LeaderUnavailable)?;
                 if leader_id != self.local_id {
                     return Err(RaftError::NotLeader {
@@ -349,7 +413,7 @@ impl MetadataConsensus {
         self.run(async {
             let mut metrics = self.raft.metrics();
             let (leader_id, applied, previous) = {
-                let metrics = metrics.borrow();
+                let metrics = metrics.borrow_watched();
                 (
                     metrics.current_leader.unwrap_or_default(),
                     metrics.last_applied,
@@ -369,7 +433,7 @@ impl MetadataConsensus {
                     .await
                     .map_err(raft_config_error)?;
                 tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                    while metrics.borrow().snapshot < applied {
+                    while metrics.borrow_watched().snapshot < applied {
                         metrics.changed().await.map_err(raft_config_error)?;
                     }
                     Ok::<_, RaftError>(())

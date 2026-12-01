@@ -3,6 +3,7 @@
 
 //! MetaRaftCluster methods, split from raft.rs.
 use super::*;
+use openraft::async_runtime::WatchReceiver;
 
 impl MetaRaftCluster {
     /// Local metaserver Raft fixture for unit tests and validation harnesses.
@@ -690,7 +691,7 @@ impl MetaRaftCluster {
     pub(super) fn read_meta(&self) -> Result<SingleNodeMeta, Status> {
         if let Some(network) = &self.network {
             let metrics = network.raft.metrics();
-            let metrics = metrics.borrow();
+            let metrics = metrics.borrow_watched();
             if metrics.running_state.is_err() || metrics.last_applied.is_none() {
                 return Err(Status::error("leader_unavailable", "metadata replica is not ready"));
             }
