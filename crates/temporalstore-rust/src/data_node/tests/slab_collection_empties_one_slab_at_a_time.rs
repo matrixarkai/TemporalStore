@@ -117,7 +117,10 @@ fn slab_collection_empties_one_slab_at_a_time_and_then_collects_it() {
                 }
             }
         }
-        let now = state.cursors.page.victim;
+        let now = match state.cursors.page.victim {
+            Some(crate::data_node::round_budget::ReclaimVictim::Slab(slab)) => Some(slab),
+            _ => None,
+        };
         match (held, now) {
             (Some(was), Some(is)) => assert_eq!(was, is, "tick {tick}: the stage switched victims mid-move"),
             (None, Some(is)) => picked.push(is),

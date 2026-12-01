@@ -141,18 +141,31 @@ pub(crate) struct StageCursors {
 /// Where the page-GC stage resumes: the highest candidate slab its last bounded round examined.
 /// A slab id, never a position, so slabs destroyed in between cannot shift it; a cursor past
 /// every candidate finds nothing and the pass restarts from the lowest slab.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockGcCursor {
     pub(crate) after_slab_id: Option<u64>,
-    /// THE ONE SLAB THIS STAGE IS EMPTYING, kept across ticks until its move completes. One at a
-    /// time: a new victim is picked only once this one is done.
-    pub(crate) victim: Option<u64>,
+    /// THE ONE SLAB OR LOG PIECE THIS STAGE IS EMPTYING, kept across ticks until its move
+    /// completes. One at a time: a new victim is picked only once this one is done.
+    pub(crate) victim: Option<ReclaimVictim>,
+    /// The shard's sealed log pieces at or below the recorded dump frontier, as the last full round
+    /// listed them, oldest first. Refreshed only when the log front moves, which is the only way a
+    /// piece can newly fall below the frontier or leave the log; each piece's live figures are
+    /// read from the registration records, in memory, whenever the stage picks.
+    pub(crate) sealed_pieces: Vec<crate::wal::SealedWalPiece>,
     /// Where the victim's move resumes.
     pub(crate) relocate: crate::engine::RelocateCursor,
     /// The log-front inputs (recorded dump frontier, lowest registered sequence) the last full
     /// round of this stage saw. While they stand still, a call with nothing else to do builds no
     /// round: nothing could move the front of the log.
     pub(crate) log_front_seen: Option<(Option<u64>, Option<u64>)>,
+}
+
+/// What the slab-collection stage is emptying: a sealed slab, whose live blocks move to the
+/// writer's slab, or a sealed log piece, whose live values move into slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimVictim {
+    Slab(u64),
+    LogPiece { first_sequence: u64, last_sequence: u64 },
 }
 
 /// One heavy unit of the loop. Each is a whole stage, or the group of cheap stages that share the

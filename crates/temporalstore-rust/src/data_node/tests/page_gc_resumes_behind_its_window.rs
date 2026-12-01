@@ -106,7 +106,7 @@ fn drive(options: &StorageManagerOptions) -> (Vec<Step>, BlockGcCursor) {
             }
         }
     }
-    (steps, state.cursors.page)
+    (steps, state.cursors.page.clone())
 }
 
 #[test]

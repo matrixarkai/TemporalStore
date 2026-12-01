@@ -8,7 +8,7 @@
 mod scalar_pressure_tests;
 
 use super::round_budget::{
-    options_for_slot, BoundedStage, HeavySlot, BlockGcCursor, ShardRoundState, StageBudget,
+    options_for_slot, BoundedStage, HeavySlot, BlockGcCursor, ReclaimVictim, ShardRoundState, StageBudget,
     StageContext, StageProgress, StageStep,
 };
 use super::*;
@@ -4469,7 +4469,24 @@ impl BlockGcStage<'_> {
         #[cfg(test)]
         let relocation_on = relocation_on && std::env::var_os("TS_PLANT_RECLAIM_MOVES_NOTHING").is_none();
         let mut emptied = false;
-        if let Some(victim) = cursor.victim {
+        if let Some(ReclaimVictim::LogPiece { first_sequence, last_sequence }) = cursor.victim {
+            // A LOG PIECE'S LIVE VALUES MOVE INTO SLABS, with the dump's mover: each value is
+            // written as a block outside the shard lock and re-pointed under it, which retires its
+            // registration. The piece then holds nothing a reader needs, and the front of the log
+            // drops it once the dump frontier covers the re-points.
+            cursor.victim = None;
+            if relocation_on {
+                let move_started = std::time::Instant::now();
+                let moved = engine.relocate_wal_piece_values(shard, first_sequence, last_sequence);
+                super::task_execution::record_gc_phase(&self.runtime.inner, "relocate_log", move_started);
+                budget.spend(moved as u64);
+                return (
+                    StageStep { progress: StageProgress::More, work_done: moved as u64, status: Status::ok() },
+                    reclaim_step_report(shard, Status::ok(), started, true),
+                );
+            }
+        }
+        if let Some(ReclaimVictim::Slab(victim)) = cursor.victim {
             if !relocation_on {
                 cursor.victim = None;
                 cursor.relocate = crate::engine::RelocateCursor::default();
@@ -4567,11 +4584,7 @@ impl BlockGcStage<'_> {
             {
                 let mut progress = StageProgress::Idle;
                 if relocation_on && cursor.victim.is_none() {
-                    let pick = engine.block_store().pick_reclaim_victim(
-                        shard,
-                        context.options.compaction_space_utility_threshold_basis_points,
-                    );
-                    if let Some(victim) = pick.victim {
+                    if let Some(victim) = self.pick_victim(shard, cursor, context) {
                         cursor.victim = Some(victim);
                         cursor.relocate = crate::engine::RelocateCursor::default();
                         progress = StageProgress::More;
@@ -4588,6 +4601,20 @@ impl BlockGcStage<'_> {
         let (report, cleanup_progress) = self.runtime
             .run_storage_manager_round(shard, options, false, scan_page_slabs);
         // A failed round asks again on the next call, whatever the log front says.
+        if cursor.log_front_seen != Some(log_front) || cursor.sealed_pieces.is_empty() {
+            // The front moved (or nothing is known yet): list the sealed pieces at or below the
+            // recorded frontier again. The only listing this stage keeps, and only on a moved front.
+            let frontier = engine.log_front_inputs(shard).0;
+            cursor.sealed_pieces = match frontier {
+                Some(frontier) => engine
+                    .write_ahead_log_store()
+                    .sealed_wal_pieces(shard)
+                    .into_iter()
+                    .filter(|piece| piece.last_sequence <= frontier)
+                    .collect(),
+                None => Vec::new(),
+            };
+        }
         cursor.log_front_seen = report.status.ok.then_some(log_front);
         let (mut progress, work_done, status) = match report.gc_report.as_ref() {
             None => {
@@ -4612,18 +4639,78 @@ impl BlockGcStage<'_> {
         // from the catalog and the kept tally alone. Its first step runs on the next call.
         if relocation_on && cursor.victim.is_none() && cursor.after_slab_id.is_none() {
             let pick_started = std::time::Instant::now();
-            let pick = engine.block_store().pick_reclaim_victim(
-                shard,
-                context.options.compaction_space_utility_threshold_basis_points,
-            );
+            let picked = self.pick_victim(shard, cursor, context);
             super::task_execution::record_gc_phase(&self.runtime.inner, "pick", pick_started);
-            if let Some(victim) = pick.victim {
+            if let Some(victim) = picked {
                 cursor.victim = Some(victim);
                 cursor.relocate = crate::engine::RelocateCursor::default();
                 progress = StageProgress::More;
             }
         }
         (StageStep { progress, work_done, status }, report)
+    }
+
+    /// THE NEXT THING TO EMPTY, under one gate over the shard's sealed slabs and its sealed log
+    /// pieces at or below the recorded dump frontier: (live slab bytes + live log bytes) over
+    /// (sealed slab bytes + sealed piece bytes), against the utility threshold. When it is due, the
+    /// victim is the lowest-utility sealed slab, unless the oldest piece that still holds a live
+    /// value has a strictly lower utility. Pieces with no live value are the log front's to drop,
+    /// not a move's. Every input is in memory: the slab catalog and kept tally, the cached piece
+    /// list, and the registration records.
+    fn pick_victim(
+        &self,
+        shard: ShardId,
+        cursor: &BlockGcCursor,
+        context: &StageContext<'_>,
+    ) -> Option<ReclaimVictim> {
+        let engine = &self.runtime.inner.engine;
+        let threshold = context.options.compaction_space_utility_threshold_basis_points;
+        let slabs = engine.block_store().pick_reclaim_victim(shard, threshold);
+        let ranges: Vec<(u64, u64)> = cursor
+            .sealed_pieces
+            .iter()
+            .map(|piece| (piece.first_sequence, piece.last_sequence))
+            .collect();
+        let live = engine.write_ahead_log_store().registered_in_ranges(shard, &ranges);
+        let mut log_total = 0_u64;
+        let mut log_live = 0_u64;
+        let mut oldest_live_piece: Option<(ReclaimVictim, u64)> = None;
+        // Planted: the log is left out of the pick, so no piece is ever a victim
+        // (`a_mostly_dead_log_piece_is_picked_and_its_live_values_move_into_slabs` must fail).
+        #[cfg(test)]
+        let ignore_log = std::env::var_os("TS_PLANT_PICK_IGNORES_LOG").is_some();
+        #[cfg(not(test))]
+        let ignore_log = false;
+        for (piece, (values, bytes)) in cursor.sealed_pieces.iter().zip(&live) {
+            let used = (*bytes).min(piece.bytes);
+            log_total = log_total.saturating_add(piece.bytes);
+            log_live = log_live.saturating_add(used);
+            if !ignore_log && oldest_live_piece.is_none() && *values > 0 && piece.bytes > 0 {
+                let utility = (u128::from(used) * 10_000 / u128::from(piece.bytes)) as u64;
+                oldest_live_piece = Some((
+                    ReclaimVictim::LogPiece {
+                        first_sequence: piece.first_sequence,
+                        last_sequence: piece.last_sequence,
+                    },
+                    utility,
+                ));
+            }
+        }
+        let gate = crate::block_store::evaluate_reclaim_gate(
+            slabs.gate.live_bytes.saturating_add(log_live),
+            slabs.gate.logical_bytes.saturating_add(log_total),
+            slabs.gate.ready,
+            threshold,
+        );
+        if !gate.due {
+            return None;
+        }
+        match (slabs.lowest, oldest_live_piece) {
+            (Some((_, slab_utility)), Some((piece, piece_utility))) if piece_utility < slab_utility => Some(piece),
+            (Some((slab, _)), _) => Some(ReclaimVictim::Slab(slab)),
+            (None, Some((piece, _))) => Some(piece),
+            (None, None) => None,
+        }
     }
 }
 
@@ -5150,6 +5237,106 @@ mod page_gate_is_timed {
                 snapshots(&runtime),
                 after_first,
                 "idle call {round} built a round: it took a pressure snapshot"
+            );
+        }
+    }
+
+    /// A MOSTLY DEAD LOG PIECE IS PICKED, AND ITS LIVE VALUES MOVE INTO SLABS. Values written once
+    /// live in the log; when most of them are overwritten, the oldest sealed piece is mostly dead
+    /// space. With no sealed slab to weigh against it, the gate over slabs and log is due and the
+    /// stage picks that piece; the next call moves its live values into slabs, after which no value
+    /// is registered against it and every key still reads its latest value. Planted fault
+    /// `TS_PLANT_PICK_IGNORES_LOG`: the pick leaves the log out, picks nothing, and the test fails.
+    #[test]
+    fn a_mostly_dead_log_piece_is_picked_and_its_live_values_move_into_slabs() {
+        struct SegmentSize;
+        impl Drop for SegmentSize {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+            }
+        }
+        let _on = crate::engine::value_once_in_test(true);
+        let _size = SegmentSize;
+        crate::wal::set_wal_segment_bytes_for_test(Some(8 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 * 1024 * 1024,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        let response = engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1,
+            table_name: "log-victim".to_string(),
+            shard_uri: "local://log-victim/1".to_string(),
+            start_routing_bucket: 0,
+            end_routing_bucket: 63,
+            readonly: false,
+            load_version: 1,
+            local_node_id: Some(1),
+        });
+        assert!(response.status.ok, "load shard 1: {:?}", response.status);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
+        );
+        let engine = &runtime.inner.engine;
+        const KEYS: usize = 300;
+        let value = |item: usize, generation: usize| format!("v{generation}-{item:05}-{}", "x".repeat(96)).into_bytes();
+        let write = |item: usize, generation: usize| {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("logvictim-{item:05}"), value: value(item, generation) },
+            });
+            assert!(response.status.ok, "write {item}: {:?}", response.status);
+        };
+        for item in 0..KEYS {
+            write(item, 0);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        let first_pieces = engine.write_ahead_log_store().sealed_wal_pieces(1);
+        assert!(first_pieces.len() >= 2, "CONTROL: the fill sealed {} pieces", first_pieces.len());
+        // Nine keys in ten are written again, so the first fill's pieces are mostly dead.
+        for item in (0..KEYS).filter(|item| item % 10 != 0) {
+            write(item, 1);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        let oldest = engine.write_ahead_log_store().sealed_wal_piece_live(1)[0];
+        assert!(oldest.values > 0, "CONTROL: the oldest piece kept no live value: {oldest:?}");
+
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let stage = BlockGcStage { runtime: &runtime };
+        // The pieces of the first fill, as the stage's round would have listed them below a frontier.
+        let mut cursor = BlockGcCursor { sealed_pieces: first_pieces, ..BlockGcCursor::default() };
+        let picked = stage.pick_victim(1, &cursor, &context);
+        assert_eq!(
+            picked,
+            Some(ReclaimVictim::LogPiece {
+                first_sequence: oldest.piece.first_sequence,
+                last_sequence: oldest.piece.last_sequence,
+            }),
+            "the mostly dead oldest piece was not picked"
+        );
+        cursor.victim = picked;
+        let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+        let (step, report) = stage.run(1, &mut cursor, &mut budget, &context);
+        assert!(report.status.ok, "{report:?}");
+        assert_eq!(step.work_done, oldest.values, "the move did not take every live value of the piece");
+        assert_eq!(cursor.victim, None, "the piece stayed the victim after its move");
+        let after = engine.write_ahead_log_store().sealed_wal_piece_live(1);
+        let same = after.iter().find(|live| live.piece == oldest.piece).expect("the piece is still listed");
+        assert_eq!((same.values, same.bytes), (0, 0), "values are still registered against the piece: {same:?}");
+        for item in 0..KEYS {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: format!("logvictim-{item:05}") },
+            });
+            let generation = usize::from(item % 10 != 0);
+            assert_eq!(
+                response.response,
+                CommandResponse::Bytes { value: Some(value(item, generation)) },
+                "key {item} reads the wrong value after the move"
             );
         }
     }
