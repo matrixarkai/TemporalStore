@@ -326,8 +326,9 @@ impl TemporalEngine {
         let mut remaining = retirements.into_iter().peekable();
         while remaining.peek().is_some() {
             let mut chunk: Vec<_> = remaining.by_ref().take(per_hold).collect();
-            let applied = self.shards.with_state_mut(shard_id, |state| {
+            let applied = self.shards.with_state_mut_capped(shard_id, "checkpoint_wal_retire", |state, visited| {
                 let Some(shard) = state else { return false };
+                visited.add(chunk.len() as u64);
                 // A changed shard may need a newer frame, or belong to a different load.
                 // Leave its bookkeeping alone; a later dump can retry the retirement.
                 if !(self.checkpoint_publications.is_current_after_publish(publication)
@@ -2494,7 +2495,7 @@ impl TemporalEngine {
         // persist_index_bytes is a no-op, which would leave the stale pre-manifest index on
         // disk while the advanced replay watermark suppresses replay of the records this
         // manifest embeds -- silently losing them. Recovery install must always materialize.
-        let closing = self.shards.with_state_mut(manifest.shard_id, |state| {
+        let closing = self.shards.with_state_mut_capped(manifest.shard_id, "dump_manifest_close", |state, _visited| {
             state.map(|_| self.checkpoint_publications.begin_close(manifest.shard_id))
         }).map(|closing| closing.drain());
         let install = if let Some(drained) = closing.as_ref() {

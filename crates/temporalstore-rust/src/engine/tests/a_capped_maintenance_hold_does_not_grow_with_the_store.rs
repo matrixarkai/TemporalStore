@@ -182,3 +182,43 @@ fn large_values_hit_the_byte_cap_before_the_object_cap() {
     }
     println!("byte cap: {holds} installs, largest {largest} values (cap {per_round} values of {VALUE_BYTES} bytes)");
 }
+
+/// THE BOUNDED EVICTION AND STALE-SLAB HOLDS ARE COUNTED, AND DO NO DURABILITY IO. Releasing a
+/// list of buckets, reloading one, and discarding recorded stale slabs each take one write hold
+/// whose work is the list it was handed. Each goes through `with_state_mut_capped`, so its step
+/// is reported with the entries it was handed; a step row exists only if that hold was taken.
+#[test]
+fn the_eviction_and_stale_slab_holds_are_counted_and_do_no_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path());
+    let commands = (0..500)
+        .map(|i| Command::StringSet { key: format!("key-{i}"), value: vec![i as u8; 64] })
+        .collect();
+    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    let buckets: Vec<u32> = (0..64).collect();
+    let stale: Vec<u64> = vec![1_000_001, 1_000_002, 1_000_003];
+
+    reset_capped_steps();
+    crate::snapshot_probe::reset();
+    set_hold_probe(true);
+    let _ = engine.release_bucket_index_blocks(1, buckets.clone());
+    let _ = engine.reload_released_bucket_index_blocks(1, 0);
+    let _ = engine.discard_recorded_stale_ranges(stale.clone());
+    set_hold_probe(false);
+    let io = crate::snapshot_probe::counts().io_under_shard_guard;
+
+    let report: std::collections::BTreeMap<_, _> =
+        capped_step_report().into_iter().map(|row| (row.step, (row.holds, row.entries_max))).collect();
+    for (step, entries) in [
+        ("evict_release", buckets.len() as u64),
+        ("evict_reload", 1),
+        ("stale_slab_discard", stale.len() as u64),
+    ] {
+        let (holds, largest) = *report
+            .get(step)
+            .unwrap_or_else(|| panic!("{step} took no counted hold: {report:?}"));
+        assert_eq!(holds, 1, "{step} took {holds} holds for one call");
+        assert_eq!(largest, entries, "{step} reported {largest} entries, handed {entries}");
+    }
+    assert_eq!(io, 0, "durability IO inside a counted eviction or stale-slab hold");
+}

@@ -1418,7 +1418,7 @@ impl TemporalEngine {
         shard_id: ShardId,
         manifest: &BucketDumpManifest,
     ) {
-        self.shards.with_state_mut(shard_id, |shard| {
+        self.shards.with_state_mut_capped(shard_id, "dump_clear_dirty", |shard, _visited| {
             let Some(shard) = shard else {
                 return;
             };

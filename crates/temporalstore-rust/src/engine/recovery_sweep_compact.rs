@@ -1391,8 +1391,9 @@ impl TemporalEngine {
         }
         let mut dropped = 0_usize;
         for shard_id in self.shards.shard_ids() {
-            dropped = dropped.saturating_add(self.shards.with_state_mut(shard_id, |shard| {
+            dropped = dropped.saturating_add(self.shards.with_state_mut_capped(shard_id, "stale_slab_discard", |shard, visited| {
                 let Some(shard) = shard else { return 0 };
+                visited.add(block_slab_ids.len() as u64);
                 let before = shard.bucket_index.block_slab_live.stale_slab_count();
                 shard
                     .bucket_index

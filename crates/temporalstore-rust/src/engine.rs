@@ -4014,7 +4014,8 @@ impl TemporalEngine {
         buckets: Vec<u32>,
     ) -> (usize, usize, usize) {
         let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(buckets.len());
-        let outcome = self.shards.with_state_mut(shard_id, |shard| {
+        let outcome = self.shards.with_state_mut_capped(shard_id, "evict_release", |shard, visited| {
+            visited.add(buckets.len() as u64);
             shard.map(|shard| storage_bucket_internals::detach_bucket_blocks(
                 shard, &buckets, false, &mut retired,
             ))
@@ -4046,7 +4047,8 @@ impl TemporalEngine {
         shard_id: ShardId,
         routing_bucket: u32,
     ) -> bool {
-        self.shards.with_state_mut(shard_id, |shard| {
+        self.shards.with_state_mut_capped(shard_id, "evict_reload", |shard, visited| {
+            visited.add(1);
             shard.is_some_and(|shard| {
                 storage_bucket_internals::reload_released_bucket(shard, shard_id, routing_bucket)
             })
