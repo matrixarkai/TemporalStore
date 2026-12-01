@@ -241,6 +241,9 @@ fn a_superseded_dump_cannot_clear_the_newer_generations_tail() {
     );
     let tail = std::sync::Arc::new(std::sync::Mutex::new(None));
     let observed = tail.clone();
+    // The image the inner dump returned: a dump stores no manifest to read back.
+    let inner_image = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let kept_image = inner_image.clone();
     let writer = engine.clone();
     let _hook = arm(move || {
         execute(
@@ -250,7 +253,8 @@ fn a_superseded_dump_cannot_clear_the_newer_generations_tail() {
                 value: vec![2; 64],
             },
         );
-        writer.create_bucket_dump_manifest(1, [])?;
+        let inner = writer.create_bucket_dump_manifest(1, [])?;
+        *kept_image.lock().unwrap() = Some(inner.index_bytes.clone());
         assert_eq!(writer.wal_store.undumped_len_since_dump(1), 0);
         execute(
             &writer,
@@ -273,8 +277,8 @@ fn a_superseded_dump_cannot_clear_the_newer_generations_tail() {
     assert!(expected.0 > 0 && expected.1 > 0);
     assert_eq!(engine.wal_store.undumped_len_since_dump(1), expected.0);
     assert_eq!(engine.wal_store.undumped_objects_since_dump(1), expected.1);
-    let latest = latest_bucket_dump_manifest_at(&engine.index_dir, 1).unwrap();
-    let image = decode_index_bytes(&latest.index_bytes).unwrap();
+    let bytes = inner_image.lock().unwrap().take().expect("the inner dump returned no image");
+    let image = decode_index_bytes(&bytes).unwrap();
     assert!(image.strings().contains_key("middle"));
     assert!(!image.strings().contains_key("tail"));
 }

@@ -59,10 +59,6 @@ mod capture_tests;
 mod prune_failure_tests;
 
 #[cfg(test)]
-#[path = "manifest_slab_ids_copy_no_manifest_tests.rs"]
-mod manifest_slab_ids_copy_no_manifest_tests;
-
-#[cfg(test)]
 #[path = "dump_completion_identity_tests.rs"]
 mod completion_identity_tests;
 
@@ -1092,34 +1088,6 @@ impl TemporalEngine {
 
     /// Every block slab a retained dump manifest of this shard names.
     ///
-    /// READ OFF THE SHARED LISTING, NOT AN OWNED ONE. A manifest carries its whole index image, so
-    /// `list_bucket_dump_manifests` hands back a full copy of every retained manifest -- image
-    /// included -- whenever the parse memo is holding it, which is every time after the first. The
-    /// collection paths want one small field out of each, so they read it through the shared
-    /// handles and copy nothing.
-    ///
-    /// A LISTING THAT CANNOT BE READ IS AN ERROR, NOT AN EMPTY SET. Every caller adds these slabs to
-    /// a live set that decides what collection may destroy; an unreadable directory read as "no
-    /// manifest" took every manifest-held slab out of that set, and a slab only a retained dump
-    /// still names would be destroyed. The failure is counted
-    /// ([`unreadable_dump_manifest_listings`]) and the caller refuses its round.
-    #[track_caller]
-    pub(crate) fn bucket_dump_manifest_block_slab_ids(
-        &self,
-        shard_id: ShardId,
-    ) -> Result<std::collections::BTreeSet<u64>, std::io::Error> {
-        match bucket_dump_io::list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id) {
-            Ok(manifests) => Ok(manifests
-                .iter()
-                .flat_map(|manifest| manifest.block_slab_ids.iter().copied())
-                .collect()),
-            Err(err) => {
-                UNREADABLE_DUMP_MANIFEST_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(err)
-            }
-        }
-    }
-
     /// The buckets whose NEWEST covering dump manifest names one of `stale_block_slab_ids`.
     ///
     /// A manifest embeds the whole index image, so one written before a relocation names the
