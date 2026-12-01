@@ -799,4 +799,50 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
     compare(&dirty, "dirty");
     let settled_dir = tempfile::tempdir().unwrap();
     compare(&settled(settled_dir.path()), "settled");
+
+    // QUARANTINED SLABS, young and then past the collection grace. The block-collection trigger
+    // reads `reclaimable_physical_bytes`, which on a loop round is the quarantine's bytes as the
+    // slab helper lists them; it must read what the plan's would under the same grace, whichever
+    // side of it the quarantine sits. Overwrites over a small keyspace make whole slabs fall out of
+    // use, and the rounds collect them into quarantine.
+    let quarantined = {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        )
+    };
+    let mut written = 0usize;
+    for _ in 0..6 {
+        for index in 0..400 {
+            let response = quarantined.engine().execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("quarantined-{:06}", (written + index) % 100),
+                    value: vec![b'v'; 96],
+                },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        }
+        written += 400;
+        let report = quarantined.run_storage_manager_once(1, StorageManagerOptions::default());
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    let held = quarantined.engine().block_store().delayed_destroy_slab_ids().unwrap_or_default().len();
+    assert!(held > 0, "PRECONDITION: the rounds quarantined no slab, so the quarantine figures are not exercised");
+    let young = quarantined
+        .storage_manager_pressure_snapshot_with_phase_details(1, &StorageManagerOptions::default(), false, false)
+        .0;
+    assert!(
+        young.delayed_destroy_slab_count > 0 && young.reclaimable_physical_bytes > 0,
+        "the loop snapshot does not see the quarantine: {young:?}"
+    );
+    compare(&quarantined, "quarantined, inside the grace");
+    quarantined
+        .engine()
+        .block_store()
+        .backdate_delayed_destroy_stamps_for_test(25 * 60 * 60 * 1000)
+        .expect("backdate the quarantine");
+    compare(&quarantined, "quarantined, past the grace");
 }
