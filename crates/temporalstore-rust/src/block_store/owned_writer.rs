@@ -1345,9 +1345,9 @@ mod tests {
     fn a_fresh_store_rolls_a_shards_first_slab_into_a_new_shard_directory() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());
-        assert!(!shard_dir(root.path(), 7).exists());
+        assert!(!crate::block_store::paths::shard_dir(root.path(), 7).exists());
         let id = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
-        assert!(shard_dir(root.path(), 7).is_dir(), "the roll created the shard's directory");
+        assert!(crate::block_store::paths::shard_dir(root.path(), 7).is_dir(), "the roll created the shard's directory");
         assert!(slab_path_of(root.path(), Some(7), id).is_file(), "the new slab file is in it");
         let second = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
         assert!(slab_path_of(root.path(), Some(7), second).is_file());
