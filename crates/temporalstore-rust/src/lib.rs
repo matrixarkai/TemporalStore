@@ -63,7 +63,7 @@ pub mod http;
 pub mod index_log;
 pub mod ingestion;
 pub mod llm_context;
-pub mod log_volume;
+pub mod durable_log;
 pub(crate) mod log_framing;
 pub mod matrixobject_direct;
 #[cfg(test)]

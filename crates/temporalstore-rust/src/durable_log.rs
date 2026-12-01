@@ -1,0 +1,1637 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! DURABLE LOGS: NAMED, APPEND-ONLY, ON MATRIXOBJECT OR LOCAL FILES.
+//!
+//! Every durable byte family of a shard (the WAL, the index log, one log per slab) is meant to
+//! open through here by name, on the one store its node's mode allows (see [`resolve_log_root`]):
+//!
+//! * SHARED-STORE mode (the default): `matrixobject://host:port[/bucket]`, a MatrixObject
+//!   cluster, and nothing else;
+//! * LOCAL (raft) mode: `file:///path`, local files written `O_SYNC` and fenced by `flock` plus a
+//!   data compare, and nothing else.
+//!
+//! Two things, top to bottom:
+//!
+//! * [`DurableLogs`] -- every log under one root: open or delete one by name, and the
+//!   single-writer fence.
+//! * [`DurableLog`] -- one log. A record's id is its BYTE OFFSET. `append_parts` frames a record
+//!   into a buffer; `commit` is the durability barrier; `truncate_before` raises a mark and whole
+//!   sealed segments are deleted later, behind age and distance gates. The bytes are the 128 KiB
+//!   block layout of [`crate::stream_format`]. A log is stored as SEGMENTS; the newest segment's
+//!   header lists every live and obsolete earlier one, so there is no separate manifest.
+//!
+//! Under both sits [`SegmentStorage`], the place segments are kept: [`FileSegments`] or
+//! [`ObjectSegments`].
+//!
+//! NOT WIRED YET. Nothing in the engine opens a log here; the byte families move one per change.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use prost::Message;
+use temporalstore_snapshot::object_store::{MatrixObjectHttpStore, ObjectStore, ObjectStoreError};
+
+use crate::stream_format::{
+    footer_bytes, header_block, read_varint32, record_header, stream_crc, BlobHeader, BlobInfo,
+    BlockFooter, BLOCK_SIZE, FOOTER_SIZE, MAGIC, PROTO_HEADER_SIZE, VERSION,
+};
+
+
+
+
+
+/// The largest fence a store accepts. A fence is a small owner record, not data.
+pub const FENCE_MAX_BYTES: usize = 4096;
+
+/// What a log write or read can fail with.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LogError {
+    #[error("io error on {what}: {detail}")]
+    Io { what: String, detail: String },
+    /// The fence no longer holds the bytes this writer was opened with: another owner took it.
+    /// The log is stale; nothing more is written through it.
+    #[error("fence {name} rejected the operation: {detail}")]
+    Fenced { name: String, detail: String },
+    #[error("corrupt log {what}: {detail}")]
+    Corrupt { what: String, detail: String },
+    #[error("offset {offset} is outside the readable range {first}..{end}")]
+    OutOfRange { offset: u64, first: u64, end: u64 },
+    #[error("the log is closed")]
+    Closed,
+    #[error("the log is stale and accepts no more writes")]
+    Stale,
+    #[error("the log was opened read-only")]
+    ReadOnly,
+    #[error("unsupported log root {0}")]
+    UnsupportedRoot(String),
+}
+
+pub type LogResult<T> = Result<T, LogError>;
+
+/// The single-writer fence. An empty `name` means "no fence", exactly as an empty condition.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogFence {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+/// The tunables of one log, with their defaults.
+#[derive(Debug, Clone)]
+pub struct LogOptions {
+    pub read_only: bool,
+    /// Written into every block footer: which writer produced the block.
+    pub writer_token: Vec<u8>,
+    /// A segment is sealed and the next one started before it would pass this size.
+    pub max_segment_bytes: u64,
+    /// A sealed segment is deleted only once it is at least this old ...
+    pub reclaim_min_age: Duration,
+    /// ... and the truncation mark is at least this far past its end.
+    pub reclaim_min_gap: u64,
+    /// Buffered records are flushed by a background loop this often (`None`: commit only).
+    pub flush_interval: Option<Duration>,
+    /// An append flushes inline once this much is buffered.
+    pub flush_batch_bytes: usize,
+}
+
+impl Default for LogOptions {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            writer_token: Vec::new(),
+            max_segment_bytes: 1 << 30,
+            reclaim_min_age: Duration::from_secs(24 * 3600),
+            reclaim_min_gap: 10 << 30,
+            flush_interval: Some(Duration::from_millis(2)),
+            flush_batch_bytes: 512 * 1024,
+        }
+    }
+}
+
+/// A log's sizes. `first_live_offset` is the truncation mark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogStats {
+    pub first_live_offset: u64,
+    pub usage_bytes: u64,
+    pub length: u64,
+    pub durable_length: u64,
+}
+
+/// Every durable log under one root, on the store the root's uri names.
+pub struct DurableLogs {
+    storage: Arc<SegmentStorage>,
+}
+
+impl DurableLogs {
+    pub fn new(storage: SegmentStorage) -> Self {
+        Self { storage: Arc::new(storage) }
+    }
+
+    /// The logs under the root a uri names (see [`LogRoot`]).
+    pub fn open(root: &str) -> LogResult<Self> {
+        let storage = match LogRoot::parse(root)? {
+            LogRoot::LocalFile(path) => SegmentStorage::Files(FileSegments::new(path)),
+            LogRoot::MatrixObject(uri) => {
+                let store = MatrixObjectHttpStore::new(&uri).map_err(|error| LogError::Io {
+                    what: uri.clone(),
+                    detail: error.to_string(),
+                })?;
+                SegmentStorage::MatrixObject(ObjectSegments::new(Arc::new(store) as Arc<dyn ObjectStore>, ""))
+            }
+        };
+        Ok(Self::new(storage))
+    }
+
+    pub fn storage(&self) -> &SegmentStorage {
+        &self.storage
+    }
+
+    /// Install `data` as the fence `name` iff it currently holds `expected` (or nothing).
+    pub fn set_fence(&self, expected: &LogFence, name: &str, data: &[u8]) -> LogResult<()> {
+        self.storage.set_fence(expected, name, data)
+    }
+
+    pub fn get_fence(&self, name: &str) -> LogResult<Option<Vec<u8>>> {
+        self.storage.get_fence(name)
+    }
+
+    /// Open (and, for a writer, load and continue) the log `name`, a directory-like name ending
+    /// in `/`. A writer seals the previous tail segment and starts a new one, every time.
+    pub fn open_log(&self, fence: &LogFence, name: &str, options: LogOptions) -> LogResult<Arc<DurableLog>> {
+        open_log(Arc::clone(&self.storage), fence.clone(), name.to_string(), options)
+    }
+
+    /// Delete every segment of the log `name`, under the fence. A segment already gone is fine.
+    pub fn delete_log(&self, fence: &LogFence, name: &str) -> LogResult<()> {
+        for segment in self.storage.list(name)? {
+            self.storage.delete(fence, &format!("{name}{segment}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The names a shard's logs take under a volume root, one per byte family.
+pub struct ShardLogNames {
+    prefix: String,
+}
+
+impl ShardLogNames {
+    pub fn new(shard_id: u64) -> Self {
+        Self { prefix: format!("shard-{shard_id:020}") }
+    }
+    pub fn fence(&self) -> String {
+        format!("{}-fence", self.prefix)
+    }
+    pub fn wal(&self) -> String {
+        format!("{}-wal/", self.prefix)
+    }
+    pub fn index(&self) -> String {
+        format!("{}-index/", self.prefix)
+    }
+    pub fn slab(&self, slab_id: u64) -> String {
+        format!("{}-slab{slab_id}/", self.prefix)
+    }
+}
+
+/// A parsed log root: local files or MatrixObject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogRoot {
+    LocalFile(std::path::PathBuf),
+    MatrixObject(String),
+}
+
+impl LogRoot {
+    pub fn parse(root: &str) -> LogResult<Self> {
+        if let Some(path) = root.strip_prefix("file://") {
+            return Ok(Self::LocalFile(path.into()));
+        }
+        if root.starts_with("matrixobject://") {
+            return Ok(Self::MatrixObject(root.to_string()));
+        }
+        Err(LogError::UnsupportedRoot(root.to_string()))
+    }
+}
+
+/// How a node keeps its durable state. Each mode has exactly one kind of store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageMode {
+    /// Every log on MatrixObject, and nothing local. The default.
+    SharedStore,
+    /// Every log in local files, each raft replica keeping its own.
+    Local,
+}
+
+impl StorageMode {
+    /// `TS_STORAGE_BACKEND=raft` is local; anything else, or nothing, is the shared store.
+    pub fn from_backend(backend: Option<&str>) -> Self {
+        match backend.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("raft") => Self::Local,
+            _ => Self::SharedStore,
+        }
+    }
+}
+
+/// THE ONE PLACE THAT CHOOSES WHERE A NODE'S LOGS LIVE, and it never mixes the two modes.
+///
+/// * Local (raft) mode: local files only. `TS_LOG_ROOT` may name a `file://` root; the default
+///   is `file://<data dir>/local-streams`. A MatrixObject root is refused.
+/// * Shared-store mode (the default): MatrixObject only. `TS_LOG_ROOT` may name a
+///   `matrixobject://` root; otherwise `TS_SHARED_STORE_URI`, then `TS_MATRIXOBJECT_ENDPOINT`. A
+///   `file://` root is refused, and with no endpoint there is no local fallback: the error says
+///   to configure one or to run in raft mode.
+pub fn resolve_log_root(
+    get: impl Fn(&str) -> Option<String>,
+    data_dir: &Path,
+) -> LogResult<String> {
+    let set = |key: &str| get(key).map(|value| value.trim().to_string()).filter(|v| !v.is_empty());
+    let mode = StorageMode::from_backend(set("TS_STORAGE_BACKEND").as_deref());
+    let explicit = set("TS_LOG_ROOT");
+    match mode {
+        StorageMode::Local => match explicit {
+            Some(root) => match LogRoot::parse(&root)? {
+                LogRoot::LocalFile(_) => Ok(root),
+                LogRoot::MatrixObject(_) => Err(LogError::UnsupportedRoot(format!(
+                    "raft mode keeps its logs in local files only; TS_LOG_ROOT={root} is not a file:// root"
+                ))),
+            },
+            None => Ok(format!("file://{}", data_dir.join("local-streams").display())),
+        },
+        StorageMode::SharedStore => {
+            if let Some(root) = explicit {
+                return match LogRoot::parse(&root)? {
+                    LogRoot::MatrixObject(_) => Ok(root),
+                    LogRoot::LocalFile(_) => Err(LogError::UnsupportedRoot(format!(
+                        "shared-store mode keeps its logs on MatrixObject only; TS_LOG_ROOT={root} is \
+                         a local root (set TS_STORAGE_BACKEND=raft for local files)"
+                    ))),
+                };
+            }
+            for key in ["TS_SHARED_STORE_URI", "TS_MATRIXOBJECT_ENDPOINT"] {
+                if let Some(value) = set(key) {
+                    return Ok(if value.starts_with("matrixobject://") {
+                        value
+                    } else {
+                        format!("matrixobject://{value}")
+                    });
+                }
+            }
+            Err(LogError::UnsupportedRoot(
+                "shared-store mode needs a MatrixObject endpoint (TS_SHARED_STORE_URI or \
+                 TS_MATRIXOBJECT_ENDPOINT); set TS_STORAGE_BACKEND=raft to keep the logs in local files"
+                    .to_string(),
+            ))
+        }
+    }
+}
+
+/// [`resolve_log_root`] over the process environment.
+pub fn log_root_from_env(data_dir: &Path) -> LogResult<String> {
+    resolve_log_root(|key| std::env::var(key).ok(), data_dir)
+}
+
+// ============================================================================================
+// One log: buffer, commit barrier, segments, tail scan
+// ============================================================================================
+
+const BS: u64 = BLOCK_SIZE as u64;
+const FS: u64 = FOOTER_SIZE as u64;
+/// Attempts at one flush, each on a fresh segment after the first fails.
+const FLUSH_ATTEMPTS: usize = 3;
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn segment_name(id: u64) -> String {
+    format!("segment-{id:010}{SEGMENT_SUFFIX}")
+}
+
+fn parse_segment(name: &str) -> Option<(u64, bool)> {
+    let rest = name.strip_prefix("segment-")?;
+    if let Some(id) = rest.strip_suffix(SEGMENT_SUFFIX) {
+        return id.parse().ok().map(|id| (id, false));
+    }
+    rest.strip_suffix(SEGMENT_TMP_SUFFIX)?.parse().ok().map(|id| (id, true))
+}
+
+fn corrupt(what: impl Into<String>, detail: impl Into<String>) -> LogError {
+    LogError::Corrupt { what: what.into(), detail: detail.into() }
+}
+
+/// One segment as a reader needs it: where its log bytes sit in the segment and where they end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogSegment {
+    pub id: u64,
+    /// Log offset of the segment's first data byte.
+    pub start_offset: u64,
+    /// Segment offset of that byte (the header block's size).
+    pub data_start: u64,
+    /// Log offset one past the segment's last readable byte (`u64::MAX`: still being written).
+    pub end_offset: u64,
+}
+
+/// What a follower needs to read a writer's log: its live segments and its durable length.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogTail {
+    pub segments: Vec<LogSegment>,
+    pub durable_length: u64,
+    pub truncated_offset: u64,
+}
+
+/// The write position state, recovered by a tail scan and carried across segments.
+#[derive(Debug, Clone, Copy, Default)]
+struct Position {
+    length: u64,
+    block_crc: u32,
+    sequence: u64,
+    truncated: u64,
+}
+
+struct State {
+    closed: bool,
+    stale: bool,
+    /// The newest segment's header (the log's manifest) and the segment being appended to.
+    header: BlobHeader,
+    segment_key: String,
+    segment_physical: u64,
+    /// Everything appended so far, and the part of it on the store.
+    incoming: Position,
+    durable: Position,
+    buffer: Vec<u8>,
+    /// Segments readable by `read_at` and `records`, oldest first. The last is the current one.
+    segments: Vec<LogSegment>,
+}
+
+struct Inner {
+    storage: Arc<SegmentStorage>,
+    fence: LogFence,
+    name: String,
+    options: LogOptions,
+    state: Mutex<State>,
+}
+
+pub struct DurableLog {
+    inner: Arc<Inner>,
+}
+
+fn open_log(
+    storage: Arc<SegmentStorage>,
+    fence: LogFence,
+    name: String,
+    options: LogOptions,
+) -> LogResult<Arc<DurableLog>> {
+    let read_only = options.read_only;
+    let interval = options.flush_interval;
+    let inner = Arc::new(Inner {
+        storage,
+        fence,
+        name,
+        options,
+        state: Mutex::new(State {
+            closed: false,
+            stale: false,
+            header: BlobHeader::default(),
+            segment_key: String::new(),
+            segment_physical: 0,
+            incoming: Position::default(),
+            durable: Position::default(),
+            buffer: Vec::new(),
+            segments: Vec::new(),
+        }),
+    });
+    if read_only {
+        inner.load_read_only()?;
+    } else {
+        inner.load_writer()?;
+        if let Some(interval) = interval {
+            spawn_flush_loop(Arc::downgrade(&inner), interval);
+        }
+    }
+    Ok(Arc::new(DurableLog { inner }))
+}
+
+/// Buffered records are flushed this often even if nobody commits, so a record nobody
+/// commits still reaches the store within one interval. It ends when the log is dropped or closed.
+fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
+    std::thread::Builder::new()
+        .name("log-flush".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(interval);
+            let Some(inner) = inner.upgrade() else { return };
+            let mut state = inner.lock();
+            if state.closed {
+                return;
+            }
+            if !state.buffer.is_empty() && !state.stale {
+                let _ = inner.flush(&mut state);
+            }
+        })
+        .expect("the log flush thread starts");
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("log state poisoned")
+    }
+
+    fn key(&self, segment: &str) -> String {
+        format!("{}{segment}", self.name)
+    }
+
+    /// The installed segments, oldest first; half-installed ones are reported separately.
+    fn list_segments(&self) -> LogResult<(Vec<u64>, Vec<u64>)> {
+        let mut data = Vec::new();
+        let mut tmp = Vec::new();
+        for name in self.storage.list(&self.name)? {
+            match parse_segment(&name) {
+                Some((id, false)) => data.push(id),
+                Some((id, true)) => tmp.push(id),
+                None => {}
+            }
+        }
+        data.sort_unstable();
+        Ok((data, tmp))
+    }
+
+    fn read_header(&self, key: &str) -> LogResult<(BlobHeader, u64)> {
+        let head = self.storage.read(key, 0, PROTO_HEADER_SIZE)?;
+        let proto_size = u32::from_le_bytes(head[0..4].try_into().unwrap()) as usize;
+        let stored = u32::from_le_bytes(head[4..8].try_into().unwrap());
+        let proto = self.storage.read(key, PROTO_HEADER_SIZE as u64, proto_size)?;
+        if stream_crc(0, &proto) != stored {
+            return Err(corrupt(key, "the segment header checksum does not match"));
+        }
+        let header = BlobHeader::decode(proto.as_slice()).map_err(|e| corrupt(key, e.to_string()))?;
+        if header.magic != MAGIC {
+            return Err(corrupt(key, format!("segment magic {:#x}", header.magic)));
+        }
+        let data_start = crate::stream_format::header_block_size(proto_size, header.start_offset) as u64;
+        Ok((header, data_start))
+    }
+
+    fn segment_from_info(info: &BlobInfo) -> LogSegment {
+        LogSegment {
+            id: info.blob_id,
+            start_offset: info.start_offset,
+            data_start: info.blob_start_offset,
+            end_offset: info.end_offset,
+        }
+    }
+
+    fn load_writer(&self) -> LogResult<()> {
+        let (data, tmp) = self.list_segments()?;
+        for id in tmp {
+            self.storage.delete(&self.fence, &self.key(&format!("segment-{id:010}{SEGMENT_TMP_SUFFIX}")))?;
+        }
+        let mut state = self.lock();
+        let (mut live, obsolete, position, next_id) = match data.last() {
+            None => (Vec::new(), Vec::new(), Position::default(), 1),
+            Some(&last) => {
+                let key = self.key(&segment_name(last));
+                // Sealing can fail (the store may refuse a second seal); the scan below is what
+                // decides where the log ends, so the seal's outcome is not.
+                if let Err(error) = self.storage.seal(&self.fence, &key) {
+                    if matches!(error, LogError::Fenced { .. }) {
+                        return Err(error);
+                    }
+                }
+                let (header, data_start) = self.read_header(&key)?;
+                let position = self.scan_tail(&key, &header, data_start)?;
+                let mut live = header.data_blobs.clone();
+                live.push(BlobInfo {
+                    blob_id: last,
+                    start_offset: header.start_offset,
+                    blob_start_offset: data_start,
+                    blob_end_offset: data_start + (position.length - header.start_offset),
+                    end_record_sequence: position.sequence,
+                    freeze_ms: now_ms(),
+                    end_offset: position.length,
+                    truncated_offset: position.truncated,
+                });
+                (live, header.obsolete_blobs.clone(), position, last + 1)
+            }
+        };
+        state.incoming = position;
+        state.durable = position;
+        self.start_segment(&mut state, next_id, live, obsolete)
+    }
+
+    fn load_read_only(&self) -> LogResult<()> {
+        let (data, _) = self.list_segments()?;
+        let mut state = self.lock();
+        let Some(&last) = data.last() else { return Ok(()) };
+        let key = self.key(&segment_name(last));
+        let (header, data_start) = self.read_header(&key)?;
+        let position = self.scan_tail(&key, &header, data_start)?;
+        let mut segments: Vec<LogSegment> = header.data_blobs.iter().map(Self::segment_from_info).collect();
+        segments.push(LogSegment {
+            id: last,
+            start_offset: header.start_offset,
+            data_start,
+            end_offset: position.length,
+        });
+        state.header = header;
+        state.segment_key = key;
+        state.segments = segments;
+        state.incoming = position;
+        state.durable = position;
+        Ok(())
+    }
+
+    /// Seal nothing; write a new segment `id` whose header lists `live` and `obsolete`, after moving
+    /// what may go from `live` to obsolete and deleting what was already obsolete.
+    fn start_segment(
+        &self,
+        state: &mut State,
+        id: u64,
+        live: Vec<BlobInfo>,
+        obsolete: Vec<BlobInfo>,
+    ) -> LogResult<()> {
+        let (live, obsolete) = self.reclaim(state.durable.truncated, live, obsolete);
+        let key = self.key(&segment_name(id));
+        let header = BlobHeader {
+            blob_id: id,
+            blob_name: segment_name(id).into_bytes(),
+            timestamp_ms: now_ms(),
+            start_record_sequence: state.durable.sequence,
+            client_token: self.options.writer_token.clone(),
+            data_blobs: live.clone(),
+            start_offset: state.durable.length,
+            prev_block_crc32c: state.durable.block_crc,
+            truncated_offset: state.durable.truncated,
+            obsolete_blobs: obsolete,
+            ..BlobHeader::default()
+        };
+        let head = header_block(header.clone());
+        let data_start = head.len() as u64;
+        if let Err(error) = self.storage.install(&self.fence, &key, &head) {
+            if matches!(error, LogError::Fenced { .. }) {
+                state.stale = true;
+            }
+            return Err(error);
+        }
+        let mut segments: Vec<LogSegment> = live.iter().map(Self::segment_from_info).collect();
+        segments.push(LogSegment { id, start_offset: header.start_offset, data_start, end_offset: u64::MAX });
+        state.header = header;
+        state.segment_key = key;
+        state.segment_physical = data_start;
+        state.segments = segments;
+        Ok(())
+    }
+
+    /// The reclaim rule: from the oldest, a sealed segment becomes obsolete only if it
+    /// is old enough, its end is at least the minimum distance behind the truncation mark, and two
+    /// blocks behind it (a reader starting at the mark reads the previous block's footer). The
+    /// first segment that fails stops the walk. Segments already obsolete are deleted now; one that
+    /// fails to delete stays obsolete for the next try.
+    fn reclaim(
+        &self,
+        truncated: u64,
+        live: Vec<BlobInfo>,
+        obsolete: Vec<BlobInfo>,
+    ) -> (Vec<BlobInfo>, Vec<BlobInfo>) {
+        let now = now_ms();
+        let min_age_ms = self.options.reclaim_min_age.as_millis() as u64;
+        let mut new_obsolete = Vec::new();
+        let mut keep = Vec::new();
+        let mut walking = true;
+        for info in live {
+            let eligible = walking
+                && info.freeze_ms != 0
+                && info.freeze_ms + min_age_ms <= now
+                && info.end_offset + self.options.reclaim_min_gap <= truncated
+                && info.end_offset + 2 * BS <= truncated;
+            if eligible {
+                new_obsolete.push(info);
+            } else {
+                walking = false;
+                keep.push(info);
+            }
+        }
+        for info in obsolete {
+            let key = self.key(&segment_name(info.blob_id));
+            if self.storage.delete(&self.fence, &key).is_err() {
+                new_obsolete.push(info);
+            }
+        }
+        new_obsolete.sort_by_key(|info| info.blob_id);
+        (keep, new_obsolete)
+    }
+
+    /// Seal the current segment at the durable length and start the next one.
+    fn roll(&self, state: &mut State) -> LogResult<()> {
+        let current = state.header.clone();
+        if let Err(error) = self.storage.seal(&self.fence, &state.segment_key) {
+            if matches!(error, LogError::Fenced { .. }) {
+                state.stale = true;
+                return Err(error);
+            }
+        }
+        let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
+        let mut live = current.data_blobs.clone();
+        live.push(BlobInfo {
+            blob_id: current.blob_id,
+            start_offset: current.start_offset,
+            blob_start_offset: data_start,
+            blob_end_offset: data_start + (state.durable.length - current.start_offset),
+            end_record_sequence: state.durable.sequence,
+            freeze_ms: now_ms(),
+            end_offset: state.durable.length,
+            truncated_offset: state.durable.truncated,
+        });
+        self.start_segment(state, current.blob_id + 1, live, current.obsolete_blobs.clone())
+    }
+
+    /// Append the whole buffer to the store.
+    fn flush(&self, state: &mut State) -> LogResult<()> {
+        if state.stale {
+            return Err(LogError::Stale);
+        }
+        if state.buffer.is_empty() {
+            return Ok(());
+        }
+        let size = state.buffer.len() as u64;
+        let written_since_header = state.segment_physical - state.segments.last().map(|p| p.data_start).unwrap_or(0);
+        if written_since_header > 0 && state.segment_physical + size > self.options.max_segment_bytes {
+            self.roll(state)?;
+        }
+        let mut last_error = None;
+        for attempt in 0..FLUSH_ATTEMPTS {
+            if attempt > 0 {
+                self.roll(state)?;
+            }
+            match self.storage.append(&state.segment_key, &state.buffer) {
+                Ok(_) => {
+                    let crossed = state.durable.length / BS != state.incoming.length / BS;
+                    let truncated = if crossed { state.incoming.truncated } else { state.durable.truncated };
+                    state.durable = Position { truncated, ..state.incoming };
+                    state.segment_physical += size;
+                    state.buffer.clear();
+                    return Ok(());
+                }
+                Err(error @ LogError::Fenced { .. }) => {
+                    state.stale = true;
+                    return Err(error);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.expect("a failed flush has an error"))
+    }
+
+    /// Frame one record into the buffer: the fast path when it fits in the
+    /// current block, otherwise header and payload spread over blocks with a footer each.
+    fn frame(&self, state: &mut State, parts: &[&[u8]]) -> u64 {
+        let size: usize = parts.iter().map(|p| p.len()).sum();
+        let mut record_crc = 0_u32;
+        for part in parts {
+            record_crc = stream_crc(record_crc, part);
+        }
+        let header = record_header(size, record_crc);
+        let block_offset = (state.incoming.length % BS) as usize;
+        let id;
+        if header.len() + size + block_offset <= BLOCK_SIZE - FOOTER_SIZE {
+            id = state.incoming.length;
+            let mut crc = stream_crc(state.incoming.block_crc, &header);
+            state.buffer.extend_from_slice(&header);
+            for part in parts {
+                crc = stream_crc(crc, part);
+                state.buffer.extend_from_slice(part);
+            }
+            state.incoming.block_crc = crc;
+            state.incoming.length += (header.len() + size) as u64;
+        } else {
+            let mut all: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
+            all.push(&header);
+            all.extend_from_slice(parts);
+            id = self.frame_across_blocks(state, &all, header.len() + size);
+        }
+        state.incoming.sequence += 1;
+        id
+    }
+
+    fn frame_across_blocks(&self, state: &mut State, parts: &[&[u8]], size: usize) -> u64 {
+        let header_len = parts[0].len();
+        let mut id = state.incoming.length;
+        let mut block_offset = (state.incoming.length % BS) as usize;
+        let mut block_end = block_offset;
+        if block_offset + header_len + FOOTER_SIZE > BLOCK_SIZE {
+            let pad = BLOCK_SIZE - block_offset - FOOTER_SIZE;
+            state.buffer.extend(std::iter::repeat_n(0_u8, pad));
+            state.incoming.length += pad as u64;
+            block_offset = BLOCK_SIZE - FOOTER_SIZE;
+            id = state.incoming.length.div_ceil(BS) * BS;
+        }
+        let mut index = 0;
+        let mut within = 0;
+        let mut left = size;
+        while left > 0 {
+            if block_offset + FOOTER_SIZE == BLOCK_SIZE {
+                let footer = BlockFooter {
+                    magic: MAGIC,
+                    version: VERSION,
+                    timestamp_ms: now_ms(),
+                    block_crc: state.incoming.block_crc,
+                    block_number: state.incoming.length / BS,
+                    block_end: block_end as u32,
+                    last_record_offset: state.incoming.length,
+                    last_record_left_size: if left < size { left as u32 } else { 0 },
+                    last_record_sequence: state.incoming.sequence,
+                    client_token: self.options.writer_token.clone(),
+                    truncated_offset: state.incoming.truncated,
+                };
+                state.buffer.extend_from_slice(&footer_bytes(&footer));
+                state.incoming.length += FS;
+                block_offset = 0;
+                block_end = 0;
+                state.incoming.block_crc = 0;
+                continue;
+            }
+            let part = parts[index];
+            let take = (part.len() - within).min(BLOCK_SIZE - FOOTER_SIZE - block_offset);
+            let chunk = &part[within..within + take];
+            state.incoming.block_crc = stream_crc(state.incoming.block_crc, chunk);
+            state.buffer.extend_from_slice(chunk);
+            state.incoming.length += take as u64;
+            within += take;
+            block_offset += take;
+            block_end += take;
+            left -= take;
+            if within == part.len() {
+                index += 1;
+                within = 0;
+            }
+        }
+        id
+    }
+
+    // ------------------------------------------------------------------ reading
+
+    /// Raw log bytes `[offset, offset + len)` from the segments, bounded by `limit`.
+    fn read_raw(&self, segments: &[LogSegment], limit: u64, offset: u64, len: usize) -> LogResult<Vec<u8>> {
+        let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
+        let end = offset.checked_add(len as u64).unwrap_or(u64::MAX);
+        if offset < first || end > limit {
+            return Err(LogError::OutOfRange { offset, first, end: limit });
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut at = offset;
+        while at < end {
+            let segment = segments
+                .iter()
+                .rev()
+                .find(|p| p.start_offset <= at)
+                .ok_or(LogError::OutOfRange { offset: at, first, end: limit })?;
+            let segment_end = segment.end_offset.min(limit);
+            if at >= segment_end {
+                return Err(LogError::OutOfRange { offset: at, first, end: limit });
+            }
+            let take = (end.min(segment_end) - at) as usize;
+            let physical = segment.data_start + (at - segment.start_offset);
+            out.extend(self.storage.read(&self.key(&segment_name(segment.id)), physical, take)?);
+            at += take as u64;
+        }
+        Ok(out)
+    }
+
+    /// The footer of the block holding `block_start - 1`, if it is readable.
+    fn footer_before(&self, segments: &[LogSegment], limit: u64, block_start: u64) -> Option<BlockFooter> {
+        let slot = self.read_raw(segments, limit, block_start - FS, FOOTER_SIZE).ok()?;
+        decode_footer(&slot).ok()
+    }
+
+    /// The records with `start <= id <= end` among the readable bytes.
+    fn records_in(
+        &self,
+        segments: &[LogSegment],
+        limit: u64,
+        start: u64,
+        end: u64,
+    ) -> LogResult<Vec<(u64, Vec<u8>)>> {
+        let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
+        let start = start.max(first);
+        // Find where a record begins at or before `start`: the start of the segment holding it, or
+        // the first record of `start`'s block, which the previous block's footer locates.
+        let segment_start = segments.iter().rev().find(|p| p.start_offset <= start).map(|p| p.start_offset).unwrap_or(first);
+        let block = start / BS * BS;
+        let mut at = segment_start;
+        if block > segment_start {
+            if let Some(footer) = self.footer_before(segments, limit, block) {
+                let mut left = u64::from(footer.last_record_left_size);
+                let mut position = block;
+                while left > BS - FS {
+                    left -= BS - FS;
+                    position += BS;
+                }
+                at = (position + left).max(segment_start);
+            }
+        }
+        let mut out = Vec::new();
+        let mut reader = RecordReader { log: self, segments, limit };
+        while at < limit {
+            match reader.next(at)? {
+                Some((id, payload, next)) => {
+                    if id > end {
+                        break;
+                    }
+                    if id >= start {
+                        out.push((id, payload));
+                    }
+                    at = next;
+                }
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Walk the newest segment from its start to its last whole record and return the position
+    /// there. Footers are checked, and so is every record's checksum; the first thing that does
+    /// not check ends the log.
+    fn scan_tail(&self, key: &str, header: &BlobHeader, data_start: u64) -> LogResult<Position> {
+        let physical_len = self.storage.len(key)?;
+        let limit = header.start_offset + physical_len.saturating_sub(data_start);
+        let segment = LogSegment {
+            id: header.blob_id,
+            start_offset: header.start_offset,
+            data_start,
+            end_offset: limit,
+        };
+        let segments = [segment];
+        let mut position = Position {
+            length: header.start_offset,
+            block_crc: header.prev_block_crc32c,
+            sequence: header.start_record_sequence,
+            truncated: header.truncated_offset,
+        };
+        let mut reader = RecordReader { log: self, segments: &segments, limit };
+        loop {
+            match reader.next_checked(&mut position) {
+                Ok(true) => continue,
+                Ok(false) | Err(_) => break,
+            }
+        }
+        Ok(position)
+    }
+}
+
+fn decode_footer(slot: &[u8]) -> LogResult<BlockFooter> {
+    let n = slot.len();
+    let proto_len = u32::from_le_bytes(slot[n - 8..n - 4].try_into().unwrap()) as usize;
+    let stored = u32::from_le_bytes(slot[n - 4..].try_into().unwrap());
+    if proto_len + PROTO_HEADER_SIZE > FOOTER_SIZE {
+        return Err(corrupt("footer", format!("claims {proto_len} bytes")));
+    }
+    let proto = &slot[n - PROTO_HEADER_SIZE - proto_len..n - PROTO_HEADER_SIZE];
+    if stream_crc(0, proto) != stored {
+        return Err(corrupt("footer", "checksum does not match"));
+    }
+    let footer = BlockFooter::decode(proto).map_err(|e| corrupt("footer", e.to_string()))?;
+    if footer.magic != MAGIC {
+        return Err(corrupt("footer", format!("magic {:#x}", footer.magic)));
+    }
+    Ok(footer)
+}
+
+/// Reads records forward over a set of segments, stepping over padding and footers.
+struct RecordReader<'a> {
+    log: &'a Inner,
+    segments: &'a [LogSegment],
+    limit: u64,
+}
+
+impl RecordReader<'_> {
+    fn read(&self, at: u64, len: usize) -> LogResult<Vec<u8>> {
+        self.log.read_raw(self.segments, self.limit, at, len)
+    }
+
+    /// Where data stops in the block holding `at`: the footer's `block_end` if the block is
+    /// complete, else the data area's end.
+    fn block_data_end(&self, at: u64) -> LogResult<Option<u64>> {
+        let block = at / BS * BS;
+        let footer_at = block + BS - FS;
+        if footer_at + FS > self.limit {
+            return Ok(None);
+        }
+        let footer = decode_footer(&self.read(footer_at, FOOTER_SIZE)?)?;
+        Ok(Some(block + u64::from(footer.block_end)))
+    }
+
+    /// Move `at` to where the next record header can start: over a footer, or over the padding
+    /// a complete block leaves after its last record.
+    fn settle(&self, mut at: u64) -> LogResult<u64> {
+        loop {
+            let in_block = at % BS;
+            if in_block == BS - FS {
+                if at + FS > self.limit {
+                    return Ok(at);
+                }
+                decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                at += FS;
+                continue;
+            }
+            if let Some(data_end) = self.block_data_end(at)? {
+                if at >= data_end {
+                    at = at / BS * BS + BS - FS;
+                    continue;
+                }
+            }
+            return Ok(at);
+        }
+    }
+
+    /// Read `len` payload bytes starting at `at`, skipping footers; returns the bytes and the
+    /// offset after them.
+    fn read_spanning(&self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64)> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            if at % BS == BS - FS {
+                decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                at += FS;
+                continue;
+            }
+            let room = (BS - FS - at % BS) as usize;
+            let take = room.min(len - out.len());
+            out.extend(self.read(at, take)?);
+            at += take as u64;
+        }
+        Ok((out, at))
+    }
+
+    fn header_at(&self, at: u64) -> LogResult<Option<(u32, u32, u64)>> {
+        let room = (BS - FS - at % BS).min(self.limit.saturating_sub(at)) as usize;
+        if room == 0 {
+            return Ok(None);
+        }
+        let probe = self.read(at, room.min(9))?;
+        let Some((length, after)) = read_varint32(&probe, 0) else { return Ok(None) };
+        if after + 4 > probe.len() {
+            return Ok(None);
+        }
+        let crc = u32::from_le_bytes(probe[after..after + 4].try_into().unwrap());
+        Ok(Some((length, crc, at + (after + 4) as u64)))
+    }
+
+    /// The record at or after `at`: `(id, payload, next)`, or `None` at the end.
+    fn next(&mut self, at: u64) -> LogResult<Option<(u64, Vec<u8>, u64)>> {
+        let at = self.settle(at)?;
+        if at >= self.limit {
+            return Ok(None);
+        }
+        let Some((length, crc, body)) = self.header_at(at)? else { return Ok(None) };
+        if body + u64::from(length) > self.limit {
+            return Ok(None);
+        }
+        let (payload, next) = self.read_spanning(body, length as usize)?;
+        if stream_crc(0, &payload) != crc {
+            return Err(corrupt(format!("record at {at}"), "checksum does not match"));
+        }
+        Ok(Some((at, payload, next)))
+    }
+
+    /// One step of the tail scan: advance `position` over one whole, checked record (and the
+    /// footers and padding before it). `false` at the end.
+    fn next_checked(&mut self, position: &mut Position) -> LogResult<bool> {
+        let mut at = position.length;
+        // Footers and padding first, folding their state into the position.
+        loop {
+            let in_block = at % BS;
+            if in_block == BS - FS {
+                if at + FS > self.limit {
+                    return Ok(false);
+                }
+                let footer = decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                position.truncated = position.truncated.max(footer.truncated_offset);
+                at += FS;
+                position.length = at;
+                position.block_crc = 0;
+                continue;
+            }
+            if let Some(data_end) = self.block_data_end(at)? {
+                if at >= data_end {
+                    at = at / BS * BS + BS - FS;
+                    continue;
+                }
+            }
+            break;
+        }
+        let Some((length, crc, body)) = self.header_at(at)? else { return Ok(false) };
+        if body + u64::from(length) > self.limit {
+            return Ok(false);
+        }
+        let header_bytes = self.read(at, (body - at) as usize)?;
+        let (payload, next) = self.read_spanning(body, length as usize)?;
+        if stream_crc(0, &payload) != crc {
+            return Ok(false);
+        }
+        // Recompute the block checksum the way the writer kept it: every record byte in the
+        // block, footers excluded, reset at each block boundary.
+        let mut block_crc = stream_crc(position.block_crc, &header_bytes);
+        let mut cursor = body;
+        let mut rest: &[u8] = &payload;
+        while !rest.is_empty() {
+            if cursor % BS == BS - FS {
+                cursor += FS;
+                block_crc = 0;
+                continue;
+            }
+            let take = ((BS - FS - cursor % BS) as usize).min(rest.len());
+            block_crc = stream_crc(block_crc, &rest[..take]);
+            rest = &rest[take..];
+            cursor += take as u64;
+        }
+        position.block_crc = block_crc;
+        position.length = next;
+        position.sequence += 1;
+        Ok(true)
+    }
+}
+
+impl DurableLog {
+    /// `append_parts` of one part, then `commit`.
+    pub fn append_durable(&self, bytes: &[u8]) -> LogResult<u64> {
+        let id = self.append_parts(&[bytes])?;
+        self.commit()?;
+        Ok(id)
+    }
+
+    pub fn append_parts(&self, parts: &[&[u8]]) -> LogResult<u64> {
+        if self.inner.options.read_only {
+            return Err(LogError::ReadOnly);
+        }
+        let mut state = self.inner.lock();
+        if state.closed {
+            return Err(LogError::Closed);
+        }
+        if state.stale {
+            return Err(LogError::Stale);
+        }
+        let id = self.inner.frame(&mut state, parts);
+        if state.buffer.len() >= self.inner.options.flush_batch_bytes {
+            self.inner.flush(&mut state)?;
+        }
+        Ok(id)
+    }
+
+    pub fn commit(&self) -> LogResult<()> {
+        if self.inner.options.read_only {
+            return Ok(());
+        }
+        let mut state = self.inner.lock();
+        if state.stale {
+            return Err(LogError::Stale);
+        }
+        self.inner.flush(&mut state)
+    }
+
+    pub fn truncate_before(&self, offset: u64) -> LogResult<()> {
+        if self.inner.options.read_only {
+            return Err(LogError::ReadOnly);
+        }
+        let mut state = self.inner.lock();
+        let length = state.incoming.length;
+        state.incoming.truncated = offset.max(state.incoming.truncated).min(length);
+        Ok(())
+    }
+
+    pub fn read_at(&self, offset: u64, len: usize) -> LogResult<Vec<u8>> {
+        let (segments, limit) = {
+            let state = self.inner.lock();
+            (state.segments.clone(), state.durable.length)
+        };
+        self.inner.read_raw(&segments, limit, offset, len)
+    }
+
+    pub fn records(&self, start: u64, end: u64) -> LogResult<Vec<(u64, Vec<u8>)>> {
+        let (segments, limit) = {
+            let state = self.inner.lock();
+            (state.segments.clone(), state.durable.length)
+        };
+        if start > end {
+            return Ok(Vec::new());
+        }
+        self.inner.records_in(&segments, limit, start, end)
+    }
+
+    pub fn stats(&self) -> LogStats {
+        let state = self.inner.lock();
+        LogStats {
+            first_live_offset: state.incoming.truncated,
+            usage_bytes: state.durable.length - state.durable.truncated.min(state.durable.length),
+            length: state.incoming.length,
+            durable_length: state.durable.length,
+        }
+    }
+
+    pub fn export_tail(&self) -> LogTail {
+        let state = self.inner.lock();
+        LogTail {
+            segments: state.segments.clone(),
+            durable_length: state.durable.length,
+            truncated_offset: state.durable.truncated,
+        }
+    }
+
+    pub fn import_tail(&self, tail: &LogTail) -> LogResult<()> {
+        if !self.inner.options.read_only {
+            return Err(corrupt(&self.inner.name, "a writer does not adopt another writer's tail"));
+        }
+        let mut state = self.inner.lock();
+        if tail.durable_length < state.durable.length {
+            return Ok(());
+        }
+        state.segments = tail.segments.clone();
+        state.durable.length = tail.durable_length;
+        state.durable.truncated = tail.truncated_offset;
+        state.incoming = state.durable;
+        Ok(())
+    }
+
+    pub fn close(&self) -> LogResult<()> {
+        let mut state = self.inner.lock();
+        if state.closed {
+            return Ok(());
+        }
+        let result = if self.inner.options.read_only || state.stale {
+            Ok(())
+        } else {
+            self.inner.flush(&mut state)
+        };
+        state.closed = true;
+        result
+    }
+}
+
+impl Drop for DurableLog {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+// ============================================================================================
+// Segment storage: local files or MatrixObject
+// ============================================================================================
+
+/// The suffix of an installed segment and of one being written.
+const SEGMENT_SUFFIX: &str = ".log";
+const SEGMENT_TMP_SUFFIX: &str = ".tmp";
+
+/// Where a log's segments live: local files or MatrixObject. Each segment is created whole,
+/// appended to, read, sealed and deleted; every step but the append is checked against the fence.
+pub enum SegmentStorage {
+    Files(FileSegments),
+    MatrixObject(ObjectSegments),
+}
+
+macro_rules! each_storage {
+    ($self:ident, $store:ident => $call:expr) => {
+        match $self {
+            SegmentStorage::Files($store) => $call,
+            SegmentStorage::MatrixObject($store) => $call,
+        }
+    };
+}
+
+impl SegmentStorage {
+    /// The segment names directly under the log `dir` (which ends in `/`), without the prefix.
+    pub fn list(&self, dir: &str) -> LogResult<Vec<String>> {
+        each_storage!(self, s => s.list(dir))
+    }
+    /// Create the segment `key` holding exactly `head`, atomically, under the fence.
+    pub fn install(&self, fence: &LogFence, key: &str, head: &[u8]) -> LogResult<()> {
+        each_storage!(self, s => s.install(fence, key, head))
+    }
+    /// Append `bytes` to `key`, durably; returns the segment's length afterwards.
+    pub fn append(&self, key: &str, bytes: &[u8]) -> LogResult<u64> {
+        each_storage!(self, s => s.append(key, bytes))
+    }
+    pub fn read(&self, key: &str, offset: u64, len: usize) -> LogResult<Vec<u8>> {
+        each_storage!(self, s => s.read(key, offset, len))
+    }
+    pub fn len(&self, key: &str) -> LogResult<u64> {
+        each_storage!(self, s => s.len(key))
+    }
+    /// Make `key` immutable, under the fence.
+    pub fn seal(&self, fence: &LogFence, key: &str) -> LogResult<()> {
+        each_storage!(self, s => s.seal(fence, key))
+    }
+    /// Remove `key`, under the fence. A segment already gone is not an error.
+    pub fn delete(&self, fence: &LogFence, key: &str) -> LogResult<()> {
+        each_storage!(self, s => s.delete(fence, key))
+    }
+    pub fn set_fence(&self, expected: &LogFence, name: &str, data: &[u8]) -> LogResult<()> {
+        each_storage!(self, s => s.set_fence(expected, name, data))
+    }
+    pub fn get_fence(&self, name: &str) -> LogResult<Option<Vec<u8>>> {
+        each_storage!(self, s => s.get_fence(name))
+    }
+}
+
+fn io_error(what: impl Into<String>, error: impl std::fmt::Display) -> LogError {
+    LogError::Io { what: what.into(), detail: error.to_string() }
+}
+
+fn fenced(name: &str, detail: impl Into<String>) -> LogError {
+    LogError::Fenced { name: name.to_string(), detail: detail.into() }
+}
+
+/// The fence holds if it is empty or holds exactly the expected bytes.
+fn fence_matches(current: &[u8], expected: &[u8]) -> bool {
+    current.is_empty() || current == expected
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+const O_SYNC: i32 = 0o4010000;
+
+pub struct FileSegments {
+    root: PathBuf,
+    /// The segment being appended to stays open between appends.
+    writer: Mutex<HashMap<String, File>>,
+}
+
+/// Held for the duration of one fenced operation.
+struct FenceGuard {
+    #[allow(dead_code)]
+    file: Option<File>,
+}
+
+impl FileSegments {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into(), writer: Mutex::new(HashMap::new()) }
+    }
+
+    fn path(&self, key: &str) -> PathBuf {
+        self.root.join(key)
+    }
+
+    fn lock(&self, file: &File) -> LogResult<()> {
+        #[cfg(target_os = "linux")]
+        {
+            rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive)
+                .map_err(|error| io_error("fence lock", error))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+        Ok(())
+    }
+
+    /// Check the fence and keep it locked until the guard drops.
+    fn check_fence(&self, fence: &LogFence) -> LogResult<FenceGuard> {
+        if fence.name.is_empty() {
+            return Ok(FenceGuard { file: None });
+        }
+        let path = self.path(&fence.name);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(fenced(&fence.name, "the fence does not exist"));
+            }
+            Err(error) => return Err(io_error(path.display().to_string(), error)),
+        };
+        self.lock(&file)?;
+        let mut current = Vec::new();
+        file.read_to_end(&mut current).map_err(|error| io_error(&fence.name, error))?;
+        if !fence_matches(&current, &fence.data) {
+            return Err(fenced(&fence.name, "the fence holds another owner's bytes"));
+        }
+        Ok(FenceGuard { file: Some(file) })
+    }
+
+    fn sync_dir(&self, path: &Path) -> LogResult<()> {
+        if let Some(parent) = path.parent() {
+            File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|error| io_error(parent.display().to_string(), error))?;
+        }
+        Ok(())
+    }
+
+    fn open_append(path: &Path) -> std::io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(O_SYNC);
+        }
+        options.open(path)
+    }
+}
+
+impl FileSegments {
+    pub fn list(&self, dir: &str) -> LogResult<Vec<String>> {
+        let path = self.path(dir);
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io_error(path.display().to_string(), error)),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(path.display().to_string(), error))?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub fn install(&self, fence: &LogFence, key: &str, head: &[u8]) -> LogResult<()> {
+        let _guard = self.check_fence(fence)?;
+        let path = self.path(key);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| io_error(parent.display().to_string(), error))?;
+        }
+        let tmp = path.with_extension(SEGMENT_TMP_SUFFIX.trim_start_matches('.'));
+        let mut file = File::create(&tmp).map_err(|error| io_error(tmp.display().to_string(), error))?;
+        file.write_all(head)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| io_error(tmp.display().to_string(), error))?;
+        fs::rename(&tmp, &path).map_err(|error| io_error(path.display().to_string(), error))?;
+        self.sync_dir(&path)
+    }
+
+    pub fn append(&self, key: &str, bytes: &[u8]) -> LogResult<u64> {
+        let path = self.path(key);
+        let mut open = self.writer.lock().expect("segment writer map poisoned");
+        if !open.contains_key(key) {
+            open.clear();
+            let file = Self::open_append(&path).map_err(|error| io_error(path.display().to_string(), error))?;
+            open.insert(key.to_string(), file);
+        }
+        let file = open.get_mut(key).expect("just inserted");
+        let result = file.write_all(bytes).and_then(|()| file.metadata().map(|meta| meta.len()));
+        match result {
+            Ok(len) => Ok(len),
+            Err(error) => {
+                open.remove(key);
+                Err(io_error(path.display().to_string(), error))
+            }
+        }
+    }
+
+    pub fn read(&self, key: &str, offset: u64, len: usize) -> LogResult<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let path = self.path(key);
+        let file = File::open(&path).map_err(|error| io_error(path.display().to_string(), error))?;
+        let mut buf = vec![0_u8; len];
+        file.read_exact_at(&mut buf, offset)
+            .map_err(|error| io_error(format!("{} @{offset}+{len}", path.display()), error))?;
+        Ok(buf)
+    }
+
+    pub fn len(&self, key: &str) -> LogResult<u64> {
+        let path = self.path(key);
+        fs::metadata(&path)
+            .map(|meta| meta.len())
+            .map_err(|error| io_error(path.display().to_string(), error))
+    }
+
+    pub fn seal(&self, fence: &LogFence, key: &str) -> LogResult<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = self.check_fence(fence)?;
+        self.writer.lock().expect("segment writer map poisoned").remove(key);
+        let path = self.path(key);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+            .map_err(|error| io_error(path.display().to_string(), error))
+    }
+
+    pub fn delete(&self, fence: &LogFence, key: &str) -> LogResult<()> {
+        let _guard = self.check_fence(fence)?;
+        self.writer.lock().expect("segment writer map poisoned").remove(key);
+        let path = self.path(key);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(path.display().to_string(), error)),
+        }
+    }
+
+    pub fn set_fence(&self, expected: &LogFence, name: &str, data: &[u8]) -> LogResult<()> {
+        if data.len() > FENCE_MAX_BYTES {
+            return Err(fenced(name, "fence data is too large"));
+        }
+        let path = self.path(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| io_error(parent.display().to_string(), error))?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| io_error(path.display().to_string(), error))?;
+        self.lock(&file)?;
+        let mut current = Vec::new();
+        file.read_to_end(&mut current).map_err(|error| io_error(name, error))?;
+        if !fence_matches(&current, &expected.data) {
+            return Err(fenced(name, "the fence holds another owner's bytes"));
+        }
+        file.set_len(0)
+            .and_then(|()| file.write_all_at_start(data))
+            .and_then(|()| file.sync_all())
+            .map_err(|error| io_error(name, error))?;
+        self.sync_dir(&path)
+    }
+
+    pub fn get_fence(&self, name: &str) -> LogResult<Option<Vec<u8>>> {
+        let path = self.path(name);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(path.display().to_string(), error)),
+        }
+    }
+}
+
+trait WriteAtStart {
+    fn write_all_at_start(&mut self, data: &[u8]) -> std::io::Result<()>;
+}
+
+impl WriteAtStart for File {
+    fn write_all_at_start(&mut self, data: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        self.write_all_at(data, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// An object store (MatrixObject)
+// ---------------------------------------------------------------------------------------------
+
+/// The runtime the synchronous log calls into the asynchronous object store on. Its own, so a
+/// caller on any thread -- inside another runtime or none -- can wait on it.
+fn object_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("log-volume-io")
+            .enable_all()
+            .build()
+            .expect("the log volume's object runtime starts")
+    })
+}
+
+fn wait<F>(future: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    object_runtime().spawn(async move {
+        let _ = send.send(future.await);
+    });
+    receive.recv().expect("the object runtime dropped a request")
+}
+
+pub struct ObjectSegments {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+}
+
+impl ObjectSegments {
+    /// Segments live under `prefix` (empty, or ending in `/`) in `store`.
+    pub fn new(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
+        Self { store, prefix: prefix.to_string() }
+    }
+
+    fn key(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
+    }
+
+    fn object_error(key: &str, error: ObjectStoreError) -> LogError {
+        match error {
+            ObjectStoreError::ConditionFailed { key, detail } => LogError::Fenced { name: key, detail },
+            other => io_error(key, other),
+        }
+    }
+
+    fn check_fence(&self, fence: &LogFence) -> LogResult<()> {
+        if fence.name.is_empty() {
+            return Ok(());
+        }
+        match self.get_fence(&fence.name)? {
+            None => Err(fenced(&fence.name, "the fence does not exist")),
+            Some(current) if fence_matches(&current, &fence.data) => Ok(()),
+            Some(_) => Err(fenced(&fence.name, "the fence holds another owner's bytes")),
+        }
+    }
+}
+
+impl ObjectSegments {
+    pub fn list(&self, dir: &str) -> LogResult<Vec<String>> {
+        let prefix = self.key(dir);
+        let store = Arc::clone(&self.store);
+        let owned = prefix.clone();
+        let keys = wait(async move { store.list(&owned).await })
+            .map_err(|error| Self::object_error(&prefix, error))?;
+        let mut names: Vec<String> = keys
+            .into_iter()
+            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    pub fn install(&self, fence: &LogFence, key: &str, head: &[u8]) -> LogResult<()> {
+        self.check_fence(fence)?;
+        let full = self.key(key);
+        let store = Arc::clone(&self.store);
+        let bytes = Bytes::copy_from_slice(head);
+        let owned = full.clone();
+        wait(async move { store.put(&owned, bytes).await }).map_err(|error| Self::object_error(&full, error))
+    }
+
+    pub fn append(&self, key: &str, bytes: &[u8]) -> LogResult<u64> {
+        let full = self.key(key);
+        let store = Arc::clone(&self.store);
+        let bytes = Bytes::copy_from_slice(bytes);
+        let owned = full.clone();
+        let receipt = wait(async move { store.append_blob(&owned, bytes).await })
+            .map_err(|error| Self::object_error(&full, error))?;
+        Ok(receipt.object_length.max(receipt.end_offset))
+    }
+
+    pub fn read(&self, key: &str, offset: u64, len: usize) -> LogResult<Vec<u8>> {
+        let full = self.key(key);
+        let store = Arc::clone(&self.store);
+        let owned = full.clone();
+        let bytes = wait(async move { store.get_range(&owned, offset, len as u64).await })
+            .map_err(|error| Self::object_error(&full, error))?;
+        Ok(bytes.to_vec())
+    }
+
+    pub fn len(&self, key: &str) -> LogResult<u64> {
+        let full = self.key(key);
+        let store = Arc::clone(&self.store);
+        let owned = full.clone();
+        let bytes = wait(async move { store.get(&owned).await })
+            .map_err(|error| Self::object_error(&full, error))?;
+        Ok(bytes.len() as u64)
+    }
+
+    /// The object store keeps no per-object mode: a sealed segment is immutable because its end is
+    /// recorded in the next segment's header and nothing appends to it again.
+    pub fn seal(&self, fence: &LogFence, _key: &str) -> LogResult<()> {
+        self.check_fence(fence)
+    }
+
+    pub fn delete(&self, fence: &LogFence, key: &str) -> LogResult<()> {
+        self.check_fence(fence)?;
+        let full = self.key(key);
+        let store = Arc::clone(&self.store);
+        let owned = full.clone();
+        match wait(async move { store.delete(&owned).await }) {
+            Ok(()) | Err(ObjectStoreError::NotFound(_)) => Ok(()),
+            Err(error) => Err(Self::object_error(&full, error)),
+        }
+    }
+
+    pub fn set_fence(&self, expected: &LogFence, name: &str, data: &[u8]) -> LogResult<()> {
+        if data.len() > FENCE_MAX_BYTES {
+            return Err(fenced(name, "fence data is too large"));
+        }
+        let current = self.get_fence(name)?;
+        let precondition = match current {
+            None => None,
+            Some(current) if fence_matches(&current, &expected.data) => Some(Bytes::from(current)),
+            Some(_) => return Err(fenced(name, "the fence holds another owner's bytes")),
+        };
+        let full = self.key(name);
+        let store = Arc::clone(&self.store);
+        let new = Bytes::copy_from_slice(data);
+        let owned = full.clone();
+        wait(async move { store.compare_and_swap(&owned, precondition, new).await })
+            .map_err(|error| Self::object_error(&full, error))
+    }
+
+    pub fn get_fence(&self, name: &str) -> LogResult<Option<Vec<u8>>> {
+        let full = self.key(name);
+        let store = Arc::clone(&self.store);
+        let owned = full.clone();
+        match wait(async move { store.get(&owned).await }) {
+            Ok(bytes) => Ok(Some(bytes.to_vec())),
+            Err(ObjectStoreError::NotFound(_)) => Ok(None),
+            Err(error) => Err(Self::object_error(&full, error)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "durable_log_tests.rs"]
+mod tests;
