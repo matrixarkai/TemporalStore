@@ -9,7 +9,7 @@ use super::{
     SealedPieceFact,
 };
 use crate::types::ShardId;
-use std::fs::{self, File};
+use super::storage::{self, StorageFile, StorageMetadata};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -29,12 +29,12 @@ pub(crate) struct CatalogIndexGc {
 #[derive(Debug)]
 enum PrefixRoot {
     Catalog {
-        file: File,
+        file: StorageFile,
         committed_end: u64,
     },
     Manifest {
         path: PathBuf,
-        file: File,
+        file: StorageFile,
         identity: CapturedPieceIdentity,
         scan_epoch: Option<ManifestScanEpoch>,
     },
@@ -70,7 +70,7 @@ impl CatalogIndexGc {
     pub(super) fn capture(
         store: &Arc<IndexStreams>,
         shard_id: ShardId,
-        file: &File,
+        file: &StorageFile,
         wal_anchor: u64,
         catalog_sequence: u64,
         captured_through: u64,
@@ -95,7 +95,7 @@ impl CatalogIndexGc {
         store: &LocalIndexLogStore,
         shard_id: ShardId,
         path: PathBuf,
-        metadata: &fs::Metadata,
+        metadata: &StorageMetadata,
         wal_anchor: u64,
         index_sequence: u64,
     ) -> Option<Self> {
@@ -103,7 +103,7 @@ impl CatalogIndexGc {
             return None;
         }
         let identity = CapturedPieceIdentity::of(metadata).ok()?;
-        let file = File::open(&path).ok()?;
+        let file = storage::open_read(&path).ok()?;
         if CapturedPieceIdentity::of(&file.metadata().ok()?).ok()? != identity {
             return None;
         }
@@ -162,7 +162,7 @@ impl CatalogIndexGc {
     fn origin_is_retained(&self, inner: &IndexLogInner) -> bool {
         // File-descriptor identity, never just a sequence in a sealed name.
         let identity = |path: &std::path::Path| {
-            path.metadata()
+            storage::metadata(&path)
                 .ok()
                 .and_then(|meta| CapturedPieceIdentity::of(&meta).ok())
         };
@@ -229,7 +229,7 @@ pub(super) struct PrefixCursor {
 pub(crate) struct CatalogPrefixRound {
     saved: Option<PrefixCursor>,
     scanned: PrefixCursor,
-    source: File,
+    source: StorageFile,
     #[cfg(test)]
     pub(super) frames_read: usize,
 }
@@ -557,9 +557,7 @@ impl LocalIndexLogStore {
                 .get(&shard_id)
                 .and_then(|sealed| sealed.front())
                 .is_some_and(|first| first.path == cursor.path && first.span == Some(cursor.span))
-            && cursor
-                .path
-                .metadata()
+            && storage::metadata(&cursor.path)
                 .ok()
                 .and_then(|meta| CapturedPieceIdentity::of(&meta).ok())
                 .is_some_and(|identity| cursor.identity == identity)
@@ -572,11 +570,11 @@ impl LocalIndexLogStore {
             return Ok(CatalogPrefixStep::Pending);
         }
         let active = index_log_path(&inner.root, shard_id);
-        let active_bytes = active.metadata().map_or(0, |meta| meta.len());
+        let active_bytes = storage::metadata(&active).map_or(0, |meta| meta.len());
         let bytes_before = inner.verified_sealed_bytes.saturating_add(active_bytes);
         inner.catalog_prefix_cursor = None;
         let removed =
-            fs::remove_file(&cursor.path).and_then(|()| sync_index_gc_parent(&cursor.path));
+            storage::remove(&cursor.path).and_then(|()| sync_index_gc_parent(&cursor.path));
         match removed {
             Ok(true) => {
                 inner
@@ -633,7 +631,7 @@ impl IndexLogInner {
         super::probe::DIR_LISTINGS.fetch_add(1, super::AtomicOrdering::Relaxed);
         let mut sealed = Vec::new();
         let mut bytes = 0_u64;
-        for entry in fs::read_dir(&self.root)? {
+        for entry in storage::list(&self.root)? {
             #[cfg(test)]
             note_work(|work| work.cold_directory_entries += 1);
             let entry = entry?;
@@ -641,7 +639,7 @@ impl IndexLogInner {
             let Some(span) = sealed_index_log_span(&path, shard_id) else {
                 continue;
             };
-            let metadata = fs::symlink_metadata(&path)?;
+            let metadata = storage::symlink_metadata(&path)?;
             if !metadata.is_file() || span.start >= span.end {
                 return Err(IndexLogError::Corruption(
                     "invalid sealed Index file".into(),
