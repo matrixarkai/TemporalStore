@@ -8,6 +8,15 @@ use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(20);
 const KEY: &str = "completion-owner";
 
+fn assert_lifecycle_dump_report(manifest: &BucketDumpManifest) {
+    // The lifecycle report describes a dump in the index log. Only an export
+    // carries a whole-shard image that can be validated for installation.
+    assert!(manifest.index_bytes.is_empty());
+    assert!(manifest.wal_sequence > 0 && manifest.index_log_sequence > 0);
+    assert!(!manifest.bucket_ids.is_empty());
+    assert_eq!(manifest.checksum, bucket_dump_manifest_checksum(manifest).unwrap());
+}
+
 fn engine_at(root: &Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
         16 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
@@ -124,7 +133,10 @@ fn create_only_keeps_claims_and_current_normal_completion_clears_them() {
     assert_eq!(pending(&engine), before, "public create must remain create-only");
     let report = engine.apply_storage_lifecycle(request());
     let manifest = report.dump_manifest.expect("normal path must durably publish");
-    engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    assert_lifecycle_dump_report(&manifest);
+    let (wal, _) = engine.index_log_store.dumped_wal_sequence(1).unwrap()
+        .expect("normal completion must record a durable frontier");
+    assert!(wal > 0 && wal <= manifest.wal_sequence);
     let after = pending(&engine);
     assert!(after.keys.is_empty());
     assert!(!after.nodes.is_empty(), "this patch must not prune owner nodes");
@@ -259,7 +271,7 @@ fn replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pendi
     });
     let report = engine.apply_storage_lifecycle(request());
     let manifest = report.dump_manifest.expect("replacement capture must actually publish");
-    engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    assert_lifecycle_dump_report(&manifest);
     let before = expected.lock().unwrap().take().expect("the pre-capture seam must run");
     assert!(previous.with_read(|state| state.is_none()));
     assert_eq!(pending(&engine), before,
