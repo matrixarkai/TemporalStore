@@ -2751,6 +2751,18 @@ fn record_pressure_phases(
         if options.enable_metrics_reap && !stop.load(Ordering::Relaxed) {
             let started = std::time::Instant::now();
             let reap = self.metrics_reap_step(shard_id, options);
+            // THE REAP PUBLISHES WHAT IT READ, ON EVERY TICK. The backlog gauges a scrape exports
+            // were set only by a round that ran, so on a quiet shard they stood still while the log
+            // grew. Set here from the reap's own counter reads, they move on every tick, as the
+            // round's metrics reap sets its gauges every round.
+            let dirty = self.inner.engine.dirty_bucket_count(shard_id) as u64;
+            {
+                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                stats.storage_manager_loop_wal_bytes = reap.wal_bytes;
+                stats.storage_manager_loop_undumped_wal_records = reap.undumped_wal_records;
+                stats.storage_manager_loop_dirty_buckets = dirty;
+                stats.storage_manager_loop_index_log_bytes = reap.index_log_bytes;
+            }
             timed.push(("reap_metrics", started.elapsed().as_micros() as u64));
             if let Some((_, report)) = ran.last_mut() {
                 report.metrics_reap = Some(reap);
