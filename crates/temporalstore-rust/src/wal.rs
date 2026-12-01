@@ -3333,22 +3333,32 @@ impl LocalWriteAheadLogStore {
         size: u64,
     ) -> Result<Vec<u8>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
-        // `offset` is a log id: a position in the log's whole history, not in whichever file
-        // happens to hold it. That is the only position that means anything once the log is in
-        // pieces, and unlike a file offset it survives reclaim.
-        let Some((path, physical)) = locate_log_id(&inner.root, shard_id, offset)? else {
-            return Ok(Vec::new());
+        let mut tally = WalReadTally::start();
+        // Resolved, clamped and opened under the shard lock, read after it is released: see
+        // `open_log_frames_locked` for why an open descriptor stays correct.
+        let (mut file, physical, size) = {
+            let inner = writer.lock_inner();
+            // `offset` is a log id: a position in the log's whole history, not in whichever file
+            // happens to hold it. That is the only position that means anything once the log is
+            // in pieces, and unlike a file offset it survives reclaim.
+            let Some((path, physical)) = locate_log_id(&inner.root, shard_id, offset)? else {
+                return Ok(Vec::new());
+            };
+            // The records may stop before the file does: under preallocation the active piece
+            // ends in a zeros reservation, which is room, not log content, and must not be served
+            // to a caller reading the stream. Sealed pieces end exactly at their records, so the
+            // clamp is a no-op there.
+            let (_, record_end) = last_wal_sequence_in(&path)?;
+            let size = size.min(record_end.saturating_sub(physical));
+            (open_wal_read(&path, &mut tally)?, physical, size)
         };
-        // The records may stop before the file does: under preallocation the active piece ends
-        // in a zeros reservation, which is room, not log content, and must not be served to a
-        // caller reading the stream. Sealed pieces end exactly at their records, so the clamp
-        // is a no-op there.
-        let (_, record_end) = last_wal_sequence_in(&path)?;
-        let size = size.min(record_end.saturating_sub(physical));
-        let bytes = read_at(&path, physical, size)?;
-        inner.stats.reads += 1;
-        inner.stats.bytes_read += bytes.len() as u64;
+        #[cfg(test)]
+        after_log_frames_opened();
+        file.seek(SeekFrom::Start(physical))?;
+        let mut bytes = vec![0; size as usize];
+        let read = file.read(&mut bytes)?;
+        bytes.truncate(read);
+        writer.count_log_reads(1, bytes.len() as u64);
         Ok(bytes)
     }
 
