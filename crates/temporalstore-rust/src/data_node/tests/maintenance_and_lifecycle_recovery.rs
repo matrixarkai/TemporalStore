@@ -1517,7 +1517,7 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
         "reclaim_wal",
         "expire",
         "reclaim_page",
-        "compact_pages",
+        "reclaim_page_relocate",
         "reclaim_index",
         "reap_metrics",
     ] {
@@ -1531,15 +1531,15 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     }
     assert!(report.pressure.dirty_bucket_count >= 1);
     assert!(report.pressure.undumped_wal_records >= 1);
-    // Nine: seven that ship on, plus evict and cache_budget, which each report a decision every
-    // round whether or not they are enabled.
-    assert_eq!(report.pressure_decisions.len(), 9, "{report:?}");
+    // Ten: seven that ship on, slab collection's relocation, plus evict and cache_budget, which
+    // each report a decision every round whether or not they are enabled.
+    assert_eq!(report.pressure_decisions.len(), 10, "{report:?}");
     for stage in [
         "prepare",
         "reclaim_wal",
         "expire",
         "reclaim_page",
-        "compact_pages",
+        "reclaim_page_relocate",
         "reclaim_index",
         "reap_metrics",
     ] {
@@ -1570,7 +1570,7 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     let compact_blocks = report
         .pressure_decisions
         .iter()
-        .find(|decision| decision.stage == "compact_pages")
+        .find(|decision| decision.stage == "reclaim_page_relocate")
         .unwrap();
     assert!(compact_blocks
         .signals
@@ -1832,7 +1832,8 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
         "reclaim_wal",
         "expire",
         "reclaim_page",
-        "compact_pages",
+        // Slab emptying is slab collection's, and reports its own decision.
+        "reclaim_page_relocate",
         "reclaim_index",
         "reap_metrics",
     ];
@@ -1872,7 +1873,7 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
         report
             .pressure_decisions
             .iter()
-            .any(|decision| decision.stage == "compact_pages" && decision.pressure_active)
+            .any(|decision| decision.stage == "reclaim_page_relocate" && decision.pressure_active)
     }));
     assert!(runtime.dirty_objects().is_empty());
 
@@ -5667,7 +5668,7 @@ fn what_the_stage_order_buys() {
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             compacted_rounds += 1;
         }
@@ -7974,7 +7975,7 @@ fn does_compaction_retrigger_itself() {
         let ran = report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages");
+            .any(|stage| stage == "reclaim_page_relocate");
         let rewritten = report
             .compaction_report
             .as_ref()
@@ -8153,7 +8154,7 @@ fn does_the_periodic_loop_reach_compaction() {
         let ran = report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages");
+            .any(|stage| stage == "reclaim_page_relocate");
         let rewritten = report
             .compaction_report
             .as_ref()
@@ -8629,7 +8630,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             compacted_rounds += 1;
         }
@@ -8746,7 +8747,7 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             compacting_rounds += 1;
         }
@@ -8941,7 +8942,7 @@ fn an_idle_shard_stops_growing_its_index_log() {
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             settle_compactions += 1;
         }
@@ -8956,7 +8957,7 @@ fn an_idle_shard_stops_growing_its_index_log() {
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             idle_rounds_that_compacted.push(round);
         }
@@ -9176,7 +9177,7 @@ fn settle_one_corpus(records: usize) {
         let compacted = report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages");
+            .any(|stage| stage == "reclaim_page_relocate");
         if compacted {
             rounds_that_compacted += 1;
             last_compacting_round = Some(round);
@@ -10432,7 +10433,7 @@ fn drive_long_footprint_run(records: usize, tail_rounds: usize, inject_age: bool
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             rounds_that_compacted += 1;
             last_compacting_round = Some(round);
@@ -11572,7 +11573,7 @@ fn the_periodic_round_drains_the_holed_slab_and_leaves_the_dense_ones() {
         report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages"),
+            .any(|stage| stage == "reclaim_page_relocate"),
         "the maintenance round did not compact, so nothing below is about the selection rule: \
          executed {:?}, skipped {:?}",
         report.executed_stages,
@@ -11945,14 +11946,14 @@ fn run_compaction_rounds_under_role(
         if report
             .executed_stages
             .iter()
-            .any(|stage| stage == "compact_pages")
+            .any(|stage| stage == "reclaim_page_relocate")
         {
             compacted_rounds += 1;
         }
         if report
             .skipped_stages
             .iter()
-            .any(|stage| stage == "compact_pages_not_leading")
+            .any(|stage| stage == "reclaim_page_relocate_not_leading")
         {
             role_skipped_rounds += 1;
         }

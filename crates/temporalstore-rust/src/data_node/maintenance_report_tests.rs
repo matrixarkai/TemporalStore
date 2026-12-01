@@ -589,7 +589,7 @@ fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_d
     for detailed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let runtime = seeded(dir.path());
-        runtime.engine().block_store().roll_slab().unwrap();
+        runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
         for i in 0..16 {
             assert!(
                 runtime
@@ -605,12 +605,16 @@ fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_d
                     .ok
             );
         }
+        // Slab emptying is a step of slab collection, so collection is on; half the seeded keys are
+        // overwritten, which is not below half, so the gate is lifted as the step fixtures lift it.
         let report = runtime.run_storage_manager_once_with_report_details(
             1,
             StorageManagerOptions {
                 enable_block_compaction: true,
+                enable_block_gc: true,
                 stale_block_slab_pressure: 1,
                 reclaimable_physical_bytes_pressure: 1,
+                compaction_space_utility_threshold_basis_points: 10_000,
                 ..options()
             },
             detailed,
@@ -620,7 +624,7 @@ fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_d
             report
                 .executed_stages
                 .iter()
-                .any(|stage| stage == "compact_pages"),
+                .any(|stage| stage == "reclaim_page_relocate"),
             "{report:?}"
         );
         assert_eq!(runtime.stats().compaction_runs, 1);
