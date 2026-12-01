@@ -2178,6 +2178,7 @@ fn rebuild_bucket_block_ownership_from_entries(
     // The blocks are resident again. Clear before any later walk could supplement them twice.
     shard.bucket_index.released_buckets.clear();
     shard.bucket_index.released_block_states.clear();
+    shard.bucket_index.released_bucket_objects.clear();
     file_rebuilt_block_refs(&mut shard.bucket_index, &mut filed_blocks);
     // FILE THE TOMBSTONE ENTRIES BACK, after the live rebuild and before the flag pass below, so the
     // `every_block_deleted` computation sees the finished bucket rather than a half-built one.
@@ -3928,6 +3929,15 @@ fn release_bucket_blocks_inner(
         } else {
             shard.bucket_index.released_block_states.insert(routing_bucket, kept);
         }
+        // THE OBJECTS THIS BUCKET'S BLOCKS BELONG TO, which is all a reload needs to look up: it
+        // rebuilds the bucket from these rows of the model maps instead of walking the shard.
+        let mut objects: Vec<crate::engine::state::ReleasedObject> = dropped
+            .iter()
+            .map(|(kind, key, _, _)| (*kind, Arc::clone(key)))
+            .collect();
+        objects.sort_by(|a, b| (a.0.as_str(), &*a.1).cmp(&(b.0.as_str(), &*b.1)));
+        objects.dedup_by(|a, b| a.0.as_str() == b.0.as_str() && a.1 == b.1);
+        shard.bucket_index.released_bucket_objects.insert(routing_bucket, objects);
         if lookup_established {
             for (model_id, object_key, _, _) in &dropped {
                 shard.bucket_index.remove_object_block_lookup_entry(
@@ -3982,8 +3992,53 @@ pub(super) fn reload_released_bucket(
     if !shard.bucket_index.released_buckets.contains(&routing_bucket) {
         return false;
     }
-    let entries = collect_model_live_block_entries_in_bucket(shard, routing_bucket);
+    // FROM THE BUCKET'S OWN OBJECTS when the release recorded them: their model-map rows, looked
+    // up by key, so the reload costs the bucket and not the shard. A bucket with no list walks.
+    #[cfg(test)]
+    let planted = RELOAD_WALKS_THE_SHARD_FOR_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let planted = false;
+    let entries = match shard.bucket_index.released_bucket_objects.get(&routing_bucket) {
+        Some(objects) if !planted => {
+            let entries = collect_model_live_block_entries_of(shard, routing_bucket, objects);
+            #[cfg(test)]
+            assert_scoped_reload_matches_the_shard(shard, routing_bucket, &entries);
+            entries
+        }
+        _ => collect_model_live_block_entries_in_bucket(shard, routing_bucket),
+    };
     install_released_bucket_entries(shard, shard_id, routing_bucket, entries)
+}
+
+/// TEST ONLY: a reload from the bucket's own objects rebuilds exactly what a walk of the whole
+/// shard would. Runs on every scoped reload a test makes, and leaves the last-walk visit count as
+/// the scoped walk set it.
+#[cfg(test)]
+fn assert_scoped_reload_matches_the_shard(shard: &ShardState, routing_bucket: u32, scoped: &[LiveBlockEntry]) {
+    let scoped_visits = LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get);
+    let project = |entries: &[LiveBlockEntry]| {
+        let mut facts = entries
+            .iter()
+            .map(|entry| (
+                entry.kind.as_str().to_string(),
+                entry.object_key.to_string(),
+                entry.address.block_slab_id(),
+                entry.address.offset(),
+                entry.address.length(),
+                entry.dirty,
+                entry.deleted,
+            ))
+            .collect::<Vec<_>>();
+        facts.sort();
+        facts
+    };
+    let whole = collect_model_live_block_entries_in_bucket(shard, routing_bucket);
+    assert_eq!(
+        project(scoped),
+        project(&whole),
+        "bucket {routing_bucket}: the reload from its own objects differs from a walk of the shard"
+    );
+    LAST_MODEL_WALK_VISITS.with(|last| last.set(scoped_visits));
 }
 
 /// Complete an owned checkpoint before memory-only release markers leave its stored form.
@@ -4030,6 +4085,7 @@ fn install_released_bucket_entries(
     } else {
         shard.bucket_index.released_buckets.remove(&routing_bucket);
         shard.bucket_index.released_block_states.remove(&routing_bucket);
+        shard.bucket_index.released_bucket_objects.remove(&routing_bucket);
         return false;
     }
     // THE IDENTITY TRAVELS WITH THE BLOCK, in the tuple, because the model-map entry it is read
@@ -4069,6 +4125,7 @@ fn install_released_bucket_entries(
         shard.bucket_index.bucket_map.remove(&routing_bucket);
         shard.bucket_index.released_buckets.remove(&routing_bucket);
         shard.bucket_index.released_block_states.remove(&routing_bucket);
+        shard.bucket_index.released_bucket_objects.remove(&routing_bucket);
         if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
             owners.forget_bucket(routing_bucket);
         }
@@ -4101,6 +4158,7 @@ fn install_released_bucket_entries(
     }
     shard.bucket_index.released_buckets.remove(&routing_bucket);
     shard.bucket_index.released_block_states.remove(&routing_bucket);
+    shard.bucket_index.released_bucket_objects.remove(&routing_bucket);
     note_bucket_flags_stale(shard, routing_bucket);
     true
 }
@@ -5004,7 +5062,74 @@ pub(super) fn visit_model_live_blocks(
     accept: impl Fn(&str, &ElementEntry) -> bool,
     emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<true>(shard, tally, accept, emit);
+    visit_model_live_blocks_inner::<true>(shard, tally, None, accept, emit);
+}
+
+/// [`visit_model_live_blocks`] over the named objects only: each arm looks its kind's objects up by
+/// key instead of iterating its whole map. The arm list, the dedup and the `accept` filter are the
+/// same ones, so this emits exactly what the whole walk emits for those objects.
+#[track_caller]
+pub(super) fn visit_model_live_blocks_of(
+    shard: &ShardState,
+    objects: &[crate::engine::state::ReleasedObject],
+    tally: ModelWalkTally,
+    accept: impl Fn(&str, &ElementEntry) -> bool,
+    emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
+) {
+    visit_model_live_blocks_inner::<true>(shard, tally, Some(objects), accept, emit);
+}
+
+/// Either a whole map's rows or the named objects' rows, as one iterator type.
+enum ScopedRows<A, B> {
+    All(A),
+    Named(B),
+}
+
+impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for ScopedRows<A, B> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::All(rows) => rows.next(),
+            Self::Named(rows) => rows.next(),
+        }
+    }
+}
+
+/// The rows one arm visits: all of `all`, or, when the walk is scoped, the rows `get` finds for
+/// the scope's objects of `kind`.
+fn scoped_rows<'m, V: 'm>(
+    only: Option<&'m [crate::engine::state::ReleasedObject]>,
+    kind: ModelKind,
+    all: impl Iterator<Item = (&'m ModelKey, &'m V)> + 'm,
+    get: impl Fn(&str) -> Option<(&'m ModelKey, &'m V)> + 'm,
+) -> impl Iterator<Item = (&'m ModelKey, &'m V)> + 'm {
+    match only {
+        None => ScopedRows::All(all),
+        Some(objects) => ScopedRows::Named(
+            objects
+                .iter()
+                .filter(move |(stored, _)| stored.as_str() == kind.as_str())
+                .filter_map(move |(_, key)| get(key)),
+        ),
+    }
+}
+
+/// [`scoped_rows`] over one keyed table.
+fn table_rows<'m, V: 'm>(
+    only: Option<&'m [crate::engine::state::ReleasedObject]>,
+    table: &'m BTreeMap<ModelKey, V>,
+    kind: ModelKind,
+) -> impl Iterator<Item = (&'m ModelKey, &'m V)> + 'm {
+    scoped_rows(only, kind, table.iter(), move |key| table.get_key_value(key))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many model-map addresses the last walk on this thread offered to `accept`.
+    pub(super) static LAST_MODEL_WALK_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// TEST PLANT: a released bucket reloads by walking the whole shard, as it did before it kept
+    /// the list of its objects.
+    pub(super) static RELOAD_WALKS_THE_SHARD_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Retention needs only the first container page outside the excluded slab.
@@ -5018,6 +5143,7 @@ pub(super) fn visit_model_retention_blocks(
     visit_model_live_blocks_inner::<false>(
         shard,
         ModelWalkTally::WholeShardEntries,
+        None,
         |_, address| address.block_slab_id() != excluded_slab,
         |kind, key, _, address| emit(kind, key, address),
     );
@@ -5027,6 +5153,7 @@ pub(super) fn visit_model_retention_blocks(
 fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
     shard: &ShardState,
     tally: ModelWalkTally,
+    only: Option<&[crate::engine::state::ReleasedObject]>,
     accept: impl Fn(&str, &ElementEntry) -> bool,
     mut emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
@@ -5161,10 +5288,15 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
 
     fn arms<const DEDUP_BLOCKS: bool>(
         shard: &ShardState,
+        only: Option<&[crate::engine::state::ReleasedObject]>,
         accept: impl Fn(&str, &ElementEntry) -> bool,
         mut emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
     ) {
-        for (key, slot) in shard.strings() {
+        // EVERY ARM READS ITS ROWS THROUGH `scoped_rows`: the whole map, or, for a walk scoped to
+        // named objects, those objects' rows looked up by key. The arm bodies are the same either
+        // way, so a scoped walk cannot come to disagree with the whole walk about what a row emits.
+        let strings = shard.strings();
+        for (key, slot) in scoped_rows(only, ModelKind::String, strings.iter(), |key| strings.get_key_value(key)) {
             let address = slot.address();
             if accept(key, &address) {
                 emit(ModelKind::String, KeyRef::Shared(key), None, &address);
@@ -5185,7 +5317,8 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         let hash_names_a_block = index_entry_names_a_block(ModelKind::Hash.as_str());
         let zset_names_a_block = index_entry_names_a_block(ModelKind::Zset.as_str());
         let list_names_a_block = index_entry_names_a_block(ModelKind::List.as_str());
-        for (key, fields) in &shard.bucket_index.hashes {
+        let hashes = &shard.bucket_index.hashes;
+        for (key, fields) in scoped_rows(only, ModelKind::Hash, hashes.into_iter(), |key| hashes.get_key_value(key)) {
             if hash_names_a_block {
                 emit_one_entry_a_block::<DEDUP_BLOCKS>(ModelKind::Hash, key, fields.values(), &accept, &mut emit);
             } else {
@@ -5201,7 +5334,8 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
                 }
             }
         }
-        for (key, members) in &shard.bucket_index.zsets {
+        let zsets = &shard.bucket_index.zsets;
+        for (key, members) in scoped_rows(only, ModelKind::Zset, zsets.into_iter(), |key| zsets.get_key_value(key)) {
             if zset_names_a_block {
                 // THIS IS THE BRANCH THAT RUNS, and the note here used to say the opposite.
                 //
@@ -5252,7 +5386,8 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
                 }
             }
         }
-        for (key, elements) in &shard.bucket_index.lists {
+        let lists = &shard.bucket_index.lists;
+        for (key, elements) in scoped_rows(only, ModelKind::List, lists.into_iter(), |key| lists.get_key_value(key)) {
             if list_names_a_block {
                 // AND THE GATED ARM DROPS A `format!` PER ELEMENT. The ungated arm below renders
                 // a biased sequence word to sixteen hex digits, once per element on every walk,
@@ -5297,7 +5432,8 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         // behaviour: this walk is deliberately careful not to build a `String` for a block the
         // caller will discard, so the gated arm's bookkeeping is created only when it is used.
         let set_names_a_block = index_entry_names_a_block(ModelKind::Set.as_str());
-        for (key, members) in &shard.bucket_index.sets {
+        let sets = &shard.bucket_index.sets;
+        for (key, members) in scoped_rows(only, ModelKind::Set, sets.into_iter(), |key| sets.get_key_value(key)) {
             if set_names_a_block {
                 // The dedup, and the note explaining why it is correctness and not bookkeeping,
                 // both live on `emit_one_entry_a_block` now -- shared with the zset and list arms.
@@ -5312,32 +5448,33 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
                 }
             }
         }
-        visit_timestamped_series(shard.features(), ModelKind::Feature, &accept, &mut emit);
-        for (key, record) in shard.control_state_blocks() {
+        visit_timestamped_series(table_rows(only,shard.features(), ModelKind::Feature), ModelKind::Feature, &accept, &mut emit);
+        for (key, record) in table_rows(only, shard.control_state_blocks(), ModelKind::ControlState) {
             let address = record.address();
             if accept(key, &address) {
                 emit(ModelKind::ControlState, KeyRef::Shared(key), None, &address);
             }
         }
-        for (key, address) in shard.context_nodes() {
+        let nodes = shard.context_nodes();
+        for (key, address) in scoped_rows(only, ModelKind::ContextNode, nodes.iter(), |key| nodes.get_key_value(key)) {
             if accept(key, address) {
                 emit(ModelKind::ContextNode, KeyRef::Shared(key), None, address);
             }
         }
         visit_timestamped_series(
-            shard.context_events(),
+            table_rows(only,shard.context_events(), ModelKind::ContextEvent),
             ModelKind::ContextEvent,
             &accept,
             &mut emit,
         );
         visit_timestamped_series(
-            shard.context_indexes(),
+            table_rows(only,shard.context_indexes(), ModelKind::ContextIndex),
             ModelKind::ContextIndex,
             &accept,
             &mut emit,
         );
         visit_timestamped_series(
-            shard.context_audits(),
+            table_rows(only,shard.context_audits(), ModelKind::ContextAudit),
             ModelKind::ContextAudit,
             &accept,
             &mut emit,
@@ -5360,7 +5497,22 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         // composed key to be interned, which is a footprint decision rather than a refactor and is
         // deliberately not taken here.
         let mut composed = String::new();
-        for (collection_key, series) in shard.context_entities() {
+        // A SCOPED WALK NAMES AN ENTITY BY ITS COMPOSED KEY, so the collection is the part before
+        // the last `:`. Each named collection is visited once; `accept` still filters its entities
+        // to the bucket, exactly as the whole walk does.
+        let entities = shard.context_entities();
+        let named_collections: Option<BTreeSet<&str>> = only.map(|objects| {
+            objects
+                .iter()
+                .filter(|(stored, _)| stored.as_str() == ModelKind::ContextEntity.as_str())
+                .filter_map(|(_, key)| key.rsplit_once(':').map(|(collection, _)| collection))
+                .collect()
+        });
+        let entity_rows = match &named_collections {
+            None => ScopedRows::All(entities.iter()),
+            Some(named) => ScopedRows::Named(named.iter().filter_map(|collection| entities.get_key_value(*collection))),
+        };
+        for (collection_key, series) in entity_rows {
             for (entity_hash, address) in series.points() {
                 // COMPOSED BEFORE ACCEPT, and only on this arm. The block is filed under this
                 // composed key, so it is the string a bucket filter has to hash; see the note on
@@ -5379,19 +5531,19 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
             }
         }
         visit_timestamped_series(
-            shard.context_children(),
+            table_rows(only,shard.context_children(), ModelKind::ContextChild),
             ModelKind::ContextChild,
             &accept,
             &mut emit,
         );
         visit_timestamped_series(
-            shard.context_summaries(),
+            table_rows(only,shard.context_summaries(), ModelKind::ContextSummary),
             ModelKind::ContextSummary,
             &accept,
             &mut emit,
         );
         visit_timestamped_series(
-            shard.context_compressions(),
+            table_rows(only,shard.context_compressions(), ModelKind::ContextCompression),
             ModelKind::ContextCompression,
             &accept,
             &mut emit,
@@ -5410,6 +5562,7 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
     let mut emitted = 0usize;
     arms::<DEDUP_BLOCKS>(
         shard,
+        only,
         counting_accept,
         |kind, object_key, element_name, address| {
             emitted += 1;
@@ -5417,6 +5570,8 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         },
     );
     MODEL_MAP_ADDRESSES_VISITED.fetch_add(visited.get(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    LAST_MODEL_WALK_VISITS.with(|last| last.set(visited.get()));
     #[cfg(test)]
     if matches!(&tally, ModelWalkTally::WholeShardEntries) {
         super::recovery_sweep_compact::compaction_view_rebuild_tests::note_enumeration(
@@ -5455,15 +5610,15 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
 /// This leaves exactly ONE arm that cannot lend, and it cannot for a reason no signature can fix:
 /// `context_entities` COMPOSES its key from the collection key and the entity hash, so the key it
 /// emits exists nowhere to be borrowed from.
-fn visit_timestamped_series<S>(
-    map: &BTreeMap<ModelKey, S>,
+fn visit_timestamped_series<'m, S>(
+    rows: impl Iterator<Item = (&'m ModelKey, &'m S)>,
     kind: ModelKind,
     accept: &impl Fn(&str, &ElementEntry) -> bool,
     emit: &mut impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) where
-    S: super::timestamped_series::TimestampedSeries,
+    S: super::timestamped_series::TimestampedSeries + 'm,
 {
-    for (handle, series) in map {
+    for (handle, series) in rows {
         let key: &str = handle;
         if !series.addresses().any(|address| accept(key, address)) {
             continue;
@@ -5531,6 +5686,39 @@ pub(super) fn collect_model_live_block_entries_in_bucket(
         |kind, object_key, element_name, address| {
             let mut entry = live_block_entry_filed(
                 // Lent, not rebuilt -- see `collect_model_live_block_entries`.
+                object_key.to_handle(),
+                kind.as_str(),
+                element_name.map(str::to_string),
+                address.clone(),
+                routing_bucket,
+            );
+            restore_retained_inline_page_state(shard, &mut entry);
+            entries.push(entry);
+        },
+    );
+    entries
+}
+
+/// The live model-map blocks routing to ONE released bucket, from the rows of the objects the
+/// release recorded for it. Same filter and same entries as
+/// [`collect_model_live_block_entries_in_bucket`], at the cost of those objects.
+pub(super) fn collect_model_live_block_entries_of(
+    shard: &ShardState,
+    routing_bucket: u32,
+    objects: &[crate::engine::state::ReleasedObject],
+) -> Vec<LiveBlockEntry> {
+    let mut entries = Vec::new();
+    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
+    visit_model_live_blocks_of(
+        shard,
+        objects,
+        ModelWalkTally::BucketScopedEntries,
+        |object_key, _| {
+            block_routing_bucket(object_key, start_routing_bucket, end_routing_bucket)
+                == routing_bucket
+        },
+        |kind, object_key, element_name, address| {
+            let mut entry = live_block_entry_filed(
                 object_key.to_handle(),
                 kind.as_str(),
                 element_name.map(str::to_string),

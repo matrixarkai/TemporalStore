@@ -11,6 +11,85 @@ fn load(engine: &TemporalEngine) {
     }).status.ok);
 }
 
+// ---- A RELEASED BUCKET RELOADS FROM ITS OWN OBJECTS ----------------------------------------------
+//
+// The release records which objects the bucket's blocks belonged to, and the reload looks only
+// those rows up. The probe bucket holds the same five objects (a string, a hash, a set, a sorted
+// set and a list) at both store sizes; everything else written routes elsewhere. So the reload's
+// visits must be equal at both sizes. Every scoped reload in a test is also checked against a walk
+// of the whole shard (`assert_scoped_reload_matches_the_shard`). The plant
+// (`RELOAD_WALKS_THE_SHARD_FOR_TEST`) reloads by walking the shard, and its visits must then grow
+// with the store.
+
+fn reload_visits_at(store: usize, plant: bool) -> u64 {
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(1 << 24,
+        root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+    assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, start_routing_bucket: 0, end_routing_bucket: 1023,
+        load_version: 1, local_node_id: Some(1), shard_uri: "local://reload-scope/1".into(),
+        readonly: false, table_name: "reload-scope".into(),
+    }).status.ok);
+    assert!(engine.set_config(crate::SetConfigRequest {
+        shard_id: 1,
+        config: crate::Config { version: 2, async_storage: true, ..Default::default() },
+    }).ok);
+    let run = |command: Command| {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+    };
+    let probe = engine.routing_bucket_for_key(1, "probe-string");
+    let in_probe = |stem: &str| (0..).map(|i| format!("{stem}-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) == probe).unwrap();
+    let (hash, set, zset, list) = (in_probe("probe-hash"), in_probe("probe-set"), in_probe("probe-zset"), in_probe("probe-list"));
+    run(Command::StringSet { key: "probe-string".into(), value: vec![1; 64] });
+    run(Command::HashSet { key: hash.clone(), field: "field".into(), value: vec![2; 64] });
+    run(Command::SetAdd { key: set.clone(), member: vec![3; 16] });
+    run(Command::ZSetAdd { key: zset.clone(), member: vec![4; 16], score: 1.5 });
+    run(Command::ListPush { key: list.clone(), member: vec![5; 16], left: false });
+    let mut written = 0;
+    for index in 0.. {
+        if written == store { break; }
+        let key = format!("filler-{index}");
+        if engine.routing_bucket_for_key(1, &key) == probe { continue; }
+        run(Command::StringSet { key, value: vec![6; 32] });
+        written += 1;
+    }
+    let visits = engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let released = release_bucket_blocks_preserving_inline_pages(shard, &[probe]);
+        assert_eq!(released.released_buckets, vec![probe], "{released:?}");
+        assert_eq!(shard.bucket_index.released_bucket_objects.get(&probe).map(Vec::len), Some(5),
+            "the release did not record the probe bucket's five objects");
+        super::RELOAD_WALKS_THE_SHARD_FOR_TEST.with(|cell| cell.set(plant));
+        assert!(reload_released_bucket(shard, 1, probe));
+        super::RELOAD_WALKS_THE_SHARD_FOR_TEST.with(|cell| cell.set(false));
+        assert!(!shard.bucket_index.released_bucket_objects.contains_key(&probe), "a reload left its object list behind");
+        super::LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get)
+    });
+    assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+        command: Command::HashGet { key: hash, field: "field".into() } }).response,
+        CommandResponse::Bytes { value: Some(vec![2; 64]) });
+    assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+        command: Command::StringGet { key: "probe-string".into() } }).response,
+        CommandResponse::Bytes { value: Some(vec![1; 64]) });
+    visits
+}
+
+#[test]
+fn a_released_bucket_reloads_from_its_own_objects_at_a_cost_the_store_does_not_move() {
+    let small = reload_visits_at(1_000, false);
+    let large = reload_visits_at(10_000, false);
+    assert!(small > 0, "the reload visited nothing, so it measured nothing");
+    assert_eq!(small, large, "the reload visited {small} addresses at 1,000 keys and {large} at 10,000");
+    let planted_small = reload_visits_at(1_000, true);
+    let planted_large = reload_visits_at(10_000, true);
+    assert!(
+        planted_large > planted_small * 5,
+        "PLANT: the whole-shard reload visited {planted_small} then {planted_large}, so this test cannot see a store walk"
+    );
+}
+
 fn open(root: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(1 << 20,
         root.join("cache"), root.join("blocks"), root.join("indexes"));
