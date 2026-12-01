@@ -3366,11 +3366,14 @@ impl TemporalEngine {
     pub fn loaded_shard_stats(&self) -> Vec<ShardStats> {
         let shard_ids = self.loaded_shard_ids();
         if shard_ids.is_empty() { return Vec::new(); }
-        // Share the whole BlockStoreStats Copy, including read/manifest counters.
+        // Capture global counters and slab totals once for the whole heartbeat.
         let block_store = self.block_store.stats();
+        let slabs = self.block_store.slab_summary();
         shard_ids
             .into_iter()
-            .filter_map(|shard_id| self.shard_stats_with_block_store(shard_id, Some(block_store)))
+            .filter_map(|shard_id| {
+                self.shard_stats_with_block_store(shard_id, Some((block_store, slabs.clone())))
+            })
             .collect()
     }
 
@@ -11719,6 +11722,7 @@ fn loaded_shard_stats_samples_append_accounting_once_for_the_actual_batch() {
     assert_eq!(rows.len(), 8);
     assert_eq!(after - before, 8, "one visit per known owner, not eight visits per shard");
     assert!(rows.iter().all(|row| row.block_store_compat.writes == 8));
+    assert!(rows.iter().all(|row| row.block_store_slabs == rows[0].block_store_slabs));
     let before_one = engine.block_store.accounting_entry_visits_for_test();
     assert!(engine.get_stats(1).status.ok);
     assert_eq!(engine.block_store.accounting_entry_visits_for_test() - before_one, 8);

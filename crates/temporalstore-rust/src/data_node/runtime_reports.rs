@@ -492,6 +492,14 @@ impl DataNodeRuntime {
     }
 
     pub fn shard_serving_states(&self) -> Vec<ServerShardServingState> {
+        self.shard_serving_states_from_stats(&self.inner.engine.loaded_shard_stats())
+    }
+
+    /// Derive serving states from the same shard sample used for heartbeat load reports.
+    pub fn shard_serving_states_from_stats(
+        &self,
+        stats: &[crate::control::ShardStats],
+    ) -> Vec<ServerShardServingState> {
         let queue = self
             .inner
             .queue
@@ -507,10 +515,8 @@ impl DataNodeRuntime {
             .expect("runtime lifecycle lock poisoned")
             .clone();
 
-        self.inner
-            .engine
-            .loaded_shard_stats()
-            .into_iter()
+        stats
+            .iter()
             .map(|stats| {
                 let lifecycle_state = lifecycle_by_shard
                     .get(&stats.shard_id)
@@ -541,8 +547,8 @@ impl DataNodeRuntime {
                     loaded: stats.loaded,
                     readonly: stats.readonly,
                     load_version: stats.load_version,
-                    table_name: stats.shard_stat_info.table_name,
-                    shard_uri: stats.shard_stat_info.shard_uri,
+                    table_name: stats.shard_stat_info.table_name.clone(),
+                    shard_uri: stats.shard_stat_info.shard_uri.clone(),
                     start_routing_bucket: stats.shard_stat_info.start_routing_bucket,
                     end_routing_bucket: stats.shard_stat_info.end_routing_bucket,
                     total_records: stats.total_records,
