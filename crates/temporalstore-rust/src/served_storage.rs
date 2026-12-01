@@ -18,9 +18,14 @@
 //!   directory, sealing a file under a new name, installing a rewrite, linking, truncating and
 //!   removing are each one swap: the record names either the new state or the old one;
 //! - the swap is also the fence: an owner whose record was replaced by another owner fails its
-//!   next naming step instead of overwriting the newer record;
+//!   next naming step instead of overwriting the newer record. A new owner's FIRST act is such a
+//!   swap (it raises the record's owner epoch), before it reads or deletes anything;
+//! - an append must land where this owner expects the file to end; one that lands elsewhere means
+//!   another writer reached the object, and the root is fenced: every later append and naming
+//!   step on it fails until it is served again;
 //! - a truncation copies what is kept to a new object and names that in the swap; a handle on the
 //!   old object follows it;
+//! - each file's creation and modification times are kept in the record;
 //! - an object is deleted when the last name holding it goes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -28,6 +33,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +49,58 @@ use temporalstore_snapshot::object_store::{ObjectStore, ObjectStoreError};
 /// owner may still be appending to. See [`ServedRoot::load`].
 pub(crate) type TakeOver = fn(&str) -> bool;
 
+/// Test-only switches. Each disables the one behaviour a test guards, so that test can be shown
+/// to go red. All are off unless a test arms one with [`plants::Armed`]; none exists outside tests.
+#[cfg(test)]
+pub(crate) mod plants {
+    use std::cell::{Cell, RefCell};
+    use std::thread::LocalKey;
+
+    thread_local! {
+        /// Load forgets every recorded time: each reads back as 0, the unix epoch.
+        pub(crate) static PLANT_LOAD_FORGETS_TIMES: Cell<bool> = const { Cell::new(false) };
+        /// An append that lands away from the end this owner expects is accepted, and fences nothing.
+        pub(crate) static PLANT_NO_APPEND_OFFSET_CHECK: Cell<bool> = const { Cell::new(false) };
+        /// Load sweeps unnamed objects before the swap that fences earlier owners.
+        pub(crate) static PLANT_SWEEP_BEFORE_FENCE: Cell<bool> = const { Cell::new(false) };
+        /// Creating a directory changes memory before its swap, and keeps the change if the swap fails.
+        pub(crate) static PLANT_MUTATE_BEFORE_SWAP: Cell<bool> = const { Cell::new(false) };
+        /// Not a plant: a step a test runs inside load, between the fencing swap and the sweep
+        /// (whichever comes first), so another owner can act in that window.
+        pub(crate) static BETWEEN_FENCE_AND_SWEEP: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(crate) type Plant = &'static LocalKey<Cell<bool>>;
+
+    pub(crate) fn armed(plant: Plant) -> bool {
+        plant.with(Cell::get)
+    }
+
+    /// Arms a plant on this thread until dropped.
+    #[must_use]
+    pub(crate) struct Armed(Plant);
+
+    impl Armed {
+        pub(crate) fn new(plant: Plant) -> Self {
+            plant.with(|on| on.set(true));
+            Self(plant)
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            self.0.with(|on| on.set(false));
+        }
+    }
+
+    pub(crate) fn between_fence_and_sweep() {
+        let step = BETWEEN_FENCE_AND_SWEEP.with(|slot| slot.borrow_mut().take());
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
 fn served_roots() -> &'static RwLock<Vec<(PathBuf, Arc<ServedRoot>)>> {
     static ROOTS: OnceLock<RwLock<Vec<(PathBuf, Arc<ServedRoot>)>>> = OnceLock::new();
     ROOTS.get_or_init(|| RwLock::new(Vec::new()))
@@ -50,9 +108,9 @@ fn served_roots() -> &'static RwLock<Vec<(PathBuf, Arc<ServedRoot>)>> {
 
 /// Serve every path under `root` from `store`, under `prefix` (empty, or ending in `/`).
 ///
-/// Loads the root's directory record, measures every file, takes over the files `take_over`
-/// names, and removes objects no record names (a file created by an owner that stopped before
-/// naming it).
+/// Loads the root's directory record and fences every earlier owner by swapping it, then
+/// measures every file, removes objects no record names (a file created by an owner that stopped
+/// before naming it), and takes over the files `take_over` names.
 pub fn serve_root_from_object_store(
     root: &Path,
     store: Arc<dyn ObjectStore>,
@@ -286,6 +344,9 @@ impl Seek for StorageFile {
 pub(crate) struct StorageMetadata {
     len: u64,
     is_dir: bool,
+    /// As the local filesystem reports it: a symlink, fifo or socket is neither a file nor a
+    /// directory. Every object is a file.
+    is_file: bool,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     identity: (u64, u64),
@@ -303,6 +364,7 @@ impl StorageMetadata {
         Self {
             len: metadata.len(),
             is_dir: metadata.is_dir(),
+            is_file: metadata.is_file(),
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             identity,
@@ -310,7 +372,7 @@ impl StorageMetadata {
     }
 
     fn directory() -> Self {
-        Self { len: 0, is_dir: true, modified: None, created: None, identity: (0, 0) }
+        Self { len: 0, is_dir: true, is_file: false, modified: None, created: None, identity: (0, 0) }
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -318,7 +380,7 @@ impl StorageMetadata {
     }
 
     pub(crate) fn is_file(&self) -> bool {
-        !self.is_dir
+        self.is_file
     }
 
     pub(crate) fn is_dir(&self) -> bool {
@@ -329,7 +391,7 @@ impl StorageMetadata {
         self.modified.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no modification time"))
     }
 
-    /// When the file was created, where the store records it (an object store does not).
+    /// When the file was created, where the store records it.
     pub(crate) fn created(&self) -> io::Result<SystemTime> {
         self.created.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no creation time"))
     }
@@ -343,13 +405,15 @@ impl StorageMetadata {
 /// One entry of a directory listing.
 pub(crate) struct StorageEntry {
     path: PathBuf,
-    is_dir: bool,
+    file_type: StorageFileType,
 }
 
-/// Whether an entry is a directory, as `std::fs::FileType` answers it.
+/// Whether an entry is a directory or a file, as `std::fs::FileType` answers it (on local disk,
+/// a symlink, fifo or socket is neither).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StorageFileType {
     is_dir: bool,
+    is_file: bool,
 }
 
 impl StorageFileType {
@@ -358,7 +422,7 @@ impl StorageFileType {
     }
 
     pub(crate) fn is_file(&self) -> bool {
-        !self.is_dir
+        self.is_file
     }
 }
 
@@ -372,7 +436,7 @@ impl StorageEntry {
     }
 
     pub(crate) fn file_type(&self) -> io::Result<StorageFileType> {
-        Ok(StorageFileType { is_dir: self.is_dir })
+        Ok(self.file_type)
     }
 
     pub(crate) fn metadata(&self) -> io::Result<StorageMetadata> {
@@ -505,13 +569,15 @@ pub(crate) fn list(dir: impl AsRef<Path>) -> io::Result<std::vec::IntoIter<io::R
         Some((served, name)) => served
             .children(&name)?
             .into_iter()
-            .map(|(child, is_dir)| Ok(StorageEntry { path: dir.join(child), is_dir }))
+            .map(|(child, is_dir)| {
+                Ok(StorageEntry { path: dir.join(child), file_type: StorageFileType { is_dir, is_file: !is_dir } })
+            })
             .collect(),
         None => fs::read_dir(dir)?
             .map(|entry| {
                 let entry = entry?;
-                let is_dir = entry.file_type()?.is_dir();
-                Ok(StorageEntry { path: entry.path(), is_dir })
+                let real = entry.file_type()?;
+                Ok(StorageEntry { path: entry.path(), file_type: StorageFileType { is_dir: real.is_dir(), is_file: real.is_file() } })
             })
             .collect(),
     };
@@ -567,6 +633,10 @@ pub(crate) fn sync_dir(path: impl AsRef<Path>) -> io::Result<()> {
 /// How much a reader fetches per request; callers read files through small buffers.
 const OBJECT_READ_AHEAD: u64 = 1 << 20;
 
+/// Each owner numbers its objects from its epoch shifted up by this much, so an owner fenced
+/// while it was creating an object can never write a key the next owner will use.
+const OBJECT_EPOCH_SHIFT: u32 = 40;
+
 #[derive(Clone, PartialEq, Message)]
 struct ServedDirectoryRecord {
     #[prost(uint64, tag = "1")]
@@ -576,6 +646,10 @@ struct ServedDirectoryRecord {
     /// Every directory under the root, by its path relative to the root.
     #[prost(string, repeated, tag = "3")]
     dirs: Vec<String>,
+    /// Raised by every owner when it starts serving the root, in the swap that fences the owners
+    /// before it.
+    #[prost(uint64, tag = "4")]
+    owner_epoch: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -588,22 +662,49 @@ struct ServedFileRecord {
     /// loading reads from here to the end to learn its length.
     #[prost(uint64, tag = "3")]
     len_hint: u64,
+    /// When the file's object was created, in unix microseconds (0: not recorded).
+    #[prost(uint64, tag = "4")]
+    created_unix_micros: u64,
+    /// When the file was last appended to or truncated, as of the last swap.
+    #[prost(uint64, tag = "5")]
+    modified_unix_micros: u64,
+}
+
+fn now_micros() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_micros() as u64)
+}
+
+fn time_of(micros: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_micros(micros)
 }
 
 #[derive(Clone, Copy, Default)]
 struct ObjectState {
     len: u64,
-    /// Bumped on every append and truncation; stands in for a modification time.
-    writes: u64,
+    /// Unix microseconds. A truncation's copy keeps the original's.
+    created: u64,
+    /// Unix microseconds. Moves on every append and truncation; written at the next swap.
+    modified: u64,
 }
 
-#[derive(Default)]
+impl ObjectState {
+    fn touch(&mut self) {
+        // Strictly later than before, so two writes in one microsecond still differ.
+        self.modified = now_micros().max(self.modified + 1);
+    }
+}
+
+/// What a root holds. Every naming step builds the next one on a copy and keeps it only once the
+/// swap that writes it succeeded.
+#[derive(Clone, Default)]
 struct Directory {
     /// The record's bytes as last written (or loaded): the swap's expected value.
     written: Option<Vec<u8>>,
+    owner_epoch: u64,
     next_object: u64,
     files: BTreeMap<String, u64>,
     dirs: BTreeSet<String>,
+    /// Every object a name holds; an object leaves when the last name holding it goes.
     objects: HashMap<u64, ObjectState>,
     /// A truncation moves a file to a new object; a handle on the old one follows it.
     moved: HashMap<u64, u64>,
@@ -625,19 +726,40 @@ impl Directory {
         self.files.values().any(|held| *held == object)
     }
 
+    /// Whether an append into `object` still lands in a named file: not moved by a truncation,
+    /// not removed.
+    fn live(&self, object: u64) -> bool {
+        self.current(object) == object && self.objects.contains_key(&object)
+    }
+
+    /// Drop `object` from the held set when no name holds it any more; true when it went.
+    fn release(&mut self, object: u64) -> bool {
+        if self.named(object) {
+            return false;
+        }
+        self.objects.remove(&object);
+        true
+    }
+
     fn record(&self) -> Vec<u8> {
         ServedDirectoryRecord {
             next_object: self.next_object,
             files: self
                 .files
                 .iter()
-                .map(|(name, object)| ServedFileRecord {
-                    name: name.clone(),
-                    object: *object,
-                    len_hint: self.objects.get(object).map_or(0, |state| state.len),
+                .map(|(name, object)| {
+                    let state = self.objects.get(object).copied().unwrap_or_default();
+                    ServedFileRecord {
+                        name: name.clone(),
+                        object: *object,
+                        len_hint: state.len,
+                        created_unix_micros: state.created,
+                        modified_unix_micros: state.modified,
+                    }
                 })
                 .collect(),
             dirs: self.dirs.iter().cloned().collect(),
+            owner_epoch: self.owner_epoch,
         }
         .encode_to_vec()
     }
@@ -647,6 +769,19 @@ struct ServedRoot {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     directory: Mutex<Directory>,
+    /// Set once another writer is known to have reached this root (a refused swap, or an append
+    /// that landed somewhere this owner did not expect). Every later append and naming step fails.
+    fenced: AtomicBool,
+    /// One append at a time per object, so the end this owner expects is the end it last saw.
+    appending: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+}
+
+fn fenced_error() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "another owner has taken this served root over; serve it again to use it")
+}
+
+fn moved_error() -> io::Error {
+    io::Error::other("the file was truncated or removed while an append to it was in flight")
 }
 
 fn store_error(error: ObjectStoreError) -> io::Error {
@@ -691,11 +826,49 @@ impl ServedRoot {
         T: Send + 'static,
         F: std::future::Future<Output = Result<T, ObjectStoreError>> + Send + 'static,
     {
-        crate::durable_log::wait(request(Arc::clone(&self.store))).map_err(store_error)
+        self.call_raw(request).map_err(store_error)
+    }
+
+    fn call_raw<T, F>(&self, request: impl FnOnce(Arc<dyn ObjectStore>) -> F) -> Result<T, ObjectStoreError>
+    where
+        T: Send + 'static,
+        F: std::future::Future<Output = Result<T, ObjectStoreError>> + Send + 'static,
+    {
+        crate::durable_log::wait(request(Arc::clone(&self.store)))
+    }
+
+    fn check_fence(&self) -> io::Result<()> {
+        if self.fenced.load(Ordering::SeqCst) {
+            Err(fenced_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn fence(&self) {
+        self.fenced.store(true, Ordering::SeqCst);
+    }
+
+    /// The object number in an object key, or `None` for any other key.
+    fn object_of_key(&self, key: &str) -> Option<u64> {
+        let digits = key.strip_prefix(&self.prefix)?.strip_prefix("object-")?;
+        if digits.len() == 20 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            digits.parse().ok()
+        } else {
+            None
+        }
     }
 
     fn load(store: Arc<dyn ObjectStore>, prefix: &str, take_over: Option<TakeOver>) -> io::Result<Self> {
-        let served = Self { store, prefix: prefix.to_string(), directory: Mutex::new(Directory::default()) };
+        let served = Self {
+            store,
+            prefix: prefix.to_string(),
+            directory: Mutex::new(Directory::default()),
+            fenced: AtomicBool::new(false),
+            appending: Mutex::new(HashMap::new()),
+        };
+        // Only `<prefix>directory` and `<prefix>object-<number>` are ever read or deleted. Keys
+        // written under other names before this layout are not read.
         let key = served.directory_key();
         let loaded = {
             let key = key.clone();
@@ -705,46 +878,74 @@ impl ServedRoot {
                 Err(error) => return Err(error),
             }
         };
+        let loaded_at = now_micros();
+        let or_loaded = |micros: u64| if micros == 0 { loaded_at } else { micros };
         let mut directory = Directory::default();
         if let Some(bytes) = loaded {
             let record = ServedDirectoryRecord::decode(bytes.as_slice())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {error}")))?;
+            directory.owner_epoch = record.owner_epoch;
             directory.next_object = record.next_object;
             directory.dirs = record.dirs.into_iter().collect();
             for file in record.files {
-                if !directory.objects.contains_key(&file.object) {
-                    let object_key = served.object_key(file.object);
-                    let hint = file.len_hint;
-                    let tail = served.call(move |store| async move { store.get_range_from(&object_key, hint).await })?;
-                    let len = match tail {
-                        Some(tail) => hint + tail.len() as u64,
-                        None => {
-                            let object_key = served.object_key(file.object);
-                            served.call(move |store| async move { store.get(&object_key).await })?.len() as u64
-                        }
-                    };
-                    directory.objects.insert(file.object, ObjectState { len, writes: 0 });
-                }
+                // A time not recorded becomes the load time: any grace measured from it restarts.
+                directory.objects.entry(file.object).or_insert(ObjectState {
+                    len: file.len_hint,
+                    created: or_loaded(file.created_unix_micros),
+                    modified: or_loaded(file.modified_unix_micros),
+                });
                 directory.files.insert(file.name, file.object);
             }
             directory.written = Some(bytes);
         }
-        // An object no record names was created by an owner that stopped before naming it.
-        let listed = {
-            let prefix = format!("{}object-", served.prefix);
-            served.call(move |store| async move { store.list(&prefix).await })?
-        };
-        for key in listed {
-            let named = directory.objects.keys().any(|object| served.object_key(*object) == key);
-            if !named {
-                served.call(move |store| async move { store.delete(&key).await }).or_else(ignore_missing)?;
+        #[cfg(test)]
+        if plants::armed(&plants::PLANT_LOAD_FORGETS_TIMES) {
+            for state in directory.objects.values_mut() {
+                state.created = 0;
+                state.modified = 0;
             }
         }
-        // Take over every file still being appended to. Appends are not conditional, so a
-        // previous owner that has not yet noticed it was replaced could still append to the
-        // object it holds. Each such file moves to a fresh object in the same swap that makes the
-        // previous owner's next naming step fail; whatever that owner appends afterwards lands in
-        // an object no record names, and the next load removes it.
+        #[cfg(test)]
+        let sweep_first = plants::armed(&plants::PLANT_SWEEP_BEFORE_FENCE);
+        #[cfg(not(test))]
+        let sweep_first = false;
+        if sweep_first {
+            served.sweep_unnamed(&directory)?;
+            #[cfg(test)]
+            plants::between_fence_and_sweep();
+        }
+        // THE FENCE, BEFORE ANYTHING IS READ OR DELETED. Raising the epoch replaces the record,
+        // so every earlier owner's next naming step fails from here on; one that created an
+        // object and has not named it yet can no longer name it, so sweeping it below is safe.
+        // A new root's first record is written here too.
+        directory.owner_epoch += 1;
+        directory.next_object = directory.next_object.max(directory.owner_epoch << OBJECT_EPOCH_SHIFT);
+        served.publish(&mut directory)?;
+        #[cfg(test)]
+        if !sweep_first {
+            plants::between_fence_and_sweep();
+        }
+        // Measure every file now that no earlier owner can name anything new.
+        let hints: Vec<(u64, u64)> = directory.objects.iter().map(|(object, state)| (*object, state.len)).collect();
+        for (object, hint) in hints {
+            let object_key = served.object_key(object);
+            let tail = served.call(move |store| async move { store.get_range_from(&object_key, hint).await })?;
+            let len = match tail {
+                Some(tail) => hint + tail.len() as u64,
+                None => {
+                    let object_key = served.object_key(object);
+                    served.call(move |store| async move { store.get(&object_key).await })?.len() as u64
+                }
+            };
+            directory.objects.get_mut(&object).expect("listed above").len = len;
+        }
+        if !sweep_first {
+            served.sweep_unnamed(&directory)?;
+        }
+        // Take over every file still being appended to. A previous owner that has not yet
+        // noticed it was replaced could still append to the object it holds; each such file moves
+        // to a fresh object, so whatever that owner appends afterwards lands in an object no
+        // record names (or fails its offset check), and the next load removes it.
         if let Some(take_over) = take_over {
             let active: Vec<(String, u64)> = directory
                 .files
@@ -752,25 +953,28 @@ impl ServedRoot {
                 .filter(|(name, _)| take_over(name))
                 .map(|(name, object)| (name.clone(), *object))
                 .collect();
+            let mut next = directory.clone();
             let mut retired = Vec::new();
             for (name, object) in active {
-                let len = directory.objects.get(&object).map_or(0, |state| state.len);
+                let state = next.objects.get(&object).copied().unwrap_or_default();
+                let len = state.len;
                 let kept = if len == 0 {
                     Bytes::new()
                 } else {
                     let key = served.object_key(object);
                     served.call(move |store| async move { store.get_range(&key, 0, len).await })?
                 };
-                let moved = served.new_object(&mut directory, kept)?;
-                directory.files.insert(name, moved);
+                let moved = served.new_object(&mut next, kept, Some(state.created))?;
+                next.objects.get_mut(&moved).expect("just made").modified = state.modified;
+                next.files.insert(name, moved);
                 retired.push(object);
             }
             if !retired.is_empty() {
-                served.publish(&mut directory)?;
+                retired.retain(|object| next.release(*object));
+                served.publish(&mut next)?;
+                directory = next;
                 for object in retired {
-                    if !directory.named(object) {
-                        served.delete_object(object)?;
-                    }
+                    served.delete_object(object)?;
                 }
             }
         }
@@ -778,26 +982,66 @@ impl ServedRoot {
         Ok(served)
     }
 
-    /// Write the directory as it now stands, swapping out exactly the bytes last written.
-    fn publish(&self, directory: &mut Directory) -> io::Result<()> {
-        let record = directory.record();
-        let expected = directory.written.clone().map(Bytes::from);
-        let key = self.directory_key();
-        let new = Bytes::from(record.clone());
-        self.call(move |store| async move { store.compare_and_swap(&key, expected, new).await })
-            .map_err(|error| io::Error::new(error.kind(), format!("the served directory record: {error}")))?;
-        directory.written = Some(record);
+    /// Delete every object no name holds: one created by an owner that stopped (or was fenced)
+    /// before naming it. Runs only after the fencing swap, so no earlier owner can name one later.
+    fn sweep_unnamed(&self, directory: &Directory) -> io::Result<()> {
+        let listed = {
+            let prefix = format!("{}object-", self.prefix);
+            self.call(move |store| async move { store.list(&prefix).await })?
+        };
+        for key in listed {
+            let Some(object) = self.object_of_key(&key) else { continue };
+            if !directory.objects.contains_key(&object) {
+                self.call(move |store| async move { store.delete(&key).await }).or_else(ignore_missing)?;
+            }
+        }
         Ok(())
     }
 
-    fn new_object(&self, directory: &mut Directory, bytes: Bytes) -> io::Result<u64> {
+    /// Swap in `next`'s record, expecting exactly the bytes last written, and remember it as
+    /// written. A refused swap means another owner replaced the record: the root is fenced.
+    /// The caller keeps `next` only when this succeeds.
+    fn publish(&self, next: &mut Directory) -> io::Result<()> {
+        self.check_fence()?;
+        let record = next.record();
+        let expected = next.written.clone().map(Bytes::from);
+        let key = self.directory_key();
+        let new = Bytes::from(record.clone());
+        match self.call_raw(move |store| async move { store.compare_and_swap(&key, expected, new).await }) {
+            Ok(()) => {
+                next.written = Some(record);
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, ObjectStoreError::ConditionFailed { .. }) {
+                    self.fence();
+                }
+                let error = store_error(error);
+                Err(io::Error::new(error.kind(), format!("the served directory record: {error}")))
+            }
+        }
+    }
+
+    /// A new object holding `bytes`, created now unless `created` carries an earlier time over.
+    fn new_object(&self, directory: &mut Directory, bytes: Bytes, created: Option<u64>) -> io::Result<u64> {
+        self.check_fence()?;
         let object = directory.next_object;
         directory.next_object += 1;
         let key = self.object_key(object);
         let len = bytes.len() as u64;
         self.call(move |store| async move { store.put(&key, bytes).await })?;
-        directory.objects.insert(object, ObjectState { len, writes: 0 });
+        let now = now_micros();
+        directory.objects.insert(object, ObjectState { len, created: created.unwrap_or(now), modified: now });
         Ok(object)
+    }
+
+    /// The gate that holds one append at a time to `object`.
+    fn append_gate(&self, object: u64) -> Arc<Mutex<()>> {
+        let mut gates = self.appending.lock().expect("served append gates");
+        if gates.len() >= 1024 {
+            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        }
+        Arc::clone(gates.entry(object).or_default())
     }
 
     fn delete_object(&self, object: u64) -> io::Result<()> {
@@ -832,21 +1076,31 @@ impl ServedRoot {
         if name.is_empty() {
             return Ok(());
         }
+        self.check_fence()?;
         let mut directory = self.lock();
         if directory.files.contains_key(name) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} is a file")));
         }
-        let mut added = false;
+        let mut missing = Vec::new();
         let mut path = String::new();
         for part in name.split('/') {
             if !path.is_empty() {
                 path.push('/');
             }
             path.push_str(part);
-            added |= directory.dirs.insert(path.clone());
+            if !directory.dirs.contains(&path) {
+                missing.push(path.clone());
+            }
         }
-        if added {
-            self.publish(&mut directory)?;
+        if !missing.is_empty() {
+            #[cfg(test)]
+            if plants::armed(&plants::PLANT_MUTATE_BEFORE_SWAP) {
+                directory.dirs.extend(missing.iter().cloned());
+            }
+            let mut next = directory.clone();
+            next.dirs.extend(missing);
+            self.publish(&mut next)?;
+            *directory = next;
         }
         Ok(())
     }
@@ -888,9 +1142,11 @@ impl ServedRoot {
             Some(object) => *object,
             None if how == OpenAs::AppendCreating => {
                 Self::require_parent(&directory, name)?;
-                let object = self.new_object(&mut directory, Bytes::new())?;
-                directory.files.insert(name.to_string(), object);
-                self.publish(&mut directory)?;
+                let mut next = directory.clone();
+                let object = self.new_object(&mut next, Bytes::new(), None)?;
+                next.files.insert(name.to_string(), object);
+                self.publish(&mut next)?;
+                *directory = next;
                 object
             }
             None => return Err(not_found(name)),
@@ -900,12 +1156,15 @@ impl ServedRoot {
     }
 
     fn create(self: &Arc<Self>, name: &str) -> io::Result<StorageFile> {
+        self.check_fence()?;
         let mut directory = self.lock();
         Self::require_parent(&directory, name)?;
-        let object = self.new_object(&mut directory, Bytes::new())?;
-        let replaced = directory.files.insert(name.to_string(), object);
-        self.publish(&mut directory)?;
-        let orphaned = replaced.filter(|replaced| !directory.named(*replaced));
+        let mut next = directory.clone();
+        let object = self.new_object(&mut next, Bytes::new(), None)?;
+        let replaced = next.files.insert(name.to_string(), object);
+        let orphaned = replaced.filter(|replaced| next.release(*replaced));
+        self.publish(&mut next)?;
+        *directory = next;
         drop(directory);
         if let Some(replaced) = orphaned {
             self.delete_object(replaced)?;
@@ -914,12 +1173,15 @@ impl ServedRoot {
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
+        self.check_fence()?;
         let mut directory = self.lock();
-        let Some(object) = directory.files.remove(name) else {
+        let mut next = directory.clone();
+        let Some(object) = next.files.remove(name) else {
             return Err(not_found(name));
         };
-        self.publish(&mut directory)?;
-        let orphaned = !directory.named(object);
+        let orphaned = next.release(object);
+        self.publish(&mut next)?;
+        *directory = next;
         drop(directory);
         if orphaned {
             self.delete_object(object)?;
@@ -928,14 +1190,17 @@ impl ServedRoot {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.check_fence()?;
         let mut directory = self.lock();
         Self::require_parent(&directory, to)?;
-        let Some(object) = directory.files.remove(from) else {
+        let mut next = directory.clone();
+        let Some(object) = next.files.remove(from) else {
             return Err(not_found(from));
         };
-        let replaced = directory.files.insert(to.to_string(), object);
-        self.publish(&mut directory)?;
-        let orphaned = replaced.filter(|replaced| *replaced != object && !directory.named(*replaced));
+        let replaced = next.files.insert(to.to_string(), object);
+        let orphaned = replaced.filter(|replaced| *replaced != object && next.release(*replaced));
+        self.publish(&mut next)?;
+        *directory = next;
         drop(directory);
         match orphaned {
             Some(replaced) => self.delete_object(replaced),
@@ -944,25 +1209,30 @@ impl ServedRoot {
     }
 
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
+        self.check_fence()?;
         let mut directory = self.lock();
         Self::require_parent(&directory, to)?;
         let object = *directory.files.get(from).ok_or_else(|| not_found(from))?;
         if directory.files.contains_key(to) || directory.dirs.contains(to) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{to} already exists")));
         }
-        directory.files.insert(to.to_string(), object);
-        self.publish(&mut directory)
+        let mut next = directory.clone();
+        next.files.insert(to.to_string(), object);
+        self.publish(&mut next)?;
+        *directory = next;
+        Ok(())
     }
 
     fn metadata_of(&self, object: u64) -> StorageMetadata {
         let directory = self.lock();
         let object = directory.current(object);
-        let state = directory.objects.get(&object).copied().unwrap_or_default();
+        let state = directory.objects.get(&object).copied();
         StorageMetadata {
-            len: state.len,
+            len: state.map_or(0, |state| state.len),
             is_dir: false,
-            modified: Some(UNIX_EPOCH + Duration::from_micros(state.writes)),
-            created: None,
+            is_file: true,
+            modified: state.map(|state| time_of(state.modified)),
+            created: state.map(|state| time_of(state.created)),
             identity: (u64::MAX, object),
         }
     }
@@ -975,15 +1245,48 @@ impl ServedRoot {
         Ok(self.metadata_of(object))
     }
 
+    /// Append `bytes` to the file `object` holds, and answer its new length.
+    ///
+    /// The store's append takes no expected offset, so where the bytes landed is checked after:
+    /// they must start where this owner knew the file to end. Anywhere else means another writer
+    /// (a previous owner, or a retry of ours whose outcome was unknown) reached the object, and
+    /// the root is fenced. The directory lock is not held across the request; the per-object gate
+    /// is, so appends of this process to one file cannot move the end under each other.
     fn append(&self, object: u64, bytes: &[u8]) -> io::Result<u64> {
+        self.check_fence()?;
         let object = self.lock().current(object);
+        let gate = self.append_gate(object);
+        let _turn = gate.lock().expect("served append gate");
+        let expected = {
+            let directory = self.lock();
+            if !directory.live(object) {
+                return Err(moved_error());
+            }
+            directory.objects[&object].len
+        };
         let key = self.object_key(object);
         let payload = Bytes::copy_from_slice(bytes);
         let receipt = self.call(move |store| async move { store.append_blob(&key, payload).await })?;
         let mut directory = self.lock();
-        let state = directory.objects.entry(object).or_default();
-        state.len = receipt.object_length.max(receipt.end_offset);
-        state.writes += 1;
+        // A truncation or removal that ran meanwhile left these bytes in an object no name holds.
+        if !directory.live(object) {
+            return Err(moved_error());
+        }
+        #[cfg(test)]
+        let checked = !plants::armed(&plants::PLANT_NO_APPEND_OFFSET_CHECK);
+        #[cfg(not(test))]
+        let checked = true;
+        if checked && receipt.start_offset != expected {
+            self.fence();
+            return Err(io::Error::other(format!(
+                "{}: an append landed at {} where this owner expected the file to end at {expected}; another writer reached it",
+                self.object_key(object),
+                receipt.start_offset
+            )));
+        }
+        let state = directory.objects.get_mut(&object).expect("live above");
+        state.len = receipt.end_offset;
+        state.touch();
         Ok(state.len)
     }
 
@@ -1001,6 +1304,7 @@ impl ServedRoot {
 
     /// Cut a file to `len` bytes: copy what is kept to a new object, then name it in one swap.
     fn truncate(&self, object: u64, len: u64) -> io::Result<()> {
+        self.check_fence()?;
         let mut directory = self.lock();
         let object = directory.current(object);
         let state = directory.objects.get(&object).copied().unwrap_or_default();
@@ -1016,15 +1320,21 @@ impl ServedRoot {
             let key = self.object_key(object);
             self.call(move |store| async move { store.get_range(&key, 0, len).await })?
         };
-        let replacement = self.new_object(&mut directory, kept)?;
-        directory.objects.get_mut(&replacement).expect("just made").writes = state.writes + 1;
-        for named in directory.files.values_mut() {
+        let mut next = directory.clone();
+        // The copy is the same file: it keeps the original's creation time.
+        let replacement = self.new_object(&mut next, kept, Some(state.created))?;
+        let moved = next.objects.get_mut(&replacement).expect("just made");
+        moved.modified = state.modified;
+        moved.touch();
+        for named in next.files.values_mut() {
             if *named == object {
                 *named = replacement;
             }
         }
-        directory.moved.insert(object, replacement);
-        self.publish(&mut directory)?;
+        next.objects.remove(&object);
+        next.moved.insert(object, replacement);
+        self.publish(&mut next)?;
+        *directory = next;
         drop(directory);
         self.delete_object(object)
     }

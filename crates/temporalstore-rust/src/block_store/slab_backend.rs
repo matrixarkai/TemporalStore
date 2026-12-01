@@ -543,5 +543,5 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "slab_files_on_matrixobject_tests.rs"]
-mod on_matrixobject_tests;
+#[path = "slab_backend_on_served_root_tests.rs"]
+mod on_served_root_tests;

@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! Slab files on MatrixObject: every block one owner wrote, a new owner reads back.
+//! The slab backend over a served root: every block one owner wrote, a new owner reads back.
 //!
 //! The slab backend, the shard directories and the delayed-destroy trash run unchanged over a
-//! root served from a MatrixObject cluster in this process; nothing is written under the root on
-//! disk.
+//! root served from an in-process cluster; nothing is written under the root on disk. This covers
+//! the slab files only, not a whole block store.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use temporalstore_snapshot::object_store::ObjectStore;
 
 use super::{BlockStoreReadTally, LocalSlabBackend, SlabBackend};
-use crate::block_store::paths::{ensure_slab_dir, shard_dir, shard_dirs, slab_path_of};
+use crate::block_store::paths::{
+    ensure_slab_dir, file_created_unix_ms, file_modified_unix_ms, shard_dir, shard_dirs, slab_path_of,
+};
 use crate::block_store::slab_ids::{delayed_destroy_slab_ids_at, move_slab_to_delayed_destroy_unsynced, slab_ids_at};
 use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
 
@@ -56,7 +59,7 @@ fn read_back(backend: &LocalSlabBackend<'_>, slab: u64, offset: u64, len: usize)
 }
 
 #[test]
-fn every_block_in_slabs_on_matrixobject_reads_back_after_a_new_owner_reopens_them() {
+fn every_block_the_slab_backend_wrote_on_a_served_root_reads_back_after_a_new_owner_reopens_it() {
     let store = matrixobject();
     let served = Served::new(&store);
     let root = served.root.clone();
@@ -96,4 +99,39 @@ fn every_block_in_slabs_on_matrixobject_reads_back_after_a_new_owner_reopens_the
     }
     assert_eq!(written.len(), 80, "every block of the two kept slabs was checked");
     assert!(!root.exists(), "nothing is written under a served slab root on disk");
+}
+
+/// The quarantine sweep falls back to a slab's modification time when the manifest has no stamp
+/// for it, and the install records its creation time. On a served root both must be the real
+/// times, before and after a new owner reopens the root: a time near 1970 would purge a slab
+/// with no grace at all.
+#[test]
+fn a_slab_on_a_served_root_reports_real_times_to_the_block_store_before_and_after_a_reopen() {
+    let store = matrixobject();
+    let served = Served::new(&store);
+    let root = served.root.clone();
+    let started_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    {
+        let backend = LocalSlabBackend::new(&root);
+        backend.append(1, b"a block").unwrap();
+        backend.sync(1).unwrap();
+    }
+    // A naming step after the append, so the record carries the time the append set.
+    ensure_slab_dir(&root, &slab_path_of(&root, Some(9), 4)).unwrap();
+    let path = slab_path_of(&root, None, 1);
+    let window = Duration::from_secs(600).as_millis() as u64;
+    let mut seen = None;
+    for pass in 0..2 {
+        let modified = file_modified_unix_ms(&path).unwrap_or_else(|| panic!("pass {pass}: no modification time"));
+        let created = file_created_unix_ms(&path).unwrap_or_else(|| panic!("pass {pass}: no creation time"));
+        // The control: 1970 plus a write count, which is what the store once answered, fails here.
+        assert!(modified + window >= started_ms, "pass {pass}: modified {modified} ms is not recent (started {started_ms})");
+        assert!(created + window >= started_ms, "pass {pass}: created {created} ms is not recent (started {started_ms})");
+        assert!(modified >= created, "pass {pass}");
+        if let Some(before) = seen {
+            assert_eq!(before, (modified, created), "a reopen keeps the recorded times");
+        }
+        seen = Some((modified, created));
+        served.reopen(&store);
+    }
 }
