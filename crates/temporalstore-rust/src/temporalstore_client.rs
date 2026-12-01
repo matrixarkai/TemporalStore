@@ -680,7 +680,7 @@ struct ClientInner {
     routes: RwLock<HashMap<ShardId, CachedRoute>>,
     grpc_routes: RwLock<HashMap<String, CachedGrpcTableRoutes>>,
     grpc_channels: RwLock<HashMap<String, tonic::transport::Channel>>,
-    meta_grpc_channel: Mutex<Option<(String, tonic::transport::Channel)>>,
+    meta_grpc_channels: Mutex<metadata_grpc::MetadataChannels>,
     /// Executes and batch executes, counted outside `stats`.
     ///
     /// Both are bumped once per call on the path that succeeds, and taking the stats mutex for
@@ -904,7 +904,7 @@ impl TemporalStoreClient {
                 routes: RwLock::default(),
                 grpc_routes: RwLock::default(),
                 grpc_channels: RwLock::default(),
-                meta_grpc_channel: Mutex::default(),
+                meta_grpc_channels: Mutex::default(),
                 execute_requests: AtomicU64::new(0),
                 batch_execute_requests: AtomicU64::new(0),
                 route_cache_hits: AtomicU64::new(0),

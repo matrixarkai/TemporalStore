@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPSConnection
 import json
+from time import monotonic
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
@@ -80,7 +81,7 @@ class TableTopology:
 
 
 class MetadataClient:
-    """Resolve tables over gRPC by default, or from an explicit HTTP URL."""
+    """Resolve tables from one HTTP endpoint or a comma-separated list of gRPC peers."""
 
     def __init__(
         self,
@@ -90,28 +91,34 @@ class MetadataClient:
         timeout_seconds: float = 5.0,
         require_grpc: bool = False,
     ):
-        endpoint = urlsplit(url if "://" in url else f"grpc://{url}")
-        if require_grpc and endpoint.scheme not in ("grpc", "grpcs"):
-            raise ValueError("expected a grpc:// or grpcs:// metaserver URL")
-        if (endpoint.scheme not in ("grpc", "grpcs", "http", "https") or not endpoint.hostname
-                or endpoint.path not in ("", "/") or endpoint.username is not None
-                or endpoint.query or endpoint.fragment):
-            raise ValueError("expected a metaserver base URL")
+        targets = [target.strip() for target in url.split(",")]
+        endpoints = [urlsplit(target if "://" in target else f"grpc://{target}") for target in targets]
+        for endpoint in endpoints:
+            if (require_grpc or len(endpoints) > 1) and endpoint.scheme not in ("grpc", "grpcs"):
+                raise ValueError("expected a grpc:// or grpcs:// metaserver URL")
+            if (endpoint.scheme not in ("grpc", "grpcs", "http", "https") or not endpoint.hostname
+                    or endpoint.path not in ("", "/") or endpoint.username is not None
+                    or endpoint.query or endpoint.fragment):
+                raise ValueError("expected a metaserver base URL")
+        endpoint = endpoints[0]
         self._connect = HTTPSConnection if endpoint.scheme == "https" else HTTPConnection
         self._host = endpoint.hostname
         self._port = endpoint.port
         self._timeout = timeout_seconds
         self._credentials = credential_provider
-        self._channel = None
-        self._topology_rpc = None
+        self._channels = []
+        self._peer_rpcs = []
+        self._preferred_peer = 0
         if endpoint.scheme in ("grpc", "grpcs"):
-            credentials = grpc.ssl_channel_credentials() if endpoint.scheme == "grpcs" else None
-            self._channel = command_channel(endpoint.netloc, credentials)
-            self._topology_rpc = self._channel.unary_unary(
-                "/temporalstore.v1.MetadataService/GetTableTopology",
-                request_serializer=pb.MetadataTableTopologyRequest.SerializeToString,
-                response_deserializer=pb.MetadataTableTopologyResponse.FromString,
-            )
+            for peer in endpoints:
+                credentials = grpc.ssl_channel_credentials() if peer.scheme == "grpcs" else None
+                channel = command_channel(peer.netloc, credentials)
+                self._channels.append(channel)
+                self._peer_rpcs.append(channel.unary_unary(
+                    "/temporalstore.v1.MetadataService/GetTableTopology",
+                    request_serializer=pb.MetadataTableTopologyRequest.SerializeToString,
+                    response_deserializer=pb.MetadataTableTopologyResponse.FromString,
+                ))
 
 
     def table_topology(
@@ -128,7 +135,7 @@ class MetadataClient:
         if previous is not None and (namespace, table) != (previous.namespace, previous.name):
             raise ValueError("previous topology is for a different table")
         timeout = self._timeout if timeout_seconds is None else min(self._timeout, timeout_seconds)
-        if self._topology_rpc is not None:
+        if self._peer_rpcs:
             return self._table_topology_grpc(namespace, table, previous, location, timeout)
         request = {
             "namespace": namespace, "table_name": table, "client_location": location,
@@ -172,7 +179,7 @@ class MetadataClient:
             old_topology_version=previous.version if previous else 0,
         )
         try:
-            response = self._topology_rpc(request, timeout=timeout, metadata=metadata)
+            response = self._request_topology(request, timeout, metadata)
         except grpc.RpcError as error:
             raise MetadataError(error.code().name.lower(), error.details()) from error
         if not response.status.ok:
@@ -198,9 +205,33 @@ class MetadataClient:
             table_id=response.table_id or None,
         )
 
+    def _request_topology(self, request, timeout, metadata):
+        if len(self._peer_rpcs) == 1:
+            return self._peer_rpcs[0](request, timeout=timeout, metadata=metadata)
+        preferred = self._preferred_peer
+        order = [preferred, *(index for index in range(len(self._peer_rpcs)) if index != preferred)]
+        deadline = monotonic() + timeout
+        for position, index in enumerate(order):
+            remaining = max(0, deadline - monotonic())
+            try:
+                response = self._peer_rpcs[index](
+                    request, timeout=remaining / (len(order) - position), metadata=metadata,
+                )
+            except grpc.RpcError as error:
+                if position == len(order) - 1 or error.code() not in (
+                    grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED,
+                ):
+                    raise
+                continue
+            if response.status.code not in ("leader_unavailable", "meta_not_ready"):
+                self._preferred_peer = index
+                return response
+            if position == len(order) - 1:
+                return response
+
     def close(self) -> None:
-        if self._channel is not None:
-            self._channel.close()
+        for channel in self._channels:
+            channel.close()
 
     @staticmethod
     def _decode_shard(row) -> Shard:

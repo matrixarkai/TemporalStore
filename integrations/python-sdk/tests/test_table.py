@@ -181,6 +181,27 @@ class TableClientTest(unittest.TestCase):
                     clock.return_value = now
                     self.assertEqual(table.table_identity(), identity)
 
+    def test_expiry_validates_version_but_route_failure_forces_full_refresh(self):
+        metadata = Mock()
+        topology = TableTopology("kvcache", "model", 10, 73, 1, (Shard(73, "a", (), 7, "a"),))
+        metadata.table_topology.return_value = topology
+        with patch("temporalstore_sdk.table.monotonic", return_value=1) as clock:
+            with TableClient(metadata, "kvcache", "model", topology_ttl_seconds=1) as table:
+                self.assertIs(table._current_topology(), topology)
+                clock.return_value = 3
+
+                def discover(*args, **options):
+                    if "previous" in options:
+                        table._invalidate_route(topology)
+                    return topology
+
+                metadata.table_topology.side_effect = discover
+                self.assertIs(table._current_topology(), topology)
+                self.assertEqual(
+                    [call.kwargs for call in metadata.table_topology.call_args_list],
+                    [{}, {"previous": topology}, {}],
+                )
+
     def test_checked_batches_use_the_topology_load_version(self):
         metadata = Mock()
         metadata.table_topology.return_value = TableTopology(

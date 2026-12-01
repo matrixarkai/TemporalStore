@@ -24,6 +24,12 @@ type DatanodeMetadataClient =
     v1::datanode_metadata_service_client::DatanodeMetadataServiceClient<Channel>;
 type ProxyMetadataClient = v1::proxy_metadata_service_client::ProxyMetadataServiceClient<Channel>;
 
+#[derive(Debug, Default)]
+pub(super) struct MetadataChannels {
+    preferred: Option<String>,
+    peers: HashMap<String, Channel>,
+}
+
 pub(crate) fn runtime() -> Result<&'static Runtime, ClientError> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
@@ -115,11 +121,12 @@ impl TemporalStoreClient {
             .filter(|target| !target.is_empty());
         let preferred = self
             .inner
-            .meta_grpc_channel
+            .meta_grpc_channels
             .lock()
             .expect("metadata channel lock poisoned")
-            .as_ref()
-            .and_then(|(address, _)| configured.clone().find(|target| *target == address));
+            .preferred
+            .as_deref()
+            .and_then(|address| configured.clone().find(|target| *target == address));
         let probe_timeout = (timeout_ms / configured.clone().count().max(1) as u64).max(1);
         for target in preferred
             .into_iter()
@@ -148,11 +155,11 @@ impl TemporalStoreClient {
         }
         let preferred = self
             .inner
-            .meta_grpc_channel
+            .meta_grpc_channels
             .lock()
             .expect("metadata channel lock poisoned")
-            .as_ref()
-            .map(|(target, _)| target.clone());
+            .preferred
+            .clone();
         let configured = targets
             .split(',')
             .map(str::trim)
@@ -190,11 +197,11 @@ impl TemporalStoreClient {
         let channel = {
             let mut cached = self
                 .inner
-                .meta_grpc_channel
+                .meta_grpc_channels
                 .lock()
                 .expect("metadata channel lock poisoned");
-            match cached.as_ref() {
-                Some((cached_target, channel)) if cached_target == target => channel.clone(),
+            match cached.peers.get(target) {
+                Some(channel) => channel.clone(),
                 _ => {
                     let address = target.strip_prefix("grpc://").unwrap_or(target);
                     let endpoint = Endpoint::from_shared(format!("http://{address}"))
@@ -204,7 +211,7 @@ impl TemporalStoreClient {
                         ));
                     let _guard = runtime.enter();
                     let channel = endpoint.connect_lazy();
-                    *cached = Some((target.to_owned(), channel.clone()));
+                    cached.peers.insert(target.to_owned(), channel.clone());
                     channel
                 }
             }
@@ -222,11 +229,16 @@ impl TemporalStoreClient {
                     });
             let _ = send.send(result);
         });
-        receive
+        let response = receive
             .recv()
             .map_err(|error| ClientError::Status(error.to_string()))?
             .map(tonic::Response::into_inner)
-            .map_err(|error| ClientError::Status(error.to_string()))
+            .map_err(|error| ClientError::Status(error.to_string()))?;
+        let mut cached = self.inner.meta_grpc_channels.lock().expect("metadata channel lock poisoned");
+        if cached.preferred.as_deref() != Some(target) {
+            cached.preferred = Some(target.to_owned());
+        }
+        Ok(response)
     }
 
     pub(super) fn get_table_topology_grpc(
@@ -673,8 +685,10 @@ mod tests {
                 ),
                 (42, 43)
             );
-            let cached = client.inner.meta_grpc_channel.lock().unwrap();
-            assert_eq!(cached.as_ref().map(|(peer, _)| peer.as_str()), Some(target.as_str()));
+            let cached = client.inner.meta_grpc_channels.lock().unwrap();
+            assert_eq!(cached.preferred.as_deref(), Some(target.as_str()));
+            assert!(cached.peers.contains_key("127.0.0.1:0"));
+            assert!(cached.peers.contains_key(&target));
         })
         .await
         .unwrap();

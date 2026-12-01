@@ -109,7 +109,7 @@ def test_metadata_grpc_uses_versioned_topology_and_bearer_credentials():
         port = server.add_insecure_port("127.0.0.1:0")
         server.start()
         stack.callback(lambda: server.stop(0).wait(timeout=3))
-        client = MetadataClient(f"127.0.0.1:{port}", credential_provider=lambda: "test-token")
+        client = MetadataClient(f"127.0.0.1:0,127.0.0.1:{port}", credential_provider=lambda: "test-token")
         stack.callback(client.close)
         first = client.table_topology("kvcache", "model")
         assert (first.table_id, first.version) == (7, 42)
@@ -117,6 +117,7 @@ def test_metadata_grpc_uses_versioned_topology_and_bearer_credentials():
         assert (shard.shard_id, shard.primary_grpc, shard.load_version) == (73, data_addr, 8)
         assert shard.uses_raft_route
         assert client.table_topology("kvcache", "model", previous=first) is first
+        assert client._preferred_peer == 1
         assert seen == [("kvcache", "model", 0), ("kvcache", "model", 42)]
         with TableClient(client, "kvcache", "model") as table:
             [reply] = table.batch_execute([pb.Command(string_get=pb.StringGet(key="chunk"))])
@@ -131,9 +132,9 @@ def test_topology_uses_the_smaller_explicit_or_default_timeout():
     from contextlib import closing
 
     with closing(MetadataClient("grpc://127.0.0.1:1", timeout_seconds=5)) as client:
-        client._topology_rpc = Mock(return_value=pb.MetadataTableTopologyResponse(
+        client._peer_rpcs[0] = Mock(return_value=pb.MetadataTableTopologyResponse(
             status=pb.Status(ok=True), first_shard_id=73, shard_count=1,
         ))
         client.table_topology("kvcache", "model", timeout_seconds=0.25)
         client.table_topology("kvcache", "model", timeout_seconds=30)
-        assert [call.kwargs["timeout"] for call in client._topology_rpc.call_args_list] == [0.25, 5]
+        assert [call.kwargs["timeout"] for call in client._peer_rpcs[0].call_args_list] == [0.25, 5]
