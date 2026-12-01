@@ -1365,12 +1365,14 @@ mod tests {
         });
         let next = runtime.run_wal_reclaim_slot_for_test(1, &options);
         assert!(next.status.ok && next.wal_reclaim_round.dumped, "{next:?}");
-        assert_eq!(next.wal_reclaim_round.moved_blocks, 1);
+        // A LOG-STAGE DUMP MOVES NO STRING: both values stay in their log records, and the
+        // log-piece relocation is what moves them.
+        assert_eq!(next.wal_reclaim_round.moved_blocks, 0);
         reopened.shards.with_state(1, |state| {
             let shard = state.unwrap();
             let earlier = shard.string_address("selected").unwrap();
             let later = shard.string_address("later").unwrap();
-            assert!(!crate::wal_record::is_wal_resident(earlier.block_slab_id()));
+            assert!(crate::wal_record::is_wal_resident(earlier.block_slab_id()));
             assert!(crate::wal_record::is_wal_resident(later.block_slab_id()));
         });
         reopened.cache.invalidate_shard(1).unwrap();

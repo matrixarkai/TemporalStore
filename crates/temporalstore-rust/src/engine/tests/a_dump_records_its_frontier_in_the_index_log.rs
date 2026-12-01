@@ -480,11 +480,16 @@ fn a_log_trim_after_a_dump_keeps_every_value_once_key() {
         }
         let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
         let Ok(reopened) = reopened else { return usize::MAX };
+        // A LOST VALUE MAY ANSWER IN ANY SHAPE: an absent value, an empty response or an error all
+        // count as a loss, so the planted arm counts its losses instead of panicking on the first.
+        let lost = |read: &dyn Fn() -> Option<Vec<u8>>, want: &[u8]| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok().flatten().as_deref() != Some(want)
+        };
         let strings = (0..16)
-            .filter(|item| get(&reopened, &format!("floor-{item:02}")) != Some(vec![b'b'; 48]))
+            .filter(|item| lost(&|| get(&reopened, &format!("floor-{item:02}")), &[b'b'; 48]))
             .count();
         let fields = (0..16)
-            .filter(|item| hash_get(&reopened, "floor-hash", &format!("f{item:02}")) != Some(vec![b'h'; 24]))
+            .filter(|item| lost(&|| hash_get(&reopened, "floor-hash", &format!("f{item:02}")), &[b'h'; 24]))
             .count();
         strings + fields
     };
