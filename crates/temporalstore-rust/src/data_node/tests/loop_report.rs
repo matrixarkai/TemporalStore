@@ -1833,8 +1833,8 @@ fn a_quiet_tick_cycle_walks_no_live_block_at_any_scale() {
 
 /// THE METRICS REAP RUNS ON EVERY TICK AND LAST, NOT ONCE A PERIOD INSIDE THE MEMORY SLOT. On a
 /// tick with no heavy slot due, the reap still reads its next slice: the per-bucket cursor moves on
-/// every such tick. On a tick where every slot is due, the reap runs ONCE, after all of them: its
-/// report rides on the last slot (compaction), no earlier slot carries one, and the memory slot no
+/// every such tick. On a tick where slots have work, the reap runs ONCE, after all of them: its
+/// report rides on the last slot that ran, no earlier slot carries one, and the memory slot no
 /// longer runs it as one of its own stages. Planted fault: reaping only when a slot ran leaves the
 /// cursor where it was on a tick with no slot due, which turns this red.
 #[test]
@@ -1849,7 +1849,9 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
         ..StorageManagerOptions::default()
     };
     // The memory and write-ahead-log slots have no period; gates below the fixture's resident bytes
-    // and undumped log give both work on the overdue tick, so every slot runs there.
+    // and undumped log give both work on the overdue tick, so both run there. Slab collection,
+    // index collection and compaction are called on that tick too, but each counts as having run
+    // only when it collected or merged something, which this fixture does not set up.
     let options = StorageManagerOptions {
         index_resident_limit_bytes: 1,
         min_undumped_wal_bytes: 1,
@@ -1876,7 +1878,8 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
     let expected: Vec<HeavySlot> = HeavySlot::ALL
         .into_iter()
         .filter(|slot| {
-            !matches!(slot, HeavySlot::Compaction | HeavySlot::IndexGc) || slots.contains(slot)
+            !matches!(slot, HeavySlot::PageGc | HeavySlot::Compaction | HeavySlot::IndexGc)
+                || slots.contains(slot)
         })
         .collect();
     assert_eq!(slots, expected, "every slot with work runs on the tick, in stage order");
