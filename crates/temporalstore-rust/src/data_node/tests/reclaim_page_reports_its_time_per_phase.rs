@@ -17,7 +17,12 @@ fn a_collection_round_reports_each_of_its_phases() {
     );
     let seed = StorageManagerOptions { enable_block_gc: false, ..StorageManagerOptions::default() };
     let mut written = 0usize;
-    for _ in 0..6 {
+    for round in 0..6 {
+        // Each batch after the first seals the previous one's slab: the collection gates exclude
+        // the writer's open slab, so without the rolls there is nothing sealed to collect.
+        if round > 0 {
+            runtime.engine().block_store().roll_slab_for_shard(1).expect("sealing the previous batch's slab");
+        }
         for index in 0..400usize {
             runtime.engine().execute(ExecuteRequest {
                 shard_id: 1,
@@ -39,7 +44,8 @@ fn a_collection_round_reports_each_of_its_phases() {
     let timing = runtime.stats().storage_manager_stage_timing;
     // The page stage invalidates only the removed slabs (after the collection), so the whole-shard
     // `cache_invalidate` row belongs to callers that ask for it and is not read here.
-    for phase in ["manifests", "live_set", "dependency_plan", "store_gc"] {
+    // No `manifests` row: the collector reads no dump manifest.
+    for phase in ["live_set", "dependency_plan", "store_gc"] {
         let row = timing
             .get(&format!("reclaim_page.{phase}"))
             .unwrap_or_else(|| panic!("no row for phase {phase}: {:?}", timing.keys().collect::<Vec<_>>()));
@@ -66,12 +72,15 @@ fn a_log_reclaim_inside_the_page_stage_reports_its_own_row() {
             command: Command::StringSet { key: format!("log-{index:04}"), value: vec![b'v'; 64] },
         });
     }
-    assert!(runtime.engine().dump_index_catalog(1), "the fixture needs a dumped catalog for the log reclaim to run");
+    // The log stage dumps first in the same round, which records the frontier the slab stage
+    // truncates to; with no recorded frontier the slab stage plans nothing.
+    let options = StorageManagerOptions { min_undumped_wal_bytes: 1, ..StorageManagerOptions::default() };
     assert!(
         runtime.stats().storage_manager_stage_timing.get("reclaim_page.wal_reclaim").is_none(),
         "a log-reclaim row existed before any round ran"
     );
-    runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+    let report = runtime.run_storage_manager_once(1, options);
+    assert!(report.wal_reclaim_round.dumped, "CONTROL: the round's log stage did not dump: {:?}", report.wal_reclaim_round);
     let timing = runtime.stats().storage_manager_stage_timing;
     let row = timing
         .get("reclaim_page.wal_reclaim")
