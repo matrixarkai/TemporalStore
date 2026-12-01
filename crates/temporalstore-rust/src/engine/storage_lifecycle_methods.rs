@@ -39,9 +39,10 @@ pub(super) struct EvictionSelection {
     /// clean -- a durable write leaves its blocks clean and the bucket dirty until a dump captures
     /// it -- and the release refuses a dirty bucket, so this is the term that decides a dump.
     pub(super) dirty_nodes: BTreeSet<u32>,
-    /// Victims holding only inline string blocks: the inline release pass relaxes dirtiness for
-    /// exactly these (the predicate `detach_bucket_blocks` itself uses, reused rather than
-    /// restated), so they need no dump.
+    /// Victims the inline release pass may release while dirty: every block a live string, hash,
+    /// set, sorted-set or list block, whose state the release keeps (the predicate
+    /// `detach_bucket_blocks` itself uses, reused rather than restated). They need no dump: like
+    /// an evicted slot, a released dirty bucket keeps its log claim and is dumped later.
     pub(super) inline_only: BTreeSet<u32>,
 }
 
@@ -57,7 +58,7 @@ impl EvictionSelection {
             if node.dirty() {
                 dirty_nodes.insert(victim.routing_bucket);
             }
-            if storage_bucket_internals::inline_string_pages(node) {
+            if storage_bucket_internals::releasable_while_dirty(node) {
                 inline_only.insert(victim.routing_bucket);
             }
         }

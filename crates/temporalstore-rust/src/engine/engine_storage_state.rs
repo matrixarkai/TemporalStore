@@ -991,6 +991,13 @@ impl ShardState {
 // that was landed against the derive for exactly this moment: its discriminating pair is that the
 // legacy spelling decodes POPULATED and an unrecognised one decodes EMPTY, which is the only form
 // of the claim that is not true of any input whatsoever.
+/// A released container block's address, as the release and the reload both read it: slab, offset,
+/// length, block id, generation.
+pub(super) type ReleasedBlockAddress = (u64, u64, u64, Option<u64>, Option<u64>);
+
+/// One released container block's kept state: model id, object key, address, dirty, deleted.
+pub(super) type ReleasedBlockState = (&'static str, Arc<str>, ReleasedBlockAddress, bool, bool);
+
 #[derive(Debug, Clone)]
 pub(super) struct CoreIndex {
     pub(super) bucket_map: BucketMap,
@@ -1159,6 +1166,14 @@ pub(super) struct CoreIndex {
     ///
     /// Not serialized in either direction; the decoder below names no arm for it.
     pub(super) released_buckets: BTreeSet<u32>,
+    /// Per released bucket, the dirty and deleted bits of its CONTAINER blocks (hash, set, sorted
+    /// set, list) that were dirty or deleted when the release dropped them, so a reload puts them
+    /// back. A string keeps the same two bits in its own record's flags; a container element has
+    /// no record of its own to keep them in, and without them a dirty container bucket could not
+    /// be released before a dump. Each entry is (model id, object key, address identity, dirty,
+    /// deleted). Emptied for a bucket whenever its release marker goes. Memory only, like the
+    /// marker it belongs to.
+    pub(super) released_block_states: BTreeMap<u32, Vec<ReleasedBlockState>>,
     /// Per bucket, the objects that hold a block ref in it. See `bucket_owners`.
     ///
     /// Derived and not persisted, built when a shard is installed, kept current by the one door that
@@ -1293,6 +1308,7 @@ impl Default for CoreIndex {
             kind_pool: std::collections::HashSet::default(),
             object_element_name_block_refs: Some(0),
             released_buckets: BTreeSet::default(),
+            released_block_states: BTreeMap::default(),
             bucket_owners: super::bucket_owners::OwnersCell::default(),
         }
     }
@@ -9733,6 +9749,10 @@ impl CoreIndex {
         self.kind_pool = kind_pool;
         self.object_element_name_block_refs = object_element_name_block_refs;
         self.released_buckets = released_buckets;
+        // The kept container state belongs to the release markers: keep only the entries whose
+        // bucket is still released after the reconstruct.
+        let still_released = &self.released_buckets;
+        self.released_block_states.retain(|bucket, _| still_released.contains(bucket));
         self.bucket_owners = super::bucket_owners::OwnersCell::default();
         // THE RECONSTRUCT'S OWN FILINGS MOVE INTO THE ROWS THEY BELONG TO. Without this the fold
         // is undone by every rebuild: the rows would be back but every ref would sit in the

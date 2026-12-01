@@ -2177,6 +2177,7 @@ fn rebuild_bucket_block_ownership_from_entries(
     }
     // The blocks are resident again. Clear before any later walk could supplement them twice.
     shard.bucket_index.released_buckets.clear();
+    shard.bucket_index.released_block_states.clear();
     file_rebuilt_block_refs(&mut shard.bucket_index, &mut filed_blocks);
     // FILE THE TOMBSTONE ENTRIES BACK, after the live rebuild and before the flag pass below, so the
     // `every_block_deleted` computation sees the finished bucket rather than a half-built one.
@@ -3651,11 +3652,37 @@ pub(super) fn release_bucket_blocks_preserving_inline_pages(
     release_bucket_blocks_inner(shard, candidates, true, None)
 }
 
-/// Whether every resident block of `bucket` is a live string block -- the buckets the inline
-/// release pass may release while dirty. Eviction's dump decision reads the same predicate.
-pub(super) fn inline_string_pages(bucket: &BucketNode) -> bool {
+/// Whether `bucket` may be released while DIRTY, with no dump first: every resident block is a
+/// live block of a kind whose dirty and deleted bits survive the release. A string keeps them in
+/// its own record's flags; a hash, set, sorted-set or list block keeps them in
+/// `released_block_states`. A reload puts them back, so the bucket's next dump still captures what
+/// was dirty, and its log claim is on the bucket node, which a release keeps. The inline release
+/// pass relaxes dirtiness for exactly these buckets, and eviction's dump decision reads the same
+/// predicate. The other kinds still need the dump first.
+pub(super) fn releasable_while_dirty(bucket: &BucketNode) -> bool {
     !bucket.block_index.is_empty()
-        && bucket.block_index.values().all(|block| block.model_id().as_str() == "string" && !block.deleted())
+        && bucket.block_index.values().all(|block| {
+            !block.deleted() && keeps_state_across_release(block.model_id().as_str())
+        })
+}
+
+/// The kinds whose blocks' dirty and deleted bits a release keeps: `string` in its record,
+/// the four containers in `released_block_states`.
+fn keeps_state_across_release(model_id: &str) -> bool {
+    matches!(model_id, "string" | "hash" | "set" | "zset" | "list")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The plant for the dirty-container release guards: the release still admits a dirty
+    /// container bucket but keeps none of its blocks' state, so a reload rebuilds them clean.
+    pub(super) static CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The address identity a released container block is matched by on reload.
+fn released_block_address(address: &ElementEntry) -> crate::engine::state::ReleasedBlockAddress {
+    (address.block_slab_id(), address.offset(), address.length(), address.block_id(), address.generation())
 }
 
 fn release_bucket_blocks_inner(
@@ -3710,7 +3737,7 @@ fn release_bucket_blocks_inner(
         let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
             continue;
         };
-        let inline_pages = preserve_inline_pages && inline_string_pages(bucket);
+        let inline_pages = preserve_inline_pages && releasable_while_dirty(bucket);
         // The residency terms, tested in order so a refusal can name the one that decided it.
         // Same set, same order, same answer as the `||` chain this replaces -- what is new is
         // that the outcome can say WHICH, which is what makes one guard per term possible.
@@ -3758,7 +3785,7 @@ fn release_bucket_blocks_inner(
                 shard.bucket_index.bucket_map.get(routing_bucket)
                     .filter(|node| {
                         node.in_memory() && !node.loading()
-                            && (!node.dirty() || preserve_inline_pages && inline_string_pages(node))
+                            && (!node.dirty() || preserve_inline_pages && releasable_while_dirty(node))
                             && !node.deleted() && !node.block_index.is_empty()
                     })
                     .map(|node| {
@@ -3849,6 +3876,29 @@ fn release_bucket_blocks_inner(
                 names.get(handle).map(|beside| (block.model_id(), Arc::clone(beside), block.dirty(), block.deleted()))
             })
             .collect();
+        // THE CONTAINER BLOCKS' STATE, kept where a reload finds it. Only blocks that carry a bit
+        // worth keeping: a clean live block reloads clean from the model maps anyway.
+        let kept: Vec<crate::engine::state::ReleasedBlockState> = bucket
+            .block_index
+            .iter()
+            .filter(|(_, block)| block.dirty() || block.deleted())
+            .filter(|(_, block)| block.model_id().as_str() != "string")
+            .filter_map(|(handle, block)| {
+                names.get(handle).map(|beside| (
+                    block.model_id().as_str(),
+                    Arc::clone(beside),
+                    released_block_address(&block.address),
+                    block.dirty(),
+                    block.deleted(),
+                ))
+            })
+            .collect();
+        #[cfg(test)]
+        let kept = if CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(std::cell::Cell::get) {
+            Vec::new()
+        } else {
+            kept
+        };
         let block_count = dropped.len();
         for (kind, key, dirty, deleted) in &dropped {
             if kind.as_str() == "string" {
@@ -3856,6 +3906,11 @@ fn release_bucket_blocks_inner(
                     slot.record.retain_page_state(*dirty, *deleted);
                 }
             }
+        }
+        if kept.is_empty() {
+            shard.bucket_index.released_block_states.remove(&routing_bucket);
+        } else {
+            shard.bucket_index.released_block_states.insert(routing_bucket, kept);
         }
         if lookup_established {
             for (model_id, object_key, _, _) in &dropped {
@@ -3958,6 +4013,7 @@ fn install_released_bucket_entries(
         bucket.set_loading(true);
     } else {
         shard.bucket_index.released_buckets.remove(&routing_bucket);
+        shard.bucket_index.released_block_states.remove(&routing_bucket);
         return false;
     }
     // THE IDENTITY TRAVELS WITH THE BLOCK, in the tuple, because the model-map entry it is read
@@ -3996,6 +4052,7 @@ fn install_released_bucket_entries(
         drop(bucket);
         shard.bucket_index.bucket_map.remove(&routing_bucket);
         shard.bucket_index.released_buckets.remove(&routing_bucket);
+        shard.bucket_index.released_block_states.remove(&routing_bucket);
         if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
             owners.forget_bucket(routing_bucket);
         }
@@ -4027,6 +4084,7 @@ fn install_released_bucket_entries(
             .insert_object_block_lookup(routing_bucket, handle, &object_key, &block);
     }
     shard.bucket_index.released_buckets.remove(&routing_bucket);
+    shard.bucket_index.released_block_states.remove(&routing_bucket);
     note_bucket_flags_stale(shard, routing_bucket);
     true
 }
@@ -5471,12 +5529,26 @@ pub(super) fn collect_model_live_block_entries_in_bucket(
 }
 
 pub(super) fn restore_retained_inline_page_state(shard: &ShardState, entry: &mut LiveBlockEntry) {
-    if entry.kind.as_str() != "string" { return; }
+    let kind = entry.kind.as_str();
+    if !keeps_state_across_release(kind) { return; }
     let (start, end) = shard.routing_range();
     let bucket = entry.filed_bucket().unwrap_or_else(|| block_routing_bucket(&entry.object_key, start, end));
     if !shard.bucket_index.released_buckets.contains(&bucket) { return; }
-    if let Some(slot) = shard.strings().get(entry.object_key.as_ref()) {
-        (entry.dirty, entry.deleted) = slot.record.retained_page_state();
+    if kind == "string" {
+        if let Some(slot) = shard.strings().get(entry.object_key.as_ref()) {
+            (entry.dirty, entry.deleted) = slot.record.retained_page_state();
+        }
+        return;
+    }
+    // A CONTAINER BLOCK: its state, if it had any worth keeping, is in the bucket's kept list,
+    // matched by kind, key and address. Not there means it was clean and live when released.
+    let address = released_block_address(&entry.address);
+    if let Some((_, _, _, dirty, deleted)) = shard.bucket_index.released_block_states.get(&bucket)
+        .and_then(|kept| kept.iter().find(|(model_id, key, at, _, _)| {
+            *model_id == kind && key.as_ref() == entry.object_key.as_ref() && *at == address
+        }))
+    {
+        (entry.dirty, entry.deleted) = (*dirty, *deleted);
     }
 }
 
@@ -5499,6 +5571,19 @@ pub(super) fn clear_retained_inline_page_dirty_state(shard: &mut ShardState, buc
         if let Some(slot) = shard.string_row_mut(key.as_ref()) {
             let (_, deleted) = slot.record.retained_page_state();
             slot.record.retain_page_state(false, deleted);
+        }
+    }
+    // The container blocks' kept state too: the dump captured them, so they reload clean. A kept
+    // entry that is now neither dirty nor deleted carries nothing and goes.
+    for bucket in &wanted {
+        if let Some(kept) = shard.bucket_index.released_block_states.get_mut(bucket) {
+            for state in kept.iter_mut() {
+                state.3 = false;
+            }
+            kept.retain(|state| state.4);
+            if kept.is_empty() {
+                shard.bucket_index.released_block_states.remove(bucket);
+            }
         }
     }
 }
@@ -11944,7 +12029,7 @@ fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
             let state = state.unwrap();
             let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
             assert!(node.dirty() && node.in_memory());
-            assert!(!node.block_index.is_empty() && !inline_string_pages(node));
+            assert!(!node.block_index.is_empty() && !releasable_while_dirty(node));
         });
 
         let manifest_dir = super::bucket_dump_io::bucket_dump_manifest_dir(&engine.index_dir, 1);

@@ -121,8 +121,14 @@ fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_e
         let root = tempfile::tempdir().unwrap();
         let engine = open(root.path());
         if !mismatch {
+            // A FEATURE beside the strings: a kind whose block state a release does not keep, so
+            // the dirty bucket holding it stays resident. (A hash was used here until a release
+            // kept container block state too.)
             assert!(engine.execute(ExecuteRequest { shard_id: 1,
-                command: Command::HashSet { key: "key-0".into(), field: "field".into(), value: vec![7] },
+                command: Command::FeatureAppend {
+                    key: "key-0".into(),
+                    points: vec![crate::FeaturePoint { timestamp_ms: 1_000, value: vec![7] }],
+                },
             }).status.ok);
         }
         let bucket = engine.routing_bucket_for_key(1, "key-0");
@@ -290,4 +296,133 @@ fn unsupported_mixed_owners_stay_resident_and_recover_after_dump_fallback() {
         verify(&reopened);
         assert_eq!(reopened.execute(hash).response, expected.response);
     }
+}
+
+// ---- A DIRTY CONTAINER BUCKET IS RELEASED WITH NO DUMP FIRST ----------------------------------
+//
+// An evicted slot is dropped from memory without being dumped; its dirty state stays with it and
+// a later dump captures it. A container block (hash, set, sorted set, list) keeps its dirty and
+// deleted bits in `released_block_states` across the release, as a string keeps them in its
+// record, so a dirty container bucket is released the same way.
+
+const HASH_KEYS: usize = 16;
+
+fn open_with_hashes(root: &std::path::Path) -> TemporalEngine {
+    let engine = TemporalEngine::with_local_dirs(1 << 20,
+        root.join("cache"), root.join("blocks"), root.join("indexes"));
+    load(&engine);
+    assert!(engine.set_config(crate::SetConfigRequest {
+        shard_id: 1,
+        config: crate::Config { version: 2, async_storage: true, ..Default::default() },
+    }).ok);
+    for index in 0..HASH_KEYS {
+        assert!(engine.execute(ExecuteRequest { shard_id: 1,
+            command: Command::HashSet {
+                key: format!("hash-{index}"), field: "field".into(), value: vec![index as u8; 64],
+            },
+        }).status.ok);
+    }
+    engine
+}
+
+fn verify_hashes(engine: &TemporalEngine) {
+    for index in 0..HASH_KEYS {
+        assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+            command: Command::HashGet { key: format!("hash-{index}"), field: "field".into() },
+        }).response, CommandResponse::Bytes { value: Some(vec![index as u8; 64]) });
+    }
+}
+
+fn hash_block_facts(shard: &ShardState) -> Vec<(String, u64, u64, u64, bool, bool)> {
+    let mut facts = collect_bucket_index_live_block_entries(shard).into_iter()
+        .filter(|entry| entry.kind.as_str() == "hash")
+        .map(|entry| (entry.object_key.to_string(), entry.address.block_slab_id(), entry.address.offset(),
+            entry.address.length(), entry.dirty, entry.deleted))
+        .collect::<Vec<_>>();
+    facts.sort();
+    facts
+}
+
+/// THE RELEASE KEEPS EACH HASH BLOCK'S DIRTY BIT AND THE RELOAD PUTS IT BACK. The plant
+/// (`CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST`) still releases the dirty bucket but keeps no
+/// state, and the same comparison must then fail: a reload rebuilds the blocks clean, and the
+/// bucket's next dump would no longer see them as dirty.
+#[test]
+fn a_dirty_hash_bucket_is_released_with_no_dump_and_reloads_with_its_blocks_dirty() {
+    for plant in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = open_with_hashes(root.path());
+        super::CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(|cell| cell.set(plant));
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let buckets = shard.bucket_index.bucket_map.keys().copied().collect::<Vec<_>>();
+            let before = hash_block_facts(shard);
+            assert!(before.len() >= HASH_KEYS, "the fixture filed {} hash blocks for {HASH_KEYS} hashes", before.len());
+            assert!(before.iter().any(|fact| fact.4), "DENOMINATOR: no hash block was dirty: {before:?}");
+            assert!(shard.bucket_index.bucket_map.values().all(|node| node.dirty() && releasable_while_dirty(node)));
+            // The strict pass still refuses every one of them: it keeps no state.
+            let strict = release_bucket_blocks(shard, &buckets);
+            assert!(strict.released_buckets.is_empty(), "{strict:?}");
+            assert_eq!(strict.refusals.bucket_dirty, buckets.len());
+            let released = release_bucket_blocks_preserving_inline_pages(shard, &buckets);
+            assert_eq!(released.released_buckets, buckets, "{released:?}");
+            assert!(shard.bucket_index.bucket_map.values().all(|node| node.dirty() && !node.in_memory()),
+                "a release must keep the bucket node dirty: its log claim lives there");
+            for bucket in &buckets {
+                assert!(reload_released_bucket(shard, 1, *bucket));
+            }
+            assert!(shard.bucket_index.released_block_states.is_empty(), "a reload left kept state behind");
+            let after = hash_block_facts(shard);
+            if plant {
+                assert_ne!(after, before, "PLANT: with no kept state the reload still restored every dirty bit");
+            } else {
+                assert_eq!(after, before, "a reload did not restore the hash blocks' state");
+            }
+        });
+        super::CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(|cell| cell.set(false));
+        verify_hashes(&engine);
+    }
+}
+
+/// THE WHOLE EVICTION, NO DUMP, THEN A DUMP AND A RESTART. The eviction releases the dirty hash
+/// buckets without writing a dump or moving the dump frontier, the next dump captures the
+/// released buckets as dirty and clears the kept state, and a reopen serves every value.
+#[test]
+fn a_dirty_hash_bucket_evicted_with_no_dump_is_captured_by_the_next_dump_and_survives_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = open_with_hashes(root.path());
+    engine.use_sampled_eviction_for_test();
+    let frontier = engine.storage_dump_wal_sequence(1);
+    crate::engine::reset_bucket_dump_manifest_io_counts();
+    let report = engine.apply_storage_eviction(1, 0, 0, true, false);
+    assert!(report.bucket_index_buckets_released > 0, "{report:?}");
+    assert!(report.dump_manifest_ids.is_empty(), "a dirty hash bucket was dumped before eviction: {report:?}");
+    assert_eq!(crate::engine::bucket_dump_manifest_io_counts().file_writes, 0);
+    assert_eq!(engine.storage_dump_wal_sequence(1), frontier, "the eviction moved the dump frontier");
+    verify_hashes(&engine);
+
+    let released = engine.released_bucket_index_buckets(1);
+    assert!(!released.is_empty());
+    let manifest = engine.create_bucket_dump_manifest(1, released.clone()).unwrap();
+    let decoded = decode_index_bytes(&manifest.index_bytes).unwrap();
+    assert!(hash_block_facts(&decoded).iter().any(|fact| fact.4),
+        "the dump did not capture the released hash blocks as dirty");
+    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        for bucket in &released {
+            assert!(!shard.bucket_index.released_block_states.get(bucket)
+                .is_some_and(|kept| kept.iter().any(|state| state.3)),
+                "kept state still says dirty after the dump captured bucket {bucket}");
+            assert!(reload_released_bucket(shard, 1, *bucket));
+        }
+        assert!(hash_block_facts(shard).iter().all(|fact| !fact.4 && !fact.5));
+    });
+
+    engine.write_ahead_log_store().flush(1).unwrap();
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(1 << 20,
+        root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
+    load(&reopened);
+    verify_hashes(&reopened);
 }
