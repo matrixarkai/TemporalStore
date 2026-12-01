@@ -103,7 +103,7 @@ impl Group {
 /// Plans `spec` over `series`. `series` is `None` for a key that does not exist (or whose deadline
 /// has passed).
 pub(super) fn plan_window_reduce_rollup(
-    cache: &ResidentStore,
+    cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     series: Option<&impl TimestampedSeries>,

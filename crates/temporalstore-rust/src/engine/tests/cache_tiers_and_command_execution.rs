@@ -445,8 +445,28 @@ fn cache_replacement_policy_soak() {
         engine.cache().stats().refill_latency_samples > refill_samples_before,
         "second cold read should hit disk cache and record refill latency"
     );
+    engine.cache().set_async_writeback_queue_limit_for_test(1);
+    engine
+        .cache()
+        .enqueue_async_writeback(
+            CacheKey::page_with_slot(1, 50_000, 0, 8, Some(99)),
+            b"writeback".to_vec(),
+        )
+        .unwrap();
+    assert!(engine
+        .cache()
+        .enqueue_async_writeback(
+            CacheKey::page_with_slot(1, 50_001, 0, 8, Some(99)),
+            b"overflow".to_vec(),
+        )
+        .is_err());
+    let drained = engine.cache().drain_async_writeback(8).unwrap();
+    assert_eq!(drained.drained, 1);
     engine.cache().record_compaction_latency_micros(750);
     let stats = engine.cache().stats();
+    assert!(stats.async_writeback_backpressure_rejections > 0);
+    assert!(stats.async_writeback_max_queue_depth > 0);
+    assert!(stats.async_writeback_max_queue_bytes > 0);
     assert_cache_latency_histograms_observed(stats);
 
     let drop_dir = tempfile::tempdir().unwrap();

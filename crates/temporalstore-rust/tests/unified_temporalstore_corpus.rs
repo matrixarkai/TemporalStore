@@ -4175,8 +4175,27 @@ fn verify_storage_cache_replacement_policy_soak(shard_id: u64) {
         "cold read should refill from disk cache or persistent block store"
     );
 
+    engine.cache().set_async_writeback_queue_limit_for_test(1);
+    engine
+        .cache()
+        .enqueue_async_writeback(
+            CacheKey::page_with_slot(shard_id, 50_000, 0, 8, Some(99)),
+            b"writeback".to_vec(),
+        )
+        .unwrap();
+    assert!(engine
+        .cache()
+        .enqueue_async_writeback(
+            CacheKey::page_with_slot(shard_id, 50_001, 0, 8, Some(99)),
+            b"overflow".to_vec(),
+        )
+        .is_err());
+    assert_eq!(engine.cache().drain_async_writeback(8).unwrap().drained, 1);
     engine.cache().record_compaction_latency_micros(750);
     let stats = engine.cache().stats();
+    assert!(stats.async_writeback_backpressure_rejections > 0);
+    assert!(stats.async_writeback_max_queue_depth > 0);
+    assert!(stats.async_writeback_max_queue_bytes > 0);
     assert_cache_latency_histograms_observed(stats);
 
     let drop_dir = tempfile::tempdir().unwrap();

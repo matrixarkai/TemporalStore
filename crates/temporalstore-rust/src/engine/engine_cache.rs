@@ -3,20 +3,22 @@
 
 //! THE ENGINE'S RESIDENT STORE: ONE PER SHARD, OR ONE SHARED.
 //!
-//! This holds a shard's RESIDENT VALUES -- the bytes of values carried in the log, kept until the
-//! dump writes their blocks -- in a [`ResidentStore`]: a map with no budget, no replacement policy and
-//! no disk tier. It holds no blocks: blocks read from slabs are cached by the process's block cache
-//! (`block_store::block_cache`), inside the read.
+//! This holds a shard's RESIDENT VALUES -- what a value-once write made resident, what a read of
+//! a value carried in the log made resident again, and the encoded answers commands keep -- the
+//! role the partition index plays for a live object. It holds no blocks: blocks read from slabs are
+//! cached by the process's block cache (`block_store::block_cache`), inside the read.
 //!
 //! Built from a [`CacheFactory`] (`TemporalEngine::with_cache_factory`), the engine keeps ONE STORE
 //! PER LOADED SHARD -- added when the shard loads, removed when it closes -- and a command locks
-//! only its own shard's store. Built with a single `MultiLayerCache` (`TemporalEngine::new` and the
-//! constructors that take one), every shard shares one store; the cache handed in only configures
-//! how it was built before and is not used.
+//! only its own shard's store. A store is memory only, and NO BUDGET IS DIVIDED OR REBALANCED among
+//! the shards: each shard's store is built with the configured memory as its ceiling, and what
+//! bounds resident memory is the evicter, which releases an evicted object's values (see
+//! `apply_storage_eviction`). Built from a single `MultiLayerCache` (`TemporalEngine::new` and the
+//! constructors that take one), every shard shares that store.
 //!
-//! Every method the engine and its callers use is here: a key's method goes to the store of
-//! `key.shard_id`, a shard's method to that shard's store, and a whole-store method (stats,
-//! pressure) to every store, with the results folded.
+//! Every method the engine and its callers use is here, with the cache's own signature: a key's
+//! method goes to the cache of `key.shard_id`, a shard's method to that shard's cache, and a
+//! whole-cache method (stats, pressure, writeback) to every cache, with the results folded.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,19 +26,16 @@ use std::sync::Arc;
 use matrixcache::{
     CacheEntryInfo, CacheError, CacheGcReport, CacheKey, CacheOptions, CachePressureSnapshot,
     CacheReadTier, CacheRecordKeySnapshot, CacheStats, CacheTier, CacheWritebackDrainReport,
-    MultiLayerCache,
+    CacheWritebackJob, MultiLayerCache,
 };
 
-use super::resident_store::ResidentStore;
 use super::shard_table::ShardTable;
 use crate::types::ShardId;
 
-/// How a shard's store is built. The options and directory a server configures are accepted and
-/// kept for reporting; a resident store has no capacity, tier or directory of its own.
+/// How a shard's own store is built: the options it was configured with, memory only.
 #[derive(Debug, Clone)]
 pub struct CacheFactory {
     options: CacheOptions,
-    #[allow(dead_code)]
     base_dir: PathBuf,
 }
 
@@ -45,65 +44,98 @@ impl CacheFactory {
         Self { options, base_dir: base_dir.into() }
     }
 
-    /// One shard's store, its backstop ceiling the configured memory.
-    fn build(&self, _shard: ShardId) -> Result<ResidentStore, String> {
-        Ok(ResidentStore::with_ceiling(self.options.dram_capacity))
+    /// One shard's store: MEMORY ONLY, with the configured memory as its ceiling, whatever else is
+    /// loaded. Resident values have no disk tier -- a value that leaves memory is still durable in
+    /// the log or its block, and the block cache's disk tier is the only cache on disk.
+    fn build(&self, shard: ShardId) -> Result<MultiLayerCache, String> {
+        let mut options = self.options.clone();
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 0;
+        options.ssd_paths = vec![self.base_dir.join(format!("shard-{shard}"))];
+        options.pmem_paths.clear();
+        MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
+    }
+
+    /// The cache for keys of a shard that is not loaded (rare: a stray key after a close). Memory
+    /// only, and small: such a shard has nothing a reader can be served from.
+    fn unrouted(&self) -> Result<MultiLayerCache, String> {
+        let mut options = self.options.clone();
+        options.dram_capacity = (options.dram_capacity / 64).max(1 << 20);
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 0;
+        options.ssd_paths = vec![self.base_dir.join("unrouted")];
+        options.pmem_paths.clear();
+        MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct EngineCache {
-    /// The store of every shard in the single-store mode, and of a shard with no store of its own
+    /// The cache of every shard in the single-cache mode, and of a shard with no cache of its own
     /// in the per-shard mode.
-    shared: ResidentStore,
+    shared: MultiLayerCache,
     factory: Option<Arc<CacheFactory>>,
-    shards: Arc<ShardTable<ResidentStore>>,
-    /// Serialises adding and removing shard stores (rare).
+    shards: Arc<ShardTable<MultiLayerCache>>,
+    /// Serialises adding, removing and rebalancing shard caches (rare).
     membership: Arc<std::sync::Mutex<()>>,
+    /// Record-key namespaces enabled on the engine's cache, applied to every shard cache built.
+    record_namespaces: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl EngineCache {
-    /// Every shard shares one store, its backstop ceiling the memory of the cache it is built from.
+    /// Every shard shares `cache`: the engine's behaviour before per-shard caches.
     pub fn shared(cache: MultiLayerCache) -> Self {
         Self {
-            shared: ResidentStore::with_ceiling(cache.capacity_for_tier(CacheTier::Memory)),
+            shared: cache,
             factory: None,
             shards: Arc::default(),
             membership: Arc::default(),
+            record_namespaces: Arc::default(),
         }
     }
 
-    /// One store per loaded shard.
+    /// One cache per loaded shard, built by `factory`.
     pub fn per_shard(factory: CacheFactory) -> Result<Self, String> {
+        let shared = factory.unrouted()?;
         Ok(Self {
-            shared: ResidentStore::with_ceiling(factory.options.dram_capacity),
+            shared,
             factory: Some(Arc::new(factory)),
             shards: Arc::default(),
             membership: Arc::default(),
+            record_namespaces: Arc::default(),
         })
     }
 
-    /// Every value is filed by its record already; kept for the callers that ask.
-    pub fn enable_record_key_index(&self, _namespace: &str) {}
+    /// Keeps a per-record key index for `namespace` in every cache, now and as shards load.
+    pub fn enable_record_key_index(&self, namespace: &str) {
+        let mut namespaces = self.record_namespaces.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !namespaces.iter().any(|known| known == namespace) {
+            namespaces.push(namespace.to_string());
+        }
+        drop(namespaces);
+        for cache in self.all() {
+            cache.enable_record_key_index(namespace);
+        }
+    }
 
     pub fn is_per_shard(&self) -> bool {
         self.factory.is_some()
     }
 
-    /// The store that holds `shard`'s values. No lock.
-    pub fn for_shard(&self, shard: ShardId) -> ResidentStore {
+    /// The cache that holds `shard`'s entries. No lock.
+    pub fn for_shard(&self, shard: ShardId) -> MultiLayerCache {
         self.shards.get(shard).unwrap_or_else(|| self.shared.clone())
     }
 
-    fn for_key(&self, key: &CacheKey) -> ResidentStore {
+    fn for_key(&self, key: &CacheKey) -> MultiLayerCache {
         self.for_shard(key.shard_id)
     }
 
-    /// Every store, the shared one first.
-    fn all(&self) -> Vec<ResidentStore> {
-        let mut stores = vec![self.shared.clone()];
-        stores.extend(self.shards.read().unwrap_or_else(|never| match never {}).values().cloned());
-        stores
+    /// Every cache, the shared one first.
+    fn all(&self) -> Vec<MultiLayerCache> {
+        let mut caches = vec![self.shared.clone()];
+        caches.extend(self.shards.read().unwrap_or_else(|never| match never {}).values().cloned());
+        caches
     }
 
     /// Gives a loading shard its own store (per-shard mode only). No other shard's store changes.
@@ -113,15 +145,17 @@ impl EngineCache {
         if self.shards.get(shard).is_some() {
             return Ok(());
         }
-        self.shards.insert(shard, factory.build(shard)?);
+        let cache = factory.build(shard)?;
+        for namespace in self.record_namespaces.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            cache.enable_record_key_index(namespace);
+        }
+        self.shards.insert(shard, cache);
         Ok(())
     }
 
-    /// Drops a closing shard's values: its own store in the per-shard mode, its entries in the
-    /// shared store otherwise.
+    /// Drops a closing shard's store (per-shard mode only). No other shard's store changes.
     pub(crate) fn remove_shard(&self, shard: ShardId) {
         if self.factory.is_none() {
-            let _ = self.shared.invalidate_shard(shard);
             return;
         }
         let _membership = self.membership.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -160,6 +194,10 @@ impl EngineCache {
 
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
         self.for_key(&key).put_memory_only(key, value);
+    }
+
+    pub fn enqueue_async_writeback(&self, key: CacheKey, value: Vec<u8>) -> Result<(), CacheWritebackJob> {
+        self.for_key(&key).enqueue_async_writeback(key, value)
     }
 
     pub fn pin(&self, key: CacheKey) {
@@ -222,7 +260,7 @@ impl EngineCache {
     /// maxima take the largest, and the write-budget share takes the tightest. One cache folds to
     /// exactly its own statistics.
     pub fn stats(&self) -> CacheStats {
-        fold_serialized(self.all().iter().map(ResidentStore::stats)).unwrap_or_default()
+        fold_serialized(self.all().iter().map(MultiLayerCache::stats)).unwrap_or_default()
     }
 
     pub fn pressure_snapshot(&self) -> CachePressureSnapshot {
@@ -327,73 +365,105 @@ mod tests {
         CacheKey::string(shard, record)
     }
 
-    fn per_shard(shards: std::ops::RangeInclusive<ShardId>) -> (tempfile::TempDir, EngineCache) {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = EngineCache::per_shard(CacheFactory::new(CacheOptions::default(), dir.path())).unwrap();
-        for shard in shards {
-            cache.add_shard(shard).unwrap();
-        }
-        (dir, cache)
-    }
-
-    /// THE SINGLE-STORE MODE ROUTES EVERY METHOD TO THE ONE STORE.
+    /// THE SINGLE-CACHE MODE ROUTES EVERY METHOD TO THE ONE CACHE. A put, read, peek, pin and
+    /// invalidation through the engine cache are seen by the cache it wraps, a shard's listing and
+    /// invalidation reach it, and the folded statistics of one cache are that cache's own.
     #[test]
-    fn the_single_store_mode_routes_every_method_to_the_one_store() {
-        let cache = EngineCache::shared(MultiLayerCache::default());
+    fn the_single_cache_mode_routes_every_method_to_the_one_cache() {
+        let inner = MultiLayerCache::default();
+        let cache = EngineCache::shared(inner.clone());
         assert!(!cache.is_per_shard());
         cache.put(key(1, "a"), b"one".to_vec()).unwrap();
         cache.put_memory_only(key(2, "b"), b"two".to_vec());
-        let store = cache.for_shard(7);
-        assert_eq!(store.get(&key(1, "a")).unwrap(), Some(b"one".to_vec()));
+        assert_eq!(inner.get(&key(1, "a")).unwrap(), Some(b"one".to_vec()));
         assert_eq!(cache.get(&key(2, "b")).unwrap(), Some(b"two".to_vec()));
-        assert_eq!(cache.peek_tier(&key(1, "a")), Some(CacheReadTier::Memory));
-        assert_eq!(cache.item_count_for_tier(CacheTier::Memory), 2);
+        assert!(cache.peek(&key(1, "a")) && inner.peek(&key(2, "b")));
+        assert_eq!(cache.peek_tier(&key(1, "a")), inner.peek_tier(&key(1, "a")));
+        assert_eq!(cache.get_shared(&key(1, "a")).unwrap().as_deref(), Some(&b"one"[..]));
+        cache.pin(key(1, "a"));
+        cache.unpin(&key(1, "a"));
+        assert_eq!(cache.item_count_for_tier(CacheTier::Memory), inner.item_count_for_tier(CacheTier::Memory));
+        cache.drain_async_writeback(16).unwrap();
+        cache.invalidate_slot(9, 1).unwrap();
+        cache.invalidate_slots(9, &[1, 2]).unwrap();
+        cache.invalidate_page_segment(9, 1).unwrap();
+        assert!(inner.peek(&key(1, "a")), "invalidating another shard's slots reached shard 1");
+        assert!(cache.get_memory(&key(2, "b")).is_some());
+        assert_eq!(cache.keys_for_shard(1), inner.keys_for_shard(1));
+        assert_eq!(cache.entries_for_shard(2).len(), inner.entries_for_shard(2).len());
         cache.invalidate(&key(1, "a")).unwrap();
-        assert!(!store.peek(&key(1, "a")));
-        cache.remove_shard(2);
-        assert!(!store.peek(&key(2, "b")), "closing a shard left its values in the shared store");
+        assert!(!inner.peek(&key(1, "a")));
+        cache.invalidate_shard(2).unwrap();
+        assert!(!inner.peek(&key(2, "b")));
+        assert_eq!(cache.stats(), inner.stats(), "one cache's folded statistics are its own");
+        assert_eq!(cache.pressure_snapshot(), inner.pressure_snapshot());
     }
 
-    /// THE PER-SHARD MODE GIVES EACH LOADED SHARD ITS OWN STORE.
+    /// THE PER-SHARD MODE GIVES EACH LOADED SHARD ITS OWN STORE. A shard's entries live in its own
+    /// store, invalidating one shard leaves the other's entries, and a closed shard's store is gone.
     #[test]
-    fn the_per_shard_mode_keeps_each_shards_entries_in_its_own_store() {
-        let (_dir, cache) = per_shard(1..=2);
+    fn the_per_shard_mode_keeps_each_shards_entries_in_its_own_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = CacheOptions::default();
+        options.dram_capacity = 64 << 20;
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 0;
+        let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
+        cache.add_shard(1).unwrap();
+        cache.add_shard(2).unwrap();
         cache.put(key(1, "a"), b"one".to_vec()).unwrap();
         cache.put(key(2, "b"), b"two".to_vec()).unwrap();
         assert!(cache.for_shard(1).peek(&key(1, "a")) && !cache.for_shard(2).peek(&key(1, "a")));
         assert!(cache.for_shard(2).peek(&key(2, "b")) && !cache.for_shard(1).peek(&key(2, "b")));
         cache.invalidate_shard(1).unwrap();
-        assert!(!cache.peek(&key(1, "a")) && cache.peek(&key(2, "b")));
+        assert!(!cache.peek(&key(1, "a")), "invalidating shard 1 left its entry");
+        assert!(cache.peek(&key(2, "b")), "invalidating shard 1 touched shard 2");
         cache.remove_shard(2);
         assert!(!cache.for_shard(1).peek(&key(2, "b")));
     }
 
-    /// A SHARD'S RESIDENT STORE HAS NO DISK TIER, AND ITS ONLY LIMIT IS THE BACKSTOP: with the
-    /// default ceiling far more stays resident than the old per-shard budget, and no tier but
-    /// memory reports a capacity.
+    /// A SHARD'S RESIDENT STORE IS MEMORY ONLY AND ITS CEILING IS NOT SHARED OUT. However many
+    /// shards load or close, each store keeps the configured memory as its own ceiling -- nothing is
+    /// divided among shards or moved between them by demand -- and no store has a disk or
+    /// persistent-memory tier, even when the options it was configured with ask for one.
     #[test]
-    fn a_shards_resident_store_has_no_disk_tier_and_only_a_backstop() {
+    fn a_shards_resident_store_is_memory_only_and_its_ceiling_is_not_shared_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut options = CacheOptions::default();
-        options.dram_capacity = 1 << 40;
+        options.dram_capacity = 64 << 20;
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 256 << 20;
         let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
-        cache.add_shard(1).unwrap();
-        for i in 0..4_096u64 {
-            cache.put_memory_only(CacheKey::page_with_slot(1, u32::MAX as u64, i * 64, 64, Some(1)), vec![9u8; 64 << 10]);
+        for shard in 1..=4 {
+            cache.add_shard(shard).unwrap();
         }
-        assert_eq!(cache.item_count_for_tier(CacheTier::Memory), 4_096, "a value was aged out");
-        assert_eq!(cache.pressure_snapshot().memory_bytes, 4_096 * (64 << 10));
-        let store = cache.for_shard(1);
-        assert_eq!(store.capacity_for_tier(CacheTier::Memory), 1 << 40);
-        assert_eq!(store.backstop_drops(), 0);
-        assert_eq!(store.capacity_for_tier(CacheTier::Ssd), 0);
-        assert_eq!(store.capacity_for_tier(CacheTier::Pmem), 0);
+        for _ in 0..2_000 {
+            assert!(cache.get(&key(1, "hot")).unwrap().is_none());
+        }
+        for shard in 1..=4 {
+            let store = cache.for_shard(shard);
+            assert_eq!(store.capacity_for_tier(CacheTier::Memory), 64 << 20, "shard {shard}'s ceiling was shared out");
+            assert_eq!(store.capacity_for_tier(CacheTier::Ssd), 0, "shard {shard}'s store has a disk tier");
+            assert_eq!(store.capacity_for_tier(CacheTier::Pmem), 0, "shard {shard}'s store has a pmem tier");
+        }
+        cache.remove_shard(4);
+        for shard in 1..=3 {
+            assert_eq!(cache.for_shard(shard).capacity_for_tier(CacheTier::Memory), 64 << 20, "a close moved shard {shard}'s ceiling");
+        }
     }
 
-    /// A WRITE ON ONE SHARD DOES NOT WAIT FOR ANOTHER SHARD'S STORE.
+    /// A WRITE ON ONE SHARD DOES NOT WAIT FOR ANOTHER SHARD'S CACHE. Shard 2's cache is held busy
+    /// by a thread inside its write path while shard 1 is written and read: both must finish.
     #[test]
-    fn a_shard_writes_while_another_shards_store_is_busy() {
-        let (_dir, cache) = per_shard(1..=2);
+    fn a_shard_writes_while_another_shards_cache_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = CacheOptions::default();
+        options.dram_capacity = 64 << 20;
+        options.pmem_capacity = 0;
+        options.ssd_capacity = 0;
+        let cache = EngineCache::per_shard(CacheFactory::new(options, dir.path())).unwrap();
+        cache.add_shard(1).unwrap();
+        cache.add_shard(2).unwrap();
         let other = cache.for_shard(2);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy = {
@@ -401,7 +471,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut i = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    other.put_memory_only(CacheKey::string(2, &format!("busy-{}", i % 1024)), vec![0u8; 4096]);
+                    other.put_memory_only(CacheKey::string(2, &format!("busy-{i}")), vec![0u8; 4096]);
                     i += 1;
                 }
             })
@@ -414,6 +484,6 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         busy.join().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
-        assert!(cache.for_shard(2).keys_for_shard(1).is_empty(), "shard 1's writes landed in shard 2's store");
+        assert!(cache.for_shard(2).keys_for_shard(1).is_empty(), "shard 1's writes landed in shard 2's cache");
     }
 }
