@@ -108,12 +108,16 @@ impl<'a> CompactionStage<'a> {
         // 300k keys, 0.2 s at 100k), so a quiet round grew with the corpus. The slab fields the gate
         // reads (`stale_block_slab_count`, `reclaim_candidate_count`, `reclaimable_physical_bytes`
         // and the candidates themselves) are the same in both forms.
-        let (_pressure, plan) =
-            self.runtime.storage_manager_pressure_snapshot_with_report_details(shard, options, false);
-        if crate::engine::compaction_relocatable_block_refs(&plan.reclaim_candidates) == 0 {
+        //
+        // AND NOW NOT EVEN THAT SNAPSHOT: the candidates are the slab half of the plan, which
+        // `storage_slab_pressure` computes on its own -- the same call the plan makes for them, so
+        // the same candidates -- without the dirty claims, dump selection or manifest listing the
+        // rest of the plan costs.
+        let slab = self.runtime.inner.engine.storage_slab_pressure(shard, false, false);
+        if crate::engine::compaction_relocatable_block_refs(&slab.reclaim_candidates) == 0 {
             return None;
         }
-        Some(crate::engine::compaction_drain_block_slab_ids(&plan.reclaim_candidates))
+        Some(crate::engine::compaction_drain_block_slab_ids(&slab.reclaim_candidates))
     }
 }
 

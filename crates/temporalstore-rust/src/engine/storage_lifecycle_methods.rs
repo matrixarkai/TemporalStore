@@ -316,6 +316,42 @@ pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
     CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(std::cell::Cell::get)
 }
 
+/// The slab half of a lifecycle plan: see [`TemporalEngine::storage_slab_pressure`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StorageSlabPressure {
+    pub(crate) live_block_slab_ids: Vec<u64>,
+    pub(crate) stale_block_slab_ids: Vec<u64>,
+    /// Ranked, quarantined slabs included, writer slabs flagged: exactly the plan's field.
+    pub(crate) reclaim_candidates: Vec<StorageReclaimCandidate>,
+    pub(crate) delayed_destroy_reports: Vec<crate::block_store::BlockStoreDelayedDestroySlabReport>,
+}
+
+impl StorageSlabPressure {
+    /// What quarantine holds, in the plan's terms: its `reclaimable_physical_bytes`.
+    pub(crate) fn delayed_destroy_bytes(&self) -> u64 {
+        self.delayed_destroy_reports.iter().map(|report| report.physical_bytes).sum()
+    }
+}
+
+// HOW MANY LIFECYCLE PLANS AND SLAB-PRESSURE READS THE CALLING THREAD MADE, for the guards that a
+// maintenance tick builds no plan it does not need. Per thread, because tests run in parallel.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CALLING_THREAD_LIFECYCLE_PLAN_BUILDS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    static SLAB_PRESSURE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn calling_thread_lifecycle_plan_builds() -> u64 {
+    CALLING_THREAD_LIFECYCLE_PLAN_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn calling_thread_slab_pressure_builds() -> u64 {
+    SLAB_PRESSURE_BUILDS.with(std::cell::Cell::get)
+}
+
 /// The reason a periodic index collection round gives when neither the recorded dumped frontier
 /// nor the dirty buckets' claims can name its floor, and it declines rather than walk the shard.
 pub(crate) const INDEX_GC_FLOOR_NOT_KNOWN: &str =
@@ -638,6 +674,82 @@ impl TemporalEngine {
         self.storage_lifecycle_plan_with_inventory(request, detailed_report, detailed_report)
     }
 
+    /// THE SLAB HALF OF A LIFECYCLE PLAN, AND NOTHING ELSE: which slabs no live block names, which
+    /// slabs carry dead space (ranked, with the quarantined ones), and what quarantine holds.
+    ///
+    /// The plan takes its slab fields from here, and so does the maintenance loop's pressure
+    /// snapshot, which needs these figures for the block-collection and compaction gates and none
+    /// of the rest: no dirty claims, no dump selection, no manifest listing. One computation, so a
+    /// gate and the plan a gated stage then reads cannot disagree about a slab.
+    ///
+    /// `detailed_report` picks the per-slab reports the cycle endpoint shows; `authoritative_inventory`
+    /// is the live-slab inventory rule the plan has always passed through.
+    pub(crate) fn storage_slab_pressure(
+        &self,
+        shard_id: ShardId,
+        detailed_report: bool,
+        authoritative_inventory: bool,
+    ) -> StorageSlabPressure {
+        #[cfg(test)]
+        SLAB_PRESSURE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let physical_slab_ids = self.block_store.slab_ids();
+        let live_block_slab_ids = self.planning_live_block_slab_ids(
+            shard_id, physical_slab_ids.as_deref().ok(), authoritative_inventory,
+        );
+        let live_block_slab_set = live_block_slab_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let stale_block_slab_ids = physical_slab_ids.unwrap_or_default()
+            .into_iter()
+            .filter(|id| !live_block_slab_set.contains(id))
+            .collect::<Vec<_>>();
+        let stale_block_slab_set = stale_block_slab_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let mut reclaim_candidates = if detailed_report {
+            storage_reclaim_candidates_from_slab_reports(
+                &self.storage_reclaim_slab_reports(shard_id),
+                &stale_block_slab_set,
+            )
+        } else {
+            self.storage_reclaim_candidates_for_execution(shard_id, &stale_block_slab_set)
+        };
+        let delayed_destroy_reports = self
+            .block_store
+            .delayed_destroy_slab_reports()
+            .unwrap_or_default();
+        reclaim_candidates.extend(delayed_destroy_reports.iter().map(|report| {
+            StorageReclaimCandidate {
+                block_slab_id: report.block_slab_id,
+                physical_bytes: report.physical_bytes,
+                live_physical_bytes: 0,
+                stale_physical_bytes: report.physical_bytes,
+                reclaim_score: report.physical_bytes.saturating_mul(2),
+                reason: "delayed_destroy".to_string(),
+                ..StorageReclaimCandidate::default()
+            }
+        }));
+        reclaim_candidates.sort_by(|left, right| {
+            right
+                .reclaim_score
+                .cmp(&left.reclaim_score)
+                .then_with(|| right.stale_physical_bytes.cmp(&left.stale_physical_bytes))
+                .then_with(|| left.block_slab_id.cmp(&right.block_slab_id))
+        });
+        // A slab a writer is still filling is not sealed: compaction picks only sealed slabs.
+        for candidate in &mut reclaim_candidates {
+            candidate.writer_slab = self.block_store.is_writer_slab(candidate.block_slab_id);
+        }
+        StorageSlabPressure {
+            live_block_slab_ids,
+            stale_block_slab_ids,
+            reclaim_candidates,
+            delayed_destroy_reports,
+        }
+    }
+
     pub(crate) fn storage_lifecycle_pressure_plan(
         &self,
         request: StorageLifecycleRequest,
@@ -666,6 +778,8 @@ impl TemporalEngine {
         with_bucket_summaries: bool,
     ) -> (StorageLifecyclePlan, u64) {
         LIFECYCLE_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        CALLING_THREAD_LIFECYCLE_PLAN_BUILDS.with(|builds| builds.set(builds.get() + 1));
         // DO NOT WALK THE SHARD TO FIND OUT THERE IS NOTHING TO DO.
         //
         // `bucket_storage_summaries` materialises every live block in the shard. This call sat at
@@ -999,30 +1113,18 @@ impl TemporalEngine {
                 &mut selected_dump_buckets, request.max_dump_buckets_per_round, &dirty_claims,
             );
         }
-        let physical_slab_ids = self.block_store.slab_ids();
-        let live_block_slab_ids = self.planning_live_block_slab_ids(
-            request.shard_id, physical_slab_ids.as_deref().ok(), authoritative_inventory,
-        );
-        let live_block_slab_set = live_block_slab_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let stale_block_slab_ids = physical_slab_ids.unwrap_or_default()
-            .into_iter()
-            .filter(|id| !live_block_slab_set.contains(id))
-            .collect::<Vec<_>>();
+        // THE SLAB HALF OF THE PLAN, from the one helper the maintenance loop's pressure snapshot also
+        // calls, so the two cannot disagree about a slab.
+        let StorageSlabPressure {
+            live_block_slab_ids,
+            stale_block_slab_ids,
+            reclaim_candidates,
+            delayed_destroy_reports,
+        } = self.storage_slab_pressure(request.shard_id, detailed_report, authoritative_inventory);
         let stale_block_slab_set = stale_block_slab_ids
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
-        let mut reclaim_candidates = if detailed_report {
-            storage_reclaim_candidates_from_slab_reports(
-                &self.storage_reclaim_slab_reports(request.shard_id),
-                &stale_block_slab_set,
-            )
-        } else {
-            self.storage_reclaim_candidates_for_execution(request.shard_id, &stale_block_slab_set)
-        };
         // REFRESH A DUMP THAT STILL NAMES A SLAB COMPACTION HAS EMPTIED.
         //
         // `run_gc_inner` and `storage_block_gc_dependency_plan` both hold back every slab a bucket
@@ -1095,32 +1197,6 @@ impl TemporalEngine {
             request.max_dump_buckets_per_round,
             &BTreeSet::new(),
         );
-        let delayed_destroy_reports = self
-            .block_store
-            .delayed_destroy_slab_reports()
-            .unwrap_or_default();
-        reclaim_candidates.extend(delayed_destroy_reports.iter().map(|report| {
-            StorageReclaimCandidate {
-                block_slab_id: report.block_slab_id,
-                physical_bytes: report.physical_bytes,
-                live_physical_bytes: 0,
-                stale_physical_bytes: report.physical_bytes,
-                reclaim_score: report.physical_bytes.saturating_mul(2),
-                reason: "delayed_destroy".to_string(),
-                ..StorageReclaimCandidate::default()
-            }
-        }));
-        reclaim_candidates.sort_by(|left, right| {
-            right
-                .reclaim_score
-                .cmp(&left.reclaim_score)
-                .then_with(|| right.stale_physical_bytes.cmp(&left.stale_physical_bytes))
-                .then_with(|| left.block_slab_id.cmp(&right.block_slab_id))
-        });
-        // A slab a writer is still filling is not sealed: compaction picks only sealed slabs.
-        for candidate in &mut reclaim_candidates {
-            candidate.writer_slab = self.block_store.is_writer_slab(candidate.block_slab_id);
-        }
         let mut reasons = Vec::new();
         // A distinct reason, not "dirty_slot_dump": an operator reading the plan needs to see that
         // this dump is the collector's precondition rather than a write being checkpointed. It is

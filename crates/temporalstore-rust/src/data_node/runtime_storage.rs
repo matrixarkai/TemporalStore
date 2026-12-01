@@ -107,6 +107,65 @@ fn record_purge_work(
     report.refresh_public_lifecycle_metrics();
 }
 
+/// The figures a pressure snapshot publishes that used to come only from a lifecycle plan. A
+/// detailed snapshot takes them from its plan; the maintenance loop's takes them from the shard's
+/// gauges and the slab half of the plan (`storage_slab_pressure`).
+struct PressureFigures {
+    dirty_bucket_count: usize,
+    selected_dirty_bucket_count: usize,
+    undumped_wal_records: u64,
+    undumped_wal_bytes: u64,
+    stale_block_slab_count: usize,
+    reclaim_candidate_count: usize,
+    delayed_destroy_slab_count: usize,
+    reclaimable_physical_bytes: u64,
+    /// `Some(len)` only when a detailed plan listed the bucket summaries.
+    bucket_summaries: Option<usize>,
+}
+
+/// The slab facts a round's stages act on: the block-collection floor reads the stale slabs and
+/// compaction reads the ranked candidates. The same vectors the plan holds, so a stage reads them
+/// here without the round building a plan.
+pub(super) struct RoundSlabs {
+    pub(super) stale_block_slab_ids: Vec<u64>,
+    pub(super) reclaim_candidates: Vec<crate::engine::reports::StorageReclaimCandidate>,
+}
+
+/// THE ROUND'S LIFECYCLE PLAN, BUILT ONCE AND ONLY WHEN A STAGE PAST ITS GATE ASKS.
+///
+/// A detailed round starts with it built (its caller reads the plan in the report). A maintenance
+/// loop round starts without it: every stage gates on counters, and only the block-collection
+/// stage's relocation refresh needs the plan's dump selection, which it asks for only once a stale
+/// slab exists. A round with nothing to collect therefore builds no plan at all.
+struct RoundPlan {
+    plan: Option<StorageLifecyclePlan>,
+    request: StorageLifecycleRequest,
+    detailed_report: bool,
+}
+
+impl RoundPlan {
+    fn get(&mut self, engine: &crate::engine::TemporalEngine) -> &StorageLifecyclePlan {
+        let (request, detailed) = (&self.request, self.detailed_report);
+        self.plan.get_or_insert_with(|| {
+            engine.storage_lifecycle_pressure_plan(request.clone(), detailed).0
+        })
+    }
+
+    /// The plan for the round report: the one a stage built, else an empty one -- the report has
+    /// always carried whatever plan the round acted on, and a round that acted on none has none.
+    fn into_report(self) -> StorageLifecyclePlan {
+        self.plan.unwrap_or_default()
+    }
+}
+
+// THE PLANT for `an_idle_tick_builds_no_lifecycle_plan`: the loop round's snapshot builds the
+// whole plan again, as it did on every tick. The guard must fail by name with this set.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLANT_ROUND_SNAPSHOT_BUILDS_THE_PLAN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// How often the tick re-reads slab collection's directory-listing inputs.
 pub(crate) const SLAB_LISTING_INPUTS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1045,46 +1104,113 @@ fn record_pressure_phases(
         options: &StorageManagerOptions,
         detailed_report: bool,
     ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan) {
-        let (snapshot, plan, _) = self.storage_manager_pressure_snapshot_with_phase_details(
-            shard_id, options, detailed_report,
+        let (snapshot, plan, _, _) = self.storage_manager_pressure_snapshot_with_phase_details(
+            shard_id, options, detailed_report, true,
         );
-        (snapshot, plan)
+        (snapshot, plan.expect("a snapshot asked to build its plan returns it"))
     }
 
+    /// THE PLAN REQUEST A PRESSURE SNAPSHOT ASKS, in one place: the snapshot's own plan and the
+    /// round's memoised plan (`RoundPlan`) must be the same plan.
+    fn pressure_plan_request(shard_id: ShardId, options: &StorageManagerOptions) -> StorageLifecycleRequest {
+        StorageLifecycleRequest {
+            item_amplification_full_dump_ppm: 0,
+            shard_id,
+            selected_dump_buckets: Vec::new(),
+            max_dump_buckets_per_round: options.max_dump_buckets_per_round,
+            min_undumped_wal_records: options.min_undumped_wal_records,
+            min_undumped_wal_bytes: options.min_undumped_wal_bytes,
+            purge_delayed_destroy: options.enable_block_gc,
+            purge_delayed_destroy_slab_ids: None,
+            prune_bucket_dump_manifests: options.enable_index_gc,
+            roll_forward_bucket_dump_installs: options.enable_index_gc,
+            follower_replay_cursors: options.follower_replay_cursors.clone(),
+            block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+            block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+            block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+            block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+            // The grace the apply holds, so the plan's purgeable figure is not an upper bound
+            // the purge never reaches.
+            block_gc_delayed_destroy_grace_ms:
+                crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+            warm_cache: false,
+        }
+    }
+
+    /// `build_plan` false is the MAINTENANCE LOOP's snapshot: counters and the slab half only.
+    ///
+    /// Every stage is called every tick and gates itself from counters, so the round's opening
+    /// snapshot reads the shard's gauges (dirty buckets, undumped log records and bytes) and the slab
+    /// figures the block-collection and compaction gates need (`storage_slab_pressure`). It builds
+    /// no lifecycle plan: no dirty-claims capture, no dump selection, no manifest listing. A stage
+    /// that needs the plan builds it through `RoundPlan`, once per round, past its own gate.
+    /// `build_plan` true (every other caller, and a detailed round) builds the plan as before.
     fn storage_manager_pressure_snapshot_with_phase_details(
         &self,
         shard_id: ShardId,
         options: &StorageManagerOptions,
         detailed_report: bool,
-    ) -> (StorageManagerPressureSnapshot, StorageLifecyclePlan, [(&'static str, u64); 5]) {
+        build_plan: bool,
+    ) -> (
+        StorageManagerPressureSnapshot,
+        Option<StorageLifecyclePlan>,
+        RoundSlabs,
+        [(&'static str, u64); 5],
+    ) {
         #[cfg(test)]
         PRESSURE_SNAPSHOT_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let phase_started = std::time::Instant::now();
-        let (plan, undumped_wal_bytes) = self
-            .inner
-            .engine
-            .storage_lifecycle_pressure_plan(StorageLifecycleRequest {
-                item_amplification_full_dump_ppm: 0,
-                shard_id,
-                selected_dump_buckets: Vec::new(),
-                max_dump_buckets_per_round: options.max_dump_buckets_per_round,
-                min_undumped_wal_records: options.min_undumped_wal_records,
-                min_undumped_wal_bytes: options.min_undumped_wal_bytes,
-                purge_delayed_destroy: options.enable_block_gc,
-                purge_delayed_destroy_slab_ids: None,
-                prune_bucket_dump_manifests: options.enable_index_gc,
-                roll_forward_bucket_dump_installs: options.enable_index_gc,
-                follower_replay_cursors: options.follower_replay_cursors.clone(),
-                block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
-                block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
-                block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
-                // The grace the apply holds, so the plan's purgeable figure is not an upper bound
-                // the purge never reaches.
-                block_gc_delayed_destroy_grace_ms:
-                    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
-                warm_cache: false,
-            }, detailed_report);
+        #[cfg(test)]
+        let build_plan = build_plan || PLANT_ROUND_SNAPSHOT_BUILDS_THE_PLAN.with(std::cell::Cell::get);
+        let (plan, figures, slabs) = if build_plan {
+            let (plan, undumped_wal_bytes) = self
+                .inner
+                .engine
+                .storage_lifecycle_pressure_plan(Self::pressure_plan_request(shard_id, options), detailed_report);
+            let figures = PressureFigures {
+                dirty_bucket_count: plan.dirty_bucket_count,
+                selected_dirty_bucket_count: plan.selected_dump_buckets.len(),
+                undumped_wal_records: plan.undumped_wal_records,
+                undumped_wal_bytes,
+                stale_block_slab_count: plan.stale_block_slab_ids.len(),
+                reclaim_candidate_count: plan.reclaim_candidates.len(),
+                delayed_destroy_slab_count: plan.delayed_destroy_block_slab_ids.len(),
+                reclaimable_physical_bytes: plan.reclaimable_physical_bytes,
+                bucket_summaries: plan.bucket_summaries.as_ref().map(|summaries| summaries.len()),
+            };
+            let slabs = RoundSlabs {
+                stale_block_slab_ids: plan.stale_block_slab_ids.clone(),
+                reclaim_candidates: plan.reclaim_candidates.clone(),
+            };
+            (Some(plan), figures, slabs)
+        } else {
+            let engine = &self.inner.engine;
+            let slab = engine.storage_slab_pressure(shard_id, false, false);
+            let dirty_bucket_count = engine.dirty_bucket_count(shard_id) as usize;
+            // The buckets a dump could take this round: the dirty ones, capped as the plan caps
+            // them. The plan's own figure also reads its dump gate; this one is for the report and
+            // the score only, and gates nothing.
+            let selected_dirty_bucket_count = match options.max_dump_buckets_per_round {
+                0 => dirty_bucket_count,
+                cap => dirty_bucket_count.min(cap),
+            };
+            let figures = PressureFigures {
+                dirty_bucket_count,
+                selected_dirty_bucket_count,
+                undumped_wal_records: engine.undumped_wal_records(shard_id),
+                undumped_wal_bytes: engine.undumped_wal_bytes(shard_id),
+                stale_block_slab_count: slab.stale_block_slab_ids.len(),
+                reclaim_candidate_count: slab.reclaim_candidates.len(),
+                delayed_destroy_slab_count: slab.delayed_destroy_reports.len(),
+                reclaimable_physical_bytes: slab.delayed_destroy_bytes(),
+                bucket_summaries: None,
+            };
+            let slabs = RoundSlabs {
+                stale_block_slab_ids: slab.stale_block_slab_ids,
+                reclaim_candidates: slab.reclaim_candidates,
+            };
+            (None, figures, slabs)
+        };
         let plan_us = phase_started.elapsed().as_micros() as u64;
         let phase_started = std::time::Instant::now();
         let cache = self.inner.engine.cache().pressure_snapshot();
@@ -1142,43 +1268,39 @@ fn record_pressure_phases(
         (
             StorageManagerPressureSnapshot {
                 shard_id,
-                dirty_bucket_count: plan.dirty_bucket_count,
-                selected_dirty_bucket_count: plan.selected_dump_buckets.len(),
-                undumped_wal_records: plan.undumped_wal_records,
+                dirty_bucket_count: figures.dirty_bucket_count,
+                selected_dirty_bucket_count: figures.selected_dirty_bucket_count,
+                undumped_wal_records: figures.undumped_wal_records,
                 // BYTES, as the field says. This was the record count copied into a field named for
                 // bytes, which is what the byte gate would have read had anything read it.
-                wal_bytes: undumped_wal_bytes,
+                wal_bytes: figures.undumped_wal_bytes,
                 index_log_bytes: log_pressure.index_log_bytes,
-                stale_block_slab_count: plan.stale_block_slab_ids.len(),
-                reclaim_candidate_count: plan.reclaim_candidates.len(),
-                reclaimable_physical_bytes: plan.reclaimable_physical_bytes,
+                stale_block_slab_count: figures.stale_block_slab_count,
+                reclaim_candidate_count: figures.reclaim_candidate_count,
+                reclaimable_physical_bytes: figures.reclaimable_physical_bytes,
                 block_slab_stale_density_basis_points: 0,
                 cache_memory_bytes: cache.memory_bytes,
                 cache_disk_bytes: cache.disk_bytes,
                 bucket_index_resident_bytes,
                 eviction_memory_pressure_bytes,
                 memory_cache_pressure_score,
-                live_block_summaries_measured: plan.bucket_summaries.is_some(),
+                live_block_summaries_measured: figures.bucket_summaries.is_some(),
                 // 0 when the round did not walk. The flag above is what says which 0 this is.
-                expired_bucket_object_scan_debt: plan
-                    .bucket_summaries
-                    .as_ref()
-                    .map(|summaries| summaries.len())
-                    .unwrap_or(0),
-                delayed_destroy_slab_count: plan.delayed_destroy_block_slab_ids.len(),
-                delayed_destroy_bytes: plan.reclaimable_physical_bytes,
+                expired_bucket_object_scan_debt: figures.bucket_summaries.unwrap_or(0),
+                delayed_destroy_slab_count: figures.delayed_destroy_slab_count,
+                delayed_destroy_bytes: figures.reclaimable_physical_bytes,
                 follower_cursor_retention_blockers: 0,
                 raft_snapshot_retention_blockers: 0,
-                compaction_debt_model_count: usize::from(!plan.stale_block_slab_ids.is_empty()),
-                compaction_debt_score: plan.reclaimable_physical_bytes,
+                compaction_debt_model_count: usize::from(figures.stale_block_slab_count > 0),
+                compaction_debt_score: figures.reclaimable_physical_bytes,
                 // The dirty COUNT, not the ranked list: a capped plan ranks only what its cap reaches.
-                total_pressure_score: plan
+                total_pressure_score: figures
                     .dirty_bucket_count
-                    .saturating_add(plan.selected_dump_buckets.len())
+                    .saturating_add(figures.selected_dirty_bucket_count)
                     as u64
-                    + plan.undumped_wal_records
+                    + figures.undumped_wal_records
                     + log_pressure.index_log_bytes
-                    + plan.reclaimable_physical_bytes
+                    + figures.reclaimable_physical_bytes
                     + cache.memory_bytes
                     + cache.disk_bytes
                     + bucket_index_resident_bytes,
@@ -1186,6 +1308,7 @@ fn record_pressure_phases(
                 foreground_queue_depth,
             },
             plan,
+            slabs,
             [
                 ("pressure_snapshot.plan", plan_us),
                 ("pressure_snapshot.cache", cache_us),
@@ -1269,9 +1392,16 @@ fn record_pressure_phases(
         // The stage walk counters are read-and-cleared at each stage boundary, so the first span
         // must not inherit whatever ran before this round.
         let mut spans = LoopSpans::start();
-        let (pressure, lifecycle_plan, pressure_phases) = self.storage_manager_pressure_snapshot_with_phase_details(
-            shard_id, &options, detailed_report,
+        // A DETAILED round builds its plan here, for its report. A loop round reads counters and
+        // the slab half only; the plan is built later, once, by a stage past its gate, or never.
+        let (pressure, built_plan, round_slabs, pressure_phases) = self.storage_manager_pressure_snapshot_with_phase_details(
+            shard_id, &options, detailed_report, detailed_report,
         );
+        let mut lifecycle_plan = RoundPlan {
+            plan: built_plan,
+            request: Self::pressure_plan_request(shard_id, &options),
+            detailed_report,
+        };
         {
             // The backlog the loop just read, kept where a scrape can see it.
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
@@ -1710,15 +1840,22 @@ fn record_pressure_phases(
             relocate_skip,
         ));
 
-        if options.enable_block_gc && scan_page_slabs && lifecycle_plan.reasons.iter()
-            .any(|reason| reason == "slot_dump_refresh_after_relocation")
-        {
+        // THE STALE SLAB FIRST, THEN THE PLAN. The plan gives the relocation-refresh reason only when
+        // a slab no live block names exists (`relocation_dump_selection` reads the stale set), so
+        // the counter is an exact gate and a round with no stale slab builds no plan to learn that.
+        let relocation_selection = (options.enable_block_gc
+            && scan_page_slabs
+            && pressure.stale_block_slab_count > 0)
+            .then(|| lifecycle_plan.get(&self.inner.engine))
+            .filter(|plan| plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"))
+            .map(|plan| plan.selected_dump_buckets.clone());
+        if let Some(relocation_selection) = relocation_selection {
             // Publish relocated addresses before deciding which old segments can be retired.
             let relocation_dump_started = std::time::Instant::now();
             let response = self.apply_storage_lifecycle_with_report_details(
                 StorageLifecycleRequest {
                     shard_id,
-                    selected_dump_buckets: lifecycle_plan.selected_dump_buckets.clone(),
+                    selected_dump_buckets: relocation_selection,
                     // BOUNDED BY THE PLAN: the selection is the dirty buckets plus a capped slice of
                     // the buckets the relocation still needs refreshed (`relocation_dump_selection`),
                     // and the next round takes the rest. The history below is why it was not.
@@ -1842,7 +1979,7 @@ fn record_pressure_phases(
             // published live-bytes tally immediately before each irreversible step, so a live or
             // current slab below the floor is refused. No dump manifest pins a slab any more: a load
             // installs none, so nothing recovers from the slabs one names.
-            let retain_block_slabs_from_id = lifecycle_plan
+            let retain_block_slabs_from_id = round_slabs
                 .stale_block_slab_ids
                 .iter()
                 .max()
@@ -2327,6 +2464,8 @@ fn record_pressure_phases(
         } else {
             StageProgress::Idle
         };
+        // Every stage has asked what it needed of the plan by now; the report carries what was built.
+        let lifecycle_plan = lifecycle_plan.into_report();
         if let Some(purge) = block_purge_report {
             record_purge_work(&mut lifecycle_report, &lifecycle_plan, purge, detailed_report);
         }

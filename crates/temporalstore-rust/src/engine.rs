@@ -105,6 +105,11 @@ pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_b
 mod storage_lifecycle_methods;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
+pub(crate) use storage_lifecycle_methods::StorageSlabPressure;
+#[cfg(test)]
+pub(crate) use storage_lifecycle_methods::{
+    calling_thread_lifecycle_plan_builds, calling_thread_slab_pressure_builds,
+};
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT;
 #[cfg(test)]
