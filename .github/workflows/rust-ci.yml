@@ -2423,7 +2423,6 @@ jobs:
             data_node::tests::part3::the_block_gc_budget_reaches_the_periodic_loop \
             index_log::index_log_sweep_bound::the_default_entry_budget_belongs_to_the_path_that_runs_when_asked \
             data_node::tests::part3::an_idle_shard_stops_accumulating_slabs \
-            data_node::tests::part3::a_dump_manifest_holds_back_the_slabs_its_whole_shard_index_will_install \
             engine::tests::part4::the_index_gc_byte_threshold_counts_removable_bytes_not_the_whole_log \
             data_node::tests::part3::the_shipped_default_bounds_the_log_by_size \
             data_node::tests::part3::a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses \
@@ -3472,34 +3471,6 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-leadership.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (a shard whose dumps cannot be listed does not open, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # A failed dump manifest listing refuses the shard open; it must not read as "no dump".
-          # Pinned by exact name.
-          t=engine::tests::a_shard_whose_dumps_cannot_be_listed_does_not_open::a_shard_whose_dumps_cannot_be_listed_does_not_open
-          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-load-listing.log
-          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-load-listing.log | head -1)
-          if [ "$ran" != "1" ]; then
-            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
-            exit 1
-          fi
-          grep -q 'test result: ok. 1 passed' /tmp/pin-load-listing.log || { echo "::error::$t did not pass"; exit 1; }
-      - name: cargo test (an unreadable manifest listing destroys no slab, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # A failed dump manifest listing refuses the collection round and destroys nothing; it
-          # must not read as "no manifest". Pinned by exact name.
-          t=data_node::tests::an_unreadable_manifest_listing_destroys_no_slab::an_unreadable_manifest_listing_destroys_no_slab
-          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-listing.log
-          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-listing.log | head -1)
-          if [ "$ran" != "1" ]; then
-            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
-            exit 1
-          fi
-          grep -q 'test result: ok. 1 passed' /tmp/pin-listing.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (a command on an unlimited engine takes no quota lock, hard gate)
         timeout-minutes: 20
         run: |

@@ -1220,20 +1220,8 @@ impl TemporalEngine {
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
-        let manifest_scan = list_reclaim_manifests_at(&self.index_dir);
-        let manifest_scan_failed = manifest_scan.is_err();
-        let manifests = manifest_scan.unwrap_or_default();
-        let mut manifest_block_slab_ids = manifests
-            .iter()
-            .flat_map(|manifest| manifest.block_slab_ids.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        manifest_block_slab_ids.sort_unstable();
-        let manifest_set = manifest_block_slab_ids
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>();
+        // No dump manifest holds a slab: a load installs none, so nothing reads the slabs one names.
+        let manifest_block_slab_ids: Vec<u64> = Vec::new();
         // Registered readers are merged here, in the one place every caller's plan is built, so
         // the cycle, the loop's collection and the purge all honour them without each being told.
         let mut shared_store_cursors = shared_store_cursors.into_iter().collect::<Vec<_>>();
@@ -1250,14 +1238,6 @@ impl TemporalEngine {
         let now = now_ms();
         let mut dependency_blocks = Vec::new();
         for block_slab_id in &candidate_block_slab_ids {
-            if manifest_scan_failed {
-                dependency_blocks.push(StorageBlockGcDependencyBlock {
-                    block_slab_id: *block_slab_id,
-                    dependency: "dump_manifest_unreadable".to_string(),
-                    reason: "retained dump ownership could not be verified".to_string(),
-                    ..StorageBlockGcDependencyBlock::default()
-                });
-            }
             if live_set.contains(block_slab_id) {
                 dependency_blocks.push(StorageBlockGcDependencyBlock {
                     block_slab_id: *block_slab_id,
@@ -1265,21 +1245,6 @@ impl TemporalEngine {
                     owner_id: format!("shard:{shard_id}"),
                     reason: "indexed live block references still point at this block segment"
                         .to_string(),
-                    ..StorageBlockGcDependencyBlock::default()
-                });
-            }
-            if manifest_set.contains(block_slab_id) {
-                let owner_id = manifests
-                    .iter()
-                    .filter(|manifest| manifest.block_slab_ids.contains(block_slab_id))
-                    .map(|manifest| manifest.manifest_id.clone())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                dependency_blocks.push(StorageBlockGcDependencyBlock {
-                    block_slab_id: *block_slab_id,
-                    dependency: "slot_dump_manifest".to_string(),
-                    owner_id,
-                    reason: "slot dump manifest still names this block segment".to_string(),
                     ..StorageBlockGcDependencyBlock::default()
                 });
             }
@@ -1940,16 +1905,6 @@ impl TemporalEngine {
                 }
             }
         };
-        let manifests = match list_reclaim_manifests_at(&self.index_dir) {
-            Ok(manifests) => manifests,
-            // Recovery can skip damaged dumps; physical deletion cannot assume they own nothing.
-            Err(error) => {
-                return Err(Status::error("page_gc_ownership_unavailable", error.to_string()));
-            }
-        };
-        for manifest in manifests {
-            live_block_slab_ids.extend(manifest.block_slab_ids.iter().copied());
-        }
         let mut selected = request
             .purge_delayed_destroy_slab_ids
             .as_ref()

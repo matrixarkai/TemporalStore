@@ -1617,137 +1617,23 @@ fn record_pressure_phases(
         } else {
             None
         };
-        // THE INDEX IS DUMPED BEFORE THE SLABS IT NAMED ARE COLLECTED.
-        //
-        // A dump manifest embeds the whole index image, so the ones written before a relocation
-        // still name the slab it emptied, and coverage retention keeps each while it is the newest
-        // cover of the buckets it dumped. On a shard with no new writes those buckets are never
-        // dumped again, so the emptied slab stayed pinned for ever: the collector refused it every
-        // round ("slot dump manifest still names this block segment"), it was never quarantined,
-        // and its space was never returned. Dumping the buckets whose newest cover names a stale
-        // slab makes a newer image their cover; the old manifests then cover nothing, the prune in
-        // this same request drops them, and the collection below can take the slab.
-        // `aged_quarantine_purges_and_preserves_twenty_thousand_values` holds this, and the
-        // planted switch `TS_PLANT_NO_DUMP_BEFORE_SLAB_COLLECTION` must turn it red.
-        if options.enable_block_gc
-            && scan_page_slabs
-            && stale_block_pressure
-            && std::env::var_os("TS_PLANT_NO_DUMP_BEFORE_SLAB_COLLECTION").is_none()
-        {
-            let stale = lifecycle_plan
-                .stale_block_slab_ids
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<u64>>();
-            let pinning_buckets = if stale.is_empty() {
-                Vec::new()
-            } else {
-                self.inner
-                    .engine
-                    .buckets_whose_newest_dump_names(shard_id, &stale)
-                    .unwrap_or_default()
-            };
-            if !pinning_buckets.is_empty() {
-                let pinned_dump_started = std::time::Instant::now();
-                let response = self.apply_storage_lifecycle_with_report_details(
-                    StorageLifecycleRequest {
-                        shard_id,
-                        selected_dump_buckets: pinning_buckets,
-                        prune_bucket_dump_manifests: true,
-                        roll_forward_bucket_dump_installs: true,
-                        follower_replay_cursors: options.follower_replay_cursors.clone(),
-                        block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
-                        block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
-                        block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
-                        block_gc_raft_install_floor_slab_id: options
-                            .block_gc_raft_install_floor_slab_id,
-                        ..StorageLifecycleRequest::default()
-                    },
-                    detailed_report,
-                );
-                if !response.status.ok {
-                    status = response.status.clone();
-                }
-                if lifecycle_report.is_none() {
-                    lifecycle_report = Some(response.report);
-                }
-                super::task_execution::record_gc_phase(
-                    &self.inner,
-                    "pinned_dump",
-                    pinned_dump_started,
-                );
-            }
-        }
         if options.enable_block_gc && scan_page_slabs && stale_block_pressure {
-            // The floor is a MIN over the stale slabs, so a stale slab that can never be deleted
-            // freezes it -- and one always can be. `run_gc_inner` treats every slab named by a
-            // bucket dump manifest as live, so the moment a dump exists, the slab it names is
-            // stale (its blocks have moved) and retained (the manifest needs it). `min` then sits
-            // on that slab for ever, the floor never advances, and every slab compaction rolls
-            // afterwards is above it and permanently out of reach.
+            // THE HIGHEST STALE SLAB, plus one. The predicate downstream is
+            // `block_slab_id < retain_from_block_slab_id` (`block_store_gc.rs`), so a floor of
+            // `min + 1` would admit exactly one slab however many are collectable, and no per-round
+            // bound on this stage could be told from its own absence. The storage-manager cycle takes
+            // `max` over its candidates too.
             //
-            // Measured before this: the floor froze at 2 while stale slabs climbed to nine and the
-            // collector removed nothing, on a store nobody was writing to. That is the same shape
-            // as #1516, where a reclaim frontier taken as a min over every bucket was pinned for
-            // ever by one clean bucket -- a min over a set with an immovable member.
-            //
-            // So take the min over the slabs that are actually candidates: stale AND not pinned by
-            // a manifest. Excluding them does not make them deletable -- `gc_slabs_before_..`
-            // checks `is_live` itself and still refuses them -- it only stops them dictating how
-            // far back the round is allowed to look.
-            // `Err` when the listing cannot be read: then there is no floor (below), and the
-            // collection the floor feeds collects no slab this round.
-            let manifest_pinned_block_slab_ids = self
-                .inner
-                .engine
-                .bucket_dump_manifest_block_slab_ids(shard_id);
-            // THE HIGHEST COLLECTABLE STALE SLAB, NOT THE LOWEST, and this is what lets a
-            // per-round budget mean anything here.
-            //
-            // The predicate downstream is `block_slab_id < retain_from_block_slab_id`
-            // (`block_store_gc.rs`), so a floor of `min + 1` admits EXACTLY ONE slab -- the
-            // lowest -- however many are collectable. Every per-round bound on this stage was
-            // therefore unreachable on this path at every setting: the candidate set could not
-            // exceed one, so `max_destroy_slabs` (500 shipped), the physical-byte ceiling and the
-            // garbage floor had nothing to bound, and `skipped_by_budget_count` could not be
-            // anything but 0.
-            //
-            // MEASURED in `the_block_gc_budget_reaches_the_periodic_loop`: against 6 collectable
-            // slabs, a round bounded at one slab removed 1 and a round with NO bound also removed
-            // 1. A bound that cannot be told from its own absence is not a bound.
-            //
-            // The storage-manager cycle has always taken `max` over its candidates
-            // (`storage_manager_cycle.rs`), so this is the two pipelines agreeing rather than a
-            // new policy.
-            //
-            // WHY `min` WAS HERE, AND WHY `max` DOES NOT BRING THAT BACK. `min` was chosen so one
-            // immovable slab could not freeze the floor: a stale slab named by a durable
-            // bucket-dump manifest is retained for ever, and a `max` over a set containing it
-            // would sit on it. The `filter` above already removes the manifest-pinned slabs from
-            // the set being reduced, so they cannot dictate the ceiling whichever reduction is
-            // used -- the filter is what answers that objection, not the choice of `min`.
-            //
-            // AND RAISING THE FLOOR ONLY WIDENS WHAT IS OFFERED, never what is destroyed.
-            // `gc_slabs_before_with_live_refs_selected` re-checks `!is_current`, `!is_live` and
-            // the published live-bytes tally immediately before each irreversible step, and
-            // `run_gc_inner` puts every slab a retained manifest names into the live set. So a
-            // live, current or manifest-pinned slab below the new floor is refused exactly as it
-            // was before.
-            let retain_block_slabs_from_id = manifest_pinned_block_slab_ids.as_ref().ok().and_then(|manifest_pinned_block_slab_ids| lifecycle_plan
+            // RAISING THE FLOOR ONLY WIDENS WHAT IS OFFERED, never what is destroyed:
+            // `gc_slabs_before_with_live_refs_selected` re-checks `!is_current`, `!is_live` and the
+            // published live-bytes tally immediately before each irreversible step, so a live or
+            // current slab below the floor is refused. No dump manifest pins a slab any more: a load
+            // installs none, so nothing recovers from the slabs one names.
+            let retain_block_slabs_from_id = lifecycle_plan
                 .stale_block_slab_ids
                 .iter()
-                .filter(|slab_id| !manifest_pinned_block_slab_ids.contains(slab_id))
                 .max()
-                .map(|slab_id| slab_id.saturating_add(1))
-                // Every stale slab is manifest-pinned: nothing to collect this round, and the
-                // floor must not fall back to 0 -- that would read as "retain nothing".
-                .or_else(|| {
-                    lifecycle_plan
-                        .stale_block_slab_ids
-                        .iter()
-                        .max()
-                        .map(|slab_id| slab_id.saturating_add(1))
-                }));
+                .map(|slab_id| slab_id.saturating_add(1));
             let response = run_gc_inner(
                 &self.inner,
                 GcRequest {

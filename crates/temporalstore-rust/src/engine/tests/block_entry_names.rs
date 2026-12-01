@@ -1535,8 +1535,7 @@ fn an_omitted_block_handle_restores_to_a_different_key_under_the_new_generation_
 /// AND THE FOLD IS DRIVEN EXPLICITLY, because the default load path does not reach it:
 /// `index_log_replay_reach::the_default_load_path_does_not_fold_the_index_log_and_the_checked_one_does`
 /// measures that `load_shard` calls `load_index_base_only` and never folds, and that the fold is
-/// reached from the `TS_WAL_LEGACY_RECOVERY` arm and from `install_latest_manifest_if_newer_on_load`
-/// through `load_index_checked`. That is a second, independent layer of why this is not a
+/// reached from the `TS_WAL_LEGACY_RECOVERY` arm through `load_index_checked_with_catalog`. That is a second, independent layer of why this is not a
 /// migration -- but it is the weaker one, since an operator can flip that flag, so this test drives
 /// the FOLDING arm and makes the claim there.
 #[test]
