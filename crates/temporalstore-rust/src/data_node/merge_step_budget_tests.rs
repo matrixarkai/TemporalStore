@@ -46,7 +46,6 @@ fn runtime_after_a_burst(dir: &std::path::Path) -> DataNodeRuntime {
                 shard_id: 1,
                 config: crate::control::Config { version: 2, async_storage: false, ..Default::default() },
             })
-            .status
             .ok
     );
     for hash in 0..HASHES {
