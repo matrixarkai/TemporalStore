@@ -10,6 +10,11 @@ struct Record {
     expected: usize,
     matching: usize,
     others: Option<Box<BTreeMap<usize, usize>>>,
+    /// The bytes of the blocks its live registrations name, one length per registration, kept
+    /// beside `live` under the same lock. A packed frame registered under several of its fields
+    /// counts once per field, as the registrations do. A log piece's live bytes are a range sum of
+    /// these, the same way its live count is a range sum of `live`.
+    bytes: u64,
 }
 
 impl Record {
@@ -76,18 +81,19 @@ struct Scope {
 }
 
 impl Scope {
-    fn add(&mut self, sequence: u64, expected: usize) {
+    fn add(&mut self, sequence: u64, expected: usize, bytes: u64) {
         let record = self.records.entry(sequence).or_default();
         self.incomplete -= usize::from(record.incomplete());
         record.live = record
             .live
             .checked_add(1)
             .expect("registration count exhausted");
+        record.bytes = record.bytes.saturating_add(bytes);
         record.add_expected(expected);
         self.incomplete += usize::from(record.incomplete());
     }
 
-    fn remove(&mut self, sequence: u64, expected: usize) {
+    fn remove(&mut self, sequence: u64, expected: usize, bytes: u64) {
         let record = self
             .records
             .get_mut(&sequence)
@@ -95,6 +101,7 @@ impl Scope {
         self.incomplete -= usize::from(record.incomplete());
         record.remove_expected(expected);
         record.live -= 1;
+        record.bytes = record.bytes.saturating_sub(bytes);
         self.incomplete += usize::from(record.incomplete());
         if record.live == 0 {
             self.records.remove(&sequence);
@@ -122,19 +129,19 @@ pub(super) struct RegistrationRecords {
 }
 
 impl RegistrationRecords {
-    fn add(&mut self, owner: usize, shard: ShardId, sequence: u64, expected: usize) {
+    fn add(&mut self, owner: usize, shard: ShardId, sequence: u64, expected: usize, bytes: u64) {
         self.scopes
             .entry((owner, shard))
             .or_default()
-            .add(sequence, expected);
+            .add(sequence, expected, bytes);
     }
 
-    fn remove(&mut self, owner: usize, shard: ShardId, sequence: u64, expected: usize) {
+    fn remove(&mut self, owner: usize, shard: ShardId, sequence: u64, expected: usize, bytes: u64) {
         let scope = self
             .scopes
             .get_mut(&(owner, shard))
             .expect("registration scope exists");
-        scope.remove(sequence, expected);
+        scope.remove(sequence, expected, bytes);
         if scope.records.is_empty() {
             self.scopes.remove(&(owner, shard));
         }
@@ -142,15 +149,19 @@ impl RegistrationRecords {
 }
 
 impl LocalWriteAheadLogStore {
+    /// Register one block at `sequence`, retiring the location it replaces (an overwrite).
+    /// `bytes` is the block's length; it joins `sequence`'s byte sum, and a replaced location's
+    /// bytes leave its own.
     pub(crate) fn replace_block_location(
         &self,
         owner: usize,
         shard: ShardId,
         sequence: u64,
         expected: usize,
-        previous: Option<(&LocalWriteAheadLogStore, u64, usize)>,
+        bytes: u64,
+        previous: Option<(&LocalWriteAheadLogStore, u64, usize, u64)>,
     ) {
-        let same = previous.is_some_and(|(store, _, _)| self.same_log(store));
+        let same = previous.is_some_and(|(store, _, _, _)| self.same_log(store));
         {
             let coordinator = self.group_commit_coordinator(shard);
             let mut retention = coordinator
@@ -158,29 +169,46 @@ impl LocalWriteAheadLogStore {
                 .lock()
                 .expect("registration records lock poisoned");
             let records = &mut retention.registrations;
-            records.add(owner, shard, sequence, expected);
-            if let Some((_, sequence, expected)) = previous.filter(|_| same) {
-                records.remove(owner, shard, sequence, expected);
+            records.add(owner, shard, sequence, expected, bytes);
+            if let Some((_, sequence, expected, bytes)) = previous.filter(|_| same) {
+                records.remove(owner, shard, sequence, expected, bytes);
             }
         }
         // Publish the new owner's floor before retiring the old owner's claim.
-        if let Some((store, sequence, expected)) = previous.filter(|_| !same) {
-            store.remove_block_location(owner, shard, sequence, expected);
+        if let Some((store, sequence, expected, bytes)) = previous.filter(|_| !same) {
+            store.remove_block_location(owner, shard, sequence, expected, bytes);
         }
     }
 
+    /// Retire one registration: a delete, an expiry, or a move of the block out of the log.
     pub(crate) fn remove_block_location(
         &self,
         owner: usize,
         shard: ShardId,
         sequence: u64,
         expected: usize,
+        bytes: u64,
     ) {
         self.group_commit_coordinator(shard).read_retention
             .lock()
             .expect("registration records lock poisoned")
             .registrations
-            .remove(owner, shard, sequence, expected);
+            .remove(owner, shard, sequence, expected, bytes);
+    }
+
+    /// `(sequence, bytes)` for every sequence with a live registration in this scope, lowest
+    /// first: the oracle a range sum of the same bytes is tested against.
+    pub(crate) fn registered_bytes_by_sequence(&self, owner: usize, shard: ShardId) -> Vec<(u64, u64)> {
+        let Some(coordinator) = self.existing_group_commit_coordinator(shard) else {
+            return Vec::new();
+        };
+        let retention = coordinator.read_retention.lock().expect("registration records lock poisoned");
+        retention
+            .registrations
+            .scopes
+            .get(&(owner, shard))
+            .map(|scope| scope.records.iter().map(|(sequence, record)| (*sequence, record.bytes)).collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn registered_block_floor(&self, owner: usize, shard: ShardId) -> Option<u64> {
@@ -261,8 +289,8 @@ mod tests {
         for _ in 0..20_000 {
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
             let slot = (random >> 16) as usize % slots.len();
-            if let Some((owner, shard, sequence, expected)) = slots[slot].take() {
-                index.remove(owner, shard, sequence, expected);
+            if let Some((owner, shard, sequence, expected, bytes)) = slots[slot].take() {
+                index.remove(owner, shard, sequence, expected, bytes);
             }
             if random & 7 != 0 {
                 let value = (
@@ -270,18 +298,27 @@ mod tests {
                     1 + (random >> 12) % 2,
                     (random >> 20) % 32,
                     (random >> 30) as usize % 8,
+                    (random >> 40) % 1000,
                 );
-                index.add(value.0, value.1, value.2, value.3);
+                index.add(value.0, value.1, value.2, value.3, value.4);
                 slots[slot] = Some(value);
             }
             for owner in 1..=2 {
                 for shard in 1..=2 {
                     let mut records = BTreeMap::<u64, Vec<usize>>::new();
-                    for &(held, partition, sequence, expected) in slots.iter().flatten() {
+                    let mut bytes = BTreeMap::<u64, u64>::new();
+                    for &(held, partition, sequence, expected, length) in slots.iter().flatten() {
                         if held == owner && partition == shard {
                             records.entry(sequence).or_default().push(expected);
+                            *bytes.entry(sequence).or_default() += length;
                         }
                     }
+                    let held_bytes: BTreeMap<u64, u64> = index
+                        .scopes
+                        .get(&(owner, shard))
+                        .map(|scope| scope.records.iter().map(|(sequence, record)| (*sequence, record.bytes)).collect())
+                        .unwrap_or_default();
+                    assert_eq!(held_bytes, bytes, "per-sequence registered bytes drifted from the slot model");
                     let wanted_floor = records.first_key_value().map(|(sequence, _)| *sequence);
                     let wanted_holes = records.values().any(|expected| {
                         expected[0] == 0
@@ -305,29 +342,29 @@ mod tests {
                 }
             }
         }
-        for (owner, shard, sequence, expected) in slots.into_iter().flatten() {
-            index.remove(owner, shard, sequence, expected);
+        for (owner, shard, sequence, expected, bytes) in slots.into_iter().flatten() {
+            index.remove(owner, shard, sequence, expected, bytes);
         }
         assert!(index.scopes.is_empty());
     }
 
     #[test]
     fn uniform_expectations_stay_inline_and_conflicts_release_their_storage() {
-        assert!(std::mem::size_of::<Record>() <= 4 * std::mem::size_of::<usize>());
+        assert!(std::mem::size_of::<Record>() <= 5 * std::mem::size_of::<usize>());
         let mut scope = Scope::default();
         for _ in 0..500 {
-            scope.add(7, 500);
+            scope.add(7, 500, 1);
         }
         assert!(!scope.has_holes());
         assert!(scope.records[&7].others.is_none());
-        scope.add(7, 0);
+        scope.add(7, 0, 1);
         assert!(scope.has_holes());
-        scope.remove(7, 0);
+        scope.remove(7, 0, 1);
         assert!(!scope.has_holes());
         assert!(scope.records[&7].others.is_none());
-        scope.add(9, 1);
+        scope.add(9, 1, 1);
         assert!(scope.has_holes());
-        scope.add(8, 1);
+        scope.add(8, 1, 1);
         assert!(!scope.has_holes());
     }
 }

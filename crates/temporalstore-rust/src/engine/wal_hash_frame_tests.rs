@@ -469,7 +469,7 @@ fn fold_tracking_activation_keeps_preexisting_fold_collisions_and_is_idempotent(
     let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
     let address = crate::block_store::ElementEntry::from_parts(crate::engine::HOT_BLOCK_SLAB_ID, 64, 48, None, None);
     let key = (11, crate::engine::live_block_key(&address));
-    let location = Arc::new((wal.clone(), 1, 1, 1, Some(0)));
+    let location = Arc::new((wal.clone(), 1, 1, 1, Some(0), 0));
     let folded = install(&blocks, 1, key, location);
     register_at(&blocks, 1, folded, None, 2, 2, &wal);
     for _ in 0..2 {
@@ -493,7 +493,7 @@ fn enabled_empty_fold_headers_survive_churn_and_clear_with_the_shard() {
     for offset in 1..=8 {
         let address = crate::block_store::ElementEntry::from_parts(crate::engine::HOT_BLOCK_SLAB_ID, offset, 48, None, None);
         let key = (11, crate::engine::live_block_key(&address));
-        let location = Arc::new((wal.clone(), offset, offset, 1, Some(0)));
+        let location = Arc::new((wal.clone(), offset, offset, 1, Some(0), 0));
         let folded = install(&blocks, 1, key, location.clone());
         retire(&blocks, 1, &RegistrationRetirement {
             folded_key: folded, log_id: offset, sequence: offset,
@@ -551,7 +551,7 @@ fn measure_physical_index_coverage_allocations() {
 fn measure_lazy_logical_fold_tracking_allocations() {
     let dir = tempfile::tempdir().unwrap();
     let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
-    let location = Arc::new((wal, 1, 1, 1, Some(0)));
+    let location = Arc::new((wal, 1, 1, 1, Some(0), 0));
     let keys: Vec<_> = (0..4096).map(|object| block_key(object, Some("field"))).collect();
     for enabled in [false, true] {
         let mut entries = ShardRegistrations::default();

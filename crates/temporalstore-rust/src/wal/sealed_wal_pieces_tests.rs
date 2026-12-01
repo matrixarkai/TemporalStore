@@ -95,7 +95,7 @@ fn a_sealed_piece_with_no_live_value_goes_and_the_first_piece_in_use_stops_the_w
     let pieces = store.sealed_wal_pieces(SHARD);
     assert!(pieces.len() >= 4, "only {} sealed pieces", pieces.len());
     let (oldest, second) = (pieces[0], pieces[1]);
-    store.replace_block_location(OWNER, SHARD, second.first_sequence, 1, None);
+    store.replace_block_location(OWNER, SHARD, second.first_sequence, 1, 200, None);
 
     // A frontier inside the oldest piece takes nothing.
     let (none, _) = store.drop_sealed_pieces_with_no_live_value(SHARD, oldest.last_sequence).unwrap();
@@ -157,7 +157,7 @@ fn each_sealed_piece_counts_the_live_values_registered_against_its_records() {
     let registered: std::collections::BTreeSet<u64> =
         sequences[..sequences.len() / 2].iter().copied().collect();
     for sequence in &registered {
-        store.replace_block_location(OWNER, SHARD, *sequence, EXPECTED, None);
+        store.replace_block_location(OWNER, SHARD, *sequence, EXPECTED, 200, None);
     }
 
     let model = |registered: &std::collections::BTreeSet<u64>, piece: &SealedWalPiece| {
@@ -179,7 +179,7 @@ fn each_sealed_piece_counts_the_live_values_registered_against_its_records() {
     let first = counted[0].0;
     let mut remaining = registered.clone();
     for sequence in registered.range(first.first_sequence..=first.last_sequence) {
-        store.remove_block_location(OWNER, SHARD, *sequence, EXPECTED);
+        store.remove_block_location(OWNER, SHARD, *sequence, EXPECTED, 200);
         remaining.remove(sequence);
     }
     let after = store.sealed_wal_piece_live_values(SHARD);

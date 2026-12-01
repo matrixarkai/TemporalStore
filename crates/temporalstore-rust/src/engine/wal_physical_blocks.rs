@@ -348,6 +348,7 @@ pub(super) fn recover(
                         record.sequence,
                         expected,
                         Some(index),
+                        record.staged_blocks.get(index).map_or(0, |block| block.bytes.len() as u64),
                     )),
                 )
             })
@@ -1102,14 +1103,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
         let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
-        install(&blocks, 2, locator_key(1), Arc::new((wal.clone(), 1, 1, 1, Some(0))));
+        install(&blocks, 2, locator_key(1), Arc::new((wal.clone(), 1, 1, 1, Some(0), 1)));
         let held_cell = cell(blocks.store_id(), 2).expect("shard 2 has a cell");
         let held = held_cell.lock().unwrap();
         let (done, finished) = std::sync::mpsc::channel();
         let worker_blocks = blocks.clone();
         let worker_wal = wal.clone();
         let handle = std::thread::spawn(move || {
-            install(&worker_blocks, 1, locator_key(5), Arc::new((worker_wal, 2, 2, 1, Some(0))));
+            install(&worker_blocks, 1, locator_key(5), Arc::new((worker_wal, 2, 2, 1, Some(0), 1)));
             let found = lookup(&worker_blocks, 1, locator_key(5).0, locator_key(5).1);
             let _ = done.send(found.is_some_and(|location| location.is_some()));
         });
@@ -1127,14 +1128,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
         let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
-        install(&blocks, 1, locator_key(3), Arc::new((wal.clone(), 1, 1, 1, Some(0))));
+        install(&blocks, 1, locator_key(3), Arc::new((wal.clone(), 1, 1, 1, Some(0), 1)));
         let before = cell(blocks.store_id(), 1).expect("shard 1 has a cell");
         clear_shard(blocks.store_id(), 1);
         let after = cell(blocks.store_id(), 1).expect("clearing a shard removed its cell");
         assert!(Arc::ptr_eq(&before, &after), "clearing a shard replaced its cell");
         assert_eq!(count(&blocks, 1), 0, "clearing a shard left a registration");
         assert!(lookup(&blocks, 1, locator_key(3).0, locator_key(3).1).is_none(), "a cleared registration is still found");
-        install(&blocks, 1, locator_key(4), Arc::new((wal.clone(), 2, 2, 1, Some(0))));
+        install(&blocks, 1, locator_key(4), Arc::new((wal.clone(), 2, 2, 1, Some(0), 1)));
         assert!(lookup(&blocks, 1, locator_key(4).0, locator_key(4).1).is_some_and(|location| location.is_some()));
     }
 }

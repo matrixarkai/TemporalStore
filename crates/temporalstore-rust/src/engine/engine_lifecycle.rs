@@ -15,6 +15,15 @@ pub(super) struct ResidentStringCapture {
     pub(super) end: u32,
 }
 
+/// What a re-point frees in the resident store: the log-resident address the value had (its
+/// ticket offset and length on the log sentinel) and the routing slot it was filed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReleasedResident {
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+    pub(crate) slot: u32,
+}
+
 // A pre-existing unknown debt cannot be narrowed to the record being replayed.
 fn replay_unknown_owner_claims<'a>(
     shard: &ShardState,
@@ -3156,42 +3165,76 @@ impl TemporalEngine {
             // order among them) see the bucket this re-files.
             self.shards.with_handle_state_mut(&handle, |state| {
                 if let Some(shard) = state {
-                    // The slab write ran without the shard lock. A writer or deleter may
-                    // have superseded the captured address while it was in flight.
-                    if shard.string_address(&key).as_ref() != Some(&address) {
-                        return;
+                    if self
+                        .repoint_resident_string(shard_id, shard, &key, &address, durable, object_id, routing_bucket)
+                        .is_some()
+                    {
+                        moved += 1;
                     }
-                    let stored_key = shard
-                        .bucket_index
-                        .any_shared_object_key(key.as_ref())
-                        .unwrap_or_else(|| key.clone());
-                    shard.set_string_address(stored_key, &durable);
-                    super::upsert_bucket_index_block(
-                        shard,
-                        shard_id,
-                        "string",
-                        &key,
-                        None,
-                        durable,
-                        true,
-                    );
-                    // The index no longer names a synthetic slab for this object, so nothing can
-                    // resolve through its record any more.
-                    //
-                    // `None` is the kind, not a default: this loop walks `shard.strings` and
-                    // re-files under `"string"` with `None` four lines up, so the block it is
-                    // retiring is a whole-object block and its folded key is the object id itself.
-                    shard
-                        .wal_resident_blocks
-                        .remove(&super::block_in_wal::wal_resident_key(object_id, None));
-                    // Keep retirement under the same lock as publication, so it cannot
-                    // remove a registration installed by a subsequent writer.
-                    super::block_in_wal::deregister(&self.block_store, shard_id, object_id, None);
-                    moved += 1;
                 }
             });
         }
         moved
+    }
+
+    /// RE-POINT ONE LOG-RESIDENT STRING VALUE AT A BLOCK THAT NOW HOLDS ITS BYTES, in the one order
+    /// every caller shares -- the dump's mover and the log's own relocation alike. Under the shard
+    /// write lock:
+    ///
+    /// 1. the served address flips to `durable`, in the string map and the bucket index;
+    /// 2. the value's log-resident placement leaves `wal_resident_blocks`;
+    /// 3. its registration is retired, which releases its hold on the log's floor and sends
+    ///    `-bytes` to the registered-bytes sink;
+    /// 4. the returned [`ReleasedResident`] is what the resident store drops.
+    ///
+    /// `None`, and nothing changed, when `previous` is no longer the key's address: the block was
+    /// written without the shard lock, and a writer or deleter may have superseded the value while
+    /// it was in flight.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn repoint_resident_string(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+        key: &std::sync::Arc<str>,
+        previous: &crate::block_store::ElementEntry,
+        durable: crate::block_store::ElementEntry,
+        object_id: u64,
+        routing_bucket: u32,
+    ) -> Option<ReleasedResident> {
+        if shard.string_address(key).as_ref() != Some(previous) {
+            return None;
+        }
+        let stored_key = shard
+            .bucket_index
+            .any_shared_object_key(key.as_ref())
+            .unwrap_or_else(|| key.clone());
+        shard.set_string_address(stored_key, &durable);
+        super::upsert_bucket_index_block(
+            shard,
+            shard_id,
+            "string",
+            key,
+            None,
+            durable,
+            true,
+        );
+        // The index no longer names a synthetic slab for this object, so nothing can resolve
+        // through its record any more.
+        //
+        // `None` is the kind, not a default: a string is re-filed under `"string"` with `None`
+        // above, so the block it retires is a whole-object block and its folded key is the
+        // object id itself.
+        shard
+            .wal_resident_blocks
+            .remove(&super::block_in_wal::wal_resident_key(object_id, None));
+        // Retire under the same lock as publication, so it cannot remove a registration
+        // installed by a subsequent writer.
+        super::block_in_wal::deregister(&self.block_store, shard_id, object_id, None);
+        Some(ReleasedResident {
+            offset: previous.offset() as u64,
+            len: previous.length() as u64,
+            slot: routing_bucket,
+        })
     }
 
     /// How many log-resident registrations this shard holds.

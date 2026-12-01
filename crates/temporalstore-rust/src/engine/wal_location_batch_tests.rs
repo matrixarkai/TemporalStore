@@ -18,8 +18,8 @@ fn batched_locations_preserve_replacements_and_scope() {
     let other = crate::block_store::BlockStore::new(dir.path().join("other"));
     let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
     let keys: Vec<_> = (0..128).map(|i| (42, (3, i * 8, 8))).collect();
-    let old = Arc::new((wal.clone(), 1, 1, 128, Some(0)));
-    let current = Arc::new((wal, 2, 2, 128, Some(1)));
+    let old = Arc::new((wal.clone(), 1, 1, 128, Some(0), 0));
+    let current = Arc::new((wal, 2, 2, 128, Some(1), 0));
     let expected: Vec<_> = keys.iter().copied().map(folded).collect();
     assert_eq!(
         install_many(&blocks, 1, keys.iter().map(|key| (*key, old.clone()))),

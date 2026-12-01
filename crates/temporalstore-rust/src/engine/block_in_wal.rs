@@ -226,16 +226,19 @@ pub(super) fn take_staged() -> Vec<StagedBlock> {
 /// only durable copy is its record, so reclaim must never truncate below the lowest registered
 /// sequence (see [`min_registered_sequence`]).
 // Locator-only metadata; payload bytes belong to the byte-bounded cache or a temporary read.
-// The final count is zero when an index-only registration has not read its carrying record.
-type Registration = std::sync::Arc<(LocalWriteAheadLogStore, u64, u64, usize, Option<usize>)>;
+// The count is zero when an index-only registration has not read its carrying record.
+// (log, log id, sequence, expected count, block index in the record, block length in bytes)
+// The length is what the log's live-bytes tally counts; an index-only registration has not
+// read its block and records 0.
+type Registration = std::sync::Arc<(LocalWriteAheadLogStore, u64, u64, usize, Option<usize>, u64)>;
 
 fn track_location(owner: usize, shard: ShardId, location: &Registration, previous: Option<&Registration>) {
-    location.0.replace_block_location(owner, shard, location.2, location.3,
-        previous.map(|old| (&old.0, old.2, old.3)));
+    location.0.replace_block_location(owner, shard, location.2, location.3, location.5,
+        previous.map(|old| (&old.0, old.2, old.3, old.5)));
 }
 
 fn untrack_location(owner: usize, shard: ShardId, location: &Registration) {
-    location.0.remove_block_location(owner, shard, location.2, location.3);
+    location.0.remove_block_location(owner, shard, location.2, location.3, location.5);
 }
 
 fn packed_objects(outcomes: &[crate::wal::WalOutcomeItem]) -> std::collections::HashSet<u64> {
@@ -843,7 +846,8 @@ fn register_record_locations(
         .filter(|(index, _)| !physical_indices.contains(*index))
         .map(|(_, names)| names.len()).sum::<usize>()) + physical_blocks.len();
     let mut folded = physical::install_many(block_store, shard_id, physical_blocks.into_iter().map(|(key, index)| {
-        let location = Arc::new((store.clone(), log_id, sequence, expected, Some(index)));
+        let bytes = staged_blocks.get(index).map_or(0, |block| block.bytes.len() as u64);
+        let location = Arc::new((store.clone(), log_id, sequence, expected, Some(index), bytes));
         (key, location)
     }));
     folded.reserve(expected - folded.len());
@@ -883,7 +887,9 @@ fn register_record_locations(
                 }
                 continue;
             }
-            let location = std::sync::Arc::new((store.clone(), log_id, sequence, expected, Some(index)));
+            let location = std::sync::Arc::new((
+                store.clone(), log_id, sequence, expected, Some(index), block.bytes.len() as u64,
+            ));
             let mut install = |name: Option<std::sync::Arc<str>>| {
                 folded.push(wal_resident_key(block.object_id, name.as_deref()));
                 entries.insert((block.object_id, name), location.clone());
@@ -924,7 +930,7 @@ pub(super) fn register_at(
     if let Ok(mut entries) = cell.lock() {
         entries.insert(
             block_key(object_id, element_name),
-            std::sync::Arc::new((store.clone(), log_id, sequence, 0, None)),
+            std::sync::Arc::new((store.clone(), log_id, sequence, 0, None, 0)),
         );
     };
 }
@@ -974,7 +980,9 @@ pub(super) fn register_from_record(
     let Ok(mut entries) = cell.lock() else { return false };
     let mut found = std::collections::BTreeSet::new();
     for (index, (block, names)) in record.staged_blocks.iter().zip(names).enumerate() {
-        let location = std::sync::Arc::new((store.clone(), log_id, record.sequence, expected, Some(index)));
+        let location = std::sync::Arc::new((
+            store.clone(), log_id, record.sequence, expected, Some(index), block.bytes.len() as u64,
+        ));
         for name in names {
             let folded = wal_resident_key(block.object_id, name.as_deref());
             if wanted.contains(&folded) {
@@ -1405,7 +1413,7 @@ fn read_logical_registration_at(
     element_name: Option<&str>,
     address: &crate::block_store::ElementEntry,
 ) -> Option<Vec<u8>> {
-    let (store, log_id, sequence, _, selected) = &**location;
+    let (store, log_id, sequence, _, selected, _) = &**location;
     let bytes = store.read_frame_at_log_id(shard_id, *log_id).ok()??;
     let record = decode_wal_line(&bytes).ok()?;
     if record.sequence != *sequence { return None; }
@@ -1423,7 +1431,7 @@ fn read_registration(
     object_id: u64,
     element_name: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let (store, log_id, sequence, _, index) = &**location;
+    let (store, log_id, sequence, _, index, _) = &**location;
     // One batch record carries many blocks, and an ingest reads several of the fields its own
     // batch just wrote -- so the same record used to be pread and re-parsed once per block. WAL
     // records are immutable once written (append-only), so a small decoded-record LRU cannot go

@@ -93,9 +93,9 @@ fn retention_visits_only_local_records_and_keeps_log_identity_checks() {
         let cell = logical_cell_or_insert(owner, 1);
         let mut entries = cell.lock().unwrap();
         for sequence in 5..=7 {
-            entries.insert((sequence, None), std::sync::Arc::new((wal.clone(), sequence, sequence, 1, None)));
+            entries.insert((sequence, None), std::sync::Arc::new((wal.clone(), sequence, sequence, 1, None, 0)));
         }
-        entries.insert((99, None), std::sync::Arc::new((other_wal.clone(), 1, 1, 1, None)));
+        entries.insert((99, None), std::sync::Arc::new((other_wal.clone(), 1, 1, 1, None, 0)));
     }
     reset_visits();
     assert_eq!(min_registered_sequence(&blocks, 1, &wal), Some(5));
