@@ -14,10 +14,24 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// PLANT: the barrier fsyncs a writer's slab under that writer's lock again.
+    /// `a_barrier_fsyncs_a_slab_with_its_writer_unlocked` must fail with it on.
+    pub(crate) static FSYNC_UNDER_WRITER_LOCK_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Runs once on the barrier's thread at the moment a writer's slab is fsynced.
+    pub(crate) static DURING_BARRIER_FSYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// PLANT: a shard's barrier syncs every writer again, the store-wide shape it replaced.
     /// `a_shard_barrier_never_waits_on_another_shards_writer` must fail with it on.
     pub(crate) static SHARD_BARRIER_SYNCS_EVERY_WRITER_FOR_PLANT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn run_during_barrier_fsync() {
+    if let Some(hook) = DURING_BARRIER_FSYNC.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 impl BlockStore {
@@ -113,10 +127,28 @@ impl BlockStore {
         writers: impl IntoIterator<Item = Arc<owned_writer::OwnedWriterEntry>>,
         include_legacy: bool,
     ) -> Result<(), BlockStoreError> {
+        // THE DATA FSYNC RUNS OUTSIDE THE WRITER LOCK. The lock is taken to stage the barrier (the
+        // directory sync and truncation it owes, a second handle, the offset written) and again to
+        // publish the cursor at that offset; the slab's fsync in between holds nothing, so appends to
+        // the writer continue while it runs.
         for writer in writers {
-            let mut writer = self.owned_directory.lock_writer(&writer);
-            writer.sync(&self.read_view.root)?;
-            self.confirm_owned_cursor_if_pending(&mut writer)?;
+            #[cfg(test)]
+            if FSYNC_UNDER_WRITER_LOCK_FOR_PLANT.with(std::cell::Cell::get) {
+                let mut locked = self.owned_directory.lock_writer(&writer);
+                run_during_barrier_fsync();
+                locked.sync(&self.read_view.root)?;
+                self.confirm_owned_cursor_if_pending(&mut locked)?;
+                continue;
+            }
+            let staged = self.owned_directory.lock_writer(&writer).stage_sync(&self.read_view.root)?;
+            if let Some(staged) = staged.as_ref() {
+                #[cfg(test)]
+                run_during_barrier_fsync();
+                staged.file.sync_data()?;
+            }
+            let mut locked = self.owned_directory.lock_writer(&writer);
+            locked.finish_sync(&self.read_view.root, staged)?;
+            self.confirm_owned_cursor_if_pending(&mut locked)?;
         }
         if include_legacy {
             let _legacy = self.lock_legacy_writer()?;

@@ -291,6 +291,9 @@ struct OwnedSlab {
     id: u64,
     owner: u64,
     offset: u64,
+    /// The offset the owner's cursor last published for this slab. A barrier publishes only past it,
+    /// so two barriers whose fsyncs finished out of order never move the cursor back.
+    published: u64,
     file: File,
     dirty: bool,
     needs_truncate: bool,
@@ -500,6 +503,7 @@ impl OwnedWriter {
             id,
             owner,
             offset: initial_offset,
+            published: initial_offset,
             file,
             dirty: false,
             needs_truncate: false,
@@ -578,6 +582,7 @@ impl OwnedWriter {
                 id,
                 owner,
                 offset,
+                published: durable_offset,
                 file,
                 dirty: false,
                 needs_truncate: false,
@@ -704,6 +709,7 @@ impl OwnedWriter {
                 }
                 publish_cursor(root, slab.owner, slab.id, slab.offset)?;
                 sync_writer_directory(root)?;
+                slab.published = slab.offset;
                 slab.dirty = false;
             }
         }
@@ -712,6 +718,71 @@ impl OwnedWriter {
         self.pending_retirement.take();
         Ok(())
     }
+
+    /// THE BARRIER'S FIRST HALF, UNDER THE WRITER LOCK: the directory sync and truncation it owes,
+    /// then a second handle to the slab and the offset written so far. The data fsync runs on that
+    /// handle OUTSIDE the lock, so appends to this writer continue while it does. `None` when the
+    /// writer has nothing unsynced.
+    pub(super) fn stage_sync(&mut self, root: &Path) -> Result<Option<StagedSync>, BlockStoreError> {
+        if self.needs_directory_sync {
+            #[cfg(test)]
+            if FAIL_CURSOR_DIRECTORY_SYNC.with(|fail| fail.replace(false)) {
+                return Err(Error::other("injected cursor directory sync failure").into());
+            }
+            sync_writer_directory(root)?;
+            self.needs_directory_sync = false;
+        }
+        let Some(slab) = self.current.as_mut() else { return Ok(None) };
+        if !slab.dirty {
+            return Ok(None);
+        }
+        if slab.needs_truncate {
+            slab.file.set_len(slab.offset)?;
+            slab.needs_truncate = false;
+        }
+        Ok(Some(StagedSync { file: slab.file.try_clone()?, id: slab.id, offset: slab.offset }))
+    }
+
+    /// THE BARRIER'S SECOND HALF, UNDER THE LOCK AGAIN, after `staged.file` was synced outside it.
+    /// Data precedes the cursor: the cursor is published at the staged offset, which the fsync
+    /// covered, and only when the writer is still on that slab and the cursor moves forward. A writer
+    /// that rolled meanwhile takes the whole barrier under the lock, as before. The slab stays dirty
+    /// when appends landed after the staged offset.
+    pub(super) fn finish_sync(
+        &mut self,
+        root: &Path,
+        staged: Option<StagedSync>,
+    ) -> Result<(), BlockStoreError> {
+        let Some(staged) = staged else {
+            self.pending_retirement.take();
+            return Ok(());
+        };
+        if self.current.as_ref().map(|slab| slab.id) != Some(staged.id) {
+            return self.sync(root);
+        }
+        let slab = self.current.as_mut().expect("the writer is on the staged slab");
+        if staged.offset > slab.published {
+            if !slab_path_of(root, Some(slab.owner), slab.id).try_exists()? {
+                return Err(Error::new(ErrorKind::NotFound, "active owned slab is missing").into());
+            }
+            publish_cursor(root, slab.owner, slab.id, staged.offset)?;
+            sync_writer_directory(root)?;
+            slab.published = staged.offset;
+        }
+        if slab.offset == staged.offset {
+            slab.dirty = false;
+        }
+        self.pending_retirement.take();
+        Ok(())
+    }
+}
+
+/// What a barrier syncs outside the writer lock: a second handle to the writer's slab and the
+/// offset written when the handle was taken.
+pub(super) struct StagedSync {
+    pub(super) file: File,
+    id: u64,
+    offset: u64,
 }
 
 pub(super) fn recover_owned_writers(
@@ -2328,6 +2399,44 @@ mod tests {
     fn a_store_wide_barrier_waits_on_every_writer() {
         assert!(!shard_barrier_finishes_while_another_writer_is_held(true),
             "PLANT: the store-wide barrier finished while another shard's writer was held");
+    }
+
+    /// THE BARRIER FSYNCS A SLAB WITH ITS WRITER UNLOCKED. At the moment of the slab's fsync the
+    /// writer's lock must be free (an append could take it), and the bytes the barrier covered must
+    /// read back after a reopen. PLANT: `FSYNC_UNDER_WRITER_LOCK_FOR_PLANT` fsyncs under the lock
+    /// again, and the lock must then be held at that moment.
+    fn writer_free_during_the_barrier_fsync(plant: bool) -> bool {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let address = append_deferred(&store, 7, b"bytes the barrier covers");
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        let free = Rc::new(Cell::new(None));
+        let (hook_entry, hook_free) = (Arc::clone(&entry), Rc::clone(&free));
+        crate::block_store::append::DURING_BARRIER_FSYNC.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || hook_free.set(Some(hook_entry.try_lock().is_ok()))));
+        });
+        crate::block_store::append::FSYNC_UNDER_WRITER_LOCK_FOR_PLANT.with(|cell| cell.set(plant));
+        let synced = store.sync_durable_shard(7);
+        crate::block_store::append::FSYNC_UNDER_WRITER_LOCK_FOR_PLANT.with(|cell| cell.set(false));
+        crate::block_store::append::DURING_BARRIER_FSYNC.with(|slot| slot.borrow_mut().take());
+        synced.unwrap();
+        drop(entry);
+        drop(store);
+        assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"bytes the barrier covers");
+        free.get().expect("CONTROL: the barrier fsynced nothing, so the writer was never dirty")
+    }
+
+    #[test]
+    fn a_barrier_fsyncs_a_slab_with_its_writer_unlocked() {
+        assert!(writer_free_during_the_barrier_fsync(false), "the writer was locked during the slab fsync");
+    }
+
+    #[test]
+    fn a_barrier_planted_to_fsync_under_the_lock_holds_the_writer() {
+        assert!(!writer_free_during_the_barrier_fsync(true),
+            "PLANT: the writer was free although the fsync ran under its lock");
     }
 
     #[test]
