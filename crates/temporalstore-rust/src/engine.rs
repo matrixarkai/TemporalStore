@@ -89,7 +89,9 @@ mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
 mod shard_table;
 mod engine_cache;
+pub mod resident_store;
 pub use engine_cache::{CacheFactory, EngineCache};
+pub use resident_store::ResidentStore;
 mod relocation_dump_selection;
 pub use relocation_dump_selection::relocation_dump_rounds_without_progress;
 #[path = "engine/wal_application.rs"]
@@ -8342,7 +8344,7 @@ fn now_ms() -> u64 {
 /// events remain queryable/replayable (physical GC stays a separate concern).
 /// Returns true if it wrote a compression record. Entities are never touched.
 fn maybe_auto_compress_context_node(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -9774,7 +9776,7 @@ fn collect_live_block_slab_ids(shard: &ShardState) -> BTreeSet<u64> {
 
 #[allow(clippy::too_many_arguments)]
 fn append_value(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9799,7 +9801,7 @@ fn append_value(
 // Strings have a complete WAL-carried value and an explicit portable-export relocation path.
 // Cache admission must not decide whether their durable payload needs a second slab copy.
 fn append_string_value(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9836,7 +9838,7 @@ fn append_string_value(
 /// `append_with_block_metadata` has always passed and therefore what every caller already got.
 #[allow(clippy::too_many_arguments)]
 fn append_value_of_object(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -9868,7 +9870,7 @@ fn append_value_of_object(
 // Packed rows can move their encoded frame into the WAL on either placement path.
 #[allow(clippy::too_many_arguments)]
 fn append_owned_value_of_object(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: Vec<u8>,
@@ -9938,7 +9940,7 @@ mod hot_block_ticket_tests {
 
 #[allow(clippy::too_many_arguments)]
 fn append_value_inner(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     bytes: &[u8],
@@ -10069,7 +10071,7 @@ fn control_state_block_is_due() -> bool {
 }
 
 fn persist_control_state_block_after_increment(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -10096,7 +10098,7 @@ fn persist_control_state_block_after_increment(
 }
 
 fn persist_control_state_block(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -10141,7 +10143,7 @@ fn persist_control_state_block(
 /// `persist_control_state_block`, split out so the writer and the tests that put a block of another
 /// shape into the store reach the index the same way.
 fn append_control_state_block(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &mut ShardState,
@@ -10466,7 +10468,7 @@ fn storage_model_kinds() -> &'static [&'static str] {
 /// that wants the frame itself -- a rewrite, a walk, a report -- comes here.
 #[allow(clippy::too_many_arguments)]
 fn read_block_frame_bytes(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10483,7 +10485,7 @@ fn read_block_frame_bytes(
 /// of one slab share one record-key allocation instead of each minting its own.
 #[allow(clippy::too_many_arguments)]
 fn read_block_frame_bytes_keyed(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10514,7 +10516,7 @@ fn read_block_frame_bytes_keyed(
 /// established storage, spill, and log fallbacks and promote the same bytes into the cache.
 #[allow(clippy::too_many_arguments)]
 fn read_block_frame_shared(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10532,7 +10534,7 @@ fn read_block_frame_shared(
 }
 
 fn read_block_frame_shared_after_cache_miss(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10564,7 +10566,7 @@ fn refills_engine_cache(address: &ElementEntry) -> bool {
 /// Shared and batched callers perform their own zero-copy lookup. Passing the key they already
 /// built keeps a cold read from constructing and probing the same key a second time.
 fn read_block_frame_bytes_after_cache_miss(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10738,7 +10740,7 @@ pub(crate) mod block_read_failure {
 /// frame reader resolves a WAL record by is `identity.element_name()`, and so is the element selected
 /// out of the bytes, because there is only one place either can come from.
 fn read_block_bytes(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10769,7 +10771,7 @@ fn read_block_bytes(
 /// selection, and on a miss the same storage fallbacks, promotion included.
 #[allow(clippy::too_many_arguments)]
 fn read_block_value_keyed(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10789,7 +10791,7 @@ fn read_block_value_keyed(
 }
 
 fn read_block_bytes_after_cache_miss(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -10967,7 +10969,7 @@ pub fn reset_corrupt_container_block_count() {
 /// FIRST block of that object, which is another element's bytes rather than a miss.
 #[allow(clippy::too_many_arguments)]
 fn read_string_length(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11005,7 +11007,7 @@ fn read_string_length(
 }
 
 fn read_block_shared(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11019,7 +11021,7 @@ fn read_block_shared(
 /// [`read_block_shared`] with the block key already built (see [`BlockKeys`]).
 #[allow(clippy::too_many_arguments)]
 fn read_block_shared_keyed(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
@@ -11050,7 +11052,7 @@ struct SharedBlockRead<'a> {
 /// single-value path. Misses retain the ordinary storage funnel, including log reads, spill
 /// redirects and cache promotion.
 fn read_blocks_shared(
-    cache: &MultiLayerCache,
+    cache: &ResidentStore,
     block_store: &BlockStore,
     shard_id: ShardId,
     reads: &[SharedBlockRead<'_>],

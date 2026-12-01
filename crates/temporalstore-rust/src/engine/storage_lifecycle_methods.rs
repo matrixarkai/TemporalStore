@@ -215,7 +215,7 @@ pub(crate) struct DeleteDropGuardNanos {
     pub collect: std::sync::atomic::AtomicU64,
     /// Preparing deletion groups and applying their logged exact-record removals.
     pub delete: std::sync::atomic::AtomicU64,
-    /// `invalidate_record_all`, once per key. Takes `&MultiLayerCache` and a key and touches
+    /// `invalidate_record_all`, once per key. Takes `&ResidentStore` and a key and touches
     /// NOTHING on the shard -- so what it costs is charged to a guard it does not need.
     pub invalidate: std::sync::atomic::AtomicU64,
     /// Bounded deletion WAL batches and mirror hand-off, excluding in-memory apply time.
@@ -4923,7 +4923,7 @@ mod eviction_round_scale {
     ///
     /// And the loop is not where the hold mostly goes:
     /// `where_a_delete_drop_rounds_shard_guard_hold_actually_goes` splits it, and the largest
-    /// single term is `invalidate_record_all`, which takes `&MultiLayerCache` and a key and
+    /// single term is `invalidate_record_all`, which takes `&ResidentStore` and a key and
     /// touches no shard state at all.
     #[test]
     fn what_a_delete_drop_round_appends_to_the_wal_under_the_shard_write_guard() {

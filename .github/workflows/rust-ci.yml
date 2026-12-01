@@ -3037,7 +3037,7 @@ jobs:
           set -euo pipefail
           passed_tests=0
           for t in \
-            data_node::runtime_storage::scalar_pressure_tests::scalar_pressure_matches_full_stats_with_real_pins_and_writeback_mutations \
+            data_node::runtime_storage::scalar_pressure_tests::scalar_pressure_matches_full_stats_with_resident_puts_and_releases \
             engine::tests::round_backlog_cost::the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dirty
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
