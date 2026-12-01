@@ -2562,12 +2562,12 @@ fn record_pressure_phases(
         }
     }
 
-    /// One tick for one shard: the cheap work, then the heavy slot that is due, if any. Returns
-    /// the slot's round report when one ran.
+    /// One tick for one shard: every stage, in the round's order (prepare, the write-ahead log,
+    /// expire then evict, slabs, index, compaction, the metrics reap), each deciding inside its own
+    /// call whether it has work. Returns the report of each heavy slot that ran a step.
     ///
-    /// A shard still replaying its log gets nothing. The cheap work builds no plan: it is the
-    /// slab pre-allocation, which is a lock and a comparison, and one bounded expiry sweep of this
-    /// shard.
+    /// A shard still replaying its log gets nothing. Every call is timed under its stage name, an
+    /// idle one included; the run counters count only calls that did work.
     pub(crate) fn run_storage_manager_tick(
         &self,
         shard_id: ShardId,
@@ -2580,6 +2580,12 @@ fn record_pressure_phases(
         if self.inner.engine.shard_is_recovering(shard_id) {
             return Vec::new();
         }
+        // EVERY STAGE IS CALLED ON EVERY TICK, IN THE ROUND'S ORDER: prepare, the write-ahead log,
+        // memory (expire, then evict), slabs, index, compaction, the metrics reap. Each call is
+        // timed under its stage name, an idle one included, and written under one stats lock at
+        // the end of the tick.
+        let mut timed: Vec<(&'static str, u64)> = Vec::new();
+        let prepare_started = std::time::Instant::now();
         if options.enable_prepare {
             if let Err(error) = self.inner.engine.block_store().prepare_next_slab_for_shard(
                 shard_id,
@@ -2596,22 +2602,7 @@ fn record_pressure_phases(
                 .lock()
                 .expect("runtime stats lock poisoned")
                 .storage_manager_prepare_runs += 1;
-        }
-        if options.enable_expire {
-            let removed = self
-                .inner
-                .engine
-                .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
-                    shard_id,
-                    max_hot_buckets_per_round: options.max_expire_hot_buckets_per_round,
-                    max_cold_buckets_per_round: options.max_expire_cold_buckets_per_round,
-                    load_cold_buckets: true,
-                })
-                .map(|report| report.expired_records_removed)
-                .unwrap_or(0);
-            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-            stats.storage_manager_expire_runs += 1;
-            stats.expired_records_removed += removed as u64;
+            timed.push(("prepare", prepare_started.elapsed().as_micros() as u64));
         }
         // THE SLAB TALLY THE SLAB-COLLECTION AND COMPACTION GATES READ is checked at most once a
         // second. When every loaded shard forwards its tally to the store's kept table, the gates
@@ -2635,12 +2626,71 @@ fn record_pressure_phases(
                 stats.storage_manager_slab_tally_publish_us_max.max(took_us);
         }
         let mut ran = Vec::new();
-        let mut idle: Vec<(&'static str, u64)> = Vec::new();
-        // EVERY STAGE THAT HAS WORK THIS TICK, IN THE ORDER THE STAGES ALWAYS RUN: write-ahead log,
-        // memory, slabs, index, compaction. A slot runs when its period is due, when its last step
-        // said `More`, or when an O(1) counter says it has work now; a slot with no work costs
-        // nothing between its periods.
         for slot in HeavySlot::ALL {
+            // MEMORY RECLAIM IS EXPIRE, THEN EVICT, AFTER THE WRITE-AHEAD LOG: expiry is the first
+            // half of the memory stage, one bounded sweep on every tick.
+            if slot == HeavySlot::Memory && options.enable_expire {
+                let started = std::time::Instant::now();
+                let removed = self
+                    .inner
+                    .engine
+                    .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
+                        shard_id,
+                        max_hot_buckets_per_round: options.max_expire_hot_buckets_per_round,
+                        max_cold_buckets_per_round: options.max_expire_cold_buckets_per_round,
+                        load_cold_buckets: true,
+                    })
+                    .map(|report| report.expired_records_removed)
+                    .unwrap_or(0);
+                {
+                    let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                    stats.storage_manager_expire_runs += 1;
+                    stats.expired_records_removed += removed as u64;
+                }
+                timed.push(("expire", started.elapsed().as_micros() as u64));
+            }
+            if let Some(report) = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed) {
+                ran.push((slot, report));
+            }
+        }
+        // THE METRICS REAP IS THE LAST STAGE OF EVERY TICK: it reads only counters and one bounded
+        // slice of buckets. Its report rides on the last slot that ran; on a tick where none ran it
+        // still advances its cursor.
+        if options.enable_metrics_reap {
+            let started = std::time::Instant::now();
+            let reap = self.metrics_reap_step(shard_id, options);
+            timed.push(("reap_metrics", started.elapsed().as_micros() as u64));
+            if let Some((_, report)) = ran.last_mut() {
+                report.metrics_reap = Some(reap);
+            }
+        }
+        if !timed.is_empty() {
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            for (stage, us) in timed {
+                let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
+                timing.rounds_executed += 1;
+                timing.total_us = timing.total_us.saturating_add(us);
+                timing.max_us = timing.max_us.max(us);
+            }
+        }
+        ran
+    }
+
+    /// One heavy stage's call on this tick. The stage asks its own gate first: a slot with no work
+    /// returns at once and its call is timed as an idle round of its stage (into `timed`); a slot
+    /// with work runs one step, which records its own timing, and returns its report. A slot runs
+    /// when its counter says it has work now, when a pass it started is underway, or (an input
+    /// that is not yet a counter) when its period comes round.
+    fn tick_heavy_stage(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        state: &mut ShardRoundState,
+        period: Duration,
+        slot: HeavySlot,
+        timed: &mut Vec<(&'static str, u64)>,
+    ) -> Option<StorageManagerLoopReport> {
+        {
             let now = std::time::Instant::now();
             let gate = match slot {
                 // A compaction pass underway resumes on every tick until it is done; a new pass
@@ -2698,9 +2748,9 @@ fn record_pressure_phases(
                 // and a scrape could not tell an idle stage from one that never ran. Only a stage
                 // that is switched on counts. The run counters still count only work.
                 if stage_enabled(options, slot.stage_name()) == Some(true) {
-                    idle.push((slot.stage_name(), now.elapsed().as_micros() as u64));
+                    timed.push((slot.stage_name(), now.elapsed().as_micros() as u64));
                 }
-                continue;
+                return None;
             }
             let index_log_before = (slot == HeavySlot::IndexGc)
                 .then(|| self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id));
@@ -2731,27 +2781,8 @@ fn record_pressure_phases(
                         .storage_manager_slot_backoffs += 1;
                 }
             }
-            ran.push((slot, report));
+            Some(report)
         }
-        if !idle.is_empty() {
-            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-            for (stage, us) in idle {
-                let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
-                timing.rounds_executed += 1;
-                timing.total_us = timing.total_us.saturating_add(us);
-                timing.max_us = timing.max_us.max(us);
-            }
-        }
-        // THE METRICS REAP RUNS ON EVERY TICK AND LAST, after every heavy slot: it reads only
-        // counters and one bounded slice of buckets, so it needs no slot of its own. Its report
-        // rides on the last slot that ran; on a tick where none ran it still advances its cursor.
-        if options.enable_metrics_reap {
-            let reap = self.metrics_reap_step(shard_id, options);
-            if let Some((_, report)) = ran.last_mut() {
-                report.metrics_reap = Some(reap);
-            }
-        }
-        ran
     }
 
     /// How a slot decides whether it runs this tick, read without a plan, a pressure snapshot or
