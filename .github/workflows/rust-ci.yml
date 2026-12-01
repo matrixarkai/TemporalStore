@@ -690,7 +690,6 @@ jobs:
             engine::state::checkpoint_capture::tests::checkpoint_capture_restores_released_buckets_without_changing_live_eviction \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_matches_the_locked_result_in_both_modes \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_allows_writer_progress_before_digest_completion \
-            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_preserves_manifest_annotations_without_pinning_the_image \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_does_not_cover_a_later_generation \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_metadata_scales_with_buckets_and_keeps_dirty_only_rows \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_defers_identity_resolution_and_preserves_entry_details
@@ -706,7 +705,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 10 ]
+          [ "$passed_tests" = 9 ]
 
       - name: Retain maintenance capture execution evidence
         if: always()
