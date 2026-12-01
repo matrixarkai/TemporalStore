@@ -82,6 +82,9 @@ fn a_released_bucket_reloads_from_its_own_objects_at_a_cost_the_store_does_not_m
     let large = reload_visits_at(10_000, false);
     assert!(small > 0, "the reload visited nothing, so it measured nothing");
     assert_eq!(small, large, "the reload visited {small} addresses at 1,000 keys and {large} at 10,000");
+    // AND THE COST IS THE BUCKET'S: the probe bucket holds five objects, so a reload that visits
+    // more than a few dozen addresses at a store of 1,000 keys is reading more than its own objects.
+    assert!(small <= 50, "the reload of a five-object bucket visited {small} addresses");
     let planted_small = reload_visits_at(1_000, true);
     let planted_large = reload_visits_at(10_000, true);
     assert!(
