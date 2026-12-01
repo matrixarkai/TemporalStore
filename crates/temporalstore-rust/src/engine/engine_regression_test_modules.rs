@@ -742,6 +742,8 @@ mod a_capped_maintenance_hold_does_not_grow_with_the_store;
 mod a_dump_moves_every_kind_of_log_resident_block;
 #[path = "tests/a_hash_write_keeps_its_value_in_the_log.rs"]
 mod a_hash_write_keeps_its_value_in_the_log;
+#[path = "tests/a_dump_leaves_strings_in_the_log.rs"]
+mod a_dump_leaves_strings_in_the_log;
 #[path = "tests/the_registered_bytes_follow_every_registration.rs"]
 mod the_registered_bytes_follow_every_registration;
 #[path = "tests/a_set_with_a_live_member_always_lists_it.rs"]

@@ -5201,7 +5201,13 @@ impl LocalWriteAheadLogStore {
                 break;
             }
             #[cfg(test)]
-            let live = if std::env::var_os("TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE").is_some() { 0 } else { live };
+            let live = if std::env::var_os("TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE").is_some()
+                || DEAD_PIECE_DROP_IGNORES_LIVE.with(std::cell::Cell::get)
+            {
+                0
+            } else {
+                live
+            };
             if live > 0 || piece.last_sequence >= frontier {
                 break;
             }
@@ -5721,6 +5727,14 @@ thread_local! {
     /// process-wide threshold would make every other test running beside it roll too.
     static SEGMENT_BYTES_OVERRIDE: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Planted, for THIS THREAD only: the dead-piece drop reads every sealed piece as holding no live
+    /// value. The thread-local form of `TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE`, so a test can plant it
+    /// without reaching the reclaim tests running beside it.
+    pub(crate) static DEAD_PIECE_DROP_IGNORES_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Set the rolling threshold for THIS THREAD. The environment variable is the supported way to set
