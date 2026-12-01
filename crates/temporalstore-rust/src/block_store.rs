@@ -4113,9 +4113,9 @@ fn roll_slab_inner(
     // durable before we seal and stop writing to it.
     let next_from_disk = inner.unlocked(|| {
         drop(previous_file);
-        std::fs::create_dir_all(&root)?;
+        crate::served_storage::create_dir_all(&root)?;
         let prev_path = slab_path_of(&root, None, previous_block_slab_id);
-        match OpenOptions::new().append(true).open(&prev_path) {
+        match crate::served_storage::open_append_existing(&prev_path) {
             Ok(prev) => {
             crate::durability_metrics::record_barrier("block_store_slab_roll_prev");
                 prev.sync_data()?;

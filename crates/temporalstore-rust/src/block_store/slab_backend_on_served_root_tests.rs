@@ -18,7 +18,7 @@ use crate::block_store::paths::{
     ensure_slab_dir, file_created_unix_ms, file_modified_unix_ms, shard_dir, shard_dirs, slab_path_of,
 };
 use crate::block_store::slab_ids::{delayed_destroy_slab_ids_at, move_slab_to_delayed_destroy_unsynced, slab_ids_at};
-use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
+use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
 
 fn matrixobject() -> Arc<dyn ObjectStore> {
     crate::served_storage::tests::matrixobject()
@@ -33,13 +33,13 @@ impl Served {
     fn new(store: &Arc<dyn ObjectStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("blocks");
-        serve_root_from_object_store(&root, Arc::clone(store), "shard-blocks/").unwrap();
+        serve_root_from_object_store_batched(&root, Arc::clone(store), "shard-blocks/").unwrap();
         Self { root, _dir: dir }
     }
 
     fn reopen(&self, store: &Arc<dyn ObjectStore>) {
         stop_serving_root(&self.root);
-        serve_root_from_object_store(&self.root, Arc::clone(store), "shard-blocks/").unwrap();
+        serve_root_from_object_store_batched(&self.root, Arc::clone(store), "shard-blocks/").unwrap();
     }
 }
 
