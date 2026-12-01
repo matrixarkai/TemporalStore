@@ -3,7 +3,8 @@
 
 //! FILES UNDER A ROOT, ON LOCAL DISK OR ON MATRIXOBJECT.
 //!
-//! The index log and the block store keep their bytes in files under one root each. Every file
+//! The index log, the write-ahead log and the block store keep their bytes in files under one
+//! root each. Every file
 //! operation they make goes through here. A root is the local filesystem, exactly as before,
 //! unless [`serve_root_from_object_store`] names it; then every path under it is an object on
 //! MatrixObject and nothing is written under the root on disk. Raft mode keeps its roots on local
@@ -129,6 +130,11 @@ pub fn stop_serving_root(root: &Path) {
     served_roots().write().expect("served roots lock").retain(|(existing, _)| existing != root);
 }
 
+/// Whether `path` is under a root served from an object store.
+pub(crate) fn is_served(path: impl AsRef<Path>) -> bool {
+    served(path.as_ref()).is_some()
+}
+
 /// The served root `path` is under, and its name relative to that root (`""` for the root).
 fn served(path: &Path) -> Option<(Arc<ServedRoot>, String)> {
     let roots = served_roots().read().expect("served roots lock");
@@ -252,6 +258,24 @@ impl StorageFile {
         }
     }
 
+    /// Write all of `bytes` at `offset`, without moving the handle's position. An object is only
+    /// ever written at its end.
+    pub(crate) fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+        match &self.0 {
+            Handle::Local(file) => local_write_all_at(file, bytes, offset),
+            Handle::Directory => Err(invalid("a directory is not writable")),
+            Handle::Object(handle) => {
+                if offset != handle.served.len_of(handle.object) {
+                    return Err(invalid("an object is written only at its end"));
+                }
+                if !bytes.is_empty() {
+                    handle.served.append(handle.object, bytes)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Fill `buf` from `offset`, or fail if the file ends first.
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let mut filled = 0;
@@ -288,6 +312,18 @@ fn local_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> 
     let mut file = file.try_clone()?;
     file.seek(SeekFrom::Start(offset))?;
     file.read(buf)
+}
+
+#[cfg(unix)]
+fn local_write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+#[cfg(not(unix))]
+fn local_write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)
 }
 
 impl Read for StorageFile {
@@ -350,7 +386,11 @@ pub(crate) struct StorageMetadata {
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     identity: (u64, u64),
+    times: Times,
 }
+
+/// Modification and status-change times as (seconds, nanoseconds).
+pub(crate) type Times = ((i64, i64), (i64, i64));
 
 impl StorageMetadata {
     fn of_file(metadata: fs::Metadata) -> Self {
@@ -361,6 +401,13 @@ impl StorageMetadata {
         };
         #[cfg(not(unix))]
         let identity = (0, 0);
+        #[cfg(unix)]
+        let times = {
+            use std::os::unix::fs::MetadataExt;
+            ((metadata.mtime(), metadata.mtime_nsec()), (metadata.ctime(), metadata.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let times = ((0, 0), (0, 0));
         Self {
             len: metadata.len(),
             is_dir: metadata.is_dir(),
@@ -368,11 +415,12 @@ impl StorageMetadata {
             modified: metadata.modified().ok(),
             created: metadata.created().ok(),
             identity,
+            times,
         }
     }
 
     fn directory() -> Self {
-        Self { len: 0, is_dir: true, is_file: false, modified: None, created: None, identity: (0, 0) }
+        Self { len: 0, is_dir: true, is_file: false, modified: None, created: None, identity: (0, 0), times: ((0, 0), (0, 0)) }
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -399,6 +447,12 @@ impl StorageMetadata {
     /// Two metadata name the same stored file when these are equal.
     pub(crate) fn identity(&self) -> (u64, u64) {
         self.identity
+    }
+
+    /// When the file was last modified and last changed, as (seconds, nanoseconds); on an
+    /// object store, both are its write count.
+    pub(crate) fn times(&self) -> Times {
+        self.times
     }
 }
 
@@ -501,6 +555,24 @@ pub(crate) fn open_read_append(path: impl AsRef<Path>) -> io::Result<StorageFile
         // An object handle always appends at the end, so it opens at the start for reading.
         Some((served, name)) => served.open(&name, OpenAs::Existing),
         None => OpenOptions::new().read(true).append(true).open(path).map(|file| StorageFile(Handle::Local(file))),
+    }
+}
+
+/// Open a file to write it at chosen offsets, creating it if it is new; nothing is truncated.
+pub(crate) fn open_write_creating(path: impl AsRef<Path>) -> io::Result<StorageFile> {
+    let path = path.as_ref();
+    match served(path) {
+        Some((served, name)) => served.open(&name, OpenAs::AppendCreating),
+        None => OpenOptions::new().create(true).write(true).open(path).map(|file| StorageFile(Handle::Local(file))),
+    }
+}
+
+/// Open a file to read and write it, creating it if it is new; nothing is truncated.
+pub(crate) fn open_read_write_creating(path: impl AsRef<Path>) -> io::Result<StorageFile> {
+    let path = path.as_ref();
+    match served(path) {
+        Some((served, name)) => served.open(&name, OpenAs::AppendCreating),
+        None => OpenOptions::new().create(true).read(true).write(true).open(path).map(|file| StorageFile(Handle::Local(file))),
     }
 }
 
@@ -1283,6 +1355,13 @@ impl ServedRoot {
             modified: state.map(|state| time_of(state.modified)),
             created: state.map(|state| time_of(state.created)),
             identity: (u64::MAX, object),
+            // The persisted modification time stands in for both: an object has no separate
+            // status-change time, and it moves on every append and truncation.
+            times: {
+                let micros = state.map_or(0, |state| state.modified);
+                let stamp = ((micros / 1_000_000) as i64, ((micros % 1_000_000) * 1_000) as i64);
+                (stamp, stamp)
+            },
         }
     }
 

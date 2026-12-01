@@ -5,7 +5,7 @@ use super::*;
 
 fn reader(root: &Path, shard: ShardId, length: u64) -> Reader {
     let path = root.join(format!("fixture-{shard}"));
-    let file = File::create(&path).unwrap();
+    let file = crate::served_storage::create(&path).unwrap();
     file.set_len(length).unwrap();
     let stamp = stamp(&file.metadata().unwrap());
     Reader { shard, base: 0, header: 0, length, sealed: true, path,
