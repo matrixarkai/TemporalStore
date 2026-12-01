@@ -1193,9 +1193,9 @@ jobs:
           assert len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s$", text, re.M)) == 1
           assert not re.search(r"\b(?:cancelled|canceled|SIGTERM|SIGINT)\b", text, re.I)
           observed = re.findall(r"owner-boundary round=([0-9]+) boundary=([a-z_]+)", text)
-          expected = [(str(i), name) for i in range(3) for name in ['before_initial_plan', 'after_initial_plan', 'after_prepare', 'after_materialize_before_lifecycle', 'after_reclaim_wal', 'after_expire', 'after_evict', 'after_reclaim_page', 'after_install_prune_before_catalog', 'after_catalog_before_index_gc_report', 'after_index_gc', 'after_merged_policy', 'after_compact', 'after_reap_metrics', 'before_return']]
+          expected = [(str(i), name) for i in range(3) for name in ['before_initial_plan', 'after_initial_plan', 'after_prepare', 'after_materialize_before_lifecycle', 'after_reclaim_wal', 'after_expire', 'after_evict', 'after_reclaim_page', 'after_install_prune_before_catalog', 'after_catalog_before_index_gc_report', 'after_index_gc', 'after_compact', 'after_reap_metrics', 'before_return']]
           assert observed == expected, (len(observed), observed)
-          print("PASS: one exact positive diagnostic and all 45 ordered boundaries")
+          print("PASS: one exact positive diagnostic and all 42 ordered boundaries")
           PY
 
       - name: Retain owner transition diagnostic trace

@@ -76,11 +76,10 @@
 //! `index_gc_max_entries_per_round` (256). `every_maintenance_round_is_bounded_by_default` already
 //! asserts those are set and non-zero, and this measurement confirms they hold: expire takes
 //! exactly 128 buckets and evict exactly its batch at BOTH sizes. What they bound is what each
-//! stage CHANGES. None of them bounds what it READS, and the four stages in the table above --
-//! `plan`, `reclaim_wal`, `merged_dump_load_policy`, `compact` -- have no per-cycle bound of
-//! either kind: each does all the work it finds. One bound does live inside
-//! `merged_dump_load_policy`, `RECOVERY_READABLE_PROBE_PER_ROUND` at 512 blocks, and it is why that
-//! stage reads only 512 blocks while still walking the index six times.
+//! stage CHANGES. None of them bounds what it READS, and the walking stages in the table above --
+//! `plan`, `reclaim_wal`, `compact` -- have no per-cycle bound of either kind: each does all the
+//! work it finds. (The measured tables also list a dump-load policy stage the round no longer
+//! runs.)
 //!
 //! NOTHING SHEDS OR THROTTLES. No stage returns "I stopped short, come back sooner"; the three
 //! bounded ones carry a cursor to the next round and say nothing else, and the four unbounded ones
@@ -109,7 +108,6 @@ const WALKS_PER_STAGE: &[(&str, u64)] = &[
     ("evict", 0),
     ("reclaim_page", 0),
     ("index_gc", 0),
-    ("merged_dump_load_policy", 6),
     ("compact", 6),
     ("reap_metrics", 0),
 ];
@@ -124,7 +122,7 @@ const UNEXERCISED_STAGES: &[&str] = &["reclaim_page", "index_gc"];
 
 /// The stages with no per-cycle bound, which walk the whole store every round.
 const UNBOUNDED_WALKING_STAGES: &[&str] =
-    &["plan", "reclaim_wal", "merged_dump_load_policy", "compact"];
+    &["plan", "reclaim_wal", "compact"];
 
 fn round_engine(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(

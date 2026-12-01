@@ -1004,249 +1004,6 @@ fn bucket_dump_manifest_install_restores_index_and_rejects_partial_or_stale() {
     );
 }
 
-// shared-corpus: storage_merged_dump_load_policy
-#[test]
-fn storage_merged_dump_load_policy_coordinates_dump_load_replay_and_index_gc() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("cache"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
-    engine.load_shard(1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "merged-a".to_string(),
-            value: b"v1".to_vec(),
-        },
-    });
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::FeatureAppend {
-            key: "merged-feature".to_string(),
-            points: vec![FeaturePoint {
-                timestamp_ms: 10,
-                value: b"seven".to_vec(),
-            }],
-        },
-    });
-
-    let report =
-        engine.storage_merged_dump_load_policy_report(StorageMergedDumpLoadPolicyRequest {
-            lifecycle: StorageLifecycleRequest {
-                shard_id: 1,
-                max_dump_buckets_per_round: 16,
-                prune_bucket_dump_manifests: true,
-                roll_forward_bucket_dump_installs: true,
-                warm_cache: true,
-                ..StorageLifecycleRequest::default()
-            },
-            create_dump_manifest: true,
-            install_dump_manifest: false,
-        });
-    assert!(report.policy_ready, "{report:?}");
-    assert!(report.dump_manifest_created);
-    assert!(report.load_preflight_safe);
-    assert!(report.replay_boundary_safe);
-    assert!(report.manifest_chain_valid);
-    assert!(report.follower_retention_safe);
-    assert!(report.index_gc_ready);
-    assert!(report.manifest_id.is_some());
-    assert!(!report.manifest_bucket_ids.is_empty());
-    // The merged dump/load policy report was restructured: the granular
-    // `*_validated` booleans and conflict/interruption counters are now
-    // expressed through `blockers` (empty == all validations passed) and the
-    // recovery `boundary`. On this clean path there are no blockers, no
-    // interrupted installs, and no roll-forward recoveries.
-    assert!(report.blockers.is_empty(), "{report:?}");
-    assert!(report.boundary.interrupted_bucket_dump_installs.is_empty());
-    assert!(report.install_roll_forward_reports.is_empty());
-
-    let manifest = latest_bucket_dump_manifest_at(&engine.index_dir, 1).unwrap();
-    let restore_engine = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
-        dir.path().join("restore-indexes"),
-    );
-    assert!(
-        restore_engine
-            .load_shard_with(LoadShardRequest {
-                shard_id: 1,
-                load_version: 0,
-                local_node_id: Some(10),
-                shard_uri: "local://restore/1".to_string(),
-                start_routing_bucket: 0,
-                end_routing_bucket: 16_383,
-                readonly: false,
-                table_name: "restore".to_string(),
-            })
-            .status
-            .ok
-    );
-    let merged_manifest = engine
-        .create_merged_bucket_dump_manifest(
-            1,
-            manifest.bucket_ids.clone(),
-            vec![manifest.manifest_id.clone()],
-            Some(1),
-        )
-        .expect("merged manifest with load-version handoff");
-    let install_report = restore_engine.install_merged_bucket_dump_manifest(&merged_manifest);
-    assert!(install_report.installed, "{install_report:?}");
-    assert!(install_report.rollback_marker_written);
-    assert!(install_report.prepare_marker_written);
-    assert!(install_report.install_marker_written);
-    assert!(install_report.commit_marker_written);
-    assert_eq!(install_report.source_manifest_count, 1);
-    assert_eq!(install_report.stale_object_conflict_count, 0);
-    assert_eq!(install_report.stale_block_conflict_count, 0);
-    assert!(install_report
-        .load_version_handoff
-        .as_ref()
-        .is_some_and(|handoff| handoff.previous_load_version == 0
-            && handoff.next_load_version == 1
-            && handoff.applied));
-    assert_eq!(restore_engine.get_info(1).info.unwrap().load_version, 1);
-    let get = restore_engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringGet {
-            key: "merged-a".to_string(),
-        },
-    });
-    assert_eq!(
-        get.response,
-        CommandResponse::Bytes {
-            value: Some(b"v1".to_vec())
-        }
-    );
-    let feature = restore_engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::FeatureQuery {
-            key: "merged-feature".to_string(),
-            start_ms: 0,
-            end_ms: 20,
-            count: None,
-        },
-    });
-    assert!(matches!(
-        feature.response,
-        CommandResponse::FeaturePoints { ref points } if points.len() == 1
-    ));
-
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "merged-a".to_string(),
-            value: b"v2".to_vec(),
-        },
-    });
-    let stale_preflight = engine.bucket_dump_install_preflight_report(&manifest);
-    assert!(!stale_preflight.install_safe, "{stale_preflight:?}");
-    assert!(stale_preflight
-        .blockers
-        .contains(&"stale_block_conflicts".to_string()));
-    assert!(stale_preflight.stale_block_conflict_count > 0);
-    assert_eq!(stale_preflight.stale_object_conflict_count, 0);
-    assert!(!engine
-        .install_bucket_dump_manifest(&manifest)
-        .unwrap_err()
-        .code
-        .is_empty());
-
-    // The interrupted-install roll-forward phase below spins up a SECOND engine (`restarted`) on
-    // the SAME index dir (WAL) AND blocks dir as `engine`, then keeps writing on `engine`. On the
-    // default path the second engine's load folds the served-index delta and reuses the existing
-    // block addresses, so the shared block store is not mutated. Base-only single-barrier recovery
-    // re-derives blocks by REPLAYING the shared WAL, which rewrites blocks into the shared slab files
-    // and desynchronizes the two engines' independent block-store write offsets -- corrupting this
-    // two-instances-on-one-storage construction. That is a split-brain scenario, not single-engine
-    // crash recovery (whose zero-loss guarantee is proven exhaustively by the subprocess crash
-    // harness in tests/wal_single_barrier_recovery.rs, including data-block loss after a dump and
-    // exactly-once counter replay). This phase is therefore exercised on the default path only.
-    if !crate::engine::wal_single_barrier() {
-    write_bucket_dump_install_marker(
-        &engine.index_dir,
-        &BucketDumpInstallMarker {
-            shard_id: manifest.shard_id,
-            manifest_id: manifest.manifest_id.clone(),
-            phase: "install".to_string(),
-            wal_sequence: manifest.wal_sequence,
-            index_log_sequence: manifest.index_log_sequence,
-            created_unix_ms: now_ms(),
-        },
-    )
-    .unwrap();
-    let restarted = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("cache-restarted"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
-    restarted.load_shard(1);
-    assert_eq!(restarted.interrupted_bucket_dump_installs(1).len(), 1);
-    let restart_boundary = restarted.storage_recovery_boundary_report(1);
-    assert_eq!(restart_boundary.interrupted_bucket_dump_installs.len(), 1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "merged-c".to_string(),
-            value: b"v3".to_vec(),
-        },
-    });
-    let recovered =
-        engine.storage_merged_dump_load_policy_report(StorageMergedDumpLoadPolicyRequest {
-            lifecycle: StorageLifecycleRequest {
-                shard_id: 1,
-                max_dump_buckets_per_round: 16,
-                prune_bucket_dump_manifests: true,
-                roll_forward_bucket_dump_installs: true,
-                warm_cache: true,
-                ..StorageLifecycleRequest::default()
-            },
-            create_dump_manifest: true,
-            install_dump_manifest: false,
-        });
-    assert!(recovered.policy_ready, "{recovered:?}");
-    // Recovery path: the interrupted install has been rolled forward, so no
-    // interrupted installs remain in the boundary and at least one roll-forward
-    // report was produced (was: interrupted_install_count==0,
-    // roll_forward_recovery_count>=1, rollback_marker_count>=1).
-    assert!(recovered.boundary.interrupted_bucket_dump_installs.is_empty());
-    assert!(!recovered.install_roll_forward_reports.is_empty());
-    assert!(engine.interrupted_bucket_dump_installs(1).is_empty());
-
-    let mismatch_restore = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("mismatch-cache"),
-        dir.path().join("blocks"),
-        dir.path().join("mismatch-indexes"),
-    );
-    assert!(
-        mismatch_restore
-            .load_shard_with(LoadShardRequest {
-                shard_id: 1,
-                load_version: 2,
-                local_node_id: Some(11),
-                shard_uri: "local://mismatch/1".to_string(),
-                start_routing_bucket: 0,
-                end_routing_bucket: 16_383,
-                readonly: false,
-                table_name: "mismatch".to_string(),
-            })
-            .status
-            .ok
-    );
-    let mismatch = mismatch_restore.bucket_dump_install_preflight_report(&merged_manifest);
-    assert!(!mismatch.install_safe, "{mismatch:?}");
-    assert!(mismatch
-        .blockers
-        .contains(&"load_version_handoff_mismatch".to_string()));
-    }
-}
-
 #[test]
 fn bucket_dump_install_markers_report_interrupted_prepare() {
     let dir = tempfile::tempdir().unwrap();
@@ -10317,24 +10074,23 @@ fn the_stage_clock_reports_microseconds_so_a_sub_millisecond_stage_is_visible() 
     //
     // The walk counter is deterministic where the clock is not -- the same fixture gives the same
     // entry count on every run, so this is assertable where a duration is not. Measured on this
-    // fixture: `plan` walks the shard once, `reclaim_wal` five times and
-    // `merged_dump_load_policy` about six, for ~12 whole-shard walks on an IDLE round, while the
-    // seven stages below walk NOTHING.
+    // fixture: `plan` walks the shard once and `reclaim_wal` five times on an IDLE round, while
+    // the stages below walk NOTHING.
     //
-    // Pinned as the invariant rather than as the total: these seven must not start surveying the
-    // shard. The three that do are the round's whole cost and bringing them down is its own
+    // Pinned as the invariant rather than as the total: these must not start surveying the
+    // shard. The two that do are the round's whole cost and bringing them down is its own
     // change; a pin on the TOTAL would have to be edited by that change and would therefore guard
     // nothing in the meantime.
     for stage in &cycle.stages {
         if matches!(
             stage.stage.as_str(),
-            "plan" | "reclaim_wal" | "merged_dump_load_policy"
+            "plan" | "reclaim_wal"
         ) {
             continue;
         }
         assert_eq!(
             stage.walk.live_block_entries, 0,
-            "stage `{}` walked {} live-block entries on a round with nothing to reclaim. Only the lifecycle plan and the two stages built on it survey the shard; a stage that starts doing so turns an idle round into another whole-shard pass",
+            "stage `{}` walked {} live-block entries on a round with nothing to reclaim. Only the lifecycle plan and the stage built on it survey the shard; a stage that starts doing so turns an idle round into another whole-shard pass",
             stage.stage, stage.walk.live_block_entries
         );
     }

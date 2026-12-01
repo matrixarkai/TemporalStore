@@ -1203,7 +1203,7 @@ fn a_full_no_dump_cycle_names_the_first_owner_claim_transition() {
         "before_initial_plan", "after_initial_plan", "after_prepare",
         "after_materialize_before_lifecycle", "after_reclaim_wal", "after_expire",
         "after_evict", "after_reclaim_page", "after_install_prune_before_catalog",
-        "after_catalog_before_index_gc_report", "after_index_gc", "after_merged_policy",
+        "after_catalog_before_index_gc_report", "after_index_gc",
         "after_compact", "after_reap_metrics", "before_return",
     ];
     assert_eq!(snapshots.len(), 3 * expected_boundaries.len(), "all real cycle hooks must run");
