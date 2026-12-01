@@ -270,6 +270,24 @@ impl LocalWriteAheadLogStore {
         counts
     }
 
+    /// The lowest log sequence any owner still has a value registered against on `shard`: the
+    /// front the log can be truncated up to, as far as live values go. In memory, one take of the
+    /// registration lock.
+    pub(crate) fn lowest_registered_sequence(&self, shard: ShardId) -> Option<u64> {
+        let coordinator = self.existing_group_commit_coordinator(shard)?;
+        let retention = coordinator
+            .read_retention
+            .lock()
+            .expect("registration records lock poisoned");
+        retention
+            .registrations
+            .scopes
+            .iter()
+            .filter(|((_, scope_shard), _)| *scope_shard == shard)
+            .filter_map(|(_, scope)| scope.records.first_key_value().map(|(sequence, _)| *sequence))
+            .min()
+    }
+
     pub(crate) fn registered_block_span_has_holes(&self, owner: usize, shard: ShardId) -> bool {
         let Some(coordinator) = self.existing_group_commit_coordinator(shard) else {
             return false;

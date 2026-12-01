@@ -149,6 +149,10 @@ pub(crate) struct BlockGcCursor {
     pub(crate) victim: Option<u64>,
     /// Where the victim's move resumes.
     pub(crate) relocate: crate::engine::RelocateCursor,
+    /// The log-front inputs (recorded dump frontier, lowest registered sequence) the last full
+    /// round of this stage saw. While they stand still, a call with nothing else to do builds no
+    /// round: nothing could move the front of the log.
+    pub(crate) log_front_seen: Option<(Option<u64>, Option<u64>)>,
 }
 
 /// One heavy unit of the loop. Each is a whole stage, or the group of cheap stages that share the
