@@ -455,11 +455,11 @@ fn reclaim_before_the_dump_keeps_the_records_that_hold_the_values() {
 }
 
 /// The shipped default is ON: a synchronous string write keeps its value in its log record alone.
-/// This was a deliberate decision by the project owner, taken with the known cost stated: the loop
-/// materialises at most `max_dump_buckets_per_round` log-resident blocks per round, so a sustained
-/// write rate above that grows the registry and the log until the cap is lifted. The ignored test
-/// `log_resident_values_stay_bounded_when_writes_outrun_the_per_round_cap` is the open condition
-/// for removing that cost. Changing the default again must be a deliberate edit of this test.
+/// This was a deliberate decision by the project owner. A log-resident string stays in its record:
+/// no write and no maintenance round moves it to a slab on a per-round budget. The log shrinks when
+/// the slab collection stage relocates the live values of the oldest log piece
+/// (`the_oldest_wal_piece_moves_its_live_values_into_slabs`). Changing the default again must be a
+/// deliberate edit of this test.
 #[test]
 fn the_shipped_default_is_on_by_an_owner_decision_with_the_log_growth_cost_known() {
     assert!(
