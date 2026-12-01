@@ -3565,14 +3565,16 @@ jobs:
         timeout-minutes: 20
         run: |
           set -o pipefail
-          # Each capped maintenance step's largest write hold, in entries visited, must be the same at
-          # two store sizes five times apart. Pinned by exact name.
+          # Each capped maintenance step's largest write hold, in entries visited, must stay within its
+          # cap at two store sizes five times apart (a compaction round: its buckets). Pinned by exact name.
           # A finish that captures the whole shard under the guard is counted, and reported at the
           # shard's size.
           for t in \
-            engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::every_capped_compaction_hold_is_the_same_size_at_two_store_sizes \
+            engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::every_compaction_hold_is_bounded_by_the_rounds_buckets \
+            engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::a_round_planted_to_ignore_its_buckets_breaks_the_bound \
+            engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::the_admin_compactions_holds_are_bounded_by_the_rounds_buckets \
             engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::a_finish_that_captures_the_whole_shard_is_counted_as_a_store_sized_hold \
-            engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::large_values_hit_the_byte_cap_before_the_object_cap \
+            engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::large_values_hit_the_byte_cap_before_the_bucket_cap \
             engine::tests::a_capped_maintenance_hold_does_not_grow_with_the_store::the_eviction_and_stale_slab_holds_are_counted_and_do_no_io \
             engine::shard_state_registry::tests::a_waiting_writer_gets_the_shard_before_the_next_fair_hold \
             engine::shard_state_registry::tests::a_panic_inside_a_write_hold_poisons_the_shard

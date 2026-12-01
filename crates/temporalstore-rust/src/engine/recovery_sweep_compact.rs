@@ -71,6 +71,8 @@ mod compaction_slices;
 pub(crate) use compaction_slices::PassSlot;
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS};
+#[cfg(test)]
+pub(crate) use compaction_slices::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]

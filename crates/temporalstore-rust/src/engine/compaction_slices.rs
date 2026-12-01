@@ -410,34 +410,30 @@ fn no_image_hook(
 /// split across rounds.
 pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 500;
 
-/// The blocks one round may scan before it stops taking buckets. A round's scan and its install
-/// each hold the shard guard for time proportional to the blocks of the buckets it took, and 200
-/// buckets of a small shard is most of the shard: measured at 100k keys, one install held writers
-/// for 1.3 s. So a round also stops once the buckets it has taken hold this many blocks. A bucket is
-/// still taken whole -- the first bucket of a round is taken whatever its size -- so this bounds
-/// the hold without splitting an object's blocks across rounds.
-pub(crate) const COMPACTION_ROUND_BLOCKS: usize = 2048;
-
-/// The objects one round may move before it stops taking buckets: the per-round slot cap counted
-/// in what a slot holds, about one object. A round takes whole buckets until the objects it has
-/// chosen reach this, so a bucket of many small objects ends a round as early as many buckets of
-/// one object each. [`COMPACTION_ROUND_BLOCKS`] still bounds a round of a few very large objects.
-pub(crate) const COMPACTION_ROUND_OBJECTS: usize = 200;
+// A ROUND IS CAPPED BY ITS BUCKETS AND ITS BYTES, AND BY NOTHING ELSE: `COMPACTION_ROUND_BUCKETS`
+// routing buckets and `COMPACTION_ROUND_BYTES` bytes to copy, whichever comes first. A round of
+// many small objects is not cut short by a count of objects or blocks, so its install hold grows
+// with how many keys the round's buckets hold. Tests can still shrink the round with the per-thread
+// object and block caps below, to make a small fixture take several rounds.
 
 /// A compaction round also stops taking buckets once the blocks it will copy hold this many bytes,
-/// whichever of the caps is reached first: a round of 200 large objects would otherwise copy 200
-/// large objects inside one install. Counted over the blocks on drain slabs only -- the bytes the
+/// whichever of the two caps is reached first: a round of a few large objects would otherwise copy
+/// all of them inside one install. Counted over the blocks on drain slabs only -- the bytes the
 /// round actually copies -- and, like the other caps, a bucket is taken whole, so a round can pass
 /// it by one bucket's blocks.
 pub(crate) const COMPACTION_ROUND_BYTES: u64 = 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
-    /// A smaller block cap for a test, so a fixture of a few thousand keys takes several rounds.
+    /// A block cap for a test, so a fixture of a few thousand keys takes several rounds. No cap
+    /// applies outside a test.
     pub(crate) static ROUND_BLOCKS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// A smaller object cap for a test.
+    /// An object cap for a test. No cap applies outside a test.
     pub(crate) static ROUND_OBJECTS_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(crate) static ROUND_BYTES_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// PLANT: a round ignores its bucket cap and stops on its bytes only.
+    /// `a_round_planted_to_ignore_its_buckets_breaks_the_bound` must fail the bound with it on.
+    pub(crate) static ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn round_byte_cap() -> u64 {
@@ -453,7 +449,7 @@ fn round_object_cap() -> usize {
     if let Some(cap) = ROUND_OBJECTS_FOR_TEST.with(|cap| cap.get()) {
         return cap.max(1);
     }
-    COMPACTION_ROUND_OBJECTS
+    usize::MAX
 }
 
 fn round_block_cap() -> usize {
@@ -461,7 +457,7 @@ fn round_block_cap() -> usize {
     if let Some(cap) = ROUND_BLOCKS_FOR_TEST.with(|cap| cap.get()) {
         return cap.max(1);
     }
-    COMPACTION_ROUND_BLOCKS
+    usize::MAX
 }
 
 /// The two index items a relocation record carries for one moved block, and its element name: the
@@ -1955,8 +1951,7 @@ impl TemporalEngine {
 
     /// The owners holding a block on a drain slab in the next `buckets_per_round` routing buckets
     /// after the pass's cursor, stopping early once the buckets taken hold
-    /// [`COMPACTION_ROUND_OBJECTS`] objects to move, [`COMPACTION_ROUND_BLOCKS`] blocks, or
-    /// [`COMPACTION_ROUND_BYTES`] bytes to copy. A bucket is taken whole, never split across rounds, and
+    /// [`COMPACTION_ROUND_BYTES`] bytes to copy (or a test's object or block cap). A bucket is taken whole, never split across rounds, and
     /// each is validated before any of its blocks moves. The scan reads the index only; no block is
     /// read.
     fn next_bucket_keys(
@@ -1968,6 +1963,8 @@ impl TemporalEngine {
         buckets_per_round: usize,
     ) -> Result<HashSet<crate::engine::state::ModelKey>, Status> {
         let budget = buckets_per_round.max(1);
+        #[cfg(test)]
+        let budget = if ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT.with(std::cell::Cell::get) { usize::MAX } else { budget };
         let block_cap = round_block_cap();
         let object_cap = round_object_cap();
         let byte_cap = round_byte_cap();
