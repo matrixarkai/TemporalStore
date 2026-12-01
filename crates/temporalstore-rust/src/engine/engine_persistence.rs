@@ -677,10 +677,12 @@ impl TemporalEngine {
         let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
         let mut dumped = std::collections::BTreeMap::<u32, u64>::new();
         let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
+        let mut above_base: Vec<(u64, u64)> = Vec::new();
         let read = self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
             if record.dumped_wal_sequence <= base_anchor {
                 return;
             }
+            above_base.push((record.sequence, record.dumped_wal_sequence));
             let mut covered: std::collections::BTreeSet<String> = record
                 .key_states
                 .iter()
@@ -711,6 +713,8 @@ impl TemporalEngine {
                 format!("bucket dump records for shard {shard_id} are unreadable; refusing load: {err}"),
             ));
         }
+        // What the collector must keep from here: every record this fold needed.
+        self.index_log_store.note_bucket_dumps_above_base(shard_id, above_base);
         if dumped.is_empty() {
             return Ok(dumped);
         }
