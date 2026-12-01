@@ -2384,6 +2384,9 @@ struct DataNodeRuntimeInner {
     /// Where each shard's per-bucket gauge sweep left off. Live-path state, never persisted: a
     /// restart starts the sweep from the first bucket.
     reap_cursors: Mutex<HashMap<ShardId, Option<u32>>>,
+    /// Where each shard's whole-round merge scan left off, so a round resumes instead of starting
+    /// over at the first bucket. Live-path state, never persisted.
+    merge_scan_cursors: Mutex<HashMap<ShardId, crate::engine::MergeScanCursor>>,
     lifecycle_tokens: Mutex<HashMap<(ShardId, String), SchedulerLifecycleToken>>,
     lifecycle_snapshot_path: Option<PathBuf>,
     lifecycle_persistence: Mutex<DataNodeLifecyclePersistenceReport>,
@@ -2766,6 +2769,7 @@ impl DataNodeRuntime {
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             quiet_wal_reclaim: Mutex::default(),
             reap_cursors: Mutex::default(),
+            merge_scan_cursors: Mutex::default(),
             lifecycle_tokens: Mutex::default(),
             lifecycle_persistence: Mutex::new(lifecycle_persistence_report_for_path(
                 lifecycle_snapshot_path.as_ref(),
@@ -2923,6 +2927,7 @@ impl DataNodeRuntime {
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             quiet_wal_reclaim: Mutex::default(),
             reap_cursors: Mutex::default(),
+            merge_scan_cursors: Mutex::default(),
             lifecycle_tokens: Mutex::default(),
             lifecycle_persistence: Mutex::new(lifecycle_persistence_report_for_path(
                 lifecycle_snapshot_path.as_ref(),

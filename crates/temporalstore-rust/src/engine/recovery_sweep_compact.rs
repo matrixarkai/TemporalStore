@@ -84,10 +84,14 @@ pub(crate) use compaction_slices::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
 pub(crate) use compaction_slices::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{
-    size_tiered_merge_hint, MergeCandidate, MergeScan, MERGE_SCAN_BUCKETS_PER_STEP,
+    size_tiered_merge_hint, MergeCandidate, MergeScan, MergeScanCursor, MERGE_SCAN_OBJECTS_PER_STEP,
 };
 #[cfg(test)]
 pub(crate) use compaction_slices::{set_slice_boundary_for_test, set_slice_copied_for_test};
+
+#[cfg(test)]
+#[path = "merge_scan_tests.rs"]
+mod merge_scan_tests;
 
 #[cfg(test)]
 #[path = "compaction_execution_tests.rs"]
