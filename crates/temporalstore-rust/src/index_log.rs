@@ -13,6 +13,8 @@ use thiserror::Error;
 mod background_flush;
 mod catalog_prefix_gc;
 mod storage;
+pub(crate) use storage::truncation_mark_path;
+use storage::{read_truncation_mark, write_truncation_mark};
 use storage::{
     active_index_log, index_log_path, index_log_segment_paths, index_log_total_bytes,
     sealed_index_log_path, sealed_index_log_span, sync_parent_dir, sync_parent_dir_observed,
@@ -93,6 +95,8 @@ pub(crate) mod probe {
     /// Counted where the bytes are written, not from `retained.len()`: a change that builds the
     /// retained list correctly and then writes something else leaves the list untouched.
     pub(crate) static SWEEP_FRAMES_COPIED: AtomicU64 = AtomicU64::new(0);
+    /// How many times a shard's truncation mark moved.
+    pub(crate) static TRUNCATION_MARK_MOVES: AtomicU64 = AtomicU64::new(0);
     /// The sequences a sweep removed from the piece being written, in the order it decided them.
     ///
     /// ARMED EXPLICITLY, for the same reason [`FOLD_DECISIONS`] is: the scale fixtures measure
@@ -2990,6 +2994,15 @@ struct IndexLogInner {
     /// steps forward would release it early. A shard never dumped in this process has no entry,
     /// and no entry means no floor: the first dump after a restart is never delayed.
     last_dumped_at_by_shard: HashMap<ShardId, std::time::Instant>,
+    /// THE TRUNCATION MARK: records whose sequence is below it are truncated. Every reader of the
+    /// log's records passes over them and the gate does not count them, whether or not the bytes
+    /// are still on disk; whole pieces wholly below it are unlinked when a collection reaches them.
+    /// Moving it is how a collection truncates, so a truncation never rewrites the piece being
+    /// written. Kept in memory, read from `truncation_mark_path` the first time a shard asks, and
+    /// written there (atomically, without a barrier) when it moves. Losing a write loses nothing:
+    /// a record is truncated only once a dump reflects it, so reading it again after a crash
+    /// reads a record the load already passes over. Never moves down.
+    truncated_before_by_shard: HashMap<ShardId, u64>,
     /// The buffer a delta append encodes its payload into, kept between appends.
     ///
     /// The encode used to start from an empty vector every time and grow it by doubling to the
@@ -3038,6 +3051,34 @@ impl IndexLogInner {
                 self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_add(bytes);
             }
         }
+    }
+
+    /// The shard's truncation mark: records below this sequence are truncated. 0 = none.
+    fn truncated_before(&mut self, shard_id: ShardId) -> u64 {
+        #[cfg(test)]
+        if TRUNCATION_MARK_IGNORED_FOR_PLANT.with(std::cell::Cell::get) {
+            return 0;
+        }
+        if let Some(mark) = self.truncated_before_by_shard.get(&shard_id) {
+            return *mark;
+        }
+        let mark = read_truncation_mark(&self.root, shard_id);
+        self.truncated_before_by_shard.insert(shard_id, mark);
+        mark
+    }
+
+    /// Truncate every record below `mark`. A mark at or below the current one changes nothing.
+    /// The caller passes one past a record it has seen, never a floor it has not reached, so the
+    /// mark can never cover a record not yet appended.
+    fn truncate_before(&mut self, shard_id: ShardId, mark: u64) -> Result<bool, IndexLogError> {
+        if mark <= self.truncated_before(shard_id) {
+            return Ok(false);
+        }
+        write_truncation_mark(&self.root, shard_id, mark)?;
+        self.truncated_before_by_shard.insert(shard_id, mark);
+        #[cfg(test)]
+        probe::TRUNCATION_MARK_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
     }
 
     /// The sealed ledger of a shard, built by one listing if it is not kept yet.
@@ -3638,6 +3679,7 @@ impl LocalIndexLogStore {
                 verified_sealed_bytes: 0,
                 last_dumped_len_by_shard: HashMap::new(),
                 last_dumped_at_by_shard: HashMap::new(),
+                truncated_before_by_shard: HashMap::new(),
                 encode_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
                 queued: Vec::new(),
@@ -4015,8 +4057,12 @@ impl LocalIndexLogStore {
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
         flush_queued_locked(&mut inner)?;
+        let truncated_before = inner.truncated_before(shard_id);
         let mut tally = IndexLogReadTally::start();
         for path in index_log_segment_paths(&inner.root, shard_id) {
+            if sealed_index_log_span(&path, shard_id).is_some_and(|span| span.end <= truncated_before) {
+                continue;
+            }
             if !storage::exists(&path) {
                 continue;
             }
@@ -4026,7 +4072,11 @@ impl LocalIndexLogStore {
                 if index_payload_shape(&payload) != Some(INDEX_LOG_SHAPE_BUCKET_DUMP) {
                     continue;
                 }
-                take(decode_index_payload(&payload)?);
+                let record: BucketDumpRecord = decode_index_payload(&payload)?;
+                if record.sequence < truncated_before {
+                    continue;
+                }
+                take(record);
             }
         }
         Ok(())
@@ -4567,6 +4617,7 @@ impl LocalIndexLogStore {
         } else {
             0
         };
+        let truncated_before = inner.truncated_before(shard_id);
         let mut captured = CapturedRelocations {
             store: std::sync::Arc::as_ptr(&self.streams) as usize,
             shard_id,
@@ -4596,7 +4647,7 @@ impl LocalIndexLogStore {
             // costs neither. `sealed_index_log_span` parses the path string and touches no
             // filesystem, and the enumeration handed the path over already.
             if let Some(span) = sealed_index_log_span(&path, shard_id) {
-                if piece_is_reflected_by(span, base_anchor) {
+                if piece_is_reflected_by(span, base_anchor) || span.end <= truncated_before {
                     #[cfg(test)]
                     probe::FOLD_PIECES_DECLINED
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4727,7 +4778,9 @@ impl LocalIndexLogStore {
                 {
                     continue;
                 }
-                if record.sequence > retain_after_sequence {
+                // A truncated record is passed over like one the base reflects: continuity above
+                // still saw it, so a hole below the mark is refused all the same.
+                if record.sequence > retain_after_sequence && record.sequence >= truncated_before {
                     take(record);
                 }
             }
@@ -4858,8 +4911,9 @@ impl LocalIndexLogStore {
         mut take: impl FnMut(u64, Vec<u8>) -> T,
     ) -> Result<(Vec<T>, bool), IndexLogError> {
         let stream = self.stream(shard_id);
-        let inner = lock_stream_flushed(&stream);
+        let mut inner = lock_stream_flushed(&stream);
         inner.check_append_fence()?;
+        let truncated_before = inner.truncated_before(shard_id);
         let segments = index_log_segment_paths(&inner.root, shard_id)
             .into_iter()
             .filter(|path| storage::exists(&path))
@@ -4901,6 +4955,17 @@ impl LocalIndexLogStore {
                 let next_offset = offset.saturating_add(read);
                 if next_offset > end_offset {
                     break 'segments;
+                }
+                // Below the truncation mark the record is gone, whatever the bytes say: its
+                // position still counts, so the offsets of the records after it do not move.
+                if truncated_before > 0
+                    && crate::log_framing::decode_line(&raw)
+                        .ok()
+                        .and_then(|payload| decode_index_payload::<IndexRecordHead>(payload).ok())
+                        .is_some_and(|head| head.sequence < truncated_before)
+                {
+                    offset = next_offset;
+                    continue;
                 }
                 if total + read > max_bytes {
                     // Out of budget with the window not yet walked: there is more to read.
@@ -4959,6 +5024,12 @@ impl LocalIndexLogStore {
         }
         let active = index_log_path(&inner.root, shard_id);
         inner.ensure_sealed_ledger(shard_id);
+        // The log's length is what lies at or above the truncation mark, as the stream's own usage
+        // is its persistent length less its truncated offset. Counted against `floor` and then
+        // `below` (what lies under the mark) taken off every total.
+        let truncated_before = inner.truncated_before(shard_id);
+        let floor = retain_from_sequence.max(truncated_before);
+        let mut below = IndexLogGateSummary::default();
         let mut summary = IndexLogGateSummary {
             shard_id,
             retain_from_sequence,
@@ -4969,7 +5040,10 @@ impl LocalIndexLogStore {
         if let Some(ledger) = inner.sealed_ledger_by_shard.get(&shard_id) {
             // Running totals plus one binary search for the floor: no per-piece loop while the
             // ledger is regular (see `SealedLedger`).
-            ledger.summarize(&mut summary, retain_from_sequence);
+            ledger.summarize(&mut summary, floor);
+            if truncated_before > 0 {
+                ledger.summarize(&mut below, truncated_before);
+            }
         }
         // The piece being written: its maintained length, then the append-maintained record
         // boundaries when they still describe the file, or one walk of the piece (at most the
@@ -4983,20 +5057,20 @@ impl LocalIndexLogStore {
                 .get(&shard_id)
                 .filter(|cached| cached.path == active && cached.len == active_len)
                 .map(|cached| {
-                    let removable = cached
-                        .records
-                        .partition_point(|(sequence, _)| *sequence < retain_from_sequence);
-                    let removable_bytes = if removable > 0 {
-                        cached.records[removable - 1].1
-                    } else {
-                        0
+                    let end_below = |at: u64| {
+                        let count = cached.records.partition_point(|(sequence, _)| *sequence < at);
+                        (count, if count > 0 { cached.records[count - 1].1 } else { 0 })
                     };
-                    (cached.records.len(), removable, removable_bytes)
+                    let (removable, removable_bytes) = end_below(floor);
+                    let (truncated, truncated_bytes) = end_below(truncated_before);
+                    (cached.records.len(), removable, removable_bytes, truncated, truncated_bytes)
                 });
-            if let Some((held, removable, removable_bytes)) = cached {
+            if let Some((held, removable, removable_bytes, truncated, truncated_bytes)) = cached {
                 summary.records = summary.records.saturating_add(held);
                 summary.removable_records = summary.removable_records.saturating_add(removable);
                 summary.removable_bytes = summary.removable_bytes.saturating_add(removable_bytes);
+                below.removable_records = below.removable_records.saturating_add(truncated);
+                below.removable_bytes = below.removable_bytes.saturating_add(truncated_bytes);
             } else {
                 inner.active_gate_records_by_shard.remove(&shard_id);
                 if let Ok(file) = open_index_log_read(&active, &mut tally) {
@@ -5025,10 +5099,15 @@ impl LocalIndexLogStore {
                         // sequence. A record that will not decode is COUNTED but not called
                         // removable, so it can only ever decline a round, never fire one.
                         if let Ok(head) = decode_index_payload::<IndexRecordHead>(&payload) {
-                            if head.sequence < retain_from_sequence {
+                            if head.sequence < floor {
                                 summary.removable_records += 1;
                                 summary.removable_bytes =
                                     summary.removable_bytes.saturating_add(frame_bytes as u64);
+                            }
+                            if head.sequence < truncated_before {
+                                below.removable_records += 1;
+                                below.removable_bytes =
+                                    below.removable_bytes.saturating_add(frame_bytes as u64);
                             }
                             if cacheable {
                                 if gate_records.len() < MAX_ACTIVE_GATE_RECORDS
@@ -5055,6 +5134,7 @@ impl LocalIndexLogStore {
                 }
             }
         }
+        take_off_truncated(&mut summary, &below);
         inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
         inner.counters.bytes_read.fetch_add(summary.bytes_decoded, AtomicOrdering::Relaxed);
         inner.counters.records_read.fetch_add(summary.records_decoded as u64, AtomicOrdering::Relaxed);
@@ -5076,6 +5156,9 @@ impl LocalIndexLogStore {
         }
         let root = inner.root.clone();
         let active = index_log_path(&root, shard_id);
+        let truncated_before = inner.truncated_before(shard_id);
+        let floor = retain_from_sequence.max(truncated_before);
+        let mut below = IndexLogGateSummary::default();
         let mut summary = IndexLogGateSummary {
             shard_id,
             retain_from_sequence,
@@ -5097,31 +5180,31 @@ impl LocalIndexLogStore {
                 };
                 summary.pieces_named += 1;
                 let held = span.end.saturating_sub(span.start);
-                let removable = span.end.min(retain_from_sequence).saturating_sub(span.start);
                 summary.records = summary.records.saturating_add(held as usize);
-                summary.removable_records = summary
-                    .removable_records
-                    .saturating_add(removable as usize);
-                if held > 0 {
-                    let share = (metadata.len() as u128).saturating_mul(removable as u128)
-                        / held as u128;
-                    summary.removable_bytes = summary
-                        .removable_bytes
-                        .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
+                for (at, into) in [(floor, &mut summary), (truncated_before, &mut below)] {
+                    let removable = span.end.min(at).saturating_sub(span.start);
+                    into.removable_records = into.removable_records.saturating_add(removable as usize);
+                    if held > 0 {
+                        let share = (metadata.len() as u128).saturating_mul(removable as u128)
+                            / held as u128;
+                        into.removable_bytes = into
+                            .removable_bytes
+                            .saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
+                    }
                 }
                 continue;
             }
             if let Some(cached) = inner.active_gate_records_by_shard.get(&shard_id)
                 .filter(|cached| cached.path == path && cached.len == metadata.len())
             {
-                let removable = cached.records.partition_point(|(sequence, _)| {
-                    *sequence < retain_from_sequence
-                });
                 summary.records = summary.records.saturating_add(cached.records.len());
-                summary.removable_records = summary.removable_records.saturating_add(removable);
-                if removable > 0 {
-                    summary.removable_bytes = summary.removable_bytes
-                        .saturating_add(cached.records[removable - 1].1);
+                for (at, into) in [(floor, &mut summary), (truncated_before, &mut below)] {
+                    let removable = cached.records.partition_point(|(sequence, _)| *sequence < at);
+                    into.removable_records = into.removable_records.saturating_add(removable);
+                    if removable > 0 {
+                        into.removable_bytes = into.removable_bytes
+                            .saturating_add(cached.records[removable - 1].1);
+                    }
                 }
                 continue;
             }
@@ -5157,10 +5240,15 @@ impl LocalIndexLogStore {
                 // COUNTED but not called removable, which is what the scan this replaces did -- it
                 // makes the ratio smaller, so it can only ever decline a round, never fire one.
                 if let Ok(head) = decode_index_payload::<IndexRecordHead>(&payload) {
-                    if head.sequence < retain_from_sequence {
+                    if head.sequence < floor {
                         summary.removable_records += 1;
                         summary.removable_bytes =
                             summary.removable_bytes.saturating_add(frame_bytes as u64);
+                    }
+                    if head.sequence < truncated_before {
+                        below.removable_records += 1;
+                        below.removable_bytes =
+                            below.removable_bytes.saturating_add(frame_bytes as u64);
                     }
                     if cacheable {
                         if gate_records.len() < MAX_ACTIVE_GATE_RECORDS
@@ -5185,6 +5273,7 @@ impl LocalIndexLogStore {
                 });
             }
         }
+        take_off_truncated(&mut summary, &below);
         inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
         inner.counters.bytes_read.fetch_add(summary.bytes_decoded, AtomicOrdering::Relaxed);
         inner.counters.records_read.fetch_add(summary.records_decoded as u64, AtomicOrdering::Relaxed);
@@ -5258,11 +5347,13 @@ impl LocalIndexLogStore {
         } = inner.reclaim_sealed_prefix(&inventory, |_, span| span.end <= retain_from_sequence)?;
 
         repair_index_gc_active_tail(&inner, shard_id, path)?;
+        let truncated_before = inner.truncated_before(shard_id);
         let mut records_before = 0usize;
         let mut removed_this_round = 0usize;
         let mut removable_records_before_budget = 0usize;
         let mut retained = Vec::new();
         let mut reclaimable_bytes = 0u64;
+        let mut last_removed: Option<u64> = None;
         if storage::exists(&path) {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
@@ -5279,50 +5370,46 @@ impl LocalIndexLogStore {
                 // items/meta). Decode verifies the integrity envelope; the retained raw payload
                 // is re-framed on write-out below.
                 let record: IndexRecordHead = decode_index_payload(&payload)?;
+                // Already truncated by an earlier round: not in the log, so not counted again.
+                if record.sequence < truncated_before {
+                    records_before = records_before.saturating_sub(1);
+                    continue;
+                }
                 if record.sequence < retain_from_sequence {
                     removable_records_before_budget =
                         removable_records_before_budget.saturating_add(1);
                 }
+                // Truncation is a prefix: once one record is kept, every later one is kept too.
                 if record.sequence >= retain_from_sequence
+                    || !retained.is_empty()
                     || (max_entries_per_round > 0 && removed_this_round >= max_entries_per_round)
                 {
                     retained.push(payload);
                 } else {
                     removed_this_round = removed_this_round.saturating_add(1);
                     reclaimable_bytes = reclaimable_bytes.saturating_add(frame_bytes as u64);
+                    last_removed = Some(record.sequence);
                     #[cfg(test)]
                     probe::note_sweep_removed(shard_id, record.sequence);
                 }
             }
         }
 
-        // Nothing in the piece being written is reclaimable, which is the ordinary case once the
-        // log rolls: the removable prefix lives in the pieces that were just unlinked. Rewriting
-        // the piece would write it back byte for byte and take a barrier to do it.
-        let mut bytes_copied = 0u64;
-        let rewrite_skipped = removed_this_round == 0;
-        if !rewrite_skipped {
-            let temp_path = path.with_extension("gc.tmp");
-            {
-                // A WRITE, not a read: spelled in full because `File` is no longer in this
-                // module's namespace, which is what stops a read being written uncounted.
-                let mut temp = storage::create(&temp_path)?;
-                for payload in &retained {
-                    let framed = crate::log_framing::encode_record(payload);
-                    bytes_copied = bytes_copied.saturating_add(framed.len() as u64);
-                    #[cfg(test)]
-                    probe::SWEEP_FRAMES_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    temp.write_all(&framed)?;
-                }
-                temp.flush()?;
-                crate::durability_metrics::record_barrier("engine_index_log_gc");
-                temp.sync_all()?;
-            }
-            storage::rename(&temp_path, path)?;
-            inner.invalidate_active_piece();
-            sync_parent_dir(path)?;
+        // THE PIECE BEING WRITTEN IS TRUNCATED, NOT REWRITTEN. The removed records stay on disk
+        // below the truncation mark, which every reader passes over and the gate does not count,
+        // and they go with the piece once it is sealed and a later round unlinks it whole. The
+        // mark is one past the last record removed -- a record this round saw -- never the floor
+        // it was asked for, which can lie past the tail. Nothing is copied and no barrier is taken.
+        let bytes_copied = 0u64;
+        let rewrite_skipped = true;
+        if let Some(last_removed) = last_removed {
+            inner.truncate_before(shard_id, last_removed.saturating_add(1))?;
         }
-        let bytes_after = inventory.bytes_after(dropped_segment_bytes);
+        // The log's length is what is still in it: the bytes this round truncated are not.
+        let bytes_after = inventory
+            .bytes_after(dropped_segment_bytes)
+            .saturating_sub(reclaimable_bytes)
+            .saturating_sub(truncated_active_bytes(&inner, shard_id, path, truncated_before));
         let removed_from_active = records_before.saturating_sub(retained.len());
         Ok(IndexLogGcReport {
             shard_id,
@@ -6184,6 +6271,42 @@ thread_local! {
 /// How many times this thread has had a stats read decode the active index-log piece.
 pub fn index_log_tail_scans() -> u64 {
     TAIL_SCANS.with(std::cell::Cell::get)
+}
+
+/// Bytes of the piece being written that lie under an earlier truncation mark, from the gate's
+/// append-maintained record boundaries. 0 when those do not describe the piece.
+fn truncated_active_bytes(inner: &IndexLogInner, shard_id: ShardId, path: &Path, mark: u64) -> u64 {
+    if mark == 0 {
+        return 0;
+    }
+    inner
+        .active_gate_records_by_shard
+        .get(&shard_id)
+        .filter(|cached| cached.path == path)
+        .map(|cached| {
+            let count = cached.records.partition_point(|(sequence, _)| *sequence < mark);
+            if count > 0 { cached.records[count - 1].1 } else { 0 }
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: every reader and the gate ignore the truncation mark, as if a truncation had moved
+    /// nothing. `a_truncation_moves_a_mark_and_rewrites_nothing` must fail with it on.
+    pub(crate) static TRUNCATION_MARK_IGNORED_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Take what lies under the truncation mark (`below`'s removable counts) off a gate's totals: it
+/// is neither in the log nor removable any more. Both counts were taken over the same pieces and
+/// `below`'s floor is at or under the summary's, so nothing here goes negative except by rounding
+/// in a straddling piece, which saturates.
+fn take_off_truncated(summary: &mut IndexLogGateSummary, below: &IndexLogGateSummary) {
+    summary.records = summary.records.saturating_sub(below.removable_records);
+    summary.bytes = summary.bytes.saturating_sub(below.removable_bytes);
+    summary.removable_records = summary.removable_records.saturating_sub(below.removable_records);
+    summary.removable_bytes = summary.removable_bytes.saturating_sub(below.removable_bytes);
 }
 
 fn last_sequence_at(root: &Path, shard_id: ShardId) -> Result<u64, IndexLogError> {
@@ -7164,13 +7287,15 @@ mod tests {
         assert_eq!(scanned.max_applied_wal, INDEX_SEGMENT_UNREFLECTED);
         drop(inner);
 
+        // A truncation moves the mark and leaves the piece being written as it is, so the span
+        // cached for it still describes the file.
         store.gc_before_sequence(9, 2).unwrap();
-        assert!(stream
-            .lock()
-            .unwrap()
-            .active_span_by_shard
-            .get(&9)
-            .is_none());
+        {
+            let (path, len) = active_index_log(dir.path(), 9);
+            let on_disk = index_log_segment_span_of(&path).unwrap().unwrap();
+            let inner = stream.lock().unwrap();
+            assert_eq!(active_span_at(&inner, 9, &path, len), Some(on_disk));
+        }
         let (path, len) = active_index_log(dir.path(), 9);
         set_index_log_segment_bytes_for_test(Some(len));
         let expected = index_log_segment_span_of(&path).unwrap().unwrap();
@@ -7386,6 +7511,61 @@ mod tests {
         assert_eq!(reopened.scan(5, 0, u64::MAX, u64::MAX).unwrap().len(), 2);
         store.append_index_bytes(5, &fixture_index("value4")).unwrap();
         assert_eq!(store.stats(5).last_sequence, 4);
+    }
+
+    /// What a truncation leaves, read four ways: the file, a scan, the gate, and a reopen.
+    fn truncate_and_read(dir: &Path) -> (u64, u64, usize, usize, usize, IndexLogGcReport) {
+        let store = LocalIndexLogStore::new(dir);
+        for value in [1, 2, 3] {
+            store.append_index_bytes(5, &fixture_index(value)).unwrap();
+        }
+        let path = index_log_path(dir, 5);
+        let len_before = path.metadata().unwrap().len();
+        let report = store.gc_before_sequence(5, 2).unwrap();
+        let len_after = path.metadata().unwrap().len();
+        let scanned = store.scan(5, 0, u64::MAX, u64::MAX).unwrap().len();
+        let gate_records = store.gate_summary(5, 1).records;
+        let reopened = LocalIndexLogStore::new(dir).scan(5, 0, u64::MAX, u64::MAX).unwrap().len();
+        (len_before, len_after, scanned, gate_records, reopened, report)
+    }
+
+    /// A TRUNCATION MOVES A MARK; IT DOES NOT REWRITE THE PIECE BEING WRITTEN.
+    ///
+    /// The removed record stays on disk, so the file does not shrink and nothing is copied. It is
+    /// gone for every reader all the same: a scan does not return it, the gate does not count
+    /// it, and a reopened store still passes over it. Appends continue from the old tail.
+    #[test]
+    fn a_truncation_moves_a_mark_and_rewrites_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (len_before, len_after, scanned, gate_records, reopened, report) =
+            truncate_and_read(dir.path());
+        assert_eq!(report.records_removed, 1, "{report:?}");
+        assert!(report.rewrite_skipped && report.bytes_copied == 0, "nothing is copied: {report:?}");
+        assert_eq!(len_after, len_before, "the piece being written is not rewritten");
+        assert_eq!(scanned, 2, "a scan passes over the truncated record");
+        assert_eq!(gate_records, 2, "the gate does not count the truncated record");
+        assert_eq!(reopened, 2, "the mark outlives the store");
+        let store = LocalIndexLogStore::new(dir.path());
+        assert_eq!(store.append_index_bytes(5, &fixture_index(4)).unwrap(), 4);
+        // A second truncation below the mark moves nothing and removes nothing.
+        let again = store.gc_before_sequence(5, 2).unwrap();
+        assert_eq!(again.records_removed, 0, "{again:?}");
+    }
+
+    /// PLANT for the guard above: readers that ignore the mark still see the truncated record.
+    #[test]
+    fn readers_that_ignore_the_mark_still_see_the_truncated_record() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TRUNCATION_MARK_IGNORED_FOR_PLANT.with(|cell| cell.set(false));
+            }
+        }
+        let _reset = Reset;
+        TRUNCATION_MARK_IGNORED_FOR_PLANT.with(|cell| cell.set(true));
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, scanned, gate_records, reopened, _) = truncate_and_read(dir.path());
+        assert_eq!((scanned, gate_records, reopened), (3, 3, 3));
     }
 
     /// A checkpoint record ANCHORS an index; it does not carry a second copy of it.
@@ -10441,11 +10621,12 @@ mod tests {
             remove_most.bytes_copied
         );
 
-        // The rewrite is still there and still does its job: a floor that lands INSIDE the piece
-        // being written rewrites that piece, and only that piece.
+        // A floor that lands INSIDE the piece being written truncates it by the mark: nothing is
+        // copied, and what lies below the floor is gone for every reader all the same (the
+        // survivor check above reads the log through a scan).
         assert!(
-            remove_all.bytes_copied > 0,
-            "a floor inside the active piece must still rewrite it"
+            remove_all.bytes_copied == 0 && remove_all.rewrite_skipped,
+            "a floor inside the active piece moves the mark and copies nothing: {remove_all:?}"
         );
         assert!(
             remove_all.bytes_after * 8 < remove_all.bytes_before,
@@ -10729,12 +10910,11 @@ mod tests {
         assert_eq!(store.stats(5).last_sequence, records as u64);
         assert_eq!(store.record_count(5).unwrap(), records);
 
-        // It still reclaims: there is no piece to unlink, so the rewrite does the whole job,
-        // exactly as it did before.
+        // It still reclaims: there is no piece to unlink, so the mark does the whole job.
         let report = store.gc_before_sequence_limited(5, records as u64, 0).unwrap();
         assert_eq!(report.dropped_segments, 0, "a one-file log has no piece to drop");
         assert_eq!(report.records_removed, records - 1);
-        assert!(report.bytes_copied > 0, "the single file was rewritten");
+        assert_eq!(report.bytes_copied, 0, "the single file is truncated by the mark, not rewritten");
         assert_eq!(store.record_count(5).unwrap(), 1);
     }
 

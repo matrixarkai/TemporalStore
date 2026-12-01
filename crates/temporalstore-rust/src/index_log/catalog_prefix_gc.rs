@@ -565,6 +565,12 @@ impl LocalIndexLogStore {
         if !eligible {
             return Ok(CatalogPrefixStep::Stale);
         }
+        // The records this step read are truncated now, as the stream truncates through what a
+        // scan has passed: readers stop seeing them and the gate stops counting them before the
+        // piece itself goes, which waits for the cursor to reach its end.
+        if cursor.last_sequence > 0 {
+            inner.truncate_before(shard_id, cursor.last_sequence.saturating_add(1))?;
+        }
         if cursor.offset < cursor.identity.len {
             inner.catalog_prefix_cursor = Some(cursor);
             return Ok(CatalogPrefixStep::Pending);
