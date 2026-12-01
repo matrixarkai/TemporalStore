@@ -3526,6 +3526,21 @@ impl BucketReleaseRefusals {
             + self.lookup_not_local
             + self.model_map_disagreement
     }
+
+    /// Add another release's refusals to these, term by term.
+    pub(super) fn add(&mut self, other: &BucketReleaseRefusals) {
+        self.not_in_memory += other.not_in_memory;
+        self.loading += other.loading;
+        self.bucket_dirty += other.bucket_dirty;
+        self.bucket_deleted += other.bucket_deleted;
+        self.empty_block_index += other.empty_block_index;
+        self.block_dirty += other.block_dirty;
+        self.block_deleted += other.block_deleted;
+        self.block_routing_mismatch += other.block_routing_mismatch;
+        self.block_kind_not_addressable += other.block_kind_not_addressable;
+        self.lookup_not_local += other.lookup_not_local;
+        self.model_map_disagreement += other.model_map_disagreement;
+    }
 }
 
 /// The term a refusal failed on.

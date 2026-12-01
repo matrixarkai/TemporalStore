@@ -358,6 +358,73 @@ pub(super) fn in_memory_expiry_scan(
     (selected, next, buckets.len())
 }
 
+/// Due entries one shard-guard hold of the periodic expire takes at most.
+///
+/// The round still covers `max_hot_buckets_per_round` buckets; it does so in as many holds as it
+/// needs, each taking at most this many due entries, so the longest a reader or writer waits on
+/// the expire stage does not grow with the store.
+pub(crate) const EXPIRE_DUE_ENTRIES_PER_HOLD: usize = 512;
+
+/// [`in_memory_expiry_scan`], CAPPED: one hold's share of the in-memory cursor.
+///
+/// Walks buckets after `after`, up to `limit` of them, taking each in-memory bucket's due entries
+/// until `entry_cap` are taken. A bucket's due entries are a PREFIX of its deadline order (the
+/// view is ordered by deadline within a bucket), so the walk reads the prefix and stops at the
+/// first deadline still in the future; it never reads the bucket's live tail.
+///
+/// When the cap is reached inside a bucket, that bucket is NOT counted as walked and the cursor is
+/// left before it: the next hold reads the same bucket's prefix again, which by then starts at the
+/// entries this hold did not take. Returns the selected entries, the cursor, the buckets walked to
+/// completion, and the deadline entries read.
+pub(super) fn in_memory_expiry_scan_capped(
+    shard: &ShardState,
+    now: u64,
+    limit: usize,
+    after: Option<u32>,
+    entry_cap: usize,
+) -> (Vec<(String, u64)>, Option<u32>, usize, usize) {
+    let mut selected = Vec::new();
+    let mut cursor = after;
+    let mut walked = 0usize;
+    let mut read = 0usize;
+    let mut reached_end = true;
+    for (routing_bucket, bucket) in shard.bucket_index.bucket_map.range_after(after).take(limit) {
+        if bucket.in_memory() {
+            let room = entry_cap.saturating_sub(selected.len());
+            let mut due = shard.expiry_by_bucket.bucket(*routing_bucket)
+                .skip_while(|(deadline, _)| *deadline == 0)
+                .take_while(|(deadline, _)| *deadline <= now);
+            let mut taken = 0usize;
+            let mut unfinished = false;
+            for (deadline, key) in due.by_ref() {
+                read += 1;
+                if taken == room {
+                    unfinished = true;
+                    break;
+                }
+                selected.push((key.to_string(), deadline));
+                taken += 1;
+            }
+            if unfinished {
+                reached_end = false;
+                break;
+            }
+        }
+        cursor = Some(*routing_bucket);
+        walked += 1;
+        if selected.len() >= entry_cap {
+            reached_end = false;
+            break;
+        }
+    }
+    // An empty walk from the cursor is the end of the bucket map: start over, as the uncapped scan
+    // does. A walk that stopped on the cap keeps its place.
+    if walked == 0 && reached_end {
+        return (selected, None, 0, read);
+    }
+    (selected, cursor, walked, read)
+}
+
 /// THE EARLIEST DEADLINE OF EVERY OBJECT IN `routing_bucket`, where an object with no deadline
 /// counts as 0.
 ///
@@ -1896,13 +1963,75 @@ fn expiry_scan_budget(limit: usize) -> usize {
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
         let shard_id = request.shard_id;
-        let outcome = self.sweep_expired_records_with_budget_mode(request, true);
+        let outcome = self.sweep_expired_records_in_capped_holds(request);
         // EVERY ROUND ENDS WITH A COMMIT OF ITS LOG, and the commit does not wait. The round's
         // deletions are appended unsynced (`MaintenanceDeletion`, `sync = false`), so without this
         // they would become durable only at some later barrier. Done on every round, whether it
         // removed anything, failed, or had both limits at zero, so a quiet shard's tail is synced too.
         self.wal_store.request_background_flush(shard_id);
         outcome
+    }
+
+    /// ONE MAINTENANCE ROUND, IN AS MANY CAPPED HOLDS AS IT NEEDS.
+    ///
+    /// The round covers `max_hot_buckets_per_round` buckets of the in-memory cursor and
+    /// `max_cold_buckets_per_round` of the cold one, as before. Each in-memory hold takes at most
+    /// `EXPIRE_DUE_ENTRIES_PER_HOLD` due entries, so a round over buckets with many due keys takes
+    /// several holds instead of one long one; the cold buckets take one hold after them. Each hold
+    /// appends its own deletion record.
+    ///
+    /// Another in-memory hold is taken only when the last one stopped on its cap. A hold that
+    /// walked fewer buckets without reaching the cap reached the end of the bucket map, and the
+    /// round ends there: the next round finds the scan empty and starts over, as before.
+    fn sweep_expired_records_in_capped_holds(
+        &self,
+        request: ShardExpirySweepRequest,
+    ) -> Result<ShardExpirySweepReport, Status> {
+        let hot_limit = request.max_hot_buckets_per_round;
+        let cold_limit = request.max_cold_buckets_per_round;
+        if hot_limit == 0 {
+            // The cold class alone, or neither: one hold, as before.
+            return self.sweep_expired_records_with_budget_mode(request, true);
+        }
+        let mut total = ShardExpirySweepReport {
+            shard_id: request.shard_id,
+            round_limit: hot_limit.saturating_add(cold_limit),
+            load_on_expire_only_when_needed: true,
+            ..ShardExpirySweepReport::default()
+        };
+        let mut hot_left = hot_limit;
+        while hot_left > 0 {
+            let slice = self.sweep_expired_records_with_budget_mode(
+                ShardExpirySweepRequest {
+                    max_hot_buckets_per_round: hot_left,
+                    max_cold_buckets_per_round: 0,
+                    ..request.clone()
+                },
+                true,
+            )?;
+            hot_left = hot_left.saturating_sub(slice.hot_buckets_scanned);
+            total.expired_records_removed =
+                total.expired_records_removed.saturating_add(slice.expired_records_removed);
+            total.hot_buckets_scanned = total.hot_buckets_scanned.saturating_add(slice.hot_buckets_scanned);
+            total.scanned_records = total.scanned_records.saturating_add(slice.scanned_records);
+            total.skipped_records = total.skipped_records.saturating_add(slice.skipped_records);
+            if slice.scanned_records < EXPIRE_DUE_ENTRIES_PER_HOLD {
+                break;
+            }
+        }
+        if cold_limit > 0 {
+            let cold = self.sweep_expired_records_with_budget_mode(
+                ShardExpirySweepRequest { max_hot_buckets_per_round: 0, ..request },
+                true,
+            )?;
+            total.expired_records_removed =
+                total.expired_records_removed.saturating_add(cold.expired_records_removed);
+            total.cold_buckets_scanned = cold.cold_buckets_scanned;
+            total.scanned_records = total.scanned_records.saturating_add(cold.scanned_records);
+            total.skipped_records = total.skipped_records.saturating_add(cold.skipped_records);
+            total.loaded_for_expire = cold.loaded_for_expire;
+        }
+        Ok(total)
     }
 
     fn sweep_expired_records_with_budget_mode(
@@ -1943,7 +2072,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 ..ShardExpirySweepReport::default()
             });
         }
-        let (report, pending_index_flush) = self.shards.with_state_mut(request.shard_id, |shard| {
+        let (report, pending_index_flush) = self.shards.with_state_mut_capped(request.shard_id, "expire_sweep", |shard, visited| {
             // Started AFTER the guard is acquired, so this is the HOLD and not the wait for it.
             let guard_held = std::time::Instant::now();
             let Some(shard) = shard else {
@@ -1967,14 +2096,22 @@ fn expiry_scan_budget(limit: usize) -> usize {
             //     passed (`bucket_min_ttl`) is LOADED, and then every due object in it expires
             //     (`cold_expiry_scan`). A bucket holding any object with no deadline has an
             //     earliest deadline of 0 and is not loaded.
+            // On the maintenance path this hold takes at most `EXPIRE_DUE_ENTRIES_PER_HOLD` due
+            // entries; `sweep_expired_records_for_maintenance` takes further holds until the round's
+            // buckets are walked.
             let (hot_selected, next_hot_bucket, hot_buckets_walked) = if zero_disables {
                 if hot_limit == 0 {
                     (Vec::new(), hot_expiry_bucket_cursor(shard), 0)
                 } else {
-                    in_memory_expiry_scan(shard, now, hot_limit, hot_expiry_bucket_cursor(shard))
+                    let (selected, next, walked, read) = in_memory_expiry_scan_capped(
+                        shard, now, hot_limit, hot_expiry_bucket_cursor(shard), EXPIRE_DUE_ENTRIES_PER_HOLD,
+                    );
+                    visited.add(read as u64);
+                    (selected, next, walked)
                 }
             } else {
                 let selected = explicit(hot_limit, true);
+                visited.add(selected.len() as u64);
                 let walked = selected.len();
                 (selected, None, walked)
             };
@@ -2000,10 +2137,12 @@ fn expiry_scan_budget(limit: usize) -> usize {
                                 .map(|(deadline, key)| (key.to_string(), deadline)),
                         );
                     }
+                    visited.add(walked.saturating_add(due.len()) as u64);
                     (due, next, walked)
                 }
             } else {
                 let selected = explicit(cold_limit, false);
+                visited.add(selected.len() as u64);
                 let walked = selected.len();
                 (selected, None, walked)
             };
@@ -2026,6 +2165,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     if let Some(deletion) = removed {
                         deletions.push(deletion);
                         expired_records_removed += 1;
+                    } else if zero_disables {
+                        // A deadline naming no record. Cleared, as the cold arm does, so it cannot
+                        // stay at the front of its bucket's due prefix and hold the capped cursor
+                        // in place.
+                        crate::engine::clear_expiry(shard, key);
                     }
                 } else {
                     skipped_records = skipped_records.saturating_add(1);
