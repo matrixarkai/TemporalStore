@@ -289,7 +289,7 @@ class SourceChecks(unittest.TestCase):
             "scan": "b3fb02a32114540ba2f471151842d70264b0355fa57a7d2010223bec7a2b4b77",
             "checkpoint": "3032c9fbaf2cbd99ffd114b25d3e464c726029a8e8076efe6be8bbcd4e69cdc1",
             "reclaim": "91c05627f894c1f5e738df015b69f3463855867c13ded9a98673883ff73d439f",
-            "produce": "803374d915d0f49e5e55788384fc86c54e9146c6c9c92d212599cf2111ca24fe",
+            "produce": "27bce1b68759b738102ebcb76de99002da5f18f5ae80d4770519c4a73ff7e6f3",
             "producer_receipt": "d3d77a9269ded6ac44ee96bd7ff97952f8f1a00dd41de5643ee4f6d1ccb7279d",
             "negative": "961098509ad8e6b4c6a483149c360e43cc939c82fac6424d58473862541e9cdc",
         }

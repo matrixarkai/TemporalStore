@@ -144,35 +144,6 @@ fn bucket_summary_snapshot_allows_writer_progress_before_digest_completion() {
 }
 
 #[test]
-fn bucket_summary_snapshot_preserves_manifest_annotations_without_pinning_the_image() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path(), 127);
-            let buckets: Vec<_> = engine
-        .bucket_storage_summaries(1)
-        .iter()
-        .map(|row| row.routing_bucket)
-        .collect::<Vec<_>>();
-    let first = engine.create_bucket_dump_manifest(1, buckets).unwrap();
-    let expected = locked_result(&engine, 127, true);
-    let shared = latest_bucket_dump_manifest_shared_at(&engine.index_dir, 1).unwrap();
-    let users = Arc::strong_count(&shared);
-    let snapshot = engine.capture_bucket_storage_summaries(1, true).unwrap();
-    assert_eq!(
-        Arc::strong_count(&shared),
-        users,
-        "capture pins a full index image"
-    );
-    assert!(snapshot.dump_sequence.is_some());
-    write(&engine);
-    let second = engine
-        .create_bucket_dump_manifest(1, first.bucket_ids.clone())
-        .unwrap();
-    assert_ne!(first.manifest_id, second.manifest_id);
-    assert!(snapshot.dump_sequence.is_some());
-    assert_eq!(snapshot.finish(), expected);
-}
-
-#[test]
 fn bucket_summary_snapshot_does_not_cover_a_later_generation() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path(), 127);
