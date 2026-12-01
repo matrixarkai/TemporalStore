@@ -13,10 +13,10 @@ use std::sync::Arc;
 use temporalstore_snapshot::object_store::ObjectStore;
 
 use super::*;
-use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
 
 const SHARD: ShardId = 5;
 const KEYS: usize = 100;
+const PREFIX: &str = "wal/";
 
 struct Served {
     root: PathBuf,
@@ -27,20 +27,20 @@ impl Served {
     fn new(store: &Arc<dyn ObjectStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("wal");
-        serve_root_from_object_store(&root, Arc::clone(store), "wal/", None).unwrap();
+        serve_wal_from_object_store(&root, Arc::clone(store), PREFIX).unwrap();
         Self { root, _dir: dir }
     }
 
     /// A new owner: the root is served again from what the store holds.
     fn reopen(&self, store: &Arc<dyn ObjectStore>) {
-        stop_serving_root(&self.root);
-        serve_root_from_object_store(&self.root, Arc::clone(store), "wal/", None).unwrap();
+        stop_serving_wal(&self.root);
+        serve_wal_from_object_store(&self.root, Arc::clone(store), PREFIX).unwrap();
     }
 }
 
 impl Drop for Served {
     fn drop(&mut self) {
-        stop_serving_root(&self.root);
+        stop_serving_wal(&self.root);
         set_wal_segment_bytes_for_test(None);
     }
 }
@@ -137,4 +137,46 @@ fn every_record_on_matrixobject_reads_back_after_a_new_owner_reopens_the_log() {
     drop(wal);
 
     assert!(!root.exists(), "the log wrote under its root on local disk");
+}
+
+#[test]
+fn a_second_owner_takes_the_active_piece_over_so_the_first_cannot_add_to_the_log() {
+    let store = crate::served_storage::tests::matrixobject();
+    let first = Served::new(&store);
+    let wal = LocalWriteAheadLogStore::new(&first.root);
+    let mut expected: Vec<(u64, String)> = (0..10).map(|index| (append(&wal, index), key(index))).collect();
+
+    // Another owner serves the same prefix under its own root while the first still holds its log.
+    let second_dir = tempfile::tempdir().unwrap();
+    let second_root = second_dir.path().join("wal");
+    serve_wal_from_object_store(&second_root, Arc::clone(&store), PREFIX).unwrap();
+    let taken = LocalWriteAheadLogStore::new(&second_root);
+    for index in 10..15 {
+        expected.push((append(&taken, index), key(index)));
+    }
+
+    let stale = wal.append_with_sync(SHARD, Command::StringSet { key: "stale".to_string(), value: vec![b'v'; 256] }, true);
+    drop(taken);
+    drop(wal);
+    stop_serving_wal(&second_root);
+
+    // A third owner reads exactly what the first wrote before the takeover and what the second wrote.
+    first.reopen(&store);
+    let last = LocalWriteAheadLogStore::new(&first.root);
+    let replayed = replayed_from(&last, 0);
+    assert!(
+        stale.is_err() || !replayed.iter().any(|(_, key)| key == "stale"),
+        "the first owner's append after the takeover landed in a piece the directory names"
+    );
+    assert_eq!(replayed, expected, "a third owner did not read exactly the records both owners kept");
+}
+
+#[test]
+fn only_an_active_piece_is_taken_over() {
+    assert!(is_active_wal_name("shard-5.wal.bin"));
+    assert!(is_active_wal_name("shard-5.wal.jsonl"));
+    assert!(is_active_wal_name("shard-12.wal.bin"), "another shard's active piece is taken over too");
+    assert!(!is_active_wal_name("shard-5.wal.00000000000000004096.bin"), "a sealed piece is never appended to");
+    assert!(!is_active_wal_name("shard-5.wal.lock"));
+    assert!(!is_active_wal_name("directory"));
 }

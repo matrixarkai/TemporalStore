@@ -179,8 +179,7 @@ impl BlockStore {
         let published = self.live_tally(&inner);
         let mut out = Vec::new();
         for block_slab_id in slab_ids_at(&inner.root)?.into_iter().filter(|id| inner.namespace.binds_root(*id)) {
-            let physical_bytes = self.slab_file(block_slab_id)
-                .metadata()
+            let physical_bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let logical_bytes = inner
@@ -486,8 +485,7 @@ impl BlockStore {
         // The sizes gathered here feed only the no-tally branch below. With a published tally
         // they are never read, so the stat of every slab file is skipped.
         for block_slab_id in slab_ids.iter().filter(|_| published_live.is_none()) {
-            let bytes = self.slab_file(*block_slab_id)
-                .metadata()
+            let bytes = crate::served_storage::metadata(self.slab_file(*block_slab_id))
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let stored_slab_id = inner
@@ -532,8 +530,7 @@ impl BlockStore {
                 }
                 examined += 1;
                 last_examined = Some(block_slab_id);
-                let bytes = self.slab_file(block_slab_id)
-                    .metadata()
+                let bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
                     .map(|metadata| metadata.len())
                     .unwrap_or_default();
                 let descriptor = inner.slabs.get(&block_slab_id);
@@ -653,9 +650,9 @@ impl BlockStore {
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
         let root = self.read_view.root.clone();
-        std::fs::create_dir_all(&root)?;
+        crate::served_storage::create_dir_all(&root)?;
         if delayed_destroy {
-            std::fs::create_dir_all(delayed_destroy_dir(&root))?;
+            crate::served_storage::create_dir_all(delayed_destroy_dir(&root))?;
         }
         self.catalog().check_owned_recovery()?;
         self.retry_namespace_debt()?;
@@ -675,8 +672,7 @@ impl BlockStore {
         let mut retained_current_physical_bytes = 0;
         let mut retained_live_bytes_physical_bytes = 0;
         for block_slab_id in self.bound_slab_ids_at(&root)? {
-            let slab_physical_bytes = self.slab_file(block_slab_id)
-                .metadata()
+            let slab_physical_bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let Some(mut ticket) = self.try_slab_operation(block_slab_id) else {

@@ -413,7 +413,7 @@ fn a_new_owner_fences_before_it_sweeps_so_an_old_owner_cannot_name_a_swept_objec
 // The slab files reach storage only through this module.
 // ---------------------------------------------------------------------------------------------
 
-const SLAB_FILES: [(&str, &str); 7] = [
+const SLAB_FILES: [(&str, &str); 10] = [
     ("block_store/slab_backend.rs", include_str!("block_store/slab_backend.rs")),
     ("block_store/slab_ids.rs", include_str!("block_store/slab_ids.rs")),
     ("block_store/block_store_append.rs", include_str!("block_store/block_store_append.rs")),
@@ -421,6 +421,9 @@ const SLAB_FILES: [(&str, &str); 7] = [
     ("block_store/block_store_paths.rs", include_str!("block_store/block_store_paths.rs")),
     ("block_store/owned_writer.rs", include_str!("block_store/owned_writer.rs")),
     ("block_store/durable_namespace.rs", include_str!("block_store/durable_namespace.rs")),
+    ("block_store/quarantine_scan.rs", include_str!("block_store/quarantine_scan.rs")),
+    ("block_store/block_store_gc.rs", include_str!("block_store/block_store_gc.rs")),
+    ("block_store/slab_restore_bindings.rs", include_str!("block_store/slab_restore_bindings.rs")),
 ];
 
 const FORBIDDEN: [&str; 9] = [
@@ -476,8 +479,8 @@ fn the_slab_files_reach_storage_only_through_served_storage() {
         lines += read;
         routed += source.matches("crate::served_storage::").count();
     }
-    assert!(lines > 4_000, "the guard read only {lines} lines; it is not reading the sources");
-    assert!(routed >= 90, "only {routed} calls name served_storage; the guard is reading the wrong files");
+    assert!(lines > 6_000, "the guard read only {lines} lines; it is not reading the sources");
+    assert!(routed >= 115,"only {routed} calls name served_storage; the guard is reading the wrong files");
     assert!(offenders.is_empty(), "slab storage reached outside served_storage:\n{}", offenders.join("\n"));
 }
 
