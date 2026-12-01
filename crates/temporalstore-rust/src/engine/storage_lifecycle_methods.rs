@@ -2575,10 +2575,32 @@ impl TemporalEngine {
         // WHETHER the frontier can be trusted: every live generation needs a durable dump behind
         // it, or the lowest manifest sequence does not describe what is actually on disk. These
         // stay absolute -- there is no safe partial answer to a frontier that is wrong.
-        let generations_durable = missing_bucket_generations.is_empty()
-            && covered_bucket_count.saturating_add(clean_bucket_count) == bucket_summaries_len + clean_bucket_count
-            && durable_wal_frontier > 0
-            && (current_index_log_sequence == 0 || durable_index_log_frontier > 0);
+        //
+        // AN INDEX-LOG FRONTIER OF 0 IS A RECORDED VALUE, NOT A MISSING ONE. A frontier nothing
+        // recorded is still `u64::MAX` above and has become the current sequence, so it never
+        // arrives here as 0. A 0 says the covering dump needed no index-log record -- what a
+        // value-once dump records while relocation, catalog or meta records (which stamp no bucket
+        // claim) sit in the index log. Its retain point, 1, keeps every index record, so only the
+        // WAL side trims, bounded by its own recorded frontier. Refusing on it kept every WAL
+        // piece of a value-once shard for as long as that one unclaimed index record existed.
+        let index_frontier_zero_refuses = index_frontier_zero_is_unknown()
+            && current_index_log_sequence > 0
+            && durable_index_log_frontier == 0;
+        let generations_complete = missing_bucket_generations.is_empty()
+            && covered_bucket_count.saturating_add(clean_bucket_count) == bucket_summaries_len + clean_bucket_count;
+        let generations_durable =
+            generations_complete && durable_wal_frontier > 0 && !index_frontier_zero_refuses;
+        // A refusal names its reason. These three used to refuse with an empty list.
+        if !generations_durable && blocker_reasons.is_empty() {
+            let reason = if !generations_complete {
+                "uncovered_bucket_generations"
+            } else if durable_wal_frontier == 0 {
+                "wal_frontier_unrecorded"
+            } else {
+                "index_log_frontier_unrecorded"
+            };
+            blocker_reasons.push(reason.to_string());
+        }
 
         // HOW FAR it may be followed: a retention cursor marks what some reader has still to
         // consume. Everything at or below the SLOWEST cursor is behind every reader and can go
@@ -2624,9 +2646,13 @@ impl TemporalEngine {
         // A clamp to zero reclaims nothing, which is the right answer for a cursor that has never
         // advanced -- the win here is exactly the span a reader has already consumed, and for a
         // permanently stuck follower that span is empty.
+        // An index-log floor of 0 -- recorded, or a reader that has consumed none of the index
+        // log -- retains every index record (retain point 1) and holds the WAL side to nothing.
         let safe_to_reclaim = generations_durable
             && effective_wal_frontier > 0
-            && (current_index_log_sequence == 0 || effective_index_log_frontier > 0);
+            && !(index_frontier_zero_is_unknown()
+                && current_index_log_sequence > 0
+                && effective_index_log_frontier == 0);
         let retain_from_wal_sequence = if safe_to_reclaim {
             effective_wal_frontier.saturating_add(1)
         } else {
@@ -5425,6 +5451,23 @@ thread_local! {
 /// first index-log record a write appends for the bucket since its last dump, so 0 means no write
 /// appended one -- a value-once write appends none. Read as unknown, every bucket a value-once write
 /// dirtied refused the reclaim, and under steady writes some always was, so the log never trimmed.
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a recorded index-log frontier of 0 reads as unrecorded again and refuses the round,
+    /// the shape this replaced. `a_closed_slab_gate_retires_rolled_wal_after_follower_release`
+    /// requires the refusal, its named reason, and nothing removed with it on.
+    pub(crate) static INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn index_frontier_zero_is_unknown() -> bool {
+    #[cfg(test)]
+    if INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
 fn index_claim_zero_is_unknown() -> bool {
     #[cfg(test)]
     if INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT.with(std::cell::Cell::get) {
