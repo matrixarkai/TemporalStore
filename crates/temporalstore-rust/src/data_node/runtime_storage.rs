@@ -1139,7 +1139,15 @@ fn record_pressure_phases(
         // the read leaves out is at most one batch, and the dump this gate opens takes the flushed
         // read it needs.
         let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id);
-        let index_log_dump_at = index_log_floor.max(self.inner.engine.latest_bucket_dump_image_bytes(shard_id));
+        // AN IDLE CALL DOES NO IO. The last image's size comes from the newest dump manifest, a
+        // directory listing; below the floor the answer is "no dump" whatever that size is
+        // (`index_log_forces_dump` compares against max(floor, image)), so the listing is taken
+        // only once the log has reached the floor. The length above is the ledger's, no IO.
+        let index_log_dump_at = if index_log_floor != 0 && index_log_bytes >= index_log_floor {
+            index_log_floor.max(self.inner.engine.latest_bucket_dump_image_bytes(shard_id))
+        } else {
+            index_log_floor
+        };
         let index_log_over_floor = index_log_floor != 0
             && index_log_forces_dump(index_log_bytes, index_log_floor, index_log_dump_at);
         #[cfg(test)]
