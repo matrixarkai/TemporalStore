@@ -1593,6 +1593,13 @@ impl ShardWriter {
         inner
     }
 
+    /// Charges reads that ran after the shard lock was released. A short relock, no flush.
+    fn count_log_reads(&self, reads: u64, bytes: u64) {
+        let mut inner = self.lock_inner_raw();
+        inner.stats.reads += reads;
+        inner.stats.bytes_read += bytes;
+    }
+
     /// The lock without the flush: only for the group-commit append, the barrier that does its own
     /// flush, and accessors that read nothing but in-memory counters.
     fn lock_inner_raw(&self) -> std::sync::MutexGuard<'_, WriteAheadLogInner> {
@@ -4098,21 +4105,29 @@ impl LocalWriteAheadLogStore {
         size: u64,
     ) -> Result<Option<Vec<u8>>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
-        let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
-            return Ok(None);
+        let mut tally = WalReadTally::start();
+        // Resolved and opened under the shard lock, read after it is released: see
+        // `open_log_frames_locked` for why an open descriptor stays correct.
+        let (mut file, physical, size) = {
+            let inner = writer.lock_inner();
+            let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
+                return Ok(None);
+            };
+            // A caller asking by log id does not know how long the record is, so it asks for an
+            // upper bound. Reading past the end of the piece would fail and report the record as
+            // absent -- a read that should have succeeded -- so clamp to what that piece holds.
+            let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let available = length.saturating_sub(physical);
+            if available == 0 {
+                return Ok(None);
+            }
+            (open_wal_read(&path, &mut tally)?, physical, size.min(available))
         };
-        // A caller asking by log id does not know how long the record is, so it asks for an upper
-        // bound. Reading past the end of the piece would fail and report the record as absent -- a
-        // read that should have succeeded -- so clamp to what that piece actually holds.
-        let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-        let available = length.saturating_sub(physical);
-        if available == 0 {
-            return Ok(None);
-        }
-        let bytes = read_at(&path, physical, size.min(available))?;
-        inner.stats.reads += 1;
-        inner.stats.bytes_read += bytes.len() as u64;
+        file.seek(SeekFrom::Start(physical))?;
+        let mut bytes = vec![0; size as usize];
+        let read = file.read(&mut bytes)?;
+        bytes.truncate(read);
+        writer.count_log_reads(1, bytes.len() as u64);
         Ok(Some(bytes))
     }
 
@@ -4123,17 +4138,20 @@ impl LocalWriteAheadLogStore {
         log_id: u64,
     ) -> Result<Option<Vec<u8>>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
-        let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
-            return Ok(None);
+        // Resolved and opened under the shard lock, read after it is released: see
+        // `open_log_frames_locked` for why an open descriptor stays correct.
+        let (mut file, physical) = {
+            let inner = writer.lock_inner();
+            let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
+                return Ok(None);
+            };
+            (File::open(path)?, physical)
         };
-        let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(physical))?;
         let mut reader = BufReader::with_capacity(1024, file);
         let raw = read_raw_record(&mut reader)?;
         if let Some(record) = raw.as_ref() {
-            inner.stats.reads += 1;
-            inner.stats.bytes_read += record.physical_bytes;
+            writer.count_log_reads(1, record.physical_bytes);
         }
         Ok(raw.map(|record| record.bytes))
     }
@@ -4182,44 +4200,35 @@ impl LocalWriteAheadLogStore {
         mut map: impl FnMut(u64, packed_frames::ReadRecord) -> std::io::Result<T>,
     ) -> Result<Vec<Option<T>>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
-        // (path, base offset, header length, bytes of records) of every non-empty piece, in order.
-        let mut spans: Vec<(PathBuf, u64, u64, u64)> = Vec::new();
-        for piece in wal_segment_pieces(&inner.root, shard_id) {
-            if !piece.path.exists() {
-                continue;
-            }
-            let (base, header_len) = read_wal_base(&piece.path)?;
-            let length = piece.path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-            if length <= header_len {
-                continue;
-            }
-            spans.push((piece.path.clone(), base, header_len, length - header_len));
-        }
-        let mut open: Option<(usize, File)> = None;
+        let (mut reads, mut bytes_read) = (0u64, 0u64);
         let mut out = Vec::with_capacity(log_ids.len());
-        for &log_id in log_ids {
-            // The last span whose base is at or below the id, if the id falls inside it.
-            let after = spans.partition_point(|span| span.1 <= log_id);
-            let hit = after
-                .checked_sub(1)
-                .filter(|&index| log_id - spans[index].1 < spans[index].3);
-            let Some(index) = hit else {
-                out.push(None);
-                continue;
+        let mut rest = log_ids;
+        while !rest.is_empty() {
+            let (mut spans, hits) = {
+                let inner = writer.lock_inner();
+                open_log_frames_locked(&inner.root, shard_id, rest)?
             };
-            if open.as_ref().map(|(held, _)| *held) != Some(index) {
-                open = Some((index, File::open(&spans[index].0)?));
+            let covered = hits.len();
+            for (&log_id, hit) in rest[..covered].iter().zip(hits) {
+                let Some(index) = hit else {
+                    out.push(None);
+                    continue;
+                };
+                let span = &mut spans[index];
+                let file = span.file.as_mut().expect("every span an id hits was opened under the lock");
+                file.seek(SeekFrom::Start(span.header_len + (log_id - span.base)))?;
+                let mut reader = BufReader::with_capacity(1024, &mut *file);
+                let raw = read_raw_record(&mut reader)?;
+                if let Some(record) = raw.as_ref() {
+                    reads += 1;
+                    bytes_read += record.physical_bytes;
+                }
+                out.push(raw.map(|record| map(log_id, record)).transpose()?);
             }
-            let (_, file) = open.as_mut().expect("opened above");
-            file.seek(SeekFrom::Start(spans[index].2 + (log_id - spans[index].1)))?;
-            let mut reader = BufReader::with_capacity(1024, &mut *file);
-            let raw = read_raw_record(&mut reader)?;
-            if let Some(record) = raw.as_ref() {
-                inner.stats.reads += 1;
-                inner.stats.bytes_read += record.physical_bytes;
-            }
-            out.push(raw.map(|record| map(log_id, record)).transpose()?);
+            rest = &rest[covered..];
+        }
+        if reads > 0 {
+            writer.count_log_reads(reads, bytes_read);
         }
         Ok(out)
     }
@@ -6210,6 +6219,71 @@ pub(crate) fn wal_piece_extents_for_test(
 ///
 /// `None` when the log id is behind everything still kept -- reclaimed -- or ahead of everything
 /// written.
+/// How many pieces one hold of the shard lock opens for a batch frame read. The ids after the
+/// last one that fits are resolved under the next hold; the first id always fits.
+const LOG_FRAME_OPENS_PER_HOLD: usize = 64;
+
+/// One non-empty log piece as a batch frame read sees it, with a descriptor when an id lands in it.
+struct LogFrameSpan {
+    base: u64,
+    header_len: u64,
+    holds: u64,
+    file: Option<File>,
+}
+
+/// Lists the pieces and opens each one a requested id lands in, up to `LOG_FRAME_OPENS_PER_HOLD`,
+/// returning one hit per id it covered (a prefix of `log_ids`, never empty). Called with the shard lock held;
+/// the reads happen after the caller releases it.
+///
+/// An open descriptor keeps reading the bytes it was opened on, whatever the writer does next: a
+/// roll renames the piece, collection either unlinks it or renames a rewritten copy over its path,
+/// and a growing piece only gains bytes past the records already there. None of these changes the
+/// inode a descriptor holds, so a read that finishes after the lock is released returns what the
+/// same read returned while holding it. Appends and collection therefore no longer wait for a
+/// value read's I/O, only for the listing and the opens.
+fn open_log_frames_locked(
+    root: &Path,
+    shard_id: ShardId,
+    log_ids: &[u64],
+) -> Result<(Vec<LogFrameSpan>, Vec<Option<usize>>), WriteAheadLogError> {
+    let mut spans: Vec<(PathBuf, LogFrameSpan)> = Vec::new();
+    for piece in wal_segment_pieces(root, shard_id) {
+        if !piece.path.exists() {
+            continue;
+        }
+        let (base, header_len) = read_wal_base(&piece.path)?;
+        let length = piece.path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        if length <= header_len {
+            continue;
+        }
+        let holds = length - header_len;
+        spans.push((piece.path.clone(), LogFrameSpan { base, header_len, holds, file: None }));
+    }
+    let mut hits = Vec::with_capacity(log_ids.len());
+    let mut opened = 0usize;
+    for &log_id in log_ids {
+        // The last span whose base is at or below the id, if the id falls inside it.
+        let after = spans.partition_point(|(_, span)| span.base <= log_id);
+        let hit = after
+            .checked_sub(1)
+            .filter(|&index| log_id - spans[index].1.base < spans[index].1.holds);
+        if let Some(index) = hit {
+            let (path, span) = &mut spans[index];
+            if span.file.is_none() {
+                // The rest of the ids wait for the next hold, so a read of many pieces never
+                // holds more descriptors than this at once.
+                if opened == LOG_FRAME_OPENS_PER_HOLD {
+                    break;
+                }
+                span.file = Some(File::open(&*path)?);
+                opened += 1;
+            }
+        }
+        hits.push(hit);
+    }
+    Ok((spans.into_iter().map(|(_, span)| span).collect(), hits))
+}
+
 fn locate_log_id(
     root: &Path,
     shard_id: ShardId,
