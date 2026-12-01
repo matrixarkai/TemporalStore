@@ -224,7 +224,16 @@ fn without_the_drain_a_peer_rebuilt_from_the_image_cannot_read_every_value() {
         Err(_) => {}
         Ok(peer) => {
             let named = log_resident_slabs(&peer);
-            let differs = served(&peer) != expected;
+            // Which kinds the skipped drain left unreadable: when only one is, that kind alone carries
+            // this plant, and the log names it so a later change to it is not mistaken for noise.
+            let differing: Vec<String> = served(&peer)
+                .into_iter()
+                .zip(expected.iter())
+                .filter(|((_, have), (_, want))| have != want)
+                .map(|((kind, _), _)| kind)
+                .collect();
+            eprintln!("plant: log-resident slabs named {named:?}; kinds read differently {differing:?}");
+            let differs = !differing.is_empty();
             assert!(
                 !named.is_empty() || differs,
                 "with the drain skipped the peer named no log-resident slab and read every kind as \
