@@ -10,6 +10,7 @@ use crate::sdk::v1;
 use bytes::Bytes;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
@@ -76,6 +77,7 @@ pub struct RelayEvent {
 }
 
 type ReplyStream<T> = ReceiverStream<Result<T, RpcStatus>>;
+type RelayStream<T> = Pin<Box<dyn futures_util::Stream<Item = Result<T, RpcStatus>> + Send>>;
 
 fn wire_status(status: Status) -> v1::Status {
     v1::Status {
@@ -104,42 +106,24 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn relay_stream<A, B, F>(
-    mut requests: Streaming<A>,
-    mut handle: impl FnMut(A) -> F + Send + 'static,
-) -> ReplyStream<B>
+    requests: Streaming<A>,
+    handle: impl FnMut(A) -> F + Send + 'static,
+) -> RelayStream<B>
 where
     A: Send + 'static,
     B: Send + 'static,
-    F: std::future::Future<Output = B> + Send,
+    F: std::future::Future<Output = B> + Send + 'static,
 {
-    let (send, receive) = mpsc::channel(1);
-    tokio::spawn(async move {
-        loop {
-            // Reserve reply capacity before reading the next frame.
-            let Ok(release) = send.reserve().await else {
-                break;
-            };
-            let request = tokio::select! {
-                _ = send.closed() => break,
-                request = requests.message() => request,
-            };
-            match request {
-                Ok(Some(request)) => {
-                    let reply = tokio::select! {
-                        _ = send.closed() => break,
-                        reply = handle(request) => reply,
-                    };
-                    release.send(Ok(reply));
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    release.send(Err(error));
-                    break;
-                }
-            }
+    // Poll one inbound frame and its reply together with the outbound stream.
+    // Dropping the outbound stream also cancels its pending relay operation.
+    Box::pin(futures_util::stream::unfold(Some((requests, handle)), |state| async move {
+        let (mut requests, mut handle) = state?;
+        match requests.message().await {
+            Ok(Some(request)) => Some((Ok(handle(request).await), Some((requests, handle)))),
+            Ok(None) => None,
+            Err(error) => Some((Err(error), None)),
         }
-    });
-    ReceiverStream::new(receive)
+    }))
 }
 
 impl ProxyService {
@@ -464,8 +448,8 @@ fn relay_service(proxy: ProxyService) -> proxy_service_server::ProxyServiceServe
 
 #[tonic::async_trait]
 impl proxy_service_server::ProxyService for GrpcRelay {
-    type ProxyExecuteStreamStream = ReplyStream<RelayEvent>;
-    type RouteCallbacksStream = ReplyStream<v1::ProxyRouteAck>;
+    type ProxyExecuteStreamStream = RelayStream<RelayEvent>;
+    type RouteCallbacksStream = RelayStream<v1::ProxyRouteAck>;
     type WatchProxyPreflightStream = ReplyStream<v1::ProxyPreflightEvent>;
 
     async fn proxy_execute_stream(
