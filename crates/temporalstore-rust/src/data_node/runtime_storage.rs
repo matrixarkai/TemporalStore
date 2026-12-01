@@ -2706,8 +2706,8 @@ fn record_pressure_phases(
             }
             let report = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed);
             if let Some(started) = memory_started {
-                // The memory slot's step also runs the cache-budget stage after evict. That stage
-                // is not memory reclaim, so its own span comes off the figure.
+                // The memory slot also runs the cache-budget stage after evict. That stage is not
+                // memory reclaim, so its call's time on this tick (its `timed` entry) comes off.
                 let cache_budget_us: u64 = timed
                     .iter()
                     .rev()
@@ -2797,8 +2797,12 @@ fn record_pressure_phases(
             let budget_started = std::time::Instant::now();
             let _ = self.cache_budget_step(shard_id, options, &mut eviction);
             timed.push(("cache_budget", budget_started.elapsed().as_micros() as u64));
-            let gate_open = eviction.as_ref().is_some_and(|report| report.pressure_gate_open);
-            if !gate_open {
+            // It ran when eviction's gate was open, or when the cache budget deleted records (which
+            // `cache_budget_step` adds to the eviction's dropped-object count) with the gate closed.
+            let ran = eviction
+                .as_ref()
+                .is_some_and(|report| report.pressure_gate_open || report.dropped_object_count > 0);
+            if !ran {
                 return None;
             }
             let mut report = reclaim_step_report(shard_id, Status::ok(), started, true);
