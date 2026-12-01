@@ -488,6 +488,41 @@ fn an_idle_compaction_step_is_timed_and_counts_no_run() {
     assert_eq!(stats.compaction_runs, 0, "an idle step counted a finished pass");
 }
 
+/// EVERY SLOT'S STAGE IS TIMED ON EVERY TICK, AN IDLE ONE INCLUDED. A quiet shard with the shipped
+/// options closes every slot's gate, and a closed gate used to skip the stage without a trace, so a
+/// quiet server exported no stage row at all. Three ticks must now give each enabled stage three
+/// rounds, and still count no storage-manager run. Planted fault: dropping the idle record leaves
+/// the stage rows absent and turns this red.
+#[test]
+fn a_tick_with_every_gate_closed_still_times_every_stage() {
+    use super::round_budget::{HeavySlot, ShardRoundState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_keys(dir.path(), 0);
+    let options = StorageManagerOptions::default();
+    let period = std::time::Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    for tick in 0..3 {
+        let ran = runtime.run_storage_manager_tick(1, &options, &mut state, period);
+        assert!(
+            ran.is_empty(),
+            "CONTROL: tick {tick} ran a slot on an empty shard, so it says nothing about idle stages: {:?}",
+            ran.iter().map(|(slot, _)| *slot).collect::<Vec<_>>()
+        );
+    }
+    let stats = runtime.stats();
+    for slot in HeavySlot::ALL {
+        let timing = stats
+            .storage_manager_stage_timing
+            .get(slot.stage_name())
+            .cloned()
+            .unwrap_or_else(|| panic!("no row for idle stage {} after three ticks", slot.stage_name()));
+        assert_eq!(timing.rounds_executed, 3, "{}: {timing:?}", slot.stage_name());
+        assert!(timing.max_us <= timing.total_us, "{}: {timing:?}", slot.stage_name());
+    }
+    assert_eq!(stats.storage_manager_runs, 0, "an idle tick counted a storage-manager run");
+}
+
 #[test]
 fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_details() {
     for detailed in [false, true] {
