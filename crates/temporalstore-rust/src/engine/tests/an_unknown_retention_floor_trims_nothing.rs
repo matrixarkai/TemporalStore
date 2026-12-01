@@ -37,7 +37,7 @@ fn value(item: usize) -> Vec<u8> {
 
 /// Writes log-resident values on a freshly loaded shard and trims with no refresh. Returns the
 /// records the trim removed and the log's last sequence.
-fn trim_without_refresh(dir: &std::path::Path) -> (u64, u64) {
+fn trim_without_refresh(dir: &std::path::Path) -> (usize, u64) {
     let engine = open(dir);
     for item in 0..KEYS {
         let response = engine.execute(ExecuteRequest {
@@ -91,7 +91,7 @@ fn reading_an_absent_floor_as_unconstrained_lets_the_same_trim_remove_records() 
 
 /// The plant arm skips the dead-piece assertion: with the floor unconstrained the drop is free to
 /// run, and whether it finds a dead piece depends on the roll size, not on the floor.
-fn trim_without_refresh_planted(dir: &std::path::Path) -> (u64, u64) {
+fn trim_without_refresh_planted(dir: &std::path::Path) -> (usize, u64) {
     let engine = open(dir);
     for item in 0..KEYS {
         let response = engine.execute(ExecuteRequest {
