@@ -180,7 +180,57 @@ impl BoundedStage for CompactionStage<'_> {
     }
 }
 
+/// The cursor slab collection keeps for the relocation it runs: the same pass cursor.
+pub(crate) type RelocationCursor = CompactionCursor;
+
+/// The phase row relocation time is recorded under, inside slab collection.
+pub(crate) const RELOCATION_PHASE: &str = "reclaim_page.relocate";
+
 impl DataNodeRuntime {
+    /// WHETHER SLAB COLLECTION HAS RELOCATION TO DO: a pass is underway (the next step resumes it),
+    /// or relocation is enabled, this node does not know itself a follower, and the store's space
+    /// utility is under its threshold. The same questions, in the same order, as the step's own drain
+    /// set asks before it builds one. Reads the slab table's tally and the cursor; no shard guard.
+    pub(crate) fn relocation_due(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+        cursor: &RelocationCursor,
+    ) -> bool {
+        cursor.in_pass() || self.compaction_slot_gate(shard_id, options)
+    }
+
+    /// ONE BOUNDED RELOCATION STEP, for slab collection to run ahead of its collection: the step the
+    /// compaction slot runs, with the same budget, drain set and cursor, recorded under its own phase
+    /// row ([`RELOCATION_PHASE`]) so relocation and collection costs stay apart. Counts a run as the
+    /// compaction slot does: only a step that did work.
+    pub(crate) fn relocation_step(
+        &self,
+        shard_id: ShardId,
+        cursor: &mut RelocationCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> StageStep {
+        let started = std::time::Instant::now();
+        let step = CompactionStage::new(self).step(shard_id, cursor, budget, context);
+        let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        if step.progress != StageProgress::Idle {
+            stats.storage_manager_compact_runs += 1;
+            if step.progress == StageProgress::Done {
+                stats.compaction_runs += 1;
+            }
+        }
+        let step_us = started.elapsed().as_micros() as u64;
+        let timing = stats
+            .storage_manager_stage_timing
+            .entry(RELOCATION_PHASE.to_string())
+            .or_default();
+        timing.rounds_executed += 1;
+        timing.total_us = timing.total_us.saturating_add(step_us);
+        timing.max_us = timing.max_us.max(step_us);
+        step
+    }
+
     /// The compaction slot of a tick: one bounded step, and the slot stays due while the pass has
     /// work left, so the next tick resumes it instead of waiting a period.
     pub(crate) fn run_compaction_step(

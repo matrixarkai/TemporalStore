@@ -488,6 +488,82 @@ fn an_idle_compaction_step_is_timed_and_counts_no_run() {
     assert_eq!(stats.compaction_runs, 0, "an idle step counted a finished pass");
 }
 
+/// RELOCATION RUNS AS A STEP OF SLAB COLLECTION. `relocation_due` answers from the gate and the
+/// cursor; `relocation_step` runs the same bounded step the compaction slot runs, resumes a pass
+/// across calls until it is done, and records its time under its own phase row inside slab
+/// collection, not under the compaction stage. A store with nothing sealed is not due.
+#[test]
+fn relocation_is_a_bounded_step_of_slab_collection_timed_under_its_own_phase() {
+    use super::compaction_stage::{RelocationCursor, RELOCATION_PHASE};
+    use super::round_budget::{StageBudget, StageContext, StageProgress};
+
+    // Nothing sealed: not due.
+    let quiet_dir = tempfile::tempdir().unwrap();
+    let quiet = seeded(quiet_dir.path());
+    let quiet_options = StorageManagerOptions { enable_block_compaction: true, ..options() };
+    assert!(
+        !quiet.relocation_due(1, &quiet_options, &RelocationCursor::default()),
+        "a store with nothing sealed asked for relocation"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path());
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
+    for i in 0..16 {
+        assert!(
+            runtime
+                .engine()
+                .execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("key-{i}"), value: vec![42; 96] },
+                })
+                .status
+                .ok
+        );
+    }
+    let options = StorageManagerOptions {
+        enable_block_compaction: true,
+        // As the compaction-step fixtures: any dead byte opens the gate; this is about stepping.
+        compaction_space_utility_threshold_basis_points: 10_000,
+        ..options()
+    };
+    let mut cursor = RelocationCursor::default();
+    assert!(runtime.relocation_due(1, &options, &cursor), "CONTROL: an overwritten sealed slab is not due");
+    let context = StageContext { options: &options, plan: None };
+    let mut steps = 0;
+    loop {
+        let mut budget = StageBudget::new(std::time::Duration::from_secs(60), 1);
+        let step = runtime.relocation_step(1, &mut cursor, &mut budget, &context);
+        assert!(step.status.ok, "{:?}", step.status);
+        steps += 1;
+        assert!(steps < 10_000, "the relocation never finished");
+        match step.progress {
+            StageProgress::More => assert!(runtime.relocation_due(1, &options, &cursor), "a pass underway is not due"),
+            StageProgress::Done => break,
+            StageProgress::Idle => panic!("CONTROL: the first step found nothing to relocate"),
+        }
+    }
+    let stats = runtime.stats();
+    let timing = stats
+        .storage_manager_stage_timing
+        .get(RELOCATION_PHASE)
+        .cloned()
+        .expect("relocation must be timed under its own phase row");
+    assert_eq!(timing.rounds_executed, steps as u64, "{timing:?}");
+    assert!(
+        stats.storage_manager_stage_timing.get("compact_pages").is_none(),
+        "relocation inside slab collection was timed under the compaction stage"
+    );
+    assert_eq!(stats.compaction_runs, 1, "a finished pass is one compaction run");
+    for i in 0..16 {
+        let response = runtime.engine().execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("key-{i}") },
+        });
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![42; 96]) }, "key-{i}");
+    }
+}
+
 /// EVERY SLOT'S STAGE IS TIMED ON EVERY TICK, AN IDLE ONE INCLUDED. A quiet shard with the shipped
 /// options closes every slot's gate, and a closed gate used to skip the stage without a trace, so a
 /// quiet server exported no stage row at all. Three ticks must now give each enabled stage three
