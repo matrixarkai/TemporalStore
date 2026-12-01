@@ -785,10 +785,31 @@ impl DataNodeRuntime {
         .into_stage_report())
     }
 
-    /// THE CACHE-BUDGET STAGE, ONE CALL, run right after evict when evict is switched on. What it
-    /// deletes is added to `eviction`'s dropped-object count. Returns the budget signal, if the
-    /// shard has a budget.
-    pub(crate) fn cache_budget_step(
+    /// THE EVICT STAGE, WHOLE: `evict_step`, then the cache-class budget reclaim, in one call and
+    /// under the one `enable_evict` switch. There is no separate budget stage: the round reports
+    /// one `evict` stage, times it as one, and its pressure decision carries the budget signal.
+    /// What the budget deletes is added to the eviction report's dropped-object count. Returns the
+    /// report and the budget signal, if the shard has a budget.
+    pub(crate) fn evict_with_cache_budget(
+        &self,
+        shard_id: ShardId,
+        options: &StorageManagerOptions,
+    ) -> (
+        Option<crate::engine::reports::StorageEvictionReport>,
+        Option<StorageManagerPressureSignal>,
+    ) {
+        let mut eviction = self.evict_step(shard_id, options);
+        #[cfg(test)]
+        if CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST.with(|planted| planted.get()) {
+            return (eviction, None);
+        }
+        let signal = self.cache_budget_step(shard_id, options, &mut eviction);
+        (eviction, signal)
+    }
+
+    /// The cache-class budget reclaim, the second half of the evict stage (see
+    /// [`Self::evict_with_cache_budget`]). Runs only when evict is switched on.
+    fn cache_budget_step(
         &self,
         shard_id: ShardId,
         options: &StorageManagerOptions,
@@ -813,6 +834,13 @@ impl DataNodeRuntime {
             }
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST PLANT: the evict stage skips its cache-budget half on this thread.
+    pub(crate) static CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 impl EvictionStageTally {
@@ -1674,7 +1702,7 @@ fn record_pressure_phases(
         let index_bound_is_the_gate = options.index_resident_limit_bytes > 0
             && (options.eviction_memory_pressure_threshold == 0
                 || options.index_resident_limit_bytes < options.eviction_memory_pressure_threshold);
-        let mut eviction = self.evict_step(shard_id, &options);
+        let (eviction, cache_budget_signal) = self.evict_with_cache_budget(shard_id, &options);
         if eviction.is_some() {
             executed_stages.push("evict".to_string());
             self.inner
@@ -1686,12 +1714,10 @@ fn record_pressure_phases(
             skipped_stages.push("evict_disabled".to_string());
         }
         spans.close("evict", &executed_stages);
-        pressure_decisions.push(storage_manager_pressure_decision(
-            "evict",
-            eviction.is_some(),
-            eviction.as_ref().is_some_and(|report| report.pressure_gate_open),
-            eviction.is_some(),
-            configured_limit.zip(eviction.as_ref()).map(|(limit, report)| vec![
+        let cache_budget_over = cache_budget_signal
+            .as_ref()
+            .is_some_and(|signal| signal.over_threshold);
+        let mut evict_signals = configured_limit.zip(eviction.as_ref()).map(|(limit, report)| vec![
                 storage_manager_pressure_signal(
                     "eviction_memory_pressure_bytes",
                     report.pressure_before, limit,
@@ -1704,12 +1730,23 @@ fn record_pressure_phases(
                     "index_resident_limit_bytes",
                     report.bucket_index_bytes_before, limit,
                 ),
-            ]).unwrap_or_default(),
-            vec![if index_bound_is_the_gate {
-                "index_resident_bound_set".to_string()
-            } else {
-                "operator_enabled_eviction".to_string()
-            }],
+            ]).unwrap_or_default();
+        evict_signals.extend(cache_budget_signal);
+        let mut evict_reasons = vec![if index_bound_is_the_gate {
+            "index_resident_bound_set".to_string()
+        } else {
+            "operator_enabled_eviction".to_string()
+        }];
+        if cache_budget_over {
+            evict_reasons.push("cache_budget_exceeded".to_string());
+        }
+        pressure_decisions.push(storage_manager_pressure_decision(
+            "evict",
+            eviction.is_some(),
+            eviction.as_ref().is_some_and(|report| report.pressure_gate_open) || cache_budget_over,
+            eviction.is_some(),
+            evict_signals,
+            evict_reasons,
             if eviction.is_none() {
                 Some("evict_disabled".to_string())
             } else {
@@ -1718,33 +1755,6 @@ fn record_pressure_phases(
             },
         ));
 
-        // CACHE BUDGET: its own stage, after evict and before the block-collection stage.
-        //
-        // Memory relief in a round is expire then evict. This step is not part of it: it deletes
-        // records of cache-class tables, through the shard's consensus runtime, to keep each table
-        // inside the budget the control plane assigned it. It is kept as its own stage by the
-        // project owner's decision. Same gate and same arguments as when it ran inside evict; what
-        // it deletes is still added to the eviction report's dropped-object count, and its budget
-        // signal is reported on this stage's own pressure decision.
-        let cache_budget_signal = self.cache_budget_step(shard_id, &options, &mut eviction);
-        if options.enable_evict {
-            executed_stages.push("cache_budget".to_string());
-        } else {
-            skipped_stages.push("cache_budget_disabled".to_string());
-        }
-        spans.close("cache_budget", &executed_stages);
-        let cache_budget_over = cache_budget_signal
-            .as_ref()
-            .is_some_and(|signal| signal.over_threshold);
-        pressure_decisions.push(storage_manager_pressure_decision(
-            "cache_budget",
-            options.enable_evict,
-            cache_budget_over,
-            options.enable_evict,
-            cache_budget_signal.into_iter().collect(),
-            storage_manager_trigger_reasons(&[(cache_budget_over, "cache_budget_exceeded")]),
-            (!options.enable_evict).then(|| "cache_budget_disabled".to_string()),
-        ));
 
 
 
@@ -2865,14 +2875,8 @@ fn record_pressure_phases(
             }
             let report = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed);
             if let Some(started) = memory_started {
-                // The memory slot also runs the cache-budget stage after evict. That stage is not
-                // memory reclaim, so its call's time on this tick (its `timed` entry) comes off.
-                let cache_budget_us: u64 = timed
-                    .iter()
-                    .rev()
-                    .find(|(stage, _)| *stage == "cache_budget")
-                    .map_or(0, |(_, us)| *us);
-                let us = (started.elapsed().as_micros() as u64).saturating_sub(cache_budget_us);
+                // Expire then evict, the cache budget included: the whole call is the figure.
+                let us = started.elapsed().as_micros() as u64;
                 let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                 stats.storage_manager_reclaim_memory_runs += 1;
                 stats.storage_manager_reclaim_memory_us_total =
@@ -2958,10 +2962,10 @@ fn record_pressure_phases(
             timed.push(("reclaim_wal", started.elapsed().as_micros() as u64));
             return (step.progress != StageProgress::Idle).then_some(report);
         }
-        // EVICT IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT, and the cache-budget
-        // stage right after it. Neither builds a round: with no memory limit evict returns before
-        // it reads anything, and below the limit it reads the cached resident total once. Each call
-        // is timed under its stage name, an idle one included. The slot counts as having run when
+        // EVICT IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT, the cache budget
+        // included as its second half. It builds no round: with no memory limit evict returns
+        // before it reads anything, and below the limit it reads the cached resident total once.
+        // The call is timed as one `evict` entry, an idle one included. The slot counts as having run when
         // eviction's pressure gate was open, as it did when a counter gated it; there is no backoff,
         // since an over-limit shard evicts on every tick until it is under.
         if slot == HeavySlot::Memory {
@@ -2969,7 +2973,7 @@ fn record_pressure_phases(
                 return None;
             }
             let started = std::time::Instant::now();
-            let mut eviction = self.evict_step(shard_id, options);
+            let (eviction, _) = self.evict_with_cache_budget(shard_id, options);
             if eviction.is_some() {
                 self.inner
                     .stats
@@ -2978,11 +2982,8 @@ fn record_pressure_phases(
                     .storage_manager_evict_runs += 1;
             }
             timed.push(("evict", started.elapsed().as_micros() as u64));
-            let budget_started = std::time::Instant::now();
-            let _ = self.cache_budget_step(shard_id, options, &mut eviction);
-            timed.push(("cache_budget", budget_started.elapsed().as_micros() as u64));
-            // It ran when eviction's gate was open, or when the cache budget deleted records (which
-            // `cache_budget_step` adds to the eviction's dropped-object count) with the gate closed.
+            // It ran when eviction's gate was open, or when the cache budget deleted records (added
+            // to the eviction's dropped-object count) with the gate closed.
             let ran = eviction
                 .as_ref()
                 .is_some_and(|report| report.pressure_gate_open || report.dropped_object_count > 0);
@@ -2990,7 +2991,7 @@ fn record_pressure_phases(
                 return None;
             }
             let mut report = reclaim_step_report(shard_id, Status::ok(), started, true);
-            report.executed_stages = vec!["evict".to_string(), "cache_budget".to_string()];
+            report.executed_stages = vec!["evict".to_string()];
             report.eviction = eviction;
             return Some(report);
         }
@@ -3123,7 +3124,7 @@ fn record_pressure_phases(
     /// the limit, each run capped at `eviction_count_limit` buckets (100). It falls back to its
     /// period when an input is not a counter yet: the wide pressure arm
     /// (`eviction_memory_pressure_threshold`), or a cache budget the control plane has assigned
-    /// this shard (the `cache_budget` stage, which runs in this slot).
+    /// this shard (reclaimed by the evict stage, which runs in this slot).
     ///
     /// The write-ahead-log slot keeps its period until a capped dump costs only the buckets it
     /// captures (re-running it on a counter would chain whole-image dumps). The index slot keeps
@@ -6199,7 +6200,7 @@ fn stage_enabled(options: &StorageManagerOptions, stage: &str) -> Option<bool> {
         "prepare" => options.enable_prepare,
         "reclaim_wal" => options.enable_wal_reclaim,
         "expire" => options.enable_expire,
-        "evict" | "cache_budget" => options.enable_evict,
+        "evict" => options.enable_evict,
         "reclaim_page" => options.enable_block_gc,
         "reclaim_index" => options.enable_index_gc,
         "compact_pages" => options.enable_block_compaction,

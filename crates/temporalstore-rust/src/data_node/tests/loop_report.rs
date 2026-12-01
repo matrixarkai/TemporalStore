@@ -62,12 +62,11 @@ fn operator_eviction_respects_disabled_zero_and_equal_limits() {
     assert_eq!(active.dropped_object_count, 0);
 }
 
-const LOOP_STAGES: [&str; 9] = [
+const LOOP_STAGES: [&str; 8] = [
     "prepare",
     "reclaim_wal",
     "expire",
     "evict",
-    "cache_budget",
     "reclaim_page",
     "reclaim_index",
     "compact_pages",
