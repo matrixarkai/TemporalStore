@@ -91,9 +91,10 @@ fn after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims(
     }
     assert_eq!(recorded(&engine), None, "a freshly loaded shard has recorded no dump frontier");
 
-    // CONTROL: no dump yet, so the round must fall back to the claims.
-    let (reads, passes, floor) = collect(&engine);
-    assert!(floor.is_some(), "the control did not get past the gate");
+    // CONTROL: no dump yet, so the round must fall back to the claims. (It may then decline:
+    // the first write into a fresh log claims WAL sequence 1, which the claims cannot name, and
+    // no frontier is recorded yet -- `a_gate_round_with_no_named_floor_builds_no_whole_plan`.)
+    let (reads, passes, _) = collect(&engine);
     assert_eq!((reads, passes), (0, 1), "with nothing recorded the round must read the claims once");
 
     let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
@@ -161,6 +162,61 @@ fn a_write_after_the_capture_keeps_the_recorded_frontier_below_it() {
         "the collection would drop the second write's record: retain from {} > {}",
         from_recording.retain_from_index_log_sequence, second_write_tail
     );
+}
+
+/// THE GATE NEVER WALKS THE SHARD: a periodic round whose floor neither the recorded frontier nor
+/// the claims can name declines, builds no whole reclaim plan and visits no live block. The
+/// shard here has never dumped and its first write claimed WAL sequence 1, so both answer `None`.
+/// The plant restores the old whole-plan fallback and must turn this red.
+#[test]
+fn a_gate_round_with_no_named_floor_builds_no_whole_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..64 {
+        set(&engine, &format!("unnamed-floor-{item:03}"), &[b'a'; 48]);
+    }
+    assert_eq!(recorded(&engine), None, "the fixture must have recorded no frontier");
+    assert!(
+        engine.storage_wal_reclaim_plan_from_claims(1, &[], &[]).is_none(),
+        "the fixture must leave the claims unable to name the floor"
+    );
+    let round = |planted: bool| {
+        crate::engine::storage_lifecycle_methods::PLANT_INDEX_GATE_FALLS_BACK_TO_THE_WHOLE_PLAN
+            .with(|plant| plant.set(planted));
+        crate::engine::reset_live_block_scan_entries();
+        let builds_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
+        let report = crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
+            engine.apply_periodic_index_gc(
+                StorageLifecycleRequest { shard_id: 1, ..Default::default() },
+                None,
+                crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
+            )
+        });
+        crate::engine::storage_lifecycle_methods::PLANT_INDEX_GATE_FALLS_BACK_TO_THE_WHOLE_PLAN
+            .with(|plant| plant.set(false));
+        (
+            report,
+            crate::engine::calling_thread_wal_reclaim_plan_builds() - builds_before,
+            crate::engine::live_block_scan_entries(),
+        )
+    };
+    // CONTROL: with the old fallback planted, the same round walks the shard. Without this the
+    // counters below could read zero because they count nothing.
+    let (_, planted_builds, planted_visits) = round(true);
+    assert!(
+        planted_builds >= 1 && planted_visits > 0,
+        "the planted fallback built {planted_builds} plan(s) and visited {planted_visits} live blocks: \
+         the counters cannot see a whole plan"
+    );
+    let (report, builds, visits) = round(false);
+    assert_eq!(
+        report.skipped_reason,
+        crate::engine::storage_lifecycle_methods::INDEX_GC_FLOOR_NOT_KNOWN,
+        "{report:?}"
+    );
+    assert_eq!(report.retain_from_index_log_sequence, None, "{report:?}");
+    assert_eq!(builds, 0, "the gate built the whole reclaim plan");
+    assert_eq!(visits, 0, "the gate visited {visits} live blocks");
 }
 
 /// AN UNKNOWN CLAIM AT THE DUMP RECORDS NOTHING, so the collection goes back to the claims (which

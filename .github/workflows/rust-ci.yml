@@ -2257,6 +2257,7 @@ jobs:
               engine::storage_lifecycle_methods::lifecycle_report_work_tests::nonempty_quarantine_still_walks_liveness_and_keeps_the_grace_window \
               engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims \
               engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::an_unknown_claim_at_the_dump_records_no_frontier \
+              engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::a_gate_round_with_no_named_floor_builds_no_whole_plan \
               engine::tests::the_index_collection_floor_comes_from_the_claims::the_claim_floor_is_never_above_the_whole_plans \
               engine::tests::the_index_collection_floor_comes_from_the_claims::an_unknown_index_claim_sends_the_round_to_the_whole_plan \
               engine::tests::the_index_collection_floor_comes_from_the_claims::a_write_between_a_dumps_capture_and_its_clear_keeps_the_floor_below_that_dump \

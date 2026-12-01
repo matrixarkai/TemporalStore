@@ -311,6 +311,19 @@ pub(crate) fn calling_thread_wal_reclaim_plan_builds() -> u64 {
     CALLING_THREAD_WAL_RECLAIM_PLAN_BUILDS.with(std::cell::Cell::get)
 }
 
+/// The reason a periodic index collection round gives when neither the recorded dumped frontier
+/// nor the dirty buckets' claims can name its floor, and it declines rather than walk the shard.
+pub(crate) const INDEX_GC_FLOOR_NOT_KNOWN: &str =
+    "index-log floor not known this round (no recorded dump frontier and an unnamed claim)";
+
+// THE PLANT for `a_gate_round_with_no_named_floor_builds_no_whole_plan`: restores the whole-plan
+// fallback the periodic index gate used to take, so the guard can be shown to fail by name.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLANT_INDEX_GATE_FALLS_BACK_TO_THE_WHOLE_PLAN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 // WHICH SOURCE A RECLAIM PLAN'S FRONTIER CAME FROM, on the calling thread: the frontier the last
 // dump recorded, or a pass over the dirty buckets' claims. Per thread, because a test reads the
 // plans its own engine built while other tests run in parallel.
@@ -3150,7 +3163,16 @@ impl TemporalEngine {
                 let wal_plan_started = std::time::Instant::now();
                 // From the frontier the last dump recorded, which reads no claim at all; else from the
                 // dirty buckets' claims when they can answer, which lists no block and keeps the round
-                // independent of the shard's size; else from the whole plan when any claim is unknown.
+                // independent of the shard's size; else THIS ROUND DECLINES.
+                //
+                // NO WHOLE-PLAN FALLBACK. This gate is asked every round, and the whole reclaim plan
+                // walks the shard's live blocks. The claims plan answers `None` only for a shard with
+                // no bucket nodes, or with a claim it cannot name and no dumped frontier ever recorded
+                // -- a shard no dump has completed on. In both the whole plan has nothing it could
+                // free from the index log either: no generation to anchor a floor, or nothing dumped
+                // below one. So declining costs no collection, and the gate stays a read of counters
+                // and recorded values. The next dump records a frontier and the round after it runs.
+                // Explicit collection and the cycle endpoint still build the whole plan.
                 let wal_plan = self
                     .storage_wal_reclaim_plan_from_dumped_frontier(
                         shard_id,
@@ -3163,16 +3185,21 @@ impl TemporalEngine {
                             &follower_replay_cursors,
                             &raft_snapshot_refs,
                         )
-                    })
-                    .unwrap_or_else(|| {
-                        self.storage_wal_reclaim_plan(
+                    });
+                #[cfg(test)]
+                let wal_plan = if PLANT_INDEX_GATE_FALLS_BACK_TO_THE_WHOLE_PLAN.with(std::cell::Cell::get) {
+                    wal_plan.or_else(|| {
+                        Some(self.storage_wal_reclaim_plan(
                             shard_id,
                             follower_replay_cursors,
                             raft_snapshot_refs,
-                        )
-                    });
+                        ))
+                    })
+                } else {
+                    wal_plan
+                };
                 wal_plan_time.set(wal_plan_started.elapsed());
-                std::borrow::Cow::Owned(wal_plan)
+                wal_plan.map(std::borrow::Cow::Owned)
             },
             || {
                 let plan_started = std::time::Instant::now();
@@ -3211,7 +3238,7 @@ impl TemporalEngine {
         request: &StorageManagerCycleRequest,
     ) -> StorageIndexGcReport {
         self.storage_index_gc_report_inner(
-            || std::borrow::Cow::Borrowed(wal_plan),
+            || Some(std::borrow::Cow::Borrowed(wal_plan)),
             || plan.selected_dump_buckets.is_empty(),
             lifecycle_report,
             request,
@@ -3224,7 +3251,7 @@ impl TemporalEngine {
     /// already settle the question.
     fn storage_index_gc_report_inner<'w>(
         &self,
-        wal_plan_of: impl FnOnce() -> std::borrow::Cow<'w, StorageWalReclaimPlan>,
+        wal_plan_of: impl FnOnce() -> Option<std::borrow::Cow<'w, StorageWalReclaimPlan>>,
         plan_selects_no_dump: impl FnOnce() -> bool,
         lifecycle_report: Option<&StorageLifecycleReport>,
         request: &StorageManagerCycleRequest,
@@ -3266,25 +3293,29 @@ impl TemporalEngine {
         } else {
             ""
         };
+        let skip = |reason: &str| StorageIndexGcReport {
+            shard_id: request.shard_id,
+            enabled: request.enable_index_gc,
+            bytes_threshold: request.index_gc_index_log_bytes_threshold,
+            usage_ratio_trigger_basis_points: request.index_gc_usage_ratio_trigger_basis_points,
+            max_entries_per_round: request.index_gc_max_entries_per_round,
+            // Not computed: the reclaim plan that names it is built only past this exit.
+            retain_from_index_log_sequence: None,
+            bytes_before: quick_bytes,
+            bytes_after: quick_bytes,
+            threshold_triggered: !quick_threshold_missed,
+            skipped_reason: reason.to_string(),
+            ..StorageIndexGcReport::default()
+        };
         if !quick_skip_reason.is_empty() {
-            return StorageIndexGcReport {
-                shard_id: request.shard_id,
-                enabled: request.enable_index_gc,
-                bytes_threshold: request.index_gc_index_log_bytes_threshold,
-                usage_ratio_trigger_basis_points: request
-                    .index_gc_usage_ratio_trigger_basis_points,
-                max_entries_per_round: request.index_gc_max_entries_per_round,
-                // Not computed: the reclaim plan that names it is built only past this exit.
-                retain_from_index_log_sequence: None,
-                bytes_before: quick_bytes,
-                bytes_after: quick_bytes,
-                threshold_triggered: !quick_threshold_missed,
-                skipped_reason: quick_skip_reason.to_string(),
-                ..StorageIndexGcReport::default()
-            };
+            return skip(quick_skip_reason);
         }
-        // PAST THE CHEAP EXITS, so the floor is needed: build (or borrow) the reclaim plan once.
-        let wal_plan = wal_plan_of();
+        // PAST THE CHEAP EXITS, so the floor is needed: take (or borrow) the reclaim plan once.
+        // `None` is a floor nobody can name without walking the shard, and this round declines
+        // rather than walk it (see `apply_periodic_index_gc_timed`).
+        let Some(wal_plan) = wal_plan_of() else {
+            return skip(INDEX_GC_FLOOR_NOT_KNOWN);
+        };
         let wal_plan: &StorageWalReclaimPlan = &wal_plan;
 
         // THE RATIO, WITHOUT READING THE LOG.
