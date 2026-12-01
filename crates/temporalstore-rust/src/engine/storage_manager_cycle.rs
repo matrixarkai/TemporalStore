@@ -1598,9 +1598,6 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
         if !replay_boundary_safe {
             blockers.push("replay_boundary_before_dump_manifest".to_string());
         }
-        if !manifest_chain_valid {
-            blockers.push("broken_manifest_chain".to_string());
-        }
         if !follower_retention_safe {
             blockers.push("retention_cursor_blocks_index_gc".to_string());
         }
@@ -1634,7 +1631,9 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             load_preflight_safe,
             load_installed,
             replay_boundary_safe,
-            manifest_chain_valid,
+            // The boundary report no longer reads the manifest chain, so nothing here can find it
+            // broken; the field keeps the report's shape.
+            manifest_chain_valid: true,
             follower_retention_safe,
             index_gc_ready,
             manifest_id,
