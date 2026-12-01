@@ -6717,6 +6717,126 @@ mod page_gate_is_timed {
             );
         }
     }
+
+    /// A STRING A DUMP LEFT IN THE LOG IS MOVED OUT BY THIS STAGE, AND EVERY KEY REOPENS. A dump
+    /// leaves log-resident strings where they are, so once their pieces fall below the recorded
+    /// frontier this stage is the only way out of the log for them. After a fill, a dump, a rewrite
+    /// of nine keys in ten and a second dump, the oldest piece is mostly dead but still holds live
+    /// strings (CONTROL: a dump that moved them would leave it empty). Driven call by call with its
+    /// own cursor, the stage must list the pieces below the frontier in a round, pick that piece,
+    /// and empty it; after a further dump and a reopen every key reads its latest value.
+    #[test]
+    fn a_string_a_dump_left_in_the_log_is_moved_by_this_stage_and_every_key_reopens() {
+        struct SegmentSize;
+        impl Drop for SegmentSize {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+            }
+        }
+        let _on = crate::engine::value_once_in_test(true);
+        let _size = SegmentSize;
+        crate::wal::set_wal_segment_bytes_for_test(Some(8 * 1024));
+        let dir = tempfile::tempdir().unwrap();
+        let open = |dir: &std::path::Path| {
+            let engine = TemporalEngine::with_local_dirs(
+                16 * 1024 * 1024,
+                dir.join("cache"),
+                dir.join("blocks"),
+                dir.join("indexes"),
+            );
+            let response = engine.load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1,
+                table_name: "dump-left".to_string(),
+                shard_uri: "local://dump-left/1".to_string(),
+                start_routing_bucket: 0,
+                end_routing_bucket: 63,
+                readonly: false,
+                load_version: 1,
+                local_node_id: Some(1),
+            });
+            assert!(response.status.ok, "load shard 1: {:?}", response.status);
+            engine
+        };
+        const KEYS: usize = 300;
+        let value = |item: usize, generation: usize| format!("v{generation}-{item:05}-{}", "x".repeat(96)).into_bytes();
+        let latest = |item: usize| value(item, usize::from(item % 10 != 0));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            open(dir.path()),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
+        );
+        let engine = &runtime.inner.engine;
+        let write = |item: usize, generation: usize| {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("dumpleft-{item:05}"), value: value(item, generation) },
+            });
+            assert!(response.status.ok, "write {item}: {:?}", response.status);
+        };
+        let dump = || {
+            let options = StorageManagerOptions {
+                min_undumped_wal_bytes: 1,
+                max_dump_buckets_per_round: 64,
+                ..StorageManagerOptions::default()
+            };
+            for _ in 0..3 {
+                runtime.run_storage_manager_once(1, options.clone());
+                engine.flush_shard_index(1);
+            }
+        };
+        for item in 0..KEYS {
+            write(item, 0);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        dump();
+        for item in (0..KEYS).filter(|item| item % 10 != 0) {
+            write(item, 1);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        dump();
+        let oldest = engine.write_ahead_log_store().sealed_wal_piece_live(1)[0];
+        assert!(
+            oldest.values > 0,
+            "CONTROL: the oldest piece holds no live string after the dumps, so a dump moved them: {oldest:?}"
+        );
+
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let stage = BlockGcStage { runtime: &runtime };
+        let mut cursor = BlockGcCursor::default();
+        let wanted = ReclaimVictim::LogPiece {
+            first_sequence: oldest.piece.first_sequence,
+            last_sequence: oldest.piece.last_sequence,
+        };
+        let mut picked = false;
+        for _ in 0..50 {
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let (_, report) = stage.run(1, &mut cursor, &mut budget, &context);
+            assert!(report.status.ok, "{report:?}");
+            picked |= cursor.victim == Some(wanted);
+            if picked && cursor.victim.is_none() {
+                break;
+            }
+        }
+        assert!(picked, "the stage never picked the mostly dead piece {wanted:?}; pieces it listed: {:?}", cursor.sealed_pieces);
+        let after = engine.write_ahead_log_store().sealed_wal_piece_live(1);
+        if let Some(same) = after.iter().find(|live| live.piece == oldest.piece) {
+            assert_eq!((same.values, same.bytes), (0, 0), "strings are still registered against the piece: {same:?}");
+        }
+        dump();
+        drop(runtime);
+        let reopened = open(dir.path());
+        for item in 0..KEYS {
+            let response = reopened.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: format!("dumpleft-{item:05}") },
+            });
+            assert_eq!(
+                response.response,
+                CommandResponse::Bytes { value: Some(latest(item)) },
+                "key {item} reads the wrong value after the move and a reopen"
+            );
+        }
+    }
 }
 
 /// The log's last sequence as an idle gate reads it: the writer's recorded figure, which costs a
