@@ -2935,7 +2935,7 @@ impl BlockStore {
             return Err(error);
         }
         if ticket.read_authorizes(self, id) {
-            let file = std::fs::File::open(self.slab_file(id))?;
+            let file = crate::served_storage::open_read(self.slab_file(id))?;
             ticket.require_open_root(self, &file)?;
             return Ok(());
         }

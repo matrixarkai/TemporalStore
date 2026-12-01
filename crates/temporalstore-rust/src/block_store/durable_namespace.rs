@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
-use std::fs::{self, File};
+use crate::served_storage::{StorageFile, StorageMetadata};
 use std::path::Path;
 
 const FORMAT: &[u8] = b"TS-SLAB-IDENTITY-2\n";
@@ -102,8 +102,8 @@ impl Intent {
         owner: Option<u64>,
     ) -> Result<(), BlockStoreError> {
         let path = owned_writer::reservation_path(root, self.id);
-        if owner.is_some() && !path.try_exists()? {
-            if path.with_extension("writing").try_exists()? {
+        if owner.is_some() && !crate::served_storage::try_exists(&path)? {
+            if crate::served_storage::try_exists(path.with_extension("writing"))? {
                 return Err(invalid("unresolved ownership reservation staging file"));
             }
             self.created_reservation_owner = owner;
@@ -198,7 +198,7 @@ impl Catalog {
         for (&id, binding) in &self.current {
             if let Binding::Quarantine { name, .. } = binding {
                 let path = delayed_destroy_dir(root).join(name);
-                let metadata = fs::metadata(&path)?;
+                let metadata = crate::served_storage::metadata(&path)?;
                 reports.push(BlockStoreDelayedDestroySlabReport {
                     block_slab_id: id,
                     physical_bytes: metadata.len(),
@@ -483,7 +483,7 @@ pub(super) fn note_metadata_sync() {
 }
 
 pub(super) fn sync_dir(root: &Path) -> Result<(), BlockStoreError> {
-    let file = File::open(root)?;
+    let file = crate::served_storage::open_read(root)?;
     #[cfg(test)]
     {
         COUNTS.with(|counts| {
@@ -538,7 +538,7 @@ pub(super) fn sync_names_for(
         let shards = owners.into_iter().flatten().collect::<BTreeSet<_>>();
         for shard in shards {
             let dir = super::paths::shard_dir(root, shard);
-            if dir.try_exists()? {
+            if crate::served_storage::try_exists(&dir)? {
                 sync_dir(&dir)?;
             }
         }
@@ -569,24 +569,24 @@ fn hard_link(from: &Path, to: &Path) -> Result<(), BlockStoreError> {
         value.links += 1;
         counts.set(value);
     });
-    fs::hard_link(from, to)?;
+    crate::served_storage::hard_link(from, to)?;
     Ok(())
 }
 
 fn same_file(a: &Path, b: &Path) -> Result<bool, BlockStoreError> {
-    let a = fs::symlink_metadata(a)?;
-    let b = fs::symlink_metadata(b)?;
+    let a = crate::served_storage::symlink_metadata(a)?;
+    let b = crate::served_storage::symlink_metadata(b)?;
     same_file_metadata(&a, &b)
 }
 
-fn same_file_metadata(a: &std::fs::Metadata, b: &std::fs::Metadata) -> Result<bool, BlockStoreError> {
-    if !a.file_type().is_file() || !b.file_type().is_file() {
+fn same_file_metadata(a: &StorageMetadata, b: &StorageMetadata) -> Result<bool, BlockStoreError> {
+    if !a.is_file() || !b.is_file() {
         return Err(invalid("incarnation alias is not a regular file"));
     }
+    // Device and inode on local disk; the object holding the file on an object store.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+        Ok(a.identity() == b.identity())
     }
     #[cfg(not(unix))]
     {
@@ -599,8 +599,8 @@ fn same_file_metadata(a: &std::fs::Metadata, b: &std::fs::Metadata) -> Result<bo
     }
 }
 
-pub(super) fn require_open_alias(root: &Path, id: u64, token: &str, file: &File) -> Result<(), BlockStoreError> {
-    if same_file_metadata(&fs::symlink_metadata(object(root, id, token))?, &file.metadata()?)? {
+pub(super) fn require_open_alias(root: &Path, id: u64, token: &str, file: &StorageFile) -> Result<(), BlockStoreError> {
+    if same_file_metadata(&crate::served_storage::symlink_metadata(object(root, id, token))?, &file.metadata()?)? {
         Ok(())
     } else {
         Err(invalid("opened slab does not match its committed incarnation"))
@@ -618,16 +618,16 @@ fn require_alias(root: &Path, id: u64, token: &str, path: &Path) -> Result<(), B
 }
 
 fn remove_alias(root: &Path, id: u64, token: &str, path: &Path) -> Result<bool, BlockStoreError> {
-    if !path.try_exists()? {
+    if !crate::served_storage::try_exists(path)? {
         return Ok(false);
     }
     // An intent whose candidate was never written has no anchor, so nothing at this path can be
     // its alias: a file there belongs to someone else and is left as it is.
-    if !object(root, id, token).try_exists()? {
+    if !crate::served_storage::try_exists(object(root, id, token))? {
         return Ok(false);
     }
     require_alias(root, id, token, path)?;
-    fs::remove_file(path)?;
+    crate::served_storage::remove(path)?;
     Ok(true)
 }
 
@@ -638,7 +638,7 @@ fn ensure_alias(
     path: &Path,
 ) -> Result<bool, BlockStoreError> {
     let anchor = object(root, plan.id, token);
-    if path.try_exists()? {
+    if crate::served_storage::try_exists(path)? {
         if same_file(&anchor, path)? {
             return Ok(false);
         }
@@ -653,18 +653,18 @@ fn ensure_alias(
         }
     }
     let temp = temporary(root, plan);
-    if temp.try_exists()? {
+    if crate::served_storage::try_exists(&temp)? {
         remove_alias(root, plan.id, token, &temp)?;
     }
     ensure_slab_dir(root, path)?;
     hard_link(&anchor, &temp)?;
-    fs::rename(&temp, path)?;
+    crate::served_storage::rename(&temp, path)?;
     Ok(true)
 }
 
 fn clean_temporary(root: &Path, plan: &Intent) -> Result<bool, BlockStoreError> {
     let path = temporary(root, plan);
-    if !path.try_exists()? {
+    if !crate::served_storage::try_exists(&path)? {
         return Ok(false);
     }
     let tokens = [
@@ -677,8 +677,8 @@ fn clean_temporary(root: &Path, plan: &Intent) -> Result<bool, BlockStoreError> 
     ];
     for token in tokens.into_iter().flatten() {
         let anchor = object(root, plan.id, token);
-        if anchor.try_exists()? && same_file(&anchor, &path)? {
-            fs::remove_file(path)?;
+        if crate::served_storage::try_exists(&anchor)? && same_file(&anchor, &path)? {
+            crate::served_storage::remove(path)?;
             return Ok(true);
         }
     }
@@ -742,7 +742,7 @@ fn rollback(
                 .map(|read| read.into_bytes_charged_to_the_process_only())
             {
                 Ok(bytes) if bytes == expected || (partial && expected.starts_with(&bytes)) => {
-                    fs::remove_file(path)?;
+                    crate::served_storage::remove(path)?;
                     root_changed = true;
                 }
                 Ok(_) => {
@@ -786,18 +786,15 @@ fn enable_marker(root: &Path) -> Result<(), BlockStoreError> {
     }
     let path = marker(root);
     let temp = root.join(format!(".block_segment_identity_format.{}.tmp", token()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
+    let mut file = crate::served_storage::create_new(&temp)?;
     file.write_all(FORMAT)?;
     file.sync_all()?;
-    fs::rename(temp, path)?;
+    crate::served_storage::rename(temp, path)?;
     sync_dir(root)
 }
 
 fn migrate_anchor(root: &Path, id: u64, path: &Path) -> Result<String, BlockStoreError> {
-    if !fs::symlink_metadata(path)?.file_type().is_file() {
+    if !crate::served_storage::symlink_metadata(path)?.is_file() {
         return Err(invalid("legacy slab is not a regular file"));
     }
     let token = token();
@@ -807,7 +804,7 @@ fn migrate_anchor(root: &Path, id: u64, path: &Path) -> Result<String, BlockStor
         value.data_syncs += 1;
         counts.set(value);
     });
-    File::open(path)?.sync_all()?;
+    crate::served_storage::open_read(path)?.sync_all()?;
     hard_link(path, &object(root, id, &token))?;
     Ok(token)
 }
@@ -818,12 +815,12 @@ fn migrate(
     trusted: Option<&Catalog>,
     trusted_legacy_descriptors: bool,
 ) -> Result<Catalog, BlockStoreError> {
-    fs::create_dir_all(objects(root))?;
+    crate::served_storage::create_dir_all(objects(root))?;
     let mut catalog = Catalog::default();
     let roots = slab_ids_at(root)?.into_iter().collect::<BTreeSet<_>>();
     let mut legacy_paths = Vec::new();
     let mut trash = BTreeMap::<u64, Vec<History>>::new();
-    let trash_entries = match fs::read_dir(delayed_destroy_dir(root)) {
+    let trash_entries = match crate::served_storage::list(delayed_destroy_dir(root)) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -915,10 +912,10 @@ fn ensure_committed_alias(
     path: &Path,
 ) -> Result<bool, BlockStoreError> {
     let anchor = object(root, id, token);
-    if !fs::symlink_metadata(&anchor)?.file_type().is_file() {
+    if !crate::served_storage::symlink_metadata(&anchor)?.is_file() {
         return Err(invalid("committed incarnation anchor is not regular"));
     }
-    if path.try_exists()? {
+    if crate::served_storage::try_exists(path)? {
         require_alias(root, id, token, path)?;
         return Ok(false);
     }
@@ -962,7 +959,7 @@ fn rebuild_from_anchors(
     tally: &mut BlockStoreReadTally,
 ) -> Result<(BTreeMap<u64, BlockStoreSlabDescriptor>, Catalog), BlockStoreError> {
     let mut anchors = BTreeMap::<u64, Vec<String>>::new();
-    if objects(root).is_dir() {
+    if crate::served_storage::metadata(objects(root)).is_ok_and(|metadata| metadata.is_dir()) {
         for (id, token) in orphan_objects(root)? {
             anchors.entry(id).or_default().push(token);
         }
@@ -991,7 +988,7 @@ fn rebuild_from_anchors(
         }
     }
     let mut trash = BTreeMap::<u64, Vec<History>>::new();
-    let entries = match fs::read_dir(delayed_destroy_dir(root)) {
+    let entries = match crate::served_storage::list(delayed_destroy_dir(root)) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -1051,7 +1048,7 @@ fn cleanup_objects(
         // Missing candidates may have been unlinked by a failed sync attempt.
         changed = true;
         let path = object(root, id, &token);
-        match fs::remove_file(path) {
+        match crate::served_storage::remove(path) {
             Ok(()) => changed = true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1082,7 +1079,7 @@ fn cleanup_with_debt(
 
 fn orphan_objects(root: &Path) -> Result<Vec<(u64, String)>, BlockStoreError> {
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(objects(root))? {
+    for entry in crate::served_storage::list(objects(root))? {
         let entry = entry?;
         let name = entry
             .file_name()
@@ -1552,7 +1549,7 @@ impl Batch {
         store: &BlockStore,
         ticket: &slab_operations::Ticket,
         bytes: &[u8],
-    ) -> Result<File, BlockStoreError> {
+    ) -> Result<StorageFile, BlockStoreError> {
         let plan = self.checked_plan(store, ticket)?;
         let id = plan.id;
         let root = &store.read_view.root;
@@ -1561,12 +1558,8 @@ impl Batch {
         };
         // A store opened before its root existed has no anchor directory yet; the first
         // incarnation it binds creates it, as an open of an empty root would have.
-        fs::create_dir_all(objects(root))?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(object(root, id, token))?;
+        crate::served_storage::create_dir_all(objects(root))?;
+        let mut file = crate::served_storage::create_new_read_write(object(root, id, token))?;
         file.write_all(bytes)?;
         #[cfg(test)]
         {
@@ -1610,7 +1603,7 @@ impl Batch {
                     return Err(invalid("invalid install target"));
                 };
                 let path = path();
-                if path.try_exists()? {
+                if crate::served_storage::try_exists(&path)? {
                     let Binding::Root { token: old } = &plan.before else {
                         return Err(invalid("unbound root blocks installation"));
                     };
@@ -1619,7 +1612,7 @@ impl Batch {
                 let temp = temporary(root, plan);
                 ensure_slab_dir(root, &path)?;
                 hard_link(&object(root, id, token), &temp)?;
-                fs::rename(temp, path)?;
+                crate::served_storage::rename(temp, path)?;
             }
             Action::Quarantine => {
                 let Binding::Root { token } = &plan.before else {
@@ -1629,25 +1622,25 @@ impl Batch {
                     return Err(invalid("invalid collection target"));
                 };
                 let destination = delayed_destroy_dir(root).join(name);
-                if destination.try_exists()? {
+                if crate::served_storage::try_exists(&destination)? {
                     return Err(invalid("quarantine locator already exists"));
                 }
                 let source = path();
                 require_alias(root, id, token, &source)?;
-                fs::rename(source, destination)?;
+                crate::served_storage::rename(source, destination)?;
             }
             Action::Restore => {
                 let Binding::Quarantine { token, name, .. } = &plan.before else {
                     return Err(invalid("invalid restore source"));
                 };
                 let path = path();
-                if path.try_exists()? {
+                if crate::served_storage::try_exists(&path)? {
                     return Err(invalid("restore destination is occupied"));
                 }
                 let source = delayed_destroy_dir(root).join(name);
                 require_alias(root, id, token, &source)?;
                 ensure_slab_dir(root, &path)?;
-                fs::rename(source, path)?;
+                crate::served_storage::rename(source, path)?;
             }
             Action::Purge { entry } => {
                 #[cfg(test)]
