@@ -2596,11 +2596,17 @@ fn record_pressure_phases(
         Some(round())
     }
 
-    /// The loop as short ticks. Every `tick` it does the cheap work for each loaded shard, then
-    /// every heavy slot that has work, in stage order: a slot runs when its `period` comes round
-    /// (the five are spread across the period, see `round_budget`), when its last step said
-    /// `More`, or when a counter the write path keeps says it has work now. Bounded stages run one
-    /// capped step per tick, so a request waits behind steps, not behind whole stages.
+    /// The loop as short ticks, ONE LOOP PER LOADED SHARD. Every `tick` a shard's loop does its
+    /// cheap work, then every heavy slot that has work, in stage order: a slot runs when its counter
+    /// says it has work now, when its last step said `More`, or (a slot with an input that is not
+    /// yet a counter) when its `period` comes round. Bounded stages run one capped step per tick, so
+    /// a request waits behind steps, not behind whole stages.
+    ///
+    /// Each shard has its own loop thread, as each partition has its own loop: a long round on one
+    /// shard delays only that shard's next tick, never another shard's. A supervisor, on the same
+    /// `tick`, starts a loop for every newly loaded shard and stops the loop of a shard that is no
+    /// longer loaded. Every round still runs inside the shard's runner slot, so a shard's loop and
+    /// a queued task of that shard never overlap.
     pub fn start_storage_manager_tick_scheduler_for_all_shards(
         &self,
         tick: Duration,
@@ -2612,24 +2618,48 @@ fn record_pressure_phases(
         let scheduler_stop = Arc::clone(&stop);
         let tick = tick.max(Duration::from_millis(1));
         let handle = thread::spawn(move || {
-            let mut states: std::collections::HashMap<ShardId, ShardRoundState> =
+            let mut loops: std::collections::HashMap<ShardId, (Arc<AtomicBool>, thread::JoinHandle<()>)> =
                 std::collections::HashMap::new();
-            run_tick_loop(&scheduler_stop, tick, || {
-                let started = std::time::Instant::now();
+            let supervise = |loops: &mut std::collections::HashMap<
+                ShardId,
+                (Arc<AtomicBool>, thread::JoinHandle<()>),
+            >| {
                 let shard_ids = runtime.inner.engine.loaded_shard_ids();
-                states.retain(|shard_id, _| shard_ids.contains(shard_id));
-                for shard_id in shard_ids {
-                    if scheduler_stop.load(Ordering::Relaxed) {
-                        break;
+                // A shard no longer loaded: its loop stops after the round it is in, if any. It is
+                // not joined here, so a long round never holds the supervisor.
+                loops.retain(|shard_id, (shard_stop, _)| {
+                    let keep = shard_ids.contains(shard_id);
+                    if !keep {
+                        shard_stop.store(true, Ordering::Relaxed);
                     }
-                    let state = states
-                        .entry(shard_id)
-                        .or_insert_with(|| ShardRoundState::new(started, period));
-                    runtime.with_shard_runner_slot(shard_id, || {
-                        runtime.run_storage_manager_tick(shard_id, &options, state, period)
+                    keep
+                });
+                for shard_id in shard_ids {
+                    loops.entry(shard_id).or_insert_with(|| {
+                        let shard_stop = Arc::new(AtomicBool::new(false));
+                        let loop_stop = Arc::clone(&shard_stop);
+                        let runtime = runtime.clone();
+                        let options = options.clone();
+                        let handle = thread::spawn(move || {
+                            let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+                            run_tick_loop(&loop_stop, tick, || {
+                                runtime.with_shard_runner_slot(shard_id, || {
+                                    runtime.run_storage_manager_tick(shard_id, &options, &mut state, period)
+                                });
+                            });
+                        });
+                        (shard_stop, handle)
                     });
                 }
-            });
+            };
+            supervise(&mut loops);
+            run_tick_loop(&scheduler_stop, tick, || supervise(&mut loops));
+            for (shard_stop, _) in loops.values() {
+                shard_stop.store(true, Ordering::Relaxed);
+            }
+            for (_, (_, handle)) in loops.drain() {
+                let _ = handle.join();
+            }
         });
         StorageLifecycleScheduler {
             stop,
@@ -2650,6 +2680,8 @@ fn record_pressure_phases(
         state: &mut ShardRoundState,
         period: Duration,
     ) -> Vec<(HeavySlot, StorageManagerLoopReport)> {
+        #[cfg(test)]
+        tick_probe::note(shard_id);
         if self.inner.engine.shard_is_recovering(shard_id) {
             return Vec::new();
         }
@@ -4876,4 +4908,44 @@ fn record_wal_stage_phase_us(inner: &DataNodeRuntimeInner, phase: &str, us: u64)
     timing.rounds_executed += 1;
     timing.total_us = timing.total_us.saturating_add(us);
     timing.max_us = timing.max_us.max(us);
+}
+
+/// Test hooks for the per-shard tick loops: how many ticks each shard has started, and an optional
+/// delay one shard's ticks take, so a test can show a slow shard does not hold another back.
+#[cfg(test)]
+pub(crate) mod tick_probe {
+    use super::ShardId;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static TICKS: Mutex<Option<HashMap<ShardId, u64>>> = Mutex::new(None);
+    static SLOW: Mutex<Option<(ShardId, Duration)>> = Mutex::new(None);
+
+    pub(crate) fn note(shard_id: ShardId) {
+        if let Some(ticks) = TICKS.lock().unwrap().as_mut() {
+            *ticks.entry(shard_id).or_insert(0) += 1;
+        }
+        let slow = *SLOW.lock().unwrap();
+        if let Some((slow_shard, delay)) = slow {
+            if slow_shard == shard_id {
+                std::thread::sleep(delay);
+            }
+        }
+    }
+
+    /// Start counting, with `slow` (if any) delaying that shard's every tick.
+    pub(crate) fn start(slow: Option<(ShardId, Duration)>) {
+        *TICKS.lock().unwrap() = Some(HashMap::new());
+        *SLOW.lock().unwrap() = slow;
+    }
+
+    pub(crate) fn ticks(shard_id: ShardId) -> u64 {
+        TICKS.lock().unwrap().as_ref().and_then(|ticks| ticks.get(&shard_id).copied()).unwrap_or(0)
+    }
+
+    pub(crate) fn stop() {
+        *TICKS.lock().unwrap() = None;
+        *SLOW.lock().unwrap() = None;
+    }
 }
