@@ -10088,7 +10088,9 @@ fn persist_control_state_block(
         return true;
     }
     // Two parallel packed arrays, protobuf only. There is no JSON path in the block codec at all.
-    let bytes = encode_control_state_block(series);
+    // The key's dedup ledger entries ride in the block, so a reload that reads the block restores
+    // them with the series.
+    let bytes = encode_control_state_block(series, &shard.control_state_dedup_of(key));
     append_control_state_block(
         cache,
         block_store,

@@ -9261,6 +9261,8 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         HashMap::<std::sync::Arc<str>, super::object_record::ObjectSlot>::new();
     let mut control_state = HashMap::<super::state::ModelKey, BTreeMap<u64, i64>>::new();
     let mut control_state_blocks = HashMap::new();
+    // The dedup ledger entries the series blocks carry, (composite key, expiry).
+    let mut control_state_dedup = Vec::<(super::state::ModelKey, u64)>::new();
     // SLOTS, as every other context kind's accumulator is now.
     let mut context_events = HashMap::<std::sync::Arc<str>, super::object_record::ObjectSlot>::new();
     let mut context_event_timeline = HashMap::<std::sync::Arc<str>, BTreeMap<u64, u64>>::new();
@@ -9397,7 +9399,15 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                     // series absent without a word. It is still left absent, because a zero series
                     // would be a plausible wrong answer.
                     match decode_control_state_block(&bytes) {
-                        Ok(series) => {
+                        Ok((series, dedup)) => {
+                            // The key's dedup ledger entries ride in its block: restore them with
+                            // the series, in the composite spelling the write path uses.
+                            for (uuid, expires_at) in dedup {
+                                control_state_dedup.push((
+                                    std::sync::Arc::from(format!("{}\u{1}{uuid}", entry.object_key).as_str()),
+                                    expires_at,
+                                ));
+                            }
                             control_state
                                 .insert(std::sync::Arc::from(&entry.object_key[..]), series);
                         }
@@ -9648,6 +9658,12 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
         let mut merged = control_state;
         merged.extend(persisted);
         *shard.control_state_mut() = merged;
+        // The ledger entries the blocks carried. An entry already held stays unless the block's is
+        // later: the longer lapse wins, so a restore never shortens a dedup window.
+        for (composite, expires_at) in control_state_dedup {
+            let held = shard.control_state_uuid_mut().entry(composite).or_insert(expires_at);
+            *held = (*held).max(expires_at);
+        }
         // CONVERTED AT THE BOUNDARY, so the walk that built this map keeps producing bare
         // addresses and no reconcile site moves. Each address becomes a record whose other slots
         // are default -- which is correct here: a reconcile re-derives addresses from the bucket

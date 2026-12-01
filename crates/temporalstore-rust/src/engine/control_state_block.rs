@@ -26,6 +26,13 @@ use super::*;
 use crate::sdk::v1;
 use prost::Message as _;
 
+#[cfg(test)]
+thread_local! {
+    /// Planted: a series block states no dedup ledger entries, so a reload that has only the block
+    /// forgets every `uuid` its key had counted.
+    pub(crate) static BLOCK_OMITS_DEDUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 static CONTROL_STATE_BLOCKS_UNREADABLE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -45,7 +52,7 @@ pub(super) fn note_unreadable_control_state_block(key: &str, reason: &str) {
 }
 
 /// A series block. THE ONLY READER of one.
-pub(super) fn decode_control_state_block(bytes: &[u8]) -> Result<BTreeMap<u64, i64>, String> {
+pub(super) fn decode_control_state_block(bytes: &[u8]) -> Result<DecodedControlStateBlock, String> {
     if bytes.is_empty() {
         return Err("the block is empty".to_string());
     }
@@ -66,14 +73,31 @@ pub(super) fn decode_control_state_block(bytes: &[u8]) -> Result<BTreeMap<u64, i
     if proto.timestamps_ms.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err("the block's timestamps are not strictly ascending".to_string());
     }
-    Ok(proto.timestamps_ms.into_iter().zip(proto.values).collect())
+    if proto.dedup_uuids.len() != proto.dedup_expires_ms.len() {
+        return Err(format!(
+            "the block has {} dedup uuids and {} dedup expiries",
+            proto.dedup_uuids.len(),
+            proto.dedup_expires_ms.len()
+        ));
+    }
+    let series = proto.timestamps_ms.into_iter().zip(proto.values).collect();
+    let dedup = proto.dedup_uuids.into_iter().zip(proto.dedup_expires_ms).collect();
+    Ok((series, dedup))
 }
 
-/// A series as a block. THE ONLY ENCODER: `persist_control_state_block` calls it.
-pub(crate) fn encode_control_state_block(series: &BTreeMap<u64, i64>) -> Vec<u8> {
+/// What a block holds: the series, and the dedup ledger entries of its key (uuid, expiry).
+pub(super) type DecodedControlStateBlock = (BTreeMap<u64, i64>, Vec<(String, u64)>);
+
+/// A series, with the dedup ledger entries of its key, as a block. THE ONLY ENCODER:
+/// `persist_control_state_block` and the dump's series write call it.
+pub(crate) fn encode_control_state_block(series: &BTreeMap<u64, i64>, dedup: &[(String, u64)]) -> Vec<u8> {
+    #[cfg(test)]
+    let dedup: &[(String, u64)] = if BLOCK_OMITS_DEDUP.with(std::cell::Cell::get) { &[] } else { dedup };
     v1::DurableControlStateSeries {
         timestamps_ms: series.keys().copied().collect(),
         values: series.values().copied().collect(),
+        dedup_uuids: dedup.iter().map(|(uuid, _)| uuid.clone()).collect(),
+        dedup_expires_ms: dedup.iter().map(|(_, expires)| *expires).collect(),
     }
     .encode_to_vec()
 }

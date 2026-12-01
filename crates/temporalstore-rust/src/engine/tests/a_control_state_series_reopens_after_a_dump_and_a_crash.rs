@@ -179,7 +179,10 @@ fn retry_after_crash(plant: bool, dump_between: bool) -> BTreeMap<u64, i64> {
             assert_eq!(with_uuid(&engine, "retry-1"), 5, "a repeat counted before the crash");
         }
         if dump_between {
-            dump_and_reclaim(&engine);
+            // Enough writes behind the dump that the reclaim frees log, or the reopen below could
+            // be served by the log and say nothing about the image.
+            write_round(&engine, 0);
+            assert!(dump_and_reclaim(&engine) > 0, "no log was reclaimed behind the dump");
         }
     }
     let reopened = open(dir.path());
@@ -195,14 +198,25 @@ fn a_repeated_uuid_counts_once_across_a_crash() {
     assert_eq!(retry_after_crash(false, false), once, "a retry after a crash counted the uuid twice");
 }
 
-/// OPEN DEFECT, found when the dump stopped refusing: after a dump and the reclaim of the log behind
-/// it, a crash forgets the dedup entry and the retry counts the uuid twice ({5000: 10}). Until the
-/// dump refused every round nothing was reclaimed, so replaying the intact log hid it.
+/// A retried `uuid` counts once after a dump, the reclaim of the log behind it and a crash: the dedup
+/// entries ride in the key's series block, which the dump writes and the reload reads. This was
+/// matrixarkai/TemporalStore#3921, hidden while the dump refused every round and reclaimed nothing.
 #[test]
-#[ignore = "matrixarkai/TemporalStore#3921: a retried counter uuid is counted twice after a dump, a log reclaim and a crash"]
 fn a_repeated_uuid_counts_once_across_a_dump_a_reclaim_and_a_crash() {
     let once = BTreeMap::from([(5_000u64, 5i64)]);
     assert_eq!(retry_after_crash(false, true), once, "a retry after a dump and a crash counted the uuid twice");
+}
+
+/// THE PLANT for the test above: the series block states no dedup entries, so the dump carries none
+/// and the retry after the reopen counts the uuid twice. Without it the test above could pass because
+/// the log, not the block, restored the entry.
+#[test]
+fn a_series_block_without_its_dedup_entries_forgets_the_uuid() {
+    let once = BTreeMap::from([(5_000u64, 5i64)]);
+    crate::engine::control_state_block::BLOCK_OMITS_DEDUP.with(|cell| cell.set(true));
+    let planted = retry_after_crash(false, true);
+    crate::engine::control_state_block::BLOCK_OMITS_DEDUP.with(|cell| cell.set(false));
+    assert_ne!(planted, once, "the block carried no dedup entries and the uuid still counted once, so the test above cannot see them");
 }
 
 /// A dump under the ASYNC config must not refuse. The series block the dump writes is addressed

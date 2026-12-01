@@ -2398,6 +2398,11 @@ message DurableControlStateSeries {
   repeated uint64 timestamps_ms = 1;
   // `sint64`: zigzag, so a small negative amount is one byte and not ten.
   repeated sint64 values = 2;
+  // The dedup ledger of this key: the `uuid`s a write carried and the instant each one lapses, two
+  // PARALLEL arrays of the same length. The ledger is keyed by series key and uuid, so a key's
+  // entries ride in the key's own block, and a dump that anchors the series anchors them too.
+  repeated string dedup_uuids = 3;
+  repeated uint64 dedup_expires_ms = 4;
 }
 
 // The Raft WAL's per-node segment runtime state: advisory counters read back after a restart. The
