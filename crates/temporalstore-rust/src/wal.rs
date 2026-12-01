@@ -579,6 +579,9 @@ mod whole_sealed_pieces_tests;
 #[cfg(test)]
 #[path = "wal/sealed_wal_pieces_tests.rs"]
 mod sealed_wal_pieces_tests;
+#[cfg(test)]
+#[path = "wal/log_frame_read_lock_tests.rs"]
+mod log_frame_read_lock_tests;
 
 #[cfg(test)]
 mod every_result_can_be_found_again_tests {
@@ -4147,6 +4150,8 @@ impl LocalWriteAheadLogStore {
             };
             (File::open(path)?, physical)
         };
+        #[cfg(test)]
+        after_log_frames_opened();
         file.seek(SeekFrom::Start(physical))?;
         let mut reader = BufReader::with_capacity(1024, file);
         let raw = read_raw_record(&mut reader)?;
@@ -4208,6 +4213,8 @@ impl LocalWriteAheadLogStore {
                 let inner = writer.lock_inner();
                 open_log_frames_locked(&inner.root, shard_id, rest)?
             };
+            #[cfg(test)]
+            after_log_frames_opened();
             let covered = hits.len();
             for (&log_id, hit) in rest[..covered].iter().zip(hits) {
                 let Some(index) = hit else {
@@ -6219,6 +6226,21 @@ pub(crate) fn wal_piece_extents_for_test(
 ///
 /// `None` when the log id is behind everything still kept -- reclaimed -- or ahead of everything
 /// written.
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on the reading thread, after a log frame read has opened its pieces and released
+    /// the shard lock and before it reads a byte.
+    pub(crate) static AFTER_LOG_FRAMES_OPENED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_log_frames_opened() {
+    if let Some(hook) = AFTER_LOG_FRAMES_OPENED.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// How many pieces one hold of the shard lock opens for a batch frame read. The ids after the
 /// last one that fits are resolved under the next hold; the first id always fits.
 const LOG_FRAME_OPENS_PER_HOLD: usize = 64;
