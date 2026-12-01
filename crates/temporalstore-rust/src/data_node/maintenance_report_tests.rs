@@ -715,3 +715,88 @@ fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
         "a detailed round must still report its manifest prune"
     );
 }
+
+/// A settled shard: seeded, then given enough loop rounds to dump what the seed wrote and collect
+/// what that freed. Nobody writes to it afterwards.
+fn settled(dir: &std::path::Path) -> DataNodeRuntime {
+    let runtime = seeded_keys(dir, 64);
+    for _ in 0..12 {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    runtime
+}
+
+/// AN IDLE TICK BUILDS NO LIFECYCLE PLAN, ANYWHERE IN THE ROUND.
+///
+/// Every stage is called every tick and gates itself from counters. The round's opening pressure
+/// snapshot used to build a whole lifecycle plan (dirty claims, dump selection, manifest listing) on
+/// every tick to publish figures the gates read; it now reads the shard's gauges and the slab half
+/// only, and a stage that needs the plan builds it past its own gate. On a settled shard no gate
+/// opens, so the round builds none. CONTROL, same shard and round: the plant makes the snapshot
+/// build the plan again and the counter must see it.
+#[test]
+fn an_idle_tick_builds_no_lifecycle_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled(dir.path());
+    let round = |planted: bool| {
+        PLANT_ROUND_SNAPSHOT_BUILDS_THE_PLAN.with(|plant| plant.set(planted));
+        let before = crate::engine::calling_thread_lifecycle_plan_builds();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        PLANT_ROUND_SNAPSHOT_BUILDS_THE_PLAN.with(|plant| plant.set(false));
+        assert!(report.status.ok, "{:?}", report.status);
+        (crate::engine::calling_thread_lifecycle_plan_builds() - before, report)
+    };
+    let (planted, _) = round(true);
+    assert!(planted >= 1, "CONTROL: the planted snapshot built no plan, so the counter cannot see one");
+    let (plans, report) = round(false);
+    assert_eq!(
+        plans, 0,
+        "an idle tick built {plans} lifecycle plan(s); stages run {:?}, pressure {:?}",
+        report.executed_stages, report.pressure
+    );
+}
+
+/// THE LOOP'S SNAPSHOT PUBLISHES WHAT THE PLAN WOULD HAVE: the figures it now reads from gauges and
+/// the slab half equal the ones a plan-built snapshot gives, on a shard with dirty buckets and an
+/// undumped log, and again once it has settled.
+#[test]
+fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
+    let compare = |runtime: &DataNodeRuntime, label: &str| {
+        let options = StorageManagerOptions::default();
+        let (planned, plan, _, _) =
+            runtime.storage_manager_pressure_snapshot_with_phase_details(1, &options, false, true);
+        assert!(plan.is_some(), "{label}: the plan-built snapshot returned no plan");
+        let (gauged, plan, _, _) =
+            runtime.storage_manager_pressure_snapshot_with_phase_details(1, &options, false, false);
+        assert!(plan.is_none(), "{label}: the loop snapshot built a plan");
+        let figures = |p: &StorageManagerPressureSnapshot| {
+            (
+                p.dirty_bucket_count,
+                p.undumped_wal_records,
+                p.wal_bytes,
+                p.stale_block_slab_count,
+                p.reclaim_candidate_count,
+                p.reclaimable_physical_bytes,
+                p.delayed_destroy_slab_count,
+            )
+        };
+        assert_eq!(figures(&gauged), figures(&planned), "{label}: the loop snapshot disagrees with the plan");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dirty = seeded_keys(dir.path(), 64);
+    let before = dirty.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    assert!(
+        before.dirty_bucket_count > 0 && before.undumped_wal_records > 0,
+        "PRECONDITION: the seeded shard must have dirty buckets and an undumped log: {before:?}"
+    );
+    compare(&dirty, "dirty");
+    let settled_dir = tempfile::tempdir().unwrap();
+    compare(&settled(settled_dir.path()), "settled");
+}
