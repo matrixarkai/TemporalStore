@@ -196,6 +196,65 @@ fn an_index_record_after_the_capture_stays_above_the_dumped_frontier() {
     assert!(capped < late, "the dumped index frontier {capped} covers record {late}, which the capture never saw");
 }
 
+/// THE BUCKET DUMP RECORDS: a completing dump writes one record per dumped bucket that held dirty
+/// keys -- naming the bucket, the capture's WAL sequence, and the per-key state of exactly those
+/// keys -- and writes them before the meta record that records its frontier. Every delta walk
+/// passes them over by shape, so a reopen still loads every key.
+#[test]
+fn a_dump_writes_one_record_per_dumped_bucket_before_its_frontier() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("bucketed-{item:02}"), &[b'a'; 48]);
+    }
+    let dirty: BTreeMap<u32, BTreeSet<String>> = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        shard
+            .dirty_objects
+            .bucket_ids()
+            .map(|bucket| (bucket, shard.dirty_objects.keys_in_bucket(bucket).into_iter().collect()))
+            .collect()
+    });
+    assert!(!dirty.is_empty(), "vacuous: the writes left no bucket dirty");
+    dump_everything(&engine, true);
+
+    let mut records = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    let buckets: BTreeSet<u32> = records.iter().map(|record| record.routing_bucket).collect();
+    assert_eq!(buckets, dirty.keys().copied().collect::<BTreeSet<_>>(), "one record per dirty bucket");
+    assert_eq!(records.len(), buckets.len(), "one record per bucket, not one per key");
+    for record in &records {
+        let keys: BTreeSet<String> = record
+            .key_states
+            .iter()
+            .map(|state| state["key"].as_str().expect("a key state names its key").to_string())
+            .collect();
+        assert_eq!(&keys, &dirty[&record.routing_bucket], "bucket {}", record.routing_bucket);
+        assert!(record.applied_wal_sequence.is_none(), "a bucket dump must not carry a shard anchor");
+        assert!(record.dumped_wal_sequence > 0);
+    }
+    let meta_sequence = engine
+        .index_log_store
+        .read_delta_records(1, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.meta.is_some())
+        .map(|record| record.sequence)
+        .max()
+        .expect("the dump recorded its frontier");
+    assert!(
+        records.iter().all(|record| record.sequence < meta_sequence),
+        "the bucket records must precede the meta record that records the frontier",
+    );
+
+    drop(engine);
+    let reopened = open(dir.path());
+    for item in 0..16 {
+        assert_eq!(get(&reopened, &format!("bucketed-{item:02}")), Some(vec![b'a'; 48]), "bucketed-{item:02}");
+    }
+}
+
 /// THE ROUND AFTER A RELOAD: the in-memory frontier is gone and a bucket's claim is unknown, yet the
 /// round's plan comes from the recorded frontier and lists no block. The control records nothing, and
 /// the same round has to build the whole plan, which lists the dirty buckets' blocks.
@@ -270,4 +329,92 @@ fn an_unknown_claim_is_bounded_by_the_recorded_frontier() {
             && plan.durable_bucket_generation_frontier_index_log_sequence <= index_log,
         "the floor rose above the recorded frontier ({wal}, {index_log}): {plan:?}",
     );
+}
+
+/// A BUCKET RECORD ABOVE AN OLDER BASE IS FOLDED, AND THE WRITES IT REFLECTS ARE NOT REPLAYED. The
+/// second dump's records sit above the first dump's base; with that base restored and the recorded
+/// frontier set back to the first dump's, the load folds the records and the replay passes over
+/// every outcome they already reflect, while every key still reads its latest value.
+///
+/// Plant: `NO_BUCKET_REPLAY_SKIP` set true below, a replay that applies every record above its
+/// watermark; this test must then fail on the skip count.
+#[test]
+fn a_bucket_record_above_an_older_base_is_folded_and_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("folded-{item:02}"), &[b'a'; 48]);
+    }
+    dump_everything(&engine, true);
+    let first = durable(&engine).expect("the first dump records its frontier");
+    let base_path = engine.index_path(1);
+    let first_base = std::fs::read(&base_path).expect("the first dump wrote a base");
+    for item in 0..16 {
+        set(&engine, &format!("folded-{item:02}"), &[b'b'; 48]);
+    }
+    dump_everything(&engine, true);
+    let mut records = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    assert!(
+        records.iter().any(|record| record.dumped_wal_sequence > first.0),
+        "vacuous: no bucket record above the first dump's frontier",
+    );
+    engine.index_log_store.set_dumped_wal_sequence(1, first.0, first.1).unwrap();
+    drop(engine);
+    std::fs::write(&base_path, &first_base).unwrap();
+
+    crate::engine::persistence::NO_BUCKET_REPLAY_SKIP.with(|skip| skip.set(false));
+    let reopened = open(dir.path());
+    let skipped = crate::engine::persistence::BUCKET_REPLAY_SKIPPED.with(std::cell::Cell::get);
+    for item in 0..16 {
+        assert_eq!(
+            get(&reopened, &format!("folded-{item:02}")),
+            Some(vec![b'b'; 48]),
+            "folded-{item:02} after the fold and the replay",
+        );
+    }
+    assert!(skipped >= 16, "the replay passed over {skipped} outcomes; every second-round write is in a folded record");
+}
+
+/// THE COLLECTOR KEEPS A BUCKET RECORD ABOVE THE BASE. With an older base under the second dump's
+/// records, the reclaim plan retains the index log from the oldest of those records; ignoring them
+/// (the plant, run here as the control) the same plan would collect past it.
+#[test]
+fn the_collector_keeps_a_bucket_record_above_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("kept-{item:02}"), &[b'a'; 48]);
+    }
+    dump_everything(&engine, true);
+    let base_path = engine.index_path(1);
+    let first_base = std::fs::read(&base_path).expect("the first dump wrote a base");
+    let first_anchor = crate::engine::base_checkpoint_anchor::read(&base_path);
+    for item in 0..16 {
+        set(&engine, &format!("kept-{item:02}"), &[b'b'; 48]);
+    }
+    dump_everything(&engine, true);
+    std::fs::write(&base_path, &first_base).unwrap();
+    let mut records = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    let oldest_above = records
+        .iter()
+        .filter(|record| record.dumped_wal_sequence > first_anchor)
+        .map(|record| record.sequence)
+        .min()
+        .expect("vacuous: no bucket record above the restored base");
+
+    let plan = |ignore: bool| {
+        crate::engine::storage_lifecycle_methods::COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE.with(|cell| cell.set(ignore));
+        let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+        crate::engine::storage_lifecycle_methods::COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE.with(|cell| cell.set(false));
+        plan.retain_from_index_log_sequence
+    };
+    let control = plan(true);
+    assert!(
+        control > oldest_above,
+        "vacuous: without the records the plan retains from {control}, already at or below record {oldest_above}",
+    );
+    let kept = plan(false);
+    assert!(kept <= oldest_above, "the plan retains from {kept} and would collect bucket record {oldest_above}");
 }

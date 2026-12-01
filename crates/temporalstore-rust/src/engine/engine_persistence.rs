@@ -615,6 +615,22 @@ impl TemporalEngine {
             crate::engine::state::repack_decoded_btrees(&mut state);
             qualified_empty_owners::reconcile_covered_image(&mut state);
         }
+        // THE BUCKET DUMP RECORDS ABOVE THE BASE, in log order, before the relocations: each one is
+        // the keyed snapshot of the keys one dump captured dirty in one bucket, so they apply
+        // cumulatively. A relocation applies only where the old address is still current, so it is
+        // safe after them. What each bucket was folded through is kept for the replay, which passes
+        // over a record those keys already reflect.
+        let bucket_dumped = self.fold_bucket_dump_records(shard_id, &mut state)?;
+        // Replay starts at the recorded dumped WAL sequence when it is above the base: every write
+        // at or below it is in the base or in a bucket record folded above.
+        let recorded = self
+            .index_log_store
+            .dumped_wal_sequence(shard_id)
+            .ok()
+            .flatten()
+            .map_or(0, |(wal_sequence, _)| wal_sequence);
+        let watermark = watermark.max(recorded);
+        stash_bucket_dumped_at_load(shard_id, bucket_dumped);
         let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
         let loaded = if from_manifest {
             clear_durable_image_dirty_flags(&mut state);
@@ -644,6 +660,78 @@ impl TemporalEngine {
         }
         let catalog = self.fold_index_log_deltas(shard_id, &mut state, true)?;
         Ok((self.finish_index_load(shard_id, state, present, warm_cache), catalog))
+    }
+
+    /// Fold every bucket dump record whose dumped WAL sequence is above the base's anchor, oldest
+    /// first, and return the highest dumped WAL sequence folded per routing bucket.
+    ///
+    /// Each record is an authoritative replace of the keys it names: their blocks and per-key
+    /// state as the dump captured them, a key with no blocks left being removed. A record at or
+    /// below the base's anchor is already in the base and is passed over. A corrupt log refuses
+    /// the load, as the delta fold does: a record skipped here would be recovered from nothing.
+    fn fold_bucket_dump_records(
+        &self,
+        shard_id: ShardId,
+        shard: &mut ShardState,
+    ) -> Result<std::collections::BTreeMap<u32, u64>, Status> {
+        let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
+        let mut dumped = std::collections::BTreeMap::<u32, u64>::new();
+        let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
+        let mut above_base: Vec<(u64, u64)> = Vec::new();
+        let read = self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
+            if record.dumped_wal_sequence <= base_anchor {
+                return;
+            }
+            above_base.push((record.sequence, record.dumped_wal_sequence));
+            let mut covered: std::collections::BTreeSet<String> = record
+                .key_states
+                .iter()
+                .filter_map(|blob| blob.get("key").and_then(|value| value.as_str()))
+                .map(str::to_string)
+                .collect();
+            for item in &record.items {
+                covered.insert(item.object_key.to_string());
+            }
+            let Some(mode) =
+                crate::index_log::IndexDeltaApplyMode::keyed_snapshots(covered.iter().cloned().collect())
+            else {
+                return;
+            };
+            fold_planned_index_delta(&mut shard.bucket_index, &covered, &record.items, &mode);
+            apply_key_states(shard, &record.key_states);
+            for blob in &record.key_states {
+                if CARRIED_CONTAINER_FIELDS.iter().any(|field| blob.get(field).is_some()) {
+                    carried_container_elements.push(blob.clone());
+                }
+            }
+            let folded = dumped.entry(record.routing_bucket).or_insert(0);
+            *folded = (*folded).max(record.dumped_wal_sequence);
+        });
+        if let Err(err) = read {
+            return Err(Status::error(
+                "index_log_bucket_dump_corruption",
+                format!("bucket dump records for shard {shard_id} are unreadable; refusing load: {err}"),
+            ));
+        }
+        // What the collector must keep from here: every record this fold needed.
+        self.index_log_store.note_bucket_dumps_above_base(shard_id, above_base);
+        if dumped.is_empty() {
+            return Ok(dumped);
+        }
+        // The same finish the delta fold runs, once over the whole fold: the carried elements
+        // against the settled block index, the row refs adopted then pruned, the layouts redrawn.
+        fold_carried_container_elements(shard, &carried_container_elements);
+        let _ = crate::engine::recorded_map::adopt_every_lookup_ref_into_its_row(shard);
+        let _ = crate::engine::recorded_map::prune_row_refs_to_the_blocks_the_index_holds(shard);
+        let index = &mut shard.bucket_index;
+        let keys = crate::engine::state::BlockKeysByPosition::from_homes(
+            &index.objects, &index.object_block_lookup,
+            &index.hashes, &index.sets, &index.zsets, &index.lists,
+        );
+        for bucket in index.bucket_map.values_mut() {
+            update_bucket_layout(shard_id, bucket, &keys);
+        }
+        Ok(dumped)
     }
 
     fn fold_relocations_and_catalog(
@@ -2219,5 +2307,45 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
         });
         assert!(result.status.ok, "{:?}", result.status);
         assert_eq!(result.response, CommandResponse::Members { members });
+    }
+}
+
+thread_local! {
+    /// What the load just folded from bucket dump records, per routing bucket, handed to the WAL
+    /// replay that follows it on the same thread. Taken (and so cleared) by the replay; keyed by
+    /// shard so a replay never reads another shard's map.
+    static BUCKET_DUMPED_AT_LOAD: std::cell::RefCell<Option<(ShardId, std::collections::BTreeMap<u32, u64>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Plant: the replay applies every record above its watermark, folded bucket or not.
+    pub(crate) static NO_BUCKET_REPLAY_SKIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Outcome items the last replay on this thread passed over because a folded bucket record
+    /// already reflected them.
+    pub(crate) static BUCKET_REPLAY_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn stash_bucket_dumped_at_load(shard_id: ShardId, dumped: std::collections::BTreeMap<u32, u64>) {
+    BUCKET_DUMPED_AT_LOAD.with(|cell| *cell.borrow_mut() = Some((shard_id, dumped)));
+}
+
+/// The per-bucket map the load stashed for this shard, or an empty one.
+pub(super) fn take_bucket_dumped_at_load(shard_id: ShardId) -> std::collections::BTreeMap<u32, u64> {
+    let taken = BUCKET_DUMPED_AT_LOAD.with(|cell| cell.borrow_mut().take());
+    #[cfg(test)]
+    BUCKET_REPLAY_SKIPPED.with(|skipped| skipped.set(0));
+    #[cfg(test)]
+    if NO_BUCKET_REPLAY_SKIP.with(std::cell::Cell::get) {
+        return std::collections::BTreeMap::new();
+    }
+    match taken {
+        Some((stashed_for, dumped)) if stashed_for == shard_id => dumped,
+        _ => std::collections::BTreeMap::new(),
     }
 }

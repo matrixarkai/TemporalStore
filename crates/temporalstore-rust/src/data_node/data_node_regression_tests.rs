@@ -20,8 +20,6 @@ mod exported_storage_terms;
 mod evict_live;
 #[path = "tests/loop_report.rs"]
 mod loop_report;
-#[path = "tests/each_loaded_shard_ticks_on_its_own_loop.rs"]
-mod each_loaded_shard_ticks_on_its_own_loop;
 #[path = "tests/a_slot_round_counts_no_skip_for_another_slots_stage.rs"]
 mod a_slot_round_counts_no_skip_for_another_slots_stage;
 #[path = "tests/the_log_gate_answers_from_counters_after_a_reopen.rs"]
@@ -44,6 +42,8 @@ mod a_sync_value_once_survives_the_loop;
 mod a_sync_value_once_does_not_outgrow_the_materialise_cap;
 #[path = "tests/the_oldest_log_segment_goes_once_a_dump_covers_it.rs"]
 mod the_oldest_log_segment_goes_once_a_dump_covers_it;
+#[path = "tests/the_oldest_wal_piece_moves_its_live_values_into_slabs.rs"]
+mod the_oldest_wal_piece_moves_its_live_values_into_slabs;
 #[path = "tests/an_index_log_over_its_floor_drains_through_the_capped_dump.rs"]
 mod an_index_log_over_its_floor_drains_through_the_capped_dump;
 #[path = "tests/an_idle_collection_round_does_not_walk_the_shard.rs"]

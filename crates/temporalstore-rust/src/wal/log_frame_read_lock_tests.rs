@@ -127,3 +127,32 @@ fn a_roll_and_a_collection_pass_between_the_open_and_the_read_do_not_change_the_
     assert!(hook_ran(), "the single read never reached the point between its open and its read");
     assert_eq!(decode_wal_line(&frame).unwrap(), record);
 }
+
+#[test]
+fn an_append_finishes_while_a_range_read_is_parked_between_its_open_and_its_read() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(LocalWriteAheadLogStore::new(root.path()));
+    let written: Vec<_> = (0..20).map(|index| put(&store, index)).collect();
+    store.flush(SHARD).unwrap();
+    let expected = store.read_range(SHARD, written[0].1, u64::MAX).unwrap();
+    // NON-VACUITY: the range covers every record written.
+    assert!(expected.len() as u64 >= 20 * 200, "the range read returned only {} bytes", expected.len());
+
+    let appender = Arc::clone(&store);
+    park_reads_with(move || {
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let report = appender.append_with_sync(
+                SHARD,
+                Command::StringSet { key: "during-range".into(), value: b"x".to_vec() },
+                false,
+            );
+            let _ = done.send(report.is_ok());
+        });
+        let appended = finished.recv_timeout(Duration::from_secs(20));
+        assert_eq!(appended, Ok(true), "an append waited on a range read parked after its open");
+    });
+    let got = store.read_range(SHARD, written[0].1, expected.len() as u64).unwrap();
+    assert!(hook_ran(), "the range read never reached the point between its open and its read");
+    assert_eq!(got, expected, "the parked range read returned different bytes");
+}

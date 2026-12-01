@@ -656,22 +656,10 @@ fn ensure_alias(
     if temp.try_exists()? {
         remove_alias(root, plan.id, token, &temp)?;
     }
-    ensure_alias_parent(root, path)?;
+    ensure_slab_dir(root, path)?;
     hard_link(&anchor, &temp)?;
     fs::rename(&temp, path)?;
     Ok(true)
-}
-
-fn ensure_alias_parent(root: &Path, path: &Path) -> Result<(), BlockStoreError> {
-    // The first slab of a shard creates the shard's directory, made durable in the root before
-    // any slab is named inside it.
-    if let Some(parent) = path.parent() {
-        if !parent.try_exists()? {
-            fs::create_dir_all(parent)?;
-            sync_dir(root)?;
-        }
-    }
-    Ok(())
 }
 
 fn clean_temporary(root: &Path, plan: &Intent) -> Result<bool, BlockStoreError> {
@@ -1629,7 +1617,7 @@ impl Batch {
                     require_alias(root, id, old, &path)?;
                 }
                 let temp = temporary(root, plan);
-                ensure_alias_parent(root, &path)?;
+                ensure_slab_dir(root, &path)?;
                 hard_link(&object(root, id, token), &temp)?;
                 fs::rename(temp, path)?;
             }
@@ -1658,7 +1646,7 @@ impl Batch {
                 }
                 let source = delayed_destroy_dir(root).join(name);
                 require_alias(root, id, token, &source)?;
-                ensure_alias_parent(root, &path)?;
+                ensure_slab_dir(root, &path)?;
                 fs::rename(source, path)?;
             }
             Action::Purge { entry } => {
