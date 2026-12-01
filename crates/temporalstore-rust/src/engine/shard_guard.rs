@@ -497,7 +497,9 @@ impl ShardsLock {
         write: impl FnOnce(Option<&mut ShardState>, &EntriesVisited) -> R,
     ) -> R {
         let observation = OwnerObservation::new(Location::caller(), true);
-        self.owners.with_shard_mut(shard_id, |state| {
+        // RELEASED FAIRLY: a maintenance step takes one counted hold after another, and a writer
+        // already waiting for the shard gets it before the step's next hold.
+        self.owners.with_shard_mut_fair(shard_id, |state| {
             let present = state.is_some();
             let _held = present.then(|| observation.enter());
             // A capped maintenance hold must do no durability IO; the probe counts any it does.
