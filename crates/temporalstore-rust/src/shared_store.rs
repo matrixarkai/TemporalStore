@@ -2344,86 +2344,6 @@ where
         Ok(manifests)
     }
 
-    /// Publish this shard's bucket-dump manifests to the object store.
-    ///
-    /// A dump manifest is the durable reclaim watermark plus the recovery index for the data it
-    /// covers. In shared mode that data outlives the node -- it is in the object store -- but
-    /// the manifest describing it was only ever written to the node's local index dir, so
-    /// losing the node lost the lineage for data that was still perfectly present. A manifest
-    /// should be as durable as the data it describes; this is the half that was missing.
-    ///
-    /// Deliberately not on the write path. Manifests are produced at dump cadence, so this is
-    /// one put per manifest at checkpoint time and nothing at all in the steady state -- unlike
-    /// the WAL, which is the per-write barrier and stays node-local for exactly that reason.
-    pub async fn publish_bucket_dump_manifests(
-        &self,
-        shard_id: ShardId,
-        manifests: &[crate::BucketDumpManifest],
-    ) -> Result<usize, SharedStoreReplicationError> {
-        let mut published = 0usize;
-        for manifest in manifests {
-            if manifest.shard_id != shard_id {
-                continue;
-            }
-            self.object_store
-                .put(
-                    &self.bucket_dump_manifest_key(shard_id, &manifest.manifest_id),
-                    Bytes::from(crate::engine::bucket_dump_codec::encode_bucket_dump_manifest(
-                        manifest,
-                    )),
-                )
-                .await?;
-            published += 1;
-        }
-        Ok(published)
-    }
-
-    /// Land every published bucket-dump manifest for this shard in the local index dir.
-    ///
-    /// The counterpart to [`publish_bucket_dump_manifests`](Self::publish_bucket_dump_manifests):
-    /// a node taking over a shard inherits the dump lineage along with the data, instead of
-    /// starting blind and treating every live generation as never dumped -- which is what
-    /// blocks WAL reclaim until this node has dumped everything again itself.
-    ///
-    /// A manifest already present locally is left alone. A local manifest is at least as
-    /// current as a published one, and rewriting it would churn the very file that authorizes
-    /// WAL reclaim.
-    pub async fn restore_bucket_dump_manifests(
-        &self,
-        shard_id: ShardId,
-        engine: &TemporalEngine,
-    ) -> Result<usize, SharedStoreReplicationError> {
-        let existing: std::collections::BTreeSet<String> = engine
-            .list_bucket_dump_manifests(shard_id)
-            .into_iter()
-            .map(|manifest| manifest.manifest_id)
-            .collect();
-        let mut restored = 0usize;
-        for key in self
-            .object_store
-            .list(&self.bucket_dump_prefix(shard_id))
-            .await?
-        {
-            if !is_bucket_dump_manifest_key(&key) {
-                continue;
-            }
-            // Either shape. The JSON arm is permanent: every manifest published before the
-            // binary shape existed is still in the store.
-            let manifest: crate::BucketDumpManifest =
-                crate::engine::bucket_dump_codec::decode_bucket_dump_manifest(
-                    &self.object_store.get(&key).await?,
-                )?;
-            // A manifest filed under another shard's prefix, or one this node already has,
-            // is not ours to write.
-            if manifest.shard_id != shard_id || existing.contains(&manifest.manifest_id) {
-                continue;
-            }
-            engine.store_bucket_dump_manifest(&manifest)?;
-            restored += 1;
-        }
-        Ok(restored)
-    }
-
     pub async fn restore_checkpoint(
         &self,
         manifest: &SharedStoreCheckpointManifest,
@@ -3542,17 +3462,6 @@ where
 
     fn checkpoints_prefix(&self, shard_id: ShardId) -> String {
         format!("{}checkpoints/", self.shard_prefix(shard_id))
-    }
-
-    fn bucket_dump_prefix(&self, shard_id: ShardId) -> String {
-        format!("{}slot_dumps/", self.shard_prefix(shard_id))
-    }
-
-    fn bucket_dump_manifest_key(&self, shard_id: ShardId, manifest_id: &str) -> String {
-        format!(
-            "{}{manifest_id}{SHARED_STORE_BINARY_OBJECT_SUFFIX}",
-            self.bucket_dump_prefix(shard_id)
-        )
     }
 
     fn checkpoint_prefix(&self, shard_id: ShardId, checkpoint_id: &str) -> String {
@@ -4884,17 +4793,6 @@ pub(crate) const SHARED_STORE_BINARY_OBJECT_SUFFIX: &str = ".protobuf.blob";
 /// in one place.
 fn is_checkpoint_manifest_key(key: &str) -> bool {
     key.ends_with(&format!("/manifest{SHARED_STORE_BINARY_OBJECT_SUFFIX}"))
-}
-
-/// The same rule for a bucket-dump manifest, and the consequence here is worse.
-///
-/// `restore_bucket_dump_manifests` returns a COUNT, and a skipped manifest makes that count smaller
-/// without making it an error. A dump manifest is the durable reclaim watermark: a successor that
-/// does not inherit one treats every live generation as never dumped, which is exactly the state
-/// publishing these was added to prevent. So the failure mode is not "a file was missed" -- it is a
-/// node silently losing the lineage for data that is still perfectly present.
-fn is_bucket_dump_manifest_key(key: &str) -> bool {
-    key.ends_with(SHARED_STORE_BINARY_OBJECT_SUFFIX)
 }
 
 /// THE FIRST BYTE OF A SHARED-STORE OBJECT: its format marker.
@@ -11470,156 +11368,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bucket_dump_manifests_travel_with_the_data_to_a_new_owner() {
-        // In shared mode the data outlives the node, but the manifest describing it was only
-        // ever written to that node's local index dir. Losing the node lost the lineage for
-        // data that was still perfectly present -- the next owner could not tell what had
-        // already been dumped, so it had to treat every live generation as undumped.
-        let dir = tempfile::tempdir().unwrap();
-        let (_store, replicator) = test_shared_store(dir.path());
-
-        let primary = test_engine(dir.path(), "primary");
-        primary.load_shard(1);
-        primary.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: "k".to_string(),
-                value: b"v".to_vec(),
-            },
-        });
-        let dumped = primary.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-
-        let published = replicator
-            .publish_bucket_dump_manifests(1, &primary.list_bucket_dump_manifests(1))
-            .await
-            .unwrap();
-        assert_eq!(published, 1);
-
-        // A different node: its own index dir, and no local lineage whatsoever.
-        let successor = test_engine(dir.path(), "successor");
-        successor.load_shard(1);
-        assert!(successor.list_bucket_dump_manifests(1).is_empty());
-
-        let restored = replicator
-            .restore_bucket_dump_manifests(1, &successor)
-            .await
-            .unwrap();
-        assert_eq!(restored, 1);
-
-        let inherited = successor.list_bucket_dump_manifests(1);
-        assert_eq!(inherited.len(), 1);
-        assert_eq!(inherited[0].manifest_id, dumped.manifest_id);
-        assert_eq!(
-            inherited[0].wal_sequence, dumped.wal_sequence,
-            "the reclaim watermark has to survive the move, not merely the file"
-        );
-    }
-
-    /// THE PUBLISHED MANIFEST IS PROTOBUF, A SUCCESSOR RESTORES IT, AND A PLANTED JSON ONE IS REFUSED.
-    ///
-    /// The manifest is published by the REAL writer from a real engine, and the successor's local
-    /// listing re-verifies it, so a restore that accepted a body but mis-derived its digest would
-    /// land a manifest the listing then drops -- and the count of the successor's LISTING, not the
-    /// restore's return value, is the assertion that sees that. The JSON document the publisher used
-    /// to write is PLANTED, because the writer that produced it has been deleted, and is refused.
-    #[tokio::test]
-    async fn restore_reads_a_published_dump_manifest_and_refuses_a_planted_json_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, replicator) = test_shared_store(dir.path());
-
-        let primary = test_engine(dir.path(), "primary");
-        primary.load_shard(1);
-        primary.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: "k".to_string(),
-                value: b"v".to_vec(),
-            },
-        });
-        let written = primary.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-        replicator
-            .publish_bucket_dump_manifests(1, &primary.list_bucket_dump_manifests(1))
-            .await
-            .unwrap();
-        let written_key = replicator.bucket_dump_manifest_key(1, &written.manifest_id);
-        let published = store.get(&written_key).await.unwrap();
-        assert_eq!(
-            &published[..],
-            crate::engine::bucket_dump_codec::encode_bucket_dump_manifest(&written).as_slice(),
-            "the shared-store publisher did not write the manifest encoding"
-        );
-        assert!(
-            serde_json::from_slice::<serde_json::Value>(&published).is_err(),
-            "the published manifest parses as JSON"
-        );
-
-        let successor = test_engine(dir.path(), "successor");
-        successor.load_shard(1);
-        assert!(successor.list_bucket_dump_manifests(1).is_empty());
-        let restored = replicator
-            .restore_bucket_dump_manifests(1, &successor)
-            .await
-            .unwrap();
-        assert_eq!(restored, 1, "restore skipped or refused the published manifest");
-        let inherited = successor.list_bucket_dump_manifests(1);
-        assert_eq!(
-            inherited.len(),
-            1,
-            "a restored manifest failed the successor's own checksum verification: {inherited:?}"
-        );
-        assert_eq!(&inherited[0], &written, "the restore changed the manifest");
-
-        // The JSON document the publisher used to write, planted under its own key: refused.
-        let mut json = written.clone();
-        json.manifest_id = format!("{}-json", written.manifest_id);
-        let json_key = replicator.bucket_dump_manifest_key(1, &json.manifest_id);
-        let planted = serde_json::to_vec_pretty(&json).unwrap();
-        assert_eq!(planted[0], b'{', "the planted manifest is not JSON");
-        store.put(&json_key, Bytes::from(planted)).await.unwrap();
-        let second = test_engine(dir.path(), "successor-two");
-        second.load_shard(1);
-        assert!(
-            replicator
-                .restore_bucket_dump_manifests(1, &second)
-                .await
-                .is_err(),
-            "restore read a JSON manifest: the JSON arm is back"
-        );
-    }
-
-    #[tokio::test]
-    async fn restoring_bucket_dump_manifests_leaves_a_local_one_alone() {
-        // A local manifest is at least as current as a published one, and it is the file that
-        // authorizes WAL reclaim. Rewriting it on every restore would churn exactly the wrong
-        // thing, so a manifest this node already has is skipped rather than overwritten.
-        let dir = tempfile::tempdir().unwrap();
-        let (_store, replicator) = test_shared_store(dir.path());
-
-        let primary = test_engine(dir.path(), "primary");
-        primary.load_shard(1);
-        primary.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: "k".to_string(),
-                value: b"v".to_vec(),
-            },
-        });
-        primary.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-        replicator
-            .publish_bucket_dump_manifests(1, &primary.list_bucket_dump_manifests(1))
-            .await
-            .unwrap();
-
-        // Restoring onto the very node that produced them writes nothing.
-        let restored = replicator
-            .restore_bucket_dump_manifests(1, &primary)
-            .await
-            .unwrap();
-        assert_eq!(restored, 0);
-        assert_eq!(primary.list_bucket_dump_manifests(1).len(), 1);
-    }
-
-    #[tokio::test]
     async fn shared_store_checkpoint_rejects_corrupt_block_slab() {
         let dir = tempfile::tempdir().unwrap();
         let primary = test_engine(dir.path(), "primary");
@@ -15022,14 +14770,6 @@ mod tests {
         assert_eq!(
             replicator.checkpoint_manifest_key(1, "ckpt-a"),
             "cluster-a/shards/1/shared/checkpoints/ckpt-a/manifest.protobuf.blob"
-        );
-        assert_eq!(
-            replicator.bucket_dump_prefix(1),
-            "cluster-a/shards/1/shared/slot_dumps/"
-        );
-        assert_eq!(
-            replicator.bucket_dump_manifest_key(1, "dump-a"),
-            "cluster-a/shards/1/shared/slot_dumps/dump-a.protobuf.blob"
         );
     }
 

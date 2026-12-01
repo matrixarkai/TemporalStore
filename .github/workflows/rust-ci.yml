@@ -2440,7 +2440,6 @@ jobs:
             ingestion::tests::the_state_writer_is_binary_and_a_planted_json_file_is_refused_on_restart \
             engine::tests::routing_range_stamp_binary::the_local_stamp_is_written_binary_and_a_planted_json_stamp_is_refused \
             engine::tests::routing_range_stamp_binary::no_json_encode_path_is_left_for_the_local_routing_range_stamp \
-            shared_store::tests::restore_reads_a_published_dump_manifest_and_refuses_a_planted_json_one \
             engine::tests::bucket_dump_binary_shape::the_manifest_codec_reads_protobuf_refuses_everything_else_and_the_digest_payload_is_the_encoding \
             engine::tests::bucket_dump_binary_shape::a_manifest_verifies_under_the_one_digest_and_a_changed_field_does_not \
             engine::tests::bucket_dump_binary_shape::a_manifest_is_listed_a_json_one_is_not_and_a_changed_field_is_not_trusted \

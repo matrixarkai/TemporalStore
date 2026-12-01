@@ -668,7 +668,6 @@ fn no_json_path_is_left_for_a_manifest_or_a_marker() {
     );
     let persistence = include_str!("../engine_persistence.rs");
     let io = include_str!("../bucket_dump_io.rs");
-    let shared = include_str!("../../shared_store.rs");
     let codec = include_str!("../bucket_dump_codec.rs");
 
     let writers = [
@@ -690,18 +689,9 @@ fn no_json_path_is_left_for_a_manifest_or_a_marker() {
             ),
             "encode_bucket_dump_install_marker(",
         ),
-        (
-            "publish_bucket_dump_manifests",
-            body(
-                shared,
-                "pub async fn publish_bucket_dump_manifests(",
-                "pub async fn restore_bucket_dump_manifests(",
-            ),
-            "encode_bucket_dump_manifest(",
-        ),
     ];
-    // DENOMINATOR: three writers, each located and each calling the encoder.
-    assert_eq!(writers.len(), 3);
+    // DENOMINATOR: two writers, each located and each calling the encoder.
+    assert_eq!(writers.len(), 2);
     for (name, code, encoder) in &writers {
         assert!(
             code.len() > 100,
@@ -718,8 +708,7 @@ fn no_json_path_is_left_for_a_manifest_or_a_marker() {
     }
 
     // The readers and the digest: none may name serde_json either. The listing and the single
-    // reader are in `bucket_dump_io`, the decoders and the digest in the codec, and the restore in
-    // the shared store.
+    // reader are in `bucket_dump_io`, and the decoders and the digest in the codec.
     let readers = [
         ("the codec", body(codec, "use super::*;", "#[cfg(test)]\npub(crate) fn bucket_dump_protobuf_digest_payload(")),
         (
@@ -729,10 +718,6 @@ fn no_json_path_is_left_for_a_manifest_or_a_marker() {
         (
             "the checksum",
             body(io, "fn finish_bucket_dump_manifest_checksum(", "pub(super) fn bucket_dump_fault_scenario("),
-        ),
-        (
-            "restore_bucket_dump_manifests",
-            body(shared, "pub async fn restore_bucket_dump_manifests(", "pub async fn restore_checkpoint("),
         ),
     ];
     for (name, code) in &readers {
