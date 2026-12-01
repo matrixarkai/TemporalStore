@@ -649,11 +649,14 @@ mod tests {
                 .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
         );
         tokio::task::spawn_blocking(move || {
+            // Port zero cannot be a listening peer. The SDK must reach the
+            // second address and reuse it for the next topology request.
+            let targets = format!("127.0.0.1:0,{target}");
             let client = TemporalStoreClient::with_options(ClientOptions {
                 connect_timeout_ms: 3_000,
                 io_timeout_ms: 3_000,
                 meta_sync_deadline_ms: 3_000,
-                ..ClientOptions::direct(target)
+                ..ClientOptions::direct(targets)
             });
             let table = client.open_table_from_meta("kvcache", "model").unwrap();
             assert_eq!(table.options().table_id, 13);
@@ -670,7 +673,8 @@ mod tests {
                 ),
                 (42, 43)
             );
-            assert!(client.inner.meta_grpc_channel.lock().unwrap().is_some());
+            let cached = client.inner.meta_grpc_channel.lock().unwrap();
+            assert_eq!(cached.as_ref().map(|(peer, _)| peer.as_str()), Some(target.as_str()));
         })
         .await
         .unwrap();
