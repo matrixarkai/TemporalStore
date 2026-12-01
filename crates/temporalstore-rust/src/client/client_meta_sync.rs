@@ -36,8 +36,23 @@ impl TemporalStoreClient {
         namespace: impl Into<String>,
         table_name: impl Into<String>,
     ) -> Result<TableOptions, ClientError> {
-        let namespace = namespace.into();
-        let table_name = table_name.into();
+        self.sync_table_topology_inner(namespace.into(), table_name.into(), false)
+    }
+
+    pub(super) fn sync_table_topology_after_backend_error(
+        &self,
+        namespace: String,
+        table_name: String,
+    ) -> Result<TableOptions, ClientError> {
+        self.sync_table_topology_inner(namespace, table_name, true)
+    }
+
+    fn sync_table_topology_inner(
+        &self,
+        namespace: String,
+        table_name: String,
+        refresh_after_error: bool,
+    ) -> Result<TableOptions, ClientError> {
         self.ensure_meta_sync_table_state(&namespace, &table_name);
         self.inner
             .stats
@@ -48,9 +63,18 @@ impl TemporalStoreClient {
             client_location: self.inner.options.local_location.clone(),
             namespace: namespace.clone(),
             table_name: table_name.clone(),
-            old_topology_version: self.last_synced_topology_version(&namespace, &table_name),
+            old_topology_version: if refresh_after_error {
+                0
+            } else {
+                self.last_synced_topology_version(&namespace, &table_name)
+            },
         };
         let response = match self.inner.options.meta_grpc_target.as_deref() {
+            Some(target) if refresh_after_error => {
+                let timeout_ms = self.inner.options.meta_sync_http_options().io_timeout_ms;
+                self.metadata_write_target(target, timeout_ms)
+                    .and_then(|leader| self.get_table_topology_at(leader, request))
+            }
             Some(target) => self.get_table_topology_grpc(target, request),
             None => {
                 let meta_addr = self.inner.options.meta_addr.as_ref()

@@ -166,6 +166,21 @@ impl TemporalStoreClient {
 }
 
 impl TemporalStoreTable {
+    pub(crate) async fn refresh_protobuf_topology_after_backend_error(
+        &self,
+    ) -> Result<(), ClientError> {
+        let table = self.clone();
+        tokio::task::spawn_blocking(move || {
+            table.client.sync_table_topology_after_backend_error(
+                table.namespace,
+                table.table_name,
+            )
+        })
+        .await
+        .map_err(|error| ClientError::Status(error.to_string()))?
+        .map(|_| ())
+    }
+
     fn invalidate_grpc_route(&self, route: &GrpcPrimaryRoute) {
         let mut routes = self
             .client

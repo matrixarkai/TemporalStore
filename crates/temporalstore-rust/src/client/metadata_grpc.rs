@@ -101,7 +101,7 @@ fn decode_topology(
 }
 
 impl TemporalStoreClient {
-    fn metadata_write_target<'a>(
+    pub(super) fn metadata_write_target<'a>(
         &self,
         targets: &'a str,
         timeout_ms: u64,
@@ -241,7 +241,7 @@ impl TemporalStoreClient {
         )
     }
 
-    fn get_table_topology_at(
+    pub(super) fn get_table_topology_at(
         &self,
         target: &str,
         req: GetTableTopologyRequest,
