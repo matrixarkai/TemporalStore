@@ -166,8 +166,6 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// How often the tick re-reads slab collection's directory-listing inputs.
-pub(crate) const SLAB_LISTING_INPUTS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often the tick republishes the per-slab live tally the slab gate reads.
 pub(crate) const SLAB_TALLY_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
@@ -1573,22 +1571,14 @@ fn record_pressure_phases(
         // the read leaves out is at most one batch, and the dump this gate opens takes the flushed
         // read it needs.
         let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id);
-        // AN IDLE CALL DOES NO IO. The last image's size comes from the newest dump manifest, a
-        // directory listing; below the floor the answer is "no dump" whatever that size is
-        // (`index_log_forces_dump` compares against max(floor, image)), so the listing is taken
-        // only once the log has reached the floor. The length above is the ledger's, no IO.
-        let index_log_dump_at = if index_log_floor != 0 && index_log_bytes >= index_log_floor {
-            index_log_floor.max(self.inner.engine.latest_bucket_dump_image_bytes(shard_id))
-        } else {
-            index_log_floor
-        };
-        let index_log_over_floor = index_log_floor != 0
-            && index_log_forces_dump(index_log_bytes, index_log_floor, index_log_dump_at);
+        // THE TRIGGER IS THE CONFIGURED FLOOR ALONE, a fixed threshold, no IO: the length above is
+        // the ledger's.
+        let index_log_over_floor = index_log_floor != 0 && index_log_forces_dump(index_log_bytes, index_log_floor);
         #[cfg(test)]
         let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
         self.inner.stats.lock().expect("runtime stats lock poisoned")
             .storage_manager_index_log_bytes_over_floor =
-            if index_log_over_floor { index_log_bytes.saturating_sub(index_log_dump_at) } else { 0 };
+            if index_log_over_floor { index_log_bytes.saturating_sub(index_log_floor) } else { 0 };
         let dump_pressure = gate_pressure || unclaimed_dirty || index_log_over_floor;
         self.inner
             .stats
@@ -3896,8 +3886,9 @@ fn undumped_gate_reads_the_plan() -> bool {
     false
 }
 
-fn index_log_forces_dump(index_log_bytes: u64, floor: u64, last_image_bytes: u64) -> bool {
-    index_log_bytes >= floor.max(last_image_bytes)
+/// The index log forces a dump once it reaches the configured floor: a fixed threshold.
+fn index_log_forces_dump(index_log_bytes: u64, floor: u64) -> bool {
+    index_log_bytes >= floor
 }
 
 /// Charge one phase of the reclaim_index stage to the round timing table as
@@ -3925,31 +3916,16 @@ mod index_log_forces_dump_guards {
 
     const FLOOR: u64 = 1 << 20;
 
-    /// A log between the floor and a larger image must not force a dump; one at the image must.
+    /// The floor decides: a log below it never forces a dump, one at or past it always does.
     ///
-    /// Planted fault: comparing against the floor alone (`index_log_bytes >= floor`) makes the
-    /// first assertion fail, because the log is past the floor and the image is not yet matched.
-    #[test]
-    fn a_log_shorter_than_the_last_image_does_not_force_a_dump() {
-        let image = 8 * FLOOR;
-        assert!(
-            !index_log_forces_dump(2 * FLOOR, FLOOR, image),
-            "a log past the floor but shorter than the image forced a dump"
-        );
-        assert!(!index_log_forces_dump(image - 1, FLOOR, image));
-        assert!(index_log_forces_dump(image, FLOOR, image));
-    }
-
-    /// With no image (or a small one) the floor decides, so a log below it never forces a dump.
-    ///
-    /// Planted fault: comparing against the image alone makes a zero image force a dump on an
-    /// empty log, and this fails on the first assertion.
+    /// Planted fault: a strict `>` makes the third assertion fail; dropping the comparison makes
+    /// the first fail.
     #[test]
     fn the_floor_bounds_the_decision_from_below() {
-        assert!(!index_log_forces_dump(0, FLOOR, 0));
-        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR, 0));
-        assert!(index_log_forces_dump(FLOOR, FLOOR, 0));
-        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR, FLOOR / 2));
+        assert!(!index_log_forces_dump(0, FLOOR));
+        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR));
+        assert!(index_log_forces_dump(FLOOR, FLOOR));
+        assert!(index_log_forces_dump(8 * FLOOR, FLOOR));
     }
 }
 
@@ -5255,22 +5231,11 @@ impl WalDumpStage<'_> {
         };
         #[cfg(test)]
         let unclaimed_dirty = unclaimed_dirty && std::env::var_os("TS_PLANT_NO_UNCLAIMED_TRIGGER").is_none();
-        // The index log over its forced-dump floor, max(1 MiB, the newest image). Its length is the
-        // ledger's (no IO); the image size is a listing, read only past the 1 MiB floor and reused
-        // for a second.
+        // The index log over its forced-dump floor, a fixed threshold. Its length is the ledger's
+        // (no IO).
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
         let index_log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
-        let index_log_over_floor = floor != 0 && index_log_bytes >= floor && {
-            let image = match cursor.image_bytes {
-                Some((at, bytes)) if at.elapsed() < SLAB_LISTING_INPUTS_INTERVAL => bytes,
-                _ => {
-                    let bytes = engine.latest_bucket_dump_image_bytes(shard);
-                    cursor.image_bytes = Some((std::time::Instant::now(), bytes));
-                    bytes
-                }
-            };
-            index_log_forces_dump(index_log_bytes, floor, floor.max(image))
-        };
+        let index_log_over_floor = floor != 0 && index_log_forces_dump(index_log_bytes, floor);
         #[cfg(test)]
         let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
         if !(gate_pressure || unclaimed_dirty || index_log_over_floor) {
@@ -5278,10 +5243,6 @@ impl WalDumpStage<'_> {
         }
         let (round, report) =
             runtime.wal_stage_dump(shard, options, gate_pressure, index_log_over_floor, false);
-        if round.dumped {
-            // A dump changes the image the index log's floor is measured against.
-            cursor.image_bytes = None;
-        }
         let buckets = report.dump_manifest.as_ref().map_or(0, |manifest| manifest.bucket_ids.len() as u64);
         budget.spend(buckets);
         (

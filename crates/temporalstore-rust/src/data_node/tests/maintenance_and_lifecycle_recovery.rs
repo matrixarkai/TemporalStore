@@ -4496,12 +4496,12 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     assert!(before > 0, "the fixture must write index-log records, got {before}");
     {
         let engine = runtime.engine();
-        let dump_at = floor.max(engine.latest_bucket_dump_image_bytes(1));
+        let dump_at = floor;
         let log_bytes = engine.index_log_store().log_len_bytes(1);
         assert!(
             log_bytes > dump_at,
             "PRECONDITION: the index log ({log_bytes} bytes, {written} records) must be above \
-             max(1 MiB floor, last image) = {dump_at} before the rounds, or the stage has nothing to do"
+             the 1 MiB floor = {dump_at} before the rounds, or the stage has nothing to do"
         );
     }
     // What each round did, kept for the failure message: which stages ran and what they dumped.
@@ -4570,7 +4570,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
              {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\
              {}\n\
              wal_plan: safe_to_reclaim={} retain_from_index_log_sequence={} blockers={:?}\n\
-             index log: last_sequence={} image_bytes={}\n\
+             index log: last_sequence={}\n\
              gate: {gate:?}\n\
              triggers: removable_bytes {} vs threshold {} -> {}; usage {usage_bp}bp vs {}bp -> {}",
             rounds.join("\n"),
@@ -4578,7 +4578,6 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             wal_plan.retain_from_index_log_sequence,
             wal_plan.blocker_reasons,
             runtime_engine.index_log_store().last_sequence_unflushed(1),
-            runtime_engine.latest_bucket_dump_image_bytes(1),
             gate.removable_bytes,
             cycle.index_gc_index_log_bytes_threshold,
             gate.removable_bytes >= cycle.index_gc_index_log_bytes_threshold,
