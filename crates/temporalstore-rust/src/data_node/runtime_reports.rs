@@ -133,6 +133,32 @@ impl DataNodeRuntime {
     pub fn preflight_report(&self) -> DataNodePreflightReport {
         let stats = self.stats();
         let metaserver = self.metaserver_heartbeat_report();
+        let lifecycle_persistence = self.lifecycle_persistence_report();
+        let degraded_reasons = Self::degraded_reasons(&stats, &metaserver, &lifecycle_persistence);
+        let status = if degraded_reasons.is_empty() {
+            Status::ok()
+        } else {
+            Status::error("degraded", degraded_reasons.join(","))
+        };
+        DataNodePreflightReport {
+            status,
+            stats,
+            lifecycle: self.lifecycle_report(),
+            lifecycle_persistence,
+            topology_validation: self.topology_validation_report(&metaserver),
+            metaserver,
+            queued_workers: self.queued_shard_worker_infos(),
+            dirty_shards: self.dirty_shards(),
+            dirty_objects: self.dirty_objects(),
+            degraded_reasons,
+        }
+    }
+
+    fn degraded_reasons(
+        stats: &DataNodeRuntimeStats,
+        metaserver: &DataNodeMetaHeartbeatReport,
+        lifecycle_persistence: &DataNodeLifecyclePersistenceReport,
+    ) -> Vec<String> {
         let mut degraded_reasons = Vec::new();
         if stats.queue_depth >= stats.max_queue_depth && stats.max_queue_depth > 0 {
             degraded_reasons.push("foreground_queue_full".to_string());
@@ -154,7 +180,6 @@ impl DataNodeRuntime {
         if metaserver.forbid_auto_register {
             degraded_reasons.push("metaserver_forbid_auto_register".to_string());
         }
-        let lifecycle_persistence = self.lifecycle_persistence_report();
         if lifecycle_persistence
             .last_restore_status
             .as_ref()
@@ -171,23 +196,7 @@ impl DataNodeRuntime {
         {
             degraded_reasons.push("lifecycle_snapshot_persist_failed".to_string());
         }
-        let status = if degraded_reasons.is_empty() {
-            Status::ok()
-        } else {
-            Status::error("degraded", degraded_reasons.join(","))
-        };
-        DataNodePreflightReport {
-            status,
-            stats,
-            lifecycle: self.lifecycle_report(),
-            lifecycle_persistence,
-            topology_validation: self.topology_validation_report(&metaserver),
-            metaserver,
-            queued_workers: self.queued_shard_worker_infos(),
-            dirty_shards: self.dirty_shards(),
-            dirty_objects: self.dirty_objects(),
-            degraded_reasons,
-        }
+        degraded_reasons
     }
 
     pub fn lifecycle_report(&self) -> DataNodeLifecycleReport {
@@ -467,27 +476,28 @@ impl DataNodeRuntime {
     }
 
     pub fn server_runtime_load(&self) -> ServerRuntimeLoad {
-        let preflight = self.preflight_report();
-        let metaserver = preflight.metaserver.clone();
+        let stats = self.stats();
+        let metaserver = self.metaserver_heartbeat_report();
+        let lifecycle_persistence = self.lifecycle_persistence_report();
         ServerRuntimeLoad {
-            queue_depth: preflight.stats.queue_depth,
-            background_queue_depth: preflight.stats.background_queue_depth,
-            queued_shard_count: preflight.stats.queued_shard_count,
-            running_shard_count: preflight.stats.running_shard_count,
-            dirty_object_count: preflight.stats.dirty_object_count,
-            dirty_shard_count: preflight.stats.dirty_shard_count,
-            rejected_total: preflight.stats.rejected_total,
-            rejected_background_total: preflight.stats.rejected_background_total,
-            timed_out_total: preflight.stats.timed_out_total,
-            canceled_total: preflight.stats.canceled_total,
-            dump_runs: preflight.stats.dump_runs,
-            compaction_runs: preflight.stats.compaction_runs,
-            gc_runs: preflight.stats.gc_runs,
-            storage_lifecycle_runs: preflight.stats.storage_lifecycle_runs,
+            queue_depth: stats.queue_depth,
+            background_queue_depth: stats.background_queue_depth,
+            queued_shard_count: stats.queued_shard_count,
+            running_shard_count: stats.running_shard_count,
+            dirty_object_count: stats.dirty_object_count,
+            dirty_shard_count: stats.dirty_shard_count,
+            rejected_total: stats.rejected_total,
+            rejected_background_total: stats.rejected_background_total,
+            timed_out_total: stats.timed_out_total,
+            canceled_total: stats.canceled_total,
+            dump_runs: stats.dump_runs,
+            compaction_runs: stats.compaction_runs,
+            gc_runs: stats.gc_runs,
+            storage_lifecycle_runs: stats.storage_lifecycle_runs,
             last_meta_topology_version: metaserver.last_topology_version,
             meta_heartbeat_consecutive_failures: metaserver.consecutive_failures,
             meta_forbid_auto_register: metaserver.forbid_auto_register,
-            degraded_reasons: preflight.degraded_reasons,
+            degraded_reasons: Self::degraded_reasons(&stats, &metaserver, &lifecycle_persistence),
         }
     }
 
