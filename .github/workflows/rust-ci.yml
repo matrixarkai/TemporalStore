@@ -3817,6 +3817,8 @@ jobs:
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_files_no_block \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_compaction_round_does_not_lose_a_dirty_objects_dump \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_write_that_names_no_key_does_not_lose_a_dirty_objects_dump \
+            engine::tests::a_control_state_series_is_written_at_the_dump::a_control_state_write_writes_no_block_and_every_series_reopens \
+            engine::tests::a_control_state_series_is_written_at_the_dump::a_repeated_uuid_counts_once_across_a_crash \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_increment_writes_its_series_only_now_and_then \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_series_recovers_whether_or_not_its_block_was_written \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_series_trimmed_at_its_bound_recovers_as_it_did_before \

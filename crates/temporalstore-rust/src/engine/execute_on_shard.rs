@@ -209,6 +209,13 @@ fn stage_meta_outcome(
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Planted: the first write of a control-state `uuid` stages no `control_uuid` outcome, so its
+    /// dedup entry lives only in memory and the next dump's image.
+    pub(crate) static SKIP_CONTROL_UUID_OUTCOME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// A counter write's RESULT at one bucket, and the series block when it is due.
 ///
 /// The result, not the delta: an outcome installed twice is the same value, which is what lets a
@@ -246,8 +253,6 @@ fn record_counter_result(
         start_routing_bucket,
         end_routing_bucket,
         async_storage,
-        bucket_ms,
-        resulting,
     )
 }
 
@@ -5394,14 +5399,30 @@ pub(crate) fn execute_on_shard(
                 gc_control_state_uuid(shard, now);
                 let dup = matches!(shard.control_state_uuid().get(&dedup_key[..]), Some(expiry) if *expiry > now);
                 if !dup {
+                    let expires_at = now.saturating_add(CONTROL_STATE_UUID_DEDUP_MS);
                     shard
                         .control_state_uuid_mut()
                         // `Arc<str>`, because the ledger is `ModelKey`-keyed now and joins the
                         // key adoption. One allocation here, at the only site that inserts.
-                        .insert(
-                            std::sync::Arc::from(dedup_key.as_str()),
-                            now.saturating_add(CONTROL_STATE_UUID_DEDUP_MS),
+                        .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
+                    // THE DEDUP ENTRY IS DURABLE IN THE LOG, not only in the next dump's image: a
+                    // crash before that dump would otherwise forget it, and a retry of this `uuid`
+                    // after the restart would count twice. Replay installs it as written.
+                    #[cfg(test)]
+                    let staged = !SKIP_CONTROL_UUID_OUTCOME.with(std::cell::Cell::get);
+                    #[cfg(not(test))]
+                    let staged = true;
+                    if staged {
+                        stage_element_name_outcome(
+                            shard_id,
+                            "control_uuid",
+                            &key,
+                            Some(uuid.clone()),
+                            block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                            None,
+                            Some(expires_at.to_le_bytes().to_vec()),
                         );
+                    }
                 }
                 dup
             } else {
@@ -5457,8 +5478,11 @@ pub(crate) fn execute_on_shard(
                         resulting,
                     );
                 }
+                // A repeated `uuid` changes no point, so it has nothing to state: its record carries
+                // no series block, and the first write's `control_uuid` outcome is what keeps it a
+                // repeat across a replay.
                 None => {
-                    persist_control_state_block(
+                    persist_control_state_block_after_increment(
                         cache,
                         block_store,
                         shard_id,

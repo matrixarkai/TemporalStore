@@ -2803,6 +2803,21 @@ impl TemporalEngine {
                     super::trim_control_state_series(shard, &item.object_key, counter_bound);
                     true
                 }
+                // A control-state `uuid`'s dedup entry, with the instant it lapses. Installing it twice
+                // is the same entry, and one already lapsed is dropped by the ledger's own sweep.
+                "control_uuid" => {
+                    let (Some(bytes), Some(uuid)) = (item.value.as_ref(), item.element_name.as_ref()) else {
+                        return false;
+                    };
+                    let Ok(expires_at) = bytes.as_slice().try_into().map(u64::from_le_bytes) else {
+                        return false;
+                    };
+                    let dedup_key = format!("{}\u{1}{uuid}", item.object_key);
+                    shard
+                        .control_state_uuid_mut()
+                        .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
+                    true
+                }
                 // A distinct member. Installed through the write path's own producer so the exact-set
                 // and sketch representations are chosen the same way they were originally.
                 "control_change" => {
