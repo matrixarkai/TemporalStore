@@ -138,6 +138,21 @@ impl StorageFile {
             Handle::Root | Handle::Object(_) => Ok(()),
         }
     }
+
+    /// A second handle on the same piece, at the same position.
+    pub(super) fn try_clone(&self) -> io::Result<StorageFile> {
+        Ok(StorageFile(match &self.0 {
+            Handle::Local(file) => Handle::Local(file.try_clone()?),
+            Handle::Root => Handle::Root,
+            Handle::Object(handle) => Handle::Object(ObjectHandle {
+                pieces: Arc::clone(&handle.pieces),
+                object: handle.object,
+                pos: handle.pos,
+                ahead: Vec::new(),
+                ahead_at: 0,
+            }),
+        }))
+    }
 }
 
 impl Read for StorageFile {
