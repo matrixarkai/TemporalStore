@@ -41,6 +41,8 @@ mod series_state_identity_tests;
 mod lifecycle;
 #[cfg(test)]
 pub(crate) use lifecycle::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT;
+#[cfg(test)]
+pub(crate) use lifecycle::MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT;
 mod object_manager;
 mod packed_blocks;
 mod product_model;
