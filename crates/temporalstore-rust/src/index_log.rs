@@ -2741,6 +2741,11 @@ struct IndexStreamHandle {
     /// record from anything but this cache would drop the fields the other writers own. Taken
     /// BEFORE the stream lock and never while holding it.
     meta: Arc<Mutex<Option<MetaItem>>>,
+    /// `(index-log sequence, dumped WAL sequence)` of the bucket dump records not yet known to be
+    /// under the base, oldest first: what the index-log collector must keep. Seeded by the load's
+    /// fold and extended by every append; pruned against the base's anchor when read. A leaf lock:
+    /// nothing else is taken while it is held.
+    bucket_dumps: Arc<Mutex<Vec<(u64, u64)>>>,
 }
 
 #[derive(Debug)]
@@ -3637,7 +3642,13 @@ impl LocalIndexLogStore {
                 queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
                 stuck: Vec::new(),
             }));
-            IndexStreamHandle { writer, counters, flush, meta: Arc::new(Mutex::new(None)) }
+            IndexStreamHandle {
+                writer,
+                counters,
+                flush,
+                meta: Arc::new(Mutex::new(None)),
+                bucket_dumps: Arc::new(Mutex::new(Vec::new())),
+            }
         });
         Arc::clone(&handle.writer)
     }
@@ -3646,6 +3657,34 @@ impl LocalIndexLogStore {
         let _ = self.stream(shard_id);
         Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
             .get(&shard_id).expect("stream registered above").meta)
+    }
+
+    fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u64, u64)>>> {
+        let _ = self.stream(shard_id);
+        Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
+            .get(&shard_id).expect("stream registered above").bucket_dumps)
+    }
+
+    /// Replace what the store knows of the shard's bucket dump records above its base: the load's
+    /// fold calls this with every record it folded.
+    pub fn note_bucket_dumps_above_base(&self, shard_id: ShardId, records: Vec<(u64, u64)>) {
+        *self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned") = records;
+    }
+
+    /// Whether any bucket dump record is noted for the shard, so a caller can skip reading the
+    /// base's anchor when there is nothing to compare it with.
+    pub fn has_bucket_dumps_noted(&self, shard_id: ShardId) -> bool {
+        !self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").is_empty()
+    }
+
+    /// The index-log sequence of the oldest bucket dump record above a base at `base_anchor`: the
+    /// load needs it and every record after it, so the collector must keep them. Records at or
+    /// below the anchor are in the base and are forgotten here.
+    pub fn first_bucket_dump_above(&self, shard_id: ShardId, base_anchor: u64) -> Option<u64> {
+        let slot = self.bucket_dump_slot(shard_id);
+        let mut noted = slot.lock().expect("bucket dump list poisoned");
+        noted.retain(|(_, dumped_wal_sequence)| *dumped_wal_sequence > base_anchor);
+        noted.iter().map(|(sequence, _)| *sequence).min()
     }
 
     /// The last meta record in the shard's log, whatever it carries.
@@ -3892,6 +3931,7 @@ impl LocalIndexLogStore {
         };
         let count = dumps.len();
         let mut sequences = Vec::with_capacity(count);
+        let mut noted = Vec::with_capacity(count);
         for (position, dump) in dumps.into_iter().enumerate() {
             let (mut active, active_len) = active_index_log(&inner.root, shard_id);
             let cached_span = active_span_at(&inner, shard_id, &active, active_len);
@@ -3902,6 +3942,7 @@ impl LocalIndexLogStore {
                 active = active_index_log(&inner.root, shard_id).0;
             }
             let next_sequence = last_sequence.saturating_add(1);
+            let record_dumped_wal_sequence = dump.dumped_wal_sequence;
             let record = BucketDumpRecord {
                 shard_id,
                 sequence: next_sequence,
@@ -3936,7 +3977,10 @@ impl LocalIndexLogStore {
             );
             last_sequence = next_sequence;
             sequences.push(next_sequence);
+            noted.push((next_sequence, record_dumped_wal_sequence));
         }
+        drop(inner);
+        self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").extend(noted);
         Ok(sequences)
     }
 

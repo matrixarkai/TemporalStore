@@ -2138,6 +2138,20 @@ impl TemporalEngine {
     /// With no frontier recorded -- a shard no completing dump has reached -- the base image's
     /// anchor as the file reads now. That is the bound the plan applied before a frontier existed,
     /// minus the dump manifests, which a load no longer installs.
+    /// The index-log sequence of the oldest bucket dump record the current base does not hold.
+    /// Reads the base's anchor only when a record is noted.
+    pub(super) fn first_bucket_dump_record_above_base(&self, shard_id: ShardId) -> Option<u64> {
+        #[cfg(test)]
+        if COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE.with(std::cell::Cell::get) {
+            return None;
+        }
+        if !self.index_log_store.has_bucket_dumps_noted(shard_id) {
+            return None;
+        }
+        let base_anchor = base_checkpoint_anchor::read(&self.index_path(shard_id));
+        self.index_log_store.first_bucket_dump_above(shard_id, base_anchor)
+    }
+
     pub(super) fn wal_truncation_bound(&self, shard_id: ShardId) -> u64 {
         #[cfg(test)]
         if TRUNCATE_BY_THE_CURRENT_BASE.with(std::cell::Cell::get) {
@@ -2620,6 +2634,13 @@ impl TemporalEngine {
             durable_index_log_frontier,
             |floor| durable_index_log_frontier.min(floor),
         );
+        // AND NEVER PAST A BUCKET DUMP RECORD ABOVE THE BASE. The load folds those records onto the
+        // base, so they are recovery state until a base at or above their dumped WAL sequence is
+        // written; collecting one would lose the keys it holds on the next reload.
+        let effective_index_log_frontier = match self.first_bucket_dump_record_above_base(shard_id) {
+            Some(first) => effective_index_log_frontier.min(first.saturating_sub(1)),
+            None => effective_index_log_frontier,
+        };
 
         // A clamp to zero reclaims nothing, which is the right answer for a cursor that has never
         // advanced -- the win here is exactly the span a reader has already consumed, and for a
@@ -5448,4 +5469,11 @@ fn index_floor_without_index_claim(
     } else {
         None
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Plant: the reclaim plan ignores the bucket dump records above the base.
+    pub(crate) static COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }

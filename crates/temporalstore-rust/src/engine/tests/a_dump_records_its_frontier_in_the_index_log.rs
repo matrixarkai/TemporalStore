@@ -375,3 +375,46 @@ fn a_bucket_record_above_an_older_base_is_folded_and_not_replayed() {
     }
     assert!(skipped >= 16, "the replay passed over {skipped} outcomes; every second-round write is in a folded record");
 }
+
+/// THE COLLECTOR KEEPS A BUCKET RECORD ABOVE THE BASE. With an older base under the second dump's
+/// records, the reclaim plan retains the index log from the oldest of those records; ignoring them
+/// (the plant, run here as the control) the same plan would collect past it.
+#[test]
+fn the_collector_keeps_a_bucket_record_above_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("kept-{item:02}"), &[b'a'; 48]);
+    }
+    dump_everything(&engine, true);
+    let base_path = engine.index_path(1);
+    let first_base = std::fs::read(&base_path).expect("the first dump wrote a base");
+    let first_anchor = crate::engine::base_checkpoint_anchor::read(&base_path);
+    for item in 0..16 {
+        set(&engine, &format!("kept-{item:02}"), &[b'b'; 48]);
+    }
+    dump_everything(&engine, true);
+    std::fs::write(&base_path, &first_base).unwrap();
+    let mut records = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    let oldest_above = records
+        .iter()
+        .filter(|record| record.dumped_wal_sequence > first_anchor)
+        .map(|record| record.sequence)
+        .min()
+        .expect("vacuous: no bucket record above the restored base");
+
+    let plan = |ignore: bool| {
+        crate::engine::storage_lifecycle_methods::COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE.with(|cell| cell.set(ignore));
+        let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
+        crate::engine::storage_lifecycle_methods::COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE.with(|cell| cell.set(false));
+        plan.retain_from_index_log_sequence
+    };
+    let control = plan(true);
+    assert!(
+        control > oldest_above,
+        "vacuous: without the records the plan retains from {control}, already at or below record {oldest_above}",
+    );
+    let kept = plan(false);
+    assert!(kept <= oldest_above, "the plan retains from {kept} and would collect bucket record {oldest_above}");
+}
