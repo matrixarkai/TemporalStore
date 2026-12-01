@@ -2033,6 +2033,16 @@ impl TemporalEngine {
         }
     }
 
+    /// What can move the front of this shard's log: the WAL sequence the last completed dump
+    /// recorded as durable, and the lowest sequence a live value is still registered against. Both
+    /// from memory (the shard's recorded frontier and the registration records), no listing.
+    pub(crate) fn log_front_inputs(&self, shard_id: ShardId) -> (Option<u64>, Option<u64>) {
+        let frontier = self.shards.with_state(shard_id, |shard| {
+            shard.and_then(|shard| shard.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence))
+        });
+        (frontier, self.write_ahead_log_store().lowest_registered_sequence(shard_id))
+    }
+
     pub(crate) fn storage_dump_wal_sequence(&self, shard_id: ShardId) -> Option<u64> {
         latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
             .map(|manifest| manifest.wal_sequence)

@@ -4454,7 +4454,7 @@ impl BlockGcStage<'_> {
                                 work_done: step.examined_slots as u64,
                                 status: Status::ok(),
                             },
-                            reclaim_step_report(shard, Status::ok(), started),
+                            reclaim_step_report(shard, Status::ok(), started, true),
                         );
                     }
                     Ok(_) => {
@@ -4470,7 +4470,7 @@ impl BlockGcStage<'_> {
                         cursor.relocate = crate::engine::RelocateCursor::default();
                         return (
                             StageStep { progress: StageProgress::Done, work_done: 0, status: status.clone() },
-                            reclaim_step_report(shard, status, started),
+                            reclaim_step_report(shard, status, started, true),
                         );
                     }
                 }
@@ -4505,10 +4505,52 @@ impl BlockGcStage<'_> {
             scan_page_slabs = gate.due || emptied;
             super::task_execution::record_gc_phase(&self.runtime.inner, "gate", gate_started);
         }
+        // AN IDLE CALL BUILDS NO ROUND. With the gate closed and no collection window open, the
+        // round would only purge the quarantine and truncate the front of the log. The purge has
+        // nothing to do while the quarantine waits on age, and the front of the log moves only when
+        // the recorded dump frontier or the lowest registered value moves; with no retention input
+        // configured, both are read from memory here. So the call answers from counters and
+        // returns, as a stage called on every tick must: no pressure snapshot, no plan, no listing.
+        let log_front = engine.log_front_inputs(shard);
+        if options.enable_block_gc && !scan_page_slabs && cursor.after_slab_id.is_none() {
+            let retention_inputs = !context.options.follower_replay_cursors.is_empty()
+                || !context.options.raft_snapshot_refs.is_empty()
+                || !context.options.block_gc_shared_store_cursors.is_empty()
+                || context.options.block_gc_checkpoint_floor_slab_id.is_some()
+                || context.options.block_gc_raft_install_floor_slab_id.is_some()
+                || engine.has_registered_replay_readers(shard);
+            // Planted: every idle call builds the round again
+            // (`an_idle_slab_collection_call_takes_no_pressure_snapshot` must fail).
+            #[cfg(test)]
+            let retention_inputs = retention_inputs || std::env::var_os("TS_PLANT_IDLE_RECLAIM_BUILDS_ROUND").is_some();
+            if !retention_inputs
+                && cursor.log_front_seen == Some(log_front)
+                && engine.quarantine_waits_for_age(crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS)
+            {
+                let mut progress = StageProgress::Idle;
+                if relocation_on && cursor.victim.is_none() {
+                    let pick = engine.block_store().pick_reclaim_victim(
+                        shard,
+                        context.options.compaction_space_utility_threshold_basis_points,
+                    );
+                    if let Some(victim) = pick.victim {
+                        cursor.victim = Some(victim);
+                        cursor.relocate = crate::engine::RelocateCursor::default();
+                        progress = StageProgress::More;
+                    }
+                }
+                return (
+                    StageStep { progress, work_done: 0, status: Status::ok() },
+                    reclaim_step_report(shard, Status::ok(), started, false),
+                );
+            }
+        }
         // The picker gate applies only to new slab collection. Eligible log
         // retirement and delayed destruction keep their own retention checks.
         let (report, cleanup_progress) = self.runtime
             .run_storage_manager_round(shard, options, false, scan_page_slabs);
+        // A failed round asks again on the next call, whatever the log front says.
+        cursor.log_front_seen = report.status.ok.then_some(log_front);
         let (mut progress, work_done, status) = match report.gc_report.as_ref() {
             None => {
                 cursor.after_slab_id = None;
@@ -4552,13 +4594,23 @@ pub(crate) const RECLAIM_STEP_MAX_SLOTS: usize = 500;
 /// And at most this many bytes moved per call, checked after each bucket.
 pub(crate) const RECLAIM_STEP_MAX_BYTES: u64 = 1024 * 1024;
 
-/// The loop report of a call that only stepped a slab's move.
-fn reclaim_step_report(shard_id: ShardId, status: Status, started: std::time::Instant) -> StorageManagerLoopReport {
+/// The loop report of a call that built no round: one that stepped a slab's move, or one that answered idle.
+fn reclaim_step_report(
+    shard_id: ShardId,
+    status: Status,
+    started: std::time::Instant,
+    worked: bool,
+) -> StorageManagerLoopReport {
+    let (executed_stages, skipped_stages) = if worked {
+        (vec!["reclaim_page".to_string()], Vec::new())
+    } else {
+        (Vec::new(), vec!["reclaim_page_idle".to_string()])
+    };
     StorageManagerLoopReport {
         shard_id,
         pressure: StorageManagerPressureSnapshot::default(),
-        executed_stages: vec!["reclaim_page".to_string()],
-        skipped_stages: Vec::new(),
+        executed_stages,
+        skipped_stages,
         pressure_decisions: Vec::new(),
         lifecycle_plan: StorageLifecyclePlan::default(),
         lifecycle_report: None,
@@ -5018,6 +5070,49 @@ mod page_gate_is_timed {
             assert_eq!(gate.rounds_executed, round);
             assert!(gate.max_us <= gate.total_us, "{gate:?}");
             assert!(timing.get("reclaim_page").is_none(), "a declined step must not claim a collection row");
+        }
+    }
+
+    /// AN IDLE SLAB-COLLECTION CALL TAKES NO PRESSURE SNAPSHOT. The stage is called on every tick,
+    /// so a call with nothing to do must answer from counters. The first call on a fresh cursor
+    /// builds one round (CONTROL: the snapshot row counts it); the calls after it, with the gate
+    /// closed, the quarantine waiting and the log front unmoved, build none. Planted fault
+    /// `TS_PLANT_IDLE_RECLAIM_BUILDS_ROUND`: every call builds the round, and the count grows.
+    #[test]
+    fn an_idle_slab_collection_call_takes_no_pressure_snapshot() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let snapshots = |runtime: &DataNodeRuntime| {
+            runtime
+                .stats()
+                .storage_manager_stage_timing
+                .get("pressure_snapshot")
+                .map_or(0, |row| row.rounds_executed)
+        };
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = BlockGcCursor::default();
+        let call = |cursor: &mut BlockGcCursor| {
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            BlockGcStage { runtime: &runtime }.run(1, cursor, &mut budget, &context)
+        };
+        let (_, first) = call(&mut cursor);
+        assert!(first.status.ok, "{first:?}");
+        let after_first = snapshots(&runtime);
+        assert!(after_first >= 1, "CONTROL: the first call built no round, so this proves nothing");
+        for round in 0..5 {
+            let (step, report) = call(&mut cursor);
+            assert!(report.status.ok, "{report:?}");
+            assert_eq!(step.progress, StageProgress::Idle, "idle call {round} was not idle");
+            assert_eq!(
+                snapshots(&runtime),
+                after_first,
+                "idle call {round} built a round: it took a pressure snapshot"
+            );
         }
     }
 }
