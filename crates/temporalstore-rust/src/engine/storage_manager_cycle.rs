@@ -103,6 +103,14 @@ impl StageSpan {
 /// price. At the measured ~18 microseconds per block read that is about 9 ms.
 pub(super) const RECOVERY_READABLE_PROBE_PER_ROUND: usize = 512;
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the explicit cycle moves every log-resident string into a block before its dump.
+    /// `an_explicit_cycle_planted_to_move_strings_moves_them` requires the move with it on.
+    pub(crate) static CYCLE_MOVES_STRINGS_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl TemporalEngine {
     pub fn run_storage_manager_cycle(
         &self,
@@ -485,23 +493,20 @@ impl TemporalEngine {
 
         // Materialize before the dump captures its index. Moving blocks afterwards changes the
         // live bucket generation and leaves the durable manifest unable to authorize reclaim.
-        let wal_resident_blocks_before = self.wal_resident_block_count(request.shard_id);
-        let wal_resident_blocks_materialised = if request.enable_wal_reclaim
+        // THE CYCLE MOVES NO STRING OUT OF THE LOG before its dump: a log-resident string stays in
+        // the log until the slab collection stage's log-piece victim relocates it. PLANT:
+        // `CYCLE_MOVES_STRINGS_FOR_PLANT` moves every one first, as the cycle once did.
+        #[cfg(test)]
+        let wal_resident_blocks_materialised = if CYCLE_MOVES_STRINGS_FOR_PLANT.with(std::cell::Cell::get)
+            && request.enable_wal_reclaim
             && !request.dry_run
-            && wal_resident_blocks_before > 0
         {
-            let per_round = if request.max_dump_buckets_per_round == 0 {
-                usize::MAX
-            } else {
-                request.max_dump_buckets_per_round
-            };
-            self.materialize_oldest_resident_blocks(
-                request.shard_id,
-                wal_resident_blocks_before.saturating_sub(per_round),
-            )
+            self.materialize_oldest_resident_blocks(request.shard_id, 0)
         } else {
             0
         };
+        #[cfg(not(test))]
+        let wal_resident_blocks_materialised = 0usize;
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_materialize_before_lifecycle");
         let mut lifecycle_report = if request.dry_run {

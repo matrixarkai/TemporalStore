@@ -5527,6 +5527,82 @@ mod wal_dump_stage_tests {
         assert!(dumps >= 2, "PLANT: the move inside the dump started only {dumps} dump(s) in 8 rounds");
     }
 
+    /// Strings written, then the explicit storage-manager cycle. Returns (strings the cycle reported
+    /// moving, log-resident strings before, log-resident strings after).
+    fn strings_through_the_explicit_cycle(plant: bool) -> (usize, usize, usize) {
+        let _value_once = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _runtime) = runtime_over(root.path());
+        for item in 0..32 {
+            write(&engine, item);
+        }
+        let before = engine.wal_resident_block_count(SHARD);
+        // NON-VACUITY: the strings are in the log for the cycle to move or leave.
+        assert!(before > 0, "CONTROL: no string was log-resident");
+        crate::engine::CYCLE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(plant));
+        let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+            shard_id: SHARD, enable_wal_reclaim: true, max_dump_buckets_per_round: 0, ..Default::default()
+        });
+        crate::engine::CYCLE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(false));
+        let moved = report.stages.iter()
+            .find(|stage| stage.stage == "reclaim_wal")
+            .map_or(0, |stage| stage.wal_resident_blocks_materialised);
+        (moved, before, engine.wal_resident_block_count(SHARD))
+    }
+
+    /// THE EXPLICIT CYCLE MOVES NO STRING: every string written stays log-resident through it.
+    #[test]
+    fn an_explicit_cycle_moves_no_string_out_of_the_log() {
+        let (moved, before, after) = strings_through_the_explicit_cycle(false);
+        assert_eq!(moved, 0, "the explicit cycle moved {moved} string(s)");
+        assert_eq!(after, before, "log-resident strings went from {before} to {after} through the cycle");
+    }
+
+    #[test]
+    fn an_explicit_cycle_planted_to_move_strings_moves_them() {
+        let (moved, before, after) = strings_through_the_explicit_cycle(true);
+        assert!(moved > 0 && after < before, "PLANT: moved {moved}, resident {before} -> {after}");
+    }
+
+    /// Strings written one by one. Returns (log-resident strings after the writes, keys that do not
+    /// read back after a reopen).
+    fn strings_through_the_write_path(plant: bool) -> (usize, usize) {
+        let _value_once = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let resident = {
+            let (engine, _runtime) = runtime_over(root.path());
+            crate::engine::WRITE_PATH_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(plant));
+            for item in 0..64 {
+                write(&engine, item);
+            }
+            crate::engine::WRITE_PATH_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(false));
+            engine.wal_resident_block_count(SHARD)
+        };
+        let (reopened, _runtime) = runtime_over(root.path());
+        let lost = (0..64usize).filter(|item| {
+            reopened.execute(crate::types::ExecuteRequest { shard_id: SHARD,
+                command: crate::types::Command::StringGet { key: format!("wal-dump-stage-{item:07}") },
+            }).response != crate::types::CommandResponse::Bytes { value: Some(vec![b'w'; 64]) }
+        }).count();
+        (resident, lost)
+    }
+
+    /// A WRITE MOVES NO STRING OUT OF THE LOG: all 64 stay log-resident, each holding only its
+    /// location, and every one reads back after a reopen.
+    #[test]
+    fn a_string_write_moves_no_string_out_of_the_log() {
+        let (resident, lost) = strings_through_the_write_path(false);
+        assert_eq!(resident, 64, "{resident} of 64 strings stayed log-resident");
+        assert_eq!(lost, 0, "{lost} key(s) did not read back after a reopen");
+    }
+
+    #[test]
+    fn a_string_write_planted_to_sweep_moves_strings_out() {
+        let (resident, lost) = strings_through_the_write_path(true);
+        assert!(resident < 64, "PLANT: the planted sweep left all {resident} strings in the log");
+        assert_eq!(lost, 0, "the planted run lost {lost} key(s)");
+    }
+
     /// PLANT: asking the round's snapshot before the gate is the shape the stage replaced, and the
     /// first test's assertion must see it.
     #[test]

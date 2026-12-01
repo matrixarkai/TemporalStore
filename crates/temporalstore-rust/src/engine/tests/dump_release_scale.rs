@@ -75,10 +75,9 @@
 //! `engine/`, `wal.rs`, `index_log.rs`, `storage_config.rs`, `data_node.rs` and `data_node/`:
 //! `backpressure` appears only on the ingestion-stream and writeback paths, `shed` only in a
 //! comment about follower divergence, and `throttle`, `slow_down`, `over_limit`, `too_many`,
-//! `admission_control` and any spelling of dump-lag appear nowhere in the dump path at all. The
-//! optional `TS_WAL_RESIDENT_BLOCKS` policy makes the WRITER relocate old log-backed blocks.
-//! It is unset by default: locations are index metadata, not cache-resident payloads. Explicit
-//! relocation still runs on the write path, but is not a byte-based cache or admission policy.
+//! `admission_control` and any spelling of dump-lag appear nowhere in the dump path at all. A
+//! string leaves the log only when log-piece collection relocates its value; no write-path
+//! policy moves log-backed blocks, and locations are index metadata, not cache-resident payloads.
 //!
 //! THE WRITE-AHEAD LOG HALF USED TO RELEASE NOTHING, AND SAID SO IN THE SAME WORDS AS SUCCESS.
 //! At both corpus sizes the dump's WAL reclaim reported `0 -> 0 bytes, 0 records` against a log
