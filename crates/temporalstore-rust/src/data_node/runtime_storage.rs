@@ -2837,12 +2837,25 @@ fn record_pressure_phases(
         slot: HeavySlot,
         timed: &mut Vec<(&'static str, u64)>,
     ) -> Option<StorageManagerLoopReport> {
-        // SLAB COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
-        // decides inside its own call: an idle call answers from memory (the store gate, the
-        // quarantine age, the recorded log front) and builds no round, a slab being emptied takes
-        // one bounded step, and a due collection builds its round. The call is timed under the
-        // stage's name unless it built a round, which times itself; it is reported as having run
-        // only when it collected, destroyed or retired something.
+        // THE LOG DUMP IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage decides
+        // inside its own call, from counters alone: the undumped bytes against the dump gate, a
+        // dirty bucket that names no claim, the index log over its forced-dump floor. An idle call
+        // builds no snapshot and no plan; a due call dumps. Every call is timed under the stage's
+        // name (the step records only its phase rows), and it counts as having run when it was due.
+        // There is no backoff: a stage asked every tick answers from its own gate every tick.
+        if slot == HeavySlot::WalReclaim {
+            if !options.enable_wal_reclaim {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let stage = WalDumpStage { runtime: self };
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let context = StageContext { options, plan: None };
+            let (step, report) = stage.run(shard_id, &mut state.cursors.wal, &mut budget, &context);
+            self.note_round_overrun(started.elapsed(), period);
+            timed.push(("reclaim_wal", started.elapsed().as_micros() as u64));
+            return (step.progress != StageProgress::Idle).then_some(report);
+        }
         // EVICT IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT, and the cache-budget
         // stage right after it. Neither builds a round: with no memory limit evict returns before
         // it reads anything, and below the limit it reads the cached resident total once. Each call
@@ -2879,42 +2892,12 @@ fn record_pressure_phases(
             report.eviction = eviction;
             return Some(report);
         }
-        // INDEX-LOG COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
-        // decides inside its own call, from counters first: a covered prefix continues, a log under
-        // the floor is idle, a log over the floor whose last attempt collected nothing is idle while
-        // the dump frontier stands, and otherwise it collects within its entry budget. No path builds
-        // a pressure snapshot or a plan. Every call is timed under the stage's name; the stage
-        // records only its phase rows. It counts as having run unless it answered idle.
-        // COMPACTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. Its step is the
-        // per-object merge scan, gated only on being switched on and this node not following: it
-        // reads the next routing buckets of the index, no snapshot and no block read, and a step that
-        // finds nothing to merge is idle. The step times itself under `compact_pages`,
-        // an idle one included, so nothing is pushed into `timed` here. It counts as having run
-        // only when it compacted.
-        if slot == HeavySlot::Compaction {
-            if !options.enable_block_compaction {
-                return None;
-            }
-            let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
-            return report
-                .executed_stages
-                .iter()
-                .any(|stage| stage == "compact_pages")
-                .then_some(report);
-        }
-        if slot == HeavySlot::IndexGc {
-            if !options.enable_index_gc {
-                return None;
-            }
-            let started = std::time::Instant::now();
-            let stage = IndexGcStage { runtime: self };
-            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
-            let context = StageContext { options, plan: None };
-            let (step, report) = stage.run(shard_id, &mut state.cursors.index, &mut budget, &context);
-            self.note_round_overrun(started.elapsed(), period);
-            timed.push(("reclaim_index", started.elapsed().as_micros() as u64));
-            return (step.progress != StageProgress::Idle).then_some(report);
-        }
+        // SLAB COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
+        // decides inside its own call: an idle call answers from memory (the store gate, the
+        // quarantine age, the recorded log front) and builds no round, a slab being emptied takes
+        // one bounded step, and a due collection builds its round. The call is timed under the
+        // stage's name unless it built a round, which times itself; it is reported as having run
+        // only when it collected, destroyed or retired something.
         if slot == HeavySlot::PageGc {
             if !options.enable_block_gc {
                 return None;
@@ -2934,29 +2917,48 @@ fn record_pressure_phases(
             }
             return slot_made_progress(slot, &report).then_some(report);
         }
+        // INDEX-LOG COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
+        // decides inside its own call, from counters first: a covered prefix continues, a log under
+        // the floor is idle, a log over the floor whose last attempt collected nothing is idle while
+        // the dump frontier stands, and otherwise it collects within its entry budget. No path builds
+        // a pressure snapshot or a plan. Every call is timed under the stage's name; the stage
+        // records only its phase rows. It counts as having run unless it answered idle.
+        if slot == HeavySlot::IndexGc {
+            if !options.enable_index_gc {
+                return None;
+            }
+            let started = std::time::Instant::now();
+            let stage = IndexGcStage { runtime: self };
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let context = StageContext { options, plan: None };
+            let (step, report) = stage.run(shard_id, &mut state.cursors.index, &mut budget, &context);
+            self.note_round_overrun(started.elapsed(), period);
+            timed.push(("reclaim_index", started.elapsed().as_micros() as u64));
+            return (step.progress != StageProgress::Idle).then_some(report);
+        }
+        // COMPACTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. Its step is the
+        // per-object merge scan, gated only on being switched on and this node not following: it
+        // reads the next routing buckets of the index, no snapshot and no block read, and a step that
+        // finds nothing to merge is idle. The step times itself under `compact_pages`,
+        // an idle one included, so nothing is pushed into `timed` here. It counts as having run
+        // only when it compacted.
+        if slot == HeavySlot::Compaction {
+            if !options.enable_block_compaction {
+                return None;
+            }
+            let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
+            return report
+                .executed_stages
+                .iter()
+                .any(|stage| stage == "compact_pages")
+                .then_some(report);
+        }
         {
             let now = std::time::Instant::now();
             let gate = match slot {
                 // A compaction pass underway resumes on every tick until it is done; a new pass
                 // starts on the tick its gate opens.
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
-                HeavySlot::WalReclaim => {
-                    // The write-ahead-log stage's dump also answers an index log over its floor.
-                    let image = match state.index_image_bytes {
-                        Some((at, bytes)) if at.elapsed() < SLAB_LISTING_INPUTS_INTERVAL => bytes,
-                        _ => {
-                            let bytes = self.inner.engine.latest_bucket_dump_image_bytes(shard_id);
-                            state.index_image_bytes = Some((std::time::Instant::now(), bytes));
-                            bytes
-                        }
-                    };
-                    let index_log_over_floor = self.index_log_over_its_floor(shard_id, image);
-                    match self.wal_slot_gate(shard_id, options) {
-                        SlotGate::Counter(work) => SlotGate::Counter(work || index_log_over_floor),
-                        SlotGate::Period if index_log_over_floor => SlotGate::Counter(true),
-                        SlotGate::Period => SlotGate::Period,
-                    }
-                }
                 _ => self.slot_gate(shard_id, options, slot),
             };
             let run = match gate {
@@ -2986,10 +2988,6 @@ fn record_pressure_phases(
             let index_log_before = (slot == HeavySlot::IndexGc)
                 .then(|| self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id));
             let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
-            if slot == HeavySlot::WalReclaim && report.wal_reclaim_round.dumped {
-                // A dump changes the image the index log's floor is measured against.
-                state.index_image_bytes = None;
-            }
             let progressed = match index_log_before {
                 // Index collection progressed when the log it collects got shorter.
                 Some(before) => {
@@ -3161,17 +3159,6 @@ fn record_pressure_phases(
         }
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
         floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard_id) >= floor
-    }
-
-    /// Whether the written index log is over the forced-dump floor, `max(floor, image)`.
-    pub(crate) fn index_log_over_its_floor(&self, shard_id: ShardId, image_bytes: u64) -> bool {
-        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        floor != 0
-            && index_log_forces_dump(
-                self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id),
-                floor,
-                floor.max(image_bytes),
-            )
     }
 
     /// Whether compaction should start a pass: enabled, this node leads the shard (or nobody knows it
