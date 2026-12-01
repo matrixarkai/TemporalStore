@@ -901,10 +901,10 @@ fn merge_the_seeded_hash(plant: bool) -> (TemporalEngine, tempfile::TempDir, usi
         before > super::compaction_slices::MERGE_MAX_BLOCKS_PER_TIER,
         "CONTROL: the hash holds {before} blocks, too few for a tier to overflow"
     );
-    let mut cursor = None;
+    let mut cursor = crate::engine::MergeScanCursor::default();
     let mut candidates = Vec::new();
     loop {
-        let scan = engine.merge_scan_step(1, &mut cursor, crate::engine::MERGE_SCAN_BUCKETS_PER_STEP);
+        let scan = engine.merge_scan_step(1, &mut cursor, crate::engine::MERGE_SCAN_OBJECTS_PER_STEP);
         candidates.extend(scan.candidates);
         if scan.wrapped {
             break;
@@ -1093,4 +1093,159 @@ fn a_client_write_into_the_slab_a_pass_fills_survives_the_pass_reclaim_and_a_res
         "a key is wrong after a restart"
     );
     assert_tally_agrees(&restarted, "after a restart");
+}
+
+/// What one counted-out drain did: the buckets its steps examined, the buckets the shard holds, the
+/// live blocks it left on the slab, and the keys that read back wrong before and after a restart.
+struct CountedOutDrain {
+    examined: usize,
+    buckets: usize,
+    left: usize,
+    wrong: Vec<String>,
+    wrong_after_restart: Vec<String>,
+}
+
+/// Seed the slab, keep the two keys filed in its two lowest buckets on it, overwrite every other
+/// key (so its block leaves the slab), then step the slab off with `plant` live blocks allowed to
+/// remain when the drain is taken as counted out.
+fn drain_with_two_survivors(plant: u64) -> CountedOutDrain {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (mut expected, drain) = seed(&engine);
+    let (slab, survivors) = engine.shards.with_state(1, |owner_state| {
+        let mut on: BTreeMap<u64, Vec<(u32, String)>> = BTreeMap::new();
+        for entry in collect_live_block_entries(owner_state.unwrap()) {
+            let slab = entry.address.block_slab_id();
+            if drain.contains(&slab) {
+                let bucket = entry.filed_bucket().expect("CONTROL: a live block with no filed bucket");
+                on.entry(slab).or_default().push((bucket, entry.object_key.to_string()));
+            }
+        }
+        let (slab, mut keys) = on.into_iter().max_by_key(|(_, keys)| keys.len()).expect("CONTROL: no block on a sealed slab");
+        keys.sort();
+        let mut survivors: Vec<(u32, String)> = Vec::new();
+        for (bucket, key) in keys {
+            if survivors.len() < 2 && survivors.iter().all(|(taken, _)| *taken != bucket) {
+                survivors.push((bucket, key));
+            }
+        }
+        (slab, survivors.into_iter().map(|(_, key)| key).collect::<BTreeSet<String>>())
+    });
+    assert_eq!(survivors.len(), 2, "CONTROL: the slab holds fewer than two buckets");
+    let mut commands = Vec::new();
+    for i in 0..KEYS {
+        let key = format!("key-{i}");
+        if !survivors.contains(&key) {
+            commands.push(Command::StringSet { key: key.clone(), value: value_of(i, 1) });
+            expected.insert(key, value_of(i, 1));
+        }
+    }
+    assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    let (live_on_slab, buckets) = engine.shards.with_state(1, |owner_state| {
+        let shard = owner_state.unwrap();
+        (
+            shard.bucket_index.block_slab_live.tally(slab).block_refs,
+            shard.bucket_index.bucket_map.range_after(None).count(),
+        )
+    });
+    assert_eq!(live_on_slab, 2, "CONTROL: the overwrites left {live_on_slab} live blocks on slab {slab}, not the two survivors");
+    super::compaction_slices::COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(|allowed| allowed.set(plant));
+    let mut cursor = RelocateCursor::default();
+    let mut examined = 0;
+    loop {
+        let step = engine.relocate_slab_step(1, slab, &mut cursor, 500, 1 << 20);
+        let step = step.inspect_err(|_| super::compaction_slices::COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(|allowed| allowed.set(0))).expect("a mover step");
+        examined += step.examined_slots;
+        if step.complete {
+            break;
+        }
+        assert!(examined < 100_000, "the mover never completed");
+    }
+    super::compaction_slices::COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(|allowed| allowed.set(0));
+    let left = engine.shards.with_state(1, |owner_state| {
+        collect_live_block_entries(owner_state.unwrap())
+            .into_iter()
+            .filter(|entry| entry.address.block_slab_id() == slab)
+            .count()
+    });
+    let wrong = wrong_keys(&engine, &expected);
+    drop(engine);
+    let restarted = open(dir.path());
+    let wrong_after_restart = wrong_keys(&restarted, &expected);
+    CountedOutDrain { examined, buckets, left, wrong, wrong_after_restart }
+}
+
+/// A DRAIN ENDS ON ITS SLAB'S LIVE COUNT, NOT AFTER WALKING EVERY BUCKET. With the slab's only two
+/// live blocks in its two lowest buckets, the drain moves them and ends: it examines a few buckets
+/// of the hundreds the shard holds, leaves no live block on the slab, and every key reads back,
+/// before and after a restart.
+#[test]
+fn a_drain_ends_when_its_slab_counts_zero_live_blocks() {
+    let drain = drain_with_two_survivors(0);
+    assert_eq!(drain.left, 0, "the drain left {} live block(s) on the slab", drain.left);
+    assert!(drain.wrong.is_empty(), "keys wrong after the drain: {:?}", drain.wrong);
+    assert!(drain.wrong_after_restart.is_empty(), "keys wrong after a restart: {:?}", drain.wrong_after_restart);
+    assert!(
+        drain.examined * 4 < drain.buckets,
+        "the drain examined {} of {} buckets: it walked past its last live block",
+        drain.examined,
+        drain.buckets
+    );
+}
+
+/// THE PLANT: the drain is taken as counted out while one live block is still on the slab. It then
+/// ends after the first survivor's bucket and leaves the second on the slab, so the test above,
+/// which asserts the slab is empty, could not pass with that bug.
+#[test]
+fn with_the_planted_early_count_the_drain_leaves_a_block_behind() {
+    let drain = drain_with_two_survivors(1);
+    assert!(drain.left > 0, "with the planted early count the slab was still emptied, so the test above proves nothing");
+}
+
+/// What a direct compaction called between two slices of a pass in flight answered: `Ok` or the
+/// error code it was refused with.
+fn direct_compaction_between_slices(plant: bool) -> Result<(), String> {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (expected, drain) = seed(&engine);
+    let answer: std::rc::Rc<std::cell::RefCell<Option<Result<(), String>>>> = Default::default();
+    {
+        let answer = std::rc::Rc::clone(&answer);
+        super::compaction_slices::set_slice_boundary_for_test(Some(Box::new(move |engine| {
+            if answer.borrow().is_some() {
+                return;
+            }
+            assert!(engine.compaction_pass_in_flight(1), "CONTROL: no pass in flight at a slice boundary");
+            super::recovery_sweep_compact::DIRECT_COMPACTION_IGNORES_A_PASS_IN_FLIGHT_FOR_PLANT
+                .with(|skip| skip.set(plant));
+            let result = engine.compact_shard_blocks(1).map(|_| ()).map_err(|status| status.code);
+            super::recovery_sweep_compact::DIRECT_COMPACTION_IGNORES_A_PASS_IN_FLIGHT_FOR_PLANT
+                .with(|skip| skip.set(false));
+            *answer.borrow_mut() = Some(result);
+        })));
+    }
+    let outer = engine.compact_shard_blocks_draining_sliced(1, drain, 32);
+    super::compaction_slices::set_slice_boundary_for_test(None);
+    let answer = answer.borrow_mut().take().expect("CONTROL: the pass had no slice boundary");
+    if !plant {
+        outer.expect("the pass in flight failed");
+        assert!(wrong_keys(&engine, &expected).is_empty(), "a key is wrong after the pass");
+    }
+    answer
+}
+
+/// A PASS IN FLIGHT OWNS ITS SHARD. A direct compaction asked for between two of its slices is
+/// refused, instead of taking up that pass and finishing it with its own drain set.
+#[test]
+fn a_direct_compaction_is_refused_while_a_pass_is_in_flight() {
+    assert_eq!(
+        direct_compaction_between_slices(false),
+        Err("compaction_pass_in_progress".to_string())
+    );
+}
+
+/// THE PLANT: with the refusal skipped, the same call succeeds, so the test above can see it.
+#[test]
+fn with_the_refusal_planted_away_a_direct_compaction_takes_over_the_pass() {
+    assert_eq!(direct_compaction_between_slices(true), Ok(()));
 }

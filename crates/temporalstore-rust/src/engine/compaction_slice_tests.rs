@@ -297,12 +297,16 @@ fn feature_slice_case(count: usize, cursor: bool, routing_end: u32) {
     let (progress, identity_visits) = crate::engine::state::measure_block_identity_visits_for_test(|| {
         engine.compact_shard_blocks_slice(1, &drain, 16).unwrap()
     });
-    assert_eq!(progress, super::SliceProgress::More);
     let first_slice_us = started.elapsed().as_micros();
     let remaining = engine.shards.with_state(1, |owner_state| {
         collect_model_live_block_entries(owner_state.unwrap()).iter()
             .filter(|entry| drain.contains(&entry.address.block_slab_id())).count()
     });
+    // A drain ends when its slabs count zero live blocks: a first slice that emptied them (one
+    // routing bucket, taken whole) ends the pass; any other first slice leaves more to do.
+    let expected = if cursor && remaining == 0 { super::SliceProgress::Done } else { super::SliceProgress::More };
+    assert_eq!(progress, expected,
+        "first slice left {remaining} of {count} on the drain slabs, cursor={cursor}, end={routing_end}");
     // A round takes WHOLE buckets until it has chosen its objects. With one routing bucket
     // (`routing_end == 0`) every owner is in it, so the first round moves them all; with a wide
     // range a bucket holds few owners and the round stops just past its object cap.

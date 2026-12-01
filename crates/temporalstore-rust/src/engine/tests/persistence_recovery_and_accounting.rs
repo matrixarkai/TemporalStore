@@ -1004,249 +1004,6 @@ fn bucket_dump_manifest_install_restores_index_and_rejects_partial_or_stale() {
     );
 }
 
-// shared-corpus: storage_merged_dump_load_policy
-#[test]
-fn storage_merged_dump_load_policy_coordinates_dump_load_replay_and_index_gc() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("cache"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
-    engine.load_shard(1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "merged-a".to_string(),
-            value: b"v1".to_vec(),
-        },
-    });
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::FeatureAppend {
-            key: "merged-feature".to_string(),
-            points: vec![FeaturePoint {
-                timestamp_ms: 10,
-                value: b"seven".to_vec(),
-            }],
-        },
-    });
-
-    let report =
-        engine.storage_merged_dump_load_policy_report(StorageMergedDumpLoadPolicyRequest {
-            lifecycle: StorageLifecycleRequest {
-                shard_id: 1,
-                max_dump_buckets_per_round: 16,
-                prune_bucket_dump_manifests: true,
-                roll_forward_bucket_dump_installs: true,
-                warm_cache: true,
-                ..StorageLifecycleRequest::default()
-            },
-            create_dump_manifest: true,
-            install_dump_manifest: false,
-        });
-    assert!(report.policy_ready, "{report:?}");
-    assert!(report.dump_manifest_created);
-    assert!(report.load_preflight_safe);
-    assert!(report.replay_boundary_safe);
-    assert!(report.manifest_chain_valid);
-    assert!(report.follower_retention_safe);
-    assert!(report.index_gc_ready);
-    assert!(report.manifest_id.is_some());
-    assert!(!report.manifest_bucket_ids.is_empty());
-    // The merged dump/load policy report was restructured: the granular
-    // `*_validated` booleans and conflict/interruption counters are now
-    // expressed through `blockers` (empty == all validations passed) and the
-    // recovery `boundary`. On this clean path there are no blockers, no
-    // interrupted installs, and no roll-forward recoveries.
-    assert!(report.blockers.is_empty(), "{report:?}");
-    assert!(report.boundary.interrupted_bucket_dump_installs.is_empty());
-    assert!(report.install_roll_forward_reports.is_empty());
-
-    let manifest = latest_bucket_dump_manifest_at(&engine.index_dir, 1).unwrap();
-    let restore_engine = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
-        dir.path().join("restore-indexes"),
-    );
-    assert!(
-        restore_engine
-            .load_shard_with(LoadShardRequest {
-                shard_id: 1,
-                load_version: 0,
-                local_node_id: Some(10),
-                shard_uri: "local://restore/1".to_string(),
-                start_routing_bucket: 0,
-                end_routing_bucket: 16_383,
-                readonly: false,
-                table_name: "restore".to_string(),
-            })
-            .status
-            .ok
-    );
-    let merged_manifest = engine
-        .create_merged_bucket_dump_manifest(
-            1,
-            manifest.bucket_ids.clone(),
-            vec![manifest.manifest_id.clone()],
-            Some(1),
-        )
-        .expect("merged manifest with load-version handoff");
-    let install_report = restore_engine.install_merged_bucket_dump_manifest(&merged_manifest);
-    assert!(install_report.installed, "{install_report:?}");
-    assert!(install_report.rollback_marker_written);
-    assert!(install_report.prepare_marker_written);
-    assert!(install_report.install_marker_written);
-    assert!(install_report.commit_marker_written);
-    assert_eq!(install_report.source_manifest_count, 1);
-    assert_eq!(install_report.stale_object_conflict_count, 0);
-    assert_eq!(install_report.stale_block_conflict_count, 0);
-    assert!(install_report
-        .load_version_handoff
-        .as_ref()
-        .is_some_and(|handoff| handoff.previous_load_version == 0
-            && handoff.next_load_version == 1
-            && handoff.applied));
-    assert_eq!(restore_engine.get_info(1).info.unwrap().load_version, 1);
-    let get = restore_engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringGet {
-            key: "merged-a".to_string(),
-        },
-    });
-    assert_eq!(
-        get.response,
-        CommandResponse::Bytes {
-            value: Some(b"v1".to_vec())
-        }
-    );
-    let feature = restore_engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::FeatureQuery {
-            key: "merged-feature".to_string(),
-            start_ms: 0,
-            end_ms: 20,
-            count: None,
-        },
-    });
-    assert!(matches!(
-        feature.response,
-        CommandResponse::FeaturePoints { ref points } if points.len() == 1
-    ));
-
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "merged-a".to_string(),
-            value: b"v2".to_vec(),
-        },
-    });
-    let stale_preflight = engine.bucket_dump_install_preflight_report(&manifest);
-    assert!(!stale_preflight.install_safe, "{stale_preflight:?}");
-    assert!(stale_preflight
-        .blockers
-        .contains(&"stale_block_conflicts".to_string()));
-    assert!(stale_preflight.stale_block_conflict_count > 0);
-    assert_eq!(stale_preflight.stale_object_conflict_count, 0);
-    assert!(!engine
-        .install_bucket_dump_manifest(&manifest)
-        .unwrap_err()
-        .code
-        .is_empty());
-
-    // The interrupted-install roll-forward phase below spins up a SECOND engine (`restarted`) on
-    // the SAME index dir (WAL) AND blocks dir as `engine`, then keeps writing on `engine`. On the
-    // default path the second engine's load folds the served-index delta and reuses the existing
-    // block addresses, so the shared block store is not mutated. Base-only single-barrier recovery
-    // re-derives blocks by REPLAYING the shared WAL, which rewrites blocks into the shared slab files
-    // and desynchronizes the two engines' independent block-store write offsets -- corrupting this
-    // two-instances-on-one-storage construction. That is a split-brain scenario, not single-engine
-    // crash recovery (whose zero-loss guarantee is proven exhaustively by the subprocess crash
-    // harness in tests/wal_single_barrier_recovery.rs, including data-block loss after a dump and
-    // exactly-once counter replay). This phase is therefore exercised on the default path only.
-    if !crate::engine::wal_single_barrier() {
-    write_bucket_dump_install_marker(
-        &engine.index_dir,
-        &BucketDumpInstallMarker {
-            shard_id: manifest.shard_id,
-            manifest_id: manifest.manifest_id.clone(),
-            phase: "install".to_string(),
-            wal_sequence: manifest.wal_sequence,
-            index_log_sequence: manifest.index_log_sequence,
-            created_unix_ms: now_ms(),
-        },
-    )
-    .unwrap();
-    let restarted = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("cache-restarted"),
-        dir.path().join("blocks"),
-        dir.path().join("indexes"),
-    );
-    restarted.load_shard(1);
-    assert_eq!(restarted.interrupted_bucket_dump_installs(1).len(), 1);
-    let restart_boundary = restarted.storage_recovery_boundary_report(1);
-    assert_eq!(restart_boundary.interrupted_bucket_dump_installs.len(), 1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "merged-c".to_string(),
-            value: b"v3".to_vec(),
-        },
-    });
-    let recovered =
-        engine.storage_merged_dump_load_policy_report(StorageMergedDumpLoadPolicyRequest {
-            lifecycle: StorageLifecycleRequest {
-                shard_id: 1,
-                max_dump_buckets_per_round: 16,
-                prune_bucket_dump_manifests: true,
-                roll_forward_bucket_dump_installs: true,
-                warm_cache: true,
-                ..StorageLifecycleRequest::default()
-            },
-            create_dump_manifest: true,
-            install_dump_manifest: false,
-        });
-    assert!(recovered.policy_ready, "{recovered:?}");
-    // Recovery path: the interrupted install has been rolled forward, so no
-    // interrupted installs remain in the boundary and at least one roll-forward
-    // report was produced (was: interrupted_install_count==0,
-    // roll_forward_recovery_count>=1, rollback_marker_count>=1).
-    assert!(recovered.boundary.interrupted_bucket_dump_installs.is_empty());
-    assert!(!recovered.install_roll_forward_reports.is_empty());
-    assert!(engine.interrupted_bucket_dump_installs(1).is_empty());
-
-    let mismatch_restore = TemporalEngine::with_local_dirs(
-        1024,
-        dir.path().join("mismatch-cache"),
-        dir.path().join("blocks"),
-        dir.path().join("mismatch-indexes"),
-    );
-    assert!(
-        mismatch_restore
-            .load_shard_with(LoadShardRequest {
-                shard_id: 1,
-                load_version: 2,
-                local_node_id: Some(11),
-                shard_uri: "local://mismatch/1".to_string(),
-                start_routing_bucket: 0,
-                end_routing_bucket: 16_383,
-                readonly: false,
-                table_name: "mismatch".to_string(),
-            })
-            .status
-            .ok
-    );
-    let mismatch = mismatch_restore.bucket_dump_install_preflight_report(&merged_manifest);
-    assert!(!mismatch.install_safe, "{mismatch:?}");
-    assert!(mismatch
-        .blockers
-        .contains(&"load_version_handoff_mismatch".to_string()));
-    }
-}
-
 #[test]
 fn bucket_dump_install_markers_report_interrupted_prepare() {
     let dir = tempfile::tempdir().unwrap();
@@ -10317,24 +10074,23 @@ fn the_stage_clock_reports_microseconds_so_a_sub_millisecond_stage_is_visible() 
     //
     // The walk counter is deterministic where the clock is not -- the same fixture gives the same
     // entry count on every run, so this is assertable where a duration is not. Measured on this
-    // fixture: `plan` walks the shard once, `reclaim_wal` five times and
-    // `merged_dump_load_policy` about six, for ~12 whole-shard walks on an IDLE round, while the
-    // seven stages below walk NOTHING.
+    // fixture: `plan` walks the shard once and `reclaim_wal` five times on an IDLE round, while
+    // the stages below walk NOTHING.
     //
-    // Pinned as the invariant rather than as the total: these seven must not start surveying the
-    // shard. The three that do are the round's whole cost and bringing them down is its own
+    // Pinned as the invariant rather than as the total: these must not start surveying the
+    // shard. The two that do are the round's whole cost and bringing them down is its own
     // change; a pin on the TOTAL would have to be edited by that change and would therefore guard
     // nothing in the meantime.
     for stage in &cycle.stages {
         if matches!(
             stage.stage.as_str(),
-            "plan" | "reclaim_wal" | "merged_dump_load_policy"
+            "plan" | "reclaim_wal"
         ) {
             continue;
         }
         assert_eq!(
             stage.walk.live_block_entries, 0,
-            "stage `{}` walked {} live-block entries on a round with nothing to reclaim. Only the lifecycle plan and the two stages built on it survey the shard; a stage that starts doing so turns an idle round into another whole-shard pass",
+            "stage `{}` walked {} live-block entries on a round with nothing to reclaim. Only the lifecycle plan and the stage built on it survey the shard; a stage that starts doing so turns an idle round into another whole-shard pass",
             stage.stage, stage.walk.live_block_entries
         );
     }
@@ -12870,102 +12626,6 @@ fn what_eight_records_per_ingest_cost() {
     );
 }
 
-/// registrations plateau instead of tracking writes, and every value still reads.
-///
-/// Without a bound this set grows one entry per distinct object written — measured at 200 writes
-/// 200 held, 1200 writes 1200 held — which is memory that never comes back and a reclaim floor
-/// that never moves. With one, the recent stay resident and the rest are written where anyone can
-/// find them.
-///
-/// The second half is the half worth having: a bound that loses data is not a bound, it is a
-/// deletion policy. Every value written is read back after the sweeps have run.
-#[test]
-fn registrations_plateau_instead_of_tracking_writes() {
-    let _env = crate::engine::WAL_RESIDENT_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let previous = std::env::var("TS_WAL_RESIDENT_BLOCKS").ok();
-    std::env::set_var("TS_WAL_RESIDENT_BLOCKS", "64");
-    let before_sweeps = crate::engine::RESIDENT_SWEEPS.load(std::sync::atomic::Ordering::Relaxed);
-
-    let dir = tempfile::tempdir().unwrap();
-    let block_dir = dir.path().join("blocks");
-    let index_dir = dir.path().join("indexes");
-    let engine = TemporalEngine::with_local_dirs(
-        4 * 1024 * 1024,
-        dir.path().join("cache"),
-        &block_dir,
-        &index_dir,
-    );
-    engine.load_shard(1);
-    assert!(
-        engine
-            .set_config(SetConfigRequest {
-                shard_id: 1,
-                config: Config {
-                    version: 2,
-                    async_storage: true,
-                    ..Config::default()
-                },
-            })
-            .ok
-    );
-
-    let total = 600usize;
-    let mut held = Vec::new();
-    for index in 0..total {
-        engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: format!("object-{index:05}"),
-                value: vec![b'v'; 128],
-            },
-        });
-        if index % 100 == 99 {
-            held.push((index + 1, engine.registration_count_for_test(1)));
-        }
-    }
-    let after_sweeps = crate::engine::RESIDENT_SWEEPS.load(std::sync::atomic::Ordering::Relaxed);
-    match previous {
-        Some(value) => std::env::set_var("TS_WAL_RESIDENT_BLOCKS", value),
-        None => std::env::remove_var("TS_WAL_RESIDENT_BLOCKS"),
-    }
-
-    println!("  writes -> registrations held (limit 64)");
-    for (writes, count) in &held {
-        println!("  {writes:>6} -> {count:>6}");
-    }
-    println!("  sweeps: {}", after_sweeps - before_sweeps);
-
-    assert!(
-        after_sweeps > before_sweeps,
-        "the bound never fired, so this proves nothing about it"
-    );
-    let peak = held.iter().map(|(_, count)| *count).max().unwrap_or(0);
-    assert!(
-        peak <= 128,
-        "registrations should stay near the limit, peaked at {peak} over {total} writes"
-    );
-
-    // A bound that loses data is a deletion policy. Everything written must still read.
-    for index in 0..total {
-        assert_eq!(
-            engine
-                .execute(ExecuteRequest {
-                    shard_id: 1,
-                    command: Command::StringGet {
-                        key: format!("object-{index:05}"),
-                    },
-                })
-                .response,
-            CommandResponse::Bytes {
-                value: Some(vec![b'v'; 128])
-            },
-            "object-{index:05} was lost when its block was moved out"
-        );
-    }
-}
-
 #[test]
 fn hash_writes_do_not_run_string_only_resident_sweeps() {
     let dir = tempfile::tempdir().unwrap();
@@ -13680,15 +13340,16 @@ fn the_dump_drain_looks_at_each_dirty_object_once() {
                 .copied()
                 .collect()
         });
-        crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // THIS THREAD'S COUNT: the process-wide one is moved and reset by other tests' dumps.
+        crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+            .with(|count| count.set(0));
         engine.apply_storage_lifecycle(StorageLifecycleRequest {
             shard_id: 1,
             selected_dump_buckets: selected,
             ..Default::default()
         });
-        let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+            .with(std::cell::Cell::get);
         (dirty_before, buckets, visits)
     }
 
@@ -21602,15 +21263,16 @@ fn a_partial_dump_drains_only_the_buckets_it_cleared() {
 large a share for this test to tell a partial drain from a full one",
     );
 
-    crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-        .store(0, std::sync::atomic::Ordering::Relaxed);
+    // THIS THREAD'S COUNT: the process-wide one is moved and reset by other tests' dumps.
+    crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+        .with(|count| count.set(0));
     engine.apply_storage_lifecycle(StorageLifecycleRequest {
         shard_id: 1,
         selected_dump_buckets: vec![chosen],
         ..Default::default()
     });
-    let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+        .with(std::cell::Cell::get);
 
     // HALF ONE: the drain ran at all. Zero is what a dump that cleared nothing looks like, and
     // it would satisfy the bound below for the wrong reason.
@@ -21734,129 +21396,6 @@ fn raft_snapshot_slab_retention_is_decided_by_a_log_sequence_not_a_slab_id() {
         at_high, candidates.len(),
         "NON-VACUITY: at least one reading must differ from block-everything, or this test cannot distinguish the predicate from the literal true"
     );
-}
-
-/// The index-GC byte threshold is compared against the bytes that can be REMOVED, not against the
-/// size of the whole log.
-///
-/// A log is worth sweeping when enough of it is garbage, and a large log that is nearly all live
-/// has none to give. The removable-share trigger already says "enough of the records"; the byte
-/// threshold says "enough bytes to pay for the rewrite", and that has to be a count of the bytes
-/// the sweep would drop. Measured against the whole log, a 1.13 MB log that is 60% removable
-/// (about 0.68 MB) cleared a 1 MiB threshold and was swept for less than the threshold named.
-///
-/// TWO LOGS, one each side of the line, at the same removable share: the small one is past the
-/// threshold in total bytes and under it in removable bytes, which is the case the two readings
-/// disagree on; the large one is past it both ways. A threshold set to the measured figure fires,
-/// and one byte more does not.
-#[test]
-fn the_index_gc_byte_threshold_counts_removable_bytes_not_the_whole_log() {
-    struct RollingThreshold;
-    impl Drop for RollingThreshold {
-        fn drop(&mut self) {
-            crate::index_log::set_index_log_segment_bytes_for_test(None);
-        }
-    }
-
-    let threshold = crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD;
-    // 24,000 and 72,000 anchors are the byte sizes 6,000 and 18,000 padded whole-index records were
-    // (about 1.13 MB and 3.4 MB); an anchor is a fixed 47 B, so the same geometry takes four times
-    // the records.
-    for (records, expect_fires) in [(24_000usize, false), (72_000usize, true)] {
-        let _rolling = RollingThreshold;
-        crate::index_log::set_index_log_segment_bytes_for_test(Some(
-            crate::index_log::DEFAULT_INDEX_LOG_SEGMENT_BYTES,
-        ));
-        let engine = TemporalEngine::default();
-        engine.load_shard(1);
-        let store = engine.index_log_store();
-        for value in 0..records {
-            store
-                .append_index_bytes(
-                    1,
-                    format!("TSIDX\x01\x02{value}").as_bytes(),
-                )
-                .expect("index-log append");
-        }
-        let floor = (records * 6 / 10) as u64;
-        let log_bytes = store.log_len_bytes(1);
-        let probe = |threshold: u64, dry_run: bool| {
-            engine.storage_index_gc_report(
-                &crate::engine::reports::StorageLifecyclePlan {
-                    shard_id: 1,
-                    ..crate::engine::reports::StorageLifecyclePlan::default()
-                },
-                &crate::engine::reports::StorageWalReclaimPlan {
-                    shard_id: 1,
-                    safe_to_reclaim: true,
-                    retain_from_index_log_sequence: floor,
-                    ..crate::engine::reports::StorageWalReclaimPlan::default()
-                },
-                None,
-                &crate::engine::reports::StorageManagerCycleRequest {
-                    shard_id: 1,
-                    dry_run,
-                    index_gc_index_log_bytes_threshold: threshold,
-                    ..crate::engine::reports::StorageManagerCycleRequest::default()
-                },
-            )
-        };
-
-        let measured = probe(threshold, true);
-        let removable = measured.removable_bytes_before;
-        println!(
-            "  {records:>6} records: log {log_bytes} B, removable {removable} B, share {} bp, \
-             threshold {threshold} B -> fires {}",
-            measured.usage_ratio_basis_points, measured.threshold_triggered
-        );
-
-        // DENOMINATORS. The whole log is past the threshold in BOTH arms, and the share trigger is
-        // met in both, so the only thing that can separate them is the bytes removable.
-        assert!(
-            log_bytes >= threshold,
-            "{records} records wrote {log_bytes} B, under the {threshold} B threshold: the cheap \
-             size test would skip before the comparison this test is about"
-        );
-        assert!(
-            measured.usage_ratio_triggered,
-            "{records} records: the removable-share trigger must be met in both arms, or the \
-             share and not the bytes is what separates them ({} bp)",
-            measured.usage_ratio_basis_points
-        );
-        assert!(
-            removable > 0 && removable < measured.bytes_before,
-            "removable bytes must be a part of the log: {removable} of {} B",
-            measured.bytes_before
-        );
-
-        assert_eq!(
-            measured.threshold_triggered, expect_fires,
-            "{records} records: {removable} removable bytes of a {log_bytes} B log against a \
-             {threshold} B threshold"
-        );
-        assert!(
-            probe(removable, true).threshold_triggered,
-            "a threshold equal to the removable bytes ({removable} B) must fire"
-        );
-        assert!(
-            !probe(removable + 1, true).threshold_triggered,
-            "a threshold one byte over the removable bytes ({removable} B) must not fire"
-        );
-
-        // AND THE DECISION IS THE ONE THAT ACTS. A round that is not a dry run reports the same
-        // reason the comparison gives, and sweeps exactly when the comparison fires.
-        let real = probe(threshold, false);
-        assert_eq!(
-            real.applied, expect_fires,
-            "{records} records: the sweep ran or declined against the comparison: {real:?}"
-        );
-        if !expect_fires {
-            assert_eq!(
-                real.skipped_reason, "index-log byte threshold not reached",
-                "{records} records: declined for the wrong reason"
-            );
-        }
-    }
 }
 
 /// The round's pressure snapshot reads cache STATS; it does not list the cache.

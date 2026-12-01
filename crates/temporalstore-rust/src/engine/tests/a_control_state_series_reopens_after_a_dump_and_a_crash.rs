@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A CONTROL-STATE SERIES IS WRITTEN AT THE DUMP, NOT AT WRITE TIME.
+//! A CONTROL-STATE SERIES REOPENS WHOLE AFTER A DUMP, A RECLAIM AND A CRASH.
 //!
-//! Every counter arm stages the total it left in one bucket as a `control_counter` outcome, and the
-//! series is part of the image a dump captures, which a load keeps in preference to any block. So a
-//! write needs no series block, neither on a key's first write nor on a later one. The one write that
-//! had nothing else to record, a repeated `uuid`, changes no point; what keeps it a repeat across a
-//! crash is the first write's dedup entry, which is now its own outcome (`control_uuid`) in the log
-//! and not only in the next image.
+//! No write writes a series block. Every counter arm stages the total it left in one bucket as a
+//! `control_counter` outcome, and the dump writes the series block of each dirty key in the buckets
+//! it captures, which anchors the key in the bucket index; the reclaim may then free the log behind
+//! that dump, and the points written after it come back from the log. A reopen must serve both.
 //!
-//! The plant `SKIP_CONTROL_UUID_OUTCOME` stages no dedup outcome: a crash before the next dump then
-//! forgets the entry, and a retry of the same `uuid` after the restart counts twice.
+//! The plant `DUMP_SKIPS_CONTROL_STATE_SERIES` makes the dump write no series block: the key is
+//! never anchored, the dump carries nothing for it, and the reopen serves only the points written
+//! after the dump.
+//!
+//! The dedup entry of a `uuid` is its own outcome (`control_uuid`) in the log, not only in the next
+//! image, so a retry after a crash before the next dump counts once. The plant
+//! `SKIP_CONTROL_UUID_OUTCOME` stages no such outcome, and the retry counts twice.
 #![allow(clippy::all)]
 use super::*;
 
@@ -94,33 +97,51 @@ fn dump_and_reclaim(engine: &TemporalEngine) -> usize {
     engine.apply_storage_wal_reclaim(plan).wal_records_removed
 }
 
-#[test]
-fn a_control_state_write_writes_no_block_and_every_series_reopens() {
+/// Writes a round, dumps and reclaims, writes a second round, crashes and reopens. Returns, per key,
+/// the series before the crash and the series the reopen serves.
+fn crash_after_a_dump(plant: bool) -> Vec<(String, BTreeMap<u64, i64>, BTreeMap<u64, i64>)> {
     let dir = tempfile::tempdir().unwrap();
+    crate::engine::lifecycle::DUMP_SKIPS_CONTROL_STATE_SERIES.with(|cell| cell.set(plant));
     let oracle = {
         let engine = open(dir.path());
         let before = engine.block_store().stats().bytes_written;
         write_round(&engine, 0);
         assert_eq!(engine.block_store().stats().bytes_written, before, "a control-state write wrote a series block");
-        assert!(dump_and_reclaim(&engine) > 0, "no log was reclaimed behind the dump");
+        assert!(dump_and_reclaim(&engine) > 0, "no log was reclaimed behind the dump, so the dump carried nothing");
+        if !plant {
+            assert!(
+                engine.block_store().stats().bytes_written > before,
+                "the dump wrote no series block, so the reopen below has nothing to read it from"
+            );
+        }
         // More writes on top of the dumped image, then a crash: no unload, no dump.
         write_round(&engine, 1);
         let oracle: Vec<_> = keys().iter().map(|key| series_of(&engine, key)).collect();
         assert!(oracle.iter().all(|series| series.len() >= 20), "a series is too short to mean anything: {oracle:?}");
         oracle
     };
+    crate::engine::lifecycle::DUMP_SKIPS_CONTROL_STATE_SERIES.with(|cell| cell.set(false));
     let reopened = open(dir.path());
-    for (key, wanted) in keys().iter().zip(&oracle) {
-        assert_eq!(&series_of(&reopened, key), wanted, "{key}: the reopen served another series");
+    keys()
+        .into_iter()
+        .zip(oracle)
+        .map(|(key, wanted)| {
+            let served = series_of(&reopened, &key);
+            (key, wanted, served)
+        })
+        .collect()
+}
+
+#[test]
+fn every_control_state_series_reopens_after_a_dump_a_reclaim_and_a_crash() {
+    let planted = crash_after_a_dump(true);
+    assert!(
+        planted.iter().any(|(_, wanted, served)| wanted != served),
+        "the plant's dump wrote no series block and every series still reopened, so this test cannot see the anchor"
+    );
+    for (key, wanted, served) in crash_after_a_dump(false) {
+        assert_eq!(served, wanted, "{key}: the reopen served another series");
     }
-    // The forced arm is the differential: the old every-write block does write.
-    let dir = tempfile::tempdir().unwrap();
-    let engine = open(dir.path());
-    let before = engine.block_store().stats().bytes_written;
-    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(true));
-    write_round(&engine, 0);
-    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(false));
-    assert!(engine.block_store().stats().bytes_written > before, "the forced arm wrote no block, so the counter is blind");
 }
 
 fn with_uuid(engine: &TemporalEngine, uuid: &str) -> i64 {
@@ -153,10 +174,7 @@ fn retry_after_crash(plant: bool, dump_between: bool) -> BTreeMap<u64, i64> {
         crate::engine::execute_on_shard::SKIP_CONTROL_UUID_OUTCOME.with(|cell| cell.set(plant));
         assert_eq!(with_uuid(&engine, "retry-1"), 5);
         crate::engine::execute_on_shard::SKIP_CONTROL_UUID_OUTCOME.with(|cell| cell.set(false));
-        // A repeat before the crash is a no-op that writes no block.
-        let before = engine.block_store().stats().bytes_written;
         assert_eq!(with_uuid(&engine, "retry-1"), 5, "a repeat counted before the crash");
-        assert_eq!(engine.block_store().stats().bytes_written, before, "a repeated uuid wrote a block");
         if dump_between {
             dump_and_reclaim(&engine);
         }

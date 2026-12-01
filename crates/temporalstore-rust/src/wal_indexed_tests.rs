@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use std::fs::File;
 use std::io::Write;
 
 fn record(count: usize, size: usize) -> WriteAheadLogRecord {

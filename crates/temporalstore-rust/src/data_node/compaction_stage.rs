@@ -30,8 +30,8 @@ pub(crate) const COMPACTION_STEP_TIME: Duration = Duration::from_millis(10);
 #[derive(Default)]
 pub(crate) struct CompactionCursor {
     drain_block_slab_ids: Option<BTreeSet<u64>>,
-    /// The last routing bucket the per-object merge scan examined; `None` starts from the first.
-    pub(crate) merge_after_bucket: Option<u32>,
+    /// Where the per-object merge scan stands; the default starts from the first bucket.
+    pub(crate) merge_scan: crate::engine::MergeScanCursor,
 }
 
 impl CompactionCursor {
@@ -189,10 +189,10 @@ impl BoundedStage for CompactionStage<'_> {
 impl DataNodeRuntime {
     /// THE COMPACTION SLOT OF A TICK: ONE STEP OF THE PER-OBJECT MERGE SCAN. Slabs are emptied by
     /// slab collection (`BlockGcStage::run`); this stage looks at objects. Gated only on
-    /// `enable_block_compaction` and on this node not knowing itself a follower: every call scans
-    /// the next [`crate::engine::MERGE_SCAN_BUCKETS_PER_STEP`] routing buckets from its cursor,
-    /// reading the index under the read guard with no block read, and asks the size-tiered hint which
-    /// blocks of each container object to merge. Every candidate the scan found is then merged
+    /// `enable_block_compaction` and on this node not knowing itself a follower: every call looks at
+    /// the next [`crate::engine::MERGE_SCAN_OBJECTS_PER_STEP`] objects from its cursor, reading the
+    /// index under the read guard with no block read, and asks the size-tiered hint which blocks of
+    /// each container object with more than one block to merge. Every candidate the scan found is then merged
     /// (`merge_object_blocks`): its chosen blocks' elements are re-batched onto the writer's slab and
     /// the index swapped where they are unchanged. A call that finds none is idle and still timed.
     pub(crate) fn run_compaction_step(
@@ -210,8 +210,8 @@ impl DataNodeRuntime {
                 .engine
                 .merge_scan_step(
                     shard_id,
-                    &mut state.cursors.compaction.merge_after_bucket,
-                    crate::engine::MERGE_SCAN_BUCKETS_PER_STEP,
+                    &mut state.cursors.compaction.merge_scan,
+                    crate::engine::MERGE_SCAN_OBJECTS_PER_STEP,
                 )
                 .candidates
         } else {

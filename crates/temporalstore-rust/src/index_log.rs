@@ -12,7 +12,9 @@ use thiserror::Error;
 
 mod background_flush;
 mod catalog_prefix_gc;
+mod live_share;
 mod storage;
+pub(crate) use live_share::{live_share, AppendedItemTotals, LiveShare};
 pub(crate) use storage::truncation_mark_path;
 use storage::{read_truncation_mark, write_truncation_mark};
 use storage::{
@@ -2992,6 +2994,12 @@ struct IndexLogInner {
     /// on process restart, so the first post-restart cycle may dump once -- harmless (a dump only
     /// materializes durable state that is already recoverable).
     last_dumped_len_by_shard: HashMap<ShardId, u64>,
+    /// Bytes and block items of every item-carrying record appended since the process started, per
+    /// shard: what an item costs in the log on average, which the collection's trigger multiplies
+    /// by the shard's live item count. Not persisted -- a reopened store reads "all live" until its
+    /// first appends measure an item, so the first rounds after a restart decline rather than scan
+    /// the log to seed it.
+    appended_item_totals_by_shard: HashMap<ShardId, live_share::AppendedItemTotals>,
     /// When the last catalog dump of a shard completed. Read by `ms_since_catalog_dump` to hold
     /// the next dump off until the minimum interval has passed.
     ///
@@ -3499,6 +3507,22 @@ impl LocalIndexLogStore {
         log_len_bytes_locked(&mut inner, shard_id)
     }
 
+    /// COMMIT THE SHARD'S INDEX LOG: write every queued record and make the active piece durable,
+    /// reporting a failure rather than logging it. The batch path writes queued frames without a
+    /// sync, so a record written but not synced can still be lost with the machine. A purge takes
+    /// this before it destroys anything, so no queued re-point is lost behind a slab it unlinks.
+    pub(crate) fn commit_queued(&self, shard_id: ShardId) -> Result<(), IndexLogError> {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
+        let (active, _) = active_index_log(&inner.root, shard_id);
+        if active.exists() {
+            storage::open_append(&active)?.sync_data().map_err(IndexLogError::Io)?;
+            inner.active_durability(&active).sync_directory().map_err(IndexLogError::Io)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::log_len_bytes`] WITHOUT finishing the queue first: the bytes already written, not
     /// counting records still queued. For pressure gauges and metrics, which only need to know how
     /// long the log is roughly, and which must not do the writers' batch I/O under the stream lock
@@ -3684,6 +3708,7 @@ impl LocalIndexLogStore {
                 sealed_catalog_inventory_verified: false,
                 verified_sealed_bytes: 0,
                 last_dumped_len_by_shard: HashMap::new(),
+                appended_item_totals_by_shard: HashMap::new(),
                 last_dumped_at_by_shard: HashMap::new(),
                 truncated_before_by_shard: HashMap::new(),
                 encode_scratch: Vec::new(),
@@ -4040,6 +4065,11 @@ impl LocalIndexLogStore {
             #[cfg(test)]
             probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             inner.counters.bytes_written.fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed);
+            inner
+                .appended_item_totals_by_shard
+                .entry(shard_id)
+                .or_default()
+                .note(bytes.len() as u64, record.items.len() as u64);
             inner.last_sequence_by_shard.insert(shard_id, next_sequence);
             note_active_append(
                 &mut inner,
@@ -4410,6 +4440,11 @@ impl LocalIndexLogStore {
         #[cfg(test)]
         probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         inner.counters.bytes_written.fetch_add(written_len, AtomicOrdering::Relaxed);
+        inner
+            .appended_item_totals_by_shard
+            .entry(shard_id)
+            .or_default()
+            .note(written_len, record.items.len() as u64);
         inner.last_sequence_by_shard.insert(shard_id, next_sequence);
         note_active_append(
             &mut inner,
@@ -4896,6 +4931,15 @@ impl LocalIndexLogStore {
         self.scan_collect(shard_id, start_offset, end_offset, max_bytes, |offset, raw| {
             (offset, raw)
         })
+    }
+
+    /// What an item has cost this shard's log on average: the bytes and block items of every
+    /// item-carrying record written since the process started. A record still queued for the
+    /// group writer is counted when it is written, not when it is numbered.
+    pub(crate) fn appended_item_totals(&self, shard_id: ShardId) -> AppendedItemTotals {
+        let stream = self.stream(shard_id);
+        let inner = stream.lock().expect("index log lock poisoned");
+        inner.appended_item_totals_by_shard.get(&shard_id).copied().unwrap_or_default()
     }
 
     /// How many records the log holds, without building them.
@@ -5875,6 +5919,8 @@ struct FrameMeta {
     applied_wal_sequence: Option<u64>,
     carries_content: bool,
     len: u64,
+    /// Block items the record carries, for the collection trigger's per-item average.
+    items: u64,
 }
 
 /// A batch whose write failed: its bytes, as framed, and what each record in it was.
@@ -6104,6 +6150,7 @@ fn frame_expiry_delta(record: IndexDeltaRecord<KeyState>) -> Result<PendingDelta
         applied_wal_sequence: record.applied_wal_sequence,
         carries_content: delta_record_carries_content_of(&record),
         len: bytes.len() as u64,
+        items: record.items.len() as u64,
     };
     Ok(PendingDelta::Framed { bytes, meta })
 }
@@ -6168,6 +6215,7 @@ fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
                     applied_wal_sequence: record.applied_wal_sequence,
                     carries_content: delta_record_carries_content_of(&record),
                     len: frame.len() as u64,
+                    items: record.items.len() as u64,
                 });
                 bytes.extend_from_slice(&frame);
             }
@@ -6246,6 +6294,11 @@ fn write_frames_locked(
             frame.applied_wal_sequence,
             frame.carries_content,
         );
+        inner
+            .appended_item_totals_by_shard
+            .entry(shard_id)
+            .or_default()
+            .note(frame.len, frame.items);
         previous_len = previous_len.saturating_add(frame.len);
     }
     inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
@@ -8342,7 +8395,9 @@ mod tests {
         else { panic!("sealed prefix was not offered") };
         assert_eq!(first.frames_read, 200);
         assert!(matches!(log.adopt_catalog_prefix_gc(&proof, first).unwrap(), CatalogPrefixStep::Pending));
-        assert_eq!(log.record_count(7).unwrap(), 206);
+        // The 200 records this step read are truncated by the mark at once; the piece holding
+        // them goes when the cursor reaches its end.
+        assert_eq!(log.record_count(7).unwrap(), 6);
 
         let later = log.append_delta(
             7, vec![block_item(1, "late", false)], vec![], Some(206), None, false, true,

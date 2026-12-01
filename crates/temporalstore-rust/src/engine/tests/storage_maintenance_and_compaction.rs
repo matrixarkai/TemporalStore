@@ -1930,6 +1930,40 @@ fn storage_manager_cycle_runs_prepare_reclaim_evict_expire_compact_and_index_gc(
         dir.path().join("indexes"),
     );
     engine.load_shard(1);
+    // A SEALED SLAB WITH LIVE BLOCKS TO DRAIN. The round never drains the writer's slab (it is the
+    // pass's target), so a hash is dumped by a first round, its slab is sealed, and half its fields
+    // are overwritten: the sealed slab is then part live and part stale, which is what the round's
+    // compaction drains.
+    for field in 0..8 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet {
+                key: "manager-hash".to_string(),
+                field: format!("f-{field}"),
+                value: vec![field as u8; 64],
+            },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+    let first = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+        shard_id: 1,
+        max_dump_buckets_per_round: 16,
+        min_undumped_wal_records: 0,
+        ..StorageManagerCycleRequest::default()
+    });
+    assert!(first.completed, "CONTROL: the dumping round failed: {first:?}");
+    engine.block_store().roll_slab_for_shard(1).unwrap();
+    for field in 0..4 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet {
+                key: "manager-hash".to_string(),
+                field: format!("f-{field}"),
+                value: vec![0xEE; 64],
+            },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
     for command in [
         Command::StringSet {
             key: "manager-live".to_string(),
@@ -2034,7 +2068,7 @@ fn storage_manager_cycle_runs_prepare_reclaim_evict_expire_compact_and_index_gc(
         report
             .stages
             .iter()
-            .filter(|stage| stage.stage != "plan" && stage.stage != "merged_dump_load_policy")
+            .filter(|stage| stage.stage != "plan")
             .map(|stage| stage.stage.as_str())
             .collect::<Vec<_>>(),
         report.stage_boundary_order.iter().map(String::as_str).collect::<Vec<_>>()
@@ -2075,8 +2109,6 @@ fn storage_api_readiness_requires_a_durable_dump() {
     });
     assert!(response.status.ok, "{response:?}");
 
-    let initial = engine.storage_data_structure_api_parity_report(1);
-    assert!(!initial.storage_manager_merged_dump_load_api_ready);
     engine.create_bucket_dump_manifest(1, []).unwrap();
     let report = engine.storage_data_structure_api_parity_report(1);
     assert!(report.ready, "{report:?}");
@@ -2089,7 +2121,6 @@ fn storage_api_readiness_requires_a_durable_dump() {
     assert!(report.legacy_block_slab_aliases_ready);
     assert!(report.storage_manager_phase_api_ready);
     assert!(report.storage_manager_pressure_api_ready);
-    assert!(report.storage_manager_merged_dump_load_api_ready);
     assert!(report.bucket_count >= 1);
     assert!(report.page_index_count >= 1);
     assert!(report.block_index_count >= 1);

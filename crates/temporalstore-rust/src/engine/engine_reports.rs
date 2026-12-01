@@ -3230,48 +3230,6 @@ pub struct StorageEvictionReport {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StorageMergedDumpLoadPolicyRequest {
-    pub lifecycle: StorageLifecycleRequest,
-    #[serde(default)]
-    pub create_dump_manifest: bool,
-    #[serde(default)]
-    pub install_dump_manifest: bool,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StorageMergedDumpLoadPolicyReport {
-    pub shard_id: ShardId,
-    pub policy_ready: bool,
-    pub dump_manifest_created: bool,
-    pub load_preflight_safe: bool,
-    pub load_installed: bool,
-    pub replay_boundary_safe: bool,
-    pub manifest_chain_valid: bool,
-    pub follower_retention_safe: bool,
-    pub index_gc_ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifest_id: Option<String>,
-    pub manifest_bucket_ids: Vec<u32>,
-    pub manifest_block_slab_ids: Vec<u64>,
-    #[serde(rename = "manifest_wal_sequence")]
-    pub manifest_wal_sequence: u64,
-    pub manifest_index_log_sequence: u64,
-    #[serde(rename = "selected_replay_wal_sequence")]
-    pub selected_replay_wal_sequence: u64,
-    pub selected_replay_index_log_sequence: u64,
-    pub lifecycle: StorageLifecycleReport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub load_preflight: Option<BucketDumpInstallPreflightReport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_status: Option<Status>,
-    pub boundary: StorageRecoveryBoundaryReport,
-    pub manifest_prune_plan: BucketDumpManifestPrunePlan,
-    pub install_roll_forward_reports: Vec<BucketDumpInstallRollForwardReport>,
-    pub evidence: Vec<String>,
-    pub blockers: Vec<String>,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageCacheWarmupReport {
     pub shard_id: ShardId,
     pub selected_buckets: Vec<u32>,
@@ -4035,8 +3993,6 @@ pub struct StorageManagerCycleReport {
     pub pressure_signals: StorageManagerPressureSignals,
     pub stages: Vec<StorageManagerStageReport>,
     pub plan: StorageLifecyclePlan,
-    #[serde(default)]
-    pub merged_dump_load_policy: StorageMergedDumpLoadPolicyReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle_report: Option<StorageLifecycleReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4068,7 +4024,6 @@ pub struct StorageDataStructureApiParityReport {
     pub legacy_block_slab_aliases_ready: bool,
     pub storage_manager_phase_api_ready: bool,
     pub storage_manager_pressure_api_ready: bool,
-    pub storage_manager_merged_dump_load_api_ready: bool,
     pub bucket_count: usize,
     pub page_index_count: usize,
     pub block_index_count: u64,

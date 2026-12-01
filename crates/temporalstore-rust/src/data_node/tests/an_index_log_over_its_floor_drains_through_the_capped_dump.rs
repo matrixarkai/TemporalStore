@@ -71,8 +71,7 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
         engine.flush_shard_index(1);
     }
     let start_log = engine.index_log_store().log_len_bytes(1);
-    // NON-VACUITY: no dump has been taken, so the floor is the fixed 1 MiB and the log is past it.
-    assert_eq!(engine.latest_bucket_dump_image_bytes(1), 0, "a dump ran during the fill");
+    // NON-VACUITY: the log is past the fixed 1 MiB floor.
     assert!(start_log >= floor);
 
     // PHASE 1: THE RECLAIM_WAL STAGE ALONE. Every other stage is off, so no other dump can run --
@@ -146,13 +145,13 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
             "a full round wrote a dump: the capped dumps left work behind; lengths {lengths:?}");
         let now = engine.index_log_store().log_len_bytes(1);
         lengths.push(now);
-        if now < floor.max(engine.latest_bucket_dump_image_bytes(1)) {
+        if now < floor {
             break;
         }
     }
     println!("index log from {start_log} bytes, per full round {lengths:?}");
     let now = engine.index_log_store().log_len_bytes(1);
-    let dump_at = floor.max(engine.latest_bucket_dump_image_bytes(1));
+    let dump_at = floor;
     if now >= dump_at {
         // DIAGNOSIS, on failure only: what the index collector says about the log it left. Run
         // after the rounds above, so it cannot change what they did. The log's reclaim plan first,

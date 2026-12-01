@@ -135,6 +135,15 @@ mod eviction_owner_recency_tests;
 pub(crate) static DIRTY_DRAIN_VISITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// The same count for the calling thread only. The drain runs on the thread that asked for the
+    /// dump, so a test reads its own dump here; the process-wide count above also moves with every
+    /// other test's dump and is reset by none of them.
+    pub(crate) static DIRTY_DRAIN_VISITS_ON_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Bucket-recency entries COPIED on the way into an eviction round, across every call.
 ///
 /// The round used to clone the whole `bucket_recency` map before looking at which selection path
@@ -365,6 +374,13 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// PLANT for the live-item trigger: weigh the share as the bytes below the retain floor again, the
+// way the gate did before it counted live items. Process-wide rather than per thread, because the
+// periodic loop that must go red under it may run the round on a thread the test does not own.
+#[cfg(test)]
+pub(crate) static PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 // WHICH SOURCE A RECLAIM PLAN'S FRONTIER CAME FROM, on the calling thread: the frontier the last
 // dump recorded, or a pass over the dirty buckets' claims. Per thread, because a test reads the
 // plans its own engine built while other tests run in parallel.
@@ -392,6 +408,29 @@ pub(crate) fn calling_thread_claims_frontier_passes() -> u64 {
 thread_local! {
     static PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+    static PERIODIC_INDEX_GC_TRIGGER_OVERRIDE: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The live-share trigger the periodic index collection runs at: the shipped default. A guard
+/// whose fixture writes each item once -- a wholly live log the collection rightly skips -- sets
+/// it through [`with_periodic_index_gc_trigger_for_test`] to reach the work past the gate.
+fn periodic_index_gc_trigger_basis_points() -> u64 {
+    #[cfg(test)]
+    if let Some(trigger) = PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(std::cell::Cell::get) {
+        return trigger;
+    }
+    crate::engine::reports::DEFAULT_INDEX_GC_USAGE_RATIO_TRIGGER_BASIS_POINTS
+}
+
+/// Run `work` with the periodic collection's live-share trigger set to `basis_points`, on this
+/// thread. 10,000 admits any non-empty log.
+#[cfg(test)]
+pub(crate) fn with_periodic_index_gc_trigger_for_test<T>(basis_points: u64, work: impl FnOnce() -> T) -> T {
+    let previous = PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(|cell| cell.replace(Some(basis_points)));
+    let result = work();
+    PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(|cell| cell.set(previous));
+    result
 }
 
 /// The byte threshold the periodic index collection runs at: the shipped default. A guard that
@@ -408,6 +447,10 @@ fn periodic_index_gc_bytes_threshold() -> u64 {
 /// The share of an index log's `bytes` that are still LIVE -- not below the retain floor -- in
 /// basis points, rounded down. An empty log counts as wholly live (10,000): it has nothing to give
 /// back.
+///
+/// The OLD trigger's measure, kept for the plant that restores it and for diagnostics; the
+/// collection now weighs live items (`crate::index_log::live_share`).
+#[cfg(test)]
 pub(crate) fn live_share_basis_points(removable: u64, bytes: u64) -> u64 {
     if bytes == 0 {
         return 10_000;
@@ -418,7 +461,8 @@ pub(crate) fn live_share_basis_points(removable: u64, bytes: u64) -> u64 {
 /// Whether the collection's usage trigger admits a log: its live share must be AT MOST
 /// `trigger_basis_points`. Decided exactly, by cross-multiplication rather than from a rounded
 /// share, so a log exactly at the trigger is admitted and one a byte over it is not. An empty log
-/// is wholly live, so only a trigger of 10,000 admits it.
+/// is wholly live, so only a trigger of 10,000 admits it. Test-only, as above.
+#[cfg(test)]
 pub(crate) fn live_share_at_most(removable: u64, bytes: u64, trigger_basis_points: u64) -> bool {
     if bytes == 0 {
         return trigger_basis_points >= 10_000;
@@ -1621,6 +1665,8 @@ impl TemporalEngine {
                 // removes: it visits the cleared buckets' key sets and nothing else.
                 let dropped = shard.dirty_objects.drain_buckets(&cleared_buckets);
                 DIRTY_DRAIN_VISITS.fetch_add(dropped as u64, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                DIRTY_DRAIN_VISITS_ON_THIS_THREAD.with(|count| count.set(count.get() + dropped as u64));
             }
             // THE DUMP RECORDS WHERE IT LEFT THE LOGS, once, here -- after the clear, under the
             // same write hold -- and the index collection reads it instead of recomputing it from
@@ -1975,6 +2021,21 @@ impl TemporalEngine {
                 return Err(Status::error("page_gc_quarantine_unavailable", error.to_string()));
             }
         }
+        // THE INDEX IS COMMITTED BEFORE THE PURGE DESTROYS ANYTHING. A move's re-point can still be
+        // queued, or written but not synced, when the slab it moved off is purged; lost with the
+        // machine after the unlink, the reloaded index would name a slab that is gone. Every loaded
+        // shard, since the purge is store-wide. A failed commit destroys nothing this round.
+        #[cfg(test)]
+        let skip_commit = std::env::var_os("TS_PLANT_PURGE_SKIPS_INDEX_COMMIT").is_some();
+        #[cfg(not(test))]
+        let skip_commit = false;
+        if !skip_commit {
+            for shard in self.loaded_shard_ids() {
+                self.index_log_store.commit_queued(shard).map_err(|error| {
+                    Status::error("index_commit_before_purge_failed", error.to_string())
+                })?;
+            }
+        }
         let min_age_ms = request
             .block_gc_delayed_destroy_grace_ms
             .max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS);
@@ -2152,38 +2213,43 @@ impl TemporalEngine {
         }
     }
 
-    /// What can move the front of this shard's log: the WAL sequence the last completed dump
-    /// recorded as durable, and the lowest sequence a live value is still registered against. Both
-    /// from memory (the shard's recorded frontier and the registration records), no listing.
+    /// What can move the front of this shard's log: the WAL sequence the completed dumps have made
+    /// durable, and the lowest sequence a live value is still registered against. Both without the
+    /// shard's lock: the first is the index log's cached meta record, which every completing dump
+    /// writes (and which survives a restart), the second the registration records. A stage asks this
+    /// on every tick, so it must not wait on a writer.
     pub(crate) fn log_front_inputs(&self, shard_id: ShardId) -> (Option<u64>, Option<u64>) {
-        let frontier = self.shards.with_state(shard_id, |shard| {
-            shard.and_then(|shard| shard.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence))
-        });
+        let frontier = self
+            .index_log_store
+            .dumped_wal_sequence(shard_id)
+            .ok()
+            .flatten()
+            .map(|(wal_sequence, _)| wal_sequence);
         (frontier, self.write_ahead_log_store().lowest_registered_sequence(shard_id))
+    }
+
+    /// The frontier the last completed dump recorded in memory since this shard was loaded, under
+    /// the shard's read lock. `None` on a shard that has not dumped since its load.
+    pub(crate) fn recorded_dump_frontier(&self, shard_id: ShardId) -> Option<u64> {
+        self.shards.with_state(shard_id, |shard| {
+            shard.and_then(|shard| shard.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence))
+        })
     }
 
     /// THE LOG SEQUENCE THE SHARD'S DUMPS HAVE MADE DURABLE, and the one place it is read.
     ///
-    /// The frontier the last completed dump recorded in memory, else the one every completing
-    /// dump persists in the index log's meta record (`IndexLogStore::dumped_wal_sequence`, cached
-    /// after its first read). A dump writes no manifest file, so a manifest is not consulted: it
-    /// read `None` after every dump. The persisted figure is what a restarted shard answers with
-    /// before its first dump; without it every caller read `None` until then.
+    /// The frontier every completing dump persists in the index log's meta record
+    /// (`IndexLogStore::dumped_wal_sequence`, cached and refreshed on each write), so it is current
+    /// on a running shard, survives a restart, and is read without the shard's lock: a stage asks
+    /// for it on every tick. A dump writes no manifest file, so a manifest is not consulted.
     pub(crate) fn storage_dump_wal_sequence(&self, shard_id: ShardId) -> Option<u64> {
-        let recorded = self.log_front_inputs(shard_id).0;
         // Planted: only the in-memory frontier, so a restarted shard reads `None` until it dumps
         // (`the_durable_dump_sequence_survives_a_restart_with_no_new_dump` must fail).
         #[cfg(test)]
         if std::env::var_os("TS_PLANT_DUMP_SEQUENCE_IGNORES_INDEX_LOG").is_some() {
-            return recorded;
+            return self.recorded_dump_frontier(shard_id);
         }
-        recorded.or_else(|| {
-            self.index_log_store
-                .dumped_wal_sequence(shard_id)
-                .ok()
-                .flatten()
-                .map(|(wal_sequence, _)| wal_sequence)
-        })
+        self.log_front_inputs(shard_id).0
     }
 
     /// A dirty generation absent from every dump cannot release its first or unknown log claim.
@@ -3340,6 +3406,7 @@ impl TemporalEngine {
                 shard_id,
                 index_gc_max_entries_per_round: max_entries_per_round,
                 index_gc_index_log_bytes_threshold: periodic_index_gc_bytes_threshold(),
+                index_gc_usage_ratio_trigger_basis_points: periodic_index_gc_trigger_basis_points(),
                 ..StorageManagerCycleRequest::default()
             },
             true,
@@ -3470,20 +3537,48 @@ impl TemporalEngine {
         let bytes_before = gate.bytes;
         let removable_bytes_before = gate.removable_bytes;
         let removable_records_before_budget = gate.removable_records;
-        // The removable share is weighed in BYTES: the part of the log's length that sits below
-        // the floor, over the whole length. Records differ in size -- a dump's catalog record is
-        // not a write's -- so a share counted in records can call a log mostly garbage while most
-        // of its bytes are still live, or the reverse. The collection exists to give back bytes,
-        // so the share it is triggered on is a share of bytes, the same quantity the byte
-        // threshold beside it measures.
-        let usage_ratio_basis_points = live_share_basis_points(removable_bytes_before, bytes_before);
-        let threshold_triggered = request.index_gc_index_log_bytes_threshold == 0
-            || removable_bytes_before >= request.index_gc_index_log_bytes_threshold;
-        let usage_ratio_triggered = live_share_at_most(
-            removable_bytes_before,
+        // THE TRIGGER WEIGHS LIVE ITEMS, NOT THE BYTES BELOW THE FLOOR.
+        //
+        // Live bytes are the shard's live index items at the average size an item has taken in the
+        // log; garbage is the rest of the log. The round collects when the live share is at most
+        // the trigger AND the garbage reaches the byte threshold.
+        //
+        // This was the share of the log's bytes below the retain floor. A dump writes its own
+        // records ABOVE the floor, so a log whose every key was written and then dumped once --
+        // half of it superseded -- read about 82% live, and with no second dump to supersede the
+        // first it never collected. The floor still bounds what a round may REMOVE; this decides
+        // only whether a round runs.
+        //
+        // One pass over the shard's buckets for the live count, and only here: past the byte
+        // exit and the floor exit, so a log under the threshold pays nothing for it.
+        let live_items = self.shards.with_state(request.shard_id, |shard| {
+            shard.map(|shard| shard.index_live_item_count()).unwrap_or(0)
+        });
+        let share = crate::index_log::live_share(
+            self.index_log_store.appended_item_totals(request.shard_id),
+            live_items,
             bytes_before,
             request.index_gc_usage_ratio_trigger_basis_points,
+            request.index_gc_index_log_bytes_threshold,
         );
+        let (usage_ratio_basis_points, threshold_triggered, usage_ratio_triggered) =
+            (share.live_basis_points, share.bytes_triggered, share.share_triggered);
+        #[cfg(test)]
+        let (usage_ratio_basis_points, threshold_triggered, usage_ratio_triggered) =
+            if PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR.load(std::sync::atomic::Ordering::SeqCst) {
+                (
+                    live_share_basis_points(removable_bytes_before, bytes_before),
+                    request.index_gc_index_log_bytes_threshold == 0
+                        || removable_bytes_before >= request.index_gc_index_log_bytes_threshold,
+                    live_share_at_most(
+                        removable_bytes_before,
+                        bytes_before,
+                        request.index_gc_usage_ratio_trigger_basis_points,
+                    ),
+                )
+            } else {
+                (usage_ratio_basis_points, threshold_triggered, usage_ratio_triggered)
+            };
         // THE GATE DECIDES FIRST. The byte threshold and the live share are read off maintained
         // totals; a round they decline is over before anything else is asked. The commit check
         // behind them may build a whole lifecycle plan, so on a log over the floor that the gate

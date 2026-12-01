@@ -21,6 +21,13 @@ thread_local! {
     static ALL_SHARD_PUBLISH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Plant: a direct compaction on this thread does not refuse while a pass is in flight.
+    pub(crate) static DIRECT_COMPACTION_IGNORES_A_PASS_IN_FLIGHT_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// How many times this thread has run the all-shard publish.
 #[cfg(test)]
 pub(crate) fn all_shard_publish_calls() -> u64 {
@@ -77,10 +84,14 @@ pub(crate) use compaction_slices::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
 pub(crate) use compaction_slices::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{
-    size_tiered_merge_hint, MergeCandidate, MergeScan, MERGE_SCAN_BUCKETS_PER_STEP,
+    size_tiered_merge_hint, MergeCandidate, MergeScan, MergeScanCursor, MERGE_SCAN_OBJECTS_PER_STEP,
 };
 #[cfg(test)]
 pub(crate) use compaction_slices::{set_slice_boundary_for_test, set_slice_copied_for_test};
+
+#[cfg(test)]
+#[path = "merge_scan_tests.rs"]
+mod merge_scan_tests;
 
 #[cfg(test)]
 #[path = "compaction_execution_tests.rs"]
@@ -2636,6 +2647,19 @@ fn expiry_scan_budget(limit: usize) -> usize {
         shard_id: ShardId,
         drain_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<ShardCompactionReport, Status> {
+        // A PASS IN FLIGHT OWNS THE SHARD. A direct compaction drives the shard's pass slot, so
+        // without this it would take up the pass another caller began and finish it with its own
+        // drain set, then report it as its own.
+        #[cfg(test)]
+        let skip = DIRECT_COMPACTION_IGNORES_A_PASS_IN_FLIGHT_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let skip = false;
+        if !skip && self.sliced_pass_active(shard_id) {
+            return Err(Status::error(
+                "compaction_pass_in_progress",
+                "a sliced compaction pass owns this shard; a direct compaction would take it over",
+            ));
+        }
         let drain_block_slab_ids = match drain_block_slab_ids {
             Some(drain) => drain,
             // EVERY LIVE SLAB BUT THE ONE THE SHARD'S WRITER IS FILLING. A pass appends what it moves

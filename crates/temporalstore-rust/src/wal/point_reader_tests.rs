@@ -219,7 +219,7 @@ fn stale_directory_generations_force_one_refresh_when_another_writer_rolls() {
         let shard_writer = store.shard_writer(7);
         let mut inner = shard_writer.lock_inner_raw();
         let directory = inner.point_readers.directories.front_mut().unwrap();
-        Arc::get_mut(directory).unwrap().stamp = stamp(&dir.path().metadata().unwrap());
+        Arc::get_mut(directory).unwrap().stamp = stamp(&crate::served_storage::metadata(dir.path()).unwrap());
     }
     WAL_SEGMENT_LISTINGS.with(|count| count.set(0));
     read(&store, 7, second, 127, 2);

@@ -74,9 +74,38 @@ pub fn report_line() -> String {
         .join(" ")
 }
 
+/// Every count as one Prometheus counter family, one series per name.
+///
+/// The map was readable only in-process (tests, the barrier profile, the reap report), so a timed
+/// run against a server could see how long a stage took but not what it walked: how many
+/// directory listings, how many whole-slab reads. The names are `&'static str` call sites, so the
+/// series count is bounded by the code, not by the data.
+pub fn append_prometheus(out: &mut String) {
+    out.push_str("# HELP temporalstore_durability_events_total Durability barriers and counted scans, by the call site that took them.\n");
+    out.push_str("# TYPE temporalstore_durability_events_total counter\n");
+    for (name, count) in snapshot() {
+        out.push_str(&format!("temporalstore_durability_events_total{{name=\"{name}\"}} {count}\n"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A counted scan reaches the export under its own name with its exact total. The name is
+    /// used by no other test, so a concurrent test cannot move it.
+    #[test]
+    fn every_counted_scan_is_exported_under_its_name() {
+        record_scan("export_probe_scan_only_this_test_uses", 3);
+        record_scan("export_probe_scan_only_this_test_uses", 4);
+        let mut out = String::new();
+        append_prometheus(&mut out);
+        assert!(
+            out.lines().any(|line| line == "temporalstore_durability_events_total{name=\"export_probe_scan_only_this_test_uses\"} 7"),
+            "the counted scan is missing from the export:\n{out}"
+        );
+        assert_eq!(out.matches("# TYPE temporalstore_durability_events_total counter").count(), 1);
+    }
 
     #[test]
     fn counts_are_attributed_per_site_and_reset_clears_them() {

@@ -52,6 +52,10 @@ mod the_oldest_wal_piece_moves_its_live_values_into_slabs;
 mod an_index_log_over_its_floor_drains_through_the_capped_dump;
 #[path = "tests/an_idle_collection_round_does_not_walk_the_shard.rs"]
 mod an_idle_collection_round_does_not_walk_the_shard;
+#[path = "tests/the_purge_commits_the_index_before_it_destroys.rs"]
+mod the_purge_commits_the_index_before_it_destroys;
+#[path = "tests/a_purge_destroys_only_its_own_shards_quarantined_slabs.rs"]
+mod a_purge_destroys_only_its_own_shards_quarantined_slabs;
 #[path = "tests/slab_collection_empties_one_slab_at_a_time.rs"]
 mod slab_collection_empties_one_slab_at_a_time;
 #[path = "tests/page_gc_resumes_behind_its_window.rs"]
@@ -69,5 +73,7 @@ mod a_write_checks_the_shard_lifecycle_without_a_lock;
 mod the_evict_stage_runs_the_cache_budget;
 #[path = "tests/a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage.rs"]
 mod a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage;
+#[path = "tests/a_restart_after_releasing_dirty_containers_finds_every_element.rs"]
+mod a_restart_after_releasing_dirty_containers_finds_every_element;
 #[path = "tests/the_log_stage_dumps_every_dirty_bucket_at_the_shipped_cap.rs"]
 mod the_log_stage_dumps_every_dirty_bucket_at_the_shipped_cap;

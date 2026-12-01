@@ -3,33 +3,6 @@
 
 use super::*;
 
-struct DefaultRelocationPolicy(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-impl DefaultRelocationPolicy {
-    fn enter() -> Self {
-        let saved = ["TS_WAL_RESIDENT_BLOCKS", "TS_WAL_RESIDENT_PAGES"]
-            .into_iter()
-            .map(|key| {
-                let value = std::env::var_os(key);
-                std::env::remove_var(key);
-                (key, value)
-            })
-            .collect();
-        Self(saved)
-    }
-}
-
-impl Drop for DefaultRelocationPolicy {
-    fn drop(&mut self) {
-        for (key, value) in &self.0 {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
-
 fn engine_at(root: &std::path::Path, cache: &str) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs_block_store_options_and_disk_cache(
         64 * 1024,
@@ -90,7 +63,6 @@ fn get(engine: &TemporalEngine, key: usize, version: usize) {
 
 #[test]
 fn default_string_writes_bound_cache_without_slab_materialization() {
-    let _policy = DefaultRelocationPolicy::enter();
     const KEYS: usize = 8_192;
     const CACHE_BYTES: u64 = 64 * 1024;
     let dir = tempfile::tempdir().unwrap();
@@ -137,7 +109,6 @@ fn default_string_writes_bound_cache_without_slab_materialization() {
 
 #[test]
 fn large_async_strings_keep_log_placement_until_portable_export() {
-    let _policy = DefaultRelocationPolicy::enter();
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "cache-large");
     let mut expected = vec![b'v'; 2 * 1024 * 1024];
@@ -238,7 +209,6 @@ fn large_async_strings_keep_log_placement_until_portable_export() {
 
 #[test]
 fn overwrites_replace_locators_and_dump_retires_deleted_objects() {
-    let _policy = DefaultRelocationPolicy::enter();
     const KEYS: usize = 64;
     const WRITES: usize = 8_192;
     let dir = tempfile::tempdir().unwrap();
@@ -283,7 +253,6 @@ fn overwrites_replace_locators_and_dump_retires_deleted_objects() {
 
 #[test]
 fn string_write_variants_keep_log_placement_across_the_old_size_boundary() {
-    let _policy = DefaultRelocationPolicy::enter();
     const CLOCK: u64 = 4_000_000_000_000;
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "variants-a");

@@ -2,18 +2,19 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use crate::served_storage::{StorageEntry, StorageMetadata};
 
 pub(super) struct ScannedSlab {
     id: Option<u64>,
     path: PathBuf,
-    metadata: Option<std::fs::Metadata>,
+    metadata: Option<StorageMetadata>,
     metadata_error: Option<(std::io::ErrorKind, String)>,
     descriptor: Option<BlockStoreSlabDescriptor>,
 }
 
 pub(super) enum RoundEntry {
     Cached(ScannedSlab),
-    Remaining(std::fs::DirEntry),
+    Remaining(StorageEntry),
 }
 
 impl RoundEntry {
@@ -31,7 +32,7 @@ impl RoundEntry {
         }
     }
 
-    pub(super) fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+    pub(super) fn metadata(&self) -> std::io::Result<StorageMetadata> {
         match self {
             Self::Cached(entry) => match &entry.metadata {
                 Some(metadata) => Ok(metadata.clone()),
@@ -40,7 +41,7 @@ impl RoundEntry {
                     Err(std::io::Error::new(*kind, message.clone()))
                 }
             },
-            Self::Remaining(entry) => entry.metadata(),
+            Self::Remaining(entry) => entry_metadata(entry),
         }
     }
 
@@ -54,7 +55,7 @@ impl RoundEntry {
     pub(super) fn validate_for_action(&self) -> Result<(), BlockStoreError> {
         if let Self::Cached(entry) = self {
             let observed = self.metadata()?;
-            let current = std::fs::metadata(&entry.path)?;
+            let current = crate::served_storage::metadata(&entry.path)?;
             if !same_file(&observed, &current) { return Err(stale_scan()); }
         }
         Ok(())
@@ -69,14 +70,14 @@ pub(super) struct QuarantineScan {
 }
 
 enum DiscoveryDirectory {
-    Native(std::fs::ReadDir),
+    Listed(std::vec::IntoIter<std::io::Result<StorageEntry>>),
     #[cfg(test)]
-    Ordered(std::vec::IntoIter<std::io::Result<std::fs::DirEntry>>),
+    Ordered(std::vec::IntoIter<std::io::Result<StorageEntry>>),
 }
 
 impl DiscoveryDirectory {
     fn open(root: &std::path::Path) -> std::io::Result<Self> {
-        let directory = std::fs::read_dir(delayed_destroy_dir(root))?;
+        let directory = crate::served_storage::list(delayed_destroy_dir(root))?;
         #[cfg(test)]
         if ORDERED_DISCOVERY.with(|ordered| ordered.get()) {
             // Order real entries only in this scoped fixture; never synthesize rows.
@@ -84,40 +85,42 @@ impl DiscoveryDirectory {
             entries.sort_by_key(|entry| entry.file_name());
             return Ok(Self::Ordered(entries.into_iter().map(Ok).collect::<Vec<_>>().into_iter()));
         }
-        Ok(Self::Native(directory))
+        Ok(Self::Listed(directory))
     }
 }
 
 impl Iterator for DiscoveryDirectory {
-    type Item = std::io::Result<std::fs::DirEntry>;
+    type Item = std::io::Result<StorageEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
         #[cfg(test)]
         notify(ScanPoint::Next);
         match self {
-            Self::Native(directory) => directory.next(),
+            Self::Listed(directory) => directory.next(),
             #[cfg(test)]
             Self::Ordered(entries) => entries.next(),
         }
     }
 }
 
-fn discovery_metadata(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::Metadata> {
+fn discovery_metadata(entry: &StorageEntry) -> std::io::Result<StorageMetadata> {
     #[cfg(test)]
     notify(ScanPoint::Stat);
-    entry.metadata()
+    entry_metadata(entry)
+}
+
+/// As a directory entry reports it: a link is not followed.
+fn entry_metadata(entry: &StorageEntry) -> std::io::Result<StorageMetadata> {
+    crate::served_storage::symlink_metadata(entry.path())
 }
 
 fn stale_scan() -> BlockStoreError {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, "quarantine scan changed; retry").into()
 }
 
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if a.dev() != b.dev() || a.ino() != b.ino() { return false; }
-    }
+fn same_file(a: &StorageMetadata, b: &StorageMetadata) -> bool {
+    // Device and inode on unix, the object on a served root.
+    if a.identity() != b.identity() { return false; }
     a.len() == b.len() && a.modified().ok() == b.modified().ok()
         && a.created().ok() == b.created().ok() && a.is_file() == b.is_file()
 }

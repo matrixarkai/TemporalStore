@@ -164,6 +164,23 @@ impl BlockStore {
         }
     }
 
+    /// THE QUARANTINED SLABS ONE SHARD'S PURGE MAY ACT ON: the slabs set aside that this shard owns,
+    /// and those with no owner at all (a store written before slabs had owners). Read from the
+    /// catalog alone. A slab whose owner has not loaded yet has no catalog row and is not listed, so
+    /// it waits for its owner's purge.
+    pub(crate) fn quarantined_slab_ids_for_owner(&self, shard_id: u64) -> Vec<u64> {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner
+            .slabs
+            .iter()
+            .filter(|(_, slab)| {
+                slab.state == BlockStoreSlabState::DelayedDestroy
+                    && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// How much of each slab is still live, for EVERY slab -- not just the collectable ones.
     ///
     /// This is the answer to "does `utility_basis_points` stop being uniformly zero", and it has
@@ -179,8 +196,7 @@ impl BlockStore {
         let published = self.live_tally(&inner);
         let mut out = Vec::new();
         for block_slab_id in slab_ids_at(&inner.root)?.into_iter().filter(|id| inner.namespace.binds_root(*id)) {
-            let physical_bytes = self.slab_file(block_slab_id)
-                .metadata()
+            let physical_bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let logical_bytes = inner
@@ -486,8 +502,7 @@ impl BlockStore {
         // The sizes gathered here feed only the no-tally branch below. With a published tally
         // they are never read, so the stat of every slab file is skipped.
         for block_slab_id in slab_ids.iter().filter(|_| published_live.is_none()) {
-            let bytes = self.slab_file(*block_slab_id)
-                .metadata()
+            let bytes = crate::served_storage::metadata(self.slab_file(*block_slab_id))
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let stored_slab_id = inner
@@ -532,8 +547,7 @@ impl BlockStore {
                 }
                 examined += 1;
                 last_examined = Some(block_slab_id);
-                let bytes = self.slab_file(block_slab_id)
-                    .metadata()
+                let bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
                     .map(|metadata| metadata.len())
                     .unwrap_or_default();
                 let descriptor = inner.slabs.get(&block_slab_id);
@@ -653,9 +667,9 @@ impl BlockStore {
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
         let root = self.read_view.root.clone();
-        std::fs::create_dir_all(&root)?;
+        crate::served_storage::create_dir_all(&root)?;
         if delayed_destroy {
-            std::fs::create_dir_all(delayed_destroy_dir(&root))?;
+            crate::served_storage::create_dir_all(delayed_destroy_dir(&root))?;
         }
         self.catalog().check_owned_recovery()?;
         self.retry_namespace_debt()?;
@@ -675,8 +689,7 @@ impl BlockStore {
         let mut retained_current_physical_bytes = 0;
         let mut retained_live_bytes_physical_bytes = 0;
         for block_slab_id in self.bound_slab_ids_at(&root)? {
-            let slab_physical_bytes = self.slab_file(block_slab_id)
-                .metadata()
+            let slab_physical_bytes = crate::served_storage::metadata(self.slab_file(block_slab_id))
                 .map(|metadata| metadata.len())
                 .unwrap_or_default();
             let Some(mut ticket) = self.try_slab_operation(block_slab_id) else {
@@ -734,11 +747,15 @@ impl BlockStore {
                 .map(|live| live.live_bytes)
                 .unwrap_or_default();
             let holds_tallied_live_bytes = tallied_live_bytes > 0;
+            // A bound slab with no catalog row belongs to a shard that has not loaded: nothing in
+            // this store can say whether its blocks are live, so it is kept until its shard adopts it.
+            let is_catalogued = inner.slabs.contains_key(&block_slab_id);
             if below_retention_floor
                 && !is_current
                 && !is_live
                 && is_selected
                 && !holds_tallied_live_bytes
+                && is_catalogued
                 && ticket.begin_irreversible()
             {
                 drop(inner);

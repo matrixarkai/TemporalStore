@@ -1083,7 +1083,13 @@ impl TemporalEngine {
         drop(snapshot);
         // The barrier must cover the captured image, not an earlier state. Keep the live
         // anchor unchanged until publication succeeds, and never overwrite a newer writer's.
-        if self.block_store.sync_durable().is_err() || self.wal_store.flush(shard_id).is_err() {
+        // The log barrier covers what the image holds -- every record applied when it was
+        // captured -- and no more: records after that are replayed from the log, and syncing the
+        // whole tail under the group-commit lock stalled every writer on the shard.
+        let image_covers = previous_anchor.unwrap_or(0).max(anchor);
+        if self.block_store.sync_durable().is_err()
+            || self.wal_store.commit_barrier(shard_id, image_covers).is_err()
+        {
             return;
         }
         // Write the served shard index directly, bypassing the bulk-mode gate.
@@ -1234,7 +1240,10 @@ impl TemporalEngine {
         };
         let index_bytes = serialize_index(&snapshot);
         drop(snapshot);
-        if self.block_store.sync_durable().is_err() || self.wal_store.flush(shard_id).is_err() {
+        // The log barrier covers the image's anchor, not the tail: see `flush_shard_index`.
+        if self.block_store.sync_durable().is_err()
+            || self.wal_store.commit_barrier(shard_id, anchor).is_err()
+        {
             return None;
         }
         // 3. Fold the slab catalog into a MetaItem anchor and append it durably to the

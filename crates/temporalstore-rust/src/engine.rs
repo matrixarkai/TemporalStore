@@ -113,13 +113,19 @@ pub(crate) use storage_lifecycle_methods::{
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT;
 #[cfg(test)]
+pub(crate) use storage_manager_cycle::CYCLE_MOVES_STRINGS_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
 };
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_bytes_threshold_for_test;
 #[cfg(test)]
+pub(crate) use storage_lifecycle_methods::with_periodic_index_gc_trigger_for_test;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{live_share_at_most, live_share_basis_points};
+#[cfg(test)]
+pub(crate) use storage_lifecycle_methods::PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::PlantExclusiveClaimCount;
 pub use storage_lifecycle_methods::{
@@ -187,7 +193,7 @@ pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS}
 pub(crate) use recovery_sweep_compact::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]
 pub(crate) use recovery_sweep_compact::{
-    size_tiered_merge_hint, MergeCandidate, MergeScan, MERGE_SCAN_BUCKETS_PER_STEP,
+    size_tiered_merge_hint, MergeCandidate, MergeScan, MergeScanCursor, MERGE_SCAN_OBJECTS_PER_STEP,
 };
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::{set_slice_boundary_for_test, set_slice_copied_for_test};
@@ -552,62 +558,13 @@ pub struct TemporalEngine {
 }
 
 
-/// How many times an explicit foreground policy moved blocks out, for tests that need to know it fired
-/// rather than that the count merely happened to stay low.
-pub(crate) static RESIDENT_SWEEPS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Optional foreground relocation threshold. Zero or an unset setting leaves log-backed values
-/// in their existing durable records.
-///
-/// Registrations contain locations, not retained payloads. Their count follows indexed live
-/// identities, while the payload cache enforces its byte capacity independently. Moving every
-/// old location to a slab just because the index grew duplicates needed log data without
-/// freeing a reclaimable record. Maintenance handles relocation pressure separately.
-fn wal_resident_block_limit() -> usize {
-    crate::env_flag::env_number_first(&["TS_WAL_RESIDENT_BLOCKS"], 0)
-}
-
-/// Two tests set and clear `TS_WAL_RESIDENT_BLOCKS` for the whole process while the harness runs
-/// tests on parallel threads. Each holds this lock for its whole body, so neither reads the other's
-/// value or clears it from under it.
+/// PLANT: a string write moves the shard's log-resident strings into blocks once it is acked, the
+/// write-path sweep this engine no longer has. `a_string_write_planted_to_sweep_moves_strings_out`
+/// requires the move with it on.
 #[cfg(test)]
-pub(crate) static WAL_RESIDENT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-mod wal_resident_env_name_tests {
-    /// THE ONE SPELLING BOUNDS THE SET, AND A RETIRED ONE DOES NOT.
-    ///
-    /// The bound used to be read under an older spelling as well. A lookup list that gains that
-    /// name back would make every deployment still exporting it run with a relocation policy it
-    /// was not given, silently. The value set under the retired name differs from the default,
-    /// so "ignored" cannot be confused with "read and equal".
-    #[test]
-    fn only_the_current_wal_resident_env_name_bounds_the_set() {
-        let _env = super::WAL_RESIDENT_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let keys = ["TS_WAL_RESIDENT_BLOCKS", "TS_WAL_RESIDENT_PAGES"];
-        for key in keys {
-            std::env::remove_var(key);
-        }
-        let default_limit = super::wal_resident_block_limit();
-        assert_eq!(default_limit, 0, "payload cache capacity is not a locator-count limit");
-
-        std::env::set_var("TS_WAL_RESIDENT_PAGES", "64");
-        assert_eq!(
-            super::wal_resident_block_limit(),
-            default_limit,
-            "a retired spelling bounded the resident set"
-        );
-
-        std::env::set_var("TS_WAL_RESIDENT_BLOCKS", "128");
-        assert_eq!(super::wal_resident_block_limit(), 128);
-
-        for key in keys {
-            std::env::remove_var(key);
-        }
-    }
+thread_local! {
+    pub(crate) static WRITE_PATH_MOVES_STRINGS_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -629,12 +586,6 @@ mod ttl_index_maintenance_tests;
 #[cfg(test)]
 #[path = "engine/writer_stall_probe.rs"]
 pub(crate) mod writer_stall_probe;
-
-/// How far below the limit a sweep goes, so a shard sitting exactly at the ceiling does not
-/// materialise on every single append.
-fn wal_resident_block_floor(limit: usize) -> usize {
-    limit.saturating_sub(limit / 4).max(1)
-}
 
 #[derive(Default)]
 struct RequestShardInfo {
@@ -2106,23 +2057,13 @@ impl TemporalEngine {
                 };
             }
         }
-        // Locks are released and the barrier is done: apply an explicit relocation policy.
-        // Not inside the write lock -- moving a block takes the same lock -- and not before the
-        // barrier, because the write this call is acking must reach disk first.
-        // This sweep only materializes strings; container writes cannot add a block it can retire.
-        if writes_string_block && !replaying_wal() {
-            let limit = wal_resident_block_limit();
-            if limit > 0
-                && block_in_wal::registration_count(&self.block_store, request.shard_id) > limit
-            {
-                let moved = self.materialize_oldest_resident_blocks(
-                    request.shard_id,
-                    wal_resident_block_floor(limit),
-                );
-                if moved > 0 {
-                    RESIDENT_SWEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+        // A WRITE MOVES NO STRING OUT OF THE LOG. A log-resident string keeps only its location in
+        // memory (a log id and a sequence); its bytes are in the log record and the payload cache,
+        // which bounds itself. The slab collection stage's log-piece victim relocates the live
+        // values of the oldest piece when the log needs to shrink.
+        #[cfg(test)]
+        if writes_string_block && !replaying_wal() && WRITE_PATH_MOVES_STRINGS_FOR_PLANT.with(std::cell::Cell::get) {
+            self.materialize_oldest_resident_blocks(request.shard_id, 0);
         }
         if let Some(command) = &context_embedding_command {
             self.publish_context_embedding_command(command);
@@ -3762,13 +3703,6 @@ impl TemporalEngine {
                     .stages
                     .iter()
                     .any(|stage| stage.pressure_triggered || stage.pressure_score > 0);
-        let storage_manager_merged_dump_load_api_ready =
-            storage_manager.merged_dump_load_policy.policy_ready
-                || storage_manager
-                    .merged_dump_load_policy
-                    .blockers
-                    .iter()
-                    .all(|blocker| blocker.contains("no dirty slots"));
         let bucket_store_layout_api_ready = physical_index.bucket_nodes.iter().any(|bucket| {
             matches!(
                 bucket.layout.as_str(),
@@ -3800,9 +3734,6 @@ impl TemporalEngine {
         if !storage_manager_pressure_api_ready {
             blockers.push("storage_manager_pressure_api_incomplete".to_string());
         }
-        if !storage_manager_merged_dump_load_api_ready {
-            blockers.push("storage_manager_merged_dump_load_api_incomplete".to_string());
-        }
         let legacy_block_slab_aliases_ready = true;
         StorageDataStructureApiParityReport {
             shard_id,
@@ -3818,7 +3749,6 @@ impl TemporalEngine {
             legacy_block_slab_aliases_ready,
             storage_manager_phase_api_ready,
             storage_manager_pressure_api_ready,
-            storage_manager_merged_dump_load_api_ready,
             bucket_count: physical_index.bucket_count,
             page_index_count: physical_index.block_index_count,
             block_index_count,

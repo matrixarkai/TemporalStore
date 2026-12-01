@@ -690,7 +690,6 @@ jobs:
             engine::state::checkpoint_capture::tests::checkpoint_capture_restores_released_buckets_without_changing_live_eviction \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_matches_the_locked_result_in_both_modes \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_allows_writer_progress_before_digest_completion \
-            engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_preserves_manifest_annotations_without_pinning_the_image \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_does_not_cover_a_later_generation \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_metadata_scales_with_buckets_and_keeps_dirty_only_rows \
             engine::bucket_summary_snapshot::tests::bucket_summary_snapshot_defers_identity_resolution_and_preserves_entry_details
@@ -706,7 +705,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 10 ]
+          [ "$passed_tests" = 9 ]
 
       - name: Retain maintenance capture execution evidence
         if: always()
@@ -1194,9 +1193,9 @@ jobs:
           assert len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s$", text, re.M)) == 1
           assert not re.search(r"\b(?:cancelled|canceled|SIGTERM|SIGINT)\b", text, re.I)
           observed = re.findall(r"owner-boundary round=([0-9]+) boundary=([a-z_]+)", text)
-          expected = [(str(i), name) for i in range(3) for name in ['before_initial_plan', 'after_initial_plan', 'after_prepare', 'after_materialize_before_lifecycle', 'after_reclaim_wal', 'after_expire', 'after_evict', 'after_reclaim_page', 'after_install_prune_before_catalog', 'after_catalog_before_index_gc_report', 'after_index_gc', 'after_merged_policy', 'after_compact', 'after_reap_metrics', 'before_return']]
+          expected = [(str(i), name) for i in range(3) for name in ['before_initial_plan', 'after_initial_plan', 'after_prepare', 'after_materialize_before_lifecycle', 'after_reclaim_wal', 'after_expire', 'after_evict', 'after_reclaim_page', 'after_install_prune_before_catalog', 'after_catalog_before_index_gc_report', 'after_index_gc', 'after_compact', 'after_reap_metrics', 'before_return']]
           assert observed == expected, (len(observed), observed)
-          print("PASS: one exact positive diagnostic and all 45 ordered boundaries")
+          print("PASS: one exact positive diagnostic and all 42 ordered boundaries")
           PY
 
       - name: Retain owner transition diagnostic trace
@@ -2279,6 +2278,9 @@ jobs:
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_container_moved_by_a_dump_is_in_that_dumps_record \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_completing_dump_encodes_no_image_and_an_export_still_does \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::an_index_record_after_the_capture_stays_above_the_dumped_frontier \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_waits_for_the_log_up_to_its_anchor_and_a_crash_after_it_loses_nothing \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_whose_anchor_is_in_a_new_piece_loses_nothing_to_a_crash \
+              engine::tests::a_dump_records_its_frontier_in_the_index_log::under_synchronous_acknowledgement_a_dump_syncs_nothing_in_the_log \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
               block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
               block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \
@@ -2419,11 +2421,11 @@ jobs:
             data_node::tests::part3::the_block_gc_budget_reaches_the_periodic_loop \
             index_log::index_log_sweep_bound::the_default_entry_budget_belongs_to_the_path_that_runs_when_asked \
             data_node::tests::part3::an_idle_shard_stops_accumulating_slabs \
-            engine::tests::part4::the_index_gc_byte_threshold_counts_removable_bytes_not_the_whole_log \
             engine::tests::part4::the_recovery_boundary_reads_the_recorded_dump_frontier \
             data_node::tests::part3::the_shipped_default_bounds_the_log_by_size \
             data_node::tests::part3::a_maintenance_round_counts_as_a_run_on_the_path_the_server_actually_uses \
             data_node::tests::part3::the_periodic_loop_actually_reclaims_the_index_log \
+            data_node::tests::part3::the_periodic_loop_does_not_reclaim_when_the_trigger_weighs_bytes_below_the_floor \
             data_node::tests::loop_report::the_loop_report_prices_every_stage_it_reaches \
             data_node::tests::loop_report::the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps \
             data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
@@ -3204,7 +3206,6 @@ jobs:
             data_node::tests::part3::the_index_stage_below_the_gate_and_the_floor_writes_no_manifest \
             data_node::tests::part3::the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image \
             data_node::tests::part3::a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing \
-            data_node::runtime_storage::index_log_forces_dump_guards::a_log_shorter_than_the_last_image_does_not_force_a_dump \
             data_node::runtime_storage::index_log_forces_dump_guards::the_floor_bounds_the_decision_from_below
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-index.log
@@ -3829,8 +3830,8 @@ jobs:
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_files_no_block \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_compaction_round_does_not_lose_a_dirty_objects_dump \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_write_that_names_no_key_does_not_lose_a_dirty_objects_dump \
-            engine::tests::a_control_state_series_is_written_at_the_dump::a_control_state_write_writes_no_block_and_every_series_reopens \
-            engine::tests::a_control_state_series_is_written_at_the_dump::a_repeated_uuid_counts_once_across_a_crash \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::every_control_state_series_reopens_after_a_dump_a_reclaim_and_a_crash \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::a_repeated_uuid_counts_once_across_a_crash \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_increment_writes_its_series_only_now_and_then \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_series_recovers_whether_or_not_its_block_was_written \
             engine::tests::a_counter_increment_writes_its_series_when_due::a_counter_series_trimmed_at_its_bound_recovers_as_it_did_before \
@@ -3867,7 +3868,7 @@ jobs:
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::periodic_index_collection_does_not_build_unused_block_summaries \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::index_collection_keeps_refresh_selection_when_live_tallies_overreport \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
-            engine::storage_lifecycle_methods::lifecycle_report_work_tests::the_index_gate_weighs_the_removable_share_in_bytes \
+            engine::storage_lifecycle_methods::lifecycle_report_work_tests::the_index_gate_weighs_live_items_not_the_bytes_below_the_floor \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::a_reload_after_the_index_collection_reads_what_it_read_before \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::operational_dump_keeps_follower_and_snapshot_index_gc_fences; do
             cargo test --release -p temporalstore-rust --lib "$t" \

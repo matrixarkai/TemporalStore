@@ -10,14 +10,14 @@ struct Span {
     base: u64,
     header: u64,
     end: u64,
-    metadata: fs::Metadata,
+    metadata: StorageMetadata,
     sealed: bool,
 }
 
 struct Session {
     counts: Arc<point_reads::Counts>,
     spans: Vec<Span>,
-    active: Option<File>,
+    active: Option<StorageFile>,
     requests: Vec<(u64, u64)>,
     // Drop handles before their retention/ownership and release admission last.
     _lease: WriteAheadLogReadLease,
@@ -61,7 +61,7 @@ fn prepare(
         inner.last_sequence_by_shard.insert(shard, last);
         let active_path = active_wal_path(&mut inner, shard);
         for piece in wal_segment_pieces(&inner.root, shard) {
-            let mut file = File::open(&piece.path)?;
+            let mut file = crate::served_storage::open_read(&piece.path)?;
             let (base, header) = read_wal_base_from_file(&mut file)?;
             let metadata = file.metadata()?;
             let sealed = piece.path.as_path() != active_path.as_path();
@@ -87,7 +87,7 @@ fn prepare(
 
 impl Session {
     fn load(&mut self) -> Result<Vec<Option<Vec<u8>>>, WriteAheadLogError> {
-        let mut open: Option<(usize, File)> = None;
+        let mut open: Option<(usize, StorageFile)> = None;
         let mut frames = Vec::with_capacity(self.requests.len());
         for &(log_id, sequence) in &self.requests {
             let after = self.spans.partition_point(|span| span.base <= log_id);
@@ -97,7 +97,7 @@ impl Session {
             let file = if span.sealed {
                 if open.as_ref().map(|(i, _)| *i) != Some(index) {
                     drop(open.take());
-                    let file = File::open(&span.path)?;
+                    let file = crate::served_storage::open_read(&span.path)?;
                     if point_readers::stamp(&file.metadata()?) != point_readers::stamp(&span.metadata) {
                         return Err(WalPieceChanged::io_error());
                     }

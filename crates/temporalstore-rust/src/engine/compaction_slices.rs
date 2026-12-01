@@ -63,8 +63,20 @@ pub(crate) const MERGE_TIER_STEP: u64 = 2;
 pub(crate) const MERGE_MAX_TIER_BYTES: u64 = 200 * 1024;
 /// A tier merges once it holds MORE than this many blocks.
 pub(crate) const MERGE_MAX_BLOCKS_PER_TIER: usize = 2;
-/// Routing buckets one merge-scan call examines.
-pub(crate) const MERGE_SCAN_BUCKETS_PER_STEP: usize = 200;
+/// Objects one merge-scan call examines.
+pub(crate) const MERGE_SCAN_OBJECTS_PER_STEP: usize = 200;
+
+/// Where the per-object merge scan stands: the routing bucket it is in and the position of the next
+/// owner of that bucket to look at. The default starts from the first bucket.
+///
+/// A POSITION, NOT A KEY. A bucket's owners are a vector that drops entries by swapping, so an owner
+/// removed between two steps can make the scan skip one object or look at one twice before it wraps.
+/// For a merge hint that is harmless: the next lap sees the object.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MergeScanCursor {
+    pub(crate) bucket: Option<u32>,
+    pub(crate) next_owner: usize,
+}
 
 /// One object the merge hint picked, and the blocks of it to merge.
 #[derive(Clone, Debug)]
@@ -78,7 +90,10 @@ pub(crate) struct MergeCandidate {
 /// What one `merge_scan_step` found.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MergeScan {
+    /// Buckets the scan entered.
     pub(crate) examined_buckets: usize,
+    /// Owners the scan looked at; at most the step's object budget.
+    pub(crate) examined_objects: usize,
     pub(crate) candidates: Vec<MergeCandidate>,
     /// The scan reached the last bucket and the cursor starts over.
     pub(crate) wrapped: bool,
@@ -325,6 +340,36 @@ fn finish_without_image_enabled() -> bool {
 #[cfg(test)]
 fn finish_without_image_enabled() -> bool {
     FINISH_WITHOUT_IMAGE.with(std::cell::Cell::get)
+}
+
+/// Drains that ended because their slabs' live count reached zero, before the cursor walked every
+/// bucket, so a test can tell that end from a full walk.
+pub(crate) static DRAINS_ENDED_ON_THE_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a drain is taken as counted out while this many live blocks are still on its slabs.
+    /// The test of the counted-out end must go red with it above zero.
+    pub(super) static COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Whether the maintained per-slab tally shows no live block on any drain slab: O(drain slabs).
+/// Never for a drain of log-resident addresses, which the tally keeps no count for.
+fn drain_counted_out(shard: &ShardState, drain_block_slab_ids: &BTreeSet<u64>) -> bool {
+    #[cfg(test)]
+    let allowed = COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let allowed = 0;
+    let tally = &shard.bucket_index.block_slab_live;
+    tally.is_ready()
+        && !drain_block_slab_ids
+            .iter()
+            .any(|id| crate::wal_record::is_wal_resident(*id))
+        && drain_block_slab_ids
+            .iter()
+            .all(|slab| tally.tally(*slab).block_refs <= allowed)
 }
 
 /// Opts the calling thread into the IMAGE finish until dropped. The test build's default is the
@@ -1013,80 +1058,224 @@ impl TemporalEngine {
         }
     }
 
-    /// ONE STEP OF THE PER-OBJECT MERGE SCAN: the next `max_buckets` routing buckets after `cursor`,
-    /// read under the shard READ guard with no block read. For every container object in them, its
-    /// distinct blocks, oldest first, go through [`size_tiered_merge_hint`]; an object the hint picks
-    /// is returned with the blocks to merge. The cursor wraps to the start once the buckets run out,
-    /// as a slot iterator is renewed when its scan ends.
+    /// ONE STEP OF THE PER-OBJECT MERGE SCAN: at most `max_objects` objects from `cursor`, read under
+    /// the shard READ guard with no block read. The scan walks each bucket's owners, so it looks at
+    /// objects and not at their blocks. An object whose homes hold fewer than two refs has at most one
+    /// block and is passed over before anything is allocated for it. Only a container object with
+    /// two or more refs gets its distinct blocks in the bucket resolved, oldest first, and passed
+    /// through [`size_tiered_merge_hint`]. An object the hint picks is returned with the blocks to
+    /// merge. The cursor wraps to the start once the buckets run out, as a slot iterator is renewed
+    /// when its scan ends.
     ///
     /// Strings and series are never candidates: a string is one block, and series blocks are packed
     /// by their own chunker. An object with a block still held only by the write log is skipped.
+    ///
+    /// WITHOUT THE OWNERS INDEX (it is derived, and optional) the step falls back to walking whole
+    /// buckets, `max_objects` of them, as it did before the index existed.
     pub(crate) fn merge_scan_step(
         &self,
         shard_id: ShardId,
-        cursor: &mut Option<u32>,
-        max_buckets: usize,
+        cursor: &mut MergeScanCursor,
+        max_objects: usize,
     ) -> MergeScan {
         let mut scan = MergeScan::default();
         self.shards.with_state(shard_id, |shard| {
             let Some(shard) = shard else {
                 return;
             };
-            while scan.examined_buckets < max_buckets.max(1) {
-                let Some((routing_bucket, bucket)) =
-                    shard.bucket_index.bucket_map.range_after(*cursor).next()
-                else {
-                    *cursor = None;
-                    scan.wrapped = true;
-                    break;
-                };
-                *cursor = Some(*routing_bucket);
-                scan.examined_buckets += 1;
-                // object -> (block (slab, offset) -> (length, held only by the log)), oldest first.
-                let mut objects: BTreeMap<Arc<str>, BTreeMap<(u64, u64), (u64, bool)>> = BTreeMap::new();
-                let mut addresses: BTreeMap<Arc<str>, BTreeMap<(u64, u64), crate::block_store::ElementEntry>> =
-                    BTreeMap::new();
-                storage_bucket_internals::visit_owned_bucket_live_block_entries(
-                    shard,
-                    routing_bucket,
-                    bucket,
-                    |entry| {
-                        if !MERGE_KINDS.contains(&entry.kind.as_str()) || entry.deleted {
-                            return;
-                        }
-                        let slab = entry.address.block_slab_id();
-                        let at = (slab, entry.address.offset());
-                        let in_log = entry.log_backed || crate::wal_record::is_wal_resident(slab);
-                        objects
-                            .entry(entry.object_key.clone())
-                            .or_default()
-                            .insert(at, (entry.address.length(), in_log));
-                        addresses
-                            .entry(entry.object_key)
-                            .or_default()
-                            .entry(at)
-                            .or_insert(entry.address);
-                    },
-                );
-                for (object_key, blocks) in objects {
-                    let ordered: Vec<(u64, bool)> = blocks.values().copied().collect();
-                    let Some((picked, remove_tombstone)) = size_tiered_merge_hint(&ordered, next_merge_pick()) else {
-                        continue;
-                    };
-                    let block_addresses = addresses.remove(&object_key).unwrap_or_default();
-                    let chosen = block_addresses
-                        .into_values()
-                        .enumerate()
-                        .filter(|(index, _)| picked.contains(index))
-                        .map(|(_, address)| address)
-                        .collect();
-                    scan.candidates.push(MergeCandidate { object_key, blocks: chosen, remove_tombstone });
-                }
+            #[cfg(test)]
+            let walk_buckets = MERGE_SCAN_WALKS_BUCKETS_FOR_PLANT.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let walk_buckets = false;
+            match shard.bucket_index.bucket_owners.get() {
+                Some(owners) if !walk_buckets => merge_scan_owners(shard, owners, cursor, max_objects.max(1), &mut scan),
+                _ => merge_scan_by_bucket_walk(shard, cursor, max_objects.max(1), &mut scan),
             }
         });
         scan
     }
+}
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the merge scan walks whole buckets (every block of every object) even with the owners
+    /// index present. The cost guard of the object scan must go red with it set.
+    pub(super) static MERGE_SCAN_WALKS_BUCKETS_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The object scan: the owners of each bucket from the cursor's position, `budget` of them at most.
+fn merge_scan_owners(
+    shard: &ShardState,
+    owners: &super::bucket_owners::BucketOwners,
+    cursor: &mut MergeScanCursor,
+    budget: usize,
+    scan: &mut MergeScan,
+) {
+    let mut position = cursor.clone();
+    while scan.examined_objects < budget {
+        let current = position
+            .bucket
+            .and_then(|bucket| owners.owners_of(bucket).map(|list| (bucket, list)))
+            .filter(|(_, list)| position.next_owner < list.len());
+        let (routing_bucket, list) = match current {
+            Some(found) => found,
+            None => match owners.next_after(position.bucket) {
+                Some((bucket, list)) => {
+                    position = MergeScanCursor { bucket: Some(bucket), next_owner: 0 };
+                    scan.examined_buckets += 1;
+                    (bucket, list)
+                }
+                None => {
+                    position = MergeScanCursor::default();
+                    scan.wrapped = true;
+                    break;
+                }
+            },
+        };
+        let Some((kind, key)) = list.get(position.next_owner) else {
+            continue;
+        };
+        position.next_owner += 1;
+        scan.examined_objects += 1;
+        if !MERGE_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        // An owner listed twice in a bucket (a stale extra entry is allowed) is one candidate.
+        if scan.candidates.iter().any(|candidate| candidate.object_key == *key) {
+            continue;
+        }
+        if let Some(candidate) = merge_candidate_of(shard, routing_bucket, kind, key) {
+            scan.candidates.push(candidate);
+        }
+    }
+    *cursor = position;
+}
+
+/// One container object's merge candidate in one bucket, read from the object's own refs.
+fn merge_candidate_of(
+    shard: &ShardState,
+    routing_bucket: u32,
+    kind: crate::engine::storage_bucket_internals::StoredModelKind,
+    key: &Arc<str>,
+) -> Option<MergeCandidate> {
+    let index = &shard.bucket_index;
+    // Every home that can hold the object's refs, as the identity walk reads them.
+    let slot = index
+        .objects
+        .get(&kind)
+        .and_then(|table| table.get_key_value(&**key))
+        .and_then(|(_, slot)| slot.refs());
+    let looked_up = index.object_block_lookup.get(kind.as_str(), key);
+    let recorded = match kind.as_str() {
+        "hash" => index.hashes.refs(key),
+        "set" => index.sets.refs(key),
+        "zset" => index.zsets.refs(key),
+        "list" => index.lists.refs(key),
+        _ => None,
+    };
+    let homes = [slot, looked_up, recorded];
+    // PASSED OVER BEFORE ANYTHING IS ALLOCATED: fewer than two refs is at most one block, and one
+    // block has nothing to merge with.
+    if homes.iter().flatten().map(|refs| refs.len()).sum::<usize>() < 2 {
+        return None;
+    }
+    let bucket = index.bucket_map.get(&routing_bucket)?;
+    // (slab, offset) -> (length, held only by the log, address), oldest first.
+    let mut blocks: Vec<((u64, u64), u64, bool, crate::block_store::ElementEntry)> = Vec::new();
+    for refs in homes.into_iter().flatten() {
+        for block_ref in refs.iter() {
+            if block_ref.routing_bucket != routing_bucket {
+                continue;
+            }
+            let Some(block) = bucket.block_index.get(&block_ref.block_ref_key) else {
+                continue;
+            };
+            if block.deleted() || !MERGE_KINDS.contains(&block.model_id().as_str()) {
+                continue;
+            }
+            let slab = block.address.block_slab_id();
+            let in_log = block.log_backed() || crate::wal_record::is_wal_resident(slab);
+            blocks.push(((slab, block.address.offset()), block.address.length(), in_log, block.address.clone()));
+        }
+    }
+    blocks.sort_by_key(|block| block.0);
+    blocks.dedup_by_key(|block| block.0);
+    let ordered: Vec<(u64, bool)> = blocks.iter().map(|block| (block.1, block.2)).collect();
+    let (picked, remove_tombstone) = size_tiered_merge_hint(&ordered, next_merge_pick())?;
+    let chosen = blocks
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| picked.contains(index))
+        .map(|(_, block)| block.3)
+        .collect();
+    Some(MergeCandidate { object_key: Arc::clone(key), blocks: chosen, remove_tombstone })
+}
+
+/// THE BUCKET WALK, for a shard without the owners index: whole buckets after the cursor's bucket,
+/// `max_buckets` of them, every block of every object materialized and grouped by object.
+fn merge_scan_by_bucket_walk(
+    shard: &ShardState,
+    cursor: &mut MergeScanCursor,
+    max_buckets: usize,
+    scan: &mut MergeScan,
+) {
+    let mut after = cursor.bucket;
+    while scan.examined_buckets < max_buckets {
+        let Some((routing_bucket, bucket)) =
+            shard.bucket_index.bucket_map.range_after(after).next()
+        else {
+            after = None;
+            scan.wrapped = true;
+            break;
+        };
+        after = Some(*routing_bucket);
+        scan.examined_buckets += 1;
+        // object -> (block (slab, offset) -> (length, held only by the log)), oldest first.
+        let mut objects: BTreeMap<Arc<str>, BTreeMap<(u64, u64), (u64, bool)>> = BTreeMap::new();
+        let mut addresses: BTreeMap<Arc<str>, BTreeMap<(u64, u64), crate::block_store::ElementEntry>> =
+            BTreeMap::new();
+        storage_bucket_internals::visit_owned_bucket_live_block_entries(
+            shard,
+            routing_bucket,
+            bucket,
+            |entry| {
+                if !MERGE_KINDS.contains(&entry.kind.as_str()) || entry.deleted {
+                    return;
+                }
+                let slab = entry.address.block_slab_id();
+                let at = (slab, entry.address.offset());
+                let in_log = entry.log_backed || crate::wal_record::is_wal_resident(slab);
+                objects
+                    .entry(entry.object_key.clone())
+                    .or_default()
+                    .insert(at, (entry.address.length(), in_log));
+                addresses
+                    .entry(entry.object_key)
+                    .or_default()
+                    .entry(at)
+                    .or_insert(entry.address);
+            },
+        );
+        for (object_key, blocks) in objects {
+            let ordered: Vec<(u64, bool)> = blocks.values().copied().collect();
+            let Some((picked, remove_tombstone)) = size_tiered_merge_hint(&ordered, next_merge_pick()) else {
+                continue;
+            };
+            let block_addresses = addresses.remove(&object_key).unwrap_or_default();
+            let chosen = block_addresses
+                .into_values()
+                .enumerate()
+                .filter(|(index, _)| picked.contains(index))
+                .map(|(_, address)| address)
+                .collect();
+            scan.candidates.push(MergeCandidate { object_key, blocks: chosen, remove_tombstone });
+        }
+    }
+    *cursor = MergeScanCursor { bucket: after, next_owner: 0 };
+}
+
+impl TemporalEngine {
     /// Whether a sliced pass owns this shard's compaction, so a whole round must not start.
     pub(super) fn sliced_pass_active(&self, shard_id: ShardId) -> bool {
         let slot = self.pass_slot(shard_id);
@@ -1400,6 +1589,17 @@ impl TemporalEngine {
             );
             pass.note_slice(shard_id, shard, stats, start_routing_bucket, end_routing_bucket);
             phase_timing("slice", shard_id, slice_started);
+            // A DRAIN ENDS WHEN ITS SLABS COUNT ZERO LIVE BLOCKS, not when the cursor has walked every
+            // bucket of the shard: the buckets after the last one holding a drained block have
+            // nothing to move. The tally is the one `begin_pass` already trusts to skip a pass.
+            if moved.is_ok()
+                && pass.by_bucket
+                && !pass.buckets_exhausted
+                && drain_counted_out(shard, &pass.drain_block_slab_ids)
+            {
+                pass.buckets_exhausted = true;
+                DRAINS_ENDED_ON_THE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let pass_ended = moved.is_err()
                 || if pass.by_bucket {
                     pass.buckets_exhausted
@@ -2268,6 +2468,9 @@ mod off_guard_finish_tests {
             engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
             assert_eq!(engine.registration_count_for_test(1), 0);
         }
+        // The keys sit on the slab the writer is filling, which a pass never drains (it is the pass's
+        // target). Seal it, so the slab these tests drain is one a pass may take.
+        engine.block_store().roll_slab_for_shard(1).unwrap();
         let drain = (0..8).map(|index| {
             let address = engine.string_block_address(1, &format!("key-{index}")).unwrap();
             assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
