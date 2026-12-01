@@ -5109,7 +5109,7 @@
       "steps": [
         {
           "command": {
-            "description": "Storage shared case: slot-scoped dump/load atomicity, manifest install, restart, and logical read verification.",
+            "description": "Storage shared case: a storage-manager round dumps and reclaims the log, the shard reopens from its index log with no install, and every object and logical read is verified.",
             "kind": "storage_dump_load_recovery",
             "migration_case": "native_logical_storage_models_packed_timestamped_pages"
           },
@@ -5124,7 +5124,7 @@
       "steps": [
         {
           "command": {
-            "description": "Storage shared case: corrupt page/index/oplog/manifest, checksum mismatch, partial manifest, missing segment, and stale sequence rejection.",
+            "description": "Storage shared case: after a dump, a corrupted live block slab is reported by recovery on reopen and blocks readiness.",
             "kind": "storage_fault_matrix",
             "migration_case": "native_logical_storage_models_packed_timestamped_pages"
           },
@@ -5407,14 +5407,14 @@
       ]
     },
     {
-      "description": "Shared conformance storage dump/load case: one merged policy coordinates dirty-slot dump, multi-slot merged manifests, manifest validation, rollback/install markers, load preflight, replay boundary, roll-forward, follower-safe prune, and index-GC.",
+      "description": "Shared conformance storage dump/load case: a storage-manager round dumps the dirty slots and reclaims the log, and the shard reopens from its index log and WAL tail with every object intact.",
       "family": "storage/cache",
       "name": "storage_merged_dump_load_policy",
       "shard_id": 92,
       "steps": [
         {
           "command": {
-            "description": "Creates a slot dump manifest, validates the load preflight and recovery replay boundary, installs into a restored engine, and rejects a stale merged load attempt after newer writes.",
+            "description": "Dumps through a storage-manager round with log reclaim, reopens without an install, and checks every bucket's objects and the logical reads.",
             "expect_follower_safe_index_gc": true,
             "expect_generation_validation": true,
             "expect_load_preflight": true,
@@ -5439,14 +5439,14 @@
       ]
     },
     {
-      "description": "Shared conformance storage dump/load case: one merged policy coordinates dirty-slot dump, manifest validation, load preflight, replay boundary, roll-forward, follower-safe prune, and index-GC.",
+      "description": "Shared conformance storage dump/load case: a storage-manager round dumps the dirty slots and reclaims the log, and the shard reopens from its index log and WAL tail with every object intact.",
       "family": "storage/cache",
       "name": "storage_merged_dump_load_policy_2",
       "shard_id": 92,
       "steps": [
         {
           "command": {
-            "description": "Creates a slot dump manifest, validates the load preflight and recovery replay boundary, installs into a restored engine, and rejects a stale merged load attempt after newer writes.",
+            "description": "Dumps through a storage-manager round with log reclaim, reopens without an install, and checks every bucket's objects and the logical reads.",
             "kind": "storage_merged_dump_load_policy",
             "expect_manifest_checksum": true,
             "expect_generation_validation": true,

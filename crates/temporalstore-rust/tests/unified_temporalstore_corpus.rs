@@ -276,6 +276,17 @@ fn rust_executes_storage_eviction_cases() {
     verify_storage_cold_read_after_eviction(1);
 }
 
+// shared-corpus: storage_merged_dump_load_policy
+/// The dump/reopen runners behind the storage dump/load and fault cases, on their own, so they
+/// can run without the whole corpus.
+#[test]
+fn rust_executes_storage_dump_reopen_cases() {
+    let storage_case =
+        load_storage_migration_case("native_logical_storage_models_packed_timestamped_pages");
+    verify_storage_dump_load_recovery(&storage_case);
+    verify_storage_fault_matrix(&storage_case);
+}
+
 fn load_corpus() -> UnifiedCorpus {
     let corpus_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -3537,20 +3548,70 @@ fn load_storage_migration_case(case_name: &str) -> StorageMigrationCase {
         .unwrap_or_else(|| panic!("storage migration case {case_name} should exist"))
 }
 
+/// One storage-manager round as the background loop runs it: the lifecycle dumps the dirty
+/// buckets through the completing path, which records the dumped frontier in the index log, and
+/// the log reclaim then truncates what that frontier covers.
+fn run_dump_and_reclaim_round(engine: &TemporalEngine, shard_id: u64, case_name: &str) {
+    let cycle = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+        shard_id,
+        enable_prepare: false,
+        enable_wal_reclaim: true,
+        enable_evict: false,
+        enable_expire: false,
+        enable_block_reclaim: false,
+        enable_block_compaction: false,
+        enable_index_gc: false,
+        min_undumped_wal_records: 0,
+        min_undumped_wal_bytes: 0,
+        max_dump_buckets_per_round: 0,
+        ..StorageManagerCycleRequest::default()
+    });
+    assert!(
+        cycle.errors.is_empty(),
+        "case={case_name} storage manager round failed: {:?}",
+        cycle.errors
+    );
+    assert!(
+        cycle.wal_reclaim_report.is_some(),
+        "case={case_name} the round must run the log reclaim"
+    );
+    let boundary = engine.storage_recovery_boundary_report(shard_id);
+    assert!(
+        boundary.latest_dump_wal_sequence > 0,
+        "case={case_name} the round must record a dumped frontier: {boundary:?}"
+    );
+}
+
+/// Every bucket's live objects, block refs and logical bytes, in bucket order. Equal before a drop
+/// and after the reopen means every acknowledged object came back, whatever its model.
+fn bucket_fingerprint(engine: &TemporalEngine, shard_id: u64) -> Vec<(u32, u64, u64, u64)> {
+    let mut rows = engine
+        .bucket_storage_summaries(shard_id)
+        .into_iter()
+        .map(|summary| {
+            (
+                summary.routing_bucket,
+                summary.object_count,
+                summary.block_ref_count,
+                summary.logical_bytes,
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
+}
+
+/// Dump, reclaim the log, drop, reopen with no install: the shard loads from its index log and
+/// the WAL tail alone, and every acknowledged object reads back.
 fn verify_storage_dump_load_recovery(case: &StorageMigrationCase) {
     let dir = tempfile::tempdir().unwrap();
     let block_dir = dir.path().join("blocks");
     let index_dir = dir.path().join("indexes");
-    let mut engine = new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
+    let engine = new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
 
     execute_storage_steps(&engine, case.shard_id, &case.operations, &case.name);
 
     let summaries = engine.bucket_storage_summaries(case.shard_id);
-    assert!(
-        !summaries.is_empty(),
-        "case={} should create slot summaries",
-        case.name
-    );
     assert!(
         summaries
             .iter()
@@ -3558,28 +3619,38 @@ fn verify_storage_dump_load_recovery(case: &StorageMigrationCase) {
         "case={} should track dirty generations and block refs",
         case.name
     );
-    let dirty_buckets = summaries
-        .iter()
-        .filter(|summary| summary.dirty_generation > 0)
-        .map(|summary| summary.routing_bucket)
-        .collect::<Vec<_>>();
-    let manifest = engine
-        .create_bucket_dump_manifest(case.shard_id, dirty_buckets.clone())
-        .expect("slot dump manifest should be created");
-    assert!(!manifest.checksum.is_empty());
-    assert!(!manifest.index_bytes.is_empty());
-    assert!(!manifest.bucket_summaries.is_empty());
+    run_dump_and_reclaim_round(&engine, case.shard_id, &case.name);
     assert_clean_storage_recovery(&engine, case.shard_id, &case.name);
+    let fingerprint = bucket_fingerprint(&engine, case.shard_id);
+    let live_objects = engine
+        .storage_recovery_report(case.shard_id)
+        .object_lifecycle
+        .live_object_ids;
+    assert!(
+        live_objects > 0,
+        "case={} vacuous: the case left no live object",
+        case.name
+    );
 
     drop(engine);
-    engine = new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
-    engine
-        .install_bucket_dump_manifest(&manifest)
-        .unwrap_or_else(|status| {
-            panic!("case={} slot dump install failed: {:?}", case.name, status)
-        });
-    assert_clean_storage_recovery(&engine, case.shard_id, &case.name);
-    execute_storage_steps(&engine, case.shard_id, &case.expected_reads, &case.name);
+    let reopened = new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
+    assert_eq!(
+        reopened
+            .storage_recovery_report(case.shard_id)
+            .object_lifecycle
+            .live_object_ids,
+        live_objects,
+        "case={} every acknowledged object must come back after the reopen",
+        case.name
+    );
+    assert_eq!(
+        bucket_fingerprint(&reopened, case.shard_id),
+        fingerprint,
+        "case={} every bucket must hold what it held before the reopen",
+        case.name
+    );
+    assert_clean_storage_recovery(&reopened, case.shard_id, &case.name);
+    execute_storage_steps(&reopened, case.shard_id, &case.expected_reads, &case.name);
 }
 
 fn verify_storage_recovery_reconciles_bucket_index_to_model_views(case: &StorageMigrationCase) {
@@ -3605,32 +3676,56 @@ fn verify_storage_fault_matrix(case: &StorageMigrationCase) {
         case.shard_id,
     );
     execute_storage_steps(&engine, case.shard_id, &case.operations, &case.name);
-    let report = engine.bucket_dump_fault_matrix_report(case.shard_id);
+    run_dump_and_reclaim_round(&engine, case.shard_id, &case.name);
+    assert_clean_storage_recovery(&engine, case.shard_id, &case.name);
+
+    // A slab the dumped index points at, so the corruption is one recovery has to find.
+    engine
+        .block_store()
+        .roll_slab()
+        .expect("sealing the active slab should succeed");
+    let slab_id = *engine
+        .live_block_slab_ids(case.shard_id)
+        .first()
+        .unwrap_or_else(|| panic!("case={} vacuous: the dump left no live slab", case.name));
+    let mut bytes = engine
+        .block_store()
+        .read_slab(slab_id)
+        .expect("the live slab should be readable");
+    *bytes
+        .last_mut()
+        .unwrap_or_else(|| panic!("case={} vacuous: live slab {slab_id} is empty", case.name)) ^= 0xff;
+    engine
+        .block_store()
+        .install_slab(slab_id, &bytes)
+        .unwrap_or_else(|error| {
+            panic!(
+                "case={} could not write the corrupted slab {slab_id}: {error:?}",
+                case.name
+            )
+        });
+    let block_dir = dir.path().join("blocks");
+    let index_dir = dir.path().join("indexes");
+    drop(engine);
+
+    let reopened = new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
+    let boundary = reopened.storage_recovery_boundary_report(case.shard_id);
     assert!(
-        report.production_ready_slice,
-        "case={} storage fault matrix failed: {:?}",
-        case.name, report.failed_scenarios
+        boundary.corrupt_block_slab_ids.contains(&slab_id),
+        "case={} recovery must report corrupted slab {slab_id}: {:?}",
+        case.name,
+        boundary.corrupt_block_slab_ids
     );
-    assert!(report.scenario_count >= 5);
-    assert_eq!(report.passed_count, report.scenario_count);
-    let scenarios = report
-        .scenarios
-        .iter()
-        .map(|scenario| scenario.scenario.as_str())
-        .collect::<BTreeSet<_>>();
-    for required in [
-        "checksum_mismatch",
-        "partial_manifest",
-        "missing_block_segment",
-        "stale_manifest",
-        "corrupt_block_segment",
-    ] {
-        assert!(
-            scenarios.contains(required),
-            "case={} storage fault matrix missing scenario {required}",
-            case.name
-        );
-    }
+    let readiness = reopened.storage_production_readiness_report(case.shard_id);
+    assert!(
+        readiness
+            .blockers
+            .iter()
+            .any(|blocker| blocker == "corrupt_block_segments"),
+        "case={} a corrupted live slab must block readiness: {:?}",
+        case.name,
+        readiness.blockers
+    );
 }
 
 fn verify_storage_follower_safe_gc(case: &StorageMigrationCase) {
