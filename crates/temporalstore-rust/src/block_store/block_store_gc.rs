@@ -164,6 +164,23 @@ impl BlockStore {
         }
     }
 
+    /// THE QUARANTINED SLABS ONE SHARD'S PURGE MAY ACT ON: the slabs set aside that this shard owns,
+    /// and those with no owner at all (a store written before slabs had owners). Read from the
+    /// catalog alone. A slab whose owner has not loaded yet has no catalog row and is not listed, so
+    /// it waits for its owner's purge.
+    pub(crate) fn quarantined_slab_ids_for_owner(&self, shard_id: u64) -> Vec<u64> {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner
+            .slabs
+            .iter()
+            .filter(|(_, slab)| {
+                slab.state == BlockStoreSlabState::DelayedDestroy
+                    && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// How much of each slab is still live, for EVERY slab -- not just the collectable ones.
     ///
     /// This is the answer to "does `utility_basis_points` stop being uniformly zero", and it has

@@ -1952,7 +1952,15 @@ fn record_pressure_phases(
                 && self.inner.engine.quarantine_waits_for_age(
                     crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
                 );
-            if !quarantine_waits {
+            // Planted: the purge is not narrowed to this shard's quarantine
+            // (`a_purge_destroys_only_its_own_shards_quarantined_slabs` must fail).
+            #[cfg(test)]
+            let store_wide = std::env::var_os("TS_PLANT_PURGE_IS_STORE_WIDE").is_some();
+            #[cfg(not(test))]
+            let store_wide = false;
+            let owned_quarantine = self.inner.engine.block_store().quarantined_slab_ids_for_owner(shard_id);
+            if !quarantine_waits && (store_wide || !owned_quarantine.is_empty()) {
+                let owned_quarantine = (!store_wide).then_some(owned_quarantine);
                 let purge_started = std::time::Instant::now();
                 let purge = self
                     .inner
@@ -1960,6 +1968,10 @@ fn record_pressure_phases(
                     .purge_storage_delayed_destroy(&StorageLifecycleRequest {
                         shard_id,
                         purge_delayed_destroy: true,
+                        // THIS SHARD'S QUARANTINE ONLY: the slabs it owns and the unowned ones. A
+                        // slab another shard owns, or one whose owner has not loaded yet, is that
+                        // shard's to purge.
+                        purge_delayed_destroy_slab_ids: owned_quarantine.clone(),
                         follower_replay_cursors: options.follower_replay_cursors.clone(),
                         block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
                         block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),

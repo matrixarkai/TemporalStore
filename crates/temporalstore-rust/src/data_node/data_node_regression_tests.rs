@@ -54,6 +54,8 @@ mod an_index_log_over_its_floor_drains_through_the_capped_dump;
 mod an_idle_collection_round_does_not_walk_the_shard;
 #[path = "tests/the_purge_commits_the_index_before_it_destroys.rs"]
 mod the_purge_commits_the_index_before_it_destroys;
+#[path = "tests/a_purge_destroys_only_its_own_shards_quarantined_slabs.rs"]
+mod a_purge_destroys_only_its_own_shards_quarantined_slabs;
 #[path = "tests/slab_collection_empties_one_slab_at_a_time.rs"]
 mod slab_collection_empties_one_slab_at_a_time;
 #[path = "tests/page_gc_resumes_behind_its_window.rs"]
