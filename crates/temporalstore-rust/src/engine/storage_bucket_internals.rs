@@ -3833,7 +3833,8 @@ fn release_bucket_blocks_inner(
                 Some(BucketReleaseRefusal::BlockRoutingMismatch)
             } else if !released_model_kind_is_addressable(block.model_id().as_str()) {
                 Some(BucketReleaseRefusal::BlockKindNotAddressable)
-            } else if inline_pages && !shard.strings().get(beside.as_ref()).is_some_and(|slot| {
+            } else if inline_pages && block.model_id().as_str() == "string"
+                && !shard.strings().get(beside.as_ref()).is_some_and(|slot| {
                 matches!(slot.record.block_address(), super::object_record::BlockAddress::One(_))
             }) {
                 Some(BucketReleaseRefusal::ModelMapDisagreement)

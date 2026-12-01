@@ -4,11 +4,10 @@
 //! ONE EVICTION BATCH TAKES THE SHARD WRITE GUARD ONCE TO RELEASE, AND SELECTS UNDER A READ GUARD.
 //!
 //! A batch selects its victims under a read guard (the sampler's state is the shard owner's, not
-//! the shard state's), dumps the dirty ones outside every shard guard, and releases in a single
-//! write window. The counters read here are charged INSIDE that window and inside the selection
-//! guard, so a batch that took a second release window, or selected under a write guard, moves
-//! them. The fixture is chosen so the batch has every reason to take more than one: its one victim
-//! is dirty, is not an inline string block, and is released only after the dump clears it.
+//! the shard state's) and releases in a single write window. The counters read here are charged
+//! INSIDE that window and inside the selection guard, so a batch that took a second release
+//! window, or selected under a write guard, moves them. The fixture's one victim is DIRTY: it is
+//! released with no dump first, its dirty state kept for the bucket's next dump.
 
 use super::*;
 use crate::types::{Command, ExecuteRequest};
@@ -37,11 +36,11 @@ fn a_dirty_batch_releases_in_one_write_window_and_selects_under_a_read_guard() {
         .ok);
     let key = crate::engine::context::context_node_key(TENANT, NODE);
     let bucket = engine.routing_bucket_for_key(1, &key);
-    // The precondition that gives the batch a dump to run between selection and release.
+    // The precondition: a dirty, resident bucket the release takes with no dump.
     engine.shards.with_state(1, |state| {
         let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
         assert!(node.dirty() && node.in_memory());
-        assert!(!storage_bucket_internals::releasable_while_dirty(node));
+        assert!(storage_bucket_internals::releasable_while_dirty(node));
     });
 
     EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
@@ -50,10 +49,10 @@ fn a_dirty_batch_releases_in_one_write_window_and_selects_under_a_read_guard() {
     EVICTION_SELECTION_UNDER_WRITE_GUARD.with(|count| count.set(0));
     let report = engine.apply_storage_eviction(1, 0, 1, true, false);
 
-    // The batch did what it is measured doing: a dirty victim, dumped, then released.
+    // The batch did what it is measured doing: a dirty victim, released with no dump.
     assert_eq!(report.selected_victims.len(), 1, "{report:?}");
     assert_eq!(report.selected_victims[0].routing_bucket, bucket);
-    assert_eq!(report.dump_manifest_ids.len(), 1, "the dirty victim was not dumped: {report:?}");
+    assert!(report.dump_manifest_ids.is_empty(), "the dirty victim was dumped before release: {report:?}");
     assert_eq!(report.bucket_index_buckets_released, 1, "{report:?}");
     assert_eq!(report.bucket_index_release_refused, 0, "{report:?}");
 
@@ -66,8 +65,7 @@ fn a_dirty_batch_releases_in_one_write_window_and_selects_under_a_read_guard() {
     EVICTION_RELEASE_WINDOWS.with(|count| {
         assert_eq!(count.get(), 1, "the batch took the shard write guard to release more than once")
     });
-    // The dump ran BEFORE the release, so the inline pass already saw the bucket clean and
-    // released it; the strict pass had nothing left to try.
+    // The inline pass released the dirty bucket, so the strict pass had nothing left to try.
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| assert_eq!(count.get(), 0));
 
     // The released bucket reads back.
