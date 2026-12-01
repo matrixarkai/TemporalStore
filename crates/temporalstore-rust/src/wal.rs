@@ -5017,6 +5017,10 @@ impl LocalWriteAheadLogStore {
     /// piece's length there, under the lock every append needs, cost a stat per sealed piece per
     /// tick.
     pub fn stats_without_rescan(&self, shard_id: ShardId) -> WriteAheadLogStats {
+        // The directory's time is read BEFORE the lock, so the one stat a tick pays is not paid
+        // while appends wait. A change landing between this read and the lock is caught one call
+        // later: it moved the time, so the next call no longer matches whatever this one keeps.
+        let modified = log_directory_modified(&self.inner.root);
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner();
         // CACHE FIRST, AND THE COUNTER ONLY MOVES WHEN A SCAN ACTUALLY HAPPENS. `stats`
@@ -5033,7 +5037,7 @@ impl LocalWriteAheadLogStore {
                 scanned
             }
         };
-        let sealed_bytes = sealed_wal_bytes_cached(&mut inner, shard_id);
+        let sealed_bytes = sealed_wal_bytes_cached(&mut inner, shard_id, modified);
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -6248,6 +6252,11 @@ fn wal_all_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
         .sum()
 }
 
+/// The log directory's modification time, or `None` when it cannot be read (nothing is then kept).
+fn log_directory_modified(root: &Path) -> Option<SystemTime> {
+    fs::metadata(root).and_then(|metadata| metadata.modified()).ok()
+}
+
 /// Bytes of this shard's sealed pieces only: every piece but the one being written.
 fn wal_sealed_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
     wal_segment_pieces(root, shard_id)
@@ -6272,10 +6281,13 @@ fn wal_sealed_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
 /// and the stale sum would be reused. The sum is kept only once the time is older than
 /// `SEALED_BYTES_SETTLED`, far longer than any clock step. A time with no sub-second part means a
 /// file system that stores whole seconds, which gets a window of two whole seconds instead.
-fn sealed_wal_bytes_cached(inner: &mut WriteAheadLogInner, shard_id: ShardId) -> u64 {
+fn sealed_wal_bytes_cached(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    modified: Option<SystemTime>,
+) -> u64 {
     const SEALED_BYTES_SETTLED: std::time::Duration = std::time::Duration::from_millis(100);
     const WHOLE_SECOND_SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
-    let modified = fs::metadata(&inner.root).and_then(|metadata| metadata.modified()).ok();
     if let (Some(modified), Some(&(at, bytes))) = (modified, inner.sealed_bytes_by_shard.get(&shard_id)) {
         if at == modified {
             return bytes;

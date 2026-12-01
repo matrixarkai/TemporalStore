@@ -194,9 +194,10 @@ fn each_sealed_piece_counts_the_live_values_registered_against_its_records() {
 /// `stats_without_rescan` runs on every maintenance tick. It keeps the sealed pieces' total from
 /// its last listing for as long as the log directory's modification time is the one that total was
 /// summed under. With that time set well into the past, a second call lists nothing and reports
-/// what the full `stats` reports. A roll then changes the directory, and the next call must report
-/// the new sealed bytes, again equal to `stats`. The plant reuses the cached total whatever the
-/// directory's time says and must turn this red on the roll.
+/// what the full `stats` reports. A seal, a trim and a rename, run back to back, must each clear a
+/// kept total, so the next call again equals `stats`. A total summed just after a change is not
+/// kept at all. The plant reuses the kept total whatever the directory's time says, and must turn
+/// this red on the first change.
 #[test]
 fn the_sealed_bytes_are_listed_again_only_when_the_log_directory_changed() {
     let root = tempfile::tempdir().unwrap();
@@ -237,14 +238,63 @@ fn the_sealed_bytes_are_listed_again_only_when_the_log_directory_changed() {
     assert_eq!(listings() - before, 0, "a call over an unchanged directory listed the log's pieces");
     assert_eq!(steady.persistent_bytes, filled.persistent_bytes, "an unchanged log reported a different size");
 
-    // A ROLL CHANGES THE DIRECTORY, AND THE NEXT CALL SEES THE NEW PIECES.
-    append(200, 400);
-    let sealed_after = store.sealed_wal_pieces(SHARD).len();
-    assert!(sealed_after > sealed_before, "the second batch sealed no new piece ({sealed_before} -> {sealed_after})");
-    let rolled = store.stats_without_rescan(SHARD);
-    let full = store.stats(SHARD);
-    assert!(full.persistent_bytes > filled.persistent_bytes, "CONTROL: the log did not grow across the roll");
-    assert_eq!(rolled.persistent_bytes, full.persistent_bytes,
-        "after a roll the cached sealed bytes were reused: {} reported, {} on disk",
-        rolled.persistent_bytes, full.persistent_bytes);
+    // A SEAL, A TRIM AND A RENAME, BACK TO BACK, EACH CLEAR A KEPT TOTAL. Before each one the total
+    // is kept (the directory's time set into the past, then one call). Each change must move the
+    // directory's time to a value no earlier change had -- the file system keeps sub-second times,
+    // so changes inside one second are still told apart -- and the next call must report what the
+    // full `stats` reports, which differs from the kept total.
+    let mut seen_times = Vec::new();
+    let mut check = |what: &str, change: &mut dyn FnMut()| {
+        backdate();
+        let kept = store.stats_without_rescan(SHARD);
+        let before = listings();
+        assert_eq!(store.stats_without_rescan(SHARD).persistent_bytes, kept.persistent_bytes);
+        assert_eq!(listings() - before, 0, "before the {what}: the total was not kept");
+        change();
+        let modified = std::fs::metadata(root.path()).unwrap().modified().unwrap();
+        let nanos = modified.duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
+        assert_ne!(nanos, 0, "the {what} left a whole-second directory time; this file system cannot tell changes within a second apart");
+        assert!(!seen_times.contains(&modified), "the {what} left the directory at a time an earlier change had: {modified:?}");
+        seen_times.push(modified);
+        let after = store.stats_without_rescan(SHARD);
+        let full = store.stats(SHARD);
+        assert_ne!(full.persistent_bytes, kept.persistent_bytes, "CONTROL: the {what} did not change the log's size");
+        assert_eq!(after.persistent_bytes, full.persistent_bytes,
+            "after the {what} the kept sealed bytes were reused: {} reported, {} on disk",
+            after.persistent_bytes, full.persistent_bytes);
+    };
+
+    let mut next = 200u64;
+    check("seal", &mut || {
+        let pieces = store.sealed_wal_pieces(SHARD).len();
+        append(next, next + 200);
+        next += 200;
+        assert!(store.sealed_wal_pieces(SHARD).len() > pieces, "the appends sealed no new piece");
+    });
+    check("trim", &mut || {
+        let pieces = store.sealed_wal_pieces(SHARD);
+        let last = store.stats(SHARD).last_sequence;
+        let anchor = DurableIndexAnchor::proven_durable_through(SHARD, last);
+        let report = store
+            .gc_whole_sealed_pieces_before_sequence(SHARD, pieces[1].first_sequence, &anchor)
+            .unwrap();
+        assert!(report.dropped_segments > 0, "the trim dropped no sealed piece: {report:?}");
+    });
+    check("rename", &mut || {
+        let newest = wal_segment_pieces(root.path(), SHARD)
+            .into_iter()
+            .filter(|piece| piece.starts_at.is_some())
+            .last()
+            .expect("no sealed piece left to rename");
+        let mut moved = newest.path.clone().into_os_string();
+        moved.push(".moved");
+        std::fs::rename(&newest.path, moved).unwrap();
+    });
+
+    // A TOTAL SUMMED RIGHT AFTER A CHANGE IS NOT KEPT: the directory's time is too recent to
+    // trust, so the next call lists again.
+    let _ = store.stats_without_rescan(SHARD);
+    let before = listings();
+    let _ = store.stats_without_rescan(SHARD);
+    assert_eq!(listings() - before, 1, "a total summed within the settle window was kept");
 }
