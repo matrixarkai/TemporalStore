@@ -9707,6 +9707,10 @@ impl CoreIndex {
             released_buckets,
             // Derived from the refs, which this rebuild re-homes: dropped here and rebuilt on demand.
             bucket_owners: _,
+            // ---- KEPT FROM HERE, NOT FROM THE REBUILD: the reconstruct starts it empty, and it
+            // is the only record of the dirty and deleted bits of released container blocks. Kept
+            // below for the buckets the rebuild still has released. ----
+            released_block_states: _,
             // ---- CARRIED: durable, and the reconstruct has no way to derive it. ----
             // CARRIED TOO, AND FOR THE SAME REASON `objects` IS: these four are the DURABLE
             // authority for which container objects exist and what elements they hold. A
