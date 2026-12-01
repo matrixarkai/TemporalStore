@@ -531,6 +531,8 @@ pub(crate) struct SlicedPass {
     records_failed: usize,
     image_published: bool,
     bytes_written_before_relocation: u64,
+    /// The blocks a per-object merge folds, `(slab, offset)`; `None` for a relocation pass.
+    merge_blocks: Option<HashSet<(u64, u64)>>,
 }
 
 pub(crate) type PassSlot = Arc<Mutex<Option<SlicedPass>>>;
@@ -928,6 +930,89 @@ impl TemporalEngine {
         self.pass_progress(shard_id).1
     }
 
+    /// MERGE ONE OBJECT'S CHOSEN BLOCKS INTO AS FEW AS ITS ELEMENTS FIT. The elements those blocks
+    /// hold are read and re-batched (at most [`super::engine_compaction::CONTAINER_BATCH_ELEMENT_CAP`]
+    /// elements, chunked to the block target) onto the slab the shard's writer is filling, and the
+    /// index is swapped only where an element still names the block it was read from -- the
+    /// slice's copy and install, with its staleness check, so a write that lands meanwhile wins. The
+    /// pass publishes its relocation records before it returns.
+    ///
+    /// Returns `false` without doing anything when another pass holds the shard (a slab is being
+    /// emptied), when the bucket index is not yet confirmed authoritative, or when fewer than two
+    /// blocks were named.
+    pub(crate) fn merge_object_blocks(&self, shard_id: ShardId, candidate: &MergeCandidate) -> Result<bool, Status> {
+        if candidate.blocks.len() < 2 {
+            return Ok(false);
+        }
+        let blocks: HashSet<(u64, u64)> = candidate
+            .blocks
+            .iter()
+            .map(|address| (address.block_slab_id(), address.offset()))
+            .collect();
+        let drain: BTreeSet<u64> = candidate.blocks.iter().map(|address| address.block_slab_id()).collect();
+        let (_, target_block_slab_id) = self.pass_target_slab(shard_id, false)?;
+        {
+            let slot = self.pass_slot(shard_id);
+            let Ok(mut slot) = slot.try_lock() else {
+                return Ok(false);
+            };
+            if slot.is_some() {
+                return Ok(false);
+            }
+            let bytes_written_before_relocation = self.block_store.compaction_write_baseline();
+            let pass = self.shards.with_state(shard_id, |shard| {
+                let shard = shard?;
+                if !self.bucket_index_is_confirmed_authoritative(shard) {
+                    return None;
+                }
+                // The slabs the durable index may name while the merge is unpublished: the tally's
+                // live slabs and every slab the store holds, as a pass pins them.
+                let mut pre_round_slabs = shard
+                    .bucket_index
+                    .block_slab_live
+                    .live_slab_ids()
+                    .collect::<BTreeSet<u64>>();
+                pre_round_slabs.extend(self.block_store.bound_slab_ids());
+                Some(SlicedPass {
+                    target_block_slab_id,
+                    drain_block_slab_ids: drain.clone(),
+                    pre_round_slabs,
+                    remaining_keys: vec![candidate.object_key.clone()],
+                    by_bucket: false,
+                    bucket_cursor: None,
+                    buckets_exhausted: true,
+                    retired_container_wal_blocks: Vec::new(),
+                    wal_placements_seen: HashMap::new(),
+                    relocated_wal_blocks: Vec::new(),
+                    rewritten_block_refs: 0,
+                    moved_bytes: 0,
+                    slices: 0,
+                    pending_relocations: Vec::new(),
+                    records_written: 0,
+                    records_failed: 0,
+                    image_published: false,
+                    bytes_written_before_relocation,
+                    merge_blocks: Some(blocks.clone()),
+                })
+            });
+            let Some(pass) = pass else {
+                return Ok(false);
+            };
+            self.compaction_rounds
+                .write()
+                .expect("compaction round lock poisoned")
+                .insert(shard_id, (target_block_slab_id, target_block_slab_id));
+            self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            *slot = Some(pass);
+        }
+        loop {
+            match self.compact_shard_blocks_slice(shard_id, &drain, 1)? {
+                SliceProgress::Done => return Ok(true),
+                SliceProgress::More => {}
+            }
+        }
+    }
+
     /// ONE STEP OF THE PER-OBJECT MERGE SCAN: the next `max_buckets` routing buckets after `cursor`,
     /// read under the shard READ guard with no block read. For every container object in them, its
     /// distinct blocks, oldest first, go through [`size_tiered_merge_hint`]; an object the hint picks
@@ -1170,7 +1255,8 @@ impl TemporalEngine {
             u64::MAX,
             usize::MAX,
             pass.drain_block_slab_ids.clone(),
-        );
+        )
+        .with_merge_blocks(pass.merge_blocks.clone());
         let bucket_of = |key: &str| block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
         let copy_started = std::time::Instant::now();
         // ONE WRITE FOR THE ROUND. Every block the slice moves is read and encoded first and staged in
@@ -1854,6 +1940,7 @@ impl TemporalEngine {
             records_failed: 0,
             image_published: false,
             bytes_written_before_relocation,
+            merge_blocks: None,
         }))
     }
 
@@ -2094,7 +2181,8 @@ impl TemporalEngine {
             u64::MAX,
             usize::MAX,
             pass.drain_block_slab_ids.clone(),
-        );
+        )
+        .with_merge_blocks(pass.merge_blocks.clone());
         stats.retired_container_wal_blocks = pass
             .retired_container_wal_blocks
             .iter()
@@ -2544,6 +2632,7 @@ mod relocation_barrier_tests {
             relocated_wal_blocks: Vec::new(), rewritten_block_refs: 1, moved_bytes: 0, slices: 1,
             pending_relocations: vec![relocation_pair(0, 0, u32::MAX, &moved)],
             records_written: 0, records_failed: 0, image_published: false, bytes_written_before_relocation: 0,
+            merge_blocks: None,
         }
     }
 

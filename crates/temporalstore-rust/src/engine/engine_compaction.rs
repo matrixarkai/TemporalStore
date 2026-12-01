@@ -306,6 +306,10 @@ pub(super) struct CompactionRewriteStats {
     /// the dead space, so moving it recovers nothing and costs a read, an append and a share of
     /// an index record.
     drain_block_slab_ids: Option<BTreeSet<u64>>,
+    /// THE BLOCKS A PER-OBJECT MERGE FOLDS, by `(slab, offset)`, or `None` for a relocation. When set,
+    /// an address moves exactly when its block is one of these, wherever it sits -- on the writer's
+    /// slab too, which is where an object's newest small blocks are -- and the drain set is not asked.
+    merge_blocks: Option<std::collections::HashSet<(u64, u64)>>,
     /// Blocks left where they are because emptying their slab was not asked for.
     ///
     /// NOT work left behind, and the distinction is the termination argument: a later round will
@@ -474,8 +478,15 @@ impl CompactionRewriteStats {
             budget_bytes: self.budget_bytes,
             budget_block_refs: self.budget_block_refs,
             drain_block_slab_ids: self.drain_block_slab_ids.clone(),
+            merge_blocks: self.merge_blocks.clone(),
             ..Self::default()
         }
+    }
+
+    /// The same round as a per-object merge of exactly `blocks`, or unchanged for `None`.
+    pub(super) fn with_merge_blocks(mut self, blocks: Option<std::collections::HashSet<(u64, u64)>>) -> Self {
+        self.merge_blocks = blocks;
+        self
     }
 
     /// Whether this address should move, charging the budget when it should.
@@ -492,16 +503,25 @@ impl CompactionRewriteStats {
     /// closes.
     pub(super) fn should_relocate(&mut self, address: &ElementEntry) -> bool {
         self.decisions = self.decisions.saturating_add(1);
-        if address.block_slab_id() == self.target_block_slab_id {
-            return false;
-        }
-        if self
-            .drain_block_slab_ids
-            .as_ref()
-            .is_some_and(|drain| !drain.contains(&address.block_slab_id()))
-        {
-            self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(1);
-            return false;
+        if let Some(blocks) = &self.merge_blocks {
+            // A MERGE moves exactly the blocks it folds. A block it has just written has a new offset,
+            // so it is never asked about twice.
+            if !blocks.contains(&(address.block_slab_id(), address.offset())) {
+                self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(1);
+                return false;
+            }
+        } else {
+            if address.block_slab_id() == self.target_block_slab_id {
+                return false;
+            }
+            if self
+                .drain_block_slab_ids
+                .as_ref()
+                .is_some_and(|drain| !drain.contains(&address.block_slab_id()))
+            {
+                self.skipped_off_drain_set = self.skipped_off_drain_set.saturating_add(1);
+                return false;
+            }
         }
         if address.length() > self.budget_bytes || self.budget_block_refs == 0 {
             self.skipped_by_budget = self.skipped_by_budget.saturating_add(1);
@@ -1718,10 +1738,17 @@ fn stage_container_batch<'a>(
     cold_in_batch: &mut bool,
     round: &mut RoundAppends<'a>,
 ) -> usize {
-    let borrowed: Vec<(&[u8], &[u8])> = items
+    #[allow(unused_mut)]
+    let mut borrowed: Vec<(&[u8], &[u8])> = items
         .iter()
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
+    #[cfg(test)]
+    if borrowed.len() > 1 && MERGE_DROPS_AN_ELEMENT_FOR_PLANT.with(|plant| plant.get()) {
+        // The block is written without its last element, while every key -- that one included --
+        // is still pointed at it below.
+        borrowed.pop();
+    }
     // A load pass writes nothing, so it does not encode.
     let bytes = if round_is_loading() {
         Vec::new()
@@ -1751,6 +1778,17 @@ fn stage_container_batch<'a>(
     *cold_in_batch = false;
     folded
 }
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a batch is encoded without its last element while that element's key is still
+    /// pointed at it, so the element is lost. The merge test turns it on around one merge only,
+    /// and must go red with it on. (Dropping the key too would not lose anything: keys and
+    /// destinations are zipped, so the element would keep its old, still readable address.)
+    pub(crate) static MERGE_DROPS_AN_ELEMENT_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 
 /// Batches written and blocks folded into them, so a guard can assert a round actually batched.
 ///

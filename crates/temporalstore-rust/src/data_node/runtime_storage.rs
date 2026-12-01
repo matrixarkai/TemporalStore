@@ -2368,34 +2368,50 @@ fn record_pressure_phases(
         // collection's, above.
         let compaction_leadership = self.shard_leadership(shard_id);
         let compaction_leading = !compaction_leadership.is_known_not_leading();
-        let merge_candidates = if options.enable_block_compaction && compaction_leading {
+        let found = if options.enable_block_compaction && compaction_leading {
             let mut from_first_bucket = None;
             self.inner
                 .engine
                 .merge_scan_step(shard_id, &mut from_first_bucket, crate::engine::MERGE_SCAN_BUCKETS_PER_STEP)
                 .candidates
-                .len()
         } else {
-            0
+            Vec::new()
         };
+        let merge_candidates = found.len();
+        let (merged, merge_status) = self.merge_candidates(shard_id, &found);
+        if !merge_status.ok {
+            status = merge_status;
+        }
+        if merged > 0 {
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_compact_runs += 1;
+            stats.compaction_runs += merged as u64;
+        }
         let compaction_skip = if !options.enable_block_compaction {
             "compact_pages_disabled"
         } else if !compaction_leading {
             "compact_pages_not_leading"
+        } else if merged > 0 {
+            "compact_pages"
         } else if merge_candidates > 0 {
             "compact_pages_merge_pending"
         } else {
             "compact_pages_idle"
         };
-        skipped_stages.push(compaction_skip.to_string());
+        if merged > 0 {
+            executed_stages.push(compaction_skip.to_string());
+        } else {
+            skipped_stages.push(compaction_skip.to_string());
+        }
         spans.close("compact_pages", &executed_stages);
         pressure_decisions.push(storage_manager_pressure_decision(
             "compact_pages",
             options.enable_block_compaction && compaction_leading,
             merge_candidates > 0,
-            false,
+            merged > 0,
             vec![
                 storage_manager_pressure_signal("merge_candidates", merge_candidates as u64, 1),
+                storage_manager_pressure_signal("objects_merged", merged as u64, 1),
                 storage_manager_pressure_signal(
                     "leadership_permits_compaction",
                     u64::from(compaction_leading),
@@ -2403,10 +2419,12 @@ fn record_pressure_phases(
                 ),
             ],
             storage_manager_trigger_reasons(&[(merge_candidates > 0, "merge_candidates")]),
-            Some(if compaction_skip == "compact_pages_not_leading" {
-                format!("compact_pages_not_leading (role={})", compaction_leadership.as_str())
-            } else {
-                compaction_skip.to_string()
+            (merged == 0).then(|| {
+                if compaction_skip == "compact_pages_not_leading" {
+                    format!("compact_pages_not_leading (role={})", compaction_leadership.as_str())
+                } else {
+                    compaction_skip.to_string()
+                }
             }),
         ));
 
