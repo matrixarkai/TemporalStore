@@ -5434,7 +5434,7 @@ mod wal_dump_stage_tests {
                 run(&engine, Command::ListPush { key: "model-list".into(), member: format!("l{item:03}").into_bytes(), left: false });
                 run(&engine, Command::SequenceAdd {
                     key: "model-series".into(),
-                    rows: vec![crate::command_protocol_types::SequenceFeatureRow {
+                    rows: vec![crate::types::SequenceFeatureRow {
                         timestamp_ms: 1_000 + item as u64, gid: item as u64, action_type: 1, duration: 2, author_id: 3,
                     }],
                 });
