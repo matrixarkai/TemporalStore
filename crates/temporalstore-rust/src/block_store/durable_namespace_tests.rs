@@ -688,11 +688,22 @@ fn count_memo_cannot_reuse_a_same_length_same_mtime_replacement() {
         .set_modified(stamp)
         .unwrap();
     super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.set(0));
+    // The process-wide count a server exports moves with the miss too. Other tests may add to it
+    // concurrently, so the check is a lower bound on the move, never an exact total.
+    let exported = |name: &str| crate::durability_metrics::snapshot().get(name).copied().unwrap_or(0);
+    let (reads_before, bytes_before) = (
+        exported("block_store_slab_count_full_read"),
+        exported("block_store_slab_count_full_read_bytes"),
+    );
     assert_eq!(store.slab_block_counts().unwrap()[0].2, 1);
     assert_eq!(
         super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.get()),
         1
     );
+    assert!(exported("block_store_slab_count_full_read") >= reads_before + 1,
+        "a census miss read the slab but the exported count did not move");
+    assert!(exported("block_store_slab_count_full_read_bytes") >= bytes_before + single.len() as u64,
+        "a census miss read {} bytes but the exported byte count did not move by that much", single.len());
     assert_eq!(store.slab_block_counts().unwrap()[0].2, 1);
     assert_eq!(
         super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.get()),
