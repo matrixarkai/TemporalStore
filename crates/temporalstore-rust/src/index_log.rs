@@ -19,6 +19,7 @@ use storage::{
     CapturedPieceIdentity, IndexSegmentSpan, StorageFile, StorageMetadata, INDEX_LOG_SUFFIX,
     INDEX_SEGMENT_UNREFLECTED, LEGACY_INDEX_LOG_SUFFIX,
 };
+pub use storage::{serve_index_log_from_object_store, stop_serving_index_log};
 pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 #[cfg(test)]
 pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
@@ -6930,6 +6931,10 @@ mod gate_records_tests;
 #[cfg(test)]
 #[path = "index_log_group_write_tests.rs"]
 mod index_log_group_write_tests;
+
+#[cfg(test)]
+#[path = "index_log_served_from_matrixobject_tests.rs"]
+mod served_from_matrixobject_tests;
 
 #[cfg(test)]
 mod tests {
