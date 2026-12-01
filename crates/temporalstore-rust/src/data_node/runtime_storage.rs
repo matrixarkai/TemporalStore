@@ -5820,6 +5820,70 @@ mod page_gate_is_timed {
         }
     }
 
+    /// THE DURABLE DUMP SEQUENCE SURVIVES A RESTART WITH NO NEW DUMP. A completed dump records its
+    /// frontier in memory and persists it in the index log's meta record. After a reopen, before any
+    /// dump, the in-memory frontier is gone (CONTROL) and the durable sequence must still read the
+    /// persisted value, as every caller that gates on it expects. Planted fault
+    /// `TS_PLANT_DUMP_SEQUENCE_IGNORES_INDEX_LOG`: only the in-memory frontier is read, and a
+    /// restarted shard reads `None`.
+    #[test]
+    fn the_durable_dump_sequence_survives_a_restart_with_no_new_dump() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let engine = TemporalEngine::with_local_dirs(
+                16 * 1024 * 1024,
+                dir.path().join("cache"),
+                dir.path().join("blocks"),
+                dir.path().join("indexes"),
+            );
+            let response = engine.load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1,
+                table_name: "durable-dump".to_string(),
+                shard_uri: "local://durable-dump/1".to_string(),
+                start_routing_bucket: 0,
+                end_routing_bucket: 63,
+                readonly: false,
+                load_version: 1,
+                local_node_id: Some(1),
+            });
+            assert!(response.status.ok, "load shard 1: {:?}", response.status);
+            engine
+        };
+        let engine = open();
+        for item in 0..64 {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("durable-{item:03}"), value: vec![b'd'; 64] },
+            });
+            assert!(response.status.ok, "write {item}: {:?}", response.status);
+        }
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let dump_options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "CONTROL: the dump did not complete: {dump:?}");
+        engine.flush_shard_index(1);
+        let before = engine.storage_dump_wal_sequence(1);
+        assert!(before.unwrap_or(0) > 0, "CONTROL: the completed dump left no durable sequence");
+        drop(runtime);
+        drop(engine);
+
+        let engine = open();
+        assert!(engine.log_front_inputs(1).0.is_none(), "CONTROL: the reopened shard already holds a frontier in memory");
+        assert_eq!(
+            engine.storage_dump_wal_sequence(1),
+            before,
+            "a restarted shard lost the durable dump sequence before its first dump"
+        );
+    }
+
     /// AN IDLE SLAB-COLLECTION CALL TAKES NO PRESSURE SNAPSHOT. The stage is called on every tick,
     /// so a call with nothing to do must answer from counters. The first call on a fresh cursor
     /// builds one round (CONTROL: the snapshot row counts it); the calls after it, with the gate

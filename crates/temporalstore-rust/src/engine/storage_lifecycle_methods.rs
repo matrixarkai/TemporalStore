@@ -2086,14 +2086,28 @@ impl TemporalEngine {
         (frontier, self.write_ahead_log_store().lowest_registered_sequence(shard_id))
     }
 
-    /// The log sequence the shard's dumps have made durable: the newest dump manifest's, and, since
-    /// a dump writes no manifest file, the frontier the last completed dump recorded in memory.
-    /// Without the second, every caller read `None` after every dump: the slab stage never
-    /// truncated the log, and the quiet-round memo and the undumped-bytes fallback read 0.
+    /// THE LOG SEQUENCE THE SHARD'S DUMPS HAVE MADE DURABLE, and the one place it is read.
+    ///
+    /// The frontier the last completed dump recorded in memory, else the one every completing
+    /// dump persists in the index log's meta record (`IndexLogStore::dumped_wal_sequence`, cached
+    /// after its first read). A dump writes no manifest file, so a manifest is not consulted: it
+    /// read `None` after every dump. The persisted figure is what a restarted shard answers with
+    /// before its first dump; without it every caller read `None` until then.
     pub(crate) fn storage_dump_wal_sequence(&self, shard_id: ShardId) -> Option<u64> {
-        latest_bucket_dump_manifest_shared_at(&self.index_dir, shard_id)
-            .map(|manifest| manifest.wal_sequence)
-            .or_else(|| self.log_front_inputs(shard_id).0)
+        let recorded = self.log_front_inputs(shard_id).0;
+        // Planted: only the in-memory frontier, so a restarted shard reads `None` until it dumps
+        // (`the_durable_dump_sequence_survives_a_restart_with_no_new_dump` must fail).
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_DUMP_SEQUENCE_IGNORES_INDEX_LOG").is_some() {
+            return recorded;
+        }
+        recorded.or_else(|| {
+            self.index_log_store
+                .dumped_wal_sequence(shard_id)
+                .ok()
+                .flatten()
+                .map(|(wal_sequence, _)| wal_sequence)
+        })
     }
 
     /// A dirty generation absent from every dump cannot release its first or unknown log claim.
