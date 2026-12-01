@@ -1368,7 +1368,7 @@ impl TemporalEngine {
                 .unwrap_or(bucket_physical_bytes),
             live_bytes: bucket_logical_bytes,
             stale_bytes: reclaim_stale_bytes,
-            selected_block_slab_ids: drain_block_slab_ids.into_iter().collect(),
+            selected_block_slab_ids: drain_block_slab_ids.iter().copied().collect(),
             compacted_block_slab_id: compaction_report
                 .as_ref()
                 .map(|report| report.compacted_block_slab_id),
