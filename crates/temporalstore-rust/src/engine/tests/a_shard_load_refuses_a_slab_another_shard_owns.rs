@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! A shard's load adopts the slabs its meta lists, and fails when the meta names as its own a
 //! slab another shard already owns.
 
