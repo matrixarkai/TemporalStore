@@ -41,7 +41,7 @@ fn a_dirty_batch_releases_in_one_write_window_and_selects_under_a_read_guard() {
     engine.shards.with_state(1, |state| {
         let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
         assert!(node.dirty() && node.in_memory());
-        assert!(!storage_bucket_internals::inline_string_pages(node));
+        assert!(!storage_bucket_internals::releasable_while_dirty(node));
     });
 
     EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
