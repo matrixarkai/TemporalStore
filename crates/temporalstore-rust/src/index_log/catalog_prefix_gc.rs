@@ -9,7 +9,7 @@ use super::{
     SealedPieceFact,
 };
 use crate::types::ShardId;
-use super::storage::{self, StorageFile, StorageMetadata};
+use super::storage::{self, StorageFile};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
