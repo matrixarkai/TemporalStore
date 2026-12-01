@@ -327,6 +327,36 @@ fn finish_without_image_enabled() -> bool {
     FINISH_WITHOUT_IMAGE.with(std::cell::Cell::get)
 }
 
+/// Drains that ended because their slabs' live count reached zero, before the cursor walked every
+/// bucket, so a test can tell that end from a full walk.
+pub(crate) static DRAINS_ENDED_ON_THE_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a drain is taken as counted out while this many live blocks are still on its slabs.
+    /// The test of the counted-out end must go red with it above zero.
+    pub(super) static COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Whether the maintained per-slab tally shows no live block on any drain slab: O(drain slabs).
+/// Never for a drain of log-resident addresses, which the tally keeps no count for.
+fn drain_counted_out(shard: &ShardState, drain_block_slab_ids: &BTreeSet<u64>) -> bool {
+    #[cfg(test)]
+    let allowed = COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let allowed = 0;
+    let tally = &shard.bucket_index.block_slab_live;
+    tally.is_ready()
+        && !drain_block_slab_ids
+            .iter()
+            .any(|id| crate::wal_record::is_wal_resident(*id))
+        && drain_block_slab_ids
+            .iter()
+            .all(|slab| tally.tally(*slab).block_refs <= allowed)
+}
+
 /// Opts the calling thread into the IMAGE finish until dropped. The test build's default is the
 /// release finish (records only); a test of the image-writing finish says so, on every thread
 /// that runs a pass.
@@ -1400,6 +1430,17 @@ impl TemporalEngine {
             );
             pass.note_slice(shard_id, shard, stats, start_routing_bucket, end_routing_bucket);
             phase_timing("slice", shard_id, slice_started);
+            // A DRAIN ENDS WHEN ITS SLABS COUNT ZERO LIVE BLOCKS, not when the cursor has walked every
+            // bucket of the shard: the buckets after the last one holding a drained block have
+            // nothing to move. The tally is the one `begin_pass` already trusts to skip a pass.
+            if moved.is_ok()
+                && pass.by_bucket
+                && !pass.buckets_exhausted
+                && drain_counted_out(shard, &pass.drain_block_slab_ids)
+            {
+                pass.buckets_exhausted = true;
+                DRAINS_ENDED_ON_THE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let pass_ended = moved.is_err()
                 || if pass.by_bucket {
                     pass.buckets_exhausted
@@ -2268,6 +2309,9 @@ mod off_guard_finish_tests {
             engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
             assert_eq!(engine.registration_count_for_test(1), 0);
         }
+        // The keys sit on the slab the writer is filling, which a pass never drains (it is the pass's
+        // target). Seal it, so the slab these tests drain is one a pass may take.
+        engine.block_store().roll_slab_for_shard(1).unwrap();
         let drain = (0..8).map(|index| {
             let address = engine.string_block_address(1, &format!("key-{index}")).unwrap();
             assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
