@@ -757,3 +757,5 @@ mod a_relocation_dump_refreshes_a_slice_per_round;
 
 #[path = "tests/what_a_point_read_costs_without_a_kept_answer.rs"]
 mod what_a_point_read_costs_without_a_kept_answer;
+#[path = "tests/an_unknown_retention_floor_trims_nothing.rs"]
+mod an_unknown_retention_floor_trims_nothing;

@@ -732,6 +732,8 @@ mod tests {
         ).is_err(), "an unrelated group cannot prove this carrier");
 
         let anchor = crate::wal::DurableIndexAnchor::proven_durable_through(1, last.sequence);
+        // No value is registered here: say so, as a loaded shard's floor starts unknown.
+        engine.wal_store.clear_block_retention_floor(1);
         let report = engine.wal_store.gc_before_sequence(1, last.sequence, &anchor).unwrap();
         assert!(report.records_removed >= 2, "the preceding member must actually be removed");
         let (retained, retained_end) = read_carrier();
