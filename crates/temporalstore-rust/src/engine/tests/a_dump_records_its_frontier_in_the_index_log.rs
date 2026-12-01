@@ -196,6 +196,65 @@ fn an_index_record_after_the_capture_stays_above_the_dumped_frontier() {
     assert!(capped < late, "the dumped index frontier {capped} covers record {late}, which the capture never saw");
 }
 
+/// THE BUCKET DUMP RECORDS: a completing dump writes one record per dumped bucket that held dirty
+/// keys -- naming the bucket, the capture's WAL sequence, and the per-key state of exactly those
+/// keys -- and writes them before the meta record that records its frontier. Every delta walk
+/// passes them over by shape, so a reopen still loads every key.
+#[test]
+fn a_dump_writes_one_record_per_dumped_bucket_before_its_frontier() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    for item in 0..16 {
+        set(&engine, &format!("bucketed-{item:02}"), &[b'a'; 48]);
+    }
+    let dirty: BTreeMap<u32, BTreeSet<String>> = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        shard
+            .dirty_objects
+            .bucket_ids()
+            .map(|bucket| (bucket, shard.dirty_objects.keys_in_bucket(bucket).into_iter().collect()))
+            .collect()
+    });
+    assert!(!dirty.is_empty(), "vacuous: the writes left no bucket dirty");
+    dump_everything(&engine, true);
+
+    let mut records = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    let buckets: BTreeSet<u32> = records.iter().map(|record| record.routing_bucket).collect();
+    assert_eq!(buckets, dirty.keys().copied().collect::<BTreeSet<_>>(), "one record per dirty bucket");
+    assert_eq!(records.len(), buckets.len(), "one record per bucket, not one per key");
+    for record in &records {
+        let keys: BTreeSet<String> = record
+            .key_states
+            .iter()
+            .map(|state| state["key"].as_str().expect("a key state names its key").to_string())
+            .collect();
+        assert_eq!(&keys, &dirty[&record.routing_bucket], "bucket {}", record.routing_bucket);
+        assert!(record.applied_wal_sequence.is_none(), "a bucket dump must not carry a shard anchor");
+        assert!(record.dumped_wal_sequence > 0);
+    }
+    let meta_sequence = engine
+        .index_log_store
+        .read_delta_records(1, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.meta.is_some())
+        .map(|record| record.sequence)
+        .max()
+        .expect("the dump recorded its frontier");
+    assert!(
+        records.iter().all(|record| record.sequence < meta_sequence),
+        "the bucket records must precede the meta record that records the frontier",
+    );
+
+    drop(engine);
+    let reopened = open(dir.path());
+    for item in 0..16 {
+        assert_eq!(get(&reopened, &format!("bucketed-{item:02}")), Some(vec![b'a'; 48]), "bucketed-{item:02}");
+    }
+}
+
 /// THE ROUND AFTER A RELOAD: the in-memory frontier is gone and a bucket's claim is unknown, yet the
 /// round's plan comes from the recorded frontier and lists no block. The control records nothing, and
 /// the same round has to build the whole plan, which lists the dirty buckets' blocks.

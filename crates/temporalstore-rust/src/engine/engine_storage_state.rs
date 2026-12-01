@@ -7191,6 +7191,15 @@ impl DirtyObjectIndex {
             .map(|(routing_bucket, keys)| (*routing_bucket, keys.len() as u64))
     }
 
+    /// The dirty keys of one routing bucket, in key order: what a dump of that bucket captures.
+    pub(super) fn keys_in_bucket(&self, routing_bucket: u32) -> Vec<String> {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => Vec::new(),
+            Some(DirtyKeySet::One(key)) => vec![key.to_string()],
+            Some(DirtyKeySet::Many(keys)) => keys.iter().map(|key| key.to_string()).collect(),
+        }
+    }
+
     /// The routing buckets holding at least one dirty object.
     pub(super) fn bucket_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_bucket.keys().copied()

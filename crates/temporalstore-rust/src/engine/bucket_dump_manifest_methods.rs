@@ -514,6 +514,31 @@ impl TemporalEngine {
         if !retirements.is_empty() {
             captured_bytes = None;
         }
+        // THE PER-BUCKET DUMP RECORDS, taken from the same captured state as the image: for each
+        // dumped bucket, the blocks and per-key state of the keys it held dirty, and the WAL
+        // sequence the capture reflects. Written to the index log after the image is durable and
+        // before the meta record (below). A completing, non-bulk dump only, like the move.
+        let bucket_dumps: Vec<crate::index_log::BucketDump> = if completion.is_some() && !bulk_capture {
+            let dumped_wal_sequence = image_wal_anchor.unwrap_or(0);
+            bucket_summaries
+                .iter()
+                .map(|summary| summary.routing_bucket)
+                .filter_map(|routing_bucket| {
+                    let keys = dump_index_state.dirty_objects.keys_in_bucket(routing_bucket);
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    Some(crate::index_log::BucketDump {
+                        routing_bucket,
+                        dumped_wal_sequence,
+                        items: super::collect_command_index_items(&dump_index_state, &keys, start, end),
+                        key_states: super::capture_key_states(&dump_index_state, &keys),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Dirty-object bookkeeping is process-local and was absent from the decoded
         // checkpoint previously used for this durable report.
         dump_index_state.dirty_objects.clear();
@@ -803,6 +828,11 @@ impl TemporalEngine {
                 let wal_sequence = frontier.wal_sequence
                     .min(base_anchor)
                     .min(base_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
+                // The dumped buckets' own records, then the meta: the order the storage manager
+                // keeps, each slot's index record before the dumped log id.
+                self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                    Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
+                })?;
                 self.index_log_store
                     .set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
                     .map_err(|err| Status::error("slot_dump_failed", format!(
