@@ -3058,6 +3058,18 @@ impl TemporalEngine {
                 shard_id, shard, start, end, &stats.moved,
                 super::recovery_sweep_compact::CompactionIndexRefresh::Complete,
             );
+            // THE MOVED KEYS ARE DIRTY, as a moved string's is (`repoint_resident_string`): the dump
+            // that follows captures the keys its buckets hold dirty, so a container moved here without
+            // being named would leave that dump's record without its new addresses.
+            #[cfg(test)]
+            let mark = !MOVED_KEY_LEFT_CLEAN.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let mark = true;
+            if mark && !stats.moved.is_empty() {
+                for key in &keys {
+                    super::storage_bucket_internals::mark_object_dirty(shard, key.as_ref(), start, end);
+                }
+            }
             let mut retired = 0usize;
             for (object_id, element_name) in &stats.retired_container_wal_blocks {
                 shard.wal_resident_blocks.remove(
@@ -3345,6 +3357,17 @@ impl TemporalEngine {
             .any_shared_object_key(key.as_ref())
             .unwrap_or_else(|| key.clone());
         shard.set_string_address(stored_key, &durable);
+        // THE MOVED KEY IS DIRTY. Its new address is in memory only until a dump captures it, and a
+        // dump captures the keys its buckets hold dirty: re-filing the bucket without naming the key
+        // left the next dump's record without the new address, the dump then cleared the claim on
+        // the source record, the log was trimmed past it, and a reload lost the value.
+        #[cfg(test)]
+        let mark = !MOVED_KEY_LEFT_CLEAN.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let mark = true;
+        if mark {
+            super::storage_bucket_internals::mark_object_dirty_at_bucket(shard, key.as_ref(), routing_bucket);
+        }
         super::upsert_bucket_index_block(
             shard,
             shard_id,
@@ -4852,4 +4875,10 @@ thread_local! {
     static BEFORE_CHECKED_REPLAY_REBUILD: std::cell::RefCell<
         Option<Box<dyn FnOnce(&TemporalEngine, ShardId)>>,
     > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Plant: a value moved out of the log re-files its bucket but leaves its key clean.
+    pub(crate) static MOVED_KEY_LEFT_CLEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

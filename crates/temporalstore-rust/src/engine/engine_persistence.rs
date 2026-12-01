@@ -660,7 +660,17 @@ impl TemporalEngine {
         let ignore = IGNORE_BUCKET_RECORDS_AT_LOAD.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let ignore = false;
+        // The supersede below (a record's element rows replace an older record's) is right only
+        // oldest first, which is the order the log hands them over in.
+        let mut last_sequence: Option<u64> = None;
         let read = self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
+            debug_assert!(
+                last_sequence.map_or(true, |last| record.sequence > last),
+                "bucket dump records must fold oldest first: {} after {:?}",
+                record.sequence,
+                last_sequence,
+            );
+            last_sequence = Some(record.sequence);
             if ignore || record.dumped_wal_sequence <= base_anchor {
                 return;
             }
@@ -681,6 +691,19 @@ impl TemporalEngine {
             };
             fold_planned_index_delta(&mut shard.bucket_index, &covered, &record.items, &mode);
             apply_key_states(shard, &record.key_states);
+            // A RECORD'S ELEMENT ROWS REPLACE AN OLDER RECORD'S FOR THE SAME KEY. They are the key's
+            // whole element set at that dump, so a row an older record carried for a key this one
+            // names is an element removed in between: kept, it would come back on load whenever its
+            // block is still live for the elements that stayed.
+            #[cfg(test)]
+            let keep_superseded = KEEP_SUPERSEDED_ELEMENT_ROWS.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let keep_superseded = false;
+            if !keep_superseded {
+                carried_container_elements.retain(|blob| {
+                    blob.get("key").and_then(|value| value.as_str()).map_or(true, |key| !covered.contains(key))
+                });
+            }
             for blob in &record.key_states {
                 if CARRIED_CONTAINER_FIELDS.iter().any(|field| blob.get(field).is_some()) {
                     carried_container_elements.push(blob.clone());
@@ -2304,6 +2327,8 @@ thread_local! {
 thread_local! {
     /// Plant: the load folds no bucket dump record.
     pub(crate) static IGNORE_BUCKET_RECORDS_AT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Plant: an older record's element rows survive a newer record that names the same key.
+    pub(crate) static KEEP_SUPERSEDED_ELEMENT_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
