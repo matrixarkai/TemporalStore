@@ -75,7 +75,7 @@ pub(crate) use record::block_index_checksums_enabled;
 
 use paths::{
     delayed_destroy_dir, delayed_destroy_path, slab_manifest_path, file_created_unix_ms,
-    file_modified_unix_ms, now_unix_ms, slab_path_of, sync_dir,
+    ensure_slab_dir, file_modified_unix_ms, now_unix_ms, slab_path_of, sync_dir,
     sync_parent_dir, system_time_unix_ms,
 };
 #[cfg(test)]
