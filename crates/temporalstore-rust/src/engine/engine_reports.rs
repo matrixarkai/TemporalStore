@@ -1002,14 +1002,6 @@ pub struct BucketDumpFaultScenarioReport {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketDumpManifestChainIssue {
-    pub manifest_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_manifest_id: Option<String>,
-    pub reason: String,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketDumpManifestPrunePlan {
     pub shard_id: ShardId,
     pub retained_manifest_ids: Vec<String>,

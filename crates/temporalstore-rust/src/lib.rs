@@ -182,11 +182,11 @@ pub use e2e::{
 pub use engine::golden::{native_api_golden_corpus_report, native_feature_sequence_golden_corpus_report};
 pub use engine::reports::{
     GoldenCaseReport, GoldenCorpusReport, RustStorageObservation, ShardCompactionReport,
-    ShardCompactionUtilityReport, ShardExpirySweepReport, BucketDumpFaultMatrixReport,
+    ShardCompactionUtilityReport, ShardExpirySweepReport,
     BucketDumpFaultScenarioReport, BucketDumpFollowerReplayCursor, BucketDumpFollowerRetentionBlock,
     BucketGauge, BucketGaugeSweep,
     BucketDumpInstallMarker, BucketDumpInstallPreflightReport, BucketDumpInstallRollForwardReport,
-    BucketDumpManifest, BucketDumpManifestChainIssue, BucketDumpManifestPrunePlan,
+    BucketDumpManifest, BucketDumpManifestPrunePlan,
     BucketDumpManifestPruneReport, BucketDumpRaftSnapshotRef, BucketDumpRaftSnapshotRetentionBlock,
     BucketStorageSummary, StorageCacheInspectionReport, StorageCacheInvalidateBucketRequest,
     StorageCacheBucketSummary, StorageCacheWarmupReport, StorageDataStructureApiParityReport,

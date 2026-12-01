@@ -972,8 +972,8 @@ impl TemporalEngine {
     /// EVERY live one: measured at 32,000 records it is 575 ms and 32,000 reads, about a fifth
     /// of a maintenance round, growing with the store.
     ///
-    /// The maintenance cycle wants this report for `manifest_chain_issues`, the two dump
-    /// sequences and the two replay sequences -- none of which reads a block. It never consults
+    /// The maintenance cycle wants this report for the two dump sequences and the two replay
+    /// sequences -- none of which reads a block. It never consults
     /// `unreadable_page_refs` or `unreadable_page_bytes`, but it does CARRY them in the report it
     /// returns, so simply not filling them in would be a silent lie to whoever reads that report.
     /// Sampling is the honest version: corruption is still found, over rounds rather than all in

@@ -296,30 +296,6 @@ pub(super) fn bucket_dump_install_phase_rank(phase: &str) -> u8 {
     }
 }
 
-pub(super) fn bucket_dump_manifest_chain_issues<M>(
-    manifests: &[M],
-) -> Vec<BucketDumpManifestChainIssue>
-where
-    M: std::borrow::Borrow<BucketDumpManifest>,
-{
-    let manifest_ids = manifests
-        .iter()
-        .map(|manifest| manifest.borrow().manifest_id.clone())
-        .collect::<BTreeSet<_>>();
-    manifests
-        .iter()
-        .map(std::borrow::Borrow::borrow)
-        .filter_map(|manifest| {
-            let parent = manifest.parent_manifest_id.as_ref()?;
-            (!manifest_ids.contains(parent)).then(|| BucketDumpManifestChainIssue {
-                manifest_id: manifest.manifest_id.clone(),
-                parent_manifest_id: Some(parent.clone()),
-                reason: "missing_parent_manifest".to_string(),
-            })
-        })
-        .collect()
-}
-
 /// Manifests retained unconditionally: the NEWEST one, and nothing else.
 ///
 /// Each manifest embeds a complete, self-contained index (`index_bytes`), and installing one
