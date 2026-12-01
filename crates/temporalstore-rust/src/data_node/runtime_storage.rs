@@ -8,7 +8,7 @@
 mod scalar_pressure_tests;
 
 use super::round_budget::{
-    options_for_slot, BoundedStage, HeavySlot, BlockGcCursor, ReclaimVictim, ShardRoundState, StageBudget,
+    options_for_slot, BoundedStage, HeavySlot, BlockGcCursor, IndexGcCursor, ReclaimVictim, ShardRoundState, StageBudget,
     StageContext, StageProgress, StageStep,
 };
 use super::*;
@@ -4795,6 +4795,304 @@ impl BoundedStage for BlockGcStage<'_> {
         context: &StageContext<'_>,
     ) -> StageStep {
         self.run(shard, cursor, budget, context).0
+    }
+}
+
+/// The request the index-log collection runs with: no dump, no prune, no roll-forward (those are
+/// the reclaim_wal stage's), and the caller's retention owners, so the floor honours every reader.
+fn periodic_index_gc_request(shard_id: ShardId, options: &StorageManagerOptions) -> StorageLifecycleRequest {
+    StorageLifecycleRequest {
+        item_amplification_full_dump_ppm: 0,
+        shard_id,
+        selected_dump_buckets: Vec::new(),
+        max_dump_buckets_per_round: 0,
+        min_undumped_wal_records: u64::MAX,
+        min_undumped_wal_bytes: 0,
+        purge_delayed_destroy: false,
+        purge_delayed_destroy_slab_ids: None,
+        prune_bucket_dump_manifests: false,
+        roll_forward_bucket_dump_installs: false,
+        follower_replay_cursors: options.follower_replay_cursors.clone(),
+        block_gc_shared_store_cursors: options.block_gc_shared_store_cursors.clone(),
+        block_gc_raft_snapshot_refs: options.raft_snapshot_refs.clone(),
+        block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
+        block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
+        block_gc_delayed_destroy_grace_ms:
+            crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+        warm_cache: false,
+    }
+}
+
+// Collection attempts the index stage made past its gate and its memo, on this thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_STAGE_COLLECTION_ATTEMPTS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// PLANT: the stage forgets its memo, so a log over the floor with nothing to collect builds
+    /// its floor on every call (`an_index_stage_with_nothing_to_collect_waits_for_the_frontier`
+    /// must fail).
+    pub(crate) static INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Index-log collection as a stage called on every tick, with no slot gate and no round in front
+/// of it. The call decides for itself, from counters first:
+///
+/// 1. a covered prefix a collection already admitted continues, one bounded step;
+/// 2. a log under the collection floor (1 MiB) is idle -- one lock, two maintained totals, no
+///    walk, no `stat`, no plan;
+/// 3. a log over the floor whose last attempt collected nothing is idle while the recorded dump
+///    frontier stands, since only a dump moves the floor the collection truncates below;
+/// 4. otherwise it collects, at most the per-round entry budget.
+///
+/// It builds no pressure snapshot and no lifecycle plan on any path.
+pub(crate) struct IndexGcStage<'a> {
+    pub(crate) runtime: &'a DataNodeRuntime,
+}
+
+impl IndexGcStage<'_> {
+    pub(crate) fn run(
+        &self,
+        shard: ShardId,
+        cursor: &mut IndexGcCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> (StageStep, StorageManagerLoopReport) {
+        let started = std::time::Instant::now();
+        let options = context.options;
+        let engine = &self.runtime.inner.engine;
+        let idle = || {
+            (
+                StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() },
+                index_step_report(shard, Status::ok(), started, false),
+            )
+        };
+        if !options.enable_index_gc {
+            return idle();
+        }
+        match engine.resume_periodic_index_prefix(
+            shard,
+            options.index_gc_max_entries_per_round,
+            &options.follower_replay_cursors,
+            &options.raft_snapshot_refs,
+        ) {
+            Ok(Some(step)) => {
+                let pending = matches!(step, crate::index_log::CatalogPrefixStep::Pending);
+                let removed = matches!(step, crate::index_log::CatalogPrefixStep::Removed(_));
+                budget.spend(1);
+                cursor.frontier_seen = None;
+                self.count_run();
+                return (
+                    StageStep {
+                        progress: if pending { StageProgress::More } else { StageProgress::Done },
+                        work_done: u64::from(pending || removed),
+                        status: Status::ok(),
+                    },
+                    index_step_report(shard, Status::ok(), started, true),
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(shard_id = shard, %error, "resuming a covered index prefix failed");
+            }
+        }
+        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        if floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
+            return idle();
+        }
+        let frontier = engine.index_log_store().dumped_wal_sequence(shard).ok().flatten();
+        #[cfg(test)]
+        let memo_forgotten = INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let memo_forgotten = false;
+        if !memo_forgotten && cursor.frontier_seen == Some(frontier) {
+            return idle();
+        }
+        #[cfg(test)]
+        INDEX_STAGE_COLLECTION_ATTEMPTS.with(|cell| cell.set(cell.get() + 1));
+        let (gc, timing) = engine.apply_periodic_index_gc_timed(
+            periodic_index_gc_request(shard, options),
+            None,
+            options.index_gc_max_entries_per_round,
+        );
+        record_index_stage_phase(&self.runtime.inner, "gc_plan", timing.lifecycle_plan);
+        record_index_stage_phase(&self.runtime.inner, "wal_plan", timing.wal_plan);
+        record_index_stage_phase(&self.runtime.inner, "collect", timing.collect);
+        self.count_run();
+        let pending = gc.skipped_reason == "covered sealed prefix continuation pending";
+        cursor.frontier_seen = if gc.applied || pending { None } else { Some(frontier) };
+        budget.spend(gc.records_removed as u64);
+        (
+            StageStep {
+                progress: if pending { StageProgress::More } else { StageProgress::Done },
+                work_done: gc.records_removed as u64,
+                status: Status::ok(),
+            },
+            index_step_report(shard, Status::ok(), started, true),
+        )
+    }
+
+    fn count_run(&self) {
+        self.runtime
+            .inner
+            .stats
+            .lock()
+            .expect("runtime stats lock poisoned")
+            .storage_manager_index_gc_runs += 1;
+    }
+}
+
+impl BoundedStage for IndexGcStage<'_> {
+    type Cursor = IndexGcCursor;
+    const NAME: &'static str = "reclaim_index";
+
+    fn step(
+        &self,
+        shard: ShardId,
+        cursor: &mut IndexGcCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> StageStep {
+        self.run(shard, cursor, budget, context).0
+    }
+}
+
+/// The loop report of an index-stage call: it builds no round, so this carries only what ran.
+fn index_step_report(
+    shard_id: ShardId,
+    status: Status,
+    started: std::time::Instant,
+    worked: bool,
+) -> StorageManagerLoopReport {
+    let mut report = reclaim_step_report(shard_id, status, started, false);
+    if worked {
+        report.executed_stages = vec!["reclaim_index".to_string()];
+        report.skipped_stages = Vec::new();
+    } else {
+        report.skipped_stages = vec!["reclaim_index_idle".to_string()];
+    }
+    report
+}
+
+#[cfg(test)]
+mod index_gc_stage_tests {
+    use super::*;
+
+    const SHARD: u64 = 1;
+
+    fn runtime_over(root: &std::path::Path) -> (TemporalEngine, DataNodeRuntime) {
+        let engine = TemporalEngine::with_local_dirs(64 << 20,
+            root.join("cache"), root.join("blocks"), root.join("indexes"));
+        engine.load_shard(SHARD);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4,
+                max_background_queue_depth: 2 });
+        (engine, runtime)
+    }
+
+    fn write(engine: &TemporalEngine, item: usize) {
+        assert!(engine.execute(crate::types::ExecuteRequest { shard_id: SHARD,
+            command: crate::types::Command::StringSet {
+                key: format!("index-stage-{item:07}"), value: vec![b'i'; 64],
+            },
+        }).status.ok);
+    }
+
+    fn call(runtime: &DataNodeRuntime, cursor: &mut IndexGcCursor, options: &StorageManagerOptions) -> StageProgress {
+        let mut budget = StageBudget::new(Duration::from_millis(10), u64::MAX);
+        let context = StageContext { options, plan: None };
+        IndexGcStage { runtime }.run(SHARD, cursor, &mut budget, &context).0.progress
+    }
+
+    fn attempts() -> u64 {
+        INDEX_STAGE_COLLECTION_ATTEMPTS.with(std::cell::Cell::get)
+    }
+
+    /// AN IDLE CALL BUILDS NOTHING: under the floor, three calls are three idle answers, with no
+    /// collection attempt and no maintenance round counted.
+    #[test]
+    fn an_index_stage_under_its_floor_answers_idle_and_builds_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(root.path());
+        for item in 0..32 {
+            write(&engine, item);
+        }
+        let options = StorageManagerOptions::default();
+        let rounds_before = runtime.stats().storage_manager_runs;
+        let attempts_before = attempts();
+        let mut cursor = IndexGcCursor::default();
+        for _ in 0..3 {
+            assert_eq!(call(&runtime, &mut cursor, &options), StageProgress::Idle);
+        }
+        assert_eq!(attempts(), attempts_before, "no collection was attempted");
+        assert_eq!(runtime.stats().storage_manager_runs, rounds_before, "no round was built");
+    }
+
+    fn over_the_floor(engine: &TemporalEngine) {
+        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        let mut item = 0;
+        while engine.index_log_store().log_len_bytes_unflushed(SHARD) < floor {
+            write(engine, item);
+            item += 1;
+            assert!(item < 400_000, "PRECONDITION: the index log grows with writes");
+        }
+    }
+
+    /// OVER THE FLOOR WITH NOTHING TO COLLECT, THE STAGE WAITS FOR THE FRONTIER. The first call
+    /// attempts and collects nothing (no dump has recorded a frontier); the next calls answer
+    /// idle without attempting; once a dump records a frontier, the stage attempts again.
+    #[test]
+    fn an_index_stage_with_nothing_to_collect_waits_for_the_frontier() {
+        let _value_once = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(root.path());
+        over_the_floor(&engine);
+        let options = StorageManagerOptions::default();
+        let mut cursor = IndexGcCursor::default();
+        let before = attempts();
+        call(&runtime, &mut cursor, &options);
+        assert_eq!(attempts(), before + 1, "the first call over the floor attempts");
+        assert!(cursor.frontier_seen.is_some(), "PRECONDITION: it collected nothing: {cursor:?}");
+        for _ in 0..3 {
+            assert_eq!(call(&runtime, &mut cursor, &options), StageProgress::Idle);
+        }
+        assert_eq!(attempts(), before + 1, "no attempt while the frontier stands");
+        // A dump records a frontier.
+        runtime.run_storage_manager_once(SHARD, StorageManagerOptions {
+            min_undumped_wal_records: 1,
+            ..StorageManagerOptions::default()
+        });
+        assert_ne!(
+            Some(engine.index_log_store().dumped_wal_sequence(SHARD).ok().flatten()),
+            cursor.frontier_seen,
+            "PRECONDITION: the dump moved the recorded frontier"
+        );
+        call(&runtime, &mut cursor, &options);
+        assert_eq!(attempts(), before + 2, "a moved frontier opens a new attempt");
+    }
+
+    /// PLANT for the guard above: a stage that forgets its memo attempts on every call.
+    #[test]
+    fn an_index_stage_that_forgets_its_memo_attempts_every_call() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT.with(|cell| cell.set(false));
+            }
+        }
+        let _reset = Reset;
+        INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT.with(|cell| cell.set(true));
+        let _value_once = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(root.path());
+        over_the_floor(&engine);
+        let options = StorageManagerOptions::default();
+        let mut cursor = IndexGcCursor::default();
+        let before = attempts();
+        for _ in 0..4 {
+            call(&runtime, &mut cursor, &options);
+        }
+        assert_eq!(attempts(), before + 4);
     }
 }
 

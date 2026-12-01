@@ -136,6 +136,18 @@ pub(crate) struct RoundPlan {
 pub(crate) struct StageCursors {
     pub(crate) compaction: super::compaction_stage::CompactionCursor,
     pub(crate) page: BlockGcCursor,
+    pub(crate) index: IndexGcCursor,
+}
+
+/// What the index-log collection stage keeps between ticks.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexGcCursor {
+    /// The recorded dump frontier (WAL, index log) at the last collection attempt that removed
+    /// nothing and left nothing pending. The floor a collection truncates below moves only when a
+    /// dump records a new frontier, so while this one stands an attempt would build the same floor
+    /// to remove the same nothing: the stage answers idle instead. `None` = no such attempt since
+    /// the last one that progressed.
+    pub(crate) frontier_seen: Option<Option<(u64, u64)>>,
 }
 
 /// Where the page-GC stage resumes: the highest candidate slab its last bounded round examined.
