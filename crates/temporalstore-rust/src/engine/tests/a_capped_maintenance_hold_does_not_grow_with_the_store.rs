@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A CAPPED MAINTENANCE HOLD DOES NOT GROW WITH THE STORE.
+//! A CAPPED MAINTENANCE HOLD DOES NOT GROW WITH THE STORE PAST ITS CAP.
 //!
 //! Each capped maintenance step takes its write hold through `with_state_mut_capped` and reports
 //! the entries it visited. A hold's TIME cannot gate CI; its entry COUNT can. This file runs the
-//! same pass over two store sizes, five times apart, and asserts each step's largest hold is the
-//! same at both -- a step whose hold grew with the store has lost its cap.
+//! same pass over two store sizes, five times apart, and asserts each step's largest hold stays
+//! within what the step's cap allows -- a hold past it has lost its cap.
 //!
-//! The store is spread over 1,024 routing buckets, so a bucket holds several keys and a round that
-//! counted only buckets would grow with the store.
+//! The store is spread over 1,024 routing buckets, so a bucket holds several keys. A compaction
+//! round is capped by buckets and bytes, so its hold follows the keys its buckets hold.
 
 use super::*;
 use crate::engine::shard_guard::{capped_step_report, reset_capped_steps, set_hold_probe};
@@ -37,6 +37,8 @@ impl Drop for FinishMode {
 const ROUTING_END: u32 = 1023;
 const SMALL: usize = 2_000;
 const LARGE: usize = 10_000;
+/// The buckets one round of these passes takes.
+const ROUND_BUCKETS: usize = 200;
 
 fn engine_at(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -76,7 +78,7 @@ fn largest_holds_with(keys: usize, records_only: bool) -> (std::collections::BTr
     reset_capped_steps();
     let whole_before = whole_shard_finishes_on_this_thread_for_test();
     set_hold_probe(true);
-    let result = engine.compact_shard_blocks_draining_sliced(1, drain, 200);
+    let result = engine.compact_shard_blocks_draining_sliced(1, drain, ROUND_BUCKETS);
     set_hold_probe(false);
     result.expect("the pass failed");
     let whole = whole_shard_finishes_on_this_thread_for_test() - whole_before;
@@ -93,22 +95,28 @@ fn largest_holds(keys: usize) -> std::collections::BTreeMap<&'static str, u64> {
     holds
 }
 
+/// A COMPACTION HOLD IS BOUNDED BY THE ROUND'S BUCKETS. A round is capped by its routing buckets
+/// and its bytes only, so a hold's entry count follows how many keys the round's buckets hold: it
+/// grows with key density, and never past the round's buckets (plus the one bucket a round can pass
+/// its cap by, since a bucket is taken whole). Checked at two densities, five times apart; half again
+/// is allowed for an uneven spread of keys over buckets. A hold over this bound took more buckets
+/// than the round's cap, or the whole shard.
 #[test]
-fn every_capped_compaction_hold_is_the_same_size_at_two_store_sizes() {
-    let small = largest_holds(SMALL);
-    let large = largest_holds(LARGE);
-    for step in ["compaction_scan", "compaction_install"] {
-        let s = *small.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {SMALL} keys"));
-        let l = *large.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {LARGE} keys"));
-        assert!(s > 0, "{step}: its largest hold visited nothing, so this measures nothing");
-        // Whole buckets are taken, so a round can pass its cap by one bucket's keys: allow that
-        // slack, never growth with the store.
-        assert!(
-            l <= s + s / 2,
-            "{step}: its largest hold visited {s} entries at {SMALL} keys and {l} at {LARGE}. A capped \
-             hold does not grow with the store"
-        );
-        println!("{step}: largest hold {s} entries at {SMALL} keys, {l} at {LARGE}");
+fn every_compaction_hold_is_bounded_by_the_rounds_buckets() {
+    for keys in [SMALL, LARGE] {
+        let holds = largest_holds(keys);
+        let per_bucket = keys.div_ceil(ROUTING_END as usize + 1);
+        let bound = ((ROUND_BUCKETS + 1) * per_bucket * 3 / 2) as u64;
+        for step in ["compaction_scan", "compaction_install"] {
+            let largest = *holds.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {keys} keys"));
+            assert!(largest > 0, "{step}: its largest hold visited nothing at {keys} keys, so this measures nothing");
+            assert!(
+                largest <= bound,
+                "{step}: its largest hold visited {largest} entries at {keys} keys, over {bound} for \
+                 {ROUND_BUCKETS} buckets of about {per_bucket} keys"
+            );
+            println!("{step}: largest hold {largest} entries at {keys} keys (bound {bound})");
+        }
     }
 }
 
@@ -142,24 +150,47 @@ fn admin_largest_holds(keys: usize) -> std::collections::BTreeMap<&'static str, 
     capped_step_report().into_iter().map(|row| (row.step, row.entries_max)).collect()
 }
 
-/// THE ADMIN COMPACTION'S HOLDS DO NOT GROW WITH THE STORE EITHER. The operator's compact request
-/// relocates every live block; it runs the same sliced pass, so its largest scan and install holds
-/// are the same size at two store sizes, five times apart.
+/// THE ADMIN COMPACTION'S HOLDS ARE BOUNDED BY ITS ROUND'S BUCKETS TOO. The operator's compact
+/// request relocates every live block through the same sliced pass, [`COMPACTION_ROUND_BUCKETS`] at
+/// a time, so at two densities each scan and install hold stays within the entries of that many
+/// buckets plus one, with half again for an uneven spread.
 #[test]
-fn the_admin_compactions_holds_are_the_same_size_at_two_store_sizes() {
-    let small = admin_largest_holds(SMALL);
-    let large = admin_largest_holds(LARGE);
-    for step in ["compaction_scan", "compaction_install"] {
-        let s = *small.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {SMALL} keys"));
-        let l = *large.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {LARGE} keys"));
-        assert!(s > 0, "{step}: its largest hold visited nothing, so this measures nothing");
-        assert!(
-            l <= s + s / 2,
-            "{step}: the admin compaction's largest hold visited {s} entries at {SMALL} keys and {l} at \
-             {LARGE}. A capped hold does not grow with the store"
-        );
-        println!("admin {step}: largest hold {s} entries at {SMALL} keys, {l} at {LARGE}");
+fn the_admin_compactions_holds_are_bounded_by_the_rounds_buckets() {
+    let round = crate::engine::COMPACTION_ROUND_BUCKETS;
+    for keys in [SMALL, LARGE] {
+        let holds = admin_largest_holds(keys);
+        let per_bucket = keys.div_ceil(ROUTING_END as usize + 1);
+        let bound = ((round + 1) * per_bucket * 3 / 2) as u64;
+        for step in ["compaction_scan", "compaction_install"] {
+            let largest = *holds.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {keys} keys"));
+            assert!(largest > 0, "{step}: its largest hold visited nothing at {keys} keys, so this measures nothing");
+            assert!(
+                largest <= bound,
+                "{step}: the admin compaction's largest hold visited {largest} entries at {keys} keys, \
+                 over {bound} for {round} buckets of about {per_bucket} keys"
+            );
+            println!("admin {step}: largest hold {largest} entries at {keys} keys (bound {bound})");
+        }
     }
+}
+
+/// PLANT: a round that ignores its bucket cap stops on its bytes only, and at the dense store its
+/// largest hold must then break the bound the guard above holds every round to. If it does not, the
+/// guard cannot tell a round that kept its buckets from one that did not.
+#[test]
+fn a_round_planted_to_ignore_its_buckets_breaks_the_bound() {
+    let planted = &crate::engine::recovery_sweep_compact::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
+    planted.with(|cell| cell.set(true));
+    let holds = std::panic::catch_unwind(|| largest_holds(LARGE));
+    planted.with(|cell| cell.set(false));
+    let holds = holds.expect("the planted pass failed");
+    let per_bucket = LARGE.div_ceil(ROUTING_END as usize + 1);
+    let bound = ((ROUND_BUCKETS + 1) * per_bucket * 3 / 2) as u64;
+    let largest = *holds.get("compaction_install").expect("the install took no capped hold");
+    assert!(
+        largest > bound,
+        "PLANT: a round that ignored its buckets installed {largest} entries, within the {bound} bound"
+    );
 }
 
 /// THE IMAGE FALLBACK IS A HOLD THAT GROWS WITH THE STORE, AND IS COUNTED AS ONE. When the finish
@@ -183,12 +214,12 @@ fn a_finish_that_captures_the_whole_shard_is_counted_as_a_store_sized_hold() {
     println!("image finish hold {install} entries, records-only {capped}, at {SMALL} keys");
 }
 
-/// LARGE VALUES HIT THE BYTE CAP BEFORE THE OBJECT CAP. 120 values of 48 KiB, about one a bucket:
-/// the object cap (200) and the block cap (2,048) would take them all in one install, 5.6 MiB of
-/// copying. The 1 MiB byte cap stops a round after about 22 of them -- one bucket over is allowed,
+/// LARGE VALUES HIT THE BYTE CAP BEFORE THE BUCKET CAP. 120 values of 48 KiB, about one a bucket:
+/// the round's 200 buckets would take them all in one install, 5.6 MiB of copying. The 1 MiB byte
+/// cap stops a round after about 22 of them -- one bucket over is allowed,
 /// since a bucket is taken whole -- and every value still moves and reads back.
 #[test]
-fn large_values_hit_the_byte_cap_before_the_object_cap() {
+fn large_values_hit_the_byte_cap_before_the_bucket_cap() {
     const VALUES: usize = 120;
     const VALUE_BYTES: usize = 48 * 1024;
     let _mode = FinishMode::records_only(true);
