@@ -16,7 +16,7 @@ const WATERMARK_FORMAT: &[u8; 8] = b"TSRANGE2";
 const WATERMARK_NAME: &str = "slab-restore-watermark";
 
 pub(super) fn read_restore_watermark(root: &Path) -> io::Result<Option<(u64, u64)>> {
-    let bytes = match std::fs::read(root.join(WATERMARK_NAME)) {
+    let bytes = match crate::served_storage::read(root.join(WATERMARK_NAME)) {
         Ok(bytes) => bytes,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
@@ -57,10 +57,10 @@ pub(super) fn persist_restore_watermark(
 
 fn persist_restore_metadata(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temp = path.with_extension("tmp");
-    let mut file = std::fs::File::create(&temp)?;
+    let mut file = crate::served_storage::create(&temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    std::fs::rename(temp, path)?;
+    crate::served_storage::rename(temp, path)?;
     super::sync_parent_dir(path)
 }
 
@@ -73,7 +73,7 @@ pub(super) fn persist_lazy_manifest(root: &Path, generation: &str, bytes: &[u8])
         return Err(invalid("invalid checkpoint generation fingerprint"));
     }
     let path = root.join(format!("lazy-checkpoint-{generation}.manifest"));
-    match std::fs::read(&path) {
+    match crate::served_storage::read(&path) {
         Ok(existing) if existing == bytes => Ok(()),
         Ok(_) => Err(invalid("saved lazy checkpoint manifest changed")),
         Err(error) if error.kind() == ErrorKind::NotFound => persist_restore_metadata(&path, bytes),
@@ -82,7 +82,7 @@ pub(super) fn persist_lazy_manifest(root: &Path, generation: &str, bytes: &[u8])
 }
 
 pub(super) fn read_lazy_manifests(root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
-    let entries = match std::fs::read_dir(root) {
+    let entries = match crate::served_storage::list(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -101,13 +101,13 @@ pub(super) fn read_lazy_manifests(root: &Path) -> io::Result<Vec<(String, Vec<u8
         if !valid_generation(generation) {
             return Err(invalid("invalid saved lazy checkpoint name"));
         }
-        manifests.push((generation.to_owned(), std::fs::read(entry.path())?));
+        manifests.push((generation.to_owned(), crate::served_storage::read(entry.path())?));
     }
     Ok(manifests)
 }
 
 pub(super) fn has_lazy_manifests(root: &Path) -> io::Result<bool> {
-    let entries = match std::fs::read_dir(root) {
+    let entries = match crate::served_storage::list(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -145,7 +145,7 @@ pub(super) fn load_or_bind_checkpoint(
     let path = inner
         .root
         .join(format!("slab-restore-{generation}.bindings"));
-    let bytes = inner.unlocked(|| Ok(match std::fs::read(&path) {
+    let bytes = inner.unlocked(|| Ok(match crate::served_storage::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
