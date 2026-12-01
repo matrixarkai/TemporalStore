@@ -1458,6 +1458,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shards_meta_lists_its_own_and_unowned_slabs_and_no_other_shards() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let mine = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        let other_shards = store.roll_slab_for_shard(8).unwrap().new_block_slab_id;
+        let listed = store.shard_meta_slab_catalog(7, 3);
+        assert!(listed.iter().any(|slab| slab.block_slab_id == mine && slab.owner_shard_id == Some(7)));
+        assert!(listed.iter().all(|slab| slab.block_slab_id != other_shards), "{listed:?}");
+        assert!(listed.iter().all(|slab| slab.owner_shard_id.is_none() || slab.owner_shard_id == Some(7)));
+        assert!(listed.iter().all(|slab| slab.version == 3));
+    }
+
+    #[test]
     fn a_roll_whose_slab_record_fails_writes_no_new_slab() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());

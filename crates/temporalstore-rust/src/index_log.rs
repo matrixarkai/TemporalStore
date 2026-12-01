@@ -1985,11 +1985,16 @@ pub struct SlabCatalogEntry {
     pub last_block_id: Option<u64>,
     #[serde(default)]
     pub version: u64,
+    /// The shard that owns this slab, or `None` for a slab no shard owns (the shared legacy
+    /// writer's, checkpoint and imported slabs). A shard's meta lists its own slabs and the
+    /// unowned ones, never another shard's.
+    #[serde(default)]
+    pub owner_shard_id: Option<u64>,
 }
 
 /// One per SLAB, not per item: a slab is a gigabyte of blocks by default, so this is here to be
 /// ranked last rather than to be narrowed.
-const _: () = assert!(std::mem::size_of::<SlabCatalogEntry>() == 104);
+const _: () = assert!(std::mem::size_of::<SlabCatalogEntry>() == 120);
 
 /// Compaction anchor for the delta log. `start_wal_sequence` is the lowest WAL sequence
 /// still required to reconstruct the served index on top of the base snapshot: once the
@@ -3824,7 +3829,14 @@ impl LocalIndexLogStore {
         let (_, sequence) = self.on_meta_update(shard_id, |meta| {
             meta.slab_version += 1;
             let version = meta.slab_version;
+            let named: std::collections::BTreeSet<u64> =
+                slabs.iter().map(|entry| entry.block_slab_id).collect();
+            let unowned: Vec<SlabCatalogEntry> = std::mem::take(&mut meta.slabs)
+                .into_iter()
+                .filter(|entry| entry.owner_shard_id.is_none() && !named.contains(&entry.block_slab_id))
+                .collect();
             meta.slabs = slabs;
+            meta.slabs.extend(unowned);
             for entry in &mut meta.slabs {
                 entry.version = version;
             }
@@ -7960,7 +7972,7 @@ mod tests {
             start_wal_sequence: 1,
             timestamp_ms: 1,
             slab_version: 1,
-            slabs: vec![SlabCatalogEntry {
+            slabs: vec![SlabCatalogEntry { owner_shard_id: None,
                 block_slab_id: slab,
                 state: SlabCatalogState::Active,
                 physical_bytes: 1,
@@ -9851,7 +9863,7 @@ mod tests {
             timestamp_ms: 100,
             slab_version: 3,
             slabs: vec![
-                SlabCatalogEntry {
+                SlabCatalogEntry { owner_shard_id: None,
                     block_slab_id: 0,
                     state: SlabCatalogState::Sealed,
                     physical_bytes: 4096,
@@ -9862,7 +9874,7 @@ mod tests {
                     last_block_id: Some(9),
                     version: 3,
                 },
-                SlabCatalogEntry {
+                SlabCatalogEntry { owner_shard_id: None,
                     block_slab_id: 1,
                     state: SlabCatalogState::Active,
                     physical_bytes: 512,
@@ -9898,7 +9910,7 @@ mod tests {
             start_wal_sequence: 1,
             timestamp_ms: 1,
             slab_version: 1,
-            slabs: vec![SlabCatalogEntry {
+            slabs: vec![SlabCatalogEntry { owner_shard_id: None,
                 block_slab_id: 0,
                 state: SlabCatalogState::Active,
                 physical_bytes: 1,
@@ -9917,7 +9929,7 @@ mod tests {
             start_wal_sequence: 9,
             timestamp_ms: 9,
             slab_version: 2,
-            slabs: vec![SlabCatalogEntry {
+            slabs: vec![SlabCatalogEntry { owner_shard_id: None,
                 block_slab_id: 0,
                 state: SlabCatalogState::Sealed,
                 physical_bytes: 2,
@@ -9947,7 +9959,7 @@ mod tests {
     fn restore_catalog(version: u64) -> MetaItem {
         MetaItem {
             version, start_wal_sequence: version, timestamp_ms: version, slab_version: version,
-            slabs: vec![SlabCatalogEntry {
+            slabs: vec![SlabCatalogEntry { owner_shard_id: None,
                 block_slab_id: 0, state: SlabCatalogState::Active,
                 physical_bytes: version, logical_bytes: version,
                 created_unix_ms: None, updated_unix_ms: None,

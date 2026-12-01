@@ -18,7 +18,7 @@ fn slab_state_to_catalog_state(state: BlockStoreSlabState) -> crate::index_log::
 
 /// One owned slab as the durable entry a shard's index-log meta records.
 fn owned_slab_entry(slab: &BlockStoreSlabDescriptor) -> crate::index_log::SlabCatalogEntry {
-    crate::index_log::SlabCatalogEntry {
+    crate::index_log::SlabCatalogEntry { owner_shard_id: slab.owner_shard_id,
         block_slab_id: slab.block_slab_id,
         state: slab_state_to_catalog_state(slab.state),
         physical_bytes: slab.physical_bytes,
@@ -108,7 +108,7 @@ impl BlockStore {
             .expect("block store lock poisoned")
             .slabs
             .values()
-            .map(|slab| crate::index_log::SlabCatalogEntry {
+            .map(|slab| crate::index_log::SlabCatalogEntry { owner_shard_id: slab.owner_shard_id,
                 block_slab_id: slab.block_slab_id,
                 state: slab_state_to_catalog_state(slab.state),
                 physical_bytes: slab.physical_bytes,
@@ -120,6 +120,26 @@ impl BlockStore {
                 version: slab_version,
             })
             .collect()
+    }
+
+    /// What shard `shard_id`'s index-log meta lists: the slabs it owns and the slabs no shard
+    /// owns, never another shard's. Every entry is stamped with `slab_version`.
+    pub fn shard_meta_slab_catalog(
+        &self,
+        shard_id: u64,
+        slab_version: u64,
+    ) -> Vec<crate::index_log::SlabCatalogEntry> {
+        let mut entries: Vec<_> = self
+            .catalog()
+            .slabs
+            .values()
+            .filter(|slab| slab.owner_shard_id.is_none() || slab.owner_shard_id == Some(shard_id))
+            .map(|slab| owned_slab_entry(&slab))
+            .collect();
+        for entry in &mut entries {
+            entry.version = slab_version;
+        }
+        entries
     }
 
     /// The slabs one shard owns, as the durable entries its index-log meta records.
@@ -234,7 +254,7 @@ impl BlockStore {
                         BlockStoreSlabDescriptor {
                             stored_slab_id: entry.block_slab_id,
                             block_slab_id: entry.block_slab_id,
-                            owner_shard_id: None,
+                            owner_shard_id: entry.owner_shard_id,
                             state,
                             physical_bytes: entry.physical_bytes,
                             logical_bytes: entry.logical_bytes,

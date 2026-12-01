@@ -18,7 +18,7 @@ fn catalog(version: u64) -> MetaItem {
         start_wal_sequence: version,
         timestamp_ms: version,
         slab_version: version,
-        slabs: vec![SlabCatalogEntry {
+        slabs: vec![SlabCatalogEntry { owner_shard_id: None,
             block_slab_id: 3,
             state: SlabCatalogState::Active,
             physical_bytes: version,
@@ -156,4 +156,24 @@ fn an_engine_roll_records_the_new_slab_in_the_shards_meta() {
             && slab.state == SlabCatalogState::Active),
         "{meta:?}"
     );
+}
+
+#[test]
+fn a_shards_slab_record_keeps_the_unowned_slabs_across_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    let mut unowned = catalog(1).slabs[0].clone();
+    unowned.block_slab_id = 900;
+    unowned.owner_shard_id = None;
+    let mut owned = catalog(1).slabs[0].clone();
+    owned.block_slab_id = 901;
+    owned.owner_shard_id = Some(SHARD as u64);
+    store.set_slabs(SHARD, vec![unowned]).unwrap();
+    store.set_slabs(SHARD, vec![owned]).unwrap();
+    let reopened = LocalIndexLogStore::new(dir.path());
+    let meta = reopened.latest_slab_catalog(SHARD).unwrap().expect("a slab record");
+    let mut listed: Vec<(u64, Option<u64>)> =
+        meta.slabs.iter().map(|slab| (slab.block_slab_id, slab.owner_shard_id)).collect();
+    listed.sort();
+    assert_eq!(listed, vec![(900, None), (901, Some(SHARD as u64))], "{meta:?}");
 }
