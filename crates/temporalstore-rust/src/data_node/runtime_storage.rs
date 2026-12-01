@@ -1250,9 +1250,25 @@ fn record_pressure_phases(
         // This stage used to run its dump, two plans and a reclaim on every round that found one
         // dirty bucket, because a dirty-bucket-count trigger shipped at 1 (since removed: the dump
         // gate is the log alone).
+        //
+        // THE GATE READS THE SHARD'S GAUGES, NOT THE ROUND'S PLAN. The dirty count and the oldest
+        // claim are published on every write and the log keeps its byte marks, so the undumped
+        // bytes and records come from plain loads and one mark lookup. Deciding from the round's
+        // lifecycle plan made the stage's idle answer cost a plan; this one costs two loads, and
+        // the stage decides for itself whatever the round computed. The gauges fall back to the
+        // claims only for a dirty bucket that has no claim, so they never read low.
+        // `the_gauges_answer_the_undumped_figures_as_the_claims_do` holds them equal to the plan's.
+        let (undumped_wal_bytes, undumped_wal_records) = if undumped_gate_reads_the_plan() {
+            (pressure.wal_bytes, pressure.undumped_wal_records)
+        } else {
+            (
+                self.inner.engine.undumped_wal_bytes(shard_id),
+                self.inner.engine.undumped_wal_records(shard_id),
+            )
+        };
         let wal_bytes_pressure = options.min_undumped_wal_bytes > 0
-            && pressure.wal_bytes >= options.min_undumped_wal_bytes;
-        let gate_pressure = pressure.undumped_wal_records >= options.min_undumped_wal_records.max(1)
+            && undumped_wal_bytes >= options.min_undumped_wal_bytes;
+        let gate_pressure = undumped_wal_records >= options.min_undumped_wal_records.max(1)
             || wal_bytes_pressure;
         // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE DUMP TOO. The periodic value move re-files a
         // bucket dirty without writing a log record, so its claim is 0 and it adds nothing to the
@@ -3742,6 +3758,16 @@ fn record_pressure_phases(
 /// would force a dump per floor's worth of log however large the image had grown, which makes bytes
 /// written per operation grow with the key count. Below the floor the collector declines anyway, so
 /// the floor is the lower bound and the image the scaling term.
+/// PLANT: `TS_PLANT_UNDUMPED_GATE_READS_THE_PLAN` makes the log stage's dump gate read the round's
+/// plan again instead of the shard's gauges. The gate's decisions must not change with it.
+fn undumped_gate_reads_the_plan() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("TS_PLANT_UNDUMPED_GATE_READS_THE_PLAN").is_some() {
+        return true;
+    }
+    false
+}
+
 fn index_log_forces_dump(index_log_bytes: u64, floor: u64, last_image_bytes: u64) -> bool {
     index_log_bytes >= floor.max(last_image_bytes)
 }
