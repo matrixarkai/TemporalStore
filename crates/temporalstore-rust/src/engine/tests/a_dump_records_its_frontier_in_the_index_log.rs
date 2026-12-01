@@ -363,9 +363,9 @@ fn a_bucket_record_above_an_older_base_is_folded_and_not_replayed() {
     drop(engine);
     std::fs::write(&base_path, &first_base).unwrap();
 
-    crate::engine::engine_persistence::NO_BUCKET_REPLAY_SKIP.with(|skip| skip.set(false));
+    crate::engine::persistence::NO_BUCKET_REPLAY_SKIP.with(|skip| skip.set(false));
     let reopened = open(dir.path());
-    let skipped = crate::engine::engine_persistence::BUCKET_REPLAY_SKIPPED.with(std::cell::Cell::get);
+    let skipped = crate::engine::persistence::BUCKET_REPLAY_SKIPPED.with(std::cell::Cell::get);
     for item in 0..16 {
         assert_eq!(
             get(&reopened, &format!("folded-{item:02}")),
