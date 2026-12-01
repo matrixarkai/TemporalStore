@@ -37,6 +37,8 @@ impl BlockStore {
     /// active slab's data and persist the extent manifest once. No-op when
     /// nothing was deferred (e.g. the live per-append-fsync path).
     pub fn sync_durable(&self) -> Result<(), BlockStoreError> {
+        #[cfg(test)]
+        crate::snapshot_probe::note_io_under_guard();
         self.check_legacy_writer_callback()?;
         let owned_writers = self.owned_directory.snapshot()?;
         self.sync_durable_writers(owned_writers, true)
@@ -49,6 +51,8 @@ impl BlockStore {
         shard_id: u64,
         destinations: impl IntoIterator<Item = &'a ElementEntry>,
     ) -> Result<(), BlockStoreError> {
+        #[cfg(test)]
+        crate::snapshot_probe::note_io_under_guard();
         let nonempty = {
             let inner = self.inner.lock().expect("block store lock poisoned");
             inner.check_owned_recovery()?;

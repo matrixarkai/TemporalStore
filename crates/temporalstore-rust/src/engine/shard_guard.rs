@@ -500,6 +500,9 @@ impl ShardsLock {
         self.owners.with_shard_mut(shard_id, |state| {
             let present = state.is_some();
             let _held = present.then(|| observation.enter());
+            // A capped maintenance hold must do no durability IO; the probe counts any it does.
+            #[cfg(test)]
+            let _marked = crate::snapshot_probe::ShardGuardMark::enter();
             let visited = EntriesVisited::default();
             let result = write(state, &visited);
             observation.note_entries(visited.get());
