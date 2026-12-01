@@ -575,6 +575,8 @@ mod a_whole_container_read_shares_its_work;
 mod a_worked_example_of_window_reduce;
 #[path = "tests/a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key.rs"]
 mod a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key;
+#[path = "tests/the_wal_trims_past_a_value_once_fill.rs"]
+mod the_wal_trims_past_a_value_once_fill;
 #[path = "tests/a_move_after_capture_keeps_the_buckets_log_claim.rs"]
 mod a_move_after_capture_keeps_the_buckets_log_claim;
 #[path = "tests/the_index_collection_floor_comes_from_the_claims.rs"]
