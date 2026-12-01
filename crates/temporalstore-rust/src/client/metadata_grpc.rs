@@ -24,7 +24,7 @@ type DatanodeMetadataClient =
     v1::datanode_metadata_service_client::DatanodeMetadataServiceClient<Channel>;
 type ProxyMetadataClient = v1::proxy_metadata_service_client::ProxyMetadataServiceClient<Channel>;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct MetadataChannels {
     preferred: Option<String>,
     peers: HashMap<String, Channel>,
