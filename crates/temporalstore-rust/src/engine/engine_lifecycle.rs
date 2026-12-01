@@ -3118,27 +3118,57 @@ impl TemporalEngine {
         first_sequence: u64,
         last_sequence: u64,
     ) -> usize {
-        let selected = self.shards.with_state(shard_id, |state| {
+        self.relocate_wal_piece_values_bounded(shard_id, first_sequence, last_sequence, usize::MAX, u64::MAX)
+            .0
+    }
+
+    /// [`Self::relocate_wal_piece_values`] as one bounded step: at most `max_values` values, oldest
+    /// record first, stopping after the value whose registered bytes take the step to `max_bytes`.
+    /// Returns how many moved and whether the piece holds no further log-resident value. Resumable
+    /// with no cursor: a moved value leaves the log-resident set, so the next step selects only what
+    /// is left.
+    pub(crate) fn relocate_wal_piece_values_bounded(
+        &self,
+        shard_id: ShardId,
+        first_sequence: u64,
+        last_sequence: u64,
+        max_values: usize,
+        max_bytes: u64,
+    ) -> (usize, bool) {
+        let mut in_piece = self.shards.with_state(shard_id, |state| {
             state
                 .map(|shard| {
                     shard
                         .wal_resident_blocks
                         .iter()
                         .filter(|(_, block)| (first_sequence..=last_sequence).contains(&block.sequence))
-                        .map(|(key, _)| *key)
-                        .collect::<std::collections::BTreeSet<u64>>()
+                        .map(|(key, block)| (block.sequence, *key))
+                        .collect::<Vec<(u64, u64)>>()
                 })
                 .unwrap_or_default()
         });
-        if selected.is_empty() {
-            return 0;
+        if in_piece.is_empty() {
+            return (0, true);
         }
+        in_piece.sort_unstable();
+        let ranges: Vec<(u64, u64)> = in_piece.iter().map(|(sequence, _)| (*sequence, *sequence)).collect();
+        let sizes = self.write_ahead_log_store().registered_in_ranges(shard_id, &ranges);
+        let mut selected = std::collections::BTreeSet::new();
+        let mut bytes = 0_u64;
+        for ((_, key), (_, size)) in in_piece.iter().zip(&sizes) {
+            if selected.len() >= max_values || bytes >= max_bytes {
+                break;
+            }
+            selected.insert(*key);
+            bytes = bytes.saturating_add(*size);
+        }
+        let complete = selected.len() == in_piece.len();
         // Planted: retire the registrations WITHOUT re-pointing the served addresses, so the log
         // floor passes a piece the index still reads from. A reopen after the piece is dropped must
         // then lose keys.
         #[cfg(test)]
         if std::env::var_os("TS_PLANT_RELOCATION_SKIPS_REPOINT").is_some() {
-            return self.shards.with_state_mut(shard_id, |state| {
+            let moved = self.shards.with_state_mut(shard_id, |state| {
                 let Some(shard) = state else { return 0 };
                 for key in &selected {
                     shard.wal_resident_blocks.remove(key);
@@ -3146,12 +3176,14 @@ impl TemporalEngine {
                 }
                 selected.len()
             });
+            return (moved, complete);
         }
-        self.materialize_resident_blocks_with_before_publish(
+        let moved = self.materialize_resident_blocks_with_before_publish(
             shard_id,
             |object_id| selected.contains(&object_id),
             |_| {},
-        )
+        );
+        (moved, complete)
     }
 
     pub(super) fn materialize_resident_blocks_with_before_publish(
