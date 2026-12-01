@@ -17,7 +17,9 @@
 
 use std::fs::{self, File, OpenOptions, ReadDir};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::types::ShardId;
 
 /// A piece (or directory) the index log holds open.
 pub(super) type StorageFile = File;
@@ -80,6 +82,237 @@ pub(super) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result
     fs::rename(from, to)
 }
 
+// ---------------------------------------------------------------------------------------------
+// What a piece is called, what its name says it holds, and how two handles are known to be the
+// same piece. The index log asks for these; it does not spell names or compare inodes itself.
+// ---------------------------------------------------------------------------------------------
+
+/// Whether two handles name the same stored piece (on unix: same device and inode).
+pub(super) fn same_piece(a: &StorageMetadata, b: &StorageMetadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
+}
+
+/// The suffix an index log is written with.
+///
+/// Its records are binary -- the same framing the write-ahead log uses, a frame magic then a
+/// payload -- and have been since the log stopped encoding JSON. A store written before this
+/// carries the older name, which claimed a format it no longer held.
+pub(super) const INDEX_LOG_SUFFIX: &str = "bin";
+
+/// What the same file used to be called. Still read, never written.
+///
+/// Dropping it rather than keeping it would find no index log where one exists, which reads as an
+/// empty log rather than an error -- and an empty index log is a silently emptier shard.
+pub(super) const LEGACY_INDEX_LOG_SUFFIX: &str = "jsonl";
+
+pub(super) fn index_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
+    // Counted here as well as in `active_index_log`, and BEFORE the branches, so the probe is
+    // "how many times was the active piece resolved, by any route" rather than "by the new
+    // route". A change that put the append back on this function would otherwise read as free.
+    #[cfg(test)]
+    super::probe::APPEND_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let renamed = root.join(format!("shard-{shard_id}.indexlog.{INDEX_LOG_SUFFIX}"));
+    if exists(&renamed) {
+        return renamed;
+    }
+    // An existing store keeps the name it already has, so one shard's log is never split across
+    // two names. A store with neither is new, and starts under the current one.
+    let legacy = root.join(format!("shard-{shard_id}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
+    if exists(&legacy) {
+        return legacy;
+    }
+    renamed
+}
+
+/// The file the shard's log is being written to, AND how many bytes are in it, in ONE probe.
+///
+/// [`index_log_path`] answers the first question with `exists()`, and the roll then asked
+/// `metadata()` for the second -- of the same path, a syscall later. `Path::exists()` IS
+/// `metadata().is_ok()`, so the existence answer was already inside the length answer and the
+/// append was buying it twice. This asks once and returns both.
+///
+/// The three-way answer is [`index_log_path`]'s, unchanged: the current name when it is there,
+/// the legacy name when only that is, and the current name when neither is -- so one shard's
+/// log is still never split across two names.
+///
+/// A length of 0 means an empty file OR no file, and both are "nothing to seal", which is the
+/// only thing the caller asks the length for.
+pub(super) fn active_index_log(root: &Path, shard_id: ShardId) -> (PathBuf, u64) {
+    #[cfg(test)]
+    super::probe::APPEND_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let renamed = root.join(format!("shard-{shard_id}.indexlog.{INDEX_LOG_SUFFIX}"));
+    if let Ok(metadata) = metadata(&renamed) {
+        return (renamed, metadata.len());
+    }
+    let legacy = root.join(format!("shard-{shard_id}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
+    if let Ok(metadata) = metadata(&legacy) {
+        return (legacy, metadata.len());
+    }
+    (renamed, 0)
+}
+
+/// What a sealed piece of the index log holds -- read from its NAME, not from the file.
+///
+/// Reclaim decides entirely from these three numbers, so deciding costs a `read_dir` entry rather
+/// than a pass over the piece. They are written when the piece is sealed, which happens after a
+/// complete append, so each one is final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct IndexSegmentSpan {
+    /// The first sequence in the piece.
+    pub(super) start: u64,
+    /// One PAST the last sequence in the piece: the piece holds `start..end`.
+    ///
+    /// NOT the record count, though it used to be. Sequences are assigned `last + 1` with no
+    /// holes, but the post-dump sweep rewrites the piece being WRITTEN and keeps an interior
+    /// subset of it, so once that piece is sealed its span is wider than its contents. `end -
+    /// start` is therefore an UPPER BOUND on how many records the piece holds -- see the note on
+    /// the two sweeps that report it.
+    pub(super) end: u64,
+    /// The highest WAL anchor the dumped base must reach before this whole piece is reflected.
+    ///
+    /// Normally the highest anchor any record in the piece carries. [`INDEX_SEGMENT_UNREFLECTED`]
+    /// when some record in the piece carries NO anchor and still carries content the fold would
+    /// apply: no dump reflects such a record, so no anchor makes the piece droppable and the
+    /// piece must say so in the one number the sweep reads.
+    pub(super) max_applied_wal: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CapturedPieceIdentity {
+    pub(super) len: u64,
+    pub(super) modified: std::time::SystemTime,
+    #[cfg(unix)]
+    pub(super) device: u64,
+    #[cfg(unix)]
+    pub(super) inode: u64,
+}
+
+impl CapturedPieceIdentity {
+    pub(super) fn permits_append(&self, after: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.device == after.device && self.inode == after.inode && after.len >= self.len
+        }
+        #[cfg(not(unix))]
+        {
+            after.len >= self.len
+        }
+    }
+
+    pub(super) fn of(metadata: &StorageMetadata) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+        })
+    }
+}
+
+/// The anchor a piece names when nothing can prove the dumped base reflects it.
+///
+/// A SATURATED anchor rather than a fourth field in the name, and the difference is a
+/// compatibility window. `max_applied_wal` has exactly one consumer -- the `>` in
+/// the reflected sweep -- and `u64::MAX` is 20 digits, which is what `{:020}`
+/// already writes, so the name keeps its shape, its length and its three-field parse. A binary
+/// that predates this reads the name, finds the piece, folds it, and asks the SAME comparison,
+/// so it declines to unlink it too. A fourth field would instead make the piece fail
+/// [`sealed_index_log_span`]'s `if parts.next().is_some()` check on such a binary, and a piece
+/// that does not parse is not stale -- it is INVISIBLE, which loses more than the hole this
+/// closes. The saturation is safe in the other direction as well: a piece that named this by
+/// some other route is merely retained.
+pub(super) const INDEX_SEGMENT_UNREFLECTED: u64 = u64::MAX;
+
+pub(super) fn sealed_index_log_path(root: &Path, shard_id: ShardId, span: IndexSegmentSpan) -> PathBuf {
+    // Zero-padded so the names sort into log order, which is the order the pieces are read in.
+    root.join(format!(
+        "shard-{shard_id}.indexlog.{:020}-{:020}-{:020}.{INDEX_LOG_SUFFIX}",
+        span.start, span.end, span.max_applied_wal
+    ))
+}
+
+/// Whether this file is a sealed piece of the given shard's index log, and what it holds.
+///
+/// The piece being written has no numbers in its name, so it is not one of these.
+pub(super) fn sealed_index_log_span(path: &Path, shard_id: ShardId) -> Option<IndexSegmentSpan> {
+    let name = path.file_name()?.to_str()?;
+    let middle = name.strip_prefix(&format!("shard-{shard_id}.indexlog."))?;
+    // Either suffix is a piece of the log. A store part-way through the rename holds both, and
+    // reading only one of them would silently skip whichever half it did not recognise.
+    let middle = middle
+        .strip_suffix(&format!(".{INDEX_LOG_SUFFIX}"))
+        .or_else(|| middle.strip_suffix(&format!(".{LEGACY_INDEX_LOG_SUFFIX}")))?;
+    let mut parts = middle.split('-');
+    let start = parts.next()?.parse().ok()?;
+    let end = parts.next()?.parse().ok()?;
+    let max_applied_wal = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(IndexSegmentSpan {
+        start,
+        end,
+        max_applied_wal,
+    })
+}
+
+pub(super) fn index_log_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
+    #[cfg(test)]
+    super::probe::DIR_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut sealed = list(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter_map(|path| sealed_index_log_span(&path, shard_id).map(|span| (span.start, path)))
+        .collect::<Vec<_>>();
+    sealed.sort_by_key(|(start, _)| *start);
+    let mut paths = sealed.into_iter().map(|(_, path)| path).collect::<Vec<_>>();
+    paths.push(index_log_path(root, shard_id));
+    #[cfg(test)]
+    super::probe::PIECE_PATHS.fetch_add(paths.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    paths
+}
+
+/// Bytes of every piece of this shard's index log, sealed pieces included.
+pub(super) fn index_log_total_bytes(root: &Path, shard_id: ShardId) -> u64 {
+    index_log_segment_paths(root, shard_id)
+        .into_iter()
+        .filter_map(|path| metadata(&path).ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+pub(super) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    sync_parent_dir_observed(path).map(|_| ())
+}
+
+pub(super) fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
+    if let Some(parent) = path.parent() {
+        // A DIRECTORY handle, opened only to `fsync` it: no byte is ever read through it, so
+        // it takes no tally. Spelled in full for the same reason the two creates above are.
+        if let Ok(dir) = open_read(parent) {
+            crate::durability_metrics::record_barrier("engine_index_log_dir");
+            dir.sync_all()?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     /// No file outside this one opens, lists, measures, renames or removes anything on its own.
@@ -111,6 +344,31 @@ mod tests {
         }
         assert!(lines_checked > 5_000, "the guard read only {lines_checked} lines; it is not reading the sources");
         assert!(offenders.is_empty(), "storage reached outside index_log/storage.rs:\n{}", offenders.join("\n"));
+    }
+
+    /// Naming and identity live here too: the rest of the index log never spells a piece's name,
+    /// parses one, or compares two handles by device and inode. That is what lets the same
+    /// questions be answered by a store whose pieces have no file names at all.
+    #[test]
+    fn the_index_log_leaves_piece_names_and_identity_to_this_module() {
+        let sources = [
+            ("index_log.rs", include_str!("../index_log.rs")),
+            ("index_log/catalog_prefix_gc.rs", include_str!("catalog_prefix_gc.rs")),
+        ];
+        let forbidden = ["indexlog.{", "MetadataExt", ".ino()", ".dev()", "fn index_log_path(", "fn sealed_index_log_span("];
+        let mut offenders = Vec::new();
+        for (name, source) in sources {
+            let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(source);
+            for (number, line) in production.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if let Some(token) = forbidden.iter().find(|token| code.contains(*token)) {
+                    offenders.push(format!("{name}:{}: `{token}` in `{}`", number + 1, line.trim()));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "piece naming or identity outside index_log/storage.rs:\n{}", offenders.join("\n"));
+        let own = include_str!("storage.rs");
+        assert!(own.contains("fn sealed_index_log_span(") && own.contains("fn same_piece("), "the guard is looking for the wrong things");
     }
 
     /// The guard is armed: a line it must refuse is refused.
