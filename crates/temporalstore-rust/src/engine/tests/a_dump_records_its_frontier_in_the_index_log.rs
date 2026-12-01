@@ -823,3 +823,150 @@ fn a_container_moved_by_a_dump_is_in_that_dumps_record() {
     assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the container mover's dirty mark");
     assert_eq!(run(false), 0, "a container moved by a dump was lost after a trim and a reload");
 }
+
+/// What a crash leaves of the shard's log: every sealed piece, and the active piece only as far as
+/// its last barrier reached. The rest of the active piece reads as zeros, as the preallocated
+/// reservation a crash leaves behind does.
+fn crash_losing_what_the_log_has_not_made_durable(engine: TemporalEngine) {
+    use std::io::{Seek, SeekFrom, Write};
+    let active = engine.wal_store.info(1).unwrap().path;
+    let durable = engine.wal_store.stats_without_rescan(1).persistent_bytes;
+    let directory = active.parent().unwrap().to_path_buf();
+    let sealed: u64 = std::fs::read_dir(&directory).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| *path != active)
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("shard-1.wal."))
+        .map(|path| std::fs::metadata(path).unwrap().len())
+        .sum();
+    let durable_in_active = durable.saturating_sub(sealed);
+    drop(engine);
+    let length = std::fs::metadata(&active).unwrap().len();
+    assert!(durable_in_active > 0, "vacuous: nothing in the active piece was ever made durable");
+    if durable_in_active < length {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&active).unwrap();
+        file.seek(SeekFrom::Start(durable_in_active)).unwrap();
+        file.write_all(&vec![0u8; (length - durable_in_active) as usize]).unwrap();
+        file.sync_all().unwrap();
+    }
+}
+
+/// A DUMP WAITS FOR THE LOG UP TO WHAT IT CLAIMS. Under asynchronous storage a write is applied
+/// and acknowledged before its log record is durable, so a dump can capture an image whose anchor
+/// is past what the log has synced. The dump's record claims every log record up to that anchor:
+/// a reload replays only what comes after it. If the log loses the claimed records in a crash, the
+/// next writes after the restart reuse their sequences, the reload after that skips them as
+/// already dumped, and they are gone.
+///
+/// `roll`: the anchor lands in a piece started after a roll, whose directory entry the barrier
+/// must also leave durable.
+///
+/// Plant: `SKIP_THE_DUMP_LOG_BARRIER`, a dump that publishes without waiting.
+fn a_dump_after_unsynced_writes_then_a_crash(plant: bool, roll: bool) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open(dir.path());
+        engine.wal_store.disable_background_flush_for_test();
+        let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+        assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: 1, config }).ok);
+        set(&engine, "warm", &[b'w'; 48]);
+        engine.wal_store.flush(1).unwrap();
+        if roll {
+            // Every append rolls for this one write, so the records after it start a new piece.
+            crate::wal::set_wal_segment_bytes_for_test(Some(1));
+            set(&engine, "rolled", &[b'r'; 48]);
+            crate::wal::set_wal_segment_bytes_for_test(None);
+            engine.wal_store.flush(1).unwrap();
+        }
+        for item in 0..16 {
+            set(&engine, &format!("claimed-{item:02}"), &[b'c'; 48]);
+        }
+        let durable_before = engine.wal_store.stats_without_rescan(1).last_flushed_sequence;
+        let applied = engine.shards.with_state(1, |state| state.unwrap().applied_wal_sequence).unwrap_or(0);
+        assert!(applied > durable_before, "vacuous: the writes were durable before the dump ({applied} <= {durable_before})");
+        crate::engine::bucket_dump_manifest_methods::SKIP_THE_DUMP_LOG_BARRIER.with(|cell| cell.set(plant));
+        let dumped = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true);
+        crate::engine::bucket_dump_manifest_methods::SKIP_THE_DUMP_LOG_BARRIER.with(|cell| cell.set(false));
+        dumped.unwrap();
+        crash_losing_what_the_log_has_not_made_durable(engine);
+    }
+    // A reload that refuses the log counts as losing everything it was asked to keep.
+    let reopen = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path()))).ok();
+    // After the crash: what the dump claimed, then writes that take the next log sequences.
+    let mut lost = {
+        let Some(reopened) = reopen() else { return 48 };
+        let mut lost = (0..16)
+            .filter(|item| read_back(&reopened, &format!("claimed-{item:02}")) != Some(vec![b'c'; 48]))
+            .count();
+        for item in 0..16 {
+            let response = reopened.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("after-{item:02}"), value: vec![b'a'; 48] },
+            });
+            if !response.status.ok {
+                lost += 1;
+            }
+        }
+        reopened.wal_store.flush(1).unwrap();
+        lost
+    };
+    let Some(again) = reopen() else { return lost + 32 };
+    lost += (0..16)
+        .filter(|item| read_back(&again, &format!("claimed-{item:02}")) != Some(vec![b'c'; 48]))
+        .count();
+    lost += (0..16)
+        .filter(|item| read_back(&again, &format!("after-{item:02}")) != Some(vec![b'a'; 48]))
+        .count();
+    lost
+}
+
+#[test]
+fn a_dump_waits_for_the_log_up_to_its_anchor_and_a_crash_after_it_loses_nothing() {
+    assert!(a_dump_after_unsynced_writes_then_a_crash(true, false) > 0,
+        "the plant lost nothing, so this test cannot see the dump's barrier");
+    assert_eq!(a_dump_after_unsynced_writes_then_a_crash(false, false), 0,
+        "a crash after a dump lost keys the dump claimed, or writes made after the restart");
+}
+
+#[test]
+fn a_dump_whose_anchor_is_in_a_new_piece_loses_nothing_to_a_crash() {
+    assert!(a_dump_after_unsynced_writes_then_a_crash(true, true) > 0,
+        "the plant lost nothing, so this test cannot see the dump's barrier");
+    assert_eq!(a_dump_after_unsynced_writes_then_a_crash(false, true), 0,
+        "a crash after a dump whose anchor is in a new piece lost keys");
+}
+
+/// UNDER SYNCHRONOUS ACKNOWLEDGEMENT A DUMP SYNCS NOTHING IN THE LOG. Every applied write was made
+/// durable by its own group commit before it was acknowledged, so the barrier up to the image's
+/// anchor has nothing to wait for. A record past the anchor that no barrier has covered yet -- a
+/// writer between its append and its commit -- is not the dump's to sync: syncing it is what made
+/// the dump wait out the writers' group writes and stall them behind its own.
+///
+/// Counted per log store (its `syncs`), so tests running beside this one cannot move it.
+///
+/// Plant: `DUMP_SYNCS_THE_WHOLE_LOG_TAIL`, the dump flushing the whole tail as it once did.
+fn log_syncs_during_a_dump(plant: bool) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    engine.wal_store.disable_background_flush_for_test();
+    for item in 0..16 {
+        set(&engine, &format!("acked-{item:02}"), &[b'a'; 48]);
+    }
+    // A record appended past the anchor and not yet covered by a barrier.
+    engine.wal_store.append_with_sync(1, Command::StringSet {
+        key: "in-flight".to_string(), value: vec![b'f'; 48],
+    }, false).unwrap();
+    let before = engine.wal_store.stats_without_rescan(1).syncs;
+    crate::engine::bucket_dump_manifest_methods::DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(|cell| cell.set(plant));
+    let dumped = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true);
+    crate::engine::bucket_dump_manifest_methods::DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(|cell| cell.set(false));
+    dumped.unwrap();
+    engine.wal_store.stats_without_rescan(1).syncs - before
+}
+
+#[test]
+fn under_synchronous_acknowledgement_a_dump_syncs_nothing_in_the_log() {
+    assert!(log_syncs_during_a_dump(true) > 0,
+        "the plant synced nothing, so this test cannot see the dump's log sync");
+    assert_eq!(log_syncs_during_a_dump(false), 0,
+        "a dump synced the log although every write it captured was already durable");
+}

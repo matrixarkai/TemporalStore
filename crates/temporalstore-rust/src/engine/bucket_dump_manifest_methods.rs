@@ -87,6 +87,11 @@ thread_local! {
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the dumped-frontier tests: the dump completes but records no frontier.
     pub(super) static SKIP_DUMPED_FRONTIER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the log barrier: the dump publishes without waiting for the log to be durable
+    /// up to the sequence its image covers.
+    pub(super) static SKIP_THE_DUMP_LOG_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the barrier's cost: the dump syncs the whole log tail, as it once did.
+    pub(super) static DUMP_SYNCS_THE_WHOLE_LOG_TAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the log floor: the recorded frontier ignores the oldest log record the
     /// captured state still names, so a trim may free values a bucket record points at.
     pub(super) static DROP_THE_CAPTURED_LOG_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -609,8 +614,36 @@ impl TemporalEngine {
         dump_phases.enter("dump: wal flush");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: wal flush");
-        self.wal_store.flush(shard_id).map_err(|err| {
-            Status::error("slot_dump_failed", format!("wal flush failed before dump publication: {err}"))
+        // THE LOG IS DURABLE UP TO WHAT THE IMAGE COVERS, NOT UP TO ITS TAIL. The record published
+        // below claims the log records at or below the image's anchor, and only those; a record
+        // after the anchor is replayed from the log, so its durability is its writer's business.
+        //
+        // This used to flush the whole tail: it waited for any group write in flight, then synced
+        // the active piece while holding the group-commit lock every writer on the shard needs.
+        // Under load that wait and that sync were most of a dump's time (85% of the capture in a
+        // 100k run), and the writers stalled behind it.
+        //
+        // The barrier joins the ordinary group commit. A synchronous write is durable before it
+        // is acknowledged, but it is applied before that -- under the shard lock, with its barrier
+        // after the lock is released -- so the anchor can be a record whose group write is still
+        // in flight. The barrier then waits for that write and syncs nothing of its own. When
+        // everything up to the anchor is already durable it returns at once.
+        #[cfg(test)]
+        let (skip_barrier, sync_the_tail) = (
+            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
+            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
+        );
+        #[cfg(not(test))]
+        let (skip_barrier, sync_the_tail) = (false, false);
+        if sync_the_tail {
+            self.wal_store.flush(shard_id).map(|_| ())
+        } else if skip_barrier {
+            Ok(())
+        } else {
+            self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
+        }
+        .map_err(|err| {
+            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
         })?;
         // The manifest's replay watermark MUST equal the WAL sequence the EMBEDDED index
         // actually reflects -- NOT the live WAL tail. Under MATRIXARK_BULK_INGEST the on-disk
