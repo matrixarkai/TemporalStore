@@ -24,7 +24,18 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         dir.join("blocks"),
         dir.join("indexes"),
     );
-    engine.load_shard(SHARD);
+    // Routing buckets 0..1023, so that two keys can share a bucket.
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: SHARD,
+        table_name: "moved-claim".to_string(),
+        shard_uri: "local://moved-claim/1".to_string(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 1023,
+        readonly: false,
+        load_version: 1,
+        local_node_id: Some(1),
+    });
+    assert!(loaded.status.ok, "load shard {SHARD}: {:?}", loaded.status);
     engine
 }
 

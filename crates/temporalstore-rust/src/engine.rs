@@ -3920,12 +3920,12 @@ impl TemporalEngine {
         })
     }
 
-    /// A dump that moves nothing, then the clear a completing dump runs: the image names the
-    /// log records and the buckets go clean.
+    /// A completing dump that moves no string: its bucket records name the log placements and the
+    /// buckets go clean. A completing dump moves only container blocks, so a log-resident string
+    /// stays where it was written.
     #[cfg(test)]
     pub(crate) fn dump_without_moving_for_test(&self, shard_id: ShardId, buckets: impl IntoIterator<Item = u32>) {
-        let manifest = self.create_bucket_dump_manifest(shard_id, buckets).expect("dump");
-        self.clear_dumped_bucket_dirty_state(shard_id, &manifest);
+        self.create_bucket_dump_manifest_and_clear(shard_id, buckets, true).expect("dump");
     }
 
     pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
