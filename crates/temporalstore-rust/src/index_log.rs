@@ -2,7 +2,6 @@
 // Copyright 2026 MatrixArkAI
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -13,6 +12,8 @@ use thiserror::Error;
 
 mod background_flush;
 mod catalog_prefix_gc;
+mod storage;
+use storage::{StorageFile, StorageMetadata};
 pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 #[cfg(test)]
 pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
@@ -2525,15 +2526,15 @@ impl Drop for IndexLogReadTally {
 ///
 /// This is the only thing [`open_index_log_read`] and [`open_index_log_repair`] return, and they
 /// are the only way this module opens a piece to read it -- so the counting is not a call site
-/// anyone has to remember. `std::fs::File` is deliberately NOT imported into this module any
+/// anyone has to remember. No file type is imported into this module any
 /// more: a new read written the old way does not compile.
 pub(crate) struct CountedIndexLogFile<'a> {
-    file: std::fs::File,
+    file: StorageFile,
     tally: &'a mut IndexLogReadTally,
 }
 
 impl CountedIndexLogFile<'_> {
-    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+    fn metadata(&self) -> std::io::Result<StorageMetadata> {
         self.file.metadata()
     }
 
@@ -2571,7 +2572,7 @@ fn open_index_log_read<'a>(
     tally: &'a mut IndexLogReadTally,
 ) -> std::io::Result<CountedIndexLogFile<'a>> {
     Ok(CountedIndexLogFile {
-        file: std::fs::File::open(path)?,
+        file: storage::open_read(path)?,
         tally,
     })
 }
@@ -2585,7 +2586,7 @@ fn open_index_log_repair<'a>(
     tally: &'a mut IndexLogReadTally,
 ) -> std::io::Result<CountedIndexLogFile<'a>> {
     Ok(CountedIndexLogFile {
-        file: OpenOptions::new().read(true).write(true).open(path)?,
+        file: storage::open_read_write(path)?,
         tally,
     })
 }
@@ -3047,7 +3048,7 @@ impl IndexLogInner {
                 continue;
             }
             // A piece unlinked out from under the listing is simply not counted, as in the walk.
-            let Ok(metadata) = path.metadata() else {
+            let Ok(metadata) = storage::metadata(&path) else {
                 continue;
             };
             facts.push_back(SealedPieceFact {
@@ -3065,7 +3066,7 @@ impl IndexLogInner {
         covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
     ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
         let shard_id = self.shard_id;
-        let result = inventory.unlink_prefix(covered, |path| fs::remove_file(path), sync_index_gc_parent);
+        let result = inventory.unlink_prefix(covered, |path| storage::remove(path), sync_index_gc_parent);
         if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
             match &result {
                 Ok(removed) if removed.directory_synced
@@ -3111,7 +3112,7 @@ impl IndexLogInner {
         }
         #[cfg(test)]
         probe::APPEND_ROOT_CREATES.fetch_add(1, AtomicOrdering::Relaxed);
-        fs::create_dir_all(&self.root)?;
+        storage::create_dir_all(&self.root)?;
         self.shared_root.created.store(true, AtomicOrdering::Release);
         Ok(())
     }
@@ -3130,7 +3131,7 @@ impl IndexFileDurability {
             #[cfg(unix)]
             {
                 let parent = self.path.parent().expect("Index file has a parent directory");
-                let directory = fs::File::open(parent)?;
+                let directory = storage::open_read(parent)?;
                 crate::durability_metrics::record_barrier("engine_index_log_append_directory");
                 directory.sync_all()?;
             }
@@ -3145,7 +3146,7 @@ impl IndexFileDurability {
 #[derive(Debug)]
 struct FailedIndexAppend {
     path: PathBuf,
-    file: fs::File,
+    file: StorageFile,
     prefix_end: u64,
     attempted_end: u64,
 }
@@ -3153,7 +3154,7 @@ struct FailedIndexAppend {
 impl FailedIndexAppend {
     fn check_target(&self, max_len: u64) -> std::io::Result<()> {
         let held = self.file.metadata()?;
-        let named = fs::metadata(&self.path)?;
+        let named = storage::metadata(&self.path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -3241,9 +3242,9 @@ impl IndexLogInner {
 
     fn write_active_frames(
         &mut self, path: &Path, base_len: u64, bytes: &[u8], sync_inline: bool,
-    ) -> Result<fs::File, IndexLogError> {
+    ) -> Result<StorageFile, IndexLogError> {
         self.check_append_fence()?;
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = storage::open_append(path)?;
         let written = (|| -> std::io::Result<()> {
             #[cfg(test)]
             if let Some(cut) = FAIL_PARTIAL_FRAME_WRITE.with(|cell| cell.take()) {
@@ -3593,7 +3594,7 @@ impl LocalIndexLogStore {
     }
 
     fn with_root(path: PathBuf, scratch: Option<Arc<crate::scratch::ScratchDirGuard>>) -> Self {
-        let created = fs::create_dir_all(&path).is_ok();
+        let created = storage::create_dir_all(&path).is_ok();
         let streams = Arc::new(IndexStreams::default());
         Self {
             background_flush: Arc::new(background_flush::BackgroundFlush::new(Arc::clone(&streams))),
@@ -3996,7 +3997,7 @@ impl LocalIndexLogStore {
         flush_queued_locked(&mut inner)?;
         let mut tally = IndexLogReadTally::start();
         for path in index_log_segment_paths(&inner.root, shard_id) {
-            if !path.exists() {
+            if !storage::exists(&path) {
                 continue;
             }
             let file = open_index_log_read(&path, &mut tally)?;
@@ -4301,7 +4302,7 @@ impl LocalIndexLogStore {
         // buffers on the floor and leave `inner` holding empty ones, so the next append would
         // allocate from nothing: not a correctness bug, but exactly the cost this removes,
         // reappearing after the first transient write error and never going away.
-        let written = (|payload: &mut Vec<u8>, bytes: &mut Vec<u8>| -> Result<std::fs::File, IndexLogError> {
+        let written = (|payload: &mut Vec<u8>, bytes: &mut Vec<u8>| -> Result<StorageFile, IndexLogError> {
             if index_log_protobuf_enabled() {
                 encode_delta_protobuf_into(&record, payload)?;
             } else {
@@ -4565,7 +4566,7 @@ impl LocalIndexLogStore {
         let mut tally = IndexLogReadTally::start();
         let mut active_tally = IndexLogReadTally::start();
         let active_path = if capture_relocations { paths.last().cloned() } else { None };
-        let mut active_capture = if let Some(path) = active_path.as_ref().filter(|path| path.exists()) {
+        let mut active_capture = if let Some(path) = active_path.as_ref().filter(|path| storage::exists(&path)) {
             let file = open_index_log_read(path, &mut active_tally)?;
             let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
             Some((file, identity))
@@ -4595,7 +4596,7 @@ impl LocalIndexLogStore {
                 let Some((file, identity)) = active_capture.take() else { continue };
                 (file, Some(identity))
             } else {
-                if !capture_relocations && !path.exists() { continue; }
+                if !capture_relocations && !storage::exists(&path) { continue; }
                 let file = open_index_log_read(&path, &mut tally)?;
                 let identity = if capture_relocations {
                     Some(CapturedPieceIdentity::of(&file.metadata()?)?)
@@ -4759,7 +4760,7 @@ impl LocalIndexLogStore {
             if bytes.len() as u64 >= size {
                 break;
             }
-            let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let length = storage::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
             if length == 0 {
                 continue;
             }
@@ -4841,7 +4842,7 @@ impl LocalIndexLogStore {
         inner.check_append_fence()?;
         let segments = index_log_segment_paths(&inner.root, shard_id)
             .into_iter()
-            .filter(|path| path.exists())
+            .filter(|path| storage::exists(&path))
             .collect::<Vec<_>>();
         if segments.is_empty() {
             inner.counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
@@ -4858,7 +4859,7 @@ impl LocalIndexLogStore {
         let mut tally = IndexLogReadTally::start();
 
         'segments: for path in segments {
-            let length = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let length = storage::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
             if offset.saturating_add(length) <= start_offset {
                 offset = offset.saturating_add(length);
                 continue;
@@ -5065,7 +5066,7 @@ impl LocalIndexLogStore {
             // A `stat`, and for a sealed piece that is the whole of it. A piece that has just been
             // unlinked out from under this walk is simply not counted, the same way
             // `index_log_total_bytes` does not count it.
-            let Ok(metadata) = path.metadata() else {
+            let Ok(metadata) = storage::metadata(&path) else {
                 continue;
             };
             summary.pieces += 1;
@@ -5176,7 +5177,7 @@ impl LocalIndexLogStore {
         let inner = lock_stream_flushed(&stream);
         index_log_segment_paths(&inner.root, shard_id)
             .into_iter()
-            .filter(|path| path.exists())
+            .filter(|path| storage::exists(&path))
             .count()
     }
 
@@ -5217,7 +5218,7 @@ impl LocalIndexLogStore {
         // still held. `a_sweep_holds_the_lock_every_append_needs` reads the two.
         #[cfg(test)]
         let _lock_span = probe::SweepLockSpan::new();
-        fs::create_dir_all(&inner.root)?;
+        storage::create_dir_all(&inner.root)?;
         let root = inner.root.clone();
         // Capture sealed names and sizes once under the stream writer. Use the same
         // inventory for unlink and reporting. Only the active file can change below.
@@ -5242,7 +5243,7 @@ impl LocalIndexLogStore {
         let mut removable_records_before_budget = 0usize;
         let mut retained = Vec::new();
         let mut reclaimable_bytes = 0u64;
-        if path.exists() {
+        if storage::exists(&path) {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
             let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
@@ -5285,7 +5286,7 @@ impl LocalIndexLogStore {
             {
                 // A WRITE, not a read: spelled in full because `File` is no longer in this
                 // module's namespace, which is what stops a read being written uncounted.
-                let mut temp = std::fs::File::create(&temp_path)?;
+                let mut temp = storage::create(&temp_path)?;
                 for payload in &retained {
                     let framed = crate::log_framing::encode_record(payload);
                     bytes_copied = bytes_copied.saturating_add(framed.len() as u64);
@@ -5297,7 +5298,7 @@ impl LocalIndexLogStore {
                 crate::durability_metrics::record_barrier("engine_index_log_gc");
                 temp.sync_all()?;
             }
-            fs::rename(&temp_path, path)?;
+            storage::rename(&temp_path, path)?;
             inner.invalidate_active_piece();
             sync_parent_dir(path)?;
         }
@@ -5405,7 +5406,7 @@ impl LocalIndexLogStore {
         flush_queued_locked(&mut inner)?;
         #[cfg(test)]
         let _lock_span = probe::SweepLockSpan::new();
-        fs::create_dir_all(&inner.root)?;
+        storage::create_dir_all(&inner.root)?;
         let root = inner.root.clone();
         // Capture sealed names and sizes once under the stream writer. Use the same
         // inventory for unlink and reporting. Only the active file can change below.
@@ -5437,7 +5438,7 @@ impl LocalIndexLogStore {
         // discard. It is the exact on-disk size of what a rewrite would drop, so the threshold
         // below is measured in the same bytes the file is measured in rather than in payloads.
         let mut reclaimable_bytes = 0u64;
-        if path.exists() {
+        if storage::exists(&path) {
             let mut tally = IndexLogReadTally::start();
             // By frame, not by line: see the fold path above.
             let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
@@ -5516,7 +5517,7 @@ impl LocalIndexLogStore {
         let mut bytes_copied = 0u64;
         {
             // A WRITE, not a read. See the note on the other rewrite.
-            let mut temp = std::fs::File::create(&temp_path)?;
+            let mut temp = storage::create(&temp_path)?;
             for payload in &retained {
                 let framed = crate::log_framing::encode_record(payload);
                 bytes_copied = bytes_copied.saturating_add(framed.len() as u64);
@@ -5529,7 +5530,7 @@ impl LocalIndexLogStore {
             crate::durability_metrics::record_barrier("engine_index_log_gc");
             temp.sync_all()?;
         }
-        fs::rename(&temp_path, path)?;
+        storage::rename(&temp_path, path)?;
         inner.invalidate_active_piece();
         sync_parent_dir(path)?;
         let bytes_after = inventory.bytes_after(dropped_segment_bytes);
@@ -6161,13 +6162,13 @@ fn index_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
     #[cfg(test)]
     probe::APPEND_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let renamed = root.join(format!("shard-{shard_id}.indexlog.{INDEX_LOG_SUFFIX}"));
-    if renamed.exists() {
+    if storage::exists(&renamed) {
         return renamed;
     }
     // An existing store keeps the name it already has, so one shard's log is never split across
     // two names. A store with neither is new, and starts under the current one.
     let legacy = root.join(format!("shard-{shard_id}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
-    if legacy.exists() {
+    if storage::exists(&legacy) {
         return legacy;
     }
     renamed
@@ -6190,11 +6191,11 @@ fn active_index_log(root: &Path, shard_id: ShardId) -> (PathBuf, u64) {
     #[cfg(test)]
     probe::APPEND_PATH_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let renamed = root.join(format!("shard-{shard_id}.indexlog.{INDEX_LOG_SUFFIX}"));
-    if let Ok(metadata) = fs::metadata(&renamed) {
+    if let Ok(metadata) = storage::metadata(&renamed) {
         return (renamed, metadata.len());
     }
     let legacy = root.join(format!("shard-{shard_id}.indexlog.{LEGACY_INDEX_LOG_SUFFIX}"));
-    if let Ok(metadata) = fs::metadata(&legacy) {
+    if let Ok(metadata) = storage::metadata(&legacy) {
         return (legacy, metadata.len());
     }
     (renamed, 0)
@@ -6236,7 +6237,7 @@ fn last_sequence_at(root: &Path, shard_id: ShardId) -> Result<u64, IndexLogError
         }
     }
     let path = index_log_path(root, shard_id);
-    if !path.exists() {
+    if !storage::exists(&path) {
         return Ok(last);
     }
     // Only the piece being written can have a torn tail: a sealed piece was made durable and
@@ -6441,7 +6442,7 @@ impl CapturedRelocations {
                 && span.end <= self.through_sequence.saturating_add(1)
                 && !piece.reflection.unanchored_content
                 && piece.reflection.max_wal <= wal_anchor
-                && path.metadata().ok()
+                && storage::metadata(&path).ok()
                     .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok())
                     .is_some_and(|identity| identity == piece.identity)
         })
@@ -6477,7 +6478,7 @@ impl CapturedPieceIdentity {
         }
     }
 
-    fn of(metadata: &std::fs::Metadata) -> std::io::Result<Self> {
+    fn of(metadata: &StorageMetadata) -> std::io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Ok(Self {
@@ -6555,7 +6556,7 @@ fn active_piece_len(inner: &mut IndexLogInner, shard_id: ShardId, path: &Path) -
         if held.as_path() == path {
             #[cfg(test)]
             {
-                let on_disk = path.metadata().map(|metadata| metadata.len()).ok();
+                let on_disk = storage::metadata(&path).map(|metadata| metadata.len()).ok();
                 assert_eq!(
                     on_disk,
                     Some(*len),
@@ -6568,7 +6569,7 @@ fn active_piece_len(inner: &mut IndexLogInner, shard_id: ShardId, path: &Path) -
     }
     #[cfg(test)]
     ACTIVE_LEN_STATS.with(|cell| cell.set(cell.get().saturating_add(1)));
-    let len = path.metadata().ok()?.len();
+    let len = storage::metadata(&path).ok()?.len();
     // KEPT ONLY ONCE THE TAIL IS VERIFIED. Until `last_sequence_at` has run for this shard the
     // piece may end in a torn frame that the probe will trim, and a length taken before the trim
     // would outlive it. After the probe a torn tail can only come from an append whose rollback
@@ -6627,7 +6628,7 @@ fn repair_index_gc_active_tail(
 ) -> Result<(), IndexLogError> {
     // Completed appends and fully decoded gate scans already establish the tail.
     // Unknown or changed pieces still need repair; collection always validates payloads.
-    let complete_tail = path.metadata().ok().is_some_and(|metadata| {
+    let complete_tail = storage::metadata(&path).ok().is_some_and(|metadata| {
         active_span_at(inner, shard_id, path, metadata.len()).is_some()
             || inner
                 .active_gate_records_by_shard
@@ -6816,7 +6817,7 @@ pub(crate) fn delta_record_is_reflected_by(record: &IndexDeltaRecord, base_ancho
 fn index_log_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
     #[cfg(test)]
     probe::DIR_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut sealed = fs::read_dir(root)
+    let mut sealed = storage::list(root)
         .into_iter()
         .flatten()
         .flatten()
@@ -6835,7 +6836,7 @@ fn index_log_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
 fn index_log_total_bytes(root: &Path, shard_id: ShardId) -> u64 {
     index_log_segment_paths(root, shard_id)
         .into_iter()
-        .filter_map(|path| path.metadata().ok())
+        .filter_map(|path| storage::metadata(&path).ok())
         .map(|metadata| metadata.len())
         .sum()
 }
@@ -6936,7 +6937,7 @@ fn roll_index_log_segment_at(
     // first would leave those bytes with no barrier that ever covers them, on a write that has
     // already been acked.
     {
-        let file = OpenOptions::new().write(true).open(path)?;
+        let file = storage::open_write(path)?;
         crate::durability_metrics::record_barrier("engine_index_log_seal");
         file.sync_all()?;
     }
@@ -6944,7 +6945,7 @@ fn roll_index_log_segment_at(
     // Seal by rename: atomic, so the piece is either being written or sealed, never neither. The
     // next append finds no file under the active name and creates an empty one.
     let sealed = sealed_index_log_path(root, shard_id, span);
-    fs::rename(path, &sealed)?;
+    storage::rename(path, &sealed)?;
     sync_parent_dir(&sealed)?;
     Ok(Some(span))
 }
@@ -6976,11 +6977,11 @@ impl IndexGcInventory {
     fn capture(root: &Path, shard_id: ShardId) -> Self {
         let mut paths = index_log_segment_paths(root, shard_id);
         let active = paths.pop().expect("the inventory always includes the active path");
-        let active_bytes = active.metadata().ok().map(|metadata| metadata.len());
+        let active_bytes = storage::metadata(&active).ok().map(|metadata| metadata.len());
         let mut sealed_bytes = 0u64;
         let sealed = paths.into_iter().filter_map(|path| {
             let span = sealed_index_log_span(&path, shard_id)?;
-            let metadata = path.metadata().ok();
+            let metadata = storage::metadata(&path).ok();
             let bytes = metadata.as_ref().map(|metadata| metadata.len());
             let regular = metadata.is_some_and(|metadata| metadata.is_file());
             sealed_bytes = sealed_bytes.saturating_add(bytes.unwrap_or(0));
@@ -6997,7 +6998,7 @@ impl IndexGcInventory {
     }
 
     fn bytes_after(&self, dropped_bytes: u64) -> u64 {
-        let active = self.active.metadata().ok().map_or(0, |metadata| metadata.len());
+        let active = storage::metadata(&self.active).ok().map_or(0, |metadata| metadata.len());
         self.sealed_bytes.saturating_sub(dropped_bytes).saturating_add(active)
     }
 
@@ -7089,7 +7090,7 @@ fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         // A DIRECTORY handle, opened only to `fsync` it: no byte is ever read through it, so
         // it takes no tally. Spelled in full for the same reason the two creates above are.
-        if let Ok(dir) = std::fs::File::open(parent) {
+        if let Ok(dir) = storage::open_read(parent) {
             crate::durability_metrics::record_barrier("engine_index_log_dir");
             dir.sync_all()?;
             return Ok(true);
@@ -7124,6 +7125,8 @@ mod index_log_group_write_tests;
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::fs::{self, OpenOptions};
     /// Bytes that LOOK like a served index to the anchor appender, which only digests and measures
     /// them. `tag` makes two records differ so a log of them is not a log of one record repeated.
     fn fixture_index(tag: impl std::fmt::Display) -> Vec<u8> {
