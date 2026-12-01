@@ -40,7 +40,7 @@ pub const BLOCK_SIZE: usize = 1 << 17;
 pub const FOOTER_SIZE: usize = 1 << 7;
 pub const MAGIC: u64 = 0xBCBC_BCBC_6666_6666;
 pub const VERSION: u32 = 1;
-const PROTO_HEADER_SIZE: usize = 8;
+pub(crate) const PROTO_HEADER_SIZE: usize = 8;
 
 /// The stream's checksum: Castagnoli, initial value `seed`, no final inversion.
 ///
@@ -156,7 +156,7 @@ fn put_varint32(out: &mut Vec<u8>, mut value: u32) {
     }
 }
 
-fn record_header(length: usize, crc: u32) -> Vec<u8> {
+pub(crate) fn record_header(length: usize, crc: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
     put_varint32(&mut out, length as u32);
     out.extend_from_slice(&crc.to_le_bytes());
@@ -164,7 +164,7 @@ fn record_header(length: usize, crc: u32) -> Vec<u8> {
 }
 
 /// A footer slot: zeros, the proto, then `{size, crc}` last.
-fn footer_bytes(footer: &BlockFooter) -> [u8; FOOTER_SIZE] {
+pub(crate) fn footer_bytes(footer: &BlockFooter) -> [u8; FOOTER_SIZE] {
     let proto = footer.encode_to_vec();
     assert!(proto.len() + PROTO_HEADER_SIZE <= FOOTER_SIZE, "a footer outgrew its slot");
     let mut slot = [0_u8; FOOTER_SIZE];
@@ -357,7 +357,7 @@ pub struct BlobContents {
     pub footers: Vec<BlockFooter>,
 }
 
-fn read_varint32(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
+pub(crate) fn read_varint32(bytes: &[u8], at: usize) -> Option<(u32, usize)> {
     let mut value = 0_u32;
     let mut shift = 0;
     let mut i = at;
