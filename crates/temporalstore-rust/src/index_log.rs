@@ -3708,6 +3708,25 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         change: impl FnOnce(&mut MetaItem),
     ) -> Result<(MetaItem, u64), IndexLogError> {
+        self.on_meta_update_with(shard_id, true, change)
+    }
+
+    /// THE PERIODIC META REFRESH: the shard's meta as it stands, version bumped and timestamp
+    /// stamped, appended as one record that nothing waits on (queued with the log's other
+    /// non-durable records, not synced on its own). The storage manager's prepare step calls this
+    /// about once a second. No meta field changes.
+    pub fn refresh_meta(&self, shard_id: ShardId) -> Result<u64, IndexLogError> {
+        let (_, sequence) = self.on_meta_update_with(shard_id, false, |_| {})?;
+        Ok(sequence)
+    }
+
+    /// [`Self::on_meta_update`], with the append durable or queued as `durable` says.
+    fn on_meta_update_with(
+        &self,
+        shard_id: ShardId,
+        durable: bool,
+        change: impl FnOnce(&mut MetaItem),
+    ) -> Result<(MetaItem, u64), IndexLogError> {
         let slot = self.meta_slot(shard_id);
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let mut meta = match cached.as_ref() {
@@ -3720,7 +3739,7 @@ impl LocalIndexLogStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
         let sequence = self.append_delta_inner(
-            shard_id, Vec::new(), Vec::new(), None, Some(meta.clone()), false.into(), true,
+            shard_id, Vec::new(), Vec::new(), None, Some(meta.clone()), false.into(), durable,
             Relocation::default(), None, None,
         )?;
         *cached = Some(meta.clone());

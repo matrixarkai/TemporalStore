@@ -2676,6 +2676,20 @@ fn record_pressure_phases(
                      the next append will roll inline, and this tick ends here"
                 );
             }
+            // THE INDEX META IS REFRESHED FROM PREPARE, AT MOST ONCE PER
+            // `INDEX_META_REFRESH_INTERVAL` (the first prepare refreshes it): one queued meta record,
+            // version bumped and timestamp stamped, nothing else changed. Only after a prepare that
+            // succeeded, as a failed prepare ends the tick.
+            if !failed
+                && state
+                    .last_index_meta_refresh
+                    .is_none_or(|at| at.elapsed() > INDEX_META_REFRESH_INTERVAL)
+            {
+                if let Err(error) = self.inner.engine.index_log_store().refresh_meta(shard_id) {
+                    tracing::warn!(shard_id, %error, "the storage manager could not refresh the index meta");
+                }
+                state.last_index_meta_refresh = Some(std::time::Instant::now());
+            }
             {
                 let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                 stats.storage_manager_prepare_runs += 1;
@@ -4574,6 +4588,10 @@ mod eviction_loop_termination_guards {
 /// The longest a bounded page-GC step is meant to run. The window of candidates a round examines is
 /// the real bound; this is the time budget the driver hands the step.
 const PAGE_GC_STEP_TIME: Duration = Duration::from_millis(10);
+
+/// How often the prepare step refreshes the shard's index meta: strictly more than this since the
+/// last refresh. One second.
+pub(crate) const INDEX_META_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
 
 /// Block collection as a bounded, resumable stage: each step examines a window of candidate slabs
 /// starting behind the cursor, and reports whether more remain.
