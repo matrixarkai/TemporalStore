@@ -304,6 +304,11 @@ fn reopen(root: &Path, case: &str) -> Result<Value> {
         "unbound upgraded consumer")?;
     check(previous["expected"] == serde_json::to_value(ledger(case,true))?, "consumer ledger mismatch")?;
     check(previous["checkpoint_files"] == serde_json::to_value(checkpoint_files(root)?)?, "upgraded durable images changed")?;
+    // Reclaim preserves the last sequence record. Quarantine the remaining WAL
+    // from this disposable corpus before open so recovery cannot use it.
+    let wal_evidence = root.join("reclaimed-wal-evidence");
+    check(!wal_evidence.exists(), "reopen requires fresh WAL evidence")?;
+    fs::rename(root.join("index/wals"), &wal_evidence)?;
     let engine = open(root)?;
     check(scan(&engine)?.is_empty(), "upgraded reopen was rescued by retained WAL")?;
     verify(&engine, &ledger(case,true), true)?;

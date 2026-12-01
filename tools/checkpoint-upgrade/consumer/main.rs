@@ -12,5 +12,13 @@ fn publish_fixture_checkpoint(engine: &TemporalEngine) -> Result<temporalstore::
         min_undumped_wal_records: 1,
         ..Default::default()
     });
-    report.dump_manifest.ok_or_else(|| "consumer did not complete a durable dump".into())
+    let completed = report.dump_manifest.ok_or("consumer did not complete a durable dump")?;
+    // Lifecycle publishes the index-log frontier without an export image.
+    // Capture the same shard for the oracle's image and checksum checks.
+    let exported = engine.create_bucket_dump_manifest(SHARD, completed.bucket_ids)
+        .map_err(|status| format!("dump export failed: {status:?}"))?;
+    if exported.wal_sequence != completed.wal_sequence {
+        return Err("export image and durable dump cover different WAL sequences".into());
+    }
+    Ok(exported)
 }

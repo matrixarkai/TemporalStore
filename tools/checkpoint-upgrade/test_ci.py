@@ -292,13 +292,14 @@ class SourceChecks(unittest.TestCase):
             "produce": "27bce1b68759b738102ebcb76de99002da5f18f5ae80d4770519c4a73ff7e6f3",
             "producer_receipt": "d3d77a9269ded6ac44ee96bd7ff97952f8f1a00dd41de5643ee4f6d1ccb7279d",
             "negative": "961098509ad8e6b4c6a483149c360e43cc939c82fac6424d58473862541e9cdc",
+            "reopen": "ac56e28538ee10c1c43d7437bf35cb7635187eaad684ca865bad4eed03fc82cf",
         }
         self.assertEqual({name: ci.sha(functions[name].encode()) for name in expected}, expected)
         # The common checkpoint now delegates the publication call to the role's
         # supported API. Pin both implementations as part of the physical oracle.
         expected_publish = {
             "producer": "c063c1ed55e498ec0383e118defad04f8e48cb2e0577fdaa2b963b07b46f9b1e",
-            "consumer": "fb6d8b75a8bc52e5f831bd26a17a933bca0840aa2d809ad7bbb971b2391fabd7",
+            "consumer": "e1acac245f409513e2d4baeaf219a96bca5817164fb955a2dc5871ca008962a3",
         }
         for role, digest in expected_publish.items():
             source = (Path(ci.__file__).resolve().parent / role / "main.rs").read_text()
