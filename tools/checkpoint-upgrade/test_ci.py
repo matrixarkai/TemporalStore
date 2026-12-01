@@ -287,13 +287,23 @@ class SourceChecks(unittest.TestCase):
             "header": "3d8d747c7f548f1a4aaffd75e4e99d1948ff8964229aaa6de71d48fc48aae694",
             "verify": "714b896aa8195bc35bd53e8530bee6d5c97cd1452d03a2442a650569a1261d0b",
             "scan": "b3fb02a32114540ba2f471151842d70264b0355fa57a7d2010223bec7a2b4b77",
-            "checkpoint": "3032c9fbaf2cbd99ffd114b25d3e464c726029a8e8076efe6be8bbcd4e69cdc1",
+            "checkpoint": "8d92288b8a89386fecb951c66d3e4966cce80f07697843fd742e264010c06430",
             "reclaim": "91c05627f894c1f5e738df015b69f3463855867c13ded9a98673883ff73d439f",
             "produce": "27bce1b68759b738102ebcb76de99002da5f18f5ae80d4770519c4a73ff7e6f3",
             "producer_receipt": "d3d77a9269ded6ac44ee96bd7ff97952f8f1a00dd41de5643ee4f6d1ccb7279d",
             "negative": "961098509ad8e6b4c6a483149c360e43cc939c82fac6424d58473862541e9cdc",
         }
         self.assertEqual({name: ci.sha(functions[name].encode()) for name in expected}, expected)
+        # The common checkpoint now delegates the publication call to the role's
+        # supported API. Pin both implementations as part of the physical oracle.
+        expected_publish = {
+            "producer": "c063c1ed55e498ec0383e118defad04f8e48cb2e0577fdaa2b963b07b46f9b1e",
+            "consumer": "fb6d8b75a8bc52e5f831bd26a17a933bca0840aa2d809ad7bbb971b2391fabd7",
+        }
+        for role, digest in expected_publish.items():
+            source = (Path(ci.__file__).resolve().parent / role / "main.rs").read_text()
+            publication = source.index("fn publish_fixture_checkpoint(")
+            self.assertEqual(ci.sha(source[publication:].encode()), digest)
 
 
 if __name__ == "__main__":
