@@ -4455,3 +4455,33 @@ fn metaserver_raft_keeps_reported_data_leadership_after_metadata_failover() {
     assert_eq!(after.table, before.table);
     assert_eq!(after.shards[0].raft_route, before.shards[0].raft_route);
 }
+
+#[test]
+fn metaserver_raft_detects_reboot_after_metadata_failover_without_shard_reports() {
+    use crate::meta::{RegisterServerRequest, ServerHeartbeatRequest};
+
+    let meta = MetaRaftCluster::new([10, 11, 12]);
+    assert!(meta.register_server(RegisterServerRequest {
+        server_addr: "data:1000".into(),
+        grpc_addr: None,
+        node_id: 1,
+        location: String::new(),
+        binary_version: String::new(),
+        numa_nodes: Vec::new(),
+        registered_at_ms: 0,
+    }).status.ok);
+    let mut heartbeat = ServerHeartbeatRequest {
+        server_addr: "data:1000".into(),
+        boot_time_ms: 1,
+        binary_version: String::new(),
+        shard_loads: Vec::new(),
+        shard_stat_loads: Vec::new(),
+        runtime_load: Default::default(),
+        shard_states: Vec::new(),
+    };
+    assert!(meta.server_heartbeat(heartbeat.clone()).status.ok);
+    meta.set_alive(10, false).unwrap();
+    heartbeat.boot_time_ms = 2;
+    assert!(meta.server_heartbeat(heartbeat).status.ok);
+    assert!(meta.list_servers().servers[0].reboot_detected);
+}

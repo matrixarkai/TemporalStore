@@ -2625,7 +2625,9 @@ impl SingleNodeMeta {
                 self.apply_publish_shard_snapshot(request).status
             }
             MetaMutation::RegisterServer(request) => self.apply_register_server(request).status,
-            MetaMutation::UpdateServerRoute(request) => self.server_heartbeat(request).status,
+            MetaMutation::UpdateServerRoute(request) => {
+                self.apply_server_route_heartbeat(request, at_ms).status
+            }
             MetaMutation::RegisterProxy(request) => self.apply_register_proxy(request).status,
             MetaMutation::AddNamespace(request) => self.apply_add_namespace(request).status,
             MetaMutation::AddTable(request) => self.apply_add_table(request).status,

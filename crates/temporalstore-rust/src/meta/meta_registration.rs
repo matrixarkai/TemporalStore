@@ -234,20 +234,29 @@ impl SingleNodeMeta {
     }
 
     pub fn server_heartbeat(&self, request: ServerHeartbeatRequest) -> ServerHeartbeatResponse {
-        self.apply_server_heartbeat(request, true).expect("route changes allowed")
+        self.apply_server_route_heartbeat(request, now_ms())
     }
 
     pub(crate) fn server_heartbeat_if_route_unchanged(
         &self,
         request: ServerHeartbeatRequest,
     ) -> Result<ServerHeartbeatResponse, ServerHeartbeatRequest> {
-        self.apply_server_heartbeat(request, false)
+        self.apply_server_heartbeat(request, false, now_ms())
+    }
+
+    pub(super) fn apply_server_route_heartbeat(
+        &self,
+        request: ServerHeartbeatRequest,
+        at_ms: u64,
+    ) -> ServerHeartbeatResponse {
+        self.apply_server_heartbeat(request, true, at_ms).expect("route changes allowed")
     }
 
     fn apply_server_heartbeat(
         &self,
         mut request: ServerHeartbeatRequest,
         allow_route_changes: bool,
+        at_ms: u64,
     ) -> Result<ServerHeartbeatResponse, ServerHeartbeatRequest> {
         // Folded before the lock is taken. These are summaries of the lists the
         // request carries, and they used to be computed inside the critical
@@ -301,13 +310,12 @@ impl SingleNodeMeta {
         if !allow_route_changes
             && (!raft_reports(&server.shard_states).eq(raft_reports(&request.shard_states))
                 || (request.boot_time_ms != 0
-                    && server.reported_boot_time_ms != 0
                     && request.boot_time_ms != server.reported_boot_time_ms
                     && !server.reboot_detected))
         {
             return Err(request);
         }
-        server.last_heartbeat_ms = now_ms();
+        server.last_heartbeat_ms = server.last_heartbeat_ms.max(at_ms);
         // Reboot detection. The metaserver anchors on the first non-zero boot
         // time a registered server reports; a later heartbeat claiming a
         // different one means the process restarted in place. That matters even
