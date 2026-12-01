@@ -234,6 +234,143 @@ pub(super) fn try_write<T>(lock: &RwLock<T>) -> Option<Observed<RwLockWriteGuard
     }
 }
 
+/// A SHARD'S STATE LOCK. A `parking_lot` lock, so a counted maintenance hold can hand the lock to
+/// the writer already waiting for it (`unlock_fair`) instead of taking it straight back for its next
+/// hold -- the order a single owner thread gives a command queued behind a step. Plus a POISON FLAG:
+/// `parking_lot` never poisons, and the shard lock must stay fail-stop as `std`'s was. A panic while
+/// the write guard is held sets the flag, and every later acquire panics with the same message.
+pub(super) struct StateLock<T> {
+    lock: parking_lot::RwLock<T>,
+    poisoned: std::sync::atomic::AtomicBool,
+}
+
+impl<T> StateLock<T> {
+    pub(super) fn new(value: T) -> Self {
+        Self { lock: parking_lot::RwLock::new(value), poisoned: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn check_poison(&self) {
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            panic!("shard state lock poisoned");
+        }
+    }
+
+    pub(super) fn read(&self) -> StateRead<'_, T> {
+        let guard = self.lock.read();
+        self.check_poison();
+        StateRead(guard)
+    }
+
+    pub(super) fn write(&self) -> StateWrite<'_, T> {
+        let guard = self.lock.write();
+        self.check_poison();
+        StateWrite { guard: Some(guard), poisoned: &self.poisoned, fair: false }
+    }
+
+    pub(super) fn try_read(&self) -> Option<StateRead<'_, T>> {
+        let guard = self.lock.try_read()?;
+        self.check_poison();
+        Some(StateRead(guard))
+    }
+
+    pub(super) fn try_write(&self) -> Option<StateWrite<'_, T>> {
+        let guard = self.lock.try_write()?;
+        self.check_poison();
+        Some(StateWrite { guard: Some(guard), poisoned: &self.poisoned, fair: false })
+    }
+}
+
+pub(super) struct StateRead<'a, T>(parking_lot::RwLockReadGuard<'a, T>);
+
+impl<T> Deref for StateRead<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+pub(super) struct StateWrite<'a, T> {
+    guard: Option<parking_lot::RwLockWriteGuard<'a, T>>,
+    poisoned: &'a std::sync::atomic::AtomicBool,
+    fair: bool,
+}
+
+impl<T> Deref for StateWrite<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.guard.as_deref().expect("live shard state guard")
+    }
+}
+
+impl<T> DerefMut for StateWrite<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.guard.as_deref_mut().expect("live shard state guard")
+    }
+}
+
+impl<T> Drop for StateWrite<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.poisoned.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(guard) = self.guard.take() {
+            if self.fair {
+                parking_lot::RwLockWriteGuard::unlock_fair(guard);
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}
+
+impl<T> Observed<StateWrite<'_, T>> {
+    /// Release this write hold FAIRLY: a writer already waiting gets the lock before this thread
+    /// can take it again.
+    pub(super) fn release_fair(mut self) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.fair = true;
+        }
+    }
+}
+
+#[inline]
+pub(super) fn state_read<T>(lock: &StateLock<T>, site: ShardLockSite) -> Observed<StateRead<'_, T>> {
+    let attempt = start();
+    let guard = lock.read();
+    Observed::new(guard, attempt, site, false)
+}
+
+#[inline]
+pub(super) fn state_write<T>(lock: &StateLock<T>, site: ShardLockSite) -> Observed<StateWrite<'_, T>> {
+    let attempt = start();
+    let guard = lock.write();
+    Observed::new(guard, attempt, site, true)
+}
+
+pub(super) fn state_try_read<T>(lock: &StateLock<T>) -> Option<Observed<StateRead<'_, T>>> {
+    let attempt = start();
+    match lock.try_read() {
+        Some(guard) => Some(Observed::new(guard, attempt, ShardLockSite::CoherentTry, false)),
+        None => {
+            would_block(attempt, false);
+            None
+        }
+    }
+}
+
+pub(super) fn state_try_write<T>(lock: &StateLock<T>) -> Option<Observed<StateWrite<'_, T>>> {
+    let attempt = start();
+    match lock.try_write() {
+        Some(guard) => Some(Observed::new(guard, attempt, ShardLockSite::CoherentTry, true)),
+        None => {
+            would_block(attempt, true);
+            None
+        }
+    }
+}
+
 fn would_block(attempt: Option<Instant>, write: bool) {
     if attempt.is_some() {
         REPORT.with(|report| {

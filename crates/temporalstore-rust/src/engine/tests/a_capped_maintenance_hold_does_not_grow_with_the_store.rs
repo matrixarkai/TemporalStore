@@ -183,6 +183,55 @@ fn large_values_hit_the_byte_cap_before_the_object_cap() {
     println!("byte cap: {holds} installs, largest {largest} values (cap {per_round} values of {VALUE_BYTES} bytes)");
 }
 
+/// HOW MANY MAINTENANCE HOLDS START WHILE ONE WRITER WAITS. One thread takes back-to-back counted
+/// holds of 2 ms each, as a sliced pass does; another asks for one plain write hold while the first
+/// is inside a hold, and counts the maintenance holds that STARTED between its request and its
+/// grant. The hold already running was counted before the request, so with a hand-off on release
+/// that count is 0 (1 when a hold ends in the instant before the writer queues); a lock that
+/// lets the releasing thread take it straight back lets the maintenance loop starve the writer.
+/// A measurement, not a gate: run with `--ignored --nocapture` to read the distribution.
+#[test]
+#[ignore]
+fn maintenance_holds_started_while_one_writer_waits() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(engine_at(dir.path()));
+    let mut started_while_waiting = Vec::new();
+    for _ in 0..200 {
+        let holds = Arc::new(AtomicU64::new(0));
+        let inside = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let maintenance = {
+            let (engine, holds, inside, stop) =
+                (Arc::clone(&engine), Arc::clone(&holds), Arc::clone(&inside), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    engine.shards.with_state_mut_capped(1, "ab_maintenance", |_, _| {
+                        holds.fetch_add(1, Ordering::AcqRel);
+                        inside.store(true, Ordering::Release);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    });
+                }
+            })
+        };
+        while !inside.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let before = holds.load(Ordering::Acquire);
+        let after = engine.shards.with_state_mut(1, |_| holds.load(Ordering::Acquire));
+        stop.store(true, Ordering::Release);
+        maintenance.join().unwrap();
+        started_while_waiting.push(after - before);
+    }
+    started_while_waiting.sort_unstable();
+    let at = |q: f64| started_while_waiting[((started_while_waiting.len() - 1) as f64 * q) as usize];
+    println!(
+        "maintenance holds started while one writer waited, over {} trials: p50 {} p90 {} p99 {} max {}",
+        started_while_waiting.len(), at(0.5), at(0.9), at(0.99), at(1.0)
+    );
+}
+
 /// THE BOUNDED EVICTION AND STALE-SLAB HOLDS ARE COUNTED, AND DO NO DURABILITY IO. Releasing a
 /// list of buckets, reloading one, and discarding recorded stale slabs each take one write hold
 /// whose work is the list it was handed. Each goes through `with_state_mut_capped`, so its step
