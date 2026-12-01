@@ -40,6 +40,22 @@ fn replay_unknown_owner_claims<'a>(
     }).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a value moved out of the log re-files its bucket with no claim again, the shape the
+    /// claim on the source record replaced.
+    pub(crate) static MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn moved_claim_left_unknown() -> bool {
+    #[cfg(test)]
+    if MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
 fn note_replayed_owner_claims<'a>(
     shard: &mut ShardState,
     keys: impl Iterator<Item = &'a str>,
@@ -3302,6 +3318,13 @@ impl TemporalEngine {
         if shard.string_address(key).as_ref() != Some(previous) {
             return None;
         }
+        // THE RECORD THE VALUE CAME FROM, read before its registration goes: the bucket this
+        // re-files claims it below.
+        let moved_from = shard
+            .wal_resident_blocks
+            .get(&super::block_in_wal::wal_resident_key(object_id, None))
+            .map(|block| block.sequence)
+            .filter(|sequence| *sequence > 0);
         let stored_key = shard
             .bucket_index
             .any_shared_object_key(key.as_ref())
@@ -3316,6 +3339,18 @@ impl TemporalEngine {
             durable,
             true,
         );
+        // A MOVE WRITES NO LOG RECORD, SO IT CLAIMS THE ONE THE VALUE CAME FROM. Left at 0, the
+        // re-filed bucket added nothing to the undumped figures and the reclaim plan could not name
+        // its floor, so only a forced dump cleared it. Claiming the source record keeps the log from
+        // that record on until a dump captures the new address -- the crash order above -- and ranks
+        // the bucket among the dirty ones by the age of what it holds. An earlier claim stands.
+        if let Some(sequence) = moved_from.filter(|_| !moved_claim_left_unknown()) {
+            if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+                if bucket.dirty() && bucket.first_dirty_wal_sequence == 0 {
+                    bucket.first_dirty_wal_sequence = sequence;
+                }
+            }
+        }
         // The index no longer names a synthetic slab for this object, so nothing can resolve
         // through its record any more.
         //

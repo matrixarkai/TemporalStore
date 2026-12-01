@@ -39,6 +39,8 @@ use index_delta_plan::{BatchIndexDeltaPlan, fold_planned_index_delta};
 mod series_state_identity_tests;
 #[path = "engine/engine_lifecycle.rs"]
 mod lifecycle;
+#[cfg(test)]
+pub(crate) use lifecycle::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT;
 mod object_manager;
 mod packed_blocks;
 mod product_model;
