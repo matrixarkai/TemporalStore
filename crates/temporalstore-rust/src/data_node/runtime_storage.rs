@@ -6659,6 +6659,56 @@ mod page_gate_is_timed {
         assert!(!runtime.stats().storage_manager_stage_timing.contains_key("pressure_snapshot"));
     }
 
+    /// A FULLY LIVE COMPRESSED SLAB READS FULLY LIVE. The live tally counts each live block at the
+    /// length it occupies in the slab (compressed), so the slab's total must be stored bytes too.
+    /// Against the uncompressed total, a slab of records that compress well read as a fraction live
+    /// and held the gate due on a store with nothing to collect. Here every key is live, the slab is
+    /// sealed, and compression saved bytes (CONTROL): the slab's utility must read 9,900 basis points
+    /// or more and the gate must not be due. Planted fault `TS_PLANT_GATE_USES_LOGICAL_BYTES` puts
+    /// the uncompressed total back and the test fails.
+    #[test]
+    fn a_fully_live_compressed_slab_reads_fully_live() {
+        use crate::types::{Command, ExecuteRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine
+            .set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 2, async_storage: false, ..Default::default() },
+            })
+            .ok);
+        for item in 0..32usize {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("compressible-{item:03}"),
+                    value: format!("{item:04}-{}", "compressible ".repeat(300)).into_bytes(),
+                },
+            });
+            assert!(response.status.ok, "write {item}: {:?}", response.status);
+        }
+        let sealed = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
+        let saved = engine.block_store().stats().compression_bytes_saved;
+        assert!(saved > 0, "CONTROL: nothing was compressed, so this proves nothing");
+        engine.publish_block_slab_live_bytes();
+        let threshold = crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS;
+        let pick = engine.block_store().pick_reclaim_victim(1, threshold);
+        let lowest = pick.lowest.expect("the sealed slab is weighed");
+        assert_eq!(lowest.0, sealed, "the sealed slab is the one weighed: {pick:?}");
+        assert!(
+            lowest.1 >= 9_900,
+            "a fully live slab (compression saved {saved} bytes) reads {} basis points live: {pick:?}",
+            lowest.1
+        );
+        assert!(!pick.gate.due, "a fully live store has nothing to collect, yet the gate is due: {:?}", pick.gate);
+    }
+
     /// ONE SHARD'S DEAD SPACE DOES NOT MAKE ANOTHER SHARD'S TICK BUILD A ROUND. Each shard gates
     /// slab collection on its own sealed slabs. Shard 1 leaves a sealed slab that is all dead space
     /// (CONTROL: its own gate is due, and so is the store-wide one); shard 2 owns no slab. After its

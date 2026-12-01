@@ -111,7 +111,7 @@ impl BlockStore {
             .slabs
             .iter()
             .filter(|(id, slab)| !inner.protects_writer_slab(**id) && !set_aside(&slab.state))
-            .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.logical_bytes));
+            .fold(0_u64, |sum, (_, slab)| sum.saturating_add(stored_record_bytes(&slab)));
         match self.live_tally(&inner) {
             // O(slabs in the catalog), one atomic read apiece; no shard guard.
             Some(tally @ LiveTally::Kept(_)) => {
@@ -160,7 +160,7 @@ impl BlockStore {
             {
                 continue;
             }
-            let bytes = slab.logical_bytes;
+            let bytes = stored_record_bytes(&slab);
             logical = logical.saturating_add(bytes);
             live = live.saturating_add(
                 tally.as_ref().and_then(|tally| tally.get(*id)).map_or(0, |live| live.live_bytes).min(bytes),
@@ -193,7 +193,7 @@ impl BlockStore {
             if descriptor.state != BlockStoreSlabState::Sealed {
                 continue;
             }
-            let logical = descriptor.logical_bytes;
+            let logical = stored_record_bytes(&descriptor);
             drop(descriptor);
             let live = tally
                 .as_ref()
@@ -313,7 +313,7 @@ impl BlockStore {
             let logical_bytes = inner
                 .slabs
                 .get(&block_slab_id)
-                .map(|slab| slab.logical_bytes)
+                .map(|slab| stored_record_bytes(&slab))
                 .filter(|bytes| *bytes > 0)
                 .unwrap_or(physical_bytes);
             let live = published.as_ref().and_then(|tally| tally.get(block_slab_id)).unwrap_or_default();
@@ -693,7 +693,7 @@ impl BlockStore {
                 let (total_bytes, used_bytes) = match published_live.as_ref() {
                     Some(published) => {
                         let logical_bytes = slab
-                            .map(|slab| slab.logical_bytes)
+                            .map(|slab| stored_record_bytes(&slab))
                             .filter(|logical| *logical > 0)
                             .unwrap_or(bytes);
                         let live_bytes = published
@@ -994,3 +994,20 @@ impl BlockStore {
 #[cfg(test)]
 #[path = "gc_scale.rs"]
 mod gc_scale;
+
+/// THE STORED BYTES OF A SLAB'S RECORDS: its length past the slab header, every record at the
+/// length it occupies in the file. The live tally counts each live block at exactly that length
+/// (compressed when the record is), so this is the denominator a live fraction must use: the
+/// descriptor's `logical_bytes` is uncompressed, and against it a fully live slab of records that
+/// compress 3:1 read as a third live and kept the gate due on a store with nothing to collect.
+/// An owned slab starts with its owner header; a slab with no owner has none.
+fn stored_record_bytes(slab: &BlockStoreSlabDescriptor) -> u64 {
+    // Planted: the denominator is the uncompressed total again
+    // (`a_fully_live_compressed_slab_reads_fully_live` must fail).
+    #[cfg(test)]
+    if std::env::var_os("TS_PLANT_GATE_USES_LOGICAL_BYTES").is_some() {
+        return slab.logical_bytes;
+    }
+    let header = if slab.owner_shard_id.is_some() { record::OWNED_SLAB_HEADER_LEN as u64 } else { 0 };
+    slab.physical_bytes.saturating_sub(header)
+}
