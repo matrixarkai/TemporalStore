@@ -4833,6 +4833,9 @@ impl BlockGcStage<'_> {
         // retirement and delayed destruction keep their own retention checks.
         let (report, cleanup_progress) = self.runtime
             .run_storage_manager_round(shard, options, false, scan_page_slabs);
+        // The round runs with every other stage masked off for this slot; those maskings are not
+        // skips of the stages they name, so take them back out of the skip counts.
+        self.runtime.uncount_slot_masked_skips(context.options, HeavySlot::PageGc, &report);
         // THE FRONT AS THE ROUND LEFT IT. The round itself can move it (its truncation takes the
         // registrations below the frontier with the pieces), and recording the figure read before
         // the round made the very next call see a move and build a round of its own.
