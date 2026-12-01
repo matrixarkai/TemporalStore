@@ -43,6 +43,15 @@ impl BucketList {
         self.kinds.iter().copied().zip(self.keys.iter())
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// The owner at `index`, for a scan that resumes at a position.
+    pub(super) fn get(&self, index: usize) -> Option<(StoredModelKind, &Arc<str>)> {
+        Some((*self.kinds.get(index)?, self.keys.get(index)?))
+    }
+
     #[cfg(test)]
     pub(super) fn contains(&self, kind: StoredModelKind, key: &str) -> bool {
         self.iter().any(|(k, owner)| k == kind && &**owner == key)
@@ -89,6 +98,13 @@ impl BucketOwners {
     /// The objects recorded as holding a ref in `routing_bucket`.
     pub(super) fn owners_of(&self, routing_bucket: u32) -> Option<&BucketList> {
         self.by_bucket.get(&routing_bucket)
+    }
+
+    /// The first bucket after `after` that has owners (the first bucket for `None`).
+    pub(super) fn next_after(&self, after: Option<u32>) -> Option<(u32, &BucketList)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let from = after.map_or(Unbounded, Excluded);
+        self.by_bucket.range((from, Unbounded)).next().map(|(bucket, list)| (*bucket, list))
     }
 
     pub(super) fn forget_bucket(&mut self, routing_bucket: u32) {

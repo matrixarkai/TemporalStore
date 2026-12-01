@@ -2369,18 +2369,32 @@ fn record_pressure_phases(
         ));
 
         // COMPACTION IS THE PER-OBJECT MERGE SCAN, as on the tick: gated only on its switch and on the
-        // node not following, it reads routing buckets of the index for container objects whose
-        // blocks the size-tiered hint would merge. A whole round keeps no cursor, so it scans from the
-        // first bucket. No block is read, and none is rewritten yet. Emptying slabs is slab
-        // collection's, above.
+        // node not following, it looks at the next objects of the index for container objects whose
+        // blocks the size-tiered hint would merge. A whole round resumes where the shard's last round
+        // left off, as the tick does, instead of starting over at the first bucket. No block is read
+        // here. Emptying slabs is slab collection's, above.
         let compaction_leadership = self.shard_leadership(shard_id);
         let compaction_leading = !compaction_leadership.is_known_not_leading();
         let found = if options.enable_block_compaction && compaction_leading {
-            let mut from_first_bucket = None;
+            let mut cursor = self
+                .inner
+                .merge_scan_cursors
+                .lock()
+                .expect("merge scan cursor lock poisoned")
+                .get(&shard_id)
+                .cloned()
+                .unwrap_or_default();
+            let scan = self.inner.engine.merge_scan_step(
+                shard_id,
+                &mut cursor,
+                crate::engine::MERGE_SCAN_OBJECTS_PER_STEP,
+            );
             self.inner
-                .engine
-                .merge_scan_step(shard_id, &mut from_first_bucket, crate::engine::MERGE_SCAN_BUCKETS_PER_STEP)
-                .candidates
+                .merge_scan_cursors
+                .lock()
+                .expect("merge scan cursor lock poisoned")
+                .insert(shard_id, cursor);
+            scan.candidates
         } else {
             Vec::new()
         };

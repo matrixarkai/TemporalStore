@@ -901,10 +901,10 @@ fn merge_the_seeded_hash(plant: bool) -> (TemporalEngine, tempfile::TempDir, usi
         before > super::compaction_slices::MERGE_MAX_BLOCKS_PER_TIER,
         "CONTROL: the hash holds {before} blocks, too few for a tier to overflow"
     );
-    let mut cursor = None;
+    let mut cursor = crate::engine::MergeScanCursor::default();
     let mut candidates = Vec::new();
     loop {
-        let scan = engine.merge_scan_step(1, &mut cursor, crate::engine::MERGE_SCAN_BUCKETS_PER_STEP);
+        let scan = engine.merge_scan_step(1, &mut cursor, crate::engine::MERGE_SCAN_OBJECTS_PER_STEP);
         candidates.extend(scan.candidates);
         if scan.wrapped {
             break;

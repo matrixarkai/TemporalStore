@@ -472,38 +472,39 @@ fn a_tick_compaction_step_is_timed_under_the_compaction_stage_name() {
     assert!(timing.total_us > 0 && timing.max_us == timing.total_us, "{timing:?}");
 }
 
-/// THE MERGE SCAN WALKS ITS BUCKETS FROM A CURSOR AND WRAPS. Each step examines at most its bucket
+/// THE MERGE SCAN WALKS ITS OBJECTS FROM A CURSOR AND WRAPS. Each step examines at most its object
 /// budget, the cursor advances between steps, and once the buckets run out the cursor starts over.
 /// A store of strings only has no merge candidate. Disabled, the step scans nothing.
 #[test]
 fn the_merge_scan_walks_its_buckets_from_a_cursor_and_wraps() {
     use super::round_budget::ShardRoundState;
+    use crate::engine::MergeScanCursor;
 
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path());
     let engine = runtime.engine();
-    let mut cursor = None;
+    let mut cursor = MergeScanCursor::default();
     let mut steps = 0;
     loop {
         let scan = engine.merge_scan_step(1, &mut cursor, 1);
-        assert!(scan.examined_buckets <= 1, "{scan:?}");
+        assert!(scan.examined_objects <= 1, "{scan:?}");
         assert!(scan.candidates.is_empty(), "a string has no merge candidate: {scan:?}");
         steps += 1;
         if scan.wrapped {
-            assert_eq!(cursor, None, "a wrapped scan left its cursor behind");
+            assert_eq!(cursor, MergeScanCursor::default(), "a wrapped scan left its cursor behind");
             break;
         }
-        assert!(cursor.is_some(), "a step that did not wrap left no cursor");
+        assert_ne!(cursor, MergeScanCursor::default(), "a step that did not wrap left no cursor");
         assert!(steps < 1_000_000, "the scan never wrapped");
     }
-    assert!(steps > 1, "CONTROL: one bucket per step and a single step covered the shard");
+    assert!(steps > 1, "CONTROL: one object per step and a single step covered the shard");
 
     let disabled = StorageManagerOptions { enable_block_compaction: false, ..options() };
     let period = std::time::Duration::from_secs(30);
     let mut state = ShardRoundState::new(std::time::Instant::now(), period);
     let report = runtime.run_compaction_step(1, &disabled, &mut state, period);
     assert!(report.skipped_stages.iter().any(|stage| stage == "compact_pages_disabled"), "{report:?}");
-    assert_eq!(state.cursors.compaction.merge_after_bucket, None, "a disabled step moved the cursor");
+    assert_eq!(state.cursors.compaction.merge_scan, crate::engine::MergeScanCursor::default(), "a disabled step moved the cursor");
 }
 
 /// AN IDLE COMPACTION STEP IS TIMED TOO, AND COUNTS NO RUN. A step that only asks the gate and finds
