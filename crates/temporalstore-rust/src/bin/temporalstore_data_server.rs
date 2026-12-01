@@ -3284,6 +3284,7 @@ fn send_heartbeat(
             memory_bytes: stats.load_memory_bytes(),
         })
         .collect();
+    let mut shard_states = runtime.shard_serving_states_from_stats(&stats);
     let shard_stat_loads = stats
         .into_iter()
         .map(|stats| ShardStatLoad {
@@ -3291,7 +3292,6 @@ fn send_heartbeat(
             shard_stat_info: stats.shard_stat_info,
         })
         .collect();
-    let mut shard_states = runtime.shard_serving_states();
     if let Some(raft) = raft_state {
         let status = raft.runtime.status();
         let local = status.nodes.iter().find(|node| node.node_id == raft.local_node_id);

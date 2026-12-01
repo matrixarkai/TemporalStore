@@ -1786,7 +1786,11 @@ impl TemporalEngine {
     pub(super) fn shard_stats_with_block_store(
         &self,
         shard_id: ShardId,
-        captured: Option<crate::block_store::BlockStoreStats>,
+        captured: Option<(
+            crate::block_store::BlockStoreStats,
+            crate::block_store::BlockStoreSlabSummary,
+            matrixcache::CacheStats,
+        )>,
     ) -> Option<ShardStats> {
         // THE BLOCK STORE IS ASKED BEFORE THE SHARD TABLE IS TAKEN. Both reads take the store's
         // mutex; asked from inside the shard guard, every scrape nested that mutex in the shard
@@ -1797,8 +1801,9 @@ impl TemporalEngine {
             .expect("info lock poisoned")
             .get(&shard_id)
             .cloned();
-        let block_store = captured.unwrap_or_else(|| self.block_store.stats());
-        let block_store_slabs = self.block_store.slab_summary();
+        let (block_store, block_store_slabs, cache) = captured.unwrap_or_else(|| {
+            (self.block_store.stats(), self.block_store.slab_summary(), self.cache.stats())
+        });
         let write_ahead_log = self.wal_store.stats_without_rescan(shard_id);
         let resident_visits_before = crate::engine::storage_bucket_internals::bucket_index_resident_bytes_visits();
         self.shards.with_shard(shard_id, |state, visited| state.map(|state| {
@@ -2107,7 +2112,7 @@ impl TemporalEngine {
                 object_manager,
                 shard_stat_info,
                 storage,
-                cache: self.cache.stats(),
+                cache,
                 block_store_compat: block_store.clone(),
                 block_store_slabs_compat: block_store_slabs.clone(),
                 block_store,
