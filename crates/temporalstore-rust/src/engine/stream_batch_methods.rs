@@ -2175,7 +2175,7 @@ impl TemporalEngine {
                             shard, &delta_command_keys, start_routing_bucket, end_routing_bucket,
                         )
                     } else {
-                        (Vec::new(), false)
+                        (Vec::new(), false.into())
                     };
                     // Capturing serializes every entry the per-key maps hold for each key, so
                     // appending to a posting of length N serialized all N -- 99.5% of the index log
