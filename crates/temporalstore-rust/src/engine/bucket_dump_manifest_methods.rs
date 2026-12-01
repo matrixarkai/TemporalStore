@@ -87,9 +87,9 @@ thread_local! {
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the dumped-frontier tests: the dump completes but records no frontier.
     pub(super) static SKIP_DUMPED_FRONTIER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The plant for the dump's base barrier: persist the base file as it stands, which names the
-    /// log addresses the dump's moves just retired, instead of the dump's own image.
-    pub(super) static STALE_BASE_AT_DUMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plant for the log floor: the recorded frontier ignores the oldest log record the
+    /// captured state still names, so a trim may free values a bucket record points at.
+    pub(super) static DROP_THE_CAPTURED_LOG_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fault seam: stop `apply_bucket_dump_manifest_prune_with_retention_refs` dead between its two
@@ -813,21 +813,21 @@ impl TemporalEngine {
                 if image.is_empty() {
                     return Ok(manifest);
                 }
+                // A DUMP WRITES NO BASE. What it dumped is in its bucket records, which the load folds
+                // and the index collector keeps; the recorded frontier is the dumped log id, capped by
+                // the oldest log record the captured state still names (below), which covers every
+                // value the records leave in the log.
+                let _ = image;
+                // THE LOG FLOOR. A bucket record can name a value that is still log-resident (a
+                // value-once string or hash the dump did not move), and the base no longer bounds
+                // the frontier, so this term is what keeps a trim off those records: the captured
+                // state is the whole shard, and every placement a folded record names that no newer
+                // record supersedes is still named by it.
                 #[cfg(test)]
-                let stale_file;
-                #[cfg(test)]
-                let image: &[u8] = if STALE_BASE_AT_DUMP.with(std::cell::Cell::get) {
-                    stale_file = std::fs::read(self.index_path(shard_id)).unwrap_or_default();
-                    &stale_file
-                } else {
-                    image
-                };
-                let (base_anchor, base_floor) = self.persist_dump_image_durable(shard_id, image).map_err(|err| {
-                    Status::error("slot_dump_failed", format!("served index durability barrier failed: {err}"))
-                })?;
+                let captured_wal_floor =
+                    if DROP_THE_CAPTURED_LOG_FLOOR.with(std::cell::Cell::get) { None } else { captured_wal_floor };
                 let wal_sequence = frontier.wal_sequence
-                    .min(base_anchor)
-                    .min(base_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
+                    .min(captured_wal_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
                 // The dumped buckets' own records, then the meta: the order the storage manager
                 // keeps, each slot's index record before the dumped log id.
                 self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {

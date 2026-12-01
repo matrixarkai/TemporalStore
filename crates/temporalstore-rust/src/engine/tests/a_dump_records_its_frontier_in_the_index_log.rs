@@ -101,72 +101,6 @@ fn get(engine: &TemporalEngine, key: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// THE CRASH: the base image a dump made durable is what a crash brings back, whatever the file
-/// said afterwards. Writes after the dump are captured by a clear that syncs nothing (so the file
-/// moves ahead of its durable version), the log is reclaimed, and the base is put back to the
-/// bytes the dump made durable. Every acknowledged key must load. The plant truncates by the base
-/// file as it reads now, which frees the records the durable version still needs to replay.
-#[test]
-fn a_crash_back_to_the_durable_base_finds_every_acknowledged_key() {
-    let run = |plant: bool| {
-        let _blocks = crate::engine::value_once_in_test(false);
-        let dir = tempfile::tempdir().unwrap();
-        let durable_base;
-        {
-            let engine = open(dir.path());
-            for item in 0..16 {
-                set(&engine, &format!("before-{item:02}"), &[b'a'; 48]);
-            }
-            dump_everything(&engine, true);
-            durable_base = std::fs::read(engine.index_path(1)).unwrap();
-            for item in 0..16 {
-                set(&engine, &format!("after-{item:02}"), &[b'b'; 48]);
-            }
-            // Captured and cleared, but with no durability barrier and no recorded frontier.
-            let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-            engine.clear_dumped_bucket_dirty_state(1, &manifest);
-            crate::engine::storage_lifecycle_methods::TRUNCATE_BY_THE_CURRENT_BASE.with(|cell| cell.set(plant));
-            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-            let report = engine.apply_storage_wal_reclaim(plan);
-            crate::engine::storage_lifecycle_methods::TRUNCATE_BY_THE_CURRENT_BASE.with(|cell| cell.set(false));
-            let _ = report;
-        }
-        std::fs::write(dir.path().join("indexes").join("shard-1.index.json"), &durable_base).unwrap();
-        let reopened = open(dir.path());
-        (0..16).filter(|item| get(&reopened, &format!("after-{item:02}")).is_none()).count()
-    };
-    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see a truncation past the durable base");
-    assert_eq!(run(false), 0, "a crash back to the durable base lost acknowledged keys");
-}
-
-/// THE MOVED VALUES LEAVE THE LOG: a dump moves log-resident values into blocks, and the base it
-/// makes durable is its own image, which names the new block addresses. So the frontier it records
-/// is not pinned below the moved values' old log records, and the reclaim frees them. The plant
-/// persists the base file as it stands, which still names those log addresses: the frontier stays
-/// pinned and the reclaim frees nothing.
-#[test]
-fn a_dump_makes_its_moved_image_the_durable_base_and_the_log_is_reclaimed() {
-    let run = |plant: bool| {
-        let _resident = crate::engine::value_once_in_test(true);
-        let dir = tempfile::tempdir().unwrap();
-        let engine = open(dir.path());
-        for item in 0..32 {
-            set(&engine, &format!("moved-{item:02}"), &[b'm'; 48]);
-        }
-        crate::engine::bucket_dump_manifest_methods::STALE_BASE_AT_DUMP.with(|cell| cell.set(plant));
-        dump_everything(&engine, true);
-        crate::engine::bucket_dump_manifest_methods::STALE_BASE_AT_DUMP.with(|cell| cell.set(false));
-        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-        let report = engine.apply_storage_wal_reclaim(plan);
-        for item in 0..32 {
-            assert_eq!(get(&engine, &format!("moved-{item:02}")), Some(vec![b'm'; 48]), "moved-{item:02}");
-        }
-        report.wal_records_removed
-    };
-    assert_eq!(run(true), 0, "the plant reclaimed the log, so this test cannot see a stale base");
-    assert!(run(false) > 0, "after a dump moved every value, the reclaim freed none of the log");
-}
-
 /// THE INDEX SIDE STOPS AT THE CAPTURE: an index-log record appended after a dump's capture and
 /// before its clear -- a relocation from a compaction in between -- is not in the image the dump
 /// makes durable, so the recorded index frontier must stay below it, even with nothing left dirty.
@@ -348,7 +282,7 @@ fn a_bucket_record_above_an_older_base_is_folded_and_not_replayed() {
     dump_everything(&engine, true);
     let first = durable(&engine).expect("the first dump records its frontier");
     let base_path = engine.index_path(1);
-    let first_base = std::fs::read(&base_path).expect("the first dump wrote a base");
+    let first_base = std::fs::read(&base_path).ok();
     for item in 0..16 {
         set(&engine, &format!("folded-{item:02}"), &[b'b'; 48]);
     }
@@ -361,7 +295,9 @@ fn a_bucket_record_above_an_older_base_is_folded_and_not_replayed() {
     );
     engine.index_log_store.set_dumped_wal_sequence(1, first.0, first.1).unwrap();
     drop(engine);
-    std::fs::write(&base_path, &first_base).unwrap();
+    if let Some(first_base) = &first_base {
+        std::fs::write(&base_path, first_base).unwrap();
+    }
 
     crate::engine::persistence::NO_BUCKET_REPLAY_SKIP.with(|skip| skip.set(false));
     let reopened = open(dir.path());
@@ -388,13 +324,15 @@ fn the_collector_keeps_a_bucket_record_above_the_base() {
     }
     dump_everything(&engine, true);
     let base_path = engine.index_path(1);
-    let first_base = std::fs::read(&base_path).expect("the first dump wrote a base");
+    let first_base = std::fs::read(&base_path).ok();
     let first_anchor = crate::engine::base_checkpoint_anchor::read(&base_path);
     for item in 0..16 {
         set(&engine, &format!("kept-{item:02}"), &[b'b'; 48]);
     }
     dump_everything(&engine, true);
-    std::fs::write(&base_path, &first_base).unwrap();
+    if let Some(first_base) = &first_base {
+        std::fs::write(&base_path, first_base).unwrap();
+    }
     let mut records = Vec::new();
     engine.index_log_store.for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
     let oldest_above = records
@@ -417,4 +355,126 @@ fn the_collector_keeps_a_bucket_record_above_the_base() {
     );
     let kept = plan(false);
     assert!(kept <= oldest_above, "the plan retains from {kept} and would collect bucket record {oldest_above}");
+}
+
+/// A DUMP WRITES NO BASE, AND A RELOAD AFTER THE LOG IS RECLAIMED FINDS EVERY KEY. Each dump writes
+/// only its bucket records and its frontier (the base's anchor does not move across a dump), the reclaim truncates the log, and the reload builds
+/// the shard from the records alone. A string and a set are both checked, so a container's members
+/// are recovered from the records too.
+///
+/// Plant: `IGNORE_BUCKET_RECORDS_AT_LOAD`, a load that folds no record: the second round's writes
+/// are then in neither the base nor the log.
+#[test]
+fn a_dump_writes_no_base_and_a_reload_finds_every_key() {
+    fn members(engine: &TemporalEngine, key: &str) -> Vec<Vec<u8>> {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command: Command::SetMembers { key: key.into() } });
+        assert!(response.status.ok, "{key}: {:?}", response.status);
+        match response.response {
+            CommandResponse::Members { members } => members,
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    fn add(engine: &TemporalEngine, key: &str, member: &str) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::SetAdd { key: key.into(), member: member.as_bytes().to_vec() },
+        });
+        assert!(response.status.ok, "{key}: {:?}", response.status);
+    }
+    let run = |plant: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_after_first, removed) = {
+            let engine = open(dir.path());
+            for item in 0..16 {
+                set(&engine, &format!("later-{item:02}"), &[b'a'; 48]);
+            }
+            add(&engine, "later-set", "one");
+            let before = crate::engine::base_checkpoint_anchor::read(&engine.index_path(1));
+            dump_everything(&engine, true);
+            assert_eq!(crate::engine::base_checkpoint_anchor::read(&engine.index_path(1)), before, "the first dump moved the base");
+            let base_after_first = ();
+            for item in 0..16 {
+                set(&engine, &format!("later-{item:02}"), &[b'b'; 48]);
+            }
+            add(&engine, "later-set", "two");
+            let before = crate::engine::base_checkpoint_anchor::read(&engine.index_path(1));
+            dump_everything(&engine, true);
+            assert_eq!(crate::engine::base_checkpoint_anchor::read(&engine.index_path(1)), before, "the second dump moved the base");
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let report = engine.apply_storage_wal_reclaim(plan);
+            (base_after_first, report.wal_records_removed)
+        };
+        let _ = base_after_first;
+        assert!(removed > 0, "vacuous: the reclaim removed no log record");
+        crate::engine::persistence::IGNORE_BUCKET_RECORDS_AT_LOAD.with(|cell| cell.set(plant));
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+        crate::engine::persistence::IGNORE_BUCKET_RECORDS_AT_LOAD.with(|cell| cell.set(false));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        let mut lost = (0..16)
+            .filter(|item| get(&reopened, &format!("later-{item:02}")) != Some(vec![b'b'; 48]))
+            .count();
+        if members(&reopened, "later-set") != vec![b"one".to_vec(), b"two".to_vec()] {
+            lost += 1;
+        }
+        lost
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the records being folded");
+    assert_eq!(run(false), 0, "a reload after a dump that left the base alone lost keys");
+}
+
+/// THE LOG FLOOR HOLDS FOR VALUE-ONCE VALUES. With values kept in the log, neither dump writes a
+/// base; the second round's strings and hash fields may stay log-resident,
+/// named only by the bucket records above the base. The log is then trimmed and the shard reopened,
+/// and every acknowledged key and field must read back.
+///
+/// Plant: `DROP_THE_CAPTURED_LOG_FLOOR`, a recorded frontier that ignores the captured state's
+/// oldest log placement, so the trim frees values a record still points at.
+#[test]
+fn a_log_trim_after_a_dump_keeps_every_value_once_key() {
+    fn hash_get(engine: &TemporalEngine, key: &str, field: &str) -> Option<Vec<u8>> {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashGet { key: key.into(), field: field.into() },
+        });
+        assert!(response.status.ok, "{key}.{field}: {:?}", response.status);
+        match response.response {
+            CommandResponse::Bytes { value } => value,
+            other => panic!("{key}.{field}: {other:?}"),
+        }
+    }
+    let run = |plant: bool| {
+        let _resident = crate::engine::value_once_in_test(true);
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open(dir.path());
+            for item in 0..16 {
+                set(&engine, &format!("floor-{item:02}"), &[b'a'; 48]);
+            }
+            dump_everything(&engine, true);
+            for item in 0..16 {
+                set(&engine, &format!("floor-{item:02}"), &[b'b'; 48]);
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::HashSet { key: "floor-hash".into(), field: format!("f{item:02}"), value: vec![b'h'; 24] },
+                });
+                assert!(response.status.ok, "hash: {:?}", response.status);
+            }
+            crate::engine::bucket_dump_manifest_methods::DROP_THE_CAPTURED_LOG_FLOOR.with(|cell| cell.set(plant));
+            dump_everything(&engine, true);
+            crate::engine::bucket_dump_manifest_methods::DROP_THE_CAPTURED_LOG_FLOOR.with(|cell| cell.set(false));
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            let _ = engine.apply_storage_wal_reclaim(plan);
+        }
+        let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+        let Ok(reopened) = reopened else { return usize::MAX };
+        let strings = (0..16)
+            .filter(|item| get(&reopened, &format!("floor-{item:02}")) != Some(vec![b'b'; 48]))
+            .count();
+        let fields = (0..16)
+            .filter(|item| hash_get(&reopened, "floor-hash", &format!("f{item:02}")) != Some(vec![b'h'; 24]))
+            .count();
+        strings + fields
+    };
+    assert!(run(true) > 0, "the plant lost nothing, so this test cannot see the log floor");
+    assert_eq!(run(false), 0, "a log trim after a dump that left the base lost value-once keys");
 }
