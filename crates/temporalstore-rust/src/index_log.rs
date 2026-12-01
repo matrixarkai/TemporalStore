@@ -402,6 +402,43 @@ pub(crate) const INDEX_LOG_SHAPE_DELTA: u8 = 1;
 /// the same visitor and it accepts all three spellings.
 pub(crate) const INDEX_LOG_SHAPE_ANCHOR: u8 = 2;
 
+/// A bucket dump: what one dump wrote for ONE routing bucket -- the blocks and per-key state of the
+/// keys it captured dirty there -- and the WAL sequence that capture reflects for the bucket.
+///
+/// Its own shape, so no delta walk, sweep or fold can take it for a per-command delta. Its first
+/// two values are the shard and the sequence like every record's, and its next two are the bucket
+/// and its dumped sequence, so a reader can tell which bucket a record speaks for, and how far,
+/// from its head alone. Position four is always empty: it is where a delta keeps its applied WAL
+/// sequence, and a bucket dump must never advance a whole-shard anchor.
+pub(crate) const INDEX_LOG_SHAPE_BUCKET_DUMP: u8 = 3;
+
+/// The record behind [`INDEX_LOG_SHAPE_BUCKET_DUMP`], positional.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "K: crate::engine::key_state_wire::KeyStateBlob",
+    deserialize = "K: crate::engine::key_state_wire::KeyStateBlob"
+))]
+pub struct BucketDumpRecord<K = serde_json::Value> {
+    pub shard_id: ShardId,
+    pub sequence: u64,
+    pub routing_bucket: u32,
+    pub dumped_wal_sequence: u64,
+    /// Always `None`; see [`INDEX_LOG_SHAPE_BUCKET_DUMP`].
+    pub applied_wal_sequence: Option<u64>,
+    pub items: Vec<IndexItem>,
+    #[serde(with = "crate::engine::key_state_wire::blobs")]
+    pub key_states: Vec<K>,
+}
+
+/// What a dump hands [`LocalIndexLogStore::append_bucket_dumps`] for one bucket.
+#[derive(Debug, Clone)]
+pub struct BucketDump {
+    pub routing_bucket: u32,
+    pub dumped_wal_sequence: u64,
+    pub items: Vec<IndexItem>,
+    pub key_states: Vec<KeyState>,
+}
+
 /// What an anchor says: the index it identifies, by digest and length.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexAnchorRecord {
@@ -1501,7 +1538,10 @@ where
 /// as well has no writer left, so a payload that carries its shape byte is not skipped here: it goes
 /// to the decoder and is refused, which is the right answer for bytes nothing in this build wrote.
 pub(crate) fn payload_says_it_is_not_a_delta(payload: &[u8]) -> bool {
-    index_payload_shape(payload) == Some(INDEX_LOG_SHAPE_ANCHOR)
+    matches!(
+        index_payload_shape(payload),
+        Some(INDEX_LOG_SHAPE_ANCHOR) | Some(INDEX_LOG_SHAPE_BUCKET_DUMP)
+    )
 }
 
 /// Which shape a payload says it holds, if it says.
@@ -3825,6 +3865,106 @@ impl LocalIndexLogStore {
             false,
         );
         Ok(next_sequence)
+    }
+
+    /// Appends one [`BucketDumpRecord`] per dumped bucket, in order, and makes the last one durable
+    /// before returning: the dump's per-bucket index records, which go to the log BEFORE the meta
+    /// record that records the dump's frontier. Returns the sequences written.
+    pub fn append_bucket_dumps(
+        &self,
+        shard_id: ShardId,
+        dumps: Vec<BucketDump>,
+    ) -> Result<Vec<u64>, IndexLogError> {
+        if dumps.is_empty() || bulk_ingest_mode() || !indexlog_enabled() {
+            return Ok(Vec::new());
+        }
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
+        inner.ensure_root()?;
+        let mut last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
+            Some(sequence) => sequence,
+            None => {
+                let sequence = last_sequence_at(&inner.root, shard_id)?;
+                inner.last_sequence_by_shard.insert(shard_id, sequence);
+                sequence
+            }
+        };
+        let count = dumps.len();
+        let mut sequences = Vec::with_capacity(count);
+        for (position, dump) in dumps.into_iter().enumerate() {
+            let (mut active, active_len) = active_index_log(&inner.root, shard_id);
+            let cached_span = active_span_at(&inner, shard_id, &active, active_len);
+            let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
+            let rolled = sealed.is_some();
+            if let Some(span) = sealed {
+                inner.note_sealed_piece(shard_id, span, active_len);
+                active = active_index_log(&inner.root, shard_id).0;
+            }
+            let next_sequence = last_sequence.saturating_add(1);
+            let record = BucketDumpRecord {
+                shard_id,
+                sequence: next_sequence,
+                routing_bucket: dump.routing_bucket,
+                dumped_wal_sequence: dump.dumped_wal_sequence,
+                applied_wal_sequence: None,
+                items: dump.items,
+                key_states: dump.key_states,
+            };
+            let bytes = crate::log_framing::encode_record(&encode_index_payload(
+                &record,
+                INDEX_LOG_SHAPE_BUCKET_DUMP,
+            )?);
+            // ONE durability barrier, on the last record: it covers every frame before it in
+            // the same file, and a roll seals the earlier piece before the next one opens.
+            let durable = position + 1 == count;
+            inner.write_active_frames(&active, if rolled { 0 } else { active_len }, &bytes, durable)?;
+            inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
+            #[cfg(test)]
+            probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            inner.counters.bytes_written.fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed);
+            inner.last_sequence_by_shard.insert(shard_id, next_sequence);
+            note_active_append(
+                &mut inner,
+                shard_id,
+                &active,
+                if rolled { 0 } else { active_len },
+                bytes.len() as u64,
+                next_sequence,
+                None,
+                true,
+            );
+            last_sequence = next_sequence;
+            sequences.push(next_sequence);
+        }
+        Ok(sequences)
+    }
+
+    /// Every [`BucketDumpRecord`] in the shard's log, oldest first. Records of every other shape
+    /// are passed over by their shape byte, never decoded.
+    pub fn for_each_bucket_dump_record(
+        &self,
+        shard_id: ShardId,
+        mut take: impl FnMut(BucketDumpRecord),
+    ) -> Result<(), IndexLogError> {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        flush_queued_locked(&mut inner)?;
+        let mut tally = IndexLogReadTally::start();
+        for path in index_log_segment_paths(&inner.root, shard_id) {
+            if !path.exists() {
+                continue;
+            }
+            let file = open_index_log_read(&path, &mut tally)?;
+            let mut reader = BufReader::new(file);
+            while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader)? {
+                if index_payload_shape(&payload) != Some(INDEX_LOG_SHAPE_BUCKET_DUMP) {
+                    continue;
+                }
+                take(decode_index_payload(&payload)?);
+            }
+        }
+        Ok(())
     }
 
     /// Append one O(delta) served-index record: the block/object items a single write
