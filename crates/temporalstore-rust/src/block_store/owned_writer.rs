@@ -480,6 +480,8 @@ impl OwnedWriter {
         if path.try_exists()? {
             return Err(Error::new(ErrorKind::AlreadyExists, "slab ID already exists").into());
         }
+        // A shard's first slab creates the shard's directory, durable in the root first.
+        ensure_slab_dir(root, &path)?;
         let reservation = reservation_path(root, id);
         publish_new_header(&reservation, &header, false)?;
         let file = {
@@ -1337,6 +1339,18 @@ mod tests {
         assert!(!before.2, "the new slab is recorded before its file is written: {seen:?}");
         assert!(before.1.contains(&first), "the record lists the shard's earlier slab too: {seen:?}");
         assert!(seen.last().unwrap().2, "the settled record names a slab whose file exists: {seen:?}");
+    }
+
+    #[test]
+    fn a_fresh_store_rolls_a_shards_first_slab_into_a_new_shard_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        assert!(!shard_dir(root.path(), 7).exists());
+        let id = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        assert!(shard_dir(root.path(), 7).is_dir(), "the roll created the shard's directory");
+        assert!(slab_path_of(root.path(), Some(7), id).is_file(), "the new slab file is in it");
+        let second = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        assert!(slab_path_of(root.path(), Some(7), second).is_file());
     }
 
     #[test]

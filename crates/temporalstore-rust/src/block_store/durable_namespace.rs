@@ -1622,6 +1622,7 @@ impl Batch {
                     };
                     require_alias(root, id, old, &path)?;
                 }
+                ensure_slab_dir(root, &path)?;
                 let temp = temporary(root, plan);
                 hard_link(&object(root, id, token), &temp)?;
                 fs::rename(temp, path)?;
@@ -1649,6 +1650,7 @@ impl Batch {
                 }
                 let source = delayed_destroy_dir(root).join(name);
                 require_alias(root, id, token, &source)?;
+                ensure_slab_dir(root, &store.slab_file(id))?;
                 fs::rename(source, store.slab_file(id))?;
             }
             Action::Purge { entry } => {
