@@ -485,14 +485,19 @@ mod tests {
             assert!(!seen.contains(&slot), "{slot:?} ran twice in one tick");
             seen.push(slot);
         }
-        // Compaction runs on its gate (compaction due), not a period, so whether it runs here depends
-        // on the fixture's slabs; every other slot is overdue or over its limit and must run.
+        // Compaction, slab collection and index collection run on their gates, not a period, so
+        // whether they run here depends on the fixture's slabs and log; the slots with a limit are
+        // over it and must run.
         let expected: Vec<HeavySlot> = HeavySlot::ALL
             .into_iter()
-            // Compaction (slab gate) and index collection (log floor) run on their counters; on
-            // this small fixture either may or may not have work.
+            // Compaction (slab gate), slab collection (slab gate, quarantine or a sealed log piece
+            // below the dump) and index collection (log floor) run on their counters; on this small
+            // fixture any of them may or may not have work.
             .filter(|slot| {
-                !matches!(slot, HeavySlot::Compaction | HeavySlot::IndexGc) || seen.contains(slot)
+                !matches!(
+                    slot,
+                    HeavySlot::Compaction | HeavySlot::PageGc | HeavySlot::IndexGc
+                ) || seen.contains(slot)
             })
             .collect();
         assert_eq!(seen, expected, "one tick must run every slot with work, in stage order");
