@@ -29,6 +29,7 @@
 //! write-at-once keep meaning what they say; these turn it on.
 
 use super::*;
+use std::fs;
 
 fn item(bucket: u32, key: &str) -> IndexItem {
     IndexItem {
