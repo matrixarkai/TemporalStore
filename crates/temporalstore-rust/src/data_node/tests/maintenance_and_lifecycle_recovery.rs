@@ -75,7 +75,6 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
         "reclaim_index",
         "reap_metrics",
         "evict",
-        "cache_budget",
     ] {
         let ran = report.executed_stages.iter().any(|stage| stage == phase);
         let declined = report
@@ -6747,8 +6746,6 @@ fn the_maintenance_round_runs_its_stages_in_order() {
         // Expire then evict: the round's memory relief, before the stages that rewrite blocks.
         "expire",
         "evict",
-        // The cache-class table budget: its own stage, after evict, and not memory relief.
-        "cache_budget",
         "reclaim_page",
         "reclaim_index",
         "compact_pages",

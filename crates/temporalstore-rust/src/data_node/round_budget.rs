@@ -520,7 +520,7 @@ mod tests {
         for (slot, report) in runtime.run_storage_manager_tick(1, &options, &mut state, period) {
             let allowed: &[&str] = match slot {
                 HeavySlot::WalReclaim => &["reclaim_wal"],
-                HeavySlot::Memory => &["evict", "cache_budget", "reap_metrics"],
+                HeavySlot::Memory => &["evict", "reap_metrics"],
                 HeavySlot::PageGc => &["reclaim_page"],
                 HeavySlot::IndexGc => &["reclaim_index"],
                 HeavySlot::Compaction => &["compact_pages"],
