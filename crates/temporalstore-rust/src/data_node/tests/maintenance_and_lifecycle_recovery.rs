@@ -1714,14 +1714,17 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
         .iter()
         .find(|decision| decision.stage == "reclaim_index")
         .unwrap();
+    // The stage's one input is its own log's length against the collection floor; manifest prune
+    // and install roll-forward are the reclaim_wal stage's.
     assert!(reclaim_index
         .signals
         .iter()
-        .any(|signal| signal.name == "manifest_prune_reasons"));
-    assert!(reclaim_index
+        .any(|signal| signal.name == "index_log_bytes"));
+    assert!(!reclaim_index
         .signals
         .iter()
-        .any(|signal| signal.name == "install_roll_forward_reasons"));
+        .any(|signal| signal.name == "manifest_prune_reasons"
+            || signal.name == "install_roll_forward_reasons"));
     assert!(!report.lifecycle_plan.reclaim_candidates.is_empty());
     assert!(report.lifecycle_report.is_some());
     assert!(report.compaction_report.as_ref().unwrap().status.ok);

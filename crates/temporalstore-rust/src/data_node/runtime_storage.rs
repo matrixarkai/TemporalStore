@@ -1812,14 +1812,26 @@ fn record_pressure_phases(
             ),
         ));
 
-        let index_gc_pressure = lifecycle_plan.reasons.iter().any(|reason| {
-            reason == "slot_dump_manifest_prune" || reason == "slot_dump_install_roll_forward_check"
-        });
+        // THE STAGE'S OWN GATE, AND ITS ONLY INPUT: the index log's length against the 1 MiB floor
+        // its collection needs before anything can be collected. The written length, maintained on
+        // append (no walk, no `stat`), and the writers' queue is left alone -- see below. A floor
+        // of 0 collects every round.
+        //
+        // It used to read the round's lifecycle plan for manifest-prune and install roll-forward
+        // reasons. Both moved to the reclaim_wal stage, which runs them right after its dump, so
+        // that input decided nothing this stage does any more.
+        let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        let index_log_bytes = if options.enable_index_gc {
+            self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id)
+        } else {
+            0
+        };
+        let index_gc_pressure = options.enable_index_gc
+            && (index_log_floor == 0 || index_log_bytes >= index_log_floor);
         // The first round obtains authority through the normal lifecycle and
         // GC gates. An admitted continuation can finish that immutable cut
-        // before another lifecycle dump. Give install and prune their normal
-        // stage when either has work.
-        let resumed_index_prefix = if options.enable_index_gc && !index_gc_pressure {
+        // before another lifecycle dump.
+        let resumed_index_prefix = if options.enable_index_gc {
             match self.inner.engine.resume_periodic_index_prefix(
                 shard_id,
                 options.index_gc_max_entries_per_round,
@@ -1866,7 +1878,6 @@ fn record_pressure_phases(
         // The plan this reads was taken at the top of the round. An earlier stage that retires a slab
         // in this same round is therefore seen one round later, which is a delay of one period and
         // not a missed purge: the next round's plan lists it.
-        let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
         //
         // NO DUMP TO MAKE whenever the index log is below its floor: this stage dumps only for its
         // own log (see the dump request below), so a dirty shard or an open write-ahead-log gate is
@@ -1879,15 +1890,8 @@ fn record_pressure_phases(
         // records are bounded by the queue's capacity and counted once the queue is written (when it
         // fills, at the next durable append, or when the collector or a dump reads the log), so the
         // forced dump is late by at most one queue. The collector and the dump keep the flushed read.
-        let index_gc_idle_apart_from_quarantine = !resumed_index_prefix && options.enable_index_gc
-            && index_log_floor != 0
-            && !index_gc_pressure
-            && self
-                .inner
-                .engine
-                .index_log_store()
-                .log_len_bytes_unflushed(shard_id)
-                < index_log_floor;
+        let index_gc_idle_apart_from_quarantine =
+            !resumed_index_prefix && options.enable_index_gc && !index_gc_pressure;
         // The quarantine is the block stage's: this stage no longer purges, so a waiting slab is not its work.
         let index_gc_has_no_work = index_gc_idle_apart_from_quarantine;
         if resumed_index_prefix || index_gc_has_no_work {
@@ -2048,36 +2052,9 @@ fn record_pressure_phases(
             options.enable_index_gc,
             index_gc_pressure,
             options.enable_index_gc,
-            vec![
-                storage_manager_pressure_signal(
-                    "manifest_prune_reasons",
-                    lifecycle_plan
-                        .reasons
-                        .iter()
-                        .filter(|reason| reason.as_str() == "slot_dump_manifest_prune")
-                        .count() as u64,
-                    1,
-                ),
-                storage_manager_pressure_signal(
-                    "install_roll_forward_reasons",
-                    lifecycle_plan
-                        .reasons
-                        .iter()
-                        .filter(|reason| reason.as_str() == "slot_dump_install_roll_forward_check")
-                        .count() as u64,
-                    1,
-                ),
-            ],
+            vec![storage_manager_pressure_signal("index_log_bytes", index_log_bytes, index_log_floor)],
             if index_gc_pressure {
-                lifecycle_plan
-                    .reasons
-                    .iter()
-                    .filter(|reason| {
-                        reason.as_str() == "slot_dump_manifest_prune"
-                            || reason.as_str() == "slot_dump_install_roll_forward_check"
-                    })
-                    .cloned()
-                    .collect()
+                vec!["index_log_over_floor".to_string()]
             } else {
                 vec!["continuous_index_gc_safety_check".to_string()]
             },
