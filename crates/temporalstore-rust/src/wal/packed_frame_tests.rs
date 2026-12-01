@@ -40,7 +40,7 @@ fn packed_point_view_seeks_across_footer_slots_without_reading_payload_prefixes(
         let mut stored = vec![0; offset];
         stored.extend_from_slice(&packed);
         fs::write(&path, stored).unwrap();
-        let mut file = File::open(path).unwrap();
+        let mut file = crate::served_storage::open_read(path).unwrap();
         let mut reader = packed_frames::PointReader::new(&mut file, offset as u64)
             .unwrap()
             .unwrap();
@@ -80,7 +80,7 @@ fn packed_point_view_validates_transport_header_and_every_footer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("packed.bin");
         fs::write(&path, corrupt).unwrap();
-        assert!(packed_frames::PointReader::new(&mut File::open(path).unwrap(), 0).is_err());
+        assert!(packed_frames::PointReader::new(&mut crate::served_storage::open_read(path).unwrap(), 0).is_err());
     }
 }
 
@@ -125,7 +125,7 @@ fn positional_point_reads_do_not_move_the_shared_file_cursor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("packed.bin");
     fs::write(&path, packed).unwrap();
-    let mut file = File::open(path).unwrap();
+    let mut file = crate::served_storage::open_read(path).unwrap();
     file.seek(SeekFrom::Start(9)).unwrap();
     {
         let mut reader = packed_frames::PointReader::new(&mut file, 0)

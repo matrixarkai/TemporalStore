@@ -95,16 +95,17 @@ pub(super) struct Stamp {
     changed: (i64, i64),
 }
 
-pub(super) fn stamp(metadata: &fs::Metadata) -> Option<Stamp> {
+pub(super) fn stamp(metadata: &StorageMetadata) -> Option<Stamp> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        let (device, inode) = metadata.identity();
+        let (modified, changed) = metadata.times();
         Some(Stamp {
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            device,
+            inode,
             length: metadata.len(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            modified,
+            changed,
         })
     }
     #[cfg(not(unix))]
@@ -123,7 +124,7 @@ pub(super) struct Reader {
     pub(super) sealed: bool,
     path: PathBuf,
     pub(super) stamp: Option<Stamp>,
-    pub(super) file: File,
+    pub(super) file: StorageFile,
     pub(super) physical: u64,
     // Present only while idle. The descriptor closes before its reservation drops.
     reservation: Option<Reservation>,
@@ -177,7 +178,7 @@ impl Directory {
         root: &Path,
         shard: ShardId,
         stamp: Option<Stamp>,
-        entries: impl Iterator<Item = fs::DirEntry>,
+        entries: impl Iterator<Item = crate::served_storage::StorageEntry>,
     ) -> Self {
         #[cfg(test)]
         WAL_SEGMENT_LISTINGS.with(|count| count.set(count.get() + 1));
@@ -316,7 +317,7 @@ impl Cache {
             self.reader_bytes -= reader.path.capacity();
             self.open_file_bytes -= reader.length;
             reader.reservation.take();
-            match fs::metadata(&reader.path) {
+            match crate::served_storage::metadata(&reader.path) {
                 Ok(metadata) if reader.stamp.is_some() && stamp(&metadata) == reader.stamp => {
                     reader.physical = reader.header + (log_id - reader.base);
                     return Ok(Some(reader));
@@ -464,14 +465,14 @@ impl Cache {
         true
     }
 
-    fn open(&mut self, path: &Path) -> std::io::Result<File> {
+    fn open(&mut self, path: &Path) -> std::io::Result<StorageFile> {
         #[cfg(test)]
         if let Some(code) = FAIL_NEXT_OPEN.with(|slot| slot.take()) {
             return Err(std::io::Error::from_raw_os_error(code));
         }
-        match File::open(path) {
+        match crate::served_storage::open_read(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound && self.retire_oldest() => {
-                File::open(path)
+                crate::served_storage::open_read(path)
             }
             result => result,
         }
@@ -483,7 +484,7 @@ impl Cache {
         shard: ShardId,
         force: bool,
     ) -> Result<Arc<Directory>, WriteAheadLogError> {
-        let current = match root.metadata() {
+        let current = match crate::served_storage::metadata(root) {
             Ok(metadata) => stamp(&metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -501,10 +502,10 @@ impl Cache {
                 return Ok(directory);
             }
         }
-        let entries = match fs::read_dir(root) {
+        let entries = match crate::served_storage::list(root) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) if self.retire_oldest() => Some(fs::read_dir(root)?),
+            Err(_) if self.retire_oldest() => Some(crate::served_storage::list(root)?),
             Err(error) => return Err(error.into()),
         };
         let mut directory = Directory::from_entries(

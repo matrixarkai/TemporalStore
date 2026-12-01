@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use std::fs::File;
 use std::io::{self, BufRead, Read, Seek, SeekFrom};
+
+use crate::served_storage::StorageFile;
 
 use super::{
     block_of, decode_block_footer, encode_partial_block_footer, WAL_BLOCK_BYTES,
@@ -89,17 +90,9 @@ fn validate_footer(slot: &[u8], remaining: u64, physical_bytes: u64) -> io::Resu
     Ok(())
 }
 
-fn read_at_offset(file: &mut File, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
+fn read_at_offset(file: &mut StorageFile, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
     loop {
-        #[cfg(unix)]
-        let result = {
-            use std::os::unix::fs::FileExt;
-            file.read_at(bytes, offset)
-        };
-        #[cfg(not(unix))]
-        let result = file
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| file.read(bytes));
+        let result = file.read_at(bytes, offset);
         match result {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => return result,
@@ -108,7 +101,7 @@ fn read_at_offset(file: &mut File, offset: u64, bytes: &mut [u8]) -> io::Result<
 }
 
 fn read_exact_at_offset(
-    file: &mut File,
+    file: &mut StorageFile,
     offset: u64,
     bytes: &mut [u8],
     physical_bytes: &mut u64,
@@ -133,7 +126,7 @@ fn read_exact_at_offset(
 /// validated before admission to the file-version cache; subsequent seeks use that fixed
 /// layout, including after prefix reclaim. No payload is retained in that cache.
 pub(super) struct PointReader<'a> {
-    file: &'a mut File,
+    file: &'a mut StorageFile,
     start: u64,
     position: u64,
     packed: Option<(u64, u64)>,
@@ -142,12 +135,12 @@ pub(super) struct PointReader<'a> {
 
 impl<'a> PointReader<'a> {
     #[cfg(test)]
-    pub(super) fn new(file: &'a mut File, start: u64) -> io::Result<Option<Self>> {
+    pub(super) fn new(file: &'a mut StorageFile, start: u64) -> io::Result<Option<Self>> {
         Self::create(file, start, None)
     }
 
     pub(super) fn with_layout_cache(
-        file: &'a mut File,
+        file: &'a mut StorageFile,
         start: u64,
         version: Option<super::point_readers::Stamp>,
         cache: &LayoutCache,
@@ -156,7 +149,7 @@ impl<'a> PointReader<'a> {
     }
 
     fn create(
-        file: &'a mut File,
+        file: &'a mut StorageFile,
         start: u64,
         cached: Option<(super::point_readers::Stamp, &LayoutCache)>,
     ) -> io::Result<Option<Self>> {
