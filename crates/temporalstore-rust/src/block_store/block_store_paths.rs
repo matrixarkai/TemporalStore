@@ -108,6 +108,18 @@ pub(super) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Creates the directory a slab file at `path` lives in when it is missing, and makes the new
+/// directory durable in the store root before any slab is named inside it. A root-level path
+/// needs nothing.
+pub(super) fn ensure_slab_dir(root: &Path, path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else { return Ok(()) };
+    if parent == root || parent.try_exists()? {
+        return Ok(());
+    }
+    std::fs::create_dir_all(parent)?;
+    sync_required_dir(root)
+}
+
 pub(super) fn sync_dir(path: &Path) -> std::io::Result<()> {
     if let Ok(dir) = File::open(path) {
         dir.sync_all()?;
