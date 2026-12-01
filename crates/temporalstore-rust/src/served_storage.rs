@@ -494,6 +494,16 @@ pub(crate) fn open_append_existing(path: impl AsRef<Path>) -> io::Result<Storage
     }
 }
 
+/// Open an existing file to read it from the start and append to it.
+pub(crate) fn open_read_append(path: impl AsRef<Path>) -> io::Result<StorageFile> {
+    let path = path.as_ref();
+    match served(path) {
+        // An object handle always appends at the end, so it opens at the start for reading.
+        Some((served, name)) => served.open(&name, OpenAs::Existing),
+        None => OpenOptions::new().read(true).append(true).open(path).map(|file| StorageFile(Handle::Local(file))),
+    }
+}
+
 /// Open an existing file to write (truncate or sync) it.
 pub(crate) fn open_write(path: impl AsRef<Path>) -> io::Result<StorageFile> {
     let path = path.as_ref();
@@ -509,6 +519,29 @@ pub(crate) fn create(path: impl AsRef<Path>) -> io::Result<StorageFile> {
     match served(path) {
         Some((served, name)) => served.create(&name),
         None => File::create(path).map(|file| StorageFile(Handle::Local(file))),
+    }
+}
+
+/// Create a file to write it; it is an error if anything already has its name.
+pub(crate) fn create_new(path: impl AsRef<Path>) -> io::Result<StorageFile> {
+    create_new_as(path.as_ref(), OpenOptions::new().write(true).create_new(true))
+}
+
+/// [`create_new`], with every write appended at the end.
+pub(crate) fn create_new_append(path: impl AsRef<Path>) -> io::Result<StorageFile> {
+    create_new_as(path.as_ref(), OpenOptions::new().write(true).append(true).create_new(true))
+}
+
+/// [`create_new`], readable as well.
+pub(crate) fn create_new_read_write(path: impl AsRef<Path>) -> io::Result<StorageFile> {
+    create_new_as(path.as_ref(), OpenOptions::new().read(true).write(true).create_new(true))
+}
+
+/// A new file is empty, so an object append lands where a local write at its start would.
+fn create_new_as(path: &Path, local: &OpenOptions) -> io::Result<StorageFile> {
+    match served(path) {
+        Some((served, name)) => served.create_new(&name),
+        None => local.open(path).map(|file| StorageFile(Handle::Local(file))),
     }
 }
 
@@ -1169,6 +1202,22 @@ impl ServedRoot {
         if let Some(replaced) = orphaned {
             self.delete_object(replaced)?;
         }
+        Ok(self.handle(object, false))
+    }
+
+    fn create_new(self: &Arc<Self>, name: &str) -> io::Result<StorageFile> {
+        self.check_fence()?;
+        let mut directory = self.lock();
+        Self::require_parent(&directory, name)?;
+        if directory.files.contains_key(name) || directory.is_dir(name) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists")));
+        }
+        let mut next = directory.clone();
+        let object = self.new_object(&mut next, Bytes::new(), None)?;
+        next.files.insert(name.to_string(), object);
+        self.publish(&mut next)?;
+        *directory = next;
+        drop(directory);
         Ok(self.handle(object, false))
     }
 

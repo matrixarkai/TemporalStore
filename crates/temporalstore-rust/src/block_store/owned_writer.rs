@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
-use std::fs::{self, File};
+use crate::served_storage::StorageFile;
 use std::io::{Error, ErrorKind};
 use std::path::Path;
 
@@ -294,7 +294,7 @@ struct OwnedSlab {
     /// The offset the owner's cursor last published for this slab. A barrier publishes only past it,
     /// so two barriers whose fsyncs finished out of order never move the cursor back.
     published: u64,
-    file: File,
+    file: StorageFile,
     dirty: bool,
     needs_truncate: bool,
     lease: SlabWriterLease,
@@ -305,11 +305,11 @@ pub(super) fn reservation_path(root: &Path, id: u64) -> PathBuf {
 }
 
 pub(super) fn has_owned_format(root: &Path, id: u64) -> std::io::Result<bool> {
-    reservation_path(root, id).try_exists()
+    crate::served_storage::try_exists(reservation_path(root, id))
 }
 
 pub(super) fn stored_slab_owner(root: &Path, id: u64) -> Result<Option<u64>, BlockStoreError> {
-    match fs::read(reservation_path(root, id)) {
+    match crate::served_storage::read(reservation_path(root, id)) {
         Ok(bytes) => slab_owner(&bytes, id)?
             .map(Some)
             .ok_or_else(|| invalid_cursor().into()),
@@ -320,10 +320,10 @@ pub(super) fn stored_slab_owner(root: &Path, id: u64) -> Result<Option<u64>, Blo
 
 pub(super) fn owned_format_ids(root: &Path) -> std::io::Result<BTreeSet<u64>> {
     let mut ids = BTreeSet::new();
-    if !root.is_dir() {
+    if !crate::served_storage::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(ids);
     }
-    for entry in fs::read_dir(root)? {
+    for entry in crate::served_storage::list(root)? {
         let entry = entry?;
         if let Some(id) = entry
             .file_name()
@@ -346,7 +346,7 @@ pub(super) fn check_imported_slab_owner(
     owner: Option<u64>,
 ) -> Result<(), BlockStoreError> {
     let path = reservation_path(root, id);
-    match fs::read(&path) {
+    match crate::served_storage::read(&path) {
         Ok(bytes) => {
             let registered = slab_owner(&bytes, id)?.ok_or_else(invalid_cursor)?;
             if owner != Some(registered) {
@@ -355,7 +355,7 @@ pub(super) fn check_imported_slab_owner(
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if let Some(owner) = owner {
-                match File::open(slab_path_of(root, Some(owner), id)) {
+                match crate::served_storage::open_read(slab_path_of(root, Some(owner), id)) {
                     Ok(mut file) => {
                         let mut existing = [0; OWNED_SLAB_HEADER_LEN];
                         if file.read_exact(&mut existing).is_err()
@@ -388,7 +388,7 @@ fn sync_writer_directory(root: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     durable_namespace::note_owned_directory_barrier();
     paths::note_directory_sync();
-    File::open(root)?.sync_all()
+    crate::served_storage::sync_dir(root)
 }
 
 const CURSOR_LEN: usize = OWNED_SLAB_HEADER_LEN + 8 + 4;
@@ -401,10 +401,10 @@ fn publish_cursor(root: &Path, owner: u64, id: u64, offset: u64) -> std::io::Res
     bytes[CURSOR_LEN - 4..].copy_from_slice(&checksum.to_le_bytes());
     let cursor = cursor_path(root, owner);
     let temp = cursor.with_extension("tmp");
-    let mut file = File::create(&temp)?;
+    let mut file = crate::served_storage::create(&temp)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
-    fs::rename(temp, cursor)
+    crate::served_storage::rename(temp, cursor)
 }
 
 fn durable_cursor_offset(bytes: &[u8]) -> std::io::Result<u64> {
@@ -424,17 +424,19 @@ fn durable_cursor_offset(bytes: &[u8]) -> std::io::Result<u64> {
     Ok(offset)
 }
 
-fn publish_new_header(path: &Path, header: &[u8], append: bool) -> std::io::Result<File> {
+fn publish_new_header(path: &Path, header: &[u8], append: bool) -> std::io::Result<StorageFile> {
     let temp = path.with_extension("writing");
-    let mut options = OpenOptions::new();
-    options.write(true).append(append).create_new(true);
-    let mut file = options.open(&temp)?;
+    let mut file = if append {
+        crate::served_storage::create_new_append(&temp)?
+    } else {
+        crate::served_storage::create_new(&temp)?
+    };
     let published = (|| {
         file.write_all(header)?;
         file.sync_all()?;
-        fs::hard_link(&temp, path)
+        crate::served_storage::hard_link(&temp, path)
     })();
-    let cleanup = fs::remove_file(temp);
+    let cleanup = crate::served_storage::remove(temp);
     published?;
     cleanup?;
     Ok(file)
@@ -461,7 +463,7 @@ impl OwnedWriter {
         slabs.get_mut(&id).unwrap().owner_shard_id = Some(owner);
         self.roll_registered(root, owner, id, slabs.writer_lease(id).unwrap(), |header| {
             let file = publish_new_header(&slab_path(root, id), header, true)?;
-            File::open(root)?.sync_all()?;
+            crate::served_storage::sync_dir(root)?;
             Ok(file)
         })
     }
@@ -472,15 +474,15 @@ impl OwnedWriter {
         owner: u64,
         id: u64,
         lease: SlabWriterLease,
-        install: impl FnOnce(&[u8]) -> Result<File, BlockStoreError>,
+        install: impl FnOnce(&[u8]) -> Result<StorageFile, BlockStoreError>,
     ) -> Result<BlockStoreRollReport, BlockStoreError> {
         self.sync(root)?;
-        fs::create_dir_all(root)?;
+        crate::served_storage::create_dir_all(root)?;
         let previous = self.id();
         let previous_block_slab_id = previous.unwrap_or(id);
         let header = encode_slab_owner(id, owner);
         let path = slab_path_of(root, Some(owner), id);
-        if path.try_exists()? {
+        if crate::served_storage::try_exists(&path)? {
             return Err(Error::new(ErrorKind::AlreadyExists, "slab ID already exists").into());
         }
         // A shard's first slab creates the shard's directory, durable in the root first.
@@ -488,7 +490,7 @@ impl OwnedWriter {
         let reservation = reservation_path(root, id);
         publish_new_header(&reservation, &header, false)?;
         let file = {
-            let directory = File::open(root)?;
+            let directory = crate::served_storage::open_read(root)?;
             directory.sync_all()?;
 
             install(&header)?
@@ -538,10 +540,10 @@ impl OwnedWriter {
     ) -> Result<Self, BlockStoreError> {
         let slab = lease.snapshot();
         let id = slab.block_slab_id;
-        let cursor = fs::read(cursor_path(root, owner))?;
+        let cursor = crate::served_storage::read(cursor_path(root, owner))?;
         let durable_offset = durable_cursor_offset(&cursor)?;
         let expected_header = &cursor[..OWNED_SLAB_HEADER_LEN];
-        let reservation = fs::read(reservation_path(root, id))?;
+        let reservation = crate::served_storage::read(reservation_path(root, id))?;
         if slab_owner(&cursor, id)? != Some(owner)
             || reservation != expected_header
             || slab.owner_shard_id != Some(owner)
@@ -549,10 +551,7 @@ impl OwnedWriter {
         {
             return Err(invalid_cursor().into());
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(slab_path_of(root, Some(owner), id))?;
+        let mut file = crate::served_storage::open_read_append(slab_path_of(root, Some(owner), id))?;
         let mut actual = [0; OWNED_SLAB_HEADER_LEN];
         file.read_exact(&mut actual)?;
         if actual.as_slice() != expected_header {
@@ -702,7 +701,7 @@ impl OwnedWriter {
                 slab.file.sync_data()?;
                 // Data precedes the committed cursor so recovery can enforce
                 // a lower bound independently of the extent manifest.
-                if !slab_path_of(root, Some(slab.owner), slab.id).try_exists()? {
+                if !crate::served_storage::try_exists(slab_path_of(root, Some(slab.owner), slab.id))? {
                     return Err(
                         Error::new(ErrorKind::NotFound, "active owned slab is missing").into(),
                     );
@@ -762,7 +761,7 @@ impl OwnedWriter {
         }
         let slab = self.current.as_mut().expect("the writer is on the staged slab");
         if staged.offset > slab.published {
-            if !slab_path_of(root, Some(slab.owner), slab.id).try_exists()? {
+            if !crate::served_storage::try_exists(slab_path_of(root, Some(slab.owner), slab.id))? {
                 return Err(Error::new(ErrorKind::NotFound, "active owned slab is missing").into());
             }
             publish_cursor(root, slab.owner, slab.id, staged.offset)?;
@@ -784,7 +783,7 @@ impl OwnedWriter {
 /// What a barrier syncs outside the writer lock: a second handle to the writer's slab and the
 /// offset written when the handle was taken.
 pub(super) struct StagedSync {
-    pub(super) file: File,
+    pub(super) file: StorageFile,
     id: u64,
     offset: u64,
 }
@@ -798,10 +797,10 @@ pub(super) fn recover_owned_writers(
     let mut failed = BTreeMap::new();
     let mut cursors = BTreeSet::new();
     let mut highest = 0;
-    if !root.is_dir() {
+    if !crate::served_storage::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(RecoveredWriters { writers, highest, failed });
     }
-    for entry in fs::read_dir(root)? {
+    for entry in crate::served_storage::list(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -820,7 +819,7 @@ pub(super) fn recover_owned_writers(
             // A reservation that cannot be read is damage to one shard's slab, not to the store:
             // the shard is named by the slab's own header, and only that shard is fenced. With no
             // readable name anywhere there is no shard to fence, so the open still fails.
-            let owner = match fs::read(entry.path()) {
+            let owner = match crate::served_storage::read(entry.path()) {
                 Ok(reservation) => slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?,
                 Err(error) => {
                     let HeaderName::Owner(owner) = read_header_name(&super::slab_ids::locate_slab_file(root, id), id) else {
@@ -865,7 +864,7 @@ pub(super) fn recover_owned_writers(
                     failed.entry(owner).or_insert_with(|| format!(
                         "{}: slab {id} no longer names its reserving shard {owner}", invalid_cursor()));
                 }
-            } else if slab_path_of(root, Some(owner), id).exists() {
+            } else if crate::served_storage::exists(slab_path_of(root, Some(owner), id)) {
                 return Err(invalid_cursor().into());
             }
         } else if let Some(owner) = name.strip_prefix("slab_writer_") {
@@ -903,7 +902,7 @@ enum HeaderName {
 
 fn read_header_name(path: &Path, id: u64) -> HeaderName {
     let mut header = [0; OWNED_SLAB_HEADER_LEN];
-    if File::open(path).and_then(|mut file| file.read_exact(&mut header)).is_err() {
+    if crate::served_storage::open_read(path).and_then(|mut file| file.read_exact(&mut header)).is_err() {
         return HeaderName::Unreadable;
     }
     match slab_owner(&header, id) {
@@ -938,7 +937,7 @@ fn recover_one_cursor(
     slabs: &mut SlabCatalog,
     namespace: &durable_namespace::Catalog,
 ) -> Result<OwnedWriter, BlockStoreError> {
-    let cursor = fs::read(path)?;
+    let cursor = crate::served_storage::read(path)?;
     let id = u64::from_le_bytes(
         cursor
             .get(8..16)
@@ -1000,7 +999,7 @@ impl BlockStore {
             return Ok(());
         }
         // Keep one durable reservation as the allocator's high-water mark.
-        let mark = match fs::read(reservation_path(&root, highest)) {
+        let mark = match crate::served_storage::read(reservation_path(&root, highest)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -1013,10 +1012,10 @@ impl BlockStore {
             sync_writer_directory(&root)?;
         }
         for id in purged {
-            if self.slab_file(id).try_exists()? {
+            if crate::served_storage::try_exists(self.slab_file(id))? {
                 continue;
             }
-            match fs::remove_file(reservation_path(&root, id)) {
+            match crate::served_storage::remove(reservation_path(&root, id)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -1099,7 +1098,7 @@ impl BlockStore {
             drop(batch.write_candidate(self, &ticket, header)?);
             batch.execute(self, &ticket)?;
             durable_namespace::sync_names_for(&self.read_view.root, [Some(shard_id)], true, false)?;
-            let file = OpenOptions::new().read(true).append(true).open(slab_path_of(&self.read_view.root, Some(shard_id), id))?;
+            let file = crate::served_storage::open_read_append(slab_path_of(&self.read_view.root, Some(shard_id), id))?;
             let mut inner = self.catalog();
             set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Active);
             let mut row = inner.slabs.get_mut(&id).expect("new owned slab descriptor");
@@ -1388,6 +1387,7 @@ impl BlockStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
 
     #[test]
     fn a_roll_records_the_shards_slabs_before_the_new_slab_file_exists() {

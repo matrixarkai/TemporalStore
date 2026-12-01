@@ -53,7 +53,7 @@ impl ReadGuard {
         self.current_root(&state, store, slab)
     }
 
-    pub(super) fn require_open_root(&self, store: &BlockStore, file: &std::fs::File) -> Result<(), BlockStoreError> {
+    pub(super) fn require_open_root(&self, store: &BlockStore, file: &crate::served_storage::StorageFile) -> Result<(), BlockStoreError> {
         let token = {
             let state = self.owner.state.lock().expect("slab operation state poisoned");
             if !self.current_root(&state, store, self.slab) {
@@ -180,7 +180,7 @@ impl Ticket {
             && matches!(state.binding, durable_namespace::Binding::Root { .. })
     }
 
-    pub(super) fn require_open_root(&self, store: &BlockStore, file: &std::fs::File) -> Result<(), BlockStoreError> {
+    pub(super) fn require_open_root(&self, store: &BlockStore, file: &crate::served_storage::StorageFile) -> Result<(), BlockStoreError> {
         let token = {
             let state = self.owner.state.lock().expect("slab operation state poisoned");
             if self.store != store.store_id() || state.active != self.serial

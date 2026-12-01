@@ -8,7 +8,7 @@ use super::*;
 pub(crate) struct SlabReadAuthority {
     slab: u64,
     guard: slab_operations::ReadGuard,
-    _file: std::fs::File,
+    _file: crate::served_storage::StorageFile,
 }
 
 impl BlockStore {
@@ -25,7 +25,7 @@ impl BlockStore {
         // file outside the catalog remains admissible, but this probe is not a
         // lease: the actual file and generation are checked again under a ticket.
         if !known {
-            let metadata = std::fs::metadata(self.slab_file(slab)).map_err(|error| {
+            let metadata = crate::served_storage::metadata(self.slab_file(slab)).map_err(|error| {
                 if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                     BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
                 } else { error.into() }
@@ -40,7 +40,7 @@ impl BlockStore {
                 block_slab_id: slab, reason: "physical mutation has an uncertain outcome",
             });
         }
-        let file = std::fs::File::open(self.slab_file(slab)).map_err(|error| {
+        let file = crate::served_storage::open_read(self.slab_file(slab)).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
             } else { error.into() }

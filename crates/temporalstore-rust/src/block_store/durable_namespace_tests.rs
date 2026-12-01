@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use std::fs::{self, File};
 
 fn collected(store: &BlockStore) {
     store.install_slab(0, b"first incarnation").unwrap();
