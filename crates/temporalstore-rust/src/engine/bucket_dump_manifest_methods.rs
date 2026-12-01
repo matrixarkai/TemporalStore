@@ -710,14 +710,13 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
         // A successful physical manifest can carry forward validated scan progress.
         // Its own periodic planner must still authorize a cut before adoption.
-        let can_cover_prefix = completion.is_some() && !bulk_capture && wal_single_barrier()
-            && captured_wal_floor.is_none()
-            && manifest.block_slab_ids.iter().all(|slab| !crate::wal_record::is_wal_resident(*slab));
         let published = self.checkpoint_publications.publish_with_catalog_prefix(&publication, || {
             if let Some(proof) = &mut wal_proof {
                 proof.arm_adoption();
             }
-            let metadata = self.persist_bucket_dump_manifest_metadata(&manifest, true)?;
+            // NO MANIFEST FILE. No load installs one and no collector reads one; what a dump leaves
+            // durable is its bucket records and its recorded frontier in the index log.
+            let metadata: Option<std::fs::Metadata> = None;
             #[cfg(test)]
             if !empty_owners.ids.is_empty()
                 && FAIL_EMPTY_OWNER_AFTER_METADATA.with(|fail| fail.replace(false))
@@ -727,17 +726,7 @@ impl TemporalEngine {
             if let Some(growth) = &captured_growth {
                 self.wal_store.mark_dumped_through(growth);
             }
-            let prefix = if can_cover_prefix {
-                metadata.as_ref().and_then(|metadata| {
-                    crate::index_log::CatalogIndexGc::published_manifest(
-                        &self.index_log_store, shard_id,
-                        bucket_dump_manifest_path(&self.index_dir, shard_id, &manifest.manifest_id),
-                        metadata, manifest.wal_sequence, manifest.index_log_sequence,
-                    )
-                })
-            } else {
-                None
-            };
+            let prefix = None;
             Ok((metadata, prefix))
         }).map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
         let Some(metadata) = published else {

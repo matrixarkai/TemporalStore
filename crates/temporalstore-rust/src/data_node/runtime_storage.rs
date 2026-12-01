@@ -1174,7 +1174,7 @@ fn record_pressure_phases(
         let mut lifecycle_report = None;
         // Whether a stage removed a dump manifest this round, which re-opens the quiet
         // reclaim_wal memo below.
-        let mut round_pruned_manifests = false;
+        let round_pruned_manifests = false;
         let mut block_purge_report = None;
         let mut compaction_report = None;
         let mut gc_report = None;
@@ -1402,10 +1402,6 @@ fn record_pressure_phases(
             wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
             lifecycle_report = Some(response.report);
             record_wal_stage_phase(&self.inner, "clear", after_dump_started);
-            let manifests_started = std::time::Instant::now();
-            round_pruned_manifests |=
-                self.prune_manifests_after_wal_stage_dump(shard_id, &options, wal_reclaim_round.dumped);
-            record_wal_stage_phase(&self.inner, "manifests", manifests_started);
             executed_stages.push("reclaim_wal".to_string());
         } else if !options.enable_wal_reclaim {
             skipped_stages.push("reclaim_wal_disabled".to_string());

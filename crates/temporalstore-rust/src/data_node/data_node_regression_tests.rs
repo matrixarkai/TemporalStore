@@ -65,7 +65,5 @@ mod the_shard_leadership_source_is_read_without_a_lock;
 mod a_write_checks_the_shard_lifecycle_without_a_lock;
 #[path = "tests/a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage.rs"]
 mod a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage;
-#[path = "tests/the_log_stage_prunes_the_manifests_its_dump_supersedes.rs"]
-mod the_log_stage_prunes_the_manifests_its_dump_supersedes;
 #[path = "tests/the_log_stage_dumps_every_dirty_bucket_at_the_shipped_cap.rs"]
 mod the_log_stage_dumps_every_dirty_bucket_at_the_shipped_cap;
