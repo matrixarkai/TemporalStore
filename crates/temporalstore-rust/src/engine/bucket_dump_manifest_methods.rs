@@ -371,6 +371,11 @@ impl TemporalEngine {
         selected_buckets: impl IntoIterator<Item = u32>,
         mark_items_dumped: bool,
     ) -> Result<BucketDumpManifest, Status> {
+        // FAULT: the dump's IO fails, as a durability barrier that returned an error would.
+        #[cfg(test)]
+        if std::env::var_os("TS_FAULT_DUMP_IO_FAILS").is_some() {
+            return Err(Status::error("slot_dump_failed", "injected dump IO failure"));
+        }
         self.create_bucket_dump_manifest_with_completion(
             shard_id, selected_buckets, Some(mark_items_dumped),
         )

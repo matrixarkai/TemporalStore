@@ -1681,9 +1681,31 @@ impl TemporalEngine {
                 .create_bucket_dump_manifest_and_clear(request.shard_id, plan.selected_dump_buckets.clone(), true)
             {
                 Ok(manifest) => Some(manifest),
+                // A DUMP THAT FAILED IN ITS IO ENDS THE PROCESS. `slot_dump_failed` is the code every
+                // IO step of a dump returns -- the block and log durability barriers, the image and
+                // record writes, the image read-back -- and a store that cannot make a dump durable
+                // is not one to keep acknowledging writes on. So the failure is logged with its
+                // whole context and the process aborts at this point, as a failed slot dump does.
+                // A dump that REFUSED (any other code: a capture that is not yet coverable, a
+                // concurrent change) is not a failure, and the next round retries it below.
+                Err(status) if status.code == "slot_dump_failed" => {
+                    let context = format!(
+                        "storage dump failed in its IO; aborting: shard {} buckets {:?} code {} error {}",
+                        request.shard_id, plan.selected_dump_buckets, status.code, status.message,
+                    );
+                    tracing::error!(
+                        shard_id = request.shard_id,
+                        buckets = ?plan.selected_dump_buckets,
+                        code = %status.code,
+                        error = %status.message,
+                        "storage dump failed in its IO; aborting",
+                    );
+                    eprintln!("{context}");
+                    std::process::abort();
+                }
                 Err(status) => {
-                    // The buckets stay dirty and the next round retries, so this is not fatal --
-                    // but it must not be silent either: count it and say why.
+                    // A refusal: the buckets stay dirty and the next round retries. Counted and
+                    // said, so it is not silent.
                     self.dump_failures
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(
@@ -5565,4 +5587,83 @@ thread_local! {
     /// Plant: the reclaim plan ignores the bucket dump records above the base.
     pub(crate) static COLLECT_BUCKET_RECORDS_ABOVE_THE_BASE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod a_dump_that_fails_in_its_io_aborts_tests {
+    //! A DUMP THAT FAILS IN ITS IO ENDS THE PROCESS, AFTER SAYING WHY.
+    //!
+    //! The test runs itself as a child process with the dump's IO failure injected
+    //! (`TS_FAULT_DUMP_IO_FAILS`), and requires the child to die by abort with the failure's
+    //! context on stderr. CONTROL: the same child without the fault completes and dumps.
+    use crate::engine::reports::StorageLifecycleRequest;
+    use crate::engine::{Command, ExecuteRequest, TemporalEngine};
+
+    const CHILD: &str = "TS_TEST_DUMP_IO_ABORT_CHILD";
+
+    fn child() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 * 1024 * 1024,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        for index in 0..16 {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("abort-{index:03}"), value: vec![b'a'; 64] },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        }
+        let report = engine.apply_storage_lifecycle(StorageLifecycleRequest {
+            shard_id: 1,
+            max_dump_buckets_per_round: 0,
+            min_undumped_wal_records: 0,
+            min_undumped_wal_bytes: 0,
+            ..StorageLifecycleRequest::default()
+        });
+        eprintln!("CHILD COMPLETED dumped={}", report.dump_manifest.is_some());
+    }
+
+    fn run_child(fault: bool) -> std::process::Output {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["a_dump_that_fails_in_its_io_aborts_the_process", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1");
+        if fault {
+            command.env("TS_FAULT_DUMP_IO_FAILS", "1");
+        } else {
+            command.env_remove("TS_FAULT_DUMP_IO_FAILS");
+        }
+        command.output().unwrap()
+    }
+
+    #[test]
+    fn a_dump_that_fails_in_its_io_aborts_the_process() {
+        if std::env::var_os(CHILD).is_some() {
+            child();
+            return;
+        }
+        let failed = run_child(true);
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success(), "the child survived a dump IO failure: {stderr}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(failed.status.signal(), Some(6), "the child did not die by abort: {stderr}");
+        }
+        assert!(
+            stderr.contains("storage dump failed in its IO; aborting: shard 1"),
+            "the abort did not log its context: {stderr}"
+        );
+        assert!(!stderr.contains("CHILD COMPLETED"), "the child ran past the failed dump: {stderr}");
+
+        // CONTROL: without the fault the same child completes and dumps.
+        let clean = run_child(false);
+        let stderr = String::from_utf8_lossy(&clean.stderr);
+        assert!(clean.status.success(), "the child failed without the fault: {stderr}");
+        assert!(stderr.contains("CHILD COMPLETED dumped=true"), "the control did not dump: {stderr}");
+    }
 }
