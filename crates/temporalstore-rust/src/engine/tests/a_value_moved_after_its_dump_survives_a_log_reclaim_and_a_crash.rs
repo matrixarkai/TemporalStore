@@ -5,14 +5,14 @@
 //!
 //! A dump that does not move leaves its buckets clean while the image it published still names
 //! each value by its log record. The periodic move then writes those values into blocks, drops
-//! their log registrations and re-files the buckets dirty, but writes no log record, so the
-//! buckets carry no log claim at all. Nothing holds those records by registration or by claim.
+//! their log registrations and re-files the buckets dirty, but writes no log record. Nothing holds
+//! those records by registration any more.
 //!
-//! What protects them is the reclaim plan: a dirty bucket that cannot name its claim refuses the
-//! whole reclaim (`slot_generation_without_durable_dump`), so no record goes until a dump covers
-//! the bucket. Here the reclaim is asked for in that state and must refuse for that reason; then
-//! the process dies before any dump and before the move's block writes reach disk, and the reopen
-//! must read every key from its log record.
+//! What protects them is the claim each re-filed bucket takes on the record its value came from:
+//! the reclaim plan's floor stays below the oldest such claim, so no moved record goes until a dump
+//! covers its bucket. Here the reclaim is asked for in that state and must keep every record from
+//! the oldest claim on; then the process dies before any dump and before the move's block writes
+//! reach disk, and the reopen must read every key from its log record.
 #![allow(clippy::all)]
 use super::*;
 
@@ -92,20 +92,21 @@ fn a_value_moved_after_its_dump_is_read_back_after_a_log_reclaim_and_a_crash() {
 
     let moved = engine.materialize_periodic_resident_blocks(1, 0);
     assert_eq!(moved, KEYS, "the periodic move must re-point every value");
-    // NON-VACUITY: the state under test. No registration holds the records, and the buckets the
-    // move re-dirtied name no log claim.
+    // NON-VACUITY: the state under test. No registration holds the records; the buckets the move
+    // re-dirtied hold them by claim instead.
     assert_eq!(engine.registration_count_for_test(1), 0, "the move left registrations holding the log");
-    assert!(engine.has_dirty_bucket_without_wal_claim(1), "the move left no bucket dirty without a log claim");
+    assert!(!engine.has_dirty_bucket_without_wal_claim(1), "a bucket the move re-dirtied names no log claim");
+    let claim = engine.oldest_dirty_claim(1).expect("the move re-dirtied no bucket");
 
     let plan = engine.storage_wal_reclaim_plan(1, [], []);
     let report = engine.apply_storage_wal_reclaim(plan);
     println!("reclaim applied {} removed {} records, blockers {:?}",
         report.applied, report.wal_records_removed, report.plan.blocker_reasons);
-    assert!(!report.applied && report.wal_records_removed == 0,
-        "the reclaim ran with a bucket dirty at claim 0: {:?}", report.plan.blocker_reasons);
-    assert!(report.plan.blocker_reasons.iter().any(|reason| reason == "slot_generation_without_durable_dump"),
-        "the reclaim refused for another reason, so the unclaimed bucket was not what held it: {:?}",
-        report.plan.blocker_reasons);
+    assert!(
+        !report.applied || report.plan.retain_from_wal_sequence <= claim,
+        "the reclaim may remove records from {} on, past the oldest moved record's claim {claim}: {:?}",
+        report.plan.retain_from_wal_sequence, report.plan.blocker_reasons
+    );
 
     // The crash: no dump, no sync; the block bytes the move wrote are lost.
     drop(engine);

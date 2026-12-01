@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! A VALUE MOVED OUT OF THE LOG RE-FILES ITS BUCKET UNDER THE RECORD IT CAME FROM.
+//!
+//! A move writes no log record, so a bucket it made dirty used to carry a claim of 0. Such a bucket
+//! adds nothing to the undumped figures, so only a forced dump could clear it, and while it stayed
+//! dirty the reclaim plan could not name its floor. The re-point now claims the WAL sequence of the
+//! record the value was read from: the log keeps that record until a dump captures the new address,
+//! and the bucket ranks among the dirty ones by that sequence.
+//!
+//! PLANT: `MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT` leaves the claim at 0, and the second test requires
+//! the old shape -- a dirty bucket with no claim -- so the first test's assertion can fail.
+
+use crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT;
+use crate::engine::{Command, ExecuteRequest, TemporalEngine};
+
+const SHARD: u64 = 1;
+
+fn open(dir: &std::path::Path) -> TemporalEngine {
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.join("cache"),
+        dir.join("blocks"),
+        dir.join("indexes"),
+    );
+    engine.load_shard(SHARD);
+    engine
+}
+
+/// Writes log-resident values, captures them in a dump that moves nothing, then runs the periodic
+/// move with no bound. Returns the engine (dir kept alive by the caller) and the log's last sequence.
+fn moved_after_a_clean_dump(dir: &std::path::Path, plant: bool) -> (TemporalEngine, u64) {
+    let engine = open(dir);
+    for index in 0..64 {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringSet { key: format!("moved-{index:04}"), value: vec![b'm'; 128] },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    engine.write_ahead_log_store().flush(SHARD).unwrap();
+    let last = engine.write_ahead_log_store().stats_without_rescan(SHARD).last_sequence;
+    let dirty: Vec<u32> = engine.shards.with_state(SHARD, |state| {
+        state
+            .map(|shard| shard.bucket_index.bucket_map.dirty_buckets_by_claim().iter().map(|(_, bucket)| *bucket).collect())
+            .unwrap_or_default()
+    });
+    assert!(!dirty.is_empty(), "CONTROL: the writes dirtied no bucket");
+    engine.dump_without_moving_for_test(SHARD, dirty);
+    // NON-VACUITY: the dump left every bucket clean and every value still in the log.
+    assert_eq!(engine.dirty_bucket_count(SHARD), 0, "CONTROL: the dump left a bucket dirty");
+    assert!(engine.registration_count_for_test(SHARD) > 0, "CONTROL: no value stayed in the log");
+
+    MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(plant));
+    let moved = engine.materialize_periodic_resident_blocks(SHARD, 0);
+    MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(false));
+    assert!(moved > 0, "CONTROL: the periodic move moved nothing");
+    assert!(engine.dirty_bucket_count(SHARD) > 0, "CONTROL: the move re-filed no bucket");
+    (engine, last)
+}
+
+#[test]
+fn a_value_moved_out_of_the_log_refiles_its_bucket_under_the_records_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, last) = moved_after_a_clean_dump(dir.path(), false);
+    assert!(
+        !engine.has_dirty_bucket_without_wal_claim(SHARD),
+        "a bucket the move re-filed carries no log claim"
+    );
+    let claim = engine.oldest_dirty_claim(SHARD).expect("the re-filed buckets published no oldest claim");
+    assert!(claim >= 1 && claim <= last, "claim {claim} outside the log 1..={last}");
+    // The claim holds the log from the moved record on, so the undumped figure is not empty.
+    assert!(engine.undumped_wal_bytes(SHARD) > 0, "the re-filed buckets count no undumped bytes");
+}
+
+#[test]
+fn reading_a_moved_bucket_as_unclaimed_restores_the_claim_zero_refile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = moved_after_a_clean_dump(dir.path(), true);
+    assert!(
+        engine.has_dirty_bucket_without_wal_claim(SHARD),
+        "PLANT: with the claim left unknown the move must re-file a bucket with no claim"
+    );
+}

@@ -14,6 +14,10 @@
 //! Replay is the other source of a claim-0 dirty bucket: a replayed owner whose claim is unknown
 //! stays dirty at claim 0, and only a dump clears it, so the trigger dumps those as well.
 //!
+//! THE MOVE NOW CLAIMS ITS SOURCE RECORD, so it no longer makes a claim-0 bucket; replay still can,
+//! and the trigger stays for it. This test keeps the claim-0 shape the trigger answers by running
+//! with `MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT` on, the switch that leaves a moved bucket unclaimed.
+//!
 //! Planted faults, each of which must turn this red: `TS_PLANT_NO_UNCLAIMED_TRIGGER` removes the
 //! trigger, and `TS_PLANT_RANK_ONLY_WITH_DIRTY_OBJECTS` ranks dirty buckets only when an object is
 //! dirty, which leaves a bucket re-filed by the move out of every plan.
@@ -47,6 +51,14 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
 
 #[test]
 fn a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage() {
+    struct PlantOff;
+    impl Drop for PlantOff {
+        fn drop(&mut self) {
+            crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(false));
+        }
+    }
+    let _plant_off = PlantOff;
+    crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(true));
     let _on = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let runtime = DataNodeRuntime::new_without_workers_with_options(
