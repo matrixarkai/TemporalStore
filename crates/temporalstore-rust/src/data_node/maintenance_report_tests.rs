@@ -511,14 +511,20 @@ fn a_tick_with_every_gate_closed_still_times_every_stage() {
         );
     }
     let stats = runtime.stats();
-    for slot in HeavySlot::ALL {
+    // The heavy stages, idle here, and the three that run on every tick whatever their input:
+    // prepare, expire and the metrics reap. Every one is a round of its series on every tick.
+    let stages = HeavySlot::ALL
+        .into_iter()
+        .map(|slot| slot.stage_name())
+        .chain(["prepare", "expire", "reap_metrics"]);
+    for stage in stages {
         let timing = stats
             .storage_manager_stage_timing
-            .get(slot.stage_name())
+            .get(stage)
             .cloned()
-            .unwrap_or_else(|| panic!("no row for idle stage {} after three ticks", slot.stage_name()));
-        assert_eq!(timing.rounds_executed, 3, "{}: {timing:?}", slot.stage_name());
-        assert!(timing.max_us <= timing.total_us, "{}: {timing:?}", slot.stage_name());
+            .unwrap_or_else(|| panic!("no row for stage {stage} after three ticks"));
+        assert_eq!(timing.rounds_executed, 3, "{stage}: {timing:?}");
+        assert!(timing.max_us <= timing.total_us, "{stage}: {timing:?}");
     }
     assert_eq!(stats.storage_manager_runs, 0, "an idle tick counted a storage-manager run");
 }
