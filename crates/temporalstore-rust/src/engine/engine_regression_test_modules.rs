@@ -288,6 +288,8 @@ mod the_dump_door_reads_the_index_stamp;
 mod no_door_delivers_a_sequence_map;
 #[path = "tests/hash_container_reload_authority.rs"]
 mod hash_container_reload_authority;
+#[path = "tests/a_shard_load_refuses_a_slab_another_shard_owns.rs"]
+mod a_shard_load_refuses_a_slab_another_shard_owns;
 #[path = "tests/decoded_index_packing.rs"]
 mod decoded_index_packing;
 #[path = "tests/two_level_resident_shape.rs"]
