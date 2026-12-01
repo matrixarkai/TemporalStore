@@ -279,9 +279,6 @@ pub(crate) struct ShardRoundState {
     /// When this shard's prepare step last refreshed the index meta. `None` until the first, so the
     /// first prepare refreshes it.
     pub(crate) last_index_meta_refresh: Option<Instant>,
-    /// The newest dump image's size as last read (a manifest listing), and when: the index log's
-    /// forced-dump floor is `max(floor, image)`. Re-read at most once a second.
-    pub(crate) index_image_bytes: Option<(Instant, u64)>,
     #[allow(dead_code)]
     pub(crate) cursors: StageCursors,
 }
@@ -301,7 +298,6 @@ impl ShardRoundState {
             backoff: [None; HeavySlot::ALL.len()],
             last_slab_tally_publish: None,
             last_index_meta_refresh: None,
-            index_image_bytes: None,
             cursors: StageCursors::default(),
         }
     }
