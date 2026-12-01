@@ -1508,6 +1508,28 @@ mod tests {
     }
 
     #[test]
+    fn a_collector_keeps_a_bound_slab_that_has_no_catalog_row() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let unadopted = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        let collectable = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        store.roll_slab_for_shard(7).unwrap();
+        let mut retired = Vec::new();
+        store.catalog().slabs.remove_descriptor(unadopted, &mut retired);
+        drop(retired);
+        let path = slab_path_of(root.path(), Some(7), unadopted);
+        assert!(path.is_file());
+
+        let report = store.gc_slabs_before_with_live_refs(u64::MAX, []).unwrap();
+        assert!(report.removed_block_slab_ids.contains(&collectable),
+            "the collector ran and took the sealed slab that has a row: {report:?}");
+        assert!(!report.removed_block_slab_ids.contains(&unadopted), "{report:?}");
+        assert!(report.retained_block_slab_ids.contains(&unadopted), "{report:?}");
+        assert!(path.is_file(), "the slab of a shard that has not adopted it stays on disk");
+        assert!(store.catalog().namespace.binds_root(unadopted), "and stays bound");
+    }
+
+    #[test]
     fn a_roll_whose_slab_record_fails_writes_no_new_slab() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());
