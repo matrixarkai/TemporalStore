@@ -31,21 +31,15 @@ pub(super) use crate::served_storage::{
 /// Serve the index log rooted at `root` from `store`, under `prefix` (empty, or ending in `/`).
 ///
 /// Nothing is written under `root` on disk from here on; see `served_storage` for how files map
-/// onto objects. A new owner takes over every active piece, so a previous owner that has not yet
-/// noticed it was replaced cannot append into a piece this owner names.
+/// onto objects. A new owner seals every file a previous owner may still be appending to, so an
+/// append that owner makes afterwards is refused.
 pub fn serve_index_log_from_object_store(root: &Path, store: Arc<dyn ObjectStore>, prefix: &str) -> io::Result<()> {
-    crate::served_storage::serve_root_from_object_store(root, store, prefix, Some(is_active_piece_name))
+    crate::served_storage::serve_root_from_object_store(root, store, prefix)
 }
 
 /// Stop serving `root` from an object store. Its pieces stay where they are.
 pub fn stop_serving_index_log(root: &Path) {
     crate::served_storage::stop_serving_root(root)
-}
-
-/// The piece a shard appends to, under either name it may carry (sealed pieces are never
-/// appended to, so they need no takeover).
-fn is_active_piece_name(name: &str) -> bool {
-    name.ends_with(&format!(".indexlog.{INDEX_LOG_SUFFIX}")) || name.ends_with(&format!(".indexlog.{LEGACY_INDEX_LOG_SUFFIX}"))
 }
 
 // ---------------------------------------------------------------------------------------------
