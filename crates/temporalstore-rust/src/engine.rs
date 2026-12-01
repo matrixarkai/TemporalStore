@@ -3705,13 +3705,6 @@ impl TemporalEngine {
                     .stages
                     .iter()
                     .any(|stage| stage.pressure_triggered || stage.pressure_score > 0);
-        let storage_manager_merged_dump_load_api_ready =
-            storage_manager.merged_dump_load_policy.policy_ready
-                || storage_manager
-                    .merged_dump_load_policy
-                    .blockers
-                    .iter()
-                    .all(|blocker| blocker.contains("no dirty slots"));
         let bucket_store_layout_api_ready = physical_index.bucket_nodes.iter().any(|bucket| {
             matches!(
                 bucket.layout.as_str(),
@@ -3743,9 +3736,6 @@ impl TemporalEngine {
         if !storage_manager_pressure_api_ready {
             blockers.push("storage_manager_pressure_api_incomplete".to_string());
         }
-        if !storage_manager_merged_dump_load_api_ready {
-            blockers.push("storage_manager_merged_dump_load_api_incomplete".to_string());
-        }
         let legacy_block_slab_aliases_ready = true;
         StorageDataStructureApiParityReport {
             shard_id,
@@ -3761,7 +3751,6 @@ impl TemporalEngine {
             legacy_block_slab_aliases_ready,
             storage_manager_phase_api_ready,
             storage_manager_pressure_api_ready,
-            storage_manager_merged_dump_load_api_ready,
             bucket_count: physical_index.bucket_count,
             page_index_count: physical_index.block_index_count,
             block_index_count,

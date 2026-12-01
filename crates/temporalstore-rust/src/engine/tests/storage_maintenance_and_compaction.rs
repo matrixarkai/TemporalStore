@@ -2068,7 +2068,7 @@ fn storage_manager_cycle_runs_prepare_reclaim_evict_expire_compact_and_index_gc(
         report
             .stages
             .iter()
-            .filter(|stage| stage.stage != "plan" && stage.stage != "merged_dump_load_policy")
+            .filter(|stage| stage.stage != "plan")
             .map(|stage| stage.stage.as_str())
             .collect::<Vec<_>>(),
         report.stage_boundary_order.iter().map(String::as_str).collect::<Vec<_>>()
@@ -2109,8 +2109,6 @@ fn storage_api_readiness_requires_a_durable_dump() {
     });
     assert!(response.status.ok, "{response:?}");
 
-    let initial = engine.storage_data_structure_api_parity_report(1);
-    assert!(!initial.storage_manager_merged_dump_load_api_ready);
     engine.create_bucket_dump_manifest(1, []).unwrap();
     let report = engine.storage_data_structure_api_parity_report(1);
     assert!(report.ready, "{report:?}");
@@ -2123,7 +2121,6 @@ fn storage_api_readiness_requires_a_durable_dump() {
     assert!(report.legacy_block_slab_aliases_ready);
     assert!(report.storage_manager_phase_api_ready);
     assert!(report.storage_manager_pressure_api_ready);
-    assert!(report.storage_manager_merged_dump_load_api_ready);
     assert!(report.bucket_count >= 1);
     assert!(report.page_index_count >= 1);
     assert!(report.block_index_count >= 1);

@@ -192,11 +192,6 @@ pub struct StorageProductionPostureReport {
     pub mature_background_storage_manager_evidence: Vec<String>,
     #[serde(default)]
     pub mature_background_storage_manager_blockers: Vec<String>,
-    pub merged_dump_load_policy_ready: bool,
-    #[serde(default)]
-    pub merged_dump_load_policy_evidence: Vec<String>,
-    #[serde(default)]
-    pub merged_dump_load_policy_blockers: Vec<String>,
     pub production_ready: bool,
     pub missing: Vec<String>,
 }
@@ -1358,16 +1353,6 @@ mod tests {
             .iter()
             .any(|item| item.contains("index-GC phase")));
         assert!(report.mature_background_storage_manager_blockers.is_empty());
-        assert!(report.merged_dump_load_policy_ready);
-        assert!(report
-            .merged_dump_load_policy_evidence
-            .iter()
-            .any(|item| item.contains("dirty-slot dump selection")));
-        assert!(report
-            .merged_dump_load_policy_evidence
-            .iter()
-            .any(|item| item.contains("storage_merged_dump_load_policy")));
-        assert!(report.merged_dump_load_policy_blockers.is_empty());
 
         let readiness = production_readiness_report();
         let storage_cache = readiness

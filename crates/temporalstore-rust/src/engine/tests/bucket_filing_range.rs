@@ -873,8 +873,8 @@ fn a_manifest_installed_on_a_narrower_shard_keeps_every_block() {
     assert_eq!(
         readable, RECORDS,
         "{readable} of {RECORDS} records were readable after a cross-range manifest install. This \
-         is the failure `storage_merged_dump_load_policy_coordinates_dump_load_replay_and_index_gc` \
-         caught when this change first narrowed the install's range: the record comes back None."
+         is the failure a cross-range restore test caught when this change first narrowed the \
+         install's range: the record comes back None."
     );
 }
 

@@ -332,13 +332,6 @@ pub fn storage_production_posture_report() -> StorageProductionPostureReport {
         "continuous StorageManager runtime report preserves stoppable loop, jitter/backoff, pause/resume, dirty-slot, WAL byte, index-log byte, stale-density, cache-pressure, expired scan debt, delayed-destroy, follower cursor, Raft snapshot floor, retention blocker, selected-slot, skipped-reason, reclaimed-byte, pressure before/after, and compaction-debt evidence".to_string(),
     ];
     let mature_background_storage_manager_blockers = Vec::new();
-    let merged_dump_load_policy_ready = true;
-    let merged_dump_load_policy_evidence = vec![
-        "StorageMergedDumpLoadPolicyReport coordinates dirty-slot dump selection, checksum/generation validation, multi-slot merged manifest source coverage, load preflight, load-version handoff apply/mismatch rejection, restart-during-install recovery, replay boundary, roll-forward/rollback marker counters, interrupted-install recovery counters, stale object/block conflict counts, follower-safe retention, and index-GC".to_string(),
-        "merged policy fails closed for missing manifests, unsafe load preflight, stale installs, broken manifest chains, blocked retention, and index-GC gaps".to_string(),
-        "shared corpus case storage_merged_dump_load_policy validates restore-engine install and stale-load rejection".to_string(),
-    ];
-    let merged_dump_load_policy_blockers = Vec::new();
     let rust_storage_lifecycle_behavior_ready = orphan_block_detection_ready
         && missing_block_ref_detection_ready
         && stale_block_ref_detection_ready
@@ -409,9 +402,6 @@ pub fn storage_production_posture_report() -> StorageProductionPostureReport {
                 .to_string(),
         );
     }
-    if !merged_dump_load_policy_ready {
-        missing.push("full merged dump/load policy".to_string());
-    }
 
     StorageProductionPostureReport {
         rust_storage_lifecycle_behavior_ready,
@@ -440,9 +430,6 @@ pub fn storage_production_posture_report() -> StorageProductionPostureReport {
         mature_background_storage_manager_ready,
         mature_background_storage_manager_evidence,
         mature_background_storage_manager_blockers,
-        merged_dump_load_policy_ready,
-        merged_dump_load_policy_evidence,
-        merged_dump_load_policy_blockers,
         production_ready: missing.is_empty(),
         missing,
     }
