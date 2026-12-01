@@ -128,7 +128,6 @@ struct PressureFigures {
 /// here without the round building a plan.
 pub(super) struct RoundSlabs {
     pub(super) stale_block_slab_ids: Vec<u64>,
-    pub(super) reclaim_candidates: Vec<crate::engine::reports::StorageReclaimCandidate>,
 }
 
 /// THE ROUND'S LIFECYCLE PLAN, BUILT ONCE AND ONLY WHEN A STAGE PAST ITS GATE ASKS.
@@ -1213,12 +1212,16 @@ fn record_pressure_phases(
             };
             let slabs = RoundSlabs {
                 stale_block_slab_ids: plan.stale_block_slab_ids.clone(),
-                reclaim_candidates: plan.reclaim_candidates.clone(),
             };
             (Some(plan), figures, slabs)
         } else {
             let engine = &self.inner.engine;
-            let slab = engine.storage_slab_pressure(shard_id, false, false);
+            // THE CATALOG AND THE SHARD'S LIVE TALLY, NO FILE OPENED. The slab half of a tick used
+            // to list the slab and trash directories and `stat` every slab, though every figure it
+            // reads is kept in memory. The file census answers only while the tally is underived.
+            let slab = engine.storage_slab_figures_in_memory(shard_id).unwrap_or_else(|| {
+                crate::engine::SlabFigures::from_pressure(&engine.storage_slab_pressure(shard_id, false, false))
+            });
             let dirty_bucket_count = engine.dirty_bucket_count(shard_id) as usize;
             // The buckets a dump could take this round: the dirty ones, capped as the plan caps
             // them. The plan's own figure also reads its dump gate; this one is for the report and
@@ -1233,14 +1236,13 @@ fn record_pressure_phases(
                 undumped_wal_records: engine.undumped_wal_records(shard_id),
                 undumped_wal_bytes: engine.undumped_wal_bytes(shard_id),
                 stale_block_slab_count: slab.stale_block_slab_ids.len(),
-                reclaim_candidate_count: slab.reclaim_candidates.len(),
-                delayed_destroy_slab_count: slab.delayed_destroy_reports.len(),
-                reclaimable_physical_bytes: slab.delayed_destroy_bytes(),
+                reclaim_candidate_count: slab.reclaim_candidate_count,
+                delayed_destroy_slab_count: slab.delayed_destroy_slab_count,
+                reclaimable_physical_bytes: slab.delayed_destroy_bytes,
                 bucket_summaries: None,
             };
             let slabs = RoundSlabs {
                 stale_block_slab_ids: slab.stale_block_slab_ids,
-                reclaim_candidates: slab.reclaim_candidates,
             };
             (None, figures, slabs)
         };
