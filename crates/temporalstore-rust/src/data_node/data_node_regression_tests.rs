@@ -50,6 +50,8 @@ mod the_oldest_wal_piece_moves_its_live_values_into_slabs;
 mod an_index_log_over_its_floor_drains_through_the_capped_dump;
 #[path = "tests/an_idle_collection_round_does_not_walk_the_shard.rs"]
 mod an_idle_collection_round_does_not_walk_the_shard;
+#[path = "tests/slab_collection_empties_one_slab_at_a_time.rs"]
+mod slab_collection_empties_one_slab_at_a_time;
 #[path = "tests/page_gc_resumes_behind_its_window.rs"]
 mod page_gc_resumes_behind_its_window;
 #[path = "tests/reclaim_page_reports_its_time_per_phase.rs"]

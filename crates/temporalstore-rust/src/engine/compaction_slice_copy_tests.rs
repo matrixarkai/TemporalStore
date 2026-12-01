@@ -747,6 +747,61 @@ fn a_pass_survives_the_writer_rolling_between_its_slices() {
     assert_tally_agrees(&engine, "after the pass");
 }
 
+/// THE SLAB MOVER STEPS ONE SLAB OFF, BOUNDED BY BUCKETS AND BYTES. Each step examines at most its
+/// bucket cap and stops on the bucket where its moved bytes reach the byte cap; steps resume until
+/// the pass publishes, and then no live block is left on the slab and every key reads its value. With
+/// a byte cap of one byte every step that moves anything stops after its first moving bucket, so the
+/// move takes several steps: the control that the byte stop is what splits it.
+#[test]
+fn the_slab_mover_steps_one_slab_off_bounded_by_buckets_and_bytes() {
+    for (max_slots, max_bytes) in [(500_usize, 1_u64 << 20), (500, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let (expected, drain) = seed(&engine);
+        // The sealed slab the seed's keys live on.
+        let slab = engine.shards.with_state(1, |owner_state| {
+            let mut on: BTreeMap<u64, usize> = BTreeMap::new();
+            for entry in collect_live_block_entries(owner_state.unwrap()) {
+                if drain.contains(&entry.address.block_slab_id()) {
+                    *on.entry(entry.address.block_slab_id()).or_default() += 1;
+                }
+            }
+            on.into_iter().max_by_key(|(_, count)| *count).map(|(slab, _)| slab)
+        });
+        let slab = slab.expect("CONTROL: the seed left no live block on a sealed slab");
+        let mut cursor = RelocateCursor::default();
+        let mut steps = Vec::new();
+        loop {
+            let step = engine
+                .relocate_slab_step(1, slab, &mut cursor, max_slots, max_bytes)
+                .expect("a mover step");
+            assert!(step.examined_slots <= max_slots, "a step examined {} buckets: {steps:?}", step.examined_slots);
+            steps.push(step);
+            if step.complete {
+                break;
+            }
+            assert!(steps.len() < 100_000, "the mover never completed: {} steps", steps.len());
+        }
+        let moved: u64 = steps.iter().map(|step| step.moved_bytes).sum();
+        assert!(moved > 0, "CONTROL: the mover moved nothing off slab {slab}: {steps:?}");
+        if max_bytes == 1 {
+            assert!(
+                steps.iter().filter(|step| step.moved_bytes > 0).count() > 1,
+                "a one-byte cap did not split the move: {steps:?}"
+            );
+        }
+        engine.shards.with_state(1, |owner_state| {
+            let left = collect_live_block_entries(owner_state.unwrap())
+                .into_iter()
+                .filter(|entry| entry.address.block_slab_id() == slab)
+                .count();
+            assert_eq!(left, 0, "the mover left {left} live block(s) on slab {slab}");
+        });
+        assert!(wrong_keys(&engine, &expected).is_empty(), "a key changed across the move");
+        assert_tally_agrees(&engine, "after the mover");
+    }
+}
+
 #[test]
 fn a_pass_the_tally_can_gate_does_not_roll_under_the_guard() {
     let dir = tempfile::tempdir().unwrap();

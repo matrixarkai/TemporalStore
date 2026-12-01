@@ -45,6 +45,23 @@ pub(crate) enum SliceProgress {
     Done,
 }
 
+/// Where a slab's move stands, for the stage that steps it: the last routing bucket the pass walked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelocateCursor {
+    pub(crate) after_bucket: Option<u32>,
+}
+
+/// What one `relocate_slab_step` did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelocateStep {
+    /// Routing buckets examined (keys, for a pass that could not take the bucket cursor).
+    pub(crate) examined_slots: usize,
+    /// Bytes of blocks installed at a new address during this step.
+    pub(crate) moved_bytes: u64,
+    /// The pass published: nothing more of the slab is named by the index.
+    pub(crate) complete: bool,
+}
+
 /// One line per phase of a pass, to stderr, when `TS_COMPACTION_PHASE_TIMING=1`: the duration of the
 /// setup, each slice and finish. Physical-only finish reports its short guarded capture separately. Off by
 /// default; the read is one cached env lookup.
@@ -417,6 +434,8 @@ pub(crate) struct SlicedPass {
     /// had at that slice. The finish passes on the ones whose placement is still that one.
     relocated_wal_blocks: Vec<super::compaction::RelocatedWalBlock>,
     rewritten_block_refs: usize,
+    /// Bytes of the blocks this pass installed at a new address: what `relocate_slab_step` stops on.
+    moved_bytes: u64,
     /// Slices run so far; read only by the per-pass summary line.
     slices: usize,
     /// Relocation records (old item, new item, element name) for the blocks moved since the last
@@ -755,6 +774,73 @@ impl TemporalEngine {
     /// meets such a shard still walks, as before.
     fn bucket_index_is_confirmed_authoritative(&self, shard: &ShardState) -> bool {
         self.wal_store.flat_append() && shard.promote_scan_done
+    }
+
+    /// ONE STEP OF MOVING ONE SLAB'S LIVE BLOCKS OFF IT, for the slab-collection stage.
+    ///
+    /// The stage picks the victim (the lowest-utility sealed slab), owns its gate, and quarantines
+    /// or purges the slab; this only moves. Each call examines at most `max_slots` routing buckets
+    /// and stops after the bucket on which the pass's moved bytes reached `max_bytes`, checked after
+    /// every bucket as a scan checks after every slot. The moved blocks go to the slab the shard's
+    /// writer is filling, so nothing is sealed early.
+    ///
+    /// The pass itself (target, pinned slabs, pending relocation records, bucket cursor) is kept in
+    /// the shard's pass slot, so a step resumes where the last one stopped; `cursor` mirrors the
+    /// bucket cursor for the caller. `complete` is set only once the pass has published: every
+    /// relocation record for a moved block is durable, so the caller may quarantine the slab. A
+    /// pass for another slab still in flight answers incomplete with nothing examined.
+    pub(crate) fn relocate_slab_step(
+        &self,
+        shard_id: ShardId,
+        slab: u64,
+        cursor: &mut RelocateCursor,
+        max_slots: usize,
+        max_bytes: u64,
+    ) -> Result<RelocateStep, Status> {
+        let drain = BTreeSet::from([slab]);
+        if let Ok(pass) = self.pass_slot(shard_id).try_lock() {
+            if pass.as_ref().is_some_and(|pass| pass.drain_block_slab_ids != drain) {
+                return Ok(RelocateStep::default());
+            }
+        }
+        let moved_before = self.pass_moved_bytes(shard_id);
+        let mut step = RelocateStep::default();
+        while step.examined_slots < max_slots.max(1) {
+            let progress = self.compact_shard_blocks_slice(shard_id, &drain, 1)?;
+            step.examined_slots += 1;
+            match progress {
+                SliceProgress::Done => {
+                    // The finish published and cleared the pass: its bytes were counted by the
+                    // slices before it.
+                    step.complete = true;
+                    *cursor = RelocateCursor::default();
+                    break;
+                }
+                SliceProgress::More => {
+                    let (after_bucket, moved) = self.pass_progress(shard_id);
+                    cursor.after_bucket = after_bucket;
+                    step.moved_bytes = moved.saturating_sub(moved_before);
+                    if step.moved_bytes >= max_bytes {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(step)
+    }
+
+    /// The pass's bucket cursor and the bytes it has moved, or `(None, 0)` with no pass in flight.
+    fn pass_progress(&self, shard_id: ShardId) -> (Option<u32>, u64) {
+        self.pass_slot(shard_id)
+            .lock()
+            .expect("compaction pass lock poisoned")
+            .as_ref()
+            .map(|pass| (pass.bucket_cursor, pass.moved_bytes))
+            .unwrap_or((None, 0))
+    }
+
+    fn pass_moved_bytes(&self, shard_id: ShardId) -> u64 {
+        self.pass_progress(shard_id).1
     }
 
     /// Whether a sliced pass owns this shard's compaction, so a whole round must not start.
@@ -1594,6 +1680,7 @@ impl TemporalEngine {
             wal_placements_seen: HashMap::new(),
             relocated_wal_blocks: Vec::new(),
             rewritten_block_refs: 0,
+            moved_bytes: 0,
             slices: 0,
             pending_relocations: Vec::new(),
             records_written: 0,
@@ -2245,6 +2332,7 @@ impl SlicedPass {
         // durable later, outside it (see `flush_relocation_records`).
         for moved in &stats.moved {
             if moved.old != moved.new {
+                self.moved_bytes = self.moved_bytes.saturating_add(moved.new.length());
                 self.pending_relocations.push(relocation_pair(
                     shard_id,
                     start_routing_bucket,
@@ -2285,7 +2373,7 @@ mod relocation_barrier_tests {
             remaining_keys: Vec::new(), by_bucket: false, bucket_cursor: None,
             buckets_exhausted: true,
             retired_container_wal_blocks: Vec::new(), wal_placements_seen: HashMap::new(),
-            relocated_wal_blocks: Vec::new(), rewritten_block_refs: 1, slices: 1,
+            relocated_wal_blocks: Vec::new(), rewritten_block_refs: 1, moved_bytes: 0, slices: 1,
             pending_relocations: vec![relocation_pair(0, 0, u32::MAX, &moved)],
             records_written: 0, records_failed: 0, image_published: false, bytes_written_before_relocation: 0,
         }

@@ -1405,6 +1405,14 @@ pub struct ReclaimGate {
     pub ready: bool,
 }
 
+/// What [`BlockStore::pick_reclaim_victim`] found for one shard: the gate over its sealed slabs,
+/// and the lowest-utility sealed slab when the gate is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimPick {
+    pub gate: ReclaimGate,
+    pub victim: Option<u64>,
+}
+
 /// The overall space utility, in basis points, below which collection is worth running.
 pub const DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS: u64 = 5_000;
 

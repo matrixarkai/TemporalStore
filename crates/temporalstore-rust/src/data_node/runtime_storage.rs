@@ -2696,8 +2696,13 @@ fn record_pressure_phases(
                 // A compaction pass underway resumes on every tick until it is done; a new pass
                 // starts on the tick its gate opens.
                 HeavySlot::Compaction if state.cursors.compaction.in_pass() => SlotGate::Counter(true),
-                // A slab-collection scan underway resumes on every tick until its window is done.
-                HeavySlot::PageGc if state.cursors.page.after_slab_id.is_some() => SlotGate::Counter(true),
+                // A slab-collection scan underway resumes on every tick until its window is done, and
+                // a slab being emptied takes a step on every tick until its move completes.
+                HeavySlot::PageGc
+                    if state.cursors.page.after_slab_id.is_some() || state.cursors.page.victim.is_some() =>
+                {
+                    SlotGate::Counter(true)
+                }
                 HeavySlot::WalReclaim => {
                     // The write-ahead-log stage's dump also answers an index log over its floor.
                     let image = match state.index_image_bytes {
@@ -2994,7 +2999,11 @@ fn record_pressure_phases(
         slot: HeavySlot,
     ) -> StorageManagerLoopReport {
         if slot == HeavySlot::Compaction {
-            return self.run_compaction_step(shard_id, options, state, period);
+            // SLABS ARE EMPTIED BY THE SLAB-COLLECTION STAGE NOW (`BlockGcStage::run`), one at a
+            // time. This slot no longer moves blocks off slabs, so two stages never drain the same
+            // shard; it keeps its timing row and runs idle until its own per-object work arrives.
+            let options = StorageManagerOptions { enable_block_compaction: false, ..options.clone() };
+            return self.run_compaction_step(shard_id, &options, state, period);
         }
         let started = std::time::Instant::now();
         let mut resume = false;
@@ -4363,6 +4372,65 @@ impl BlockGcStage<'_> {
         budget: &mut StageBudget,
         context: &StageContext<'_>,
     ) -> (StageStep, StorageManagerLoopReport) {
+        let started = std::time::Instant::now();
+        let engine = &self.runtime.inner.engine;
+        // SLABS ARE EMPTIED HERE, ONE AT A TIME. A slab being emptied takes one bounded step of its
+        // move per call, and nothing else runs until the move completes; with none in progress the
+        // call collects and purges, then picks the next slab. The move is off for a node that does
+        // not lead the shard, and whenever relocation or collection is switched off.
+        let relocation_on = context.options.enable_block_gc
+            && context.options.enable_block_compaction
+            && !self.runtime.shard_leadership(shard).is_known_not_leading();
+        // Planted: the stage moves nothing, so no slab is picked or emptied
+        // (`slab_collection_empties_one_slab_at_a_time_and_then_collects_it` must fail).
+        #[cfg(test)]
+        let relocation_on = relocation_on && std::env::var_os("TS_PLANT_RECLAIM_MOVES_NOTHING").is_none();
+        let mut emptied = false;
+        if let Some(victim) = cursor.victim {
+            if !relocation_on {
+                cursor.victim = None;
+                cursor.relocate = crate::engine::RelocateCursor::default();
+            } else {
+                let move_started = std::time::Instant::now();
+                let step = engine.relocate_slab_step(
+                    shard,
+                    victim,
+                    &mut cursor.relocate,
+                    RECLAIM_STEP_MAX_SLOTS,
+                    RECLAIM_STEP_MAX_BYTES,
+                );
+                super::task_execution::record_gc_phase(&self.runtime.inner, "relocate", move_started);
+                match step {
+                    Ok(step) if !step.complete => {
+                        budget.spend(step.examined_slots as u64);
+                        return (
+                            StageStep {
+                                progress: StageProgress::More,
+                                work_done: step.examined_slots as u64,
+                                status: Status::ok(),
+                            },
+                            reclaim_step_report(shard, Status::ok(), started),
+                        );
+                    }
+                    Ok(_) => {
+                        // Published: no index entry names the slab any more. It is collected below,
+                        // in this same call, whatever the collection gate says.
+                        cursor.victim = None;
+                        cursor.relocate = crate::engine::RelocateCursor::default();
+                        emptied = true;
+                    }
+                    Err(status) => {
+                        // The failed step published what it moved; the next pick starts afresh.
+                        cursor.victim = None;
+                        cursor.relocate = crate::engine::RelocateCursor::default();
+                        return (
+                            StageStep { progress: StageProgress::Done, work_done: 0, status: status.clone() },
+                            reclaim_step_report(shard, status, started),
+                        );
+                    }
+                }
+            }
+        }
         let mut options = options_for_slot(context.options, HeavySlot::PageGc);
         // The work budget can only shrink the window, and never to nothing: a step that examines
         // no candidate could not make progress.
@@ -4384,32 +4452,28 @@ impl BlockGcStage<'_> {
             // no trace in the per-stage timing table. The row says how often the gate was asked and
             // what asking cost; its absence next to a `reclaim_page` row says nothing was collected.
             let gate_started = std::time::Instant::now();
-            let engine = &self.runtime.inner.engine;
             engine.refresh_block_slab_live_bytes();
             let gate = engine
                 .block_store()
                 .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
-            scan_page_slabs = gate.due;
+            // A slab this call just emptied is collected now, as the move's last act.
+            scan_page_slabs = gate.due || emptied;
             super::task_execution::record_gc_phase(&self.runtime.inner, "gate", gate_started);
         }
         // The picker gate applies only to new slab collection. Eligible log
         // retirement and delayed destruction keep their own retention checks.
         let (report, cleanup_progress) = self.runtime
             .run_storage_manager_round(shard, options, false, scan_page_slabs);
-        let (progress, work_done, status) = match report.gc_report.as_ref() {
+        let (mut progress, work_done, status) = match report.gc_report.as_ref() {
             None => {
-                *cursor = BlockGcCursor::default();
+                cursor.after_slab_id = None;
                 (cleanup_progress, 0, report.status.clone())
             }
             Some(gc) => {
                 let examined = gc.block_gc_scan_examined_slabs as u64;
                 budget.spend(examined);
                 let more = !gc.block_gc_scan_complete && gc.block_gc_scan_last_block_slab_id.is_some();
-                *cursor = if more {
-                    BlockGcCursor { after_slab_id: gc.block_gc_scan_last_block_slab_id }
-                } else {
-                    BlockGcCursor::default()
-                };
+                cursor.after_slab_id = if more { gc.block_gc_scan_last_block_slab_id } else { None };
                 (
                     if more { StageProgress::More } else { StageProgress::Done },
                     examined,
@@ -4417,7 +4481,52 @@ impl BlockGcStage<'_> {
                 )
             }
         };
+        // THE NEXT SLAB TO EMPTY is picked only after collection and the purge, and only once the
+        // collection scan is not mid-window: the shard's sealed slab with the lowest kept live
+        // fraction, when the shard's sealed slabs together are below the utility threshold. Read
+        // from the catalog and the kept tally alone. Its first step runs on the next call.
+        if relocation_on && cursor.victim.is_none() && cursor.after_slab_id.is_none() {
+            let pick_started = std::time::Instant::now();
+            let pick = engine.block_store().pick_reclaim_victim(
+                shard,
+                context.options.compaction_space_utility_threshold_basis_points,
+            );
+            super::task_execution::record_gc_phase(&self.runtime.inner, "pick", pick_started);
+            if let Some(victim) = pick.victim {
+                cursor.victim = Some(victim);
+                cursor.relocate = crate::engine::RelocateCursor::default();
+                progress = StageProgress::More;
+            }
+        }
         (StageStep { progress, work_done, status }, report)
+    }
+}
+
+/// At most this many routing buckets examined per call while a slab is being emptied.
+pub(crate) const RECLAIM_STEP_MAX_SLOTS: usize = 500;
+/// And at most this many bytes moved per call, checked after each bucket.
+pub(crate) const RECLAIM_STEP_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The loop report of a call that only stepped a slab's move.
+fn reclaim_step_report(shard_id: ShardId, status: Status, started: std::time::Instant) -> StorageManagerLoopReport {
+    StorageManagerLoopReport {
+        shard_id,
+        pressure: StorageManagerPressureSnapshot::default(),
+        executed_stages: vec!["reclaim_page".to_string()],
+        skipped_stages: Vec::new(),
+        pressure_decisions: Vec::new(),
+        lifecycle_plan: StorageLifecyclePlan::default(),
+        lifecycle_report: None,
+        expired_records_removed: 0,
+        metrics_reap: None,
+        compaction_report: None,
+        gc_report: None,
+        eviction: None,
+        status,
+        stage_spans: Vec::new(),
+        duration_us: started.elapsed().as_micros() as u64,
+        wal_reclaim_round: StorageManagerWalReclaimRound::default(),
+        page_log_reclaim: None,
     }
 }
 
