@@ -30,6 +30,8 @@ pub(crate) const COMPACTION_STEP_TIME: Duration = Duration::from_millis(10);
 #[derive(Default)]
 pub(crate) struct CompactionCursor {
     drain_block_slab_ids: Option<BTreeSet<u64>>,
+    /// The last routing bucket the per-object merge scan examined; `None` starts from the first.
+    pub(crate) merge_after_bucket: Option<u32>,
 }
 
 impl CompactionCursor {
@@ -181,8 +183,14 @@ impl BoundedStage for CompactionStage<'_> {
 }
 
 impl DataNodeRuntime {
-    /// The compaction slot of a tick: one bounded step, and the slot stays due while the pass has
-    /// work left, so the next tick resumes it instead of waiting a period.
+    /// THE COMPACTION SLOT OF A TICK: ONE STEP OF THE PER-OBJECT MERGE SCAN. Slabs are emptied by
+    /// slab collection (`BlockGcStage::run`); this stage looks at objects. Gated only on
+    /// `enable_block_compaction` and on this node not knowing itself a follower: every call scans
+    /// the next [`crate::engine::MERGE_SCAN_BUCKETS_PER_STEP`] routing buckets from its cursor,
+    /// reading the index under the read guard with no block read, and asks the size-tiered hint which
+    /// blocks of each container object to merge. A call that finds none is idle and still timed.
+    ///
+    /// The merge itself follows in its own change; until then a candidate is reported, not merged.
     pub(crate) fn run_compaction_step(
         &self,
         shard_id: ShardId,
@@ -191,22 +199,24 @@ impl DataNodeRuntime {
         period: Duration,
     ) -> StorageManagerLoopReport {
         let started = std::time::Instant::now();
-        let mut budget = StageBudget::new(COMPACTION_STEP_TIME, COMPACTION_ITEMS_PER_STEP);
-        let context = StageContext { options, plan: None };
-        let step = CompactionStage::new(self).step(
-            shard_id,
-            &mut state.cursors.compaction,
-            &mut budget,
-            &context,
-        );
+        let enabled = options.enable_block_compaction
+            && !self.shard_leadership(shard_id).is_known_not_leading();
+        let candidates = if enabled {
+            self.inner
+                .engine
+                .merge_scan_step(
+                    shard_id,
+                    &mut state.cursors.compaction.merge_after_bucket,
+                    crate::engine::MERGE_SCAN_BUCKETS_PER_STEP,
+                )
+                .candidates
+                .len()
+        } else {
+            0
+        };
+        let step = StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() };
         {
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
-            if step.progress != StageProgress::Idle {
-                stats.storage_manager_compact_runs += 1;
-                if step.progress == StageProgress::Done {
-                    stats.compaction_runs += 1;
-                }
-            }
             // THE SCRAPE'S PER-STAGE TIMING IS FED FROM A ROUND'S SPANS, AND A TICK STEP RETURNS
             // NONE. Without this a tick-mode server ran compaction and exported no series for it,
             // so its busy time and longest step were invisible. One entry per step, an IDLE one
@@ -228,11 +238,14 @@ impl DataNodeRuntime {
             _ => state.finished(round_budget::HeavySlot::Compaction, now, period),
         }
         self.note_round_overrun(started.elapsed(), period);
-        let (executed_stages, skipped_stages) = if step.progress == StageProgress::Idle {
-            (Vec::new(), vec!["compact_pages_idle".to_string()])
+        let skipped = if !enabled {
+            "compact_pages_disabled"
+        } else if candidates > 0 {
+            "compact_pages_merge_pending"
         } else {
-            (vec!["compact_pages".to_string()], Vec::new())
+            "compact_pages_idle"
         };
+        let (executed_stages, skipped_stages) = (Vec::new(), vec![skipped.to_string()]);
         StorageManagerLoopReport {
             shard_id,
             pressure: StorageManagerPressureSnapshot::default(),

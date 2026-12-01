@@ -2836,9 +2836,10 @@ fn record_pressure_phases(
         // the dump frontier stands, and otherwise it collects within its entry budget. No path builds
         // a pressure snapshot or a plan. Every call is timed under the stage's name; the stage
         // records only its phase rows. It counts as having run unless it answered idle.
-        // COMPACTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. Its step asks its own
-        // gate first (switched on, this node leads, the space-utility counter), all before any
-        // snapshot, and an idle step returns at once. The step times itself under `compact_pages`,
+        // COMPACTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. Its step is the
+        // per-object merge scan, gated only on being switched on and this node not following: it
+        // reads the next routing buckets of the index, no snapshot and no block read, and a step that
+        // finds nothing to merge is idle. The step times itself under `compact_pages`,
         // an idle one included, so nothing is pushed into `timed` here. It counts as having run
         // only when it compacted.
         if slot == HeavySlot::Compaction {
@@ -3172,11 +3173,10 @@ fn record_pressure_phases(
         slot: HeavySlot,
     ) -> StorageManagerLoopReport {
         if slot == HeavySlot::Compaction {
-            // SLABS ARE EMPTIED BY THE SLAB-COLLECTION STAGE NOW (`BlockGcStage::run`), one at a
-            // time. This slot no longer moves blocks off slabs, so two stages never drain the same
-            // shard; it keeps its timing row and runs idle until its own per-object work arrives.
-            let options = StorageManagerOptions { enable_block_compaction: false, ..options.clone() };
-            return self.run_compaction_step(shard_id, &options, state, period);
+            // SLABS ARE EMPTIED BY THE SLAB-COLLECTION STAGE (`BlockGcStage::run`), one at a time.
+            // This slot moves no block off a slab: it runs the per-object merge scan, gated only on
+            // the compaction flag (`run_compaction_step`).
+            return self.run_compaction_step(shard_id, options, state, period);
         }
         let started = std::time::Instant::now();
         let mut resume = false;
