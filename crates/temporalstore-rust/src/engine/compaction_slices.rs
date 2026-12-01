@@ -33,7 +33,7 @@
 //! only the registrations a slice saw and that are still the ones the slice saw.
 
 use super::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// How far a slice got.
@@ -49,6 +49,95 @@ pub(crate) enum SliceProgress {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RelocateCursor {
     pub(crate) after_bucket: Option<u32>,
+}
+
+/// The container kinds whose objects a merge rewrites: their elements are re-batched by the same
+/// container batching relocation uses.
+const MERGE_KINDS: &[&str] = &["hash", "set", "zset", "list"];
+
+/// The size tiers of the per-object merge hint. The first tier holds blocks up to this many bytes.
+pub(crate) const MERGE_MIN_TIER_BYTES: u64 = 1024;
+/// Each later tier is this many times the one before.
+pub(crate) const MERGE_TIER_STEP: u64 = 2;
+/// Tiers above this many bytes are never merged.
+pub(crate) const MERGE_MAX_TIER_BYTES: u64 = 200 * 1024;
+/// A tier merges once it holds MORE than this many blocks.
+pub(crate) const MERGE_MAX_BLOCKS_PER_TIER: usize = 2;
+/// Routing buckets one merge-scan call examines.
+pub(crate) const MERGE_SCAN_BUCKETS_PER_STEP: usize = 200;
+
+/// One object the merge hint picked, and the blocks of it to merge.
+#[derive(Clone, Debug)]
+pub(crate) struct MergeCandidate {
+    pub(crate) object_key: Arc<str>,
+    pub(crate) blocks: Vec<crate::block_store::ElementEntry>,
+    /// The picked tier is the oldest one: a merge of it may drop what was deleted.
+    pub(crate) remove_tombstone: bool,
+}
+
+/// What one `merge_scan_step` found.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MergeScan {
+    pub(crate) examined_buckets: usize,
+    pub(crate) candidates: Vec<MergeCandidate>,
+    /// The scan reached the last bucket and the cursor starts over.
+    pub(crate) wrapped: bool,
+}
+
+/// WHICH OF ONE OBJECT'S BLOCKS TO MERGE, size-tiered. `blocks` is the object's distinct blocks,
+/// oldest first, each `(length, held only by the log)`. Walking newest to oldest, blocks fall into
+/// tiers: the first holds blocks up to [`MERGE_MIN_TIER_BYTES`], and a new tier, [`MERGE_TIER_STEP`]
+/// times larger, opens when a block AND the next older one both exceed the current tier. A tier
+/// larger than [`MERGE_MAX_TIER_BYTES`] ends the search; any tier before it holding more than
+/// [`MERGE_MAX_BLOCKS_PER_TIER`] blocks overflows, and `pick` chooses one overflowing tier. Returns
+/// the indexes (into `blocks`) of the chosen tier and whether it is the oldest tier. A block held
+/// only by the log, or no overflowing tier, gives `None`.
+pub(crate) fn size_tiered_merge_hint(blocks: &[(u64, bool)], pick: usize) -> Option<(Vec<usize>, bool)> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut tiers: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut tier_bytes: Vec<u64> = vec![MERGE_MIN_TIER_BYTES];
+    for index in (0..blocks.len()).rev() {
+        let (length, in_log) = blocks[index];
+        if in_log {
+            return None;
+        }
+        let current = *tier_bytes.last().expect("one tier at least");
+        if length > current && (index == 0 || blocks[index - 1].0 > current) {
+            tiers.push(Vec::new());
+            tier_bytes.push(current.saturating_mul(MERGE_TIER_STEP));
+        }
+        tiers.last_mut().expect("one tier at least").push(index);
+    }
+    let mut overflowing = Vec::new();
+    for (tier, bytes) in tier_bytes.iter().enumerate() {
+        if *bytes > MERGE_MAX_TIER_BYTES {
+            break;
+        }
+        if tiers[tier].len() > MERGE_MAX_BLOCKS_PER_TIER {
+            overflowing.push(tier);
+        }
+    }
+    if overflowing.is_empty() {
+        return None;
+    }
+    let tier = overflowing[pick % overflowing.len()];
+    let mut picked = tiers[tier].clone();
+    picked.sort_unstable();
+    Some((picked, tier == tiers.len() - 1))
+}
+
+/// A varying choice among overflowing tiers, so one tier is not always taken first.
+fn next_merge_pick() -> usize {
+    thread_local! {
+        static PICK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    PICK.with(|pick| {
+        let next = pick.get().wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        pick.set(next);
+        next >> 33
+    })
 }
 
 /// What one `relocate_slab_step` did.
@@ -841,6 +930,80 @@ impl TemporalEngine {
 
     fn pass_moved_bytes(&self, shard_id: ShardId) -> u64 {
         self.pass_progress(shard_id).1
+    }
+
+    /// ONE STEP OF THE PER-OBJECT MERGE SCAN: the next `max_buckets` routing buckets after `cursor`,
+    /// read under the shard READ guard with no block read. For every container object in them, its
+    /// distinct blocks, oldest first, go through [`size_tiered_merge_hint`]; an object the hint picks
+    /// is returned with the blocks to merge. The cursor wraps to the start once the buckets run out,
+    /// as a slot iterator is renewed when its scan ends.
+    ///
+    /// Strings and series are never candidates: a string is one block, and series blocks are packed
+    /// by their own chunker. An object with a block still held only by the write log is skipped.
+    pub(crate) fn merge_scan_step(
+        &self,
+        shard_id: ShardId,
+        cursor: &mut Option<u32>,
+        max_buckets: usize,
+    ) -> MergeScan {
+        let mut scan = MergeScan::default();
+        self.shards.with_state(shard_id, |shard| {
+            let Some(shard) = shard else {
+                return;
+            };
+            while scan.examined_buckets < max_buckets.max(1) {
+                let Some((routing_bucket, bucket)) =
+                    shard.bucket_index.bucket_map.range_after(*cursor).next()
+                else {
+                    *cursor = None;
+                    scan.wrapped = true;
+                    break;
+                };
+                *cursor = Some(*routing_bucket);
+                scan.examined_buckets += 1;
+                // object -> (block (slab, offset) -> (length, held only by the log)), oldest first.
+                let mut objects: BTreeMap<Arc<str>, BTreeMap<(u64, u64), (u64, bool)>> = BTreeMap::new();
+                let mut addresses: BTreeMap<Arc<str>, BTreeMap<(u64, u64), crate::block_store::ElementEntry>> =
+                    BTreeMap::new();
+                storage_bucket_internals::visit_owned_bucket_live_block_entries(
+                    shard,
+                    routing_bucket,
+                    bucket,
+                    |entry| {
+                        if !MERGE_KINDS.contains(&entry.kind.as_str()) || entry.deleted {
+                            return;
+                        }
+                        let slab = entry.address.block_slab_id();
+                        let at = (slab, entry.address.offset());
+                        let in_log = entry.log_backed || crate::wal_record::is_wal_resident(slab);
+                        objects
+                            .entry(entry.object_key.clone())
+                            .or_default()
+                            .insert(at, (entry.address.length(), in_log));
+                        addresses
+                            .entry(entry.object_key)
+                            .or_default()
+                            .entry(at)
+                            .or_insert(entry.address);
+                    },
+                );
+                for (object_key, blocks) in objects {
+                    let ordered: Vec<(u64, bool)> = blocks.values().copied().collect();
+                    let Some((picked, remove_tombstone)) = size_tiered_merge_hint(&ordered, next_merge_pick()) else {
+                        continue;
+                    };
+                    let block_addresses = addresses.remove(&object_key).unwrap_or_default();
+                    let chosen = block_addresses
+                        .into_values()
+                        .enumerate()
+                        .filter(|(index, _)| picked.contains(index))
+                        .map(|(_, address)| address)
+                        .collect();
+                    scan.candidates.push(MergeCandidate { object_key, blocks: chosen, remove_tombstone });
+                }
+            }
+        });
+        scan
     }
 
     /// Whether a sliced pass owns this shard's compaction, so a whole round must not start.

@@ -180,6 +180,10 @@ pub(crate) use bucket_dump_manifest_methods::fail_dump_manifest_listing_for_test
 pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[allow(unused_imports)]
 pub(crate) use recovery_sweep_compact::{RelocateCursor, RelocateStep};
+#[allow(unused_imports)]
+pub(crate) use recovery_sweep_compact::{
+    size_tiered_merge_hint, MergeCandidate, MergeScan, MERGE_SCAN_BUCKETS_PER_STEP,
+};
 #[cfg(test)]
 pub(crate) use recovery_sweep_compact::{set_slice_boundary_for_test, set_slice_copied_for_test};
 pub use recovery_sweep_compact::slab_live_publish_fallbacks;

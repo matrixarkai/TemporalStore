@@ -405,14 +405,16 @@ fn compaction_waits_until_less_than_half_the_sealed_bytes_are_live() {
 
 /// A tick-mode compaction step is exported under the same stage name a whole round uses, so the
 /// scrape shows its busy time and longest step. A step that left the timing table alone ran
-/// compaction and exported nothing for it.
+/// compaction and exported nothing for it. The step is the per-object merge scan: on a store whose
+/// sealed slab is mostly dead it still moves no block off a slab -- slab collection empties slabs --
+/// and counts no compaction run.
 #[test]
 fn a_tick_compaction_step_is_timed_under_the_compaction_stage_name() {
     use super::round_budget::ShardRoundState;
 
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path());
-    runtime.engine().block_store().roll_slab().unwrap();
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
     for i in 0..16 {
         assert!(
             runtime
@@ -440,12 +442,20 @@ fn a_tick_compaction_step_is_timed_under_the_compaction_stage_name() {
     );
     let period = std::time::Duration::from_secs(30);
     let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let slabs_before = runtime.engine().block_store().slab_ids().unwrap();
     let report = runtime.run_compaction_step(1, &options, &mut state, period);
     assert!(report.status.ok, "{:?}", report.status);
     assert!(
-        report.executed_stages.iter().any(|stage| stage == "compact_pages"),
-        "the step did not run compaction: {report:?}"
+        report.skipped_stages.iter().any(|stage| stage == "compact_pages_idle" || stage == "compact_pages_merge_pending"),
+        "the merge scan did not run: {report:?}"
     );
+    assert!(report.executed_stages.is_empty(), "the merge scan reported work it does not do yet: {report:?}");
+    assert_eq!(
+        runtime.engine().block_store().slab_ids().unwrap(),
+        slabs_before,
+        "the compaction step changed the slabs: emptying slabs is slab collection's"
+    );
+    assert_eq!(runtime.stats().compaction_runs, 0, "the merge scan counted a compaction run");
     let timing = runtime
         .stats()
         .storage_manager_stage_timing
@@ -454,6 +464,40 @@ fn a_tick_compaction_step_is_timed_under_the_compaction_stage_name() {
         .expect("a tick compaction step must be timed under the stage name the scrape exports");
     assert_eq!(timing.rounds_executed, 1);
     assert!(timing.total_us > 0 && timing.max_us == timing.total_us, "{timing:?}");
+}
+
+/// THE MERGE SCAN WALKS ITS BUCKETS FROM A CURSOR AND WRAPS. Each step examines at most its bucket
+/// budget, the cursor advances between steps, and once the buckets run out the cursor starts over.
+/// A store of strings only has no merge candidate. Disabled, the step scans nothing.
+#[test]
+fn the_merge_scan_walks_its_buckets_from_a_cursor_and_wraps() {
+    use super::round_budget::ShardRoundState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path());
+    let engine = runtime.engine();
+    let mut cursor = None;
+    let mut steps = 0;
+    loop {
+        let scan = engine.merge_scan_step(1, &mut cursor, 1);
+        assert!(scan.examined_buckets <= 1, "{scan:?}");
+        assert!(scan.candidates.is_empty(), "a string has no merge candidate: {scan:?}");
+        steps += 1;
+        if scan.wrapped {
+            assert_eq!(cursor, None, "a wrapped scan left its cursor behind");
+            break;
+        }
+        assert!(cursor.is_some(), "a step that did not wrap left no cursor");
+        assert!(steps < 1_000_000, "the scan never wrapped");
+    }
+    assert!(steps > 1, "CONTROL: one bucket per step and a single step covered the shard");
+
+    let disabled = StorageManagerOptions { enable_block_compaction: false, ..options() };
+    let period = std::time::Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let report = runtime.run_compaction_step(1, &disabled, &mut state, period);
+    assert!(report.skipped_stages.iter().any(|stage| stage == "compact_pages_disabled"), "{report:?}");
+    assert_eq!(state.cursors.compaction.merge_after_bucket, None, "a disabled step moved the cursor");
 }
 
 /// AN IDLE COMPACTION STEP IS TIMED TOO, AND COUNTS NO RUN. A step that only asks the gate and finds

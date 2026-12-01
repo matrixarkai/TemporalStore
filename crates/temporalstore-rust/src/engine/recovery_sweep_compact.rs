@@ -73,6 +73,10 @@ pub(crate) use compaction_slices::PassSlot;
 pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS};
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{RelocateCursor, RelocateStep};
+#[allow(unused_imports)]
+pub(crate) use compaction_slices::{
+    size_tiered_merge_hint, MergeCandidate, MergeScan, MERGE_SCAN_BUCKETS_PER_STEP,
+};
 #[cfg(test)]
 pub(crate) use compaction_slices::{set_slice_boundary_for_test, set_slice_copied_for_test};
 

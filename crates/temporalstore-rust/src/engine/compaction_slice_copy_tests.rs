@@ -802,6 +802,33 @@ fn the_slab_mover_steps_one_slab_off_bounded_by_buckets_and_bytes() {
     }
 }
 
+/// THE SIZE-TIERED MERGE HINT, case by case. Blocks are given oldest first as (length, held only by
+/// the log). Tiers are 1 KiB, 2 KiB, 4 KiB, ...; a tier merges once it holds more than two blocks; a
+/// block in the log stops the hint.
+#[test]
+fn the_size_tiered_merge_hint_picks_an_overflowing_tier() {
+    let small = (100_u64, false);
+    // Two small blocks: no tier overflows.
+    assert_eq!(size_tiered_merge_hint(&[small, small], 0), None);
+    // Three small blocks: the one tier overflows, and it is the oldest tier.
+    assert_eq!(size_tiered_merge_hint(&[small, small, small], 0), Some((vec![0, 1, 2], true)));
+    // A block still in the log stops the hint.
+    assert_eq!(size_tiered_merge_hint(&[small, (100, true), small], 0), None);
+    // Three large blocks of one size: each opens a tier of its own, so none overflows.
+    let huge = (300 * 1024_u64, false);
+    assert_eq!(size_tiered_merge_hint(&[huge, huge, huge], 0), None);
+    // Three large old blocks, four small new ones. Walking newest first, the four small blocks fill
+    // the 1 KiB tier; each large block then opens a larger tier of its own (2, 4 and 8 KiB). Only the
+    // first tier overflows, and it is not the oldest.
+    let large = (5000_u64, false);
+    assert_eq!(
+        size_tiered_merge_hint(&[large, large, large, small, small, small, small], 7),
+        Some((vec![3, 4, 5, 6], false))
+    );
+    // Nothing to hint on.
+    assert_eq!(size_tiered_merge_hint(&[], 0), None);
+}
+
 #[test]
 fn a_pass_the_tally_can_gate_does_not_roll_under_the_guard() {
     let dir = tempfile::tempdir().unwrap();
