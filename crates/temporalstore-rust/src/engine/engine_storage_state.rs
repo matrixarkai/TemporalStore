@@ -13571,3 +13571,66 @@ mod the_dirty_index_adopts_the_block_indexs_handle_after_the_fact {
         );
     }
 }
+
+/// What the index-log collection learns about the block one index item names, asked per BLOCK
+/// and never per bucket: a dirty bucket's clean blocks may hold their only record above the base,
+/// so a bucket-wide answer would drop records a reload needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockDirtiness {
+    /// The bucket's blocks are not in memory (released, or no node for it), so nothing about the
+    /// item can be decided here. A caller keeps the item.
+    NotResident,
+    /// The bucket is resident and holds no block under this key: the item was superseded.
+    Gone,
+    /// Written since its bucket's last dump: its current state is in the write-ahead log, which a
+    /// reload replays from at or below its bucket's claim.
+    Dirty,
+    /// Dumped and unchanged since.
+    Clean,
+}
+
+impl ShardState {
+    /// The dirtiness of the block `block_ref_key` names in `routing_bucket`. `block_ref_key` is
+    /// the decimal text an index item carries; text that is not a number cannot name a block in
+    /// this index and reads `NotResident`, so it is kept rather than dropped.
+    pub(crate) fn block_dirtiness(&self, routing_bucket: u32, block_ref_key: &str) -> BlockDirtiness {
+        if self.bucket_index.released_buckets.contains(&routing_bucket) {
+            return BlockDirtiness::NotResident;
+        }
+        let Ok(key) = block_ref_key.parse::<u64>() else {
+            return BlockDirtiness::NotResident;
+        };
+        let Some(bucket) = self.bucket_index.bucket_map.get(&routing_bucket) else {
+            return BlockDirtiness::NotResident;
+        };
+        match bucket.block_index.get(&key) {
+            None => BlockDirtiness::Gone,
+            Some(block) if block.dirty() => BlockDirtiness::Dirty,
+            Some(_) => BlockDirtiness::Clean,
+        }
+    }
+
+    /// Whether a key's own state (its deadline, its object meta) has been written since its
+    /// bucket's last dump: the per-key answer for a key-state item.
+    pub(crate) fn key_state_is_dirty(&self, object_key: &str) -> bool {
+        self.dirty_objects.contains(object_key)
+    }
+
+    /// Every block of a resident bucket with its dirtiness, for tests.
+    #[cfg(test)]
+    pub(crate) fn block_dirtiness_in(&self, routing_bucket: u32) -> Vec<(u64, BlockDirtiness)> {
+        self.bucket_index
+            .bucket_map
+            .get(&routing_bucket)
+            .map(|bucket| {
+                bucket
+                    .block_index
+                    .iter()
+                    .map(|(key, block)| {
+                        (*key, if block.dirty() { BlockDirtiness::Dirty } else { BlockDirtiness::Clean })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}

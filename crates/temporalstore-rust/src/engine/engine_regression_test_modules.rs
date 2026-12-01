@@ -581,6 +581,8 @@ mod a_worked_example_of_window_reduce;
 mod a_reopen_after_capped_dumps_and_wal_reclaim_finds_every_acknowledged_key;
 #[path = "tests/the_wal_trims_past_a_value_once_fill.rs"]
 mod the_wal_trims_past_a_value_once_fill;
+#[path = "tests/every_write_path_marks_the_blocks_it_wrote_dirty.rs"]
+mod every_write_path_marks_the_blocks_it_wrote_dirty;
 #[path = "tests/a_move_after_capture_keeps_the_buckets_log_claim.rs"]
 mod a_move_after_capture_keeps_the_buckets_log_claim;
 #[path = "tests/the_index_collection_floor_comes_from_the_claims.rs"]
