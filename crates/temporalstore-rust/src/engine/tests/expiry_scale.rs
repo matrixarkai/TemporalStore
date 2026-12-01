@@ -2409,7 +2409,9 @@ fn a_with_options_deadline_survives_recovery() {
     fn outcome_was_installed(engine: &TemporalEngine, shard_id: ShardId, key: &str) -> bool {
         engine.shards.with_state(shard_id, |shard| {
             let shard = shard.expect("shard is loaded");
-            shard.control_state_blocks().contains_key(key)
+            // The write stages an outcome and writes no series block, so replay installs the
+            // series itself.
+            shard.control_state().contains_key(key) || shard.control_state_blocks().contains_key(key)
         })
     }
 
