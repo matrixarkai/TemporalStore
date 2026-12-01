@@ -489,11 +489,6 @@ impl CompactionRewriteStats {
         self
     }
 
-    /// Whether this round is a per-object merge.
-    pub(super) fn is_merge(&self) -> bool {
-        self.merge_blocks.is_some()
-    }
-
     /// Whether this address should move, charging the budget when it should.
     ///
     /// Three reasons not to move one: it is already on the slab this round is filling, which is
@@ -1639,7 +1634,6 @@ pub(super) fn stage_container_blocks_batched<'a>(
             && (items.len() >= CONTAINER_BATCH_ELEMENT_CAP
                 || batch_bytes + item_bytes > target_bytes)
         {
-            plant_merge_drop(rewrite_stats, &mut items);
             blocks_folded += stage_container_batch(
                 model_id,
                 spelling,
@@ -1663,7 +1657,6 @@ pub(super) fn stage_container_blocks_batched<'a>(
     }
 
     if !items.is_empty() {
-        plant_merge_drop(rewrite_stats, &mut items);
         blocks_folded += stage_container_batch(
             model_id,
             spelling,
@@ -1745,10 +1738,17 @@ fn stage_container_batch<'a>(
     cold_in_batch: &mut bool,
     round: &mut RoundAppends<'a>,
 ) -> usize {
-    let borrowed: Vec<(&[u8], &[u8])> = items
+    #[allow(unused_mut)]
+    let mut borrowed: Vec<(&[u8], &[u8])> = items
         .iter()
         .map(|(key, value)| (key.as_slice(), value.as_slice()))
         .collect();
+    #[cfg(test)]
+    if borrowed.len() > 1 && MERGE_DROPS_AN_ELEMENT_FOR_PLANT.with(|plant| plant.get()) {
+        // The block is written without its last element, while every key -- that one included --
+        // is still pointed at it below.
+        borrowed.pop();
+    }
     // A load pass writes nothing, so it does not encode.
     let bytes = if round_is_loading() {
         Vec::new()
@@ -1781,20 +1781,14 @@ fn stage_container_batch<'a>(
 
 #[cfg(test)]
 thread_local! {
-    /// PLANT: a merge folds a batch without its last element while still pointing that element at
-    /// the batch, so the element is lost. The merge test must go red with it on.
+    /// PLANT: a batch is encoded without its last element while that element's key is still
+    /// pointed at it, so the element is lost. The merge test turns it on around one merge only,
+    /// and must go red with it on. (Dropping the key too would not lose anything: keys and
+    /// destinations are zipped, so the element would keep its old, still readable address.)
     pub(crate) static MERGE_DROPS_AN_ELEMENT_FOR_PLANT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-/// The plant behind [`MERGE_DROPS_AN_ELEMENT_FOR_PLANT`]; does nothing outside a test build.
-fn plant_merge_drop(stats: &CompactionRewriteStats, items: &mut Vec<(Vec<u8>, Vec<u8>)>) {
-    #[cfg(test)]
-    if stats.is_merge() && items.len() > 1 && MERGE_DROPS_AN_ELEMENT_FOR_PLANT.with(|plant| plant.get()) {
-        items.pop();
-    }
-    let _ = (stats, items);
-}
 
 /// Batches written and blocks folded into them, so a guard can assert a round actually batched.
 ///
