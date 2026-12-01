@@ -115,6 +115,8 @@ pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLA
 #[cfg(test)]
 pub(crate) use storage_manager_cycle::CYCLE_MOVES_STRINGS_FOR_PLANT;
 #[cfg(test)]
+pub(crate) use persistence::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
 };
