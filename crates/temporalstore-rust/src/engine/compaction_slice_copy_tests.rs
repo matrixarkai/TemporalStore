@@ -747,6 +747,63 @@ fn a_pass_survives_the_writer_rolling_between_its_slices() {
     assert_tally_agrees(&engine, "after the pass");
 }
 
+/// MEASUREMENT, not a check: how many distinct blocks one container object holds after its elements
+/// are written over several rounds, per kind. A per-object merge only has work if an object ends up
+/// holding several blocks. Prints `PROBE blocks_per_object kind=.. objects=.. min=.. median=.. max=..`.
+#[test]
+#[ignore]
+fn probe_blocks_per_container_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    const OBJECTS: usize = 40;
+    const ELEMENTS: usize = 200;
+    const ROUNDS: usize = 4;
+    for round in 0..ROUNDS {
+        let mut commands = Vec::new();
+        for object in 0..OBJECTS {
+            for element in (round..ELEMENTS).step_by(ROUNDS) {
+                let member = format!("m{element:05}").into_bytes();
+                commands.push(Command::HashSet {
+                    key: format!("h-{object}"),
+                    field: format!("f{element:05}"),
+                    value: vec![round as u8; 64],
+                });
+                commands.push(Command::SetAdd { key: format!("s-{object}"), member: member.clone() });
+                commands.push(Command::ZSetAdd { key: format!("z-{object}"), member: member.clone(), score: element as f64 });
+                commands.push(Command::ListPush { key: format!("l-{object}"), member, left: false });
+            }
+        }
+        assert!(engine.batch_execute(BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+        let _ = engine.dump_index_catalog(1);
+    }
+    let per_object = engine.shards.with_state(1, |owner_state| {
+        let mut blocks: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
+        for entry in collect_live_block_entries(owner_state.unwrap()) {
+            blocks
+                .entry(entry.object_key.to_string())
+                .or_default()
+                .insert((entry.address.block_slab_id(), entry.address.offset()));
+        }
+        blocks
+    });
+    for prefix in ["h-", "s-", "z-", "l-"] {
+        let mut counts: Vec<usize> = per_object
+            .iter()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(_, blocks)| blocks.len())
+            .collect();
+        counts.sort();
+        let at = |q: usize| counts.get(q).copied().unwrap_or(0);
+        println!(
+            "PROBE blocks_per_object kind={prefix} objects={} min={} median={} max={} elements_per_object={ELEMENTS} rounds={ROUNDS}",
+            counts.len(),
+            at(0),
+            at(counts.len() / 2),
+            counts.last().copied().unwrap_or(0),
+        );
+    }
+}
+
 /// THE SLAB MOVER STEPS ONE SLAB OFF, BOUNDED BY BUCKETS AND BYTES. Each step examines at most its
 /// bucket cap and stops on the bucket where its moved bytes reach the byte cap; steps resume until
 /// the pass publishes, and then no live block is left on the slab and every key reads its value. With
