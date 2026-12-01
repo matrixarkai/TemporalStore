@@ -324,35 +324,39 @@ fn resolve(pairs: &[(&str, &str)]) -> LogResult<String> {
 }
 
 #[test]
-fn with_an_endpoint_configured_a_shard_resolves_to_matrixobject() {
+fn shared_store_mode_is_the_default_and_resolves_to_matrixobject() {
     assert_eq!(resolve(&[("TS_MATRIXOBJECT_ENDPOINT", "10.0.0.1:9000")]).unwrap(), "matrixobject://10.0.0.1:9000");
     assert_eq!(
         resolve(&[("TS_SHARED_STORE_URI", "matrixobject://gw:80/b"), ("TS_MATRIXOBJECT_ENDPOINT", "x:1")]).unwrap(),
         "matrixobject://gw:80/b"
     );
+    assert_eq!(
+        resolve(&[("TS_LOG_ROOT", "matrixobject://gw:80/runs"), ("TS_MATRIXOBJECT_ENDPOINT", "x:1")]).unwrap(),
+        "matrixobject://gw:80/runs"
+    );
 }
 
 #[test]
-fn an_explicit_root_wins_so_a_timed_run_can_pin_local_files() {
-    assert_eq!(
-        resolve(&[("TS_LOG_ROOT", "file:///runs/a"), ("TS_MATRIXOBJECT_ENDPOINT", "x:1")]).unwrap(),
-        "file:///runs/a"
-    );
+fn shared_store_mode_refuses_a_local_root_and_has_no_local_fallback() {
+    let error = resolve(&[("TS_LOG_ROOT", "file:///runs/a"), ("TS_MATRIXOBJECT_ENDPOINT", "x:1")]).unwrap_err().to_string();
+    assert!(error.contains("MatrixObject only"), "{error}");
+    let error = resolve(&[]).unwrap_err().to_string();
+    assert!(error.contains("TS_STORAGE_BACKEND=raft"), "{error}");
     assert!(resolve(&[("TS_LOG_ROOT", "ftp://nope")]).is_err());
 }
 
 #[test]
-fn raft_forces_local_file_logs_under_the_data_dir() {
+fn raft_mode_keeps_its_logs_in_local_files_only() {
     assert_eq!(
         resolve(&[("TS_STORAGE_BACKEND", "raft"), ("TS_MATRIXOBJECT_ENDPOINT", "x:1")]).unwrap(),
         "file:///data/local-streams"
     );
-}
-
-#[test]
-fn with_nothing_configured_the_error_names_the_opt_out() {
-    let error = resolve(&[]).unwrap_err().to_string();
-    assert!(error.contains("TS_LOG_ROOT=file://"), "{error}");
+    assert_eq!(
+        resolve(&[("TS_STORAGE_BACKEND", "raft"), ("TS_LOG_ROOT", "file:///runs/a")]).unwrap(),
+        "file:///runs/a"
+    );
+    let error = resolve(&[("TS_STORAGE_BACKEND", "raft"), ("TS_LOG_ROOT", "matrixobject://gw:80")]).unwrap_err().to_string();
+    assert!(error.contains("local files only"), "{error}");
 }
 
 #[test]

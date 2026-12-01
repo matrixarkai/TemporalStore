@@ -4,13 +4,12 @@
 //! DURABLE LOGS: NAMED, APPEND-ONLY, ON MATRIXOBJECT OR LOCAL FILES.
 //!
 //! Every durable byte family of a shard (the WAL, the index log, one log per slab) is meant to
-//! open through here by name, on one store chosen by the root uri:
+//! open through here by name, on the one store its node's mode allows (see [`resolve_log_root`]):
 //!
-//! * `matrixobject://host:port[/bucket]` -- a MatrixObject cluster, the default (see
-//!   [`resolve_log_root`]);
-//! * `file:///path` -- local files written `O_SYNC`, fenced by `flock` plus a data compare;
-//! * `shared:///path` (also `shared-file://`, `efs://`, `nfs://`) -- the same files on a shared
-//!   mount, fenced by the data compare alone because `flock` is not reliable there.
+//! * SHARED-STORE mode (the default): `matrixobject://host:port[/bucket]`, a MatrixObject
+//!   cluster, and nothing else;
+//! * LOCAL (raft) mode: `file:///path`, local files written `O_SYNC` and fenced by `flock` plus a
+//!   data compare, and nothing else.
 //!
 //! Two things, top to bottom:
 //!
@@ -137,8 +136,7 @@ impl DurableLogs {
     /// The logs under the root a uri names (see [`LogRoot`]).
     pub fn open(root: &str) -> LogResult<Self> {
         let storage = match LogRoot::parse(root)? {
-            LogRoot::LocalFile(path) => SegmentStorage::Files(FileSegments::local(path)),
-            LogRoot::SharedFile(path) => SegmentStorage::Files(FileSegments::shared(path)),
+            LogRoot::LocalFile(path) => SegmentStorage::Files(FileSegments::new(path)),
             LogRoot::MatrixObject(uri) => {
                 let store = MatrixObjectHttpStore::new(&uri).map_err(|error| LogError::Io {
                     what: uri.clone(),
@@ -201,11 +199,10 @@ impl ShardLogNames {
     }
 }
 
-/// A parsed volume root.
+/// A parsed log root: local files or MatrixObject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogRoot {
     LocalFile(std::path::PathBuf),
-    SharedFile(std::path::PathBuf),
     MatrixObject(String),
 }
 
@@ -214,11 +211,6 @@ impl LogRoot {
         if let Some(path) = root.strip_prefix("file://") {
             return Ok(Self::LocalFile(path.into()));
         }
-        for scheme in ["shared-file://", "shared://", "efs://", "nfs://"] {
-            if let Some(path) = root.strip_prefix(scheme) {
-                return Ok(Self::SharedFile(path.into()));
-            }
-        }
         if root.starts_with("matrixobject://") {
             return Ok(Self::MatrixObject(root.to_string()));
         }
@@ -226,42 +218,76 @@ impl LogRoot {
     }
 }
 
-/// THE ONE PLACE THAT CHOOSES WHERE A NODE'S LOGS LIVE.
+/// How a node keeps its durable state. Each mode has exactly one kind of store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageMode {
+    /// Every log on MatrixObject, and nothing local. The default.
+    SharedStore,
+    /// Every log in local files, each raft replica keeping its own.
+    Local,
+}
+
+impl StorageMode {
+    /// `TS_STORAGE_BACKEND=raft` is local; anything else, or nothing, is the shared store.
+    pub fn from_backend(backend: Option<&str>) -> Self {
+        match backend.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("raft") => Self::Local,
+            _ => Self::SharedStore,
+        }
+    }
+}
+
+/// THE ONE PLACE THAT CHOOSES WHERE A NODE'S LOGS LIVE, and it never mixes the two modes.
 ///
-/// In order:
-/// 1. `TS_LOG_ROOT` names the root outright. A timed run pins `file:///...` here.
-/// 2. `TS_STORAGE_BACKEND=raft` puts them in local files under the data dir, as raft replicas
-///    each keep their own.
-/// 3. Otherwise MatrixObject: `TS_SHARED_STORE_URI`, then `TS_MATRIXOBJECT_ENDPOINT`.
-///
-/// With none of these there is no default to fall back to: the error says how to opt out.
+/// * Local (raft) mode: local files only. `TS_LOG_ROOT` may name a `file://` root; the default
+///   is `file://<data dir>/local-streams`. A MatrixObject root is refused.
+/// * Shared-store mode (the default): MatrixObject only. `TS_LOG_ROOT` may name a
+///   `matrixobject://` root; otherwise `TS_SHARED_STORE_URI`, then `TS_MATRIXOBJECT_ENDPOINT`. A
+///   `file://` root is refused, and with no endpoint there is no local fallback: the error says
+///   to configure one or to run in raft mode.
 pub fn resolve_log_root(
     get: impl Fn(&str) -> Option<String>,
     data_dir: &Path,
 ) -> LogResult<String> {
     let set = |key: &str| get(key).map(|value| value.trim().to_string()).filter(|v| !v.is_empty());
-    if let Some(root) = set("TS_LOG_ROOT") {
-        LogRoot::parse(&root)?;
-        return Ok(root);
-    }
-    if set("TS_STORAGE_BACKEND").is_some_and(|backend| backend.eq_ignore_ascii_case("raft")) {
-        return Ok(format!("file://{}", data_dir.join("local-streams").display()));
-    }
-    for key in ["TS_SHARED_STORE_URI", "TS_MATRIXOBJECT_ENDPOINT"] {
-        if let Some(value) = set(key) {
-            let uri = if value.starts_with("matrixobject://") {
-                value
-            } else {
-                format!("matrixobject://{value}")
-            };
-            return Ok(uri);
+    let mode = StorageMode::from_backend(set("TS_STORAGE_BACKEND").as_deref());
+    let explicit = set("TS_LOG_ROOT");
+    match mode {
+        StorageMode::Local => match explicit {
+            Some(root) => match LogRoot::parse(&root)? {
+                LogRoot::LocalFile(_) => Ok(root),
+                LogRoot::MatrixObject(_) => Err(LogError::UnsupportedRoot(format!(
+                    "raft mode keeps its logs in local files only; TS_LOG_ROOT={root} is not a file:// root"
+                ))),
+            },
+            None => Ok(format!("file://{}", data_dir.join("local-streams").display())),
+        },
+        StorageMode::SharedStore => {
+            if let Some(root) = explicit {
+                return match LogRoot::parse(&root)? {
+                    LogRoot::MatrixObject(_) => Ok(root),
+                    LogRoot::LocalFile(_) => Err(LogError::UnsupportedRoot(format!(
+                        "shared-store mode keeps its logs on MatrixObject only; TS_LOG_ROOT={root} is \
+                         a local root (set TS_STORAGE_BACKEND=raft for local files)"
+                    ))),
+                };
+            }
+            for key in ["TS_SHARED_STORE_URI", "TS_MATRIXOBJECT_ENDPOINT"] {
+                if let Some(value) = set(key) {
+                    return Ok(if value.starts_with("matrixobject://") {
+                        value
+                    } else {
+                        format!("matrixobject://{value}")
+                    });
+                }
+            }
+            Err(LogError::UnsupportedRoot(
+                "shared-store mode needs a MatrixObject endpoint (TS_SHARED_STORE_URI or \
+                 TS_MATRIXOBJECT_ENDPOINT); set TS_STORAGE_BACKEND=raft to keep the logs in local files"
+                    .to_string(),
+            ))
         }
     }
-    Err(LogError::UnsupportedRoot(
-        "no MatrixObject endpoint is configured (TS_SHARED_STORE_URI or TS_MATRIXOBJECT_ENDPOINT); \
-         set TS_LOG_ROOT=file:///<dir> to keep the logs in local files instead"
-            .to_string(),
-    ))
 }
 
 /// [`resolve_log_root`] over the process environment.
@@ -1229,8 +1255,6 @@ const O_SYNC: i32 = 0o4010000;
 
 pub struct FileSegments {
     root: PathBuf,
-    /// `flock` the fence file around each check; off on a shared mount.
-    lock_fence: bool,
     /// The segment being appended to stays open between appends.
     writer: Mutex<HashMap<String, File>>,
 }
@@ -1242,12 +1266,8 @@ struct FenceGuard {
 }
 
 impl FileSegments {
-    pub fn local(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), lock_fence: true, writer: Mutex::new(HashMap::new()) }
-    }
-
-    pub fn shared(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), lock_fence: false, writer: Mutex::new(HashMap::new()) }
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into(), writer: Mutex::new(HashMap::new()) }
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -1255,9 +1275,6 @@ impl FileSegments {
     }
 
     fn lock(&self, file: &File) -> LogResult<()> {
-        if !self.lock_fence {
-            return Ok(());
-        }
         #[cfg(target_os = "linux")]
         {
             rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive)
