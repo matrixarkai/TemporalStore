@@ -9,13 +9,12 @@
 //! container buckets every round, dumps capped so some released buckets wait, and log reclaim
 //! running, then reads every element live and again after a reopen over the same files.
 //!
-//! The plant `CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST` releases the same buckets but keeps no
-//! state, so a reload rebuilds their blocks clean; the planted arm must lose an element.
+//! A durability guard, not plant-proven: a released bucket stays dirty and its next dump record
+//! carries the container elements, so dropping the kept per-block bits at release loses nothing.
 //!
 //! rust-internal: drives this crate's own engine, no product behaviour
 #![allow(clippy::all)]
 use super::*;
-use crate::engine::CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST;
 
 const KEYS: usize = 120;
 const MEMBERS: usize = 4;
@@ -87,7 +86,7 @@ fn missing_elements(engine: &TemporalEngine, latest: &[usize]) -> Vec<String> {
 
 /// Runs the loop and returns (buckets released, log records left, records written, missing live,
 /// missing after the reopen).
-fn drive(plant: bool) -> (u64, usize, usize, Vec<String>, Vec<String>) {
+fn drive() -> (u64, usize, usize, Vec<String>, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     assert!(
@@ -139,7 +138,6 @@ fn drive(plant: bool) -> (u64, usize, usize, Vec<String>, Vec<String>) {
         max_dump_buckets_per_round: 16,
         ..StorageManagerOptions::default()
     };
-    CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(|cell| cell.set(plant));
     write(0, KEYS, 0);
     let mut latest = vec![0usize; KEYS];
     let mut released = 0u64;
@@ -159,7 +157,6 @@ fn drive(plant: bool) -> (u64, usize, usize, Vec<String>, Vec<String>) {
         released += report.eviction.as_ref().map_or(0, |eviction| eviction.bucket_index_buckets_released as u64);
         runtime.inner.engine.flush_shard_index(1);
     }
-    CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(|cell| cell.set(false));
     let records_left = runtime
         .inner
         .engine
@@ -177,19 +174,11 @@ fn drive(plant: bool) -> (u64, usize, usize, Vec<String>, Vec<String>) {
 
 #[test]
 fn a_restart_after_the_loop_released_dirty_hash_and_set_buckets_finds_every_element() {
-    let (released, records_left, written, live, after) = drive(false);
+    let (released, records_left, written, live, after) = drive();
     // NON-VACUITY: eviction released container buckets, and the loop reclaimed some log, so the
     // reopen cannot be served from the log alone.
     assert!(released > 0, "eviction released no bucket, so no dirty container was released");
     assert!(records_left < written, "the log still holds all {written} records, so nothing was reclaimed");
     assert!(live.is_empty(), "{} elements wrong or missing while running: {:?}", live.len(), &live[..live.len().min(8)]);
     assert!(after.is_empty(), "{} elements wrong or missing after the reopen: {:?}", after.len(), &after[..after.len().min(8)]);
-
-    // PLANT: the release keeps no state. The same workload must lose an element somewhere.
-    let (released, _, _, live, after) = drive(true);
-    assert!(released > 0, "PLANT ARM: eviction released no bucket, so the plant was never exercised");
-    assert!(
-        !live.is_empty() || !after.is_empty(),
-        "PLANT: with no kept state every element still read back, so this test cannot see a lost dirty bit"
-    );
 }

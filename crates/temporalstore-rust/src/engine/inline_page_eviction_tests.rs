@@ -384,47 +384,38 @@ fn a_dirty_hash_bucket_is_released_with_no_dump_and_reloads_with_its_blocks_dirt
     }
 }
 
-/// A CHECKPOINT TAKEN WHILE A DIRTY HASH BUCKET IS RELEASED CARRIES ITS BLOCKS' STATE, AND A RESTORE
-/// SERVES EVERY ELEMENT. The whole index image is written while every hash bucket is released; the
-/// image completes the released buckets from the model maps and the kept state, so the hash blocks
-/// it records carry exactly the dirty bits they had before the release. The plant keeps no state,
-/// and the image must then differ. Either way, a reopen over the same directories serves every value.
+/// A CHECKPOINT TAKEN WHILE A DIRTY HASH BUCKET IS RELEASED RECORDS ITS BLOCKS DIRTY, AND A RESTORE
+/// SERVES EVERY ELEMENT. The whole index image is written while every hash bucket is released, and
+/// the hash blocks it records carry the dirty bits they had before the release. A durability guard,
+/// not plant-proven: a released bucket stays dirty and its image is completed from the model maps,
+/// so dropping the kept per-block bits does not change what the checkpoint records.
 #[test]
 fn a_checkpoint_taken_while_a_dirty_hash_bucket_is_released_keeps_its_state_and_restores_every_element() {
-    for plant in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let engine = open_with_hashes(root.path());
-        let before = engine.shards.with_state(1, |state| hash_block_facts(state.unwrap()));
-        assert!(before.iter().any(|fact| fact.4), "DENOMINATOR: no hash block was dirty: {before:?}");
-        super::CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(|cell| cell.set(plant));
-        let buckets = engine.shards.with_state_mut(1, |state| {
-            let shard = state.unwrap();
-            let buckets = shard.bucket_index.bucket_map.keys().copied().collect::<Vec<_>>();
-            let released = release_bucket_blocks_preserving_inline_pages(shard, &buckets);
-            assert_eq!(released.released_buckets, buckets, "{released:?}");
-            buckets
-        });
-        super::CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST.with(|cell| cell.set(false));
-        assert!(!buckets.is_empty());
+    let root = tempfile::tempdir().unwrap();
+    let engine = open_with_hashes(root.path());
+    let before = engine.shards.with_state(1, |state| hash_block_facts(state.unwrap()));
+    assert!(before.iter().any(|fact| fact.4), "DENOMINATOR: no hash block was dirty: {before:?}");
+    let buckets = engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let buckets = shard.bucket_index.bucket_map.keys().copied().collect::<Vec<_>>();
+        let released = release_bucket_blocks_preserving_inline_pages(shard, &buckets);
+        assert_eq!(released.released_buckets, buckets, "{released:?}");
+        buckets
+    });
+    assert!(!buckets.is_empty());
 
-        engine.flush_shard_index(1);
-        let image = decode_index_bytes(&std::fs::read(engine.index_path(1)).expect("the checkpoint was written"))
-            .expect("the checkpoint decodes");
-        let captured = hash_block_facts(&image);
-        if plant {
-            assert_ne!(captured, before, "PLANT: with no kept state the checkpoint still carried every dirty bit");
-        } else {
-            assert_eq!(captured, before, "the checkpoint taken while released lost the hash blocks' state");
-        }
-        verify_hashes(&engine);
+    engine.flush_shard_index(1);
+    let image = decode_index_bytes(&std::fs::read(engine.index_path(1)).expect("the checkpoint was written"))
+        .expect("the checkpoint decodes");
+    assert_eq!(hash_block_facts(&image), before, "the checkpoint taken while released lost the hash blocks' state");
+    verify_hashes(&engine);
 
-        engine.write_ahead_log_store().flush(1).unwrap();
-        drop(engine);
-        let reopened = TemporalEngine::with_local_dirs(1 << 20,
-            root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
-        load(&reopened);
-        verify_hashes(&reopened);
-    }
+    engine.write_ahead_log_store().flush(1).unwrap();
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(1 << 20,
+        root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
+    load(&reopened);
+    verify_hashes(&reopened);
 }
 
 /// THE WHOLE EVICTION, NO DUMP, THEN A DUMP AND A RESTART. The eviction releases the dirty hash

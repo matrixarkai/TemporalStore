@@ -3691,7 +3691,7 @@ fn keeps_state_across_release(model_id: &str) -> bool {
 thread_local! {
     /// The plant for the dirty-container release guards: the release still admits a dirty
     /// container bucket but keeps none of its blocks' state, so a reload rebuilds them clean.
-    pub(crate) static CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST: std::cell::Cell<bool> =
+    pub(super) static CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 

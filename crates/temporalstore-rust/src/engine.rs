@@ -207,8 +207,6 @@ pub(crate) use recovery_sweep_compact::{ConfirmPurpose, ConfirmStep, SLAB_CONFIR
 pub(crate) use recovery_sweep_compact::set_confirm_round_budget_for_test;
 #[cfg(test)]
 pub(crate) use storage_bucket_internals::uncovered_maintenance;
-#[cfg(test)]
-pub(crate) use storage_bucket_internals::CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST;
 mod storage_bucket_internals;
 pub use storage_bucket_internals::{
     bucket_block_index_visits, bucket_index_resident_bytes_visits, bucket_scoped_model_entries,
