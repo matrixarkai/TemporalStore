@@ -2818,6 +2818,22 @@ fn record_pressure_phases(
         // the dump frontier stands, and otherwise it collects within its entry budget. No path builds
         // a pressure snapshot or a plan. Every call is timed under the stage's name; the stage
         // records only its phase rows. It counts as having run unless it answered idle.
+        // COMPACTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. Its step asks its own
+        // gate first (switched on, this node leads, the space-utility counter), all before any
+        // snapshot, and an idle step returns at once. The step times itself under `compact_pages`,
+        // an idle one included, so nothing is pushed into `timed` here. It counts as having run
+        // only when it compacted.
+        if slot == HeavySlot::Compaction {
+            if !options.enable_block_compaction {
+                return None;
+            }
+            let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
+            return report
+                .executed_stages
+                .iter()
+                .any(|stage| stage == "compact_pages")
+                .then_some(report);
+        }
         if slot == HeavySlot::IndexGc {
             if !options.enable_index_gc {
                 return None;
