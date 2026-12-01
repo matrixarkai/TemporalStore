@@ -156,6 +156,8 @@ fn explicit_manager_and_lifecycle_requests_still_return_full_diagnostics() {
 fn background_compaction_task_preserves_counters_and_error_status() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path());
+    // A pass never drains the slab the writer is filling (it is the pass's target): seal it.
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
     let drain = runtime.engine().live_block_slab_ids(1);
     assert!(!drain.is_empty());
     let status = task_execution::run_compaction_background_draining(
@@ -184,6 +186,8 @@ fn the_operator_compaction_runs_the_sliced_pass_and_reports_what_it_moved() {
     let keys = crate::engine::COMPACTION_ROUND_BUCKETS * 3;
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_keys(dir.path(), keys);
+    // A pass never drains the slab the writer is filling (it is the pass's target): seal it.
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
     crate::engine::set_slice_boundary_for_test(Some(Box::new(move |_| {
         seen.set(seen.get() + 1);
     })));
@@ -227,6 +231,8 @@ fn the_draining_stage_always_runs_the_sliced_pass() {
     let keys = crate::engine::COMPACTION_ROUND_BUCKETS * 3;
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded_keys(dir.path(), keys);
+    // A pass never drains the slab the writer is filling (it is the pass's target): seal it.
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
     let drain: BTreeSet<u64> = runtime.engine().live_block_slab_ids(1).into_iter().collect();
     count(&boundaries);
     let status = task_execution::run_compaction_background_draining(&runtime.inner, 1, drain);

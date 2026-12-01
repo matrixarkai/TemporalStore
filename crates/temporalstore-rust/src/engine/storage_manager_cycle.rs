@@ -1368,7 +1368,7 @@ impl TemporalEngine {
                 .unwrap_or(bucket_physical_bytes),
             live_bytes: bucket_logical_bytes,
             stale_bytes: reclaim_stale_bytes,
-            selected_block_slab_ids: drain_block_slab_ids.into_iter().collect(),
+            selected_block_slab_ids: drain_block_slab_ids.iter().copied().collect(),
             compacted_block_slab_id: compaction_report
                 .as_ref()
                 .map(|report| report.compacted_block_slab_id),
@@ -1379,8 +1379,10 @@ impl TemporalEngine {
             ..StorageManagerStageReport::default()
         });
 
+        // Owed only when the round had a slab to drain: a candidate that is the writer's slab is
+        // never drained (it is the pass's target), so a plan naming only that slab owes no report.
         let compaction_policy_applied =
-            request.dry_run || plan.reclaim_candidates.is_empty() || compaction_report.is_some();
+            request.dry_run || drain_block_slab_ids.is_empty() || compaction_report.is_some();
         if compaction_policy_applied {
             merged_dump_load_policy
                 .blockers

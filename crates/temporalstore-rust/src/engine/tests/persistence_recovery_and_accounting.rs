@@ -13680,15 +13680,16 @@ fn the_dump_drain_looks_at_each_dirty_object_once() {
                 .copied()
                 .collect()
         });
-        crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // THIS THREAD'S COUNT: the process-wide one is moved and reset by other tests' dumps.
+        crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+            .with(|count| count.set(0));
         engine.apply_storage_lifecycle(StorageLifecycleRequest {
             shard_id: 1,
             selected_dump_buckets: selected,
             ..Default::default()
         });
-        let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+            .with(std::cell::Cell::get);
         (dirty_before, buckets, visits)
     }
 
@@ -21602,15 +21603,16 @@ fn a_partial_dump_drains_only_the_buckets_it_cleared() {
 large a share for this test to tell a partial drain from a full one",
     );
 
-    crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-        .store(0, std::sync::atomic::Ordering::Relaxed);
+    // THIS THREAD'S COUNT: the process-wide one is moved and reset by other tests' dumps.
+    crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+        .with(|count| count.set(0));
     engine.apply_storage_lifecycle(StorageLifecycleRequest {
         shard_id: 1,
         selected_dump_buckets: vec![chosen],
         ..Default::default()
     });
-    let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let visits = crate::engine::storage_lifecycle_methods::DIRTY_DRAIN_VISITS_ON_THIS_THREAD
+        .with(std::cell::Cell::get);
 
     // HALF ONE: the drain ran at all. Zero is what a dump that cleared nothing looks like, and
     // it would satisfy the bound below for the wrong reason.
