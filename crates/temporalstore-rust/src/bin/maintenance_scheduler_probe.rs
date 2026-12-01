@@ -303,7 +303,6 @@ fn snapshot(engine: &TemporalEngine) -> serde_json::Value {
         "wal": engine.write_ahead_log_store().stats(SHARD),
         "active_slabs": engine.block_store().slab_ids().expect("active slab inventory"),
         "quarantined_slabs": engine.block_store().delayed_destroy_slab_ids().expect("quarantine inventory"),
-        "manifests": engine.list_bucket_dump_manifests(SHARD).len(),
     })
 }
 

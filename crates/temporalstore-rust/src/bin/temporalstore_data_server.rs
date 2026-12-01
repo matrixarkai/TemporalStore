@@ -57,7 +57,7 @@ use temporalstore_rust::{
     RaftFailoverReport, RaftMembershipChangeReport, RaftNodeId, RaftRpcRuntimeOptions,
     RequestController, ScanStreamRequest, SchedulerLifecycleToken, SetConfigRequest,
     SharedStoreReplicationError, SharedStoreReplicator, SharedStoreWalEntry, StorageBackend,
-    BucketDumpManifest, StorageCacheInvalidateBucketRequest, StorageLifecycleRequest,
+    StorageCacheInvalidateBucketRequest, StorageLifecycleRequest,
     StorageProductionReadinessRequest, StreamReadRequest, UnloadShardRequest,
 };
 use temporalstore_snapshot::object_store::{
@@ -895,13 +895,6 @@ fn main() {
                     .unwrap_or_default();
                 json_response(200, &engine.bucket_storage_summaries(shard_id))
             }
-            ("GET", path) if path.starts_with("/server/storage/dumps/") => {
-                let shard_id = path
-                    .trim_start_matches("/server/storage/dumps/")
-                    .parse()
-                    .unwrap_or_default();
-                json_response(200, &engine.list_bucket_dump_manifests(shard_id))
-            }
             ("GET", path) if path.starts_with("/server/storage/recovery_boundary/") => {
                 let shard_id = path
                     .trim_start_matches("/server/storage/recovery_boundary/")
@@ -972,15 +965,6 @@ fn main() {
                         200,
                         &runtime.submit_storage_manager_cycle(req, RequestController::default()),
                     ),
-                    Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
-                }
-            }
-            ("POST", "/server/storage/dumps/install") => {
-                match parse_json::<BucketDumpManifest>(&request.body) {
-                    Ok(manifest) => match engine.install_bucket_dump_manifest(&manifest) {
-                        Ok(()) => json_response(200, &Status::ok()),
-                        Err(status) => json_response(409, &status),
-                    },
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
             }
@@ -2161,27 +2145,6 @@ fn publish_shard_checkpoint(
             checkpoint_wal_index: 0,
         };
     };
-    // Send the dump lineage before the checkpoint manifest, so the checkpoint manifest is
-    // still the last object written and therefore still the commit point for a restore.
-    // Advisory on failure: the checkpoint alone is what a restore needs today, and failing
-    // the whole publish over the lineage would make this strictly worse than not having it.
-    match runtime.block_on(
-        replicator.publish_bucket_dump_manifests(
-            shard_id,
-            &engine.list_bucket_dump_manifests(shard_id),
-        ),
-    ) {
-        Ok(0) => {}
-        Ok(count) => info!(
-            shard_id,
-            manifests = count,
-            "published bucket-dump manifests to shared storage"
-        ),
-        Err(err) => warn!(
-            shard_id, %err,
-            "could not publish bucket-dump manifests; checkpoint still published without lineage"
-        ),
-    }
     let checkpoint = match runtime.block_on(replicator.publish_file_checkpoint(
         shard_id,
         engine,
