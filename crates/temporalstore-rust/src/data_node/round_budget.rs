@@ -144,6 +144,11 @@ pub(crate) struct StageCursors {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockGcCursor {
     pub(crate) after_slab_id: Option<u64>,
+    /// THE ONE SLAB THIS STAGE IS EMPTYING, kept across ticks until its move completes. One at a
+    /// time: a new victim is picked only once this one is done.
+    pub(crate) victim: Option<u64>,
+    /// Where the victim's move resumes.
+    pub(crate) relocate: crate::engine::RelocateCursor,
 }
 
 /// One heavy unit of the loop. Each is a whole stage, or the group of cheap stages that share the

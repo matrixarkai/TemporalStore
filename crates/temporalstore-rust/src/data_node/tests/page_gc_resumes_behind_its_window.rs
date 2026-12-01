@@ -116,6 +116,9 @@ fn a_bounded_collection_resumes_and_removes_what_one_unbounded_pass_removes() {
         // Only the scan window may differ between the arms.
         block_gc_max_destroy_slabs_per_round: 0,
         block_gc_max_destroy_physical_bytes_per_round: 0,
+        // This arm measures the collection window alone: the stage emptying a slab of its own
+        // would change what each step finds to collect.
+        enable_block_compaction: false,
         ..StorageManagerOptions::default()
     };
     let windowed_options = StorageManagerOptions {

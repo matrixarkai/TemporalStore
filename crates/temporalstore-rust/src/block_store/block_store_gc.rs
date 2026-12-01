@@ -119,6 +119,50 @@ impl BlockStore {
         }
     }
 
+    /// THE NEXT SLAB TO EMPTY, for one shard, and the gate that decides whether to empty any.
+    ///
+    /// Over the shard's SEALED slabs only (the writer's slab and any slab a writer still holds are
+    /// left out of both the pick and the totals): the utility is the kept live tally over each
+    /// slab's logical bytes, the gate is the shard's summed live over summed logical against
+    /// `threshold_basis_points`, and the pick is the sealed slab with the lowest utility. When the
+    /// gate is not due there is no pick. O(the shard's slabs), one catalog lock, no file opened and
+    /// no shard guard: every input is a figure kept on the write path.
+    pub fn pick_reclaim_victim(&self, shard_id: u64, threshold_basis_points: u64) -> ReclaimPick {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let tally = self.live_tally(&inner);
+        let mut live_total = 0_u64;
+        let mut logical_total = 0_u64;
+        // (utility in basis points, slab id): the lowest utility wins, the lower id on a tie.
+        let mut lowest: Option<(u128, u64)> = None;
+        for id in inner.slabs.owned_slab_ids(shard_id) {
+            if inner.protects_writer_slab(id) {
+                continue;
+            }
+            let Some(descriptor) = inner.slabs.get(&id) else { continue };
+            if descriptor.state != BlockStoreSlabState::Sealed {
+                continue;
+            }
+            let logical = descriptor.logical_bytes;
+            drop(descriptor);
+            let live = tally
+                .as_ref()
+                .and_then(|tally| tally.get(id))
+                .map_or(0, |slab| slab.live_bytes)
+                .min(logical);
+            live_total = live_total.saturating_add(live);
+            logical_total = logical_total.saturating_add(logical);
+            let utility = if logical == 0 { 0 } else { u128::from(live) * 10_000 / u128::from(logical) };
+            if lowest.is_none_or(|(best, _)| utility < best) {
+                lowest = Some((utility, id));
+            }
+        }
+        let gate = evaluate_reclaim_gate(live_total, logical_total, tally.is_some(), threshold_basis_points);
+        ReclaimPick {
+            victim: if gate.due { lowest.map(|(_, id)| id) } else { None },
+            gate,
+        }
+    }
+
     /// How much of each slab is still live, for EVERY slab -- not just the collectable ones.
     ///
     /// This is the answer to "does `utility_basis_points` stop being uniformly zero", and it has
