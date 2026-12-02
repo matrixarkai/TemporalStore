@@ -161,10 +161,22 @@ fn a_raise_beyond_what_is_retained_or_dumped_is_refused() {
 }
 
 #[test]
-fn a_stale_temp_file_is_removed_when_the_floor_is_read() {
+fn a_stale_temp_file_is_removed_at_store_open_and_not_by_a_read() {
     let dir = tempfile::tempdir().unwrap();
     let temp = dir.path().join("shard-3.wal.floor.tmp");
     std::fs::write(&temp, "1 1").unwrap();
+    // A read never touches it: a raise on another store may be between create and rename.
     assert!(read_floor(dir.path(), 3).is_none());
+    assert!(temp.exists());
+    super::floor::remove_stale_temp(dir.path(), 3);
     assert!(!temp.exists());
+}
+
+#[test]
+fn a_higher_position_with_an_equal_sequence_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    raise_floor_unchecked(dir.path(), 3, FLOOR).unwrap();
+    let same_sequence = WalFloor { log_id: FLOOR.log_id + 100, first_sequence: FLOOR.first_sequence };
+    assert!(raise_floor_unchecked(dir.path(), 3, same_sequence).is_err());
+    assert_eq!(read_floor(dir.path(), 3), FLOOR);
 }

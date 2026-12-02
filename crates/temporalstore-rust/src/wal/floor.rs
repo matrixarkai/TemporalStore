@@ -97,6 +97,10 @@ impl WalFloor {
     }
 
     /// How many bytes at the start of a piece that begins at log id `piece_base` the floor hides.
+    /// Callers pass a sealed piece's FILE length as the body: for a piece wholly below the floor
+    /// that hides the whole file, which is wanted; for a floor inside a piece the answer is
+    /// `log_id - piece_base`, body bytes only, so the header stays counted as visible. That is
+    /// negligible and deliberate: do not "fix" it.
     /// Zero for a piece wholly at or above the floor, the whole span for one wholly below it.
     /// Every figure derived from a file's length subtracts this, or a log whose prefix is hidden
     /// reads as bigger than it is.
@@ -115,8 +119,6 @@ pub(crate) fn floor_path(root: &Path, shard_id: ShardId) -> PathBuf {
 
 /// The shard's floor as last written, or [`WalFloor::NONE`] when none was or it cannot be read.
 pub(crate) fn read_floor(root: &Path, shard_id: ShardId) -> WalFloor {
-    // A temp file a crash left behind is never read and never renamed: drop it.
-    let _ = crate::served_storage::remove(&temp_path(root, shard_id));
     let Ok(bytes) = crate::served_storage::read(floor_path(root, shard_id)) else {
         return WalFloor::NONE;
     };
@@ -158,7 +160,7 @@ pub(crate) fn raise_floor(
     }
     let allowed = retention_floor_sequence.min(durable_ceiling.saturating_add(1));
     if floor.first_sequence == 0
-        || floor.first_sequence < on_disk.first_sequence
+        || (on_disk.log_id > 0 && floor.first_sequence <= on_disk.first_sequence)
         || floor.first_sequence > allowed
     {
         return Err(io::Error::new(
@@ -175,6 +177,13 @@ pub(crate) fn raise_floor(
     }
     crate::served_storage::rename(&temp, &path)?;
     Ok(true)
+}
+
+/// Drops a temp file a crash left behind. Called once, when a shard's writer is made (store open),
+/// never on a read: a second store opening the same root while a raise sits between its create
+/// and its rename must not delete the temp out from under it.
+pub(crate) fn remove_stale_temp(root: &Path, shard_id: ShardId) {
+    let _ = crate::served_storage::remove(&temp_path(root, shard_id));
 }
 
 fn temp_path(root: &Path, shard_id: ShardId) -> PathBuf {

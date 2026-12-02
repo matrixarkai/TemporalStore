@@ -1608,7 +1608,11 @@ impl ShardWriter {
                 stats: WriteAheadLogStats::default(),
                 last_sequence_by_shard: HashMap::new(),
                 undumped_bytes_by_shard: HashMap::new(),
-                floor: floor::read_floor(root, shard_id),
+                floor: {
+                    // Store open is the one place a stale temp from a crash is dropped.
+                    floor::remove_stale_temp(root, shard_id);
+                    floor::read_floor(root, shard_id)
+                },
                 sealed_bytes_by_shard: HashMap::new(),
                 appended_bytes_by_shard: HashMap::new(),
                 byte_marks_by_shard: HashMap::new(),
@@ -5396,9 +5400,12 @@ impl LocalWriteAheadLogStore {
         let sealed_bytes = length_bytes.saturating_sub(crate::served_storage::metadata(&path)?.len());
         // A sealed piece the floor covers still sits on disk until a later pass unlinks it: its
         // hidden bytes are not part of the log any reader sees.
-        let hidden = wal_hidden_sealed_bytes(&inner.root, shard_id, inner.floor);
-        let length_bytes = length_bytes.saturating_sub(hidden);
-        let sealed_bytes = sealed_bytes.saturating_sub(hidden);
+        // `length_bytes` and `persistent_length_bytes` are LOGICAL (hidden prefix subtracted, in
+        // the sealed pieces and the active one); the on-disk size is `wal_all_segment_bytes`.
+        let hidden_sealed = wal_hidden_sealed_bytes(&inner.root, shard_id, inner.floor);
+        let hidden_active = wal_hidden_active_bytes(&path, inner.floor);
+        let length_bytes = length_bytes.saturating_sub(hidden_sealed.saturating_add(hidden_active));
+        let sealed_bytes = sealed_bytes.saturating_sub(hidden_sealed);
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -6352,6 +6359,18 @@ fn wal_hidden_sealed_bytes(root: &Path, shard_id: ShardId, floor: floor::WalFloo
             Some(floor.hidden_prefix_bytes(base, len))
         })
         .sum()
+}
+
+/// Bytes at the start of the piece being written that the floor hides. Its base is not in its
+/// name, so it is read from the header (one small read). Stage C moves the floor inside this
+/// piece, so every logical length figure subtracts it.
+fn wal_hidden_active_bytes(path: &Path, floor: floor::WalFloor) -> u64 {
+    if floor.is_none() {
+        return 0;
+    }
+    let Ok((base, header_len)) = read_wal_base(path) else { return 0 };
+    let len = crate::served_storage::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    floor.hidden_prefix_bytes(base, len.saturating_sub(header_len))
 }
 
 /// Bytes of this shard's sealed pieces only: every piece but the one being written.
