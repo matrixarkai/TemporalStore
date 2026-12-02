@@ -625,120 +625,110 @@ fn the_sweep_probes_recover_exactly_what_was_planted() {
     );
 }
 
-/// THE SWEEP HOLDS THE LOCK EVERY APPEND NEEDS, FOR THE WHOLE ROUND.
+/// THE SWEEP LETS APPENDS THROUGH WHILE IT UNLINKS AND READS.
 ///
-/// Direction decides what this is worth. A sweep that stops early leaves space held -- visible,
-/// recoverable, merely slower. A sweep that stalls every writer on the shard while it runs is a
-/// latency spike on a shared path, and that is what an unbounded round would be here IF the round
-/// were unbounded in the corpus. It is not (see the cost measurement above), but the hold is real
-/// and is measured rather than reasoned about.
+/// The append lock is held for memory work only. The sweep takes it once to flush and capture the
+/// piece being written, and once more to update the sealed ledger and move the truncation mark.
+/// The listing, the unlinks, the directory barrier and the read of the active piece run between
+/// the two holds. So an append started from another thread at that moment must COMPLETE before
+/// the sweep goes on; while the lock is held across that work, it cannot complete until the sweep
+/// returns.
 ///
-/// NO TIMING IN IT. The first version of this compared appends landed during the sweep against a
-/// control window of the same measured length -- and read 485x on an idle box and 11x on a busy
-/// one, off identical code, because the leakage between sampling a counter and the sweep taking
-/// the lock is a FIXED COUNT while the sweep's duration is not. That test would have joined the
-/// load-dependent ones.
+/// NO TIMING DECIDES THE PASS. The append either completes within a generous bound, or it waits
+/// for the sweep's whole round, which the hook is still inside. The same check runs twice:
 ///
-/// The instrument instead reads a counter of COMPLETED APPENDS -- incremented beside
-/// `inner.stats.writes` at all three append sites, so it moves only while an appender holds the
-/// very lock in question -- at the moment the sweep TAKES the lock and again at the last statement
-/// before it drops it (`probe::SweepLockSpan`, declared after the guard so it drops before it).
-/// If the lock is held across the round those two readings are EQUAL, exactly.
+/// - plain, where the append must complete;
+/// - with the plant that keeps the first hold across the file work, where the same append must
+///   NOT complete. That shows the check can see a held lock before it is believed about a
+///   released one.
 ///
-/// BOTH CONTROLS, because `0 == 0` is what a dead counter reports too:
-///
-/// - the appender must have completed appends over the test, so the counter is live;
-/// - and the same two readings taken across a window where the lock is NOT held must DIFFER, so
-///   the instrument is shown able to see movement before it is believed about the absence of it.
+/// The controls: the hook ran, and the sweep did file work -- it unlinked sealed pieces, read
+/// the piece being written and removed records.
 #[test]
-fn a_sweep_holds_the_lock_every_append_needs() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+fn a_sweep_lets_appends_through_while_it_unlinks_and_reads() {
+    for planted in [false, true] {
+        let outcome = sweep_with_an_append_between_its_locks(planted);
+        println!("  planted={planted}: {outcome:?}");
+        assert!(outcome.hook_ran, "planted={planted}: the hook between the two holds never ran");
+        assert!(
+            outcome.dropped_segments > 0 && outcome.active_frames_read > 0 && outcome.records_removed > 0,
+            "planted={planted}: the sweep unlinked {} pieces, read {} frames of the piece being \
+             written and removed {} records, so it had no file work for an append to wait on",
+            outcome.dropped_segments,
+            outcome.active_frames_read,
+            outcome.records_removed
+        );
+        assert_eq!(
+            outcome.append_completed, !planted,
+            "planted={planted}: an append between the sweep's two holds {}",
+            if planted { "completed although the plant holds the lock" } else { "waited for the sweep's whole round" }
+        );
+    }
+}
 
-    let _one_piece = roll_at(0);
+#[derive(Debug)]
+struct BetweenLocksOutcome {
+    hook_ran: bool,
+    append_completed: bool,
+    dropped_segments: usize,
+    records_removed: usize,
+    active_frames_read: u64,
+}
+
+fn sweep_with_an_append_between_its_locks(planted: bool) -> BetweenLocksOutcome {
+    use std::sync::{mpsc, Arc};
+
     let dir = tempfile::tempdir().unwrap();
-    // Big enough that the sweep really walks, and every record removable.
-    let store = Arc::new(seed(dir.path(), 8_000));
+    // Small pieces, so the round has sealed pieces to unlink as well as an active one to read.
+    let store = {
+        let _small_pieces = roll_at(16 * 1024);
+        Arc::new(seed(dir.path(), 2_000))
+    };
     let last = store.stats(SHARD).last_sequence;
 
-    probe::reset();
-    let stop = Arc::new(AtomicBool::new(false));
-    let handle = {
-        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let _ = store.append_delta(
-                    SHARD,
-                    vec![item("writer/subject")],
-                    Vec::new(),
-                    Some(1),
-                    None,
-                    false,
-                    false,
-                );
-            }
-        })
-    };
-    // Wait for the writer to be going, rather than sleeping a fixed span and hoping.
-    let mut waited = 0;
-    while probe::appends_completed() == 0 && waited < 600 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        waited += 1;
+    let (sent, received) = mpsc::channel::<bool>();
+    {
+        let store = Arc::clone(&store);
+        BETWEEN_SWEEP_LOCKS.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let (done, finished) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let appended = store.append_delta(
+                        SHARD,
+                        vec![item("writer/between-the-sweep-locks")],
+                        Vec::new(),
+                        Some(1),
+                        None,
+                        false,
+                        false,
+                    );
+                    let _ = done.send(appended.is_ok());
+                });
+                // A bounded wait, generous next to one append. Under the held lock the append
+                // cannot finish before this hook returns, whatever the bound.
+                let completed = finished
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or(false);
+                let _ = sent.send(completed);
+            }));
+        });
     }
-    let before_window = probe::appends_completed();
-    assert!(
-        before_window > 0,
-        "the appender completed nothing in {} ms, so it cannot say anything about what the sweep \
-         blocks",
-        waited * 10
-    );
-
-    // THE NEGATIVE CONTROL, FIRST AND WITH ITS OWN MESSAGE: the same two readings across a window
-    // in which NO sweep holds the lock must DIFFER. Without this, the zero below is equally well
-    // explained by a counter that never moves.
-    let control_open = probe::appends_completed();
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    let control_close = probe::appends_completed();
-    let control_landed = control_close - control_open;
-    assert!(
-        control_landed > 0,
-        "the counter did not move across a 30 ms window with nothing holding the lock, so a zero \
-         across the sweep would say nothing at all"
-    );
-
-    // THE SUBJECT.
-    let report = store.gc_before_sequence_limited(SHARD, last + 1, 0).unwrap();
-    let during = probe::appends_during_the_sweep_lock();
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap();
-    let total = probe::appends_completed();
-
-    println!(
-        "  lock hold: the sweep read {} frames and removed {} records; {during} append(s) completed between the lock being taken and released. Control: {control_landed} append(s) in a 30 ms window with nothing holding it; {total} appends completed over the test.",
-        report.records_before, report.records_removed,
-    );
-
-    // The sweep did real work -- otherwise the zero is a claim about an instant.
-    assert!(
-        report.records_removed > 6_000,
-        "the sweep removed only {} records, so it did not hold the lock long enough to say \
-         anything",
-        report.records_removed
-    );
-    // And the appender kept going THROUGH the sweep, so it was there to be blocked.
-    assert!(
-        total > before_window,
-        "the appender completed nothing after the window opened ({total} against \
-         {before_window}); it stopped rather than being blocked"
-    );
-
-    // EXACTLY ZERO. No ratio, no window, no duration.
-    assert_eq!(
-        during, 0,
-        "{during} append(s) completed between the sweep taking the lock and releasing it; the \
-         sweep no longer holds the lock across its walk, which changes what a bound on it would \
-         be FOR"
-    );
+    probe::reset();
+    SWEEP_HOLDS_ITS_LOCK_FOR_PLANT.with(|plant| plant.set(planted));
+    // Every record but the last is below the floor, so the round removes from the active piece
+    // as well as unlinking the sealed ones.
+    let report = store.gc_before_sequence_limited(SHARD, last, 0);
+    SWEEP_HOLDS_ITS_LOCK_FOR_PLANT.with(|plant| plant.set(false));
+    BETWEEN_SWEEP_LOCKS.with(|slot| slot.borrow_mut().take());
+    let report = report.unwrap();
+    let outcome = received.try_recv();
+    BetweenLocksOutcome {
+        hook_ran: outcome.is_ok(),
+        append_completed: outcome.unwrap_or(false),
+        dropped_segments: report.dropped_segments,
+        records_removed: report.records_removed,
+        active_frames_read: probe::sweep_frames_read(),
+    }
 }
 
 /// THE INTEGRAL, SUMMED OVER ROUNDS RATHER THAN ASSUMED FROM ONE.

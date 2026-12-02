@@ -3125,8 +3125,20 @@ impl IndexLogInner {
         inventory: &IndexGcInventory,
         covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
     ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
-        let shard_id = self.shard_id;
         let result = inventory.unlink_prefix(covered, |path| storage::remove(path), sync_index_gc_parent);
+        self.note_sealed_prefix_removed(inventory, result)
+    }
+
+    /// Bring the sealed ledger up to date with an unlink of `inventory`'s prefix, which may have
+    /// run without this lock. The ledger is drained only when it still lists exactly the pieces
+    /// the inventory captured; anything else -- a piece sealed meanwhile, an unlink that failed --
+    /// drops it, and the next reader rebuilds it from one listing.
+    fn note_sealed_prefix_removed(
+        &mut self,
+        inventory: &IndexGcInventory,
+        result: Result<IndexGcRemovedPrefix, IndexLogError>,
+    ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        let shard_id = self.shard_id;
         if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
             match &result {
                 Ok(removed) if removed.directory_synced
@@ -5372,24 +5384,53 @@ impl LocalIndexLogStore {
     ) -> Result<IndexLogGcReport, IndexLogError> {
         #[cfg(test)]
         probe::SWEEP_ENTRIES_BUDGETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Taken here and held to the end of the function -- past the walk, past the rewrite,
-        // past the barrier and the rename. It is the same lock `append_index_bytes` takes, so for as
-        // long as a sweep runs the shard's index log accepts no record. What bounds that hold is
-        // therefore what bounds the sweep, and `max_entries_per_round` is not it: see the note
-        // on the parameter above.
+        // THE APPEND LOCK IS HELD FOR MEMORY WORK ONLY. It is the lock every append to this
+        // shard's index log takes, so whatever it is held across, an append waits for. It is
+        // taken twice. First, to flush the queue and capture the piece being written: its length
+        // and an open handle. Then, after the listing, the unlinks and the read -- none of which
+        // needs it -- to update the sealed ledger and move the truncation mark. A piece wholly
+        // below the floor is never read again, so unlinking it races with nothing; and the read
+        // stops at the length captured under the lock, so a record appended meanwhile is never
+        // half-read.
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
         flush_queued_locked(&mut inner)?;
-        // AFTER the guard, so it drops BEFORE it: the release reading is taken while the lock is
-        // still held. `a_sweep_holds_the_lock_every_append_needs` reads the two.
+        // AFTER the guard and dropped before the lock is released: the two readings bracket the
+        // first hold. `a_sweep_lets_appends_through_while_it_unlinks_and_reads` reads the rest.
         #[cfg(test)]
-        let _lock_span = probe::SweepLockSpan::new();
-        storage::create_dir_all(&inner.root)?;
+        let lock_span = probe::SweepLockSpan::new();
         let root = inner.root.clone();
-        // Capture sealed names and sizes once under the stream writer. Use the same
-        // inventory for unlink and reporting. Only the active file can change below.
+        let path = index_log_path(&root, shard_id);
+        repair_index_gc_active_tail(&inner, shard_id, &path)?;
+        let truncated_before = inner.truncated_before(shard_id);
+        let mut tally = IndexLogReadTally::start();
+        // The PUBLISHED end of the piece being written, where the log keeps one for this very
+        // piece; the file's length otherwise. A batch being written is in the file but not yet
+        // published, and the read below must stop at what is published. Never past the file.
+        let published_end = inner
+            .active_len_by_shard
+            .get(&shard_id)
+            .filter(|(published_path, _)| *published_path == path)
+            .map(|(_, len)| *len);
+        let active = match storage::metadata(&path) {
+            Ok(metadata) => {
+                let end = published_end.map_or(metadata.len(), |len| len.min(metadata.len()));
+                Some((open_index_log_read(&path, &mut tally)?, end))
+            }
+            Err(_) => None,
+        };
+        #[cfg(test)]
+        drop(lock_span);
+        let held = release_unless_planted(inner);
+        #[cfg(test)]
+        run_between_sweep_locks_hook();
+
+        storage::create_dir_all(&root)?;
+        // Sealed names and sizes, captured once and used for the unlink and the report. A piece
+        // sealed after this listing is simply not in it, and the ledger update below notices.
         let inventory = IndexGcInventory::capture(&root, shard_id);
         let Some(bytes_before) = inventory.bytes_before() else {
+            let mut inner = held.unwrap_or_else(|| stream.lock().expect("index log lock poisoned"));
             inner.sealed_ledger_by_shard.remove(&shard_id);
             return Ok(IndexLogGcReport {
                 shard_id,
@@ -5398,23 +5439,25 @@ impl LocalIndexLogStore {
                 ..IndexLogGcReport::default()
             });
         };
-        let path = &inventory.active;
-        let IndexGcRemovedPrefix {
-            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
-        } = inner.reclaim_sealed_prefix(&inventory, |_, span| span.end <= retain_from_sequence)?;
-
-        repair_index_gc_active_tail(&inner, shard_id, path)?;
-        let truncated_before = inner.truncated_before(shard_id);
+        let unlinked = inventory.unlink_prefix(
+            |_, span| span.end <= retain_from_sequence,
+            |piece| match storage::remove(piece) {
+                // Another sweep got there first: the piece is gone either way.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+            sync_index_gc_parent,
+        );
         let mut records_before = 0usize;
         let mut removed_this_round = 0usize;
         let mut removable_records_before_budget = 0usize;
         let mut retained = Vec::new();
         let mut reclaimable_bytes = 0u64;
         let mut last_removed: Option<u64> = None;
-        if storage::exists(&path) {
-            let mut tally = IndexLogReadTally::start();
-            // By frame, not by line: see the fold path above.
-            let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
+        if let Some((file, active_len)) = active {
+            // By frame, not by line: see the fold path above. Only as far as the length the lock
+            // saw, through the handle opened under it.
+            let mut reader = BufReader::new(std::io::Read::take(file, active_len));
             while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
@@ -5459,14 +5502,21 @@ impl LocalIndexLogStore {
         // it was asked for, which can lie past the tail. Nothing is copied and no barrier is taken.
         let bytes_copied = 0u64;
         let rewrite_skipped = true;
+        // The second hold: the ledger and the mark, both state an append reads.
+        let mut inner = held.unwrap_or_else(|| stream.lock().expect("index log lock poisoned"));
+        let IndexGcRemovedPrefix {
+            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
+        } = inner.note_sealed_prefix_removed(&inventory, unlinked)?;
         if let Some(last_removed) = last_removed {
             inner.truncate_before(shard_id, last_removed.saturating_add(1))?;
         }
+        let truncated_active = truncated_active_bytes(&inner, shard_id, &path, truncated_before);
+        drop(inner);
         // The log's length is what is still in it: the bytes this round truncated are not.
         let bytes_after = inventory
             .bytes_after(dropped_segment_bytes)
             .saturating_sub(reclaimable_bytes)
-            .saturating_sub(truncated_active_bytes(&inner, shard_id, path, truncated_before));
+            .saturating_sub(truncated_active);
         let removed_from_active = records_before.saturating_sub(retained.len());
         Ok(IndexLogGcReport {
             shard_id,
@@ -6051,6 +6101,37 @@ pub(crate) fn flusher_in_test(on: bool) -> impl Drop {
         }
     }
     Restore(FLUSHER_IN_TEST.with(|cell| cell.replace(on)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the sweep keeps its first hold of the append lock across the listing, the unlinks
+    /// and the read, as it did when one hold covered the whole round.
+    /// `a_sweep_lets_appends_through_while_it_unlinks_and_reads` must fail with it on.
+    pub(crate) static SWEEP_HOLDS_ITS_LOCK_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Run by the sweep between its two holds of the append lock, on the sweeping thread.
+    pub(crate) static BETWEEN_SWEEP_LOCKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_between_sweep_locks_hook() {
+    if let Some(hook) = BETWEEN_SWEEP_LOCKS.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Release the sweep's first hold of the append lock -- unless the test plant says to keep it.
+fn release_unless_planted(
+    guard: std::sync::MutexGuard<'_, IndexLogInner>,
+) -> Option<std::sync::MutexGuard<'_, IndexLogInner>> {
+    #[cfg(test)]
+    if SWEEP_HOLDS_ITS_LOCK_FOR_PLANT.with(std::cell::Cell::get) {
+        return Some(guard);
+    }
+    drop(guard);
+    None
 }
 
 /// Flush the selected stream before observing its log.
