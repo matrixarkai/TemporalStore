@@ -285,7 +285,7 @@ impl StorageFile {
                 served: Arc::clone(&handle.served),
                 file: handle.file,
                 pos: handle.pos,
-                ahead: Vec::new(),
+                ahead: Bytes::new(),
                 ahead_at: 0,
             }),
         }))
@@ -678,7 +678,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
             if len == 0 {
                 return Ok(Vec::new());
             }
-            served.read(file, 0, len)
+            served.read(file, 0, len).map(Vec::from)
         }
         None => fs::read(path),
     }
@@ -1485,7 +1485,7 @@ impl ServedRoot {
             served: Arc::clone(self),
             file,
             pos: if at_end { len } else { 0 },
-            ahead: Vec::new(),
+            ahead: Bytes::new(),
             ahead_at: 0,
         }))
     }
@@ -1770,12 +1770,12 @@ impl ServedRoot {
     }
 
     /// `len` bytes of `file` from `at`, from every extent the range crosses.
-    fn read(&self, file: u64, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    fn read(&self, file: u64, at: u64, len: u64) -> io::Result<Bytes> {
         let (spans, held_tail): (Vec<(u64, u64, u64)>, Vec<u8>) = {
             let unwritten = self.unwritten();
             let directory = self.lock();
             let Some(state) = directory.files.get(&file) else {
-                return Ok(Vec::new());
+                return Ok(Bytes::new());
             };
             let end = at.saturating_add(len);
             let written = state.len();
@@ -1799,13 +1799,18 @@ impl ServedRoot {
             }
             (spans, held_tail)
         };
+        if let ([(object, offset, count)], true) = (spans.as_slice(), held_tail.is_empty()) {
+            let key = self.object_key(*object);
+            let (offset, count) = (*offset, *count);
+            return self.call(move |store| async move { store.get_range(&key, offset, count).await });
+        }
         let mut bytes = Vec::with_capacity(len as usize);
         for (object, offset, count) in spans {
             let key = self.object_key(object);
             bytes.extend_from_slice(&self.call(move |store| async move { store.get_range(&key, offset, count).await })?);
         }
         bytes.extend_from_slice(&held_tail);
-        Ok(bytes)
+        Ok(Bytes::from(bytes))
     }
 
     /// A file's length: its extents, then what it holds unwritten.
@@ -1865,7 +1870,7 @@ struct ObjectHandle {
     served: Arc<ServedRoot>,
     file: u64,
     pos: u64,
-    ahead: Vec<u8>,
+    ahead: Bytes,
     ahead_at: u64,
 }
 
@@ -1896,7 +1901,7 @@ impl ObjectHandle {
             return Ok(0);
         }
         self.pos = self.served.append(self.file, buf)?;
-        self.ahead.clear();
+        self.ahead = Bytes::new();
         Ok(buf.len())
     }
 
