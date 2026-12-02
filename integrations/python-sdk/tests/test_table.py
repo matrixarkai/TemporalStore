@@ -724,9 +724,10 @@ class TableClientTest(unittest.TestCase):
             with TableClient(metadata, "kvcache", "model", parallel_reads=True) as table:
                 keys = [get("123456789"), get("alpha")]
                 with self.assertRaises(MetadataError) as missing:
-                    table.batch_execute(keys)
-                self.assertEqual(missing.exception.code, "no_grpc_primary")
-                client.batch_execute.assert_not_called()
+                    table.batch_execute(keys, timeout_seconds=0.1)
+                self.assertEqual(missing.exception.code, "deadline_exceeded")
+                client.batch_execute.assert_called_once()
+                client.reset_mock()
 
                 result = table.batch_execute(keys, allow_partial_reads=True)
                 self.assertTrue(result[0].status.ok)

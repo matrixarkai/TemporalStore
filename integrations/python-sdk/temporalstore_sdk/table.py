@@ -2,7 +2,7 @@
 """Table-scoped data routing through the metaserver."""
 
 from contextlib import closing, contextmanager, ExitStack
-from itertools import count, islice
+from itertools import chain, count, islice
 from math import isfinite
 from threading import Lock
 from time import monotonic, sleep
@@ -42,6 +42,10 @@ def _remaining_batch_timeout(deadline: float) -> float:
     if remaining <= 0:
         raise MetadataError("deadline_exceeded", "table batch deadline expired")
     return remaining
+
+
+def _wait_for_election(attempt: int, deadline: float) -> None:
+    sleep(min(0.025 * 2 ** min(attempt, 3), max(0.0, deadline - monotonic())))
 
 
 def _undispatched_reads(group) -> pb.BatchExecuteResponse:
@@ -190,7 +194,34 @@ class TableClient:
             if shard.uses_raft_route:
                 # A route refresh can precede the new leader's first heartbeat.
                 # Keep read retries inside the caller's deadline during that gap.
-                sleep(min(0.025 * 2 ** min(attempt, 3), max(0.0, deadline - monotonic())))
+                _wait_for_election(attempt, deadline)
+
+    def _retry_raft_read_batch(self, topology, group, response, deadline, borrowed_load):
+        for attempt in count():
+            if isinstance(response, grpc.RpcError):
+                if response.code() != grpc.StatusCode.UNAVAILABLE:
+                    raise response
+            elif not isinstance(response, RaftPrimaryUnavailable) and (
+                response.status.code not in _READ_ROUTE_ERRORS
+                and not any(item.status.code in _READ_ROUTE_ERRORS for item in response.responses)
+            ):
+                return response
+            self._invalidate_route(topology)
+            _wait_for_election(attempt, deadline)
+            topology = self._current_topology(deadline)
+            shard = self._shard_for_command(topology, group[0][1])
+            if any(self._shard_for_command(topology, command) != shard for _, command in group[1:]):
+                raise MetadataError("route_changed", "the read batch changed shard assignment during failover")
+            try:
+                channel = self._channel_for(shard, deadline)
+                response = channel.batch_execute(
+                    shard.shard_id, (command for _, command in group),
+                    load_version=shard.load_version or None,
+                    timeout_seconds=_remaining_batch_timeout(deadline),
+                    **({"borrowed_load": True} if borrowed_load else {}),
+                )
+            except (grpc.RpcError, RaftPrimaryUnavailable) as error:
+                response = error
 
     def batch_execute(
         self, commands: Iterable[BatchCommand], *, timeout_seconds: float | None = None,
@@ -244,9 +275,15 @@ class TableClient:
         for position, command in enumerate(commands):
             shard = self._shard_for_command(topology, command)
             groups.setdefault(shard, []).append((position, command))
+        raft_reads = {
+            group[0][0] for shard, group in groups.items() if shard.uses_raft_route
+        } if read_only and not allow_partial_reads else set()
+        if raft_reads and deadline is None:
+            deadline = monotonic() + self._timeout
         # A write batch validates all routes before it can dispatch any command.
         channels = {}
         missing = []
+        waiting_for_election = []
         lookup_cooldown = self._lookup_failure_cooldown if allow_partial_reads else 0.0
         cooling_routes = None
         if lookup_cooldown and self._lookup_cooldowns:
@@ -266,6 +303,9 @@ class TableClient:
             try:
                 channels[shard] = self._channel_for(shard, deadline)
             except RaftPrimaryUnavailable as error:
+                if group[0][0] in raft_reads:
+                    waiting_for_election.append((group, error))
+                    continue
                 if not allow_partial_reads:
                     raise
                 status = pb.Status(code=error.code, message=str(error))
@@ -273,19 +313,24 @@ class TableClient:
         if cooled:
             # The next lookup may already have a different primary or load version.
             self._invalidate_route(topology)
-        if missing:
+        if missing or waiting_for_election:
             groups = {shard: groups[shard] for shard in channels}
             yield from missing
         parallel = len(groups) > 1 and self._parallel_reads and read_only
         try:
             response_options = {"borrowed_load": True} if borrowed_load else {}
             responses = self._batch_responses(
-                groups, channels, parallel, timeout_seconds, allow_partial_reads or recoverable_inserts,
-                deadline, recoverable_inserts=recoverable_inserts, **response_options,
+                groups, channels, parallel, timeout_seconds, allow_partial_reads or recoverable_inserts or bool(raft_reads),
+                deadline, recoverable_inserts=recoverable_inserts, retry_raft_reads=bool(raft_reads),
+                **response_options,
             )
             with closing(responses) as batches:
-                for group, response in batches:
+                for group, response in chain(batches, waiting_for_election):
+                    if group[0][0] in raft_reads:
+                        response = self._retry_raft_read_batch(topology, group, response, deadline, borrowed_load)
                     if isinstance(response, grpc.RpcError):
+                        if not allow_partial_reads and not recoverable_inserts:
+                            raise response
                         if response.code() not in _TRANSIENT_RPC_ERRORS and not (
                             recoverable_inserts and write_outcome_is_unknown(response)
                         ):
@@ -333,7 +378,7 @@ class TableClient:
 
     @staticmethod
     def _batch_responses(groups, channels, parallel, timeout_seconds, preserve_rpc_error, deadline,
-                         *, borrowed_load=False, recoverable_inserts=False):
+                         *, borrowed_load=False, recoverable_inserts=False, retry_raft_reads=False):
         options = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
         if borrowed_load:
             options["borrowed_load"] = True
@@ -343,7 +388,7 @@ class TableClient:
                     try:
                         options["timeout_seconds"] = _remaining_batch_timeout(deadline)
                     except MetadataError:
-                        if not preserve_rpc_error:
+                        if not preserve_rpc_error or retry_raft_reads:
                             raise
                         if recoverable_inserts:
                             status = pb.Status(
@@ -379,7 +424,7 @@ class TableClient:
                         try:
                             options["timeout_seconds"] = _remaining_batch_timeout(deadline)
                         except MetadataError:
-                            if not preserve_rpc_error:
+                            if not preserve_rpc_error or retry_raft_reads:
                                 raise
                             pending_deadline.append(group)
                             continue
