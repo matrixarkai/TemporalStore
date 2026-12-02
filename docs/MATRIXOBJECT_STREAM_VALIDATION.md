@@ -181,3 +181,21 @@ by about 15%, and metadata requested heap bytes by about 7%. At eight
 clients, candidate p99 was within the parent-run range. Fresh-process crash
 recovery passed, including exact replay, attachment deletion and inventory,
 and zero files under the served roots on the replacement node.
+
+
+### MatrixObject ordered extent validation
+
+MatrixObject #839 (cc0eef7f) ran the same 400-write allocation comparison
+against two runs of parent 4ccf2dd6, using TemporalStore 95dd42b9e.
+
+| Clients | Revision | All allocator calls / write | Metadata heap bytes requested / write | Writes/s | Write p99 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Parent | 7,342–7,356 | 1,250,877–1,251,220 | 62.3–70.2 | 24.710–32.682 ms |
+| 1 | Candidate | 7,316 | 1,124,587 | 69.3 | 24.204 ms |
+| 8 | Parent | 8,225–8,292 | 1,414,205–1,426,797 | 63.7–71.8 | 197.072–251.587 ms |
+| 8 | Candidate | 8,127 | 1,258,674 | 74.9 | 172.273 ms |
+
+Metadata requested heap bytes fell by 10–12% in these instrumented runs.
+The candidate also passed fresh-process shared-only crash recovery, with
+exact replay, attachment checks, and zero local files under served roots.
+These figures isolate #839 and do not estimate its combined effect with #838.
