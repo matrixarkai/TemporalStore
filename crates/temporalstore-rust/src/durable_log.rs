@@ -31,7 +31,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -168,6 +168,46 @@ impl DurableLogs {
     }
 
     /// Delete every segment of the log `name`, under the fence. A segment already gone is fine.
+    /// Copy every installed segment of the log `from` into `target` under `to`, byte for byte, and
+    /// answer how many bytes were copied. Ids are logical offsets, so a copy keeps every id: a log
+    /// opened at `to` reads the same records at the same ids, and a writer opened there continues
+    /// after them. The copy may be to another store (files to objects, or back). `fence` must be
+    /// the fence for `to`. A source still being written is copied up to the length it has now; an
+    /// unfinished record at its end is a torn tail like any other, which opening `to` ends.
+    pub fn copy_log_to(&self, from: &str, target: &DurableLogs, fence: &LogFence, to: &str) -> LogResult<u64> {
+        let mut ids = Vec::new();
+        for name in self.storage().list(from)? {
+            if let Some((id, false)) = parse_segment(&name) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        let mut copied = 0_u64;
+        for id in ids {
+            let source = format!("{from}{}", segment_name(id));
+            let destination = format!("{to}{}", segment_name(id));
+            let length = self.storage().len(&source)?;
+            let first = length.min(COPY_CHUNK_BYTES);
+            let head = self.storage().read(&source, 0, first as usize)?;
+            target.storage().install(fence, &destination, &head)?;
+            let mut at = first;
+            while at < length {
+                let take = (length - at).min(COPY_CHUNK_BYTES);
+                let chunk = self.storage().read(&source, at, take as usize)?;
+                target.storage().append(&destination, &chunk)?;
+                at += take;
+            }
+            // As a load does: a seal that is refused does not stop the copy; a lost fence does.
+            if let Err(error) = target.storage().seal(fence, &destination) {
+                if matches!(error, LogError::Fenced { .. }) {
+                    return Err(error);
+                }
+            }
+            copied += length;
+        }
+        Ok(copied)
+    }
+
     pub fn delete_log(&self, fence: &LogFence, name: &str) -> LogResult<()> {
         for segment in self.storage.list(name)? {
             self.storage.delete(fence, &format!("{name}{segment}"))?;
@@ -303,6 +343,27 @@ const BS: u64 = BLOCK_SIZE as u64;
 const FS: u64 = FOOTER_SIZE as u64;
 /// Attempts at one flush, each on a fresh segment after the first fails.
 const FLUSH_ATTEMPTS: usize = 3;
+/// How much of a segment `copy_log_to` reads and writes at a time.
+const COPY_CHUNK_BYTES: u64 = 4 << 20;
+
+/// The largest slab target, in payload bytes, whose records still have ids that fit in 32 bits.
+///
+/// A block address keeps its offset in the low 32 bits of a 64-bit word. On a log the offset is
+/// the record's id, which counts the 128-byte footer that ends every 128 KiB block, so a log of
+/// `n` payload bytes has ids up to about `n * 131072 / 130944`. This is the target at which the
+/// last id still fits, with one block to spare for the padding a record header that does not fit
+/// leaves.
+pub const fn max_slab_log_target_bytes() -> u64 {
+    let blocks = (u32::MAX as u64) / BS - 1;
+    blocks * (BS - FS)
+}
+
+/// Test-only switch: opening a log ends it quietly at damage, as it did before damage failed the
+/// open. Off unless a test arms it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SILENT_END_ON_DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -353,9 +414,19 @@ struct Position {
     truncated: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseState {
+    Open,
+    Draining,
+    Retryable,
+    Closed,
+}
+
 struct State {
-    closed: bool,
+    close_state: CloseState,
     stale: bool,
+    /// A failed append may have written a prefix. Retry only on a fresh segment.
+    roll_required: bool,
     /// The newest segment's header (the log's manifest) and the segment being appended to.
     header: BlobHeader,
     segment_key: String,
@@ -363,9 +434,28 @@ struct State {
     /// Everything appended so far, and the part of it on the store.
     incoming: Position,
     durable: Position,
+    /// Bytes at the FRONT of `buffer` that one flush is writing to the store right now, with the
+    /// position the log reaches once they are durable. They stay in `buffer` until published, so
+    /// `buffer` always starts at `durable.length`. Zero: no flush in flight.
+    inflight: usize,
+    inflight_end: Position,
     buffer: Vec<u8>,
     /// Segments readable by `read_at` and `records`, oldest first. The last is the current one.
     segments: Vec<LogSegment>,
+}
+
+struct InstalledSegment {
+    header: BlobHeader,
+    key: String,
+    physical: u64,
+    segments: Vec<LogSegment>,
+}
+
+struct RollInput {
+    header: BlobHeader,
+    key: String,
+    durable: Position,
+    data_start: u64,
 }
 
 struct Inner {
@@ -374,6 +464,19 @@ struct Inner {
     name: String,
     options: LogOptions,
     state: Mutex<State>,
+    /// Signalled when a flush in flight ends, so a commit that rides it can look again.
+    flushed: Condvar,
+    /// A test holds the storage append open here, outside the state lock.
+    #[cfg(test)]
+    append_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    roll_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    waiting_flushes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    waiting_closes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    append_failure: Mutex<Option<LogError>>,
 }
 
 pub struct DurableLog {
@@ -394,16 +497,30 @@ fn open_log(
         name,
         options,
         state: Mutex::new(State {
-            closed: false,
+            close_state: CloseState::Open,
             stale: false,
+            roll_required: false,
             header: BlobHeader::default(),
             segment_key: String::new(),
             segment_physical: 0,
             incoming: Position::default(),
             durable: Position::default(),
+            inflight: 0,
+            inflight_end: Position::default(),
             buffer: Vec::new(),
             segments: Vec::new(),
         }),
+        flushed: Condvar::new(),
+        #[cfg(test)]
+        append_gate: Mutex::new(None),
+        #[cfg(test)]
+        roll_gate: Mutex::new(None),
+        #[cfg(test)]
+        waiting_flushes: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        waiting_closes: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        append_failure: Mutex::new(None),
     });
     if read_only {
         inner.load_read_only()?;
@@ -424,12 +541,13 @@ fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
         .spawn(move || loop {
             std::thread::sleep(interval);
             let Some(inner) = inner.upgrade() else { return };
-            let mut state = inner.lock();
-            if state.closed {
+            let state = inner.lock();
+            if state.close_state != CloseState::Open {
                 return;
             }
-            if !state.buffer.is_empty() && !state.stale {
-                let _ = inner.flush(&mut state);
+            if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0 {
+                let target = state.incoming.length;
+                let _ = inner.flush(state, target);
             }
         })
         .expect("the log flush thread starts");
@@ -442,6 +560,14 @@ impl Inner {
 
     fn key(&self, segment: &str) -> String {
         format!("{}{segment}", self.name)
+    }
+
+    fn append_to_storage(&self, key: &str, bytes: &[u8]) -> LogResult<u64> {
+        #[cfg(test)]
+        if let Some(error) = self.append_failure.lock().expect("fault lock poisoned").clone() {
+            return Err(error);
+        }
+        self.storage.append(key, bytes)
     }
 
     /// The installed segments, oldest first; half-installed ones are reported separately.
@@ -553,36 +679,55 @@ impl Inner {
         live: Vec<BlobInfo>,
         obsolete: Vec<BlobInfo>,
     ) -> LogResult<()> {
-        let (live, obsolete) = self.reclaim(state.durable.truncated, live, obsolete);
+        match self.install_segment(state.durable, id, live, obsolete) {
+            Ok(installed) => {
+                Self::publish_segment(state, installed);
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, LogError::Fenced { .. }) {
+                    state.stale = true;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn install_segment(
+        &self,
+        durable: Position,
+        id: u64,
+        live: Vec<BlobInfo>,
+        obsolete: Vec<BlobInfo>,
+    ) -> LogResult<InstalledSegment> {
+        let (live, obsolete) = self.reclaim(durable.truncated, live, obsolete);
         let key = self.key(&segment_name(id));
         let header = BlobHeader {
             blob_id: id,
             blob_name: segment_name(id).into_bytes(),
             timestamp_ms: now_ms(),
-            start_record_sequence: state.durable.sequence,
+            start_record_sequence: durable.sequence,
             client_token: self.options.writer_token.clone(),
             data_blobs: live.clone(),
-            start_offset: state.durable.length,
-            prev_block_crc32c: state.durable.block_crc,
-            truncated_offset: state.durable.truncated,
+            start_offset: durable.length,
+            prev_block_crc32c: durable.block_crc,
+            truncated_offset: durable.truncated,
             obsolete_blobs: obsolete,
             ..BlobHeader::default()
         };
         let head = header_block(header.clone());
         let data_start = head.len() as u64;
-        if let Err(error) = self.storage.install(&self.fence, &key, &head) {
-            if matches!(error, LogError::Fenced { .. }) {
-                state.stale = true;
-            }
-            return Err(error);
-        }
+        self.storage.install(&self.fence, &key, &head)?;
         let mut segments: Vec<LogSegment> = live.iter().map(Self::segment_from_info).collect();
         segments.push(LogSegment { id, start_offset: header.start_offset, data_start, end_offset: u64::MAX });
-        state.header = header;
-        state.segment_key = key;
-        state.segment_physical = data_start;
-        state.segments = segments;
-        Ok(())
+        Ok(InstalledSegment { header, key, physical: data_start, segments })
+    }
+
+    fn publish_segment(state: &mut State, installed: InstalledSegment) {
+        state.header = installed.header;
+        state.segment_key = installed.key;
+        state.segment_physical = installed.physical;
+        state.segments = installed.segments;
     }
 
     /// The reclaim rule: from the oldest, a sealed segment becomes obsolete only if it
@@ -624,65 +769,146 @@ impl Inner {
         (keep, new_obsolete)
     }
 
-    /// Seal the current segment at the durable length and start the next one.
-    fn roll(&self, state: &mut State) -> LogResult<()> {
-        let current = state.header.clone();
-        if let Err(error) = self.storage.seal(&self.fence, &state.segment_key) {
+    /// Install a successor from the durable cut captured by the sole in-flight writer.
+    fn install_roll(&self, input: RollInput) -> LogResult<InstalledSegment> {
+        #[cfg(test)]
+        {
+            let gate = self.roll_gate.lock().expect("gate poisoned").clone();
+            if let Some(gate) = gate {
+                gate();
+            }
+        }
+        let current = input.header;
+        if let Err(error) = self.storage.seal(&self.fence, &input.key) {
             if matches!(error, LogError::Fenced { .. }) {
-                state.stale = true;
                 return Err(error);
             }
         }
-        let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
+        let data_start = input.data_start;
         let mut live = current.data_blobs.clone();
         live.push(BlobInfo {
             blob_id: current.blob_id,
             start_offset: current.start_offset,
             blob_start_offset: data_start,
-            blob_end_offset: data_start + (state.durable.length - current.start_offset),
-            end_record_sequence: state.durable.sequence,
+            blob_end_offset: data_start + (input.durable.length - current.start_offset),
+            end_record_sequence: input.durable.sequence,
             freeze_ms: now_ms(),
-            end_offset: state.durable.length,
-            truncated_offset: state.durable.truncated,
+            end_offset: input.durable.length,
+            truncated_offset: input.durable.truncated,
         });
-        self.start_segment(state, current.blob_id + 1, live, current.obsolete_blobs.clone())
+        self.install_segment(input.durable, current.blob_id + 1, live, current.obsolete_blobs)
     }
 
-    /// Append the whole buffer to the store.
-    fn flush(&self, state: &mut State) -> LogResult<()> {
-        if state.stale {
-            return Err(LogError::Stale);
-        }
-        if state.buffer.is_empty() {
-            return Ok(());
-        }
-        let size = state.buffer.len() as u64;
-        let written_since_header = state.segment_physical - state.segments.last().map(|p| p.data_start).unwrap_or(0);
-        if written_since_header > 0 && state.segment_physical + size > self.options.max_segment_bytes {
-            self.roll(state)?;
-        }
-        let mut last_error = None;
-        for attempt in 0..FLUSH_ATTEMPTS {
-            if attempt > 0 {
-                self.roll(state)?;
+    /// Make everything up to log offset `target` durable and return the state guard again.
+    ///
+    /// ONE FLUSH IS IN FLIGHT AT A TIME, AND IT RUNS WITHOUT THE STATE LOCK. The leader takes the
+    /// bytes buffered so far, marks them in flight, releases the lock for the storage append, and
+    /// relocks to publish `durable` and drop exactly the bytes it wrote. A writer that only wants
+    /// to buffer takes the lock, frames, and returns; a commit that finds a flush in flight waits
+    /// for it and looks again, and leads the next one if its bytes were not covered. The bytes in
+    /// flight stay at the front of `buffer` until published, so a reader of the tail still sees
+    /// them. Sealing and installing a successor uses the same in-flight reservation off-lock.
+    fn flush<'a>(&'a self, mut state: MutexGuard<'a, State>, mut target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+        let mut failures = 0_usize;
+        loop {
+            if state.stale {
+                return (state, Err(LogError::Stale));
             }
-            match self.storage.append(&state.segment_key, &state.buffer) {
+            if state.durable.length >= target || state.buffer.is_empty() {
+                return (state, Ok(()));
+            }
+            if state.inflight > 0 {
+                #[cfg(test)]
+                self.waiting_flushes.fetch_add(1, std::sync::atomic::Ordering::Release);
+                state = self.flushed.wait(state).expect("log state poisoned");
+                #[cfg(test)]
+                self.waiting_flushes.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                continue;
+            }
+            let size = state.buffer.len();
+            let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
+            let written_since_header = state.segment_physical - data_start;
+            let roll = (state.roll_required || failures > 0 || (written_since_header > 0
+                && state.segment_physical + size as u64 > self.options.max_segment_bytes))
+                .then(|| RollInput {
+                    header: state.header.clone(), key: state.segment_key.clone(),
+                    durable: state.durable, data_start,
+                });
+            state.inflight = size;
+            state.inflight_end = state.incoming;
+            let key = state.segment_key.clone();
+            let bytes = state.buffer.clone();
+            drop(state);
+            // If the append panics, the flush in flight must still end, or every waiter hangs.
+            let in_flight = InflightGuard { inner: self, armed: true };
+            let installed = match roll {
+                Some(input) => match self.install_roll(input) {
+                    Ok(installed) => Some(installed),
+                    Err(error) => {
+                        let mut in_flight = in_flight;
+                        state = self.lock();
+                        state.inflight = 0;
+                        if matches!(error, LogError::Fenced { .. }) {
+                            state.stale = true;
+                        } else {
+                            state.roll_required = true;
+                        }
+                        in_flight.armed = false;
+                        self.flushed.notify_all();
+                        return (state, Err(error));
+                    }
+                },
+                None => None,
+            };
+            let key = installed.as_ref().map(|segment| segment.key.as_str()).unwrap_or(&key);
+            #[cfg(test)]
+            {
+                let gate = self.append_gate.lock().expect("gate poisoned").clone();
+                if let Some(gate) = gate {
+                    gate();
+                }
+            }
+            let result = self.append_to_storage(key, &bytes);
+            let mut in_flight = in_flight;
+            in_flight.armed = false;
+            state = self.lock();
+            if let Some(installed) = installed {
+                Self::publish_segment(&mut state, installed);
+                state.roll_required = false;
+            }
+            state.inflight = 0;
+            match result {
                 Ok(_) => {
-                    let crossed = state.durable.length / BS != state.incoming.length / BS;
-                    let truncated = if crossed { state.incoming.truncated } else { state.durable.truncated };
-                    state.durable = Position { truncated, ..state.incoming };
-                    state.segment_physical += size;
-                    state.buffer.clear();
-                    return Ok(());
+                    state.roll_required = false;
+                    let end = state.inflight_end;
+                    let crossed = state.durable.length / BS != end.length / BS;
+                    let truncated = if crossed { end.truncated } else { state.durable.truncated };
+                    state.durable = Position { truncated, ..end };
+                    state.segment_physical += size as u64;
+                    state.buffer.drain(..size);
+                    failures = 0;
+                    // Bytes buffered during the flush that already make a full batch go out now:
+                    // nothing else would send them when no flush loop runs.
+                    if state.buffer.len() >= self.options.flush_batch_bytes {
+                        target = target.max(state.incoming.length);
+                    }
+                    self.flushed.notify_all();
                 }
                 Err(error @ LogError::Fenced { .. }) => {
                     state.stale = true;
-                    return Err(error);
+                    self.flushed.notify_all();
+                    return (state, Err(error));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    state.roll_required = true;
+                    self.flushed.notify_all();
+                    failures += 1;
+                    if failures >= FLUSH_ATTEMPTS {
+                        return (state, Err(error));
+                    }
+                }
             }
         }
-        Err(last_error.expect("a failed flush has an error"))
     }
 
     /// Frame one record into the buffer: the fast path when it fits in the
@@ -800,6 +1026,37 @@ impl Inner {
         Ok(out)
     }
 
+    /// As `read_raw`, over the durable segments and then the writer's unflushed `tail` (which starts
+    /// at `tail_start`), up to `limit`.
+    fn read_raw_with_tail(
+        &self,
+        segments: &[LogSegment],
+        limit: u64,
+        tail: &[u8],
+        tail_start: u64,
+        offset: u64,
+        len: usize,
+    ) -> LogResult<Vec<u8>> {
+        if tail.is_empty() {
+            return self.read_raw(segments, limit, offset, len);
+        }
+        let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
+        let end = offset.checked_add(len as u64).unwrap_or(u64::MAX);
+        if offset < first || end > limit {
+            return Err(LogError::OutOfRange { offset, first, end: limit });
+        }
+        let mut out = Vec::with_capacity(len);
+        if offset < tail_start {
+            let stored_end = end.min(tail_start);
+            out.extend(self.read_raw(segments, tail_start, offset, (stored_end - offset) as usize)?);
+        }
+        if end > tail_start {
+            let from = offset.max(tail_start);
+            out.extend_from_slice(&tail[(from - tail_start) as usize..(end - tail_start) as usize]);
+        }
+        Ok(out)
+    }
+
     /// The footer of the block holding `block_start - 1`, if it is readable.
     fn footer_before(&self, segments: &[LogSegment], limit: u64, block_start: u64) -> Option<BlockFooter> {
         let slot = self.read_raw(segments, limit, block_start - FS, FOOTER_SIZE).ok()?;
@@ -833,7 +1090,7 @@ impl Inner {
             }
         }
         let mut out = Vec::new();
-        let mut reader = RecordReader { log: self, segments, limit };
+        let mut reader = RecordReader { log: self, segments, limit, tail: &[], tail_start: limit };
         while at < limit {
             match reader.next(at)? {
                 Some((id, payload, next)) => {
@@ -870,14 +1127,59 @@ impl Inner {
             sequence: header.start_record_sequence,
             truncated: header.truncated_offset,
         };
-        let mut reader = RecordReader { log: self, segments: &segments, limit };
+        let mut reader = RecordReader { log: self, segments: &segments, limit, tail: &[], tail_start: limit };
         loop {
             match reader.next_checked(&mut position) {
                 Ok(true) => continue,
-                Ok(false) | Err(_) => break,
+                // A record or footer that stops short is the tail a crash left, and the log ends
+                // before it. Anything whole that does not check is damage, and the open fails.
+                Ok(false) => break,
+                Err(error) => {
+                    #[cfg(test)]
+                    if SILENT_END_ON_DAMAGE.with(std::cell::Cell::get) {
+                        break;
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(position)
+    }
+}
+
+/// Ends a flush in flight if the storage call unwinds, so waiters see a failure and not a hang.
+struct InflightGuard<'a> {
+    inner: &'a Inner,
+    armed: bool,
+}
+
+struct CloseGuard<'a> {
+    inner: &'a Inner,
+    armed: bool,
+}
+
+impl Drop for CloseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.close_state == CloseState::Draining {
+                state.close_state = CloseState::Retryable;
+            }
+            self.inner.flushed.notify_all();
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.inflight = 0;
+            // Storage may have accepted bytes or a successor before unwinding. Only reopen can
+            // recover that boundary; another append must not guess which segment is writable.
+            state.stale = true;
+            self.inner.flushed.notify_all();
+        }
     }
 }
 
@@ -904,11 +1206,15 @@ struct RecordReader<'a> {
     log: &'a Inner,
     segments: &'a [LogSegment],
     limit: u64,
+    /// Bytes past the store's end that the writer has framed and not yet flushed, starting at
+    /// `tail_start`. Empty for every read that must see only what is durable.
+    tail: &'a [u8],
+    tail_start: u64,
 }
 
 impl RecordReader<'_> {
     fn read(&self, at: u64, len: usize) -> LogResult<Vec<u8>> {
-        self.log.read_raw(self.segments, self.limit, at, len)
+        self.log.read_raw_with_tail(self.segments, self.limit, self.tail, self.tail_start, at, len)
     }
 
     /// Where data stops in the block holding `at`: the footer's `block_end` if the block is
@@ -1028,7 +1334,7 @@ impl RecordReader<'_> {
         let header_bytes = self.read(at, (body - at) as usize)?;
         let (payload, next) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
-            return Ok(false);
+            return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
         // Recompute the block checksum the way the writer kept it: every record byte in the
         // block, footers excluded, reset at each block boundary.
@@ -1066,15 +1372,17 @@ impl DurableLog {
             return Err(LogError::ReadOnly);
         }
         let mut state = self.inner.lock();
-        if state.closed {
+        if state.close_state != CloseState::Open {
             return Err(LogError::Closed);
         }
         if state.stale {
             return Err(LogError::Stale);
         }
         let id = self.inner.frame(&mut state, parts);
-        if state.buffer.len() >= self.inner.options.flush_batch_bytes {
-            self.inner.flush(&mut state)?;
+        if state.buffer.len() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
+            let target = state.incoming.length;
+            let (_state, result) = self.inner.flush(state, target);
+            result?;
         }
         Ok(id)
     }
@@ -1083,11 +1391,15 @@ impl DurableLog {
         if self.inner.options.read_only {
             return Ok(());
         }
-        let mut state = self.inner.lock();
+        let state = self.inner.lock();
+        if state.close_state != CloseState::Open {
+            return Err(LogError::Closed);
+        }
         if state.stale {
             return Err(LogError::Stale);
         }
-        self.inner.flush(&mut state)
+        let target = state.incoming.length;
+        self.inner.flush(state, target).1
     }
 
     pub fn truncate_before(&self, offset: u64) -> LogResult<()> {
@@ -1106,6 +1418,32 @@ impl DurableLog {
             (state.segments.clone(), state.durable.length)
         };
         self.inner.read_raw(&segments, limit, offset, len)
+    }
+
+    /// The payload of the record `append_parts` returned `id` for, checked against its CRC.
+    ///
+    /// Unlike `read_at` and `records` this also reads a record the writer has framed and not yet
+    /// flushed: the writer reads its own appends. A record is readable until its segment is
+    /// reclaimed, whatever the truncation mark says. An `id` that is not the start of a record is
+    /// an error, not the next record.
+    pub fn read_record(&self, id: u64) -> LogResult<Vec<u8>> {
+        let (segments, durable, tail, incoming) = {
+            let state = self.inner.lock();
+            (state.segments.clone(), state.durable.length, state.buffer.clone(), state.incoming.length)
+        };
+        let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
+        if id < first || id >= incoming {
+            return Err(LogError::OutOfRange { offset: id, first, end: incoming });
+        }
+        let mut reader = RecordReader { log: &self.inner, segments: &segments, limit: incoming, tail: &tail, tail_start: durable };
+        match reader.next(id)? {
+            Some((at, payload, _)) if at == id => Ok(payload),
+            Some((at, _, _)) => Err(corrupt(
+                &self.inner.name,
+                format!("offset {id} does not start a record (the next one starts at {at})"),
+            )),
+            None => Err(LogError::OutOfRange { offset: id, first, end: incoming }),
+        }
     }
 
     pub fn records(&self, start: u64, end: u64) -> LogResult<Vec<(u64, Vec<u8>)>> {
@@ -1155,15 +1493,32 @@ impl DurableLog {
 
     pub fn close(&self) -> LogResult<()> {
         let mut state = self.inner.lock();
-        if state.closed {
-            return Ok(());
+        loop {
+            match state.close_state {
+                CloseState::Closed => return Ok(()),
+                CloseState::Draining => {
+                    #[cfg(test)]
+                    self.inner.waiting_closes.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    state = self.inner.flushed.wait(state).expect("log state poisoned");
+                    #[cfg(test)]
+                    self.inner.waiting_closes.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                }
+                CloseState::Open | CloseState::Retryable => break,
+            }
         }
+        state.close_state = CloseState::Draining;
+        let mut close = CloseGuard { inner: &self.inner, armed: true };
         let result = if self.inner.options.read_only || state.stale {
             Ok(())
         } else {
-            self.inner.flush(&mut state)
+            let target = state.incoming.length;
+            let (guard, result) = self.inner.flush(state, target);
+            state = guard;
+            result
         };
-        state.closed = true;
+        state.close_state = if result.is_ok() { CloseState::Closed } else { CloseState::Retryable };
+        close.armed = false;
+        self.inner.flushed.notify_all();
         result
     }
 }
