@@ -52,7 +52,10 @@ thread_local! {
 impl TemporalEngine {
     /// The slab figures from the catalog and the shard's live tally. `None` when the shard's tally
     /// is not derived yet: an empty tally cannot be told from a shard with no live blocks, which
-    /// would make every slab look stale, so the caller takes the file census instead.
+    /// would make every slab look stale, so the caller takes the file census instead. It is also
+    /// `None` when any slab on the shard is neither named by the tally nor pinned: that slab may
+    /// be stale, and a tally never authorizes saying so. The answer here therefore has no stale
+    /// slab in it.
     pub(crate) fn storage_slab_figures_in_memory(&self, shard_id: ShardId) -> Option<SlabFigures> {
         #[cfg(test)]
         if PLANT_SNAPSHOT_READS_THE_FILES.with(std::cell::Cell::get) {
@@ -79,6 +82,15 @@ impl TemporalEngine {
             .unwrap_or_default();
         let mut figures = SlabFigures::default();
         for row in self.block_store.catalog_slab_rows(shard_id) {
+            // A positive tally may postpone collection, never authorize deletion. A slab the
+            // tally does not name could be stale, and only the authoritative address walk may say
+            // so: the caller takes the file census, exactly as the plan does for such a slab.
+            if row.state != BlockStoreSlabState::DelayedDestroy
+                && !live.contains_key(&row.block_slab_id)
+                && !pinned.contains(&row.block_slab_id)
+            {
+                return None;
+            }
             match row.state {
                 BlockStoreSlabState::DelayedDestroy if row.owned => {
                     figures.delayed_destroy_slab_count += 1;
@@ -90,9 +102,6 @@ impl TemporalEngine {
                 }
                 BlockStoreSlabState::Sealed if row.owned && !row.writer => {
                     let (refs, bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
-                    if refs == 0 && !pinned.contains(&row.block_slab_id) {
-                        figures.stale_block_slab_ids.push(row.block_slab_id);
-                    }
                     // A dead block is on the slab when its stored bytes exceed what is live.
                     if refs == 0 || bytes < row.stored_record_bytes {
                         figures.reclaim_candidate_count += 1;
@@ -103,7 +112,7 @@ impl TemporalEngine {
         }
         // The file census ranks quarantined slabs among the candidates too.
         figures.reclaim_candidate_count += figures.delayed_destroy_slab_count;
-        figures.stale_block_slab_ids.sort_unstable();
+        // Every slab on the shard is named by the tally or pinned, so none is stale.
         Some(figures)
     }
 }
