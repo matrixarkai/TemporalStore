@@ -615,7 +615,13 @@ impl MetaRaftCluster {
                 shards: Arc::default(),
                 unchanged: false,
             },
-            |meta| meta.get_shared_table_topology(request),
+            |meta| {
+                static AUTO_PROVISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let require_registered_owner = crate::env_flag::startup_value(&AUTO_PROVISION, || {
+                    crate::env_flag::env_bool("TS_META_AUTO_PROVISION_SHARDS", false)
+                });
+                meta.get_shared_table_topology_with_routes(request, require_registered_owner)
+            },
         )
     }
 

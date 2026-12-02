@@ -158,16 +158,25 @@ def main():
                 manifest = root / str(node) / "raft" / "online-shards" / "assignments.json"
                 assert not manifest.exists(), manifest
 
+            mutate("/namespaces", dict(namespace="provision"))
             paused = processes[3]
             paused.send_signal(signal.SIGSTOP)
             try:
-                mutate("/tables", dict(namespace="round", table_name="new-table", first_shard_id=new_shard,
+                mutate("/tables", dict(namespace="provision", table_name="new-table", first_shard_id=new_shard,
                                       shard_count=1, replica_count=3,
                                       serving_options=dict(preferred_location="zone3")))
                 wait_for("assignment on first datanode", lambda: (
                     root / "1" / "raft" / "online-shards" / "assignments.json").exists())
                 owner = request(meta_leader(), f"/shards/{new_shard}")
                 assert owner.get("location") is None, owner
+                topology = request(meta_leader(), "/tables/topology",
+                                   dict(namespace="provision", table_name="new-table"))
+                assert topology["status"]["ok"], topology
+                unpublished_version = topology["table"]["topology_version"]
+                unpublished = topology["shards"][0]
+                assert unpublished["primary"] is None and unpublished["primary_endpoint"] is None, unpublished
+                assert not unpublished["replicas"] and not unpublished.get("raft_route"), unpublished
+                mutate("/namespaces/freeze", dict(namespace="provision"))
                 former = meta_leader()
                 leader_node = next(node for node in meta_nodes if addresses[node] == former)
                 processes[leader_node].terminate()
@@ -176,8 +185,14 @@ def main():
                 replacement = wait_for("successor metaserver", meta_leader)
                 assert replacement != former
             finally:
-                resumed = time.monotonic()
                 paused.send_signal(signal.SIGCONT)
+            time.sleep(1.1)
+            frozen = request(meta_leader(), f"/shards/{new_shard}")
+            assert frozen.get("location") is None, frozen
+            serving = root / "1" / "raft" / "online-shards" / str(new_shard) / "serving.json"
+            assert not serving.exists(), serving
+            mutate("/namespaces/unfreeze", dict(namespace="provision"))
+            resumed = time.monotonic()
 
             def published():
                 response = request(meta_leader(), f"/shards/{new_shard}")
@@ -199,7 +214,10 @@ def main():
                 if leader not in data_nodes[:3]:
                     return False
                 topology = request(meta_leader(), "/tables/topology",
-                                   dict(namespace="round", table_name="new-table"))
+                                   dict(namespace="provision", table_name="new-table",
+                                        old_topology_version=unpublished_version))
+                if topology.get("unchanged"):
+                    return False
                 entry = next((row for row in topology.get("shards", []) if row["shard_id"] == new_shard), {})
                 sdk_route = entry.get("raft_route") or {}
                 endpoint = sdk_route.get("endpoint") or {}

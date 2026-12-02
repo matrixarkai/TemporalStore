@@ -2052,7 +2052,7 @@ struct CachedTableTopology {
     under_replicated: usize,
 }
 
-type TableTopologyCache = HashMap<(u64, String), Arc<OnceLock<CachedTableTopology>>>;
+type TableTopologyCache = HashMap<(u64, String, bool), Arc<OnceLock<CachedTableTopology>>>;
 
 impl Default for SingleNodeMeta {
     fn default() -> Self {
@@ -5715,7 +5715,7 @@ mod tests {
     fn topology_reuses_placement_until_metadata_changes() {
         let meta = counted_meta();
         let first = meta.get_table_topology(topology_request());
-        let key = (first.table.as_ref().unwrap().table_id, String::new());
+        let key = (first.table.as_ref().unwrap().table_id, String::new(), false);
         let cached = meta.topology_cache.lock().unwrap()[&key].clone();
 
         let repeated = meta.get_table_topology(topology_request());

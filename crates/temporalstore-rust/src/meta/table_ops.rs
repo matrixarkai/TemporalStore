@@ -5,6 +5,14 @@
 
 use super::*;
 
+fn permits_initial_provisioning(state: &MetaState, table: &TableMetaInfo) -> bool {
+    table.state == MetaEntityState::Normal
+        && !matches!(
+            state.namespaces.get(&table.namespace),
+            Some(MetaEntityState::Frozen | MetaEntityState::Dropped)
+        )
+}
+
 impl SingleNodeMeta {
     pub(crate) fn can_reserve_initial_shard(&self, assignment: &crate::raft::InitialShardAssignment) -> bool {
         self.initial_shard_table(assignment.shard_id).is_some_and(|table| {
@@ -19,7 +27,7 @@ impl SingleNodeMeta {
             return None;
         }
         topology_helpers::table_for_shard(&state, shard_id)
-            .filter(|table| table.info.state == MetaEntityState::Normal)
+            .filter(|table| permits_initial_provisioning(&state, &table.info))
             .map(|table| table.info.clone())
     }
 
@@ -48,7 +56,7 @@ impl SingleNodeMeta {
                 };
                 first = first.max(next);
             }
-            if info.state != MetaEntityState::Normal {
+            if !permits_initial_provisioning(&state, info) {
                 continue;
             }
             let Some(last_offset) = info.shard_count.checked_sub(1) else {

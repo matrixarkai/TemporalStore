@@ -162,6 +162,7 @@ pub(super) fn build_shards(
     state: &MetaState,
     table: &TableMetaInfo,
     client_location: &str,
+    require_registered_owner: bool,
 ) -> Vec<TableShard> {
     /// A server being considered for a shard, borrowed from the metadata
     /// rather than copied out of it.
@@ -264,7 +265,7 @@ pub(super) fn build_shards(
             .shards
             .get(&shard_id)
             .map(|location| location.state == MetaEntityState::Normal)
-            .unwrap_or(true);
+            .unwrap_or(!require_registered_owner);
         if !serving {
             shards.push(TableShard {
                 raft_route: None,
