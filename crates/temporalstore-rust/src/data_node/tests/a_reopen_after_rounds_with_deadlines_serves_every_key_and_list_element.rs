@@ -131,6 +131,9 @@ struct Model {
     strings: Vec<String>,
     lists: Vec<Vec<String>>,
     hashes: Vec<std::collections::BTreeMap<String, String>>,
+    sets: Vec<Vec<String>>,
+    zsets: Vec<Vec<String>>,
+    counters: Vec<u64>,
 }
 
 /// Which kinds of write a run carries. The shipped test carries all of them; the ignored probe
@@ -140,9 +143,12 @@ struct Variant {
     deadlines: bool,
     lists: bool,
     hashes: bool,
+    /// Sets, sorted sets and counters.
+    more: bool,
 }
 
-const ALL: Variant = Variant { deadlines: true, lists: true, hashes: true };
+const ALL: Variant = Variant { deadlines: true, lists: true, hashes: true, more: true };
+const MORE_KEYS: usize = 60;
 
 fn load(engine: &TemporalEngine, model: &mut Model, variant: Variant) {
     for item in 0..STRINGS {
@@ -167,6 +173,24 @@ fn load(engine: &TemporalEngine, model: &mut Model, variant: Variant) {
             fields.insert(name, value);
         }
         model.hashes.push(fields);
+    }
+    for item in 0..(if variant.more { MORE_KEYS } else { 0 }) {
+        let mut members = Vec::new();
+        let mut ranked = Vec::new();
+        for member in 0..3 {
+            let value = format!("m{item}-{member}");
+            ok(engine, &["SADD", &format!("st:{item}"), &value]);
+            members.push(value);
+            let value = format!("r{item}-{member}");
+            ok(engine, &["ZADD", &format!("z:{item}"), &format!("{}", member + 1), &value]);
+            ranked.push(value);
+        }
+        model.sets.push(members);
+        model.zsets.push(ranked);
+        for _ in 0..2 {
+            ok(engine, &["INCR", &format!("c:{item}")]);
+        }
+        model.counters.push(2);
     }
     // The deadline keys: short ones expire while the rounds below are running, long ones must
     // outlive the whole test.
@@ -209,6 +233,18 @@ fn mutate(engine: &TemporalEngine, model: &mut Model, generation: usize, variant
         let value = format!("h{hash}-f0-g{generation}");
         ok(engine, &["HSET", &format!("h:{hash}"), "f0", &value]);
         model.hashes[hash].insert("f0".to_string(), value);
+    }
+    // Sets, sorted sets and counters: a member added to each, and each counter counted once more.
+    let more_count = if !variant.more { 0 } else if heavy { MORE_KEYS } else { 8 };
+    for item in 0..more_count {
+        let member = format!("g{generation}-{item}");
+        ok(engine, &["SADD", &format!("st:{item}"), &member]);
+        model.sets[item].push(member);
+        let ranked = format!("rg{generation}-{item}");
+        ok(engine, &["ZADD", &format!("z:{item}"), &format!("{}", 10 + generation), &ranked]);
+        model.zsets[item].push(ranked);
+        ok(engine, &["INCR", &format!("c:{item}")]);
+        model.counters[item] += 1;
     }
 }
 
@@ -290,7 +326,7 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
     // Whether this route has to have shrunk the log for the run to prove anything.
     let needs_trim = !matches!(route, Route::PeriodicLoopDefaultCap);
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut model = Model { strings: Vec::new(), lists: Vec::new(), hashes: Vec::new() };
+    let mut model = Model { strings: Vec::new(), lists: Vec::new(), hashes: Vec::new(), sets: Vec::new(), zsets: Vec::new(), counters: Vec::new() };
     let retain_moved;
     let diagnostic;
     {
@@ -424,6 +460,45 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
         return Err(format!("{} hashes did not come back whole, first {:?}", missing.len(), &missing[..missing.len().min(5)]));
     }
 
+    let mut missing = Vec::new();
+    for (item, want) in model.sets.iter().enumerate() {
+        let mut got = texts(&resp(&reopened, &["SMEMBERS", &format!("st:{item}")]));
+        let mut want = want.clone();
+        got.sort();
+        want.sort();
+        if got != want {
+            missing.push(format!("st:{item} ({} of {})", got.len(), want.len()));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("{} sets did not come back whole, first {:?}", missing.len(), &missing[..missing.len().min(5)]));
+    }
+
+    let mut missing = Vec::new();
+    for (item, want) in model.zsets.iter().enumerate() {
+        let mut got = texts(&resp(&reopened, &["ZRANGE", &format!("z:{item}"), "0", "-1"]));
+        let mut want = want.clone();
+        got.sort();
+        want.sort();
+        if got != want {
+            missing.push(format!("z:{item} ({} of {})", got.len(), want.len()));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("{} sorted sets did not come back whole, first {:?}", missing.len(), &missing[..missing.len().min(5)]));
+    }
+
+    let mut missing = Vec::new();
+    for (item, want) in model.counters.iter().enumerate() {
+        let got = bulk(&resp(&reopened, &["GET", &format!("c:{item}")]));
+        if got.as_deref() != Some(want.to_string().as_str()) {
+            missing.push(format!("c:{item} (got {got:?}, want {want})"));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("{} counters did not come back with their exact count, first {:?}", missing.len(), &missing[..missing.len().min(5)]));
+    }
+
     if variant.deadlines {
         // The long deadlines are all still there, the short ones are all gone.
         let survivors = (0..LONG_DEADLINES)
@@ -484,7 +559,8 @@ fn which_writes_a_failing_reopen_needs() {
         ("no deadlines", Variant { deadlines: false, ..ALL }),
         ("no lists", Variant { lists: false, ..ALL }),
         ("no hashes", Variant { hashes: false, ..ALL }),
-        ("strings only", Variant { deadlines: false, lists: false, hashes: false }),
+        ("no sets, sorted sets, counters", Variant { more: false, ..ALL }),
+        ("strings only", Variant { deadlines: false, lists: false, hashes: false, more: false }),
     ];
     for route in [Route::PeriodicLoop, Route::PeriodicLoopDefaultCap, Route::OnDemandCycle] {
         for (name, variant) in variants {
