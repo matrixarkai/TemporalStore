@@ -31,6 +31,8 @@ def main():
                         help="add a spare that is absent from every table shard's initial peers")
     parser.add_argument("--verify-raft-replica-publication", action="store_true",
                         help="verify routing before spare admission and after voter reports disappear")
+    parser.add_argument("--delay-registered-spare", action="store_true",
+                        help="register the spare before starting its Raft listener")
     parser.add_argument("--fail-meta-after-learner-bootstrap", action="store_true",
                         help="stop the metaserver leader once the new spare opens a learner")
     parser.add_argument("--provision-failover", action="store_true",
@@ -44,6 +46,8 @@ def main():
         parser.error("moves per round must be positive")
     if args.fail_meta_after_learner_bootstrap and not args.unconfigured_spare:
         parser.error("learner bootstrap failover requires an unconfigured spare")
+    if args.delay_registered_spare and not args.unconfigured_spare:
+        parser.error("delayed startup requires an unconfigured spare")
     root = Path(tempfile.mkdtemp(prefix="rebalance-spare-"))
     print(f"Logs at {root}", flush=True)
     with ExitStack() as sockets:
@@ -287,6 +291,11 @@ def main():
             wait_for(f"write on shard {shard}", lambda: execute(
                 shard, dict(kind="string_set", key="spare-probe", value=[shard])) is not None)
         print("Initial placement has 24 voters, eight on each of three endpoints.", flush=True)
+        if args.delay_registered_spare:
+            mutate("/servers/register", dict(server_addr=addresses[4], grpc_addr=None, node_id=4,
+                   location="zone1", binary_version="", numa_nodes=[], registered_at_ms=0))
+            time.sleep(1.25)
+            print("Registered the spare before starting its Raft listener.", flush=True)
         started = time.monotonic()
         start_data(4)
         wait_for("spare registers with metadata", lambda: any(
@@ -330,6 +339,7 @@ def main():
             print("Metadata withdrew all Raft shard routes after the last voter report disappeared.")
             return
         if args.unconfigured_spare:
+            wait_for("spare HTTP listener is ready", lambda: request(addresses[4], "/health"))
             for node, path in ((4, "/raft/rebalance/bootstrap_learner"),
                                (1, "/raft/rebalance/register_peer")):
                 try:

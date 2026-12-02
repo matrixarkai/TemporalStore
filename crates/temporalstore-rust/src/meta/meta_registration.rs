@@ -106,6 +106,7 @@ impl SingleNodeMeta {
         let placement_changed = state.servers.get(&request.server_addr).is_none_or(|server| {
             server.state != MetaEntityState::Normal
                 || server.reboot_detected
+                || server.node_id != request.node_id
                 || server.grpc_addr != request.grpc_addr
                 || server.location != request.location
         });
@@ -172,6 +173,7 @@ impl SingleNodeMeta {
         }
         if placement_changed {
             let topology_version = state.topology_version;
+            state.last_server_placement_change = topology_version;
             for table in state.tables.values_mut() {
                 table.info.topology_version = topology_version;
             }

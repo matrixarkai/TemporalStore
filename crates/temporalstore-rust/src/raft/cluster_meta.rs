@@ -245,6 +245,10 @@ impl MetaRaftCluster {
         self.peek_meta_change_muted()
     }
 
+    pub fn rebalance_placement_revision(&self) -> Option<u64> {
+        self.with_readable_meta(SingleNodeMeta::rebalance_placement_revision).flatten()
+    }
+
     pub fn set_meta_change_muted(&self, muted: bool) -> AckResponse {
         AckResponse {
             status: self.mutation_status(MetaMutation::SetMetaChangeMuted(muted)),

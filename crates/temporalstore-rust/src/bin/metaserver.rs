@@ -1017,12 +1017,14 @@ fn start_raft_rebalance_membership_loop(
     std::thread::spawn(move || {
         let mut last_planned = std::time::Instant::now();
         let mut learner_retry_until = None;
+        let mut placement_revision = 0;
         let mut round = 0_usize;
         loop {
             let tick_started = std::time::Instant::now();
-            let plan_due = tick_started.duration_since(last_planned) >= planning_interval;
+            let plan_due = learner_retry_until.is_some()
+                || tick_started.duration_since(last_planned) >= planning_interval;
             let dispatch = dispatch_raft_rebalance_task(
-                &runtime, now_epoch_ms(), http_options, plan_due, round,
+                &runtime, now_epoch_ms(), http_options, plan_due, round, &mut placement_revision,
             );
             if let Some(learner_pending) = dispatch.learner_pending_after_plan {
                 round = round.wrapping_add(1);
@@ -1062,13 +1064,16 @@ fn dispatch_raft_rebalance_task(
     http_options: HttpRequestOptions,
     plan_due: bool,
     round: usize,
+    placement_revision: &mut u64,
 ) -> RebalanceDispatch {
     if runtime.leader_endpoint().map(|(leader, _)| leader) != Some(runtime.local_node_id()) {
         return RebalanceDispatch::default();
     }
-    if runtime.cluster().meta_change_muted() != Some(false) {
+    let Some(current_placement_revision) = runtime.cluster().rebalance_placement_revision() else {
         return RebalanceDispatch::default();
-    }
+    };
+    let plan_due = plan_due || (current_placement_revision != 0
+        && current_placement_revision != *placement_revision);
     let Ok(legacy) = runtime.rebalance_scheduler_state() else {
         return RebalanceDispatch::default();
     };
@@ -1131,6 +1136,9 @@ fn dispatch_raft_rebalance_task(
             runtime, previous, placement, target, http_options, now_ms,
             limit, &mut attempted_by_table, &servers, &mut bootstrap_pending,
         );
+    }
+    if plan_due {
+        *placement_revision = current_placement_revision;
     }
     RebalanceDispatch { learner_pending_after_plan: plan_due.then_some(bootstrap_pending), has_tasks }
 }
@@ -1526,7 +1534,7 @@ fn initialize_raft_rebalance_candidate(
     }
     let target_membership = observe_rebalance_membership(&placement.to_server, shard_id, http);
     if target_membership.is_none() || !raft.nodes.iter().any(|node| node.node_id == target_node_id) {
-        *bootstrap_pending |= bootstrap_rebalance_learner(
+        *bootstrap_pending |= prepare_rebalance_learner(
             shard_id, table.table_id, target_node_id, &placement.to_server, &addresses, http,
         );
         return false;
@@ -1543,6 +1551,7 @@ fn initialize_raft_rebalance_candidate(
     if target_membership.bootstrap_learner && !register_rebalance_learner(
         shard_id, target_node_id, &placement.to_server, &addresses, http,
     ) {
+        *bootstrap_pending = true;
         return false;
     }
     if source_membership.leader_id != target_membership.leader_id
@@ -1577,7 +1586,8 @@ fn initialize_raft_rebalance_candidate(
     admit_raft_rebalance_move(runtime, &state, placement, target_node_id, expected_generation, now_ms, http)
 }
 
-fn bootstrap_rebalance_learner(
+/// Returns whether the planner should retry admission while the learner starts.
+fn prepare_rebalance_learner(
     shard_id: u64,
     table_id: u64,
     target_node_id: u64,
@@ -1595,10 +1605,13 @@ fn bootstrap_rebalance_learner(
             node_id, addr: addr.clone(),
         }).chain(std::iter::once(peer.clone())).collect(),
     };
-    if !post_rebalance_status(target_addr, "/raft/rebalance/bootstrap_learner", &assignment, http).ok {
-        return false;
+    let status = post_rebalance_status(target_addr, "/raft/rebalance/bootstrap_learner", &assignment, http);
+    if !status.ok {
+        // A datanode can register before its Raft HTTP listener starts answering.
+        return status.code == "node_request_failed";
     }
-    register_rebalance_learner(shard_id, target_node_id, target_addr, voters, http)
+    register_rebalance_learner(shard_id, target_node_id, target_addr, voters, http);
+    true
 }
 
 fn register_rebalance_learner(

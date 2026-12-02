@@ -60,6 +60,9 @@ impl SingleNodeMeta {
             servers: snapshot.servers,
             data_raft_reporters: BTreeMap::new(),
             data_raft_shards: snapshot.data_raft_shards,
+            last_server_placement_change: snapshot.topology_events.iter().rev()
+                .find(|event| event.kind == "register_server")
+                .map_or(0, |event| event.topology_version),
             proxies: snapshot.proxies,
             proxy_groups: snapshot.proxy_groups,
             namespaces: snapshot.namespaces,
