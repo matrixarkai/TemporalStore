@@ -2025,6 +2025,7 @@ where
 pub struct HttpRaftTransport {
     peers: BTreeMap<RaftNodeId, String>,
     options: HttpRequestOptions,
+    shard_id: Option<ShardId>,
     /// Whether replicated batches go out in the binary encoding.
     ///
     /// True everywhere: a receiver sniffs the body and accepts either, so this is the sender's
@@ -2038,6 +2039,7 @@ impl HttpRaftTransport {
         Self {
             peers,
             options: HttpRequestOptions::default(),
+            shard_id: None,
             binary_replication: true,
         }
     }
@@ -2046,7 +2048,20 @@ impl HttpRaftTransport {
         Self {
             peers,
             options,
+            shard_id: None,
             binary_replication: true,
+        }
+    }
+
+    fn scoped_to_shard(mut self, shard_id: Option<ShardId>) -> Self {
+        self.shard_id = shard_id;
+        self
+    }
+
+    fn rpc_path(&self, legacy: &'static str) -> std::borrow::Cow<'static, str> {
+        match self.shard_id {
+            Some(shard_id) => format!("/raft/shards/{shard_id}{}", &legacy["/raft".len()..]).into(),
+            None => legacy.into(),
         }
     }
 
@@ -2070,6 +2085,7 @@ impl RaftTransport for HttpRaftTransport {
         request: AppendEntriesRequest,
     ) -> Result<AppendEntriesResponse, RaftError> {
         let addr = self.peer_addr(request.target_id)?.to_string();
+        let path = self.rpc_path("/raft/append_entries");
         if self.binary_replication {
             let body = wal_proto::encode_append_entries(&request)
                 .map_err(|err| RaftError::Transport(err.to_string()))?;
@@ -2078,7 +2094,7 @@ impl RaftTransport for HttpRaftTransport {
             let raw = crate::http::request_bytes_with_options(
                 &addr,
                 "POST",
-                "/raft/append_entries",
+                &path,
                 &body,
                 "application/x-protobuf",
                 self.options,
@@ -2089,7 +2105,7 @@ impl RaftTransport for HttpRaftTransport {
         }
         Ok(post_json_with_options(
             &addr,
-            "/raft/append_entries",
+            &path,
             &request,
             self.options,
         )
@@ -2099,7 +2115,7 @@ impl RaftTransport for HttpRaftTransport {
     fn request_vote(&self, request: VoteRequest) -> Result<VoteResponse, RaftError> {
         Ok(post_json_with_options(
             self.peer_addr(request.target_id)?,
-            "/raft/request_vote",
+            &self.rpc_path("/raft/request_vote"),
             &request,
             self.options,
         )
@@ -2112,7 +2128,7 @@ impl RaftTransport for HttpRaftTransport {
     ) -> Result<InstallSnapshotResponse, RaftError> {
         Ok(post_json_with_options(
             self.peer_addr(request.target_id)?,
-            "/raft/install_snapshot",
+            &self.rpc_path("/raft/install_snapshot"),
             &request,
             self.options,
         )
@@ -2125,7 +2141,7 @@ impl RaftTransport for HttpRaftTransport {
     ) -> Result<InstallSnapshotChunkResponse, RaftError> {
         Ok(post_json_with_options(
             self.peer_addr(request.target_id)?,
-            "/raft/install_snapshot_chunk",
+            &self.rpc_path("/raft/install_snapshot_chunk"),
             &request,
             self.options,
         )

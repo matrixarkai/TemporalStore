@@ -101,6 +101,7 @@ impl ProductionRaftRuntimeOptions {
 #[derive(Debug, Clone)]
 pub struct ProductionRaftRuntime {
     options: ProductionRaftRuntimeOptions,
+    scoped_rpc_shard: Option<ShardId>,
     cluster: RaftCluster,
 }
 
@@ -134,7 +135,12 @@ impl ProductionRaftRuntime {
         // One node per process here, so the WAL persist and the committed-entry apply can both be
         // scoped to our own node instead of covering every peer's shadow copy.
         cluster.set_local_node_id(options.local_node_id);
-        Ok(Self { options, cluster })
+        Ok(Self { options, cluster, scoped_rpc_shard: None })
+    }
+
+    pub fn with_shard_scoped_rpc(mut self) -> Self {
+        self.scoped_rpc_shard = Some(self.options.shard_id);
+        self
     }
 
     pub fn cluster(&self) -> RaftCluster {
@@ -273,7 +279,8 @@ impl ProductionRaftRuntime {
             io_timeout_ms: self.options.rpc.deadline_ms,
             max_retries: self.options.rpc.max_retries,
         };
-        let http = HttpRaftTransport::with_options(self.options.peer_map(), http_options);
+        let http = HttpRaftTransport::with_options(self.options.peer_map(), http_options)
+            .scoped_to_shard(self.scoped_rpc_shard);
         let auth = AuthenticatedRaftTransport::new(
             http,
             self.options
@@ -534,6 +541,7 @@ impl ProductionRaftRuntime {
         let election_tick = Duration::from_millis(self.options.election_tick_ms);
         let max_catchup_entries_per_heartbeat = self.options.max_catchup_entries_per_heartbeat;
         let peer_map = self.options.peer_map();
+        let scoped_rpc_shard = self.scoped_rpc_shard;
         let peer_ids = peer_map
             .keys()
             .copied()
@@ -641,7 +649,7 @@ impl ProductionRaftRuntime {
                                     HttpRaftTransport::with_options(
                                         peer_map.clone(),
                                         http_options,
-                                    ),
+                                    ).scoped_to_shard(scoped_rpc_shard),
                                     auth_token.clone(),
                                 ),
                                 rpc_options,
@@ -674,7 +682,8 @@ impl ProductionRaftRuntime {
                         }
                         let transport = RaftRpcRuntime::with_auth_token(
                             AuthenticatedRaftTransport::new(
-                                HttpRaftTransport::with_options(peer_map.clone(), http_options),
+                                HttpRaftTransport::with_options(peer_map.clone(), http_options)
+                                    .scoped_to_shard(scoped_rpc_shard),
                                 auth_token.clone(),
                             ),
                             rpc_options,
@@ -772,7 +781,8 @@ impl ProductionRaftRuntime {
                         }
                         let transport = RaftRpcRuntime::with_auth_token(
                             AuthenticatedRaftTransport::new(
-                                HttpRaftTransport::with_options(peer_map.clone(), http_options),
+                                HttpRaftTransport::with_options(peer_map.clone(), http_options)
+                                    .scoped_to_shard(scoped_rpc_shard),
                                 auth_token.clone(),
                             ),
                             rpc_options,

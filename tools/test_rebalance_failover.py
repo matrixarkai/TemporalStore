@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--metaserver", type=Path, help="exercise automatic rebalance through this binary")
     parser.add_argument("--fail-meta", action="store_true", help="stop the metaserver leader during joint consensus")
     parser.add_argument("--mute-meta", action="store_true", help="pause metadata changes during joint consensus")
+    parser.add_argument("--scoped-raft-rpc", action="store_true", help="use shard-scoped datanode peer RPCs")
     args = parser.parse_args()
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
@@ -77,6 +78,7 @@ def main():
         data = root / str(node)
         data.mkdir(exist_ok=True)
         config = dict(os.environ, TS_SERVER_RAFT="true", TS_RAFT_NODE_ID=str(node),
+                      TS_RAFT_SHARD_SCOPED_RPC="true" if args.scoped_raft_rpc else "false",
                       TS_RAFT_SHARD_ID=str(shard_id), TS_SHARD_ID=str(shard_id),
                       TS_RAFT_NODES=peers, TS_SERVER_NODE_ID=str(node),
                       TS_RAFT_INITIAL_LEARNERS="4", TS_RAFT_WAL_DIR=str(data / "raft"),
@@ -175,6 +177,15 @@ def main():
                 assert error.code == 409
             else:
                 raise AssertionError(f"wrong shard accepted for {endpoint}")
+        for endpoint in ("append_entries", "request_vote", "install_snapshot", "install_snapshot_chunk"):
+            for requested_shard, expected_status in ((shard_id, 403), (shard_id + 999, 409)):
+                try:
+                    request(leader_address, f"/raft/shards/{requested_shard}/{endpoint}", {},
+                            authenticate=False)
+                except urllib.error.HTTPError as error:
+                    assert error.code == expected_status
+                else:
+                    raise AssertionError(f"invalid request accepted for {endpoint}")
         try:
             request(addresses[original_leader], "/raft/rebalance/change_voters", {}, authenticate=False)
         except urllib.error.HTTPError as error:

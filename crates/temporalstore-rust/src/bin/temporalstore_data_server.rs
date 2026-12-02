@@ -3195,6 +3195,11 @@ fn start_server_raft_from_env(
         ProductionRaftRuntime::start(options)
     }
     .expect("failed to start server raft runtime");
+    let runtime = if env_bool("TS_RAFT_SHARD_SCOPED_RPC", false) {
+        runtime.with_shard_scoped_rpc()
+    } else {
+        runtime
+    };
     if let Some(learners) = temporalstore_rust::env_flag::env_value("TS_RAFT_INITIAL_LEARNERS") {
         let learners = learners.split(',').filter(|id| !id.trim().is_empty())
             .map(|id| id.trim().parse::<RaftNodeId>())

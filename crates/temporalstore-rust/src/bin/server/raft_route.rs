@@ -47,11 +47,15 @@ fn handle_server_raft_route(
     request: &HttpRequest,
 ) -> Option<(u16, Vec<u8>)> {
     let path = match (request.method.as_str(), request.path.strip_prefix("/raft/shards/")) {
-        ("GET", Some(scoped_path)) => {
+        (method, Some(scoped_path)) => {
             let (shard_id, endpoint) = scoped_path.split_once('/')?;
-            let path = match endpoint {
-                "status" => "/raft/status",
-                "rebalance/membership" => "/raft/rebalance/membership",
+            let path = match (method, endpoint) {
+                ("GET", "status") => "/raft/status",
+                ("GET", "rebalance/membership") => "/raft/rebalance/membership",
+                ("POST", "append_entries") => "/raft/append_entries",
+                ("POST", "request_vote") => "/raft/request_vote",
+                ("POST", "install_snapshot") => "/raft/install_snapshot",
+                ("POST", "install_snapshot_chunk") => "/raft/install_snapshot_chunk",
                 _ => return None,
             };
             if shard_id.parse::<u64>().ok() != Some(state.raft_shard_id) {
@@ -472,8 +476,13 @@ fn handle_server_raft_route(
             }
             Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
         },
-        _ if request.path.starts_with("/raft/") => {
-            if let Some(peer_id) = incoming_raft_peer_id(request) {
+        _ if path.starts_with("/raft/") => {
+            let request = HttpRequest {
+                method: request.method.clone(),
+                path: path.to_string(),
+                body: request.body.clone(),
+            };
+            if let Some(peer_id) = incoming_raft_peer_id(&request) {
                 if state
                     .blocked_peers
                     .lock()
@@ -488,11 +497,7 @@ fn handle_server_raft_route(
             }
             handle_authenticated_raft_http(
                 &state.runtime.cluster(),
-                HttpRequest {
-                    method: request.method.clone(),
-                    path: request.path.clone(),
-                    body: request.body.clone(),
-                },
+                request,
                 state.runtime.peer_auth_token().unwrap_or_default(),
             )
         }
