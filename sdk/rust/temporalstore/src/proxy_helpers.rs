@@ -98,13 +98,6 @@ pub(crate) fn control_state_window_unit_ms(unit: ControlStateWindowUnit) -> u64 
     }
 }
 
-pub(crate) fn io_error(err: std::io::Error) -> Error {
-    Error {
-        code: 0,
-        message: err.to_string(),
-    }
-}
-
 pub(crate) fn parse_http_endpoint(endpoint: &str) -> Result<(String, u16, String)> {
     let without_scheme = endpoint.strip_prefix("http://").ok_or_else(|| Error {
         code: 0,
