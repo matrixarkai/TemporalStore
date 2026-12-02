@@ -3915,8 +3915,9 @@ mod expiry_round_clock_tests {
             }
             crate::engine::set_expiry(shard, later.clone(), cutoff + 1);
         });
-        let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
-        engine.clear_dumped_bucket_dirty_state(1, &dump);
+        // The deadline control changed only memory. A completing dump records those exact TTLs
+        // for recovery; create-only capture plus a manual clear does not persist them.
+        let dump = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
         drop(dump);
         let cold_bucket = engine.routing_bucket_for_key(1, &cold);
         assert_ne!(cold_bucket, engine.routing_bucket_for_key(1, &later));
@@ -3962,10 +3963,34 @@ mod expiry_round_clock_tests {
                 shard_id: 1, command: Command::StringGet { key: key.clone() },
             }).response, CommandResponse::Bytes { value: None });
         }
-        let next = reopened.sweep_expired_records_in_capped_holds_at(ShardExpirySweepRequest {
+        reopened.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            assert_eq!(shard.expires_at_ms().get(later.as_str()), Some(&(cutoff + 1)),
+                "recovery must use the dumped deadline, not the original 600-second WAL TTL");
+            assert_eq!(hot_expiry_bucket_cursor(shard), None);
+            assert_eq!(cold_expiry_bucket_cursor(shard), None);
+        });
+        let request = ShardExpirySweepRequest {
             shard_id: 1, max_hot_buckets_per_round: 2048, max_cold_buckets_per_round: 2048,
             load_cold_buckets: true,
-        }, cutoff + 1).unwrap();
+        };
+        let not_due = reopened.sweep_expired_records_in_capped_holds_at(request.clone(), cutoff).unwrap();
+        assert_eq!(not_due.expired_records_removed, 0, "the recovered deadline is still one tick ahead");
+        assert!(not_due.hot_buckets_scanned > 0 && not_due.cold_buckets_scanned > 0);
+        reopened.shards.with_state(1, |shard| {
+            assert_eq!(shard.unwrap().expires_at_ms().get(later.as_str()), Some(&(cutoff + 1)));
+        });
+        // A cursor reaching the end wraps on the next empty pass, not inside the same round.
+        let wrap = reopened.sweep_expired_records_in_capped_holds_at(request.clone(), cutoff).unwrap();
+        assert_eq!(wrap.expired_records_removed, 0);
+        assert_eq!(wrap.hot_buckets_scanned, 0);
+        assert_eq!(wrap.cold_buckets_scanned, 0);
+        reopened.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            assert_eq!(hot_expiry_bucket_cursor(shard), None);
+            assert_eq!(cold_expiry_bucket_cursor(shard), None);
+        });
+        let next = reopened.sweep_expired_records_in_capped_holds_at(request, cutoff + 1).unwrap();
         assert_eq!(next.expired_records_removed, 1);
         reopened.write_ahead_log_store().flush(1).unwrap();
         drop(reopened);
