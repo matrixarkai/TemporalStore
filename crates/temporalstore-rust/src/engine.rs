@@ -3897,15 +3897,14 @@ impl TemporalEngine {
     /// frees, so this is the number to gate on and to assert against.
     /// Dirty bucket nodes in the shard, as last published by a write. No guard, no walk.
     pub fn dirty_bucket_count(&self, shard_id: ShardId) -> u64 {
-        self.shards.gauges(shard_id).dirty_buckets.load(std::sync::atomic::Ordering::Relaxed)
+        self.shards.published_gauges(shard_id)
+            .map_or(0, |gauges| gauges.dirty_buckets.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The bucket index's resident bytes, as last published by a write. No guard, no walk.
     pub fn bucket_index_resident_bytes_gauge(&self, shard_id: ShardId) -> u64 {
-        self.shards
-            .gauges(shard_id)
-            .bucket_index_resident_bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.shards.published_gauges(shard_id)
+            .map_or(0, |gauges| gauges.bucket_index_resident_bytes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The oldest first-dirty WAL sequence any dirty bucket holds, as last published by a write;
@@ -3931,7 +3930,8 @@ impl TemporalEngine {
     }
 
     pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
-        match self.shards.gauges(shard_id).oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.shards.published_gauges(shard_id)?
+            .oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
             claim => Some(claim),
         }

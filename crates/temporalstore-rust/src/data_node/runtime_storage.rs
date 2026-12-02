@@ -3417,25 +3417,10 @@ fn record_pressure_phases(
     ) -> StorageMetricsReapReport {
         let engine = &self.inner.engine;
         let bucket_sweep = if options.reap_metrics_max_buckets_per_round > 0 {
-            let after = self
-                .inner
-                .reap_cursors
-                .lock()
-                .expect("reap cursor lock poisoned")
-                .get(&shard_id)
-                .copied()
-                .flatten();
-            let sweep = engine.bucket_gauge_sweep(
+            engine.bucket_gauge_sweep_for_maintenance(
                 shard_id,
-                after,
                 options.reap_metrics_max_buckets_per_round,
-            );
-            self.inner
-                .reap_cursors
-                .lock()
-                .expect("reap cursor lock poisoned")
-                .insert(shard_id, sweep.next_after);
-            sweep
+            )
         } else {
             Default::default()
         };

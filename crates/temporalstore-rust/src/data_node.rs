@@ -2381,9 +2381,6 @@ struct DataNodeRuntimeInner {
     /// that has nothing to free still counts as having run the stage, so the stage list keeps
     /// saying maintenance is alive; one that is not reclaimable stays skipped, as it always was.
     quiet_wal_reclaim: Mutex<HashMap<ShardId, (runtime_storage::QuietWalReclaimKey, bool)>>,
-    /// Where each shard's per-bucket gauge sweep left off. Live-path state, never persisted: a
-    /// restart starts the sweep from the first bucket.
-    reap_cursors: Mutex<HashMap<ShardId, Option<u32>>>,
     /// Where each shard's whole-round merge scan left off, so a round resumes instead of starting
     /// over at the first bucket. Live-path state, never persisted.
     merge_scan_cursors: Mutex<HashMap<ShardId, crate::engine::MergeScanCursor>>,
@@ -2768,7 +2765,6 @@ impl DataNodeRuntime {
             lifecycle_blocking_writes: AtomicUsize::new(0),
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             quiet_wal_reclaim: Mutex::default(),
-            reap_cursors: Mutex::default(),
             merge_scan_cursors: Mutex::default(),
             lifecycle_tokens: Mutex::default(),
             lifecycle_persistence: Mutex::new(lifecycle_persistence_report_for_path(
@@ -2926,7 +2922,6 @@ impl DataNodeRuntime {
             lifecycle_blocking_writes: AtomicUsize::new(0),
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             quiet_wal_reclaim: Mutex::default(),
-            reap_cursors: Mutex::default(),
             merge_scan_cursors: Mutex::default(),
             lifecycle_tokens: Mutex::default(),
             lifecycle_persistence: Mutex::new(lifecycle_persistence_report_for_path(

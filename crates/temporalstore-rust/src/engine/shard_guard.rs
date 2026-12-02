@@ -232,7 +232,7 @@ pub(super) type ShardHandle = ShardStateHandle<ShardState>;
 
 pub(super) struct ShardsLock {
     owners: ShardStateRegistry<ShardState>,
-    gauges: std::sync::RwLock<BTreeMap<ShardId, std::sync::Arc<ShardGauges>>>,
+    gauges: super::shard_table::ShardTable<std::sync::Arc<ShardGauges>>,
     /// The block store's per-slab live table. Every state this registry holds has its live tally
     /// attached to it; a state that leaves takes its contribution with it when it drops.
     slab_live: std::sync::OnceLock<std::sync::Arc<crate::block_store::SlabLiveStats>>,
@@ -374,11 +374,24 @@ impl ShardsLock {
     /// The shard's gauges, created on first use. Kept across a reload of the shard: the next
     /// write publishes the new state's figures.
     pub(crate) fn gauges(&self, shard_id: ShardId) -> std::sync::Arc<ShardGauges> {
-        if let Some(gauges) = self.gauges.read().expect("gauges lock poisoned").get(&shard_id) {
-            return std::sync::Arc::clone(gauges);
+        if let Some(gauges) = self.gauges.get(shard_id) {
+            return gauges;
         }
-        let mut all = self.gauges.write().expect("gauges lock poisoned");
-        std::sync::Arc::clone(all.entry(shard_id).or_default())
+        self.gauges.update(|all| std::sync::Arc::clone(all.entry(shard_id).or_default()))
+    }
+
+    pub(crate) fn published_gauges(&self, shard_id: ShardId) -> Option<std::sync::Arc<ShardGauges>> {
+        self.gauges.get(shard_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_handle_count_for_test(&self) -> usize {
+        self.gauges.read().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_gauge_directory_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gauges.hold_writer_for_test()
     }
 
     fn publish(&self, shard_id: ShardId, state: &ShardState) {
@@ -430,6 +443,22 @@ impl ShardsLock {
         handle.with_read(|state| {
             let _held = state.is_some().then(|| observation.enter());
             read(state)
+        })
+    }
+
+    #[track_caller]
+    pub(crate) fn with_handle_shard<R>(
+        &self,
+        handle: &ShardHandle,
+        read: impl FnOnce(Option<&ShardState>, &EntriesVisited) -> R,
+    ) -> R {
+        let observation = OwnerObservation::new(Location::caller(), false);
+        handle.with_read(|state| {
+            let _held = state.is_some().then(|| observation.enter());
+            let visited = EntriesVisited::default();
+            let result = read(state, &visited);
+            observation.note_entries(visited.get());
+            result
         })
     }
 
