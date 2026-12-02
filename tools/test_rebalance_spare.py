@@ -29,6 +29,8 @@ def main():
     parser.add_argument("--fail-spare-after-move", action="store_true")
     parser.add_argument("--distinct-hosts", action="store_true",
                         help="give local processes distinct loopback host addresses")
+    parser.add_argument("--reject-same-host-spare", action="store_true",
+                        help="verify an unconfigured spare cannot share a retained voter host")
     parser.add_argument("--unconfigured-spare", action="store_true",
                         help="add a spare that is absent from every table shard's initial peers")
     parser.add_argument("--verify-raft-replica-publication", action="store_true",
@@ -46,18 +48,21 @@ def main():
         parser.error("task interval must be positive")
     if args.max_moves_per_round <= 0:
         parser.error("moves per round must be positive")
+    if args.reject_same_host_spare and not args.unconfigured_spare:
+        parser.error("--reject-same-host-spare requires --unconfigured-spare")
     if args.fail_meta_after_learner_bootstrap and not args.unconfigured_spare:
         parser.error("learner bootstrap failover requires an unconfigured spare")
     if args.delay_registered_spare and not args.unconfigured_spare:
         parser.error("delayed startup requires an unconfigured spare")
     root = Path(tempfile.mkdtemp(prefix="rebalance-spare-"))
     print(f"Logs at {root}", flush=True)
-    distinct_hosts = args.distinct_hosts or args.provision_failover
+    distinct_hosts = args.distinct_hosts or args.provision_failover or args.reject_same_host_spare
     with ExitStack() as sockets:
         addresses = {}
         for node in range(1, 8):
             reserved = sockets.enter_context(socket.socket())
-            host = f"127.0.0.{node}" if distinct_hosts else "127.0.0.1"
+            host_node = 2 if args.reject_same_host_spare and node == 4 else node
+            host = f"127.0.0.{host_node}" if distinct_hosts else "127.0.0.1"
             reserved.bind((host, 0))
             addresses[node] = f"{host}:{reserved.getsockname()[1]}"
 
@@ -371,6 +376,24 @@ def main():
             processes[leader_node].wait(timeout=5)
             wait_for("new metadata leader after learner bootstrap", meta_leader)
             print(f"Stopped metadata leader after learner bootstrap on shard {learner}.", flush=True)
+
+        if args.reject_same_host_spare:
+            wait_for("same-host spare is eligible for placement", lambda: any(
+                server["node_id"] == 4 and server["state"] == "normal"
+                for server in request(meta_leader(), "/servers")["servers"]
+            ))
+            deadline = time.monotonic() + max(6, 3 * args.planning_interval_ms / 1000)
+            while time.monotonic() < deadline:
+                assert placement(data_nodes[:3]) == initial
+                for shard in shards:
+                    reply = request(addresses[4], f"/get_info/{shard}")
+                    assert not reply["status"]["ok"], (shard, reply)
+                time.sleep(0.25)
+            for shard in shards:
+                reply = execute(shard, dict(kind="string_get", key="spare-probe"))
+                assert reply["value"] == [shard], (shard, reply)
+            print("The registered same-host spare received no shard and all original values remained readable.")
+            return
 
         def converged():
             membership = {}
