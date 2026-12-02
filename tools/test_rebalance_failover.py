@@ -31,7 +31,7 @@ def request(addr, path, payload=None, authenticate=True):
         return json.load(response)
 
 
-def wait_for(description, poll):
+def wait_for(description, poll, poll_interval=0.2):
     deadline = time.monotonic() + 50
     last = None
     while time.monotonic() < deadline:
@@ -40,7 +40,7 @@ def wait_for(description, poll):
                 return result
         except (OSError, urllib.error.URLError, ValueError) as error:
             last = error
-        time.sleep(0.2)
+        time.sleep(poll_interval)
     raise RuntimeError(f"{description}: {last}")
 
 

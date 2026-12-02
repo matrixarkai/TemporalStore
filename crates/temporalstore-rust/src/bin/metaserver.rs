@@ -151,7 +151,8 @@ fn main() {
             }
             MetaBackend::Raft(runtime) => {
                 let interval_ms = env_u64("TS_META_AUTO_REBALANCE_INTERVAL_MS", detector_interval_ms);
-                Some(start_raft_rebalance_membership_loop(runtime.clone(), interval_ms))
+                let task_interval_ms = env_u64("TS_META_REBALANCE_TASK_INTERVAL_MS", 500.min(interval_ms));
+                Some(start_raft_rebalance_membership_loop(runtime.clone(), interval_ms, task_interval_ms))
             }
         }
     } else {
@@ -992,13 +993,21 @@ fn fetch_node_lifecycle(
 /// owner map so `/shards/<id>` no longer resolves to a departed node.
 fn start_raft_rebalance_membership_loop(
     runtime: ProductionMetaRaftRuntime,
-    interval_ms: u64,
+    planning_interval_ms: u64,
+    task_interval_ms: u64,
 ) -> std::thread::JoinHandle<()> {
-    let interval = std::time::Duration::from_millis(interval_ms.max(1));
+    let planning_interval = std::time::Duration::from_millis(planning_interval_ms.max(1));
+    let task_interval = std::time::Duration::from_millis(task_interval_ms.max(1));
     let http_options = peer_loop_http_options(1);
-    std::thread::spawn(move || loop {
-        dispatch_raft_rebalance_task(&runtime, now_epoch_ms(), http_options);
-        std::thread::sleep(interval);
+    std::thread::spawn(move || {
+        let mut last_planned: Option<std::time::Instant> = None;
+        loop {
+            let plan_due = last_planned.is_none_or(|last| last.elapsed() >= planning_interval);
+            if dispatch_raft_rebalance_task(&runtime, now_epoch_ms(), http_options, plan_due) {
+                last_planned = Some(std::time::Instant::now());
+            }
+            std::thread::sleep(task_interval.min(planning_interval));
+        }
     })
 }
 
@@ -1006,31 +1015,32 @@ fn dispatch_raft_rebalance_task(
     runtime: &ProductionMetaRaftRuntime,
     now_ms: u64,
     http_options: HttpRequestOptions,
-) {
+    plan_due: bool,
+) -> bool {
     if runtime.leader_endpoint().map(|(leader, _)| leader) != Some(runtime.local_node_id()) {
-        return;
+        return false;
     }
     if runtime.cluster().meta_change_muted() != Some(false) {
-        return;
+        return false;
     }
     let Ok(legacy) = runtime.rebalance_scheduler_state() else {
-        return;
+        return false;
     };
     if let Some(legacy) = legacy {
         if !legacy.scheduler.tasks.is_empty() || legacy.pending_move.is_some() {
             dispatch_raft_rebalance_state(runtime, &legacy, false, now_ms, http_options);
-            return;
+            return false;
         }
     }
     let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
-    let candidates = if limit == 0 {
+    let candidates = if !plan_due || limit == 0 {
         Vec::new()
     } else {
         runtime.cluster().plan_raft_rebalance_placements(None, None, raft_rebalance_options())
     };
     let candidate_ids = candidates.iter().map(|(placement, _)| placement.shard_id).collect();
     let Ok(shards) = runtime.shard_rebalance_scheduler_states(&candidate_ids) else {
-        return;
+        return false;
     };
     for state in shards.values().filter(|state| !state.scheduler.tasks.is_empty()) {
         dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
@@ -1046,6 +1056,7 @@ fn dispatch_raft_rebalance_task(
             limit, &mut admitted_by_table,
         );
     }
+    plan_due
 }
 
 fn dispatch_raft_rebalance_state(

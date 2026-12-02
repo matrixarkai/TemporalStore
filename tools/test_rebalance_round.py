@@ -18,7 +18,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("datanode", type=Path)
     parser.add_argument("metaserver", type=Path)
+    parser.add_argument("--interval-ms", type=int, default=4000)
+    parser.add_argument("--task-interval-ms", type=int)
+    parser.add_argument("--fail-on-first-joint", action="store_true",
+                        help="stop the leader as soon as either shard reaches joint consensus")
     args = parser.parse_args()
+    if args.interval_ms <= 0:
+        parser.error("--interval-ms must be positive")
+    if args.task_interval_ms is not None and args.task_interval_ms <= 0:
+        parser.error("--task-interval-ms must be positive")
     root = Path(tempfile.mkdtemp(prefix="rebalance-round-"))
     print(f"Logs at {root}", flush=True)
     with ExitStack() as sockets:
@@ -100,7 +108,9 @@ def main():
         for node in meta_nodes:
             start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
-                  TS_META_RAFT_PEER_TOKEN=admin_token, TS_META_AUTO_REBALANCE_INTERVAL_MS="4000",
+                  TS_META_RAFT_PEER_TOKEN=admin_token,
+                  TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.interval_ms),
+                  TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.task_interval_ms or args.interval_ms),
                   TS_META_REBALANCE_MAX_MOVES_PER_ROUND="1")
         mutate("/namespaces", dict(namespace="round"))
         for shard, nodes in groups.items():
@@ -113,9 +123,18 @@ def main():
             mutate("/tables", dict(namespace="round", table_name=f"table-{shard}",
                                    first_shard_id=shard - 13, shard_count=14, replica_count=3,
                                    serving_options=dict(preferred_location=location)))
-        wait_for("two shards in joint consensus simultaneously",
-                 lambda: all(membership(nodes, True) for nodes in groups.values()))
-        original = wait_for("active metadata leader", leader)
+        joint_condition = any if args.fail_on_first_joint else all
+        try:
+            original = wait_for(
+                "metadata leader with the requested joint consensus state",
+                lambda: leader() if joint_condition(membership(nodes, True) for nodes in groups.values()) else None,
+                poll_interval=0.025,
+            )
+        except RuntimeError:
+            for shard, nodes in groups.items():
+                result = request(addresses[nodes[0]], "/raft/rebalance/membership")
+                print(f"shard={shard} voters={result['voters']} joint={result['joint']}", flush=True)
+            raise
         failure_started = time.monotonic()
         processes[original].kill()
         processes[original].wait(timeout=10)
