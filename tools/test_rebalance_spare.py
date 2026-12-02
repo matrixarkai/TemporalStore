@@ -174,6 +174,15 @@ def main():
             value = wait_for(f"readback on shard {shard}", lambda: execute(
                 shard, dict(kind="string_get", key="spare-probe")))
             assert value["value"] == [shard], value
+            path = f"/get_info/{shard}"
+            source = request(addresses[1], path)
+            target = request(addresses[4], path)
+            if shard in moved:
+                assert source["status"]["code"] == "shard_not_found", (shard, source)
+                assert target["info"]["load_version"] == 2, (shard, target)
+            else:
+                assert source["info"]["load_version"] == 1, (shard, source)
+                assert target["status"]["code"] == "shard_not_found", (shard, target)
         print(f"Moved shards {moved} in {elapsed:.3f}s after spare launch and verified all eight values.")
         print(f"Spare ready at {ready - started:.3f}s, voters converged at "
               f"{membership_committed - started:.3f}s, and lifecycle converged at {elapsed:.3f}s.")

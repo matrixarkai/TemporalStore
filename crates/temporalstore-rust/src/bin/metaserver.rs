@@ -1049,13 +1049,12 @@ fn dispatch_raft_rebalance_task(
     } else {
         let projected_replicas = active.iter().map(|(&shard_id, state)| {
             let mut replicas = state.topology.members.iter()
-                .filter(|member| state.topology.active_replica_ids.contains(&member.replica_id))
+                // A freezing source remains in the recorded active set until
+                // membership commits. It is already leaving the planned placement.
+                .filter(|member| member.state == temporalstore_rust::rebalance::ShardReplicaState::Normal)
                 .map(|member| member.server_addr.clone())
                 .collect::<std::collections::BTreeSet<_>>();
             if let Some(plan) = &state.pending_move {
-                if let Some(source) = state.topology.member_addr(plan.source_node_id) {
-                    replicas.remove(source);
-                }
                 if let Some(target) = state.topology.member_addr(plan.target_node_id) {
                     replicas.insert(target.to_owned());
                 }
