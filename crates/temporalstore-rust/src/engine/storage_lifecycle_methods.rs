@@ -2036,9 +2036,9 @@ impl TemporalEngine {
                 })?;
             }
         }
-        let min_age_ms = request
-            .block_gc_delayed_destroy_grace_ms
-            .max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS);
+        // The grace as given: the request's default is a day, and a caller that asks for less,
+        // 0 included, gets it. The re-check below runs at every age either way.
+        let min_age_ms = request.block_gc_delayed_destroy_grace_ms;
         // A young quarantine can use the tally only with an explicitly non-destructive round:
         // its grace may expire while manifests and retention owners are being checked.
         let approximate_live_set = if self
@@ -2157,7 +2157,7 @@ impl TemporalEngine {
     /// find out. The caller rules out retention owners; this knows only the store.
     pub(crate) fn quarantine_waits_for_age(&self, grace_ms: u64) -> bool {
         self.block_store
-            .quarantine_waits_for_age(grace_ms.max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS))
+            .quarantine_waits_for_age(grace_ms)
     }
 
     /// Undumped log bytes, measured from the OLDEST UNDUMPED WRITE rather than from the last dump.
