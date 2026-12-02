@@ -515,6 +515,14 @@ impl MetaRaftCluster {
         &self,
         options: crate::meta::AutoRebalanceOptions,
     ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
+        self.plan_raft_rebalance_placements_with_projection(options, &BTreeMap::new())
+    }
+
+    pub fn plan_raft_rebalance_placements_with_projection(
+        &self,
+        options: crate::meta::AutoRebalanceOptions,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
         let Ok(meta) = self.read_meta() else {
             return Default::default();
         };
@@ -522,7 +530,7 @@ impl MetaRaftCluster {
             return Default::default();
         }
         let addresses = meta.rebalance_server_addresses();
-        let candidates = meta.plan_raft_placement_rebalance(options).into_iter()
+        let candidates = meta.plan_raft_placement_rebalance(options, projected_replicas).into_iter()
             .filter_map(|plan| addresses.get(&plan.to_server).copied().map(|target| (plan, target)))
             .collect();
         let mut by_node = BTreeMap::new();

@@ -1041,14 +1041,37 @@ fn dispatch_raft_rebalance_task(
         }
     }
     let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
+    let Ok(active) = runtime.shard_rebalance_scheduler_states(&Default::default()) else {
+        return false;
+    };
     let (mut candidates, servers) = if !plan_due || limit == 0 {
         Default::default()
     } else {
-        runtime.cluster().plan_raft_rebalance_placements(raft_rebalance_options())
+        let projected_replicas = active.iter().map(|(&shard_id, state)| {
+            let mut replicas = state.topology.members.iter()
+                .filter(|member| state.topology.active_replica_ids.contains(&member.replica_id))
+                .map(|member| member.server_addr.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Some(plan) = &state.pending_move {
+                if let Some(source) = state.topology.member_addr(plan.source_node_id) {
+                    replicas.remove(source);
+                }
+                if let Some(target) = state.topology.member_addr(plan.target_node_id) {
+                    replicas.insert(target.to_owned());
+                }
+            }
+            (shard_id, replicas)
+        }).collect();
+        runtime.cluster().plan_raft_rebalance_placements_with_projection(raft_rebalance_options(), &projected_replicas)
     };
-    let candidate_ids = candidates.iter().map(|(placement, _)| placement.shard_id).collect();
-    let Ok(shards) = runtime.shard_rebalance_scheduler_states(&candidate_ids) else {
-        return false;
+    let shards = if candidates.is_empty() {
+        active
+    } else {
+        let candidate_ids = candidates.iter().map(|(placement, _)| placement.shard_id).collect();
+        match runtime.shard_rebalance_scheduler_states(&candidate_ids) {
+            Ok(shards) => shards,
+            Err(_) => return false,
+        }
     };
     for state in shards.values().filter(|state| !state.scheduler.tasks.is_empty()) {
         dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);

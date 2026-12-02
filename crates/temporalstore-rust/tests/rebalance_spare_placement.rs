@@ -148,6 +148,15 @@ fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
     let (moves, servers) = metadata.plan_raft_rebalance_placements(AutoRebalanceOptions::default());
     assert!(!servers.contains_key(&5));
     assert_eq!(moves.len(), 4);
+    let projected = moves.iter().map(|(plan, _)| {
+        let voters = [addresses[1], addresses[2], addresses[3]]
+            .into_iter().map(str::to_owned).collect();
+        (plan.shard_id, voters)
+    }).collect();
+    assert!(metadata
+        .plan_raft_rebalance_placements_with_projection(AutoRebalanceOptions::default(), &projected)
+        .0
+        .is_empty());
     assert_eq!(
         moves
             .iter()
