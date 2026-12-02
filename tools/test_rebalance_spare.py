@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import tempfile
@@ -22,6 +23,8 @@ def main():
     parser.add_argument("--planning-interval-ms", type=int, default=500)
     parser.add_argument("--max-moves-per-round", type=int, default=8)
     parser.add_argument("--fail-spare-after-move", action="store_true")
+    parser.add_argument("--provision-failover", action="store_true",
+                        help="provision a new shard across a metaserver leader failure")
     args = parser.parse_args()
     if args.planning_interval_ms <= 0:
         parser.error("planning interval must be positive")
@@ -79,7 +82,9 @@ def main():
               TS_RAFT_WAL_DIR=str(root / str(node) / "raft"), TS_SERVER_NODE_ID=str(node),
               TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
               TS_SERVER_LOCATION={1: "zone1", 2: "zone2", 3: "zone3", 4: "zone1"}[node],
-              TS_META_ADDR=meta_addr, TS_SERVER_HEARTBEAT_INTERVAL_MS="250")
+              TS_META_ADDR=meta_addr, TS_SERVER_HEARTBEAT_INTERVAL_MS="250",
+              TS_META_HTTP_ENDPOINTS=",".join(addresses[node] for node in meta_nodes)
+              if args.provision_failover else "")
 
     def group(shard, nodes):
         observed = [request(addresses[node], f"/raft/shards/{shard}/rebalance/membership")
@@ -108,6 +113,7 @@ def main():
             start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
                   TS_META_RAFT_PEER_TOKEN=admin_token,
+                  TS_META_AUTO_PROVISION_SHARDS=str(args.provision_failover).lower(),
                   TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
                   TS_META_REBALANCE_TASK_INTERVAL_MS="500",
                   TS_META_REBALANCE_MAX_MOVES_PER_ROUND=str(args.max_moves_per_round))
@@ -133,6 +139,62 @@ def main():
                               serving_options=dict(preferred_location="zone1")))
         initial = wait_for("eight stable groups on three datanodes", lambda: placement(data_nodes[:3]))
         assert all(voters == [1, 2, 3] for voters in initial.values()), initial
+        if args.provision_failover:
+            new_shard = 9
+            wait_for("three servers registered", lambda: (
+                {row["node_id"] for row in request(meta_leader(), "/servers")["servers"]}
+                >= set(data_nodes[:3])))
+            paused = processes[3]
+            paused.send_signal(signal.SIGSTOP)
+            try:
+                mutate("/tables", dict(namespace="round", table_name="new-table", first_shard_id=new_shard,
+                                      shard_count=1, replica_count=3,
+                                      serving_options=dict(preferred_location="zone1")))
+                wait_for("assignment on first datanode", lambda: (
+                    root / "1" / "raft" / "online-shards" / "assignments.json").exists())
+                owner = request(meta_leader(), f"/shards/{new_shard}")
+                assert owner.get("location") is None, owner
+                former = meta_leader()
+                leader_node = next(node for node in meta_nodes if addresses[node] == former)
+                processes[leader_node].terminate()
+                processes[leader_node].wait(timeout=15)
+                meta_nodes = tuple(node for node in meta_nodes if node != leader_node)
+                replacement = wait_for("successor metaserver", meta_leader)
+                assert replacement != former
+            finally:
+                resumed = time.monotonic()
+                paused.send_signal(signal.SIGCONT)
+
+            def published():
+                response = request(meta_leader(), f"/shards/{new_shard}")
+                return response.get("location")
+
+            route = wait_for("successor publishes provisioned shard", published)
+            assert route["server_addr"] in [addresses[node] for node in data_nodes[:3]], route
+            assert wait_for("three independent voters", lambda: group(new_shard, data_nodes[:3])) == [1, 2, 3]
+
+            def elected_sdk_route():
+                membership = request(addresses[2], f"/raft/shards/{new_shard}/rebalance/membership")
+                leader = membership.get("leader_id")
+                if leader not in data_nodes[:3]:
+                    return False
+                topology = request(meta_leader(), "/tables/topology",
+                                   dict(namespace="round", table_name="new-table"))
+                entry = next((row for row in topology.get("shards", []) if row["shard_id"] == new_shard), {})
+                sdk_route = entry.get("raft_route") or {}
+                endpoint = sdk_route.get("endpoint") or {}
+                return endpoint.get("server_addr") == addresses[leader] and sdk_route.get("load_version") == 1
+
+            wait_for("SDK route on the elected voter", elected_sdk_route)
+            print(f"Provisioning resumed and routed in {time.monotonic() - resumed:.3f}s.", flush=True)
+            assert wait_for("write newly provisioned shard", lambda: execute(
+                new_shard, dict(kind="string_set", key="new-key", value=[9])))
+            result = wait_for("read newly provisioned shard", lambda: execute(
+                new_shard, dict(kind="string_get", key="new-key")))
+            assert result.get("value") == [9], result
+            assert placement(data_nodes[:3]) == initial
+            print("The successor completed the reserved assignment, published the elected owner, and served a committed write and read.", flush=True)
+            return
         for shard in shards:
             wait_for(f"write on shard {shard}", lambda: execute(
                 shard, dict(kind="string_set", key="spare-probe", value=[shard])) is not None)

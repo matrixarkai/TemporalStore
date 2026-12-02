@@ -526,7 +526,7 @@ fn main() {
     });
     let standalone = is_single_node;
     let meta_control = if standalone {
-        DatanodeMetadata::Http(meta_addr.clone())
+        DatanodeMetadata::http(&meta_addr)
     } else {
         datanode_metadata(&meta_addr)
     };
@@ -4545,7 +4545,7 @@ mod tests {
             &engine,
             &runtime,
             None,
-            &DatanodeMetadata::Http(meta_addr),
+            &DatanodeMetadata::http(&meta_addr),
             "127.0.0.1:19",
             "test",
             boot_time_ms,

@@ -8276,12 +8276,42 @@ fn push_raft_metric(out: &mut String, name: &str, labels: &[(&str, String)], val
     out.push('\n');
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialShardAssignment {
+    pub shard_id: ShardId,
+    pub nodes: Vec<ProductionRaftNode>,
+}
+
+impl InitialShardAssignment {
+    pub fn normalize(&mut self) -> Result<(), &'static str> {
+        self.nodes.sort_unstable_by_key(|node| node.node_id);
+        let mut ids = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        if self.shard_id == 0 || self.nodes.is_empty() || !self.nodes.iter().all(|node| {
+            node.node_id != 0
+                && ids.insert(node.node_id)
+                && addresses.insert(&node.addr)
+                && node.addr.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
+                })
+        }) {
+            return Err("invalid shard voter assignment");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MetaCommand {
     PutShardLocation(ShardLocation),
     RemoveShard(ShardId),
     ApplyMutation(MetaMutation),
     PersistSchedulerState(RaftPersistedSchedulerState),
+    ReserveInitialShardAssignment(InitialShardAssignment),
+    PublishInitialShardAssignment {
+        assignment: InitialShardAssignment,
+        leader_id: RaftNodeId,
+    },
     PersistShardSchedulerState {
         expected_generation: Option<u64>,
         state: RaftPersistedSchedulerState,
@@ -8304,6 +8334,8 @@ pub struct MetaState {
     pub scheduler_state: Option<RaftPersistedSchedulerState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shard_scheduler_states: BTreeMap<ShardId, RaftPersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial_shard_assignments: BTreeMap<ShardId, InitialShardAssignment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8474,6 +8506,8 @@ impl MetaState {
             command,
             MetaCommand::PersistSchedulerState(_)
                 | MetaCommand::PersistShardSchedulerState { .. }
+                | MetaCommand::ReserveInitialShardAssignment(_)
+                | MetaCommand::PublishInitialShardAssignment { .. }
                 | MetaCommand::CommitRebalanceReplacement { .. }
         )
             && meta.is_meta_change_muted()
@@ -8581,6 +8615,46 @@ impl MetaState {
                     None => self.scheduler_state = Some(next),
                 }
                 Status::ok()
+            }
+            MetaCommand::ReserveInitialShardAssignment(assignment) => {
+                let mut assignment = assignment.clone();
+                if let Err(error) = assignment.normalize() {
+                    return Status::error("bad_request", error);
+                }
+                if let Some(current) = self.initial_shard_assignments.get(&assignment.shard_id) {
+                    return if current == &assignment {
+                        Status::ok()
+                    } else {
+                        Status::error("bootstrap_conflict", "shard already has a voter assignment")
+                    };
+                }
+                if !meta.can_reserve_initial_shard(assignment.shard_id, assignment.nodes.len()) {
+                    return Status::error("bootstrap_conflict", "shard is no longer eligible for provisioning");
+                }
+                self.initial_shard_assignments.insert(assignment.shard_id, assignment);
+                Status::ok()
+            }
+            MetaCommand::PublishInitialShardAssignment { assignment, leader_id } => {
+                let shard_id = assignment.shard_id;
+                let Some(leader) = assignment.nodes.iter().find(|node| node.node_id == *leader_id) else {
+                    return Status::error("bootstrap_conflict", "shard leader is outside the initial voter group");
+                };
+                if self.initial_shard_assignments.get(&shard_id) != Some(assignment)
+                    || !meta.can_reserve_initial_shard(shard_id, assignment.nodes.len())
+                {
+                    return Status::error("bootstrap_conflict", "shard reservation cannot be published");
+                }
+                let status = self.apply(meta, &MetaCommand::ApplyMutation(MetaMutation::RegisterShard(
+                    RegisterShardRequest {
+                        shard_id,
+                        server_addr: leader.addr.clone(),
+                        registered_at_ms: leader_time_ms,
+                    },
+                )), leader_time_ms);
+                if status.ok {
+                    self.initial_shard_assignments.remove(&shard_id);
+                }
+                status
             }
             MetaCommand::PersistShardSchedulerState { expected_generation, state } => {
                 if let Err(error) = state.validate() {

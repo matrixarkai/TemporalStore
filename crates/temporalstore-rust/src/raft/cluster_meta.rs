@@ -511,6 +511,20 @@ impl MetaRaftCluster {
         )
     }
 
+    pub fn initial_shard_table(&self, shard_id: ShardId) -> Option<crate::meta::TableMetaInfo> {
+        self.read_meta().ok()?.initial_shard_table(shard_id)
+    }
+
+    pub fn initial_shard_candidates(
+        &self,
+        pending: &BTreeSet<ShardId>,
+        limit: usize,
+    ) -> Vec<(ShardId, crate::meta::TableMetaInfo)> {
+        self.read_meta().map_or_else(|_| Vec::new(), |meta| {
+            meta.initial_shard_candidates(pending, limit)
+        })
+    }
+
     pub fn plan_raft_rebalance_placements(
         &self,
         options: crate::meta::AutoRebalanceOptions,
@@ -1162,6 +1176,7 @@ impl MetaRaftCluster {
                 .collect(),
             scheduler_state: None,
             shard_scheduler_states: BTreeMap::new(),
+            initial_shard_assignments: BTreeMap::new(),
         };
         let mut inner = self.inner.write().expect("meta raft lock poisoned");
         let leader = inner

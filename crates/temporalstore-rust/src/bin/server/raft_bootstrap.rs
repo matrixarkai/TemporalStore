@@ -4,11 +4,7 @@
 use super::*;
 use std::io::{self, Write};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Assignment {
-    shard_id: ShardId,
-    nodes: Vec<ProductionRaftNode>,
-}
+use temporalstore_rust::raft::InitialShardAssignment as Assignment;
 
 #[derive(Debug)]
 pub(super) struct RaftBootstrap {
@@ -70,21 +66,13 @@ impl RaftBootstrap {
     }
 
     fn validate(&self, assignment: &mut Assignment) -> io::Result<()> {
-        assignment.nodes.sort_unstable_by_key(|node| node.node_id);
-        let mut ids = BTreeSet::new();
-        let mut addresses = BTreeSet::new();
-        let valid = assignment.shard_id != 0
-            && assignment.nodes.iter().all(|node| {
-                node.node_id != 0
-                    && ids.insert(node.node_id)
-                    && addresses.insert(&node.addr)
-                    && node.addr.rsplit_once(':').is_some_and(|(host, port)| {
-                        !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
-                    })
-            })
-            && assignment.nodes.iter().any(|node| {
-                node.node_id == self.local_node_id && node.addr == self.advertised_addr
-            });
+        assignment
+            .normalize()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let valid = assignment
+            .nodes
+            .iter()
+            .any(|node| node.node_id == self.local_node_id && node.addr == self.advertised_addr);
         if valid {
             Ok(())
         } else {

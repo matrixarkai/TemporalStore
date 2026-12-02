@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use std::{
+    collections::BTreeMap,
     io::{self, Cursor},
     sync::Arc,
 };
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::metadata_consensus_log::{LogId, MetaConsensusLog, MetaConsensusTypes};
-use super::{MetaSnapshot, MetaState, SingleNodeMeta, Status};
+use super::{InitialShardAssignment, MetaSnapshot, MetaState, ShardId, SingleNodeMeta, Status};
 
 const META: &[u8] = b"snapshot-meta";
 const DATA: &[u8] = b"snapshot-data";
@@ -73,6 +74,10 @@ impl MetaConsensusState {
         &self,
     ) -> Option<super::RaftPersistedSchedulerState> {
         self.state.lock().await.routes.scheduler_state.clone()
+    }
+
+    pub(super) async fn initial_shard_assignments(&self) -> BTreeMap<ShardId, InitialShardAssignment> {
+        self.state.lock().await.routes.initial_shard_assignments.clone()
     }
 
     pub(super) async fn shard_rebalance_scheduler_states(

@@ -444,6 +444,58 @@ fn metaserver_raft_replicates_shard_location_metadata() {
 }
 
 #[test]
+fn initial_shard_assignment_survives_leader_transfer_and_snapshot() {
+    let runtime = ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(0, 18010))
+        .unwrap();
+    let meta = runtime.cluster();
+    let node = |node_id, port| ProductionRaftNode {
+        node_id,
+        addr: format!("127.0.0.1:{port}"),
+    };
+    let mut assignment = InitialShardAssignment {
+        shard_id: 100,
+        nodes: vec![node(11, 18011), node(10, 18010)],
+    };
+    assert_eq!(
+        runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert!(meta.add_table(AddTableRequest {
+        namespace: "feature".to_owned(),
+        table_name: "provisioning".to_owned(),
+        first_shard_id: 100,
+        shard_count: 1,
+        replica_count: 2,
+        partition_version: 0,
+        serving_options: Default::default(),
+    }).status.ok);
+    assert!(runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
+    meta.transfer_leader(11).unwrap();
+    let successor = runtime.local_fixture_peer(11);
+    assignment.normalize().unwrap();
+    assert_eq!(successor.initial_shard_assignments().unwrap()[&100], assignment);
+    assert!(successor.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
+    let mut conflict = assignment.clone();
+    conflict.nodes[1] = node(12, 18012);
+    assert_eq!(
+        successor.reserve_initial_shard_assignment(conflict).unwrap().code,
+        "bootstrap_conflict"
+    );
+    let snapshot = meta.create_snapshot().unwrap();
+    let encoded = serde_json::to_vec(&snapshot.state).unwrap();
+    let restored: MetaState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored.initial_shard_assignments[&100], assignment);
+    assert!(meta.get(100).location.is_none());
+    assert_eq!(
+        successor.publish_initial_shard_assignment(assignment.clone(), 12).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert!(successor.publish_initial_shard_assignment(assignment, 11).unwrap().ok);
+    assert!(successor.initial_shard_assignments().unwrap().is_empty());
+    assert_eq!(meta.get(100).location.unwrap().server_addr, "127.0.0.1:18011");
+}
+
+#[test]
 fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
     let runtime = ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(0, 18010))
         .unwrap();

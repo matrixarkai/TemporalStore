@@ -112,6 +112,12 @@ fn main() {
             Some(MetaBackground::Raft(runtime.start_timer_loop()))
         }
     };
+    let _initial_shard_provisioner = match &backend {
+        MetaBackend::Raft(runtime) if env_bool("TS_META_AUTO_PROVISION_SHARDS", false) => {
+            Some(initial_shards::start(runtime.clone()))
+        }
+        _ => None,
+    };
     // Automatic shard rebalancing: on a membership change (a node freezes/leaves,
     // or a fresh node joins) recompute placement and drive the target nodes to
     // load their shards, then rewrite the owner map so clients stop resolving to a
@@ -651,6 +657,9 @@ impl From<HttpRequestOptionsView> for HttpRequestOptions {
         }
     }
 }
+
+#[path = "metaserver/initial_shards.rs"]
+mod initial_shards;
 
 include!("metaserver/task_scheduler.rs");
 

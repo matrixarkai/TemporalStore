@@ -1167,6 +1167,44 @@ impl ProductionMetaRaftRuntime {
         })?.ok_or(RaftError::LeaderUnavailable)
     }
 
+    pub fn reserve_initial_shard_assignment(
+        &self,
+        assignment: InitialShardAssignment,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::ReserveInitialShardAssignment(assignment))?
+            .ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn publish_initial_shard_assignment(
+        &self,
+        assignment: InitialShardAssignment,
+        leader_id: RaftNodeId,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::PublishInitialShardAssignment {
+            assignment,
+            leader_id,
+        })?.ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn initial_shard_assignments(&self) -> Result<BTreeMap<ShardId, InitialShardAssignment>, RaftError> {
+        self.validate_ready()?;
+        if let Some(network) = &self.cluster.network {
+            return Ok(network.run(network.state.initial_shard_assignments()));
+        }
+        let inner = self.cluster.inner.read().expect("meta raft lock poisoned");
+        if inner.leader_id != self.options.local_node_id {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        Ok(leader.state.initial_shard_assignments.clone())
+    }
+
     pub fn shard_rebalance_scheduler_states(
         &self,
         candidates: &BTreeSet<ShardId>,

@@ -6,6 +6,45 @@
 use super::*;
 
 impl SingleNodeMeta {
+    pub(crate) fn can_reserve_initial_shard(&self, shard_id: ShardId, voters: usize) -> bool {
+        self.initial_shard_table(shard_id).is_some_and(|table| table.replica_count as usize == voters)
+    }
+
+    pub(crate) fn initial_shard_table(&self, shard_id: ShardId) -> Option<TableMetaInfo> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        if state.shards.contains_key(&shard_id) {
+            return None;
+        }
+        topology_helpers::table_for_shard(&state, shard_id)
+            .filter(|table| table.info.state == MetaEntityState::Normal)
+            .map(|table| table.info.clone())
+    }
+
+    pub(crate) fn initial_shard_candidates(
+        &self,
+        pending: &BTreeSet<ShardId>,
+        limit: usize,
+    ) -> Vec<(ShardId, TableMetaInfo)> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        state.tables.values()
+            .filter(|table| table.info.state == MetaEntityState::Normal)
+            .flat_map(|table| {
+                let info = &table.info;
+                (0..info.shard_count).map_while(move |offset| {
+                    info.first_shard_id.checked_add(offset).map(|id| (id, info))
+                })
+            })
+            .filter(|(id, info)| {
+                *id != 0 && !state.shards.contains_key(id)
+                    && topology_helpers::table_for_shard(&state, *id)
+                        .is_some_and(|table| table.info.table_id == info.table_id)
+            })
+            .filter(|(id, _)| !pending.contains(id))
+            .take(limit)
+            .map(|(id, info)| (id, info.clone()))
+            .collect()
+    }
+
     pub fn add_table(&self, request: AddTableRequest) -> AckResponse {
         if let Some(status) = self.meta_change_refusal() {
             return AckResponse { status };
