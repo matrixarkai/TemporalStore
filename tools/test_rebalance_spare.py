@@ -47,7 +47,7 @@ def main():
 
     def start(node, binary, **settings):
         directory = root / str(node)
-        directory.mkdir()
+        directory.mkdir(exist_ok=True)
         config = dict(os.environ, TS_META_ADMIN_TOKEN=admin_token, **settings)
         for key in ("TS_SERVER_GRPC_BIND_ADDR", "TS_META_GRPC_BIND_ADDR"):
             config.pop(key, None)
@@ -205,8 +205,38 @@ def main():
             result = wait_for("read newly provisioned shard", lambda: execute(
                 new_shard, dict(kind="string_get", key="new-key")))
             assert result.get("value") == [9], result
+            changed = request(addresses[1], "/raft/load_initial_shard", dict(
+                shard_id=new_shard, local_node_id=1, load_version=2, shard_uri="",
+                start_routing_bucket=0, end_routing_bucket=1023, readonly=False, table_name="new-table"))
+            assert not changed["status"]["ok"], changed
             assert placement(data_nodes[:3]) == initial
             print("The successor completed the reserved assignment, published the elected owner, and served a committed write and read.", flush=True)
+            for node in data_nodes[:3]:
+                processes[node].terminate()
+            for node in data_nodes[:3]:
+                processes[node].wait(timeout=15)
+                start_data(node)
+            wait_for("restored SDK route without a manual load", elected_sdk_route)
+            recovered = wait_for("read committed value after every datanode restarts", lambda: execute(
+                new_shard, dict(kind="string_get", key="new-key")))
+            assert recovered.get("value") == [9], recovered
+            print("All datanodes restarted and restored the SDK route and committed value.", flush=True)
+            source = 1
+            serving_file = root / str(source) / "raft" / "online-shards" / str(new_shard) / "serving.json"
+            token = dict(task_id=1, shard_id=new_shard, operation="unload", load_version=2, generation=1)
+            stale = request(addresses[source], "/shards/unload_rebalance_source", token)
+            assert stale["status"]["code"] == "lifecycle_token_mismatch", stale
+            assert serving_file.is_file()
+            token["load_version"] = 1
+            removed = request(addresses[source], "/shards/unload_rebalance_source", token)
+            assert removed["status"]["ok"] and not serving_file.exists(), removed
+            processes[source].terminate()
+            processes[source].wait(timeout=15)
+            start_data(source)
+            state = wait_for("former source answers after restart", lambda: request(
+                addresses[source], f"/get_info/{new_shard}"))
+            assert not (state.get("info") or {}).get("loaded"), state
+            print("A stale unload left the serving record intact, and the matching unload survived restart.", flush=True)
             return
         for shard in shards:
             wait_for(f"write on shard {shard}", lambda: execute(

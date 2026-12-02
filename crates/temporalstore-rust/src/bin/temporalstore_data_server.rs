@@ -51,14 +51,14 @@ use temporalstore_rust::{
     CompactionRequest, DataNodeRuntime, DataNodeRuntimeOptions, DistributedRaftCommandResponse,
 
     DistributedRaftProposeRequest, DistributedRaftReadRequest, DumpShardRequest, GcRequest,
-    LoadShardRequest, MembershipUpdateRequest, ProductionRaftEngineKind,
+    LoadShardRequest, LoadShardResponse, MembershipUpdateRequest, ProductionRaftEngineKind,
     ProductionRaftNode,
     ProductionRaftRuntime, ProductionRaftRuntimeOptions, RaftConfig, RaftControlLeadershipRequest,
     RaftFailoverReport, RaftMembershipChangeReport, RaftNodeId, RaftRpcRuntimeOptions,
     RequestController, ScanStreamRequest, SchedulerLifecycleToken, SetConfigRequest,
     SharedStoreReplicationError, SharedStoreReplicator, SharedStoreWalEntry, StorageBackend,
     StorageCacheInvalidateBucketRequest, StorageLifecycleRequest,
-    StorageProductionReadinessRequest, StreamReadRequest, UnloadShardRequest,
+    StorageProductionReadinessRequest, StreamReadRequest, UnloadShardRequest, UnloadShardResponse,
 };
 use temporalstore_snapshot::object_store::{
     resolve_matrixobject_mode, MatrixObjectMode, NetworkedMatrixObject, ObjectStore,
@@ -677,6 +677,14 @@ fn main() {
             None
         };
 
+    if let Some(groups) = &raft_groups {
+        if let Some(bootstrap) = &groups.bootstrap {
+            bootstrap.restore_serving(groups, |request| {
+                load_with_shared_storage(&runtime, &shard_replicator, &blob_runtime, &engine, request)
+            }).expect("failed to restore online shard serving state");
+        }
+    }
+
     // NOTHING COLLECTED THE SHARED TIER. The local write-ahead and index logs have the
     // storage-manager scheduler started above; the objects a shared-path backend publishes had
     // four collectors in `shared_store` and not one caller, so a shared-path deployment's object
@@ -792,7 +800,7 @@ fn main() {
                 write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid Raft peer token"));
                 return StreamAction::Handled;
             }
-            if head.path == "/raft/bootstrap_shard"
+            if matches!(head.path.as_str(), "/raft/bootstrap_shard" | "/raft/load_initial_shard")
                 && (rebalance_admin_token.is_none() || head.bearer_token != rebalance_admin_token)
             {
                 let _ = transfer.drain_body();
@@ -1046,6 +1054,22 @@ fn main() {
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
             }
+            ("POST", "/raft/load_initial_shard") => match parse_json::<LoadShardRequest>(&request.body) {
+                Ok(req) => {
+                    let Some((groups, bootstrap)) = raft_groups.as_ref().and_then(|groups| {
+                        groups.bootstrap.as_ref().map(|bootstrap| (groups, bootstrap))
+                    }) else {
+                        return json_response(200, &LoadShardResponse {
+                            status: Status::error("bootstrap_unavailable", "Raft bootstrap is unavailable"),
+                        });
+                    };
+                    let result = bootstrap.load_initial(req, groups, &engine, |req| {
+                        load_with_shared_storage(&runtime, &handler_replicator, &handler_block_runtime, &engine, req)
+                    });
+                    json_response(200, &result)
+                }
+                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            },
             ("POST", "/load") => match parse_json::<LoadShardRequest>(&request.body) {
                 Ok(req) => {
                     let load_response = load_with_shared_storage(
@@ -1060,12 +1084,26 @@ fn main() {
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/unload") => match parse_json::<UnloadShardRequest>(&request.body) {
-                Ok(req) => json_response(200, &runtime.unload_shard_with(req)),
+                Ok(req) => {
+                    let shard_id = req.shard_id;
+                    let response = match raft_groups.as_ref().and_then(|groups| groups.bootstrap.as_ref()) {
+                        Some(bootstrap) => bootstrap.unload_and_forget(shard_id, None, || runtime.unload_shard_with(req)),
+                        None => runtime.unload_shard_with(req),
+                    };
+                    json_response(200, &response)
+                },
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/shards/unload_rebalance_source") => {
                 match parse_json::<SchedulerLifecycleToken>(&request.body) {
-                    Ok(token) => json_response(200, &runtime.unload_rebalance_source(token)),
+                    Ok(token) => {
+                        let (shard_id, version) = (token.shard_id, token.load_version);
+                        let response = match raft_groups.as_ref().and_then(|groups| groups.bootstrap.as_ref()) {
+                            Some(bootstrap) => bootstrap.unload_and_forget(shard_id, Some(version), || runtime.unload_rebalance_source(token)),
+                            None => runtime.unload_rebalance_source(token),
+                        };
+                        json_response(200, &response)
+                    },
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
             }
@@ -3108,6 +3146,9 @@ impl ServerRaftGroups {
     }
 
     fn handle_route(&self, request: &HttpRequest) -> Option<(u16, Vec<u8>)> {
+        if request.path == "/raft/load_initial_shard" {
+            return None;
+        }
         if request.method == "POST" && request.path == "/raft/bootstrap_shard" {
             let status = match (&self.bootstrap, parse_json(&request.body)) {
                 (_, Err(error)) => Status::error("bad_request", error.to_string()),

@@ -231,7 +231,15 @@ fn provision_shard(
             readonly: false,
             table_name: table.table_name.clone(),
         };
-        let status = post_load_or_error(&node.addr, "/load", &load, http, false);
+        let status = post_json_with_options_and_headers::<_, LoadShardResponse>(
+            &node.addr,
+            "/raft/load_initial_shard",
+            &load,
+            &temporalstore_rust::meta::admin_auth_header(),
+            http,
+        )
+        .map(|response| response.status)
+        .unwrap_or_else(|error| Status::error("node_request_failed", error.to_string()));
         if !status.ok && status.code != "already_exists" {
             debug!(shard_id = assignment.shard_id, node_id = node.node_id, code = %status.code, "initial shard load deferred");
             return None;

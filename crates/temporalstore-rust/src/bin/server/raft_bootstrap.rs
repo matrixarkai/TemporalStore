@@ -3,6 +3,8 @@
 
 use super::*;
 use std::io::{self, Write};
+use std::path::Path;
+use temporalstore_rust::raft::RaftReplicaRole;
 
 use temporalstore_rust::raft::InitialShardAssignment as Assignment;
 
@@ -115,6 +117,191 @@ impl RaftBootstrap {
             }
             groups.insert(id, self.open(assignment).map_err(io::Error::other)?);
         }
+        Ok(())
+    }
+
+    fn serving_path(&self, shard_id: ShardId) -> PathBuf {
+        self.directory
+            .join(shard_id.to_string())
+            .join("serving.json")
+    }
+
+    fn is_serving_voter(&self, groups: &ServerRaftGroups, shard_id: ShardId) -> bool {
+        let Ok(group) = groups.for_shard(shard_id) else {
+            return false;
+        };
+        if group
+            .runtime
+            .cluster()
+            .joint_membership()
+            .is_some_and(|joint| !joint.new_voters.contains(&self.local_node_id))
+        {
+            return false;
+        }
+        group.runtime.status().nodes.iter().any(|node| {
+            node.node_id == self.local_node_id && node.replica_role == RaftReplicaRole::Voter
+        })
+    }
+
+    pub(super) fn load_initial(
+        &self,
+        request: LoadShardRequest,
+        groups: &ServerRaftGroups,
+        engine: &TemporalEngine,
+        load: impl FnOnce(LoadShardRequest) -> LoadShardResponse,
+    ) -> LoadShardResponse {
+        let _installation = self
+            .installation
+            .lock()
+            .expect("Raft bootstrap lock poisoned");
+        if request.load_version == 0
+            || request.local_node_id != Some(self.local_node_id)
+            || !self
+                .assignments()
+                .is_ok_and(|assignments| assignments.contains_key(&request.shard_id))
+        {
+            return LoadShardResponse {
+                status: Status::error(
+                    "bootstrap_conflict",
+                    "shard assignment is missing or has a different local node",
+                ),
+            };
+        }
+        if !self.is_serving_voter(groups, request.shard_id) {
+            return LoadShardResponse {
+                status: Status::error("bootstrap_conflict", "local node is not an active voter"),
+            };
+        }
+        let path = self.serving_path(request.shard_id);
+        let saved = match self.read_serving_request(&path) {
+            Ok(saved) => saved,
+            Err(error) => {
+                return LoadShardResponse {
+                    status: Status::error("bootstrap_io", error.to_string()),
+                }
+            }
+        };
+        if saved.is_some_and(|saved| saved != request) {
+            return LoadShardResponse {
+                status: Status::error(
+                    "bootstrap_conflict",
+                    "another serving request is already durable",
+                ),
+            };
+        }
+        let response = load(request.clone());
+        if !response.status.ok && response.status.code != "already_exists" {
+            return response;
+        }
+        if response.status.code == "already_exists"
+            && !engine.get_info(request.shard_id).info.is_some_and(|info| {
+                info.loaded
+                    && info.load_version == request.load_version
+                    && info.local_node_id == request.local_node_id
+                    && info.table_name == request.table_name
+                    && info.start_routing_bucket == request.start_routing_bucket
+                    && info.end_routing_bucket == request.end_routing_bucket
+                    && info.shard_uri == request.shard_uri
+                    && info.readonly == request.readonly
+            })
+        {
+            return LoadShardResponse {
+                status: Status::error("bootstrap_conflict", "another shard generation is loaded"),
+            };
+        }
+        match self.write_serving_request(&path, &request) {
+            Ok(()) => response,
+            Err(error) => LoadShardResponse {
+                status: Status::error("bootstrap_io", error.to_string()),
+            },
+        }
+    }
+
+    fn read_serving_request(&self, path: &Path) -> io::Result<Option<LoadShardRequest>> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_serving_request(&self, path: &Path, request: &LoadShardRequest) -> io::Result<()> {
+        let parent = path.parent().expect("online shard WAL directory");
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut file, request).map_err(io::Error::other)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn restore_serving(
+        &self,
+        groups: &ServerRaftGroups,
+        load: impl Fn(LoadShardRequest) -> LoadShardResponse,
+    ) -> io::Result<()> {
+        for shard_id in self.assignments()?.into_keys() {
+            let path = self.serving_path(shard_id);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let request: LoadShardRequest =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if request.shard_id != shard_id || request.local_node_id != Some(self.local_node_id) {
+                return Err(io::Error::other(
+                    "online shard serving record does not match its assignment",
+                ));
+            }
+            if !self.is_serving_voter(groups, shard_id) {
+                continue;
+            }
+            let response = load(request);
+            if !response.status.ok && response.status.code != "already_exists" {
+                return Err(io::Error::other(format!(
+                    "could not restore shard {shard_id}: {}",
+                    response.status.code
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn unload_and_forget(
+        &self,
+        shard_id: ShardId,
+        load_version: Option<u64>,
+        unload: impl FnOnce() -> UnloadShardResponse,
+    ) -> UnloadShardResponse {
+        let _installation = self
+            .installation
+            .lock()
+            .expect("Raft bootstrap lock poisoned");
+        let mut response = unload();
+        if response.status.ok {
+            if let Err(error) = self.forget_serving(shard_id, load_version) {
+                response.status = Status::error("bootstrap_io", error.to_string());
+            }
+        }
+        response
+    }
+
+    fn forget_serving(&self, shard_id: ShardId, load_version: Option<u64>) -> io::Result<()> {
+        let path = self.serving_path(shard_id);
+        let Some(request) = self.read_serving_request(&path)? else {
+            return Ok(());
+        };
+        if load_version.is_some_and(|version| version != request.load_version) {
+            return Ok(());
+        }
+        std::fs::remove_file(&path)?;
+        #[cfg(unix)]
+        std::fs::File::open(path.parent().expect("online shard WAL directory"))?.sync_all()?;
         Ok(())
     }
 
