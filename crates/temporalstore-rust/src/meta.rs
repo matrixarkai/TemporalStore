@@ -61,6 +61,7 @@ mod proxy_groups;
 mod subsystem_metrics;
 mod event_bus;
 use self::partitioning::*;
+pub use self::topology_helpers::server_host;
 use self::topology_helpers::*;
 pub use self::auto_rebalance::{
     compute_auto_rebalance, AutoRebalanceOptions, ShardReassignment, ShardReassignmentReason,

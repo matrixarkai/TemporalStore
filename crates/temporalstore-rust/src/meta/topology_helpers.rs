@@ -139,7 +139,8 @@ pub(super) fn placement_shard_state_penalty(serving_state: &str) -> u8 {
     }
 }
 
-pub(super) fn server_host(server_addr: &str) -> String {
+/// Extract the host component of a registered server endpoint.
+pub fn server_host(server_addr: &str) -> String {
     if let Some(stripped) = server_addr.strip_prefix('[') {
         return stripped
             .split_once(']')

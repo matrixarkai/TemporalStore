@@ -1087,6 +1087,7 @@ fn dispatch_raft_rebalance_task(
     let Ok(active) = runtime.shard_rebalance_scheduler_states(&Default::default()) else {
         return RebalanceDispatch::default();
     };
+    let options = raft_rebalance_options();
     let (mut candidates, servers) = if !plan_due || limit == 0 {
         Default::default()
     } else {
@@ -1104,7 +1105,7 @@ fn dispatch_raft_rebalance_task(
             }
             (shard_id, replicas)
         }).collect();
-        runtime.cluster().plan_raft_rebalance_placements_with_projection(raft_rebalance_options(), &projected_replicas)
+        runtime.cluster().plan_raft_rebalance_placements_with_projection(options, &projected_replicas)
     };
     let shards = if candidates.is_empty() {
         active
@@ -1134,7 +1135,7 @@ fn dispatch_raft_rebalance_task(
         }
         has_tasks |= initialize_raft_rebalance_candidate(
             runtime, previous, placement, target, http_options, now_ms,
-            limit, &mut attempted_by_table, &servers, &mut bootstrap_pending,
+            limit, &mut attempted_by_table, &servers, options.distinct_replica_hosts, &mut bootstrap_pending,
         );
     }
     if plan_due {
@@ -1428,6 +1429,7 @@ fn raft_rebalance_options() -> AutoRebalanceOptions {
         location_scoped: true,
         per_table_balance: true,
         balance_safe_gap: env_u64("TS_META_REBALANCE_SAFE_GAP", 0) as usize,
+        distinct_replica_hosts: env_bool("TS_META_PROVISION_HOST_DEDUPLICATE", true),
         ..AutoRebalanceOptions::default()
     }
 }
@@ -1442,6 +1444,7 @@ fn initialize_raft_rebalance_candidate(
     limit: usize,
     attempted_by_table: &mut std::collections::BTreeMap<u64, usize>,
     servers: &std::collections::BTreeMap<u64, String>,
+    distinct_replica_hosts: bool,
     bootstrap_pending: &mut bool,
 ) -> bool {
     use temporalstore_rust::meta::MetaEntityState;
@@ -1531,6 +1534,14 @@ fn initialize_raft_rebalance_candidate(
         || !addresses.values().any(|address| address == &shard.server_addr)
     {
         return false;
+    }
+    if distinct_replica_hosts {
+        let target_host = temporalstore_rust::meta::server_host(&placement.to_server);
+        if addresses.values().any(|address| {
+            address != &source_addr && temporalstore_rust::meta::server_host(address) == target_host
+        }) {
+            return false;
+        }
     }
     let target_membership = observe_rebalance_membership(&placement.to_server, shard_id, http);
     if target_membership.is_none() || !raft.nodes.iter().any(|node| node.node_id == target_node_id) {

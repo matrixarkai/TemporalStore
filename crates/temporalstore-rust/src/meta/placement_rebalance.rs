@@ -445,6 +445,11 @@ fn compute_reported_replica_balance(
                 }
             }
         }
+        let target_hosts = options.distinct_replica_hosts.then(|| {
+            domain.eligible.iter()
+                .map(|address| (address.as_str(), server_host(address)))
+                .collect::<BTreeMap<_, _>>()
+        });
         let count: usize = shards_by_server.values().map(BTreeSet::len).sum();
         let safe_line = count.div_ceil(shards_by_server.len()).saturating_add(options.balance_safe_gap);
         let mut scheduled = BTreeSet::new();
@@ -458,9 +463,18 @@ fn compute_reported_replica_balance(
                 if scheduled.contains(&shard) || projected_replicas.contains_key(&shard) {
                     continue;
                 }
+                let sibling_hosts = target_hosts.as_ref().map(|_| {
+                    reports.get(&shard).into_iter().flatten()
+                        .filter(|address| address.as_str() != source)
+                        .map(|address| server_host(address))
+                        .collect::<BTreeSet<_>>()
+                });
                 let Some((&target, _)) = projected_load.iter()
                     .filter(|(target, load)| {
-                        **load < safe_line && !shards_by_server[**target].contains(&shard)
+                        **load < safe_line
+                            && !shards_by_server[**target].contains(&shard)
+                            && target_hosts.as_ref().zip(sibling_hosts.as_ref())
+                                .is_none_or(|(hosts, siblings)| !siblings.contains(&hosts[**target]))
                     })
                     .min_by_key(|(&addr, &load)| (load, addr))
                 else {
@@ -781,6 +795,33 @@ mod tests {
         assert_eq!(plans[0].shard_id, 3);
         assert_eq!(plans[0].from_server.as_deref(), Some("a"));
         assert_eq!(plans[0].to_server, "c");
+    }
+
+    #[test]
+    fn raft_balance_avoids_hosts_with_a_retained_replica() {
+        let source = "10.0.0.1:5000";
+        let sibling = "10.0.0.2:5000";
+        let same_host = "10.0.0.2:5001";
+        let different_host = "10.0.0.3:5000";
+        let owners = owners(&[(1, source), (2, source), (3, source)]);
+        let placements = placement(&[(1, "orders", ""), (2, "orders", ""), (3, "orders", "")]);
+        let live = targets(&[(source, ""), (sibling, ""), (same_host, ""), (different_host, "")]);
+        let reports = [1, 2, 3].into_iter()
+            .map(|id| (id, BTreeSet::from([source.to_owned(), sibling.to_owned()])))
+            .collect();
+        for (distinct_replica_hosts, expected) in [(true, different_host), (false, same_host)] {
+            let options = AutoRebalanceOptions {
+                max_moves: 1,
+                distinct_replica_hosts,
+                ..Default::default()
+            };
+            let plans = compute_placement_rebalance(
+                &owners, &placements, &live, options, true, &reports, &BTreeMap::new(),
+            );
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].from_server.as_deref(), Some(source));
+            assert_eq!(plans[0].to_server, expected);
+        }
     }
 
     /// Every shard `ids` belongs to `table`, pinned to `location` ("" = anywhere).

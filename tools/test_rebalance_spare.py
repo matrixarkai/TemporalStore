@@ -139,6 +139,7 @@ def main():
             start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
                   TS_META_RAFT_PEER_TOKEN=admin_token,
+                  TS_META_PROVISION_HOST_DEDUPLICATE=str(args.provision_failover).lower(),
                   TS_META_AUTO_PROVISION_SHARDS=str(args.provision_failover).lower(),
                   TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
                   TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.scheduler_task_interval_ms or ""),
