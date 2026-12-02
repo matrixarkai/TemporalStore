@@ -246,7 +246,7 @@ impl TemporalStoreTable {
     }
 
     /// Batch typed commands by primary and return the results in input order.
-    /// Each shard batch is dispatched once, with a generation fence when available.
+    /// Read-only Raft shard batches can recover independently during elections.
     pub async fn batch_execute_grpc(
         &self,
         commands: impl IntoIterator<Item = v1::Command>,
@@ -262,8 +262,11 @@ impl TemporalStoreTable {
                     .map_err(|error| ClientError::InvalidRequest(error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let deadline = routing.iter().all(|(_, read)| *read).then(|| {
+            tokio::time::Instant::now() + Duration::from_millis(self.client.inner.options.io_timeout_ms)
+        });
         let reply = self
-            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, false)
+            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline)
             .await?;
         let responses = reply
             .responses
@@ -340,6 +343,19 @@ impl TemporalStoreTable {
         response_limit: usize,
         preserve_unrouted_reads: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
+        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None)
+            .await
+    }
+
+    async fn execute_protobuf_batches(
+        &self,
+        commands: &[Bytes],
+        routing: &[(&str, bool)],
+        trace_id: u64,
+        response_limit: usize,
+        preserve_unrouted_reads: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ProtobufBatchExecuteReply, ClientError> {
         if commands.is_empty() {
             return Ok(ProtobufBatchExecuteReply {
                 status: Some(protobuf_status("ok", "")),
@@ -347,15 +363,22 @@ impl TemporalStoreTable {
             });
         }
         let groups = self
-            .route_protobuf_batch(routing, preserve_unrouted_reads)
+            .route_protobuf_batch(routing, preserve_unrouted_reads || deadline.is_some())
             .await?;
+        if deadline.is_some() {
+            for group in groups.iter().filter(|group| group.route.is_none()) {
+                if !self.uses_raft_grpc_route(routing[group.positions[0]].0) {
+                    return Err(ClientError::Status(format!("shard {} has no gRPC primary", group.shard_id)));
+                }
+            }
+        }
         let mut reply = ProtobufBatchExecuteReply {
             status: Some(protobuf_status("ok", "")),
             responses: vec![Bytes::new(); commands.len()],
             ..Default::default()
         };
         let shard_batches = stream::iter(groups).map(|group| async move {
-            let result = if let Some(route) = &group.route {
+            let mut result = if let Some(route) = &group.route {
                 self.execute_protobuf_shard_batch(route, &group, commands, trace_id)
                     .await
             } else {
@@ -367,7 +390,36 @@ impl TemporalStoreTable {
                     ..Default::default()
                 })
             };
-            (group, result)
+            if let Some(deadline) = deadline {
+                let key = routing[group.positions[0]].0;
+                let mut delay = Duration::from_millis(25);
+                while (match &result {
+                    Ok(reply) => reply.status.as_ref().is_some_and(|status| {
+                        matches!(status.code.as_str(), "no_grpc_primary" | "raft_not_leader" | "load_version_mismatch")
+                    }),
+                    Err((_, retryable)) => *retryable,
+                }) && self.uses_raft_grpc_route(key) {
+                    let attempt = tokio::time::timeout_at(deadline, async {
+                        tokio::time::sleep(delay).await;
+                        let keys: Vec<_> = group.positions.iter().map(|&position| routing[position]).collect();
+                        let mut refreshed = self.route_protobuf_batch(&keys, true).await
+                            .map_err(|error| (error, false))?;
+                        if refreshed.len() != 1 {
+                            return Err((ClientError::Status("read batch changed shard assignment during failover".into()), false));
+                        }
+                        let group_route = refreshed.pop().and_then(|batch| batch.route);
+                        let Some(route) = group_route else {
+                            return Err((ClientError::Status("shard has no gRPC primary".into()), true));
+                        };
+                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id).await
+                    }).await;
+                    result = attempt.unwrap_or_else(|_| {
+                        Err((ClientError::Status("gRPC read deadline expired during leader election".into()), false))
+                    });
+                    delay = (delay * 2).min(Duration::from_millis(200));
+                }
+            }
+            (group, result.map_err(|(error, _)| error))
         });
         let shard_batches = shard_batches.buffered(MAX_CONCURRENT_SHARD_BATCHES);
         futures_util::pin_mut!(shard_batches);
@@ -530,7 +582,7 @@ impl TemporalStoreTable {
         group: &ProtobufShardBatch,
         commands: &[Bytes],
         trace_id: u64,
-    ) -> Result<ProtobufBatchExecuteReply, ClientError> {
+    ) -> Result<ProtobufBatchExecuteReply, (ClientError, bool)> {
         let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/BatchExecuteChecked"
@@ -555,7 +607,6 @@ impl TemporalStoreTable {
             |reply: &ProtobufBatchExecuteReply| reply.status.as_ref(),
         )
         .await
-        .map_err(|(error, _)| error)
     }
 
     async fn send_protobuf<E, D>(
