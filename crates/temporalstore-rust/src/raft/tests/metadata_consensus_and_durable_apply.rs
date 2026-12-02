@@ -578,6 +578,14 @@ fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
         .unwrap().state, ShardReplicaState::Freezing);
     let membership_task_id = queued.scheduler.tasks[0].id;
     let task_id = queued.scheduler.tasks[1].id;
+    assert!(meta.set_meta_change_muted(true).status.ok);
+    assert_eq!(
+        runtime.complete_rebalance_freeze_membership(queued.raft_generation, membership_task_id, 1301)
+            .unwrap().code,
+        "meta_change_muted",
+    );
+    assert_eq!(runtime.rebalance_scheduler_state().unwrap(), Some(queued.clone()));
+    assert!(meta.set_meta_change_muted(false).status.ok);
     assert!(!runtime.complete_rebalance_target_load(queued.raft_generation, task_id, 1301)
         .unwrap().ok);
     assert!(runtime.complete_rebalance_freeze_membership(

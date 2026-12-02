@@ -242,7 +242,7 @@ impl MetaRaftCluster {
     /// it. Reporting `false` when the cluster cannot be read would claim
     /// changes are flowing at exactly the moment nothing can be known.
     pub fn meta_change_muted(&self) -> Option<bool> {
-        self.read_meta().ok().map(|meta| meta.is_meta_change_muted())
+        self.peek_meta_change_muted()
     }
 
     pub fn set_meta_change_muted(&self, muted: bool) -> AckResponse {

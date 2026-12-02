@@ -359,6 +359,7 @@ impl ProductionRaftRuntime {
             },
             &self.transport(),
             None,
+            Some(request.term),
         ).map(|_| ())
     }
 
@@ -402,6 +403,7 @@ impl ProductionRaftRuntime {
                 Command::CommonDelete { key },
                 &transport,
                 Some(fence),
+                None,
             ) {
                 Ok(CommandResponse::Empty) => {
                     fence.index = fence.index.saturating_add(1);

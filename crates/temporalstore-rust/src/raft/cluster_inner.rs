@@ -58,13 +58,18 @@ impl RaftClusterInner {
             }
         }
     }
-    pub(super) fn validate_voter_change_proposal(&self, command: &Command) -> Result<(), RaftError> {
+    pub(super) fn validate_voter_change_proposal(
+        &self, command: &Command, expected_term: Option<u64>,
+    ) -> Result<(), RaftError> {
         let Command::RaftVoterChange { old_voters, new_voters, finalize } = command else {
             return Ok(());
         };
         wal_proto::validate_voter_change(old_voters, new_voters)
             .map_err(|error| RaftError::InvalidConfig(error.to_string()))?;
         let leader = self.nodes.get(&self.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        if expected_term.is_some_and(|term| term != leader.current_term) {
+            return Err(RaftError::InvalidConfig("voter change term is stale".to_string()));
+        }
         if self.local_node_id.is_some_and(|local| local != self.leader_id) {
             return Err(RaftError::NotLeader { node_id: self.local_node_id.unwrap_or_default() });
         }

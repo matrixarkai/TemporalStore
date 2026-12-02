@@ -474,6 +474,16 @@ fn voter_replacement_replication_converges_independent_raft_peers() {
     let leader = &transport.0[&1];
     let old_voters = vec![1, 2, 3];
     let new_voters = vec![1, 2, 4];
+    let before = leader.local_status(1).unwrap();
+    let stale = Command::RaftVoterChange {
+        old_voters: old_voters.clone(),
+        new_voters: new_voters.clone(),
+        finalize: false,
+    };
+    assert!(leader.propose_distributed_one(
+        stale, &transport, None, Some(before.current_term + 1),
+    ).is_err());
+    assert_eq!(leader.local_status(1).unwrap().last_log_index, before.last_log_index);
     for finalize in [false, true] {
         leader.propose_distributed(Command::RaftVoterChange {
             old_voters: old_voters.clone(),
@@ -1704,6 +1714,7 @@ fn cache_reclamation_preserves_new_writes_and_respects_the_table_budget() {
                 Command::CommonDelete { key: "first".to_string() },
                 &runtime.transport(),
                 Some(stale),
+                None,
             )
             .unwrap(),
         CommandResponse::Integer { value: 0 },

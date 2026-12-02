@@ -1010,6 +1010,9 @@ fn dispatch_raft_rebalance_task(
     if runtime.leader_endpoint().map(|(leader, _)| leader) != Some(runtime.local_node_id()) {
         return;
     }
+    if runtime.cluster().meta_change_muted() != Some(false) {
+        return;
+    }
     let state = match runtime.rebalance_scheduler_state() {
         Ok(Some(state)) => state,
         Ok(None) => {
@@ -1079,7 +1082,8 @@ fn observe_raft_replacement_membership(
     let Ok((old, expected)) = state.replacement_voters(task) else {
         return;
     };
-    if let Some((leader, _)) = confirm_rebalance_voters(&state.topology, &expected, None, http) {
+    let observations = observe_rebalance_peers(&state.topology, old.union(&expected).copied(), http);
+    if let Some((leader, _)) = confirm_rebalance_voters(&observations, &expected, None) {
         let voters = expected.into_iter().collect::<Vec<_>>();
         if let Err(error) = runtime.complete_rebalance_replacement_membership(
             state.raft_generation, task.id, &voters, leader, now_ms,
@@ -1089,10 +1093,10 @@ fn observe_raft_replacement_membership(
         return;
     }
     let (leader, term, finalize) = if let Some((leader, term)) =
-        confirm_rebalance_voters(&state.topology, &old, Some(&expected), http)
+        confirm_rebalance_voters(&observations, &old, Some(&expected))
     {
         (leader, term, true)
-    } else if let Some((leader, term)) = confirm_rebalance_voters(&state.topology, &old, None, http) {
+    } else if let Some((leader, term)) = confirm_rebalance_voters(&observations, &old, None) {
         (leader, term, false)
     } else {
         return;
@@ -1120,27 +1124,28 @@ fn post_rebalance_status<T: serde::Serialize>(
         .unwrap_or_else(|error| Status::error("node_request_failed", error.to_string()))
 }
 
-fn confirm_rebalance_voters(
+fn observe_rebalance_peers(
     topology: &temporalstore_rust::rebalance::PartitionSetTopology,
+    peers: impl IntoIterator<Item = RaftNodeId>,
+    http: HttpRequestOptions,
+) -> Vec<RebalanceMembershipObservation> {
+    peers.into_iter().filter_map(|node_id| {
+        let addr = topology.member_addr(node_id)?;
+        let observation = observe_rebalance_membership(addr, topology.shard_id, http)?;
+        (observation.node_id == node_id).then_some(observation)
+    }).collect()
+}
+
+fn confirm_rebalance_voters(
+    observations: &[RebalanceMembershipObservation],
     expected: &std::collections::BTreeSet<RaftNodeId>,
     joint_new: Option<&std::collections::BTreeSet<RaftNodeId>>,
-    http: HttpRequestOptions,
 ) -> Option<(RaftNodeId, u64)> {
     use std::collections::BTreeSet;
     let mut confirmations = std::collections::BTreeMap::<(RaftNodeId, u64), BTreeSet<RaftNodeId>>::new();
-    let mut peers = expected.clone();
-    if let Some(new) = joint_new {
-        peers.extend(new);
-    }
-    for node_id in &peers {
-        let Some(addr) = topology.member_addr(*node_id) else {
-            continue;
-        };
-        let Some(observed) = observe_rebalance_membership(addr, topology.shard_id, http) else {
-            continue;
-        };
-        if observed.node_id != *node_id || !expected.contains(&observed.leader_id)
-            || observed.voters.into_iter().collect::<BTreeSet<_>>() != *expected
+    for observed in observations {
+        if !expected.contains(&observed.leader_id)
+            || !observed.voters.iter().copied().eq(expected.iter().copied())
             || match (&observed.joint, joint_new) {
                 (None, None) => false,
                 (Some(joint), Some(new)) => !joint.old_voters.iter().copied().eq(expected.iter().copied())
@@ -1151,7 +1156,7 @@ fn confirm_rebalance_voters(
             continue;
         }
         let leader_term = (observed.leader_id, observed.term);
-        confirmations.entry(leader_term).or_default().insert(*node_id);
+        confirmations.entry(leader_term).or_default().insert(observed.node_id);
     }
     confirmations.into_iter().find(|((leader, _), confirmed)| {
         confirmed.contains(leader)
@@ -1203,7 +1208,8 @@ fn dispatch_raft_source_unload(
     if *shard_id != state.topology.shard_id || voters.contains(node_id) {
         return;
     }
-    let Some((leader, _)) = confirm_rebalance_voters(&state.topology, &voters, None, http) else {
+    let observations = observe_rebalance_peers(&state.topology, voters.iter().copied(), http);
+    let Some((leader, _)) = confirm_rebalance_voters(&observations, &voters, None) else {
         return;
     };
     let route = runtime.cluster().get(*shard_id);
@@ -3048,6 +3054,38 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn joint_voter_confirmation_requires_both_majorities_in_one_term() {
+        use std::collections::BTreeSet;
+
+        let old = BTreeSet::from([1, 2, 3]);
+        let new = BTreeSet::from([1, 4, 5]);
+        let observation = |node_id, term| RebalanceMembershipObservation {
+            status: Status::ok(),
+            shard_id: 14,
+            node_id,
+            leader_id: 1,
+            term,
+            voters: vec![1, 2, 3],
+            joint: Some(temporalstore_rust::raft::JointConsensusMembership {
+                old_voters: vec![1, 2, 3],
+                new_voters: vec![1, 4, 5],
+            }),
+        };
+        let mut replies = vec![
+            observation(1, 7),
+            observation(2, 7),
+            observation(2, 7),
+            observation(4, 6),
+        ];
+        assert_eq!(confirm_rebalance_voters(&replies, &old, Some(&new)), None);
+        assert_eq!(confirm_rebalance_voters(&replies, &old, None), None);
+        replies.push(observation(4, 7));
+        assert_eq!(
+            confirm_rebalance_voters(&replies, &old, Some(&new)),
+            Some((1, 7)),
+        );
+    }
     #[test]
     fn meta_raft_peer_list_rejects_partially_valid_membership() {
         assert_eq!(parse_meta_raft_nodes("1,2=localhost:17102").unwrap().len(), 2);

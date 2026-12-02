@@ -4899,7 +4899,7 @@ impl RaftCluster {
         };
         let mut last_response = CommandResponse::Empty;
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let result = self.propose_distributed_one(chunk, transport, None);
+            let result = self.propose_distributed_one(chunk, transport, None, None);
             // Earlier chunks may have committed. The entire command can be
             // retried only when the first chunk was rejected before append.
             last_response = if index == 0 {
@@ -4932,6 +4932,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
     ) -> Result<CommandResponse, RaftError>
     where
         T: RaftTransport + Clone + Send + 'static,
@@ -4947,7 +4948,7 @@ impl RaftCluster {
             (inner.follower_pipeline, inner.pipeline_concurrent_propose)
         };
         if pipeline && concurrent {
-            return self.propose_pipelined_concurrent(command, transport, reclaim_fence);
+            return self.propose_pipelined_concurrent(command, transport, reclaim_fence, expected_term);
         }
         // P2: serialize proposes into the log in order. Concurrent proposers otherwise append
         // under the write lock (sequential indices) but release it before the async network phase,
@@ -4976,9 +4977,9 @@ impl RaftCluster {
         // and barrier-join below are what propose_pipelined leaves for its caller, exactly as
         // the fan-out body does.
         let outcome = if pipeline {
-            self.propose_pipelined(command, transport, reclaim_fence, &mut entry_barrier)
+            self.propose_pipelined(command, transport, reclaim_fence, expected_term, &mut entry_barrier)
         } else {
-            self.propose_distributed_one_locked(command, transport, reclaim_fence, &mut entry_barrier)
+            self.propose_distributed_one_locked(command, transport, reclaim_fence, expected_term, &mut entry_barrier)
         };
         // Write what the deferral owes while the propose lock still orders it. Records carry the
         // log, so an older record landing after a newer one would regress the log on recovery --
@@ -5050,6 +5051,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
     ) -> Result<CommandResponse, RaftError>
     where
         T: RaftTransport + Clone + Send + 'static,
@@ -5058,7 +5060,7 @@ impl RaftCluster {
         let (entry_index, staged) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
-            inner.validate_voter_change_proposal(&command)?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5175,6 +5177,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
         entry_barrier: &mut Option<thread::JoinHandle<Result<(), RaftError>>>,
     ) -> Result<CommandResponse, RaftError>
     where
@@ -5184,7 +5187,7 @@ impl RaftCluster {
         let entry_index = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
-            inner.validate_voter_change_proposal(&command)?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5298,6 +5301,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
         entry_barrier: &mut Option<thread::JoinHandle<Result<(), RaftError>>>,
     ) -> Result<CommandResponse, RaftError>
     where
@@ -5306,7 +5310,7 @@ impl RaftCluster {
         let (entry, leader_id, target_ids, required, deployed) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
-            inner.validate_voter_change_proposal(&command)?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -8418,6 +8422,11 @@ fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
 
 impl MetaState {
     fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
+        if matches!(command, MetaCommand::PersistSchedulerState(_) | MetaCommand::CommitRebalanceReplacement { .. })
+            && meta.is_meta_change_muted()
+        {
+            return SingleNodeMeta::muted_status();
+        }
         match command {
             MetaCommand::PutShardLocation(location) => {
                 self.shards.insert(location.shard_id, location.clone());
