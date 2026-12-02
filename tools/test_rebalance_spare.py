@@ -27,6 +27,8 @@ def main():
                         help="override the metaserver task polling interval")
     parser.add_argument("--max-moves-per-round", type=int, default=8)
     parser.add_argument("--fail-spare-after-move", action="store_true")
+    parser.add_argument("--secondary-zone-spare", action="store_true",
+                        help="add the spare in zone 2 while keeping the table preference in zone 1")
     parser.add_argument("--distinct-hosts", action="store_true",
                         help="give local processes distinct loopback host addresses")
     parser.add_argument("--reject-same-host-spare", action="store_true",
@@ -42,6 +44,8 @@ def main():
     parser.add_argument("--provision-failover", action="store_true",
                         help="provision a new shard across a metaserver leader failure")
     args = parser.parse_args()
+    retiring_node = 2 if args.secondary_zone_spare else 1
+    surviving_nodes = [node for node in (1, 2, 3) if node != retiring_node]
     if args.planning_interval_ms <= 0:
         parser.error("planning interval must be positive")
     if args.scheduler_task_interval_ms is not None and args.scheduler_task_interval_ms <= 0:
@@ -106,7 +110,7 @@ def main():
         new_spare = unconfigured and node == 4
         startup_shard = "99" if new_spare else "1"
         startup_peers = (4,) if new_spare else data_nodes[:3] if unconfigured else data_nodes
-        spare_zone = "zone4" if args.verify_raft_replica_publication else "zone1"
+        spare_zone = "zone4" if args.verify_raft_replica_publication else f"zone{retiring_node}"
         start(node, args.datanode, TS_SERVER_RAFT="true", TS_RAFT_SHARD_SCOPED_RPC="true",
               TS_RAFT_NODE_ID=str(node), TS_RAFT_SHARD_ID=startup_shard, TS_SHARD_ID=startup_shard,
               TS_RAFT_ADDITIONAL_SHARD_IDS="" if new_spare else "2,3,4,5,6,7,8",
@@ -302,7 +306,7 @@ def main():
         print("Initial placement has 24 voters, eight on each of three endpoints.", flush=True)
         if args.delay_registered_spare:
             mutate("/servers/register", dict(server_addr=addresses[4], grpc_addr=None, node_id=4,
-                   location="zone1", binary_version="", numa_nodes=[], registered_at_ms=0))
+                   location=f"zone{retiring_node}", binary_version="", numa_nodes=[], registered_at_ms=0))
             time.sleep(1.25)
             print("Registered the spare before starting its Raft listener.", flush=True)
         started = time.monotonic()
@@ -405,7 +409,7 @@ def main():
                     return
                 membership[shard] = voters
             counts = Counter(node for voters in membership.values() for node in voters)
-            if counts == {1: 4, 2: 8, 3: 8, 4: 4}:
+            if counts == {retiring_node: 4, **dict.fromkeys(surviving_nodes, 8), 4: 4}:
                 return membership
 
         try:
@@ -421,11 +425,12 @@ def main():
             raise
         membership_committed = time.monotonic()
         moved = [shard for shard, voters in final.items() if 4 in voters]
-        assert len(moved) == 4 and all(final[shard] == [2, 3, 4] for shard in moved), final
+        replacement_voters = surviving_nodes + [4]
+        assert len(moved) == 4 and all(final[shard] == replacement_voters for shard in moved), final
         for shard in moved:
             path = f"/get_info/{shard}"
-            wait_for(f"retire shard {shard} on node 1 and load it on the spare", lambda: (
-                not request(addresses[1], path)["status"]["ok"]
+            wait_for(f"retire shard {shard} on node {retiring_node} and load it on the spare", lambda: (
+                not request(addresses[retiring_node], path)["status"]["ok"]
                 and request(addresses[4], path)["status"]["ok"]))
         elapsed = time.monotonic() - started
         for shard in shards:
@@ -433,7 +438,7 @@ def main():
                 shard, dict(kind="string_get", key="spare-probe")))
             assert value["value"] == [shard], value
             path = f"/get_info/{shard}"
-            source = request(addresses[1], path)
+            source = request(addresses[retiring_node], path)
             target = request(addresses[4], path)
             if shard in moved:
                 assert source["status"]["code"] == "shard_not_found", (shard, source)
@@ -461,10 +466,10 @@ def main():
 
             def surviving_route(shard):
                 path = f"/raft/shards/{shard}/rebalance/membership"
-                observations = [request(addresses[node], path) for node in (2, 3)]
+                observations = [request(addresses[node], path) for node in surviving_nodes]
                 leader = observations[0]["leader_id"]
                 term = observations[0]["term"]
-                if leader not in (2, 3) or any(
+                if leader not in surviving_nodes or any(
                     observation["leader_id"] != leader or observation["term"] != term
                     for observation in observations
                 ):
