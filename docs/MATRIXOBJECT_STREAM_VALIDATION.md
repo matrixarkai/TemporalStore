@@ -59,3 +59,32 @@ Single-request write throughput remained lower on the shared-store path.
 
 The live release checks completed. The Rust unit-test compiler received SIGKILL
 before the unit suite could run.
+
+
+## Shared-only stream segment sizing
+
+TemporalStore a1c2f7160 plus the attachment changes at 95dd42b9e ran with
+served roots enabled against MatrixObject d26e2358. Data-Raft was disabled
+in this experiment. Each round issued 400 individual writes of 1 KiB
+incompressible payloads. Each row is the median of three rounds.
+
+| WAL / index-log segment | Clients | Writes/s | p99 | Process write bytes / payload byte |
+| --- | ---: | ---: | ---: | ---: |
+| 256 KiB / 64 KiB (first baseline) | 1 | 68.8 | 27.946 ms | 75.17 |
+| 64 KiB / 16 KiB | 1 | 57.9 | 93.842 ms | 43.10 |
+| 256 KiB / 64 KiB (repeated baseline) | 1 | 63.9 | 30.879 ms | 75.27 |
+| 256 KiB / 64 KiB (first baseline) | 8 | 72.3 | 208.097 ms | 73.23 |
+| 64 KiB / 16 KiB | 8 | 73.2 | 184.105 ms | 43.96 |
+| 256 KiB / 64 KiB (repeated baseline) | 8 | 59.3 | 244.511 ms | 75.32 |
+
+The smaller segments reduced aggregate kernel-accounted process write bytes
+per acknowledged payload byte by 40–43%. This ratio uses Linux
+`/proc/<pid>/io` write-byte deltas across the datanode, MatrixObject gateway,
+metadata voters and chunk nodes. It measures process I/O accounting, not
+physical device writes. Single-client p99 increased by roughly 3×, so this
+run supports retaining the larger default.
+
+At the smaller segment sizes, a separate fresh-process crash-recovery test
+recovered exact list, feature, sequence, queued and dumped state and
+multi-chunk and batch attachments. The attachment deletion and inventory
+checks passed. Served roots had zero local files on the replacement node.
