@@ -5373,6 +5373,12 @@ impl LocalWriteAheadLogStore {
                 continue;
             }
             let record = decode_wal_line(&line)?;
+            // A record below the truncation floor is gone for every reader: it is neither the
+            // start of the log nor one of its records. (The byte figures below still count the
+            // hidden prefix until the piece holding it is unlinked; see the floor module.)
+            if inner.floor.hides_sequence(record.sequence) {
+                continue;
+            }
             if start_sequence == 0 {
                 start_sequence = record.sequence;
             }
