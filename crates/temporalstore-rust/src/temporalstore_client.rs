@@ -746,11 +746,18 @@ pub struct GrpcPrimaryRoute {
 struct CachedGrpcPrimaryRoute {
     route: GrpcPrimaryRoute,
     channel: std::sync::OnceLock<tonic::transport::Channel>,
+    read_stream: tokio::sync::Mutex<Option<protobuf_transport::PointReadStream>>,
+    read_stream_unsupported: std::sync::atomic::AtomicBool,
 }
 
 impl CachedGrpcPrimaryRoute {
     fn new(route: GrpcPrimaryRoute) -> Self {
-        Self { route, channel: std::sync::OnceLock::new() }
+        Self {
+            route,
+            channel: std::sync::OnceLock::new(),
+            read_stream: Default::default(),
+            read_stream_unsupported: Default::default(),
+        }
     }
 }
 

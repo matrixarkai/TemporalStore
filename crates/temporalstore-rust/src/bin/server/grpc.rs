@@ -3,14 +3,18 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::{Stream, StreamExt};
 use temporalstore_rust::sdk::{
+    v1::{self, data_node_service_server::{DataNodeService, DataNodeServiceServer}},
+    v1::temporal_store_service_server::TemporalStoreService,
     v1::temporal_store_service_server::TemporalStoreServiceServer, TemporalStoreSdkExecutor,
     TemporalStoreTonicAdapter,
 };
 use temporalstore_rust::types::BatchExecuteResponse;
-use tonic::transport::{server::TcpIncoming, Server};
+use tonic::{Request, Response, Status as RpcStatus, Streaming, transport::{server::TcpIncoming, Server}};
 
 use super::{
     is_raft_read_command, BatchExecuteRequest, CommandResponse, DataNodeRuntime,
@@ -23,6 +27,55 @@ const TRANSPORT_WORKERS: usize = 2;
 struct DataNodeExecutor {
     runtime: DataNodeRuntime,
     raft: Option<Arc<ServerRaftGroups>>,
+}
+
+type Replies<T> = Pin<Box<dyn Stream<Item = Result<T, RpcStatus>> + Send>>;
+
+struct ReadStream(Arc<TemporalStoreTonicAdapter>);
+
+#[tonic::async_trait]
+impl DataNodeService for ReadStream {
+    type ExecuteStreamStream = Replies<v1::DataNodeStreamEvent>;
+    type LifecycleCallbacksStream = Replies<v1::DataNodeLifecycleAck>;
+    type WatchJobStatusStream = Replies<v1::DataNodeJobStatusEvent>;
+
+    async fn execute_stream(&self, request: Request<Streaming<v1::DataNodeStreamRequest>>)
+        -> Result<Response<Self::ExecuteStreamStream>, RpcStatus>
+    {
+        let adapter = self.0.clone();
+        let replies = request.into_inner().then(move |request| {
+            let adapter = adapter.clone();
+            async move {
+                let Some(v1::data_node_stream_request::Kind::Execute(execute)) = request?.kind else {
+                    return Err(RpcStatus::invalid_argument("expected a point read"));
+                };
+                if !matches!(execute.command.as_ref().and_then(|command| command.kind.as_ref()),
+                    Some(v1::command::Kind::StringGet(_)))
+                {
+                    return Err(RpcStatus::invalid_argument("expected a point read"));
+                }
+                let checked = if execute.load_version.is_some() {
+                    adapter.execute_checked(Request::new(execute)).await?
+                } else {
+                    adapter.execute(Request::new(execute)).await?
+                }.into_inner();
+                Ok(v1::DataNodeStreamEvent { execute: Some(checked), ..Default::default() })
+            }
+        });
+        Ok(Response::new(Box::pin(replies)))
+    }
+
+    async fn lifecycle_callbacks(&self, _: Request<Streaming<v1::DataNodeLifecycleCallback>>)
+        -> Result<Response<Self::LifecycleCallbacksStream>, RpcStatus>
+    {
+        Err(RpcStatus::unimplemented("lifecycle callbacks are unavailable"))
+    }
+
+    async fn watch_job_status(&self, _: Request<v1::DataNodeJobStatusRequest>)
+        -> Result<Response<Self::WatchJobStatusStream>, RpcStatus>
+    {
+        Err(RpcStatus::unimplemented("job status streaming is unavailable"))
+    }
 }
 
 fn sdk_read_target(
@@ -220,16 +273,17 @@ pub(super) fn start(
             if let Err(error) = transport.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let incoming = TcpIncoming::from_listener(listener, true, None)?;
-                let service =
-                    TemporalStoreServiceServer::new(
-                        TemporalStoreTonicAdapter::new(executor)
-                            .with_point_read_slots(TRANSPORT_WORKERS),
-                    )
+                let adapter = Arc::new(TemporalStoreTonicAdapter::new(executor)
+                    .with_point_read_slots(TRANSPORT_WORKERS));
+                let service = TemporalStoreServiceServer::from_arc(adapter.clone())
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
                 Server::builder()
                     .add_service(service)
+                    .add_service(DataNodeServiceServer::new(ReadStream(adapter))
+                        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_MESSAGE_BYTES))
                     .serve_with_incoming(incoming)
                     .await?;
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())

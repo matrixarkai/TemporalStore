@@ -14,6 +14,17 @@ use tonic::transport::{Channel, Endpoint};
 const MESSAGE_LIMIT: usize = 40 * 1024 * 1024;
 const MAX_CONCURRENT_SHARD_BATCHES: usize = 8;
 
+pub(super) struct PointReadStream {
+    requests: tokio::sync::mpsc::Sender<v1::DataNodeStreamRequest>,
+    replies: tonic::Streaming<v1::DataNodeStreamEvent>,
+}
+
+impl std::fmt::Debug for PointReadStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PointReadStream")
+    }
+}
+
 // Embedded protobuf messages and byte strings use the same wire type. Keep
 // the command serialized so relays can forward the original nested message.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -212,12 +223,14 @@ impl TemporalStoreTable {
         &self,
         command: v1::Command,
     ) -> Result<v1::ExecuteResponse, ClientError> {
+        let point_read = matches!(command.kind.as_ref(), Some(v1::command::Kind::StringGet(_)));
         let command = Bytes::from(command.encode_to_vec());
         let routing = protobuf_command_key(&command)
             .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(self.client.inner.options.io_timeout_ms);
-        let mut reply = self.execute_routed_protobuf_once(&command, routing, 0).await;
+        let stream_deadline = point_read.then_some(deadline);
+        let mut reply = self.execute_routed_protobuf_once(&command, routing, 0, stream_deadline).await;
         let mut backoff = Duration::from_millis(25);
         while routing.1 && (match &reply {
             Ok(reply) => reply.status.as_ref().is_some_and(|status| {
@@ -227,7 +240,7 @@ impl TemporalStoreTable {
         }) && self.uses_raft_grpc_route(routing.0) {
             reply = tokio::time::timeout_at(deadline, async {
                 tokio::time::sleep(backoff).await;
-                self.execute_routed_protobuf_once(&command, routing, 0).await
+                self.execute_routed_protobuf_once(&command, routing, 0, stream_deadline).await
             })
             .await
             .map_err(|_| ClientError::Status("gRPC read deadline expired during leader election".into()))?;
@@ -287,7 +300,7 @@ impl TemporalStoreTable {
         routing: (&str, bool),
         trace_id: u64,
     ) -> Result<ProtobufExecuteReply, ClientError> {
-        self.execute_routed_protobuf_once(command, routing, trace_id).await
+        self.execute_routed_protobuf_once(command, routing, trace_id, None).await
             .map_err(|(error, _)| error)
     }
 
@@ -296,6 +309,7 @@ impl TemporalStoreTable {
         command: &Bytes,
         (key, read): (&str, bool),
         trace_id: u64,
+        stream_deadline: Option<tokio::time::Instant>,
     ) -> Result<ProtobufExecuteReply, (ClientError, bool)> {
         let route = match self.cached_grpc_primary(key, true) {
             Some(cached) => cached,
@@ -325,6 +339,11 @@ impl TemporalStoreTable {
             command: command.clone(),
             load_version: checked.then_some(route.route.load_version),
         };
+        if let Some(deadline) = stream_deadline {
+            if let Some(reply) = self.try_point_read_stream(&route, &request, deadline).await {
+                return reply;
+            }
+        }
         self.send_protobuf(
             &route,
             request,
@@ -333,6 +352,77 @@ impl TemporalStoreTable {
             |reply: &ProtobufExecuteReply| reply.status.as_ref(),
         )
         .await
+    }
+
+    async fn try_point_read_stream(
+        &self,
+        route: &CachedGrpcPrimaryRoute,
+        request: &EncodedExecuteRequest,
+        deadline: tokio::time::Instant,
+    ) -> Option<Result<ProtobufExecuteReply, (ClientError, bool)>> {
+        if route.read_stream_unsupported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut cached = route.read_stream.try_lock().ok()?;
+        // Keep the stream out of the cache until its reply is consumed. If
+        // this future is cancelled, the next read must open a fresh stream.
+        let previous = cached.take();
+        let exchange = tokio::time::timeout_at(deadline, async {
+            let mut stream = match previous {
+                Some(stream) => stream,
+                None => {
+                    let channel = self.client.grpc_channel(&route.route.address)
+                        .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+                    let mut remote = v1::data_node_service_client::DataNodeServiceClient::new(channel)
+                        .max_decoding_message_size(MESSAGE_LIMIT)
+                        .max_encoding_message_size(MESSAGE_LIMIT);
+                    let (requests, receiver) = tokio::sync::mpsc::channel(1);
+                    let input = stream::unfold(receiver, |mut receiver| async {
+                        receiver.recv().await.map(|request| (request, receiver))
+                    });
+                    let replies = remote.execute_stream(input).await?.into_inner();
+                    PointReadStream { requests, replies }
+                }
+            };
+            let command = v1::Command::decode(request.command.clone())
+                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+            stream.requests.send(v1::DataNodeStreamRequest {
+                kind: Some(v1::data_node_stream_request::Kind::Execute(v1::ExecuteRequest {
+                    shard_id: request.shard_id,
+                    trace_id: request.trace_id,
+                    command: Some(command),
+                    load_version: request.load_version,
+                })),
+            }).await.map_err(|_| tonic::Status::unavailable("point read stream closed"))?;
+            let reply = stream.replies.message().await?.and_then(|event| event.execute)
+                .ok_or_else(|| tonic::Status::unavailable("point read stream ended without a reply"))?;
+            Ok::<_, tonic::Status>((stream, reply))
+        }).await;
+        match exchange {
+            Ok(Ok((stream, reply))) => {
+                if reply.status.as_ref().is_some_and(|status| {
+                    matches!(status.code.as_str(), "raft_not_leader" | "load_version_mismatch" | "raft_error")
+                }) {
+                    self.invalidate_grpc_route(&route.route);
+                } else {
+                    *cached = Some(stream);
+                }
+                Some(Ok(ProtobufExecuteReply {
+                    status: reply.status,
+                    response: reply.response.map(|response| Bytes::from(response.encode_to_vec())),
+                    topology_version: reply.topology_version,
+                }))
+            }
+            Ok(Err(error)) if error.code() == tonic::Code::Unimplemented => {
+                route.read_stream_unsupported.store(true, Ordering::Relaxed);
+                None
+            }
+            Ok(Err(error)) => {
+                self.invalidate_grpc_route(&route.route);
+                Some(Err((ClientError::Status(error.to_string()), error.code() == tonic::Code::Unavailable)))
+            }
+            Err(_) => Some(Err((ClientError::Status("gRPC point read deadline expired".into()), false))),
+        }
     }
 
     pub(crate) async fn execute_routed_protobuf_batch(
