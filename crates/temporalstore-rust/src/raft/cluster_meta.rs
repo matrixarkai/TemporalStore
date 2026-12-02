@@ -513,25 +513,23 @@ impl MetaRaftCluster {
 
     pub fn plan_raft_rebalance_placements(
         &self,
-        shard_id: Option<ShardId>,
-        exclude_shard_id: Option<ShardId>,
         options: crate::meta::AutoRebalanceOptions,
-    ) -> Vec<(crate::meta::ShardReassignment, crate::meta::ServerMetaInfo)> {
+    ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
         let Ok(meta) = self.read_meta() else {
-            return Vec::new();
+            return Default::default();
         };
         if meta.is_meta_change_muted() {
-            return Vec::new();
+            return Default::default();
         }
-        let targets = meta.list_servers().servers.into_iter()
-            .filter(|server| server.state == crate::meta::MetaEntityState::Normal && server.node_id != 0)
-            .map(|server| (server.server_addr.clone(), server))
-            .collect::<BTreeMap<_, _>>();
-        meta.plan_raft_placement_rebalance(options).into_iter()
-            .filter(|plan| shard_id.is_none_or(|id| plan.shard_id == id)
-                && exclude_shard_id != Some(plan.shard_id))
-            .filter_map(|plan| targets.get(&plan.to_server).cloned().map(|target| (plan, target)))
-            .collect()
+        let addresses = meta.rebalance_server_addresses();
+        let candidates = meta.plan_raft_placement_rebalance(options).into_iter()
+            .filter_map(|plan| addresses.get(&plan.to_server).copied().map(|target| (plan, target)))
+            .collect();
+        let mut by_node = BTreeMap::new();
+        for (address, node) in addresses {
+            by_node.entry(node).or_insert(address);
+        }
+        (candidates, by_node)
     }
 
     pub fn list_proxies(&self) -> ListProxiesResponse {

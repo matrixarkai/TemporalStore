@@ -625,6 +625,13 @@ impl SingleNodeMeta {
         self.plan_placement_rebalance(options, true)
     }
 
+    pub(crate) fn rebalance_server_addresses(&self) -> BTreeMap<String, u64> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        state.servers.values().filter(|server| {
+            server.state == MetaEntityState::Normal && server.node_id != 0 && !server.reboot_detected
+        }).map(|server| (server.server_addr.clone(), server.node_id)).collect()
+    }
+
     fn plan_placement_rebalance(
         &self,
         options: AutoRebalanceOptions,
