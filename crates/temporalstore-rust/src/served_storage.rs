@@ -75,6 +75,13 @@ pub(crate) mod plants {
         pub(crate) static PLANT_SEAL_WITHOUT_MARK: Cell<bool> = const { Cell::new(false) };
         /// Load ends each open extent at its own seal, ignoring any an earlier load left there.
         pub(crate) static PLANT_IGNORE_EARLIER_SEALS: Cell<bool> = const { Cell::new(false) };
+        /// Serving a root again stops serving it first, so for the length of the load a path under
+        /// it resolves to the local disk.
+        pub(crate) static PLANT_STOP_BEFORE_LOAD: Cell<bool> = const { Cell::new(false) };
+        /// Serving a root again does not write what the earlier serving still holds before the load.
+        pub(crate) static PLANT_SKIP_FLUSH_BEFORE_LOAD: Cell<bool> = const { Cell::new(false) };
+        /// A sync does not look at the fence, so on a fenced root with nothing held it answers OK.
+        pub(crate) static PLANT_SYNC_SKIPS_FENCE_CHECK: Cell<bool> = const { Cell::new(false) };
         /// A batched root writes every append to the store at once, holding nothing back.
         pub(crate) static PLANT_WRITE_EVERY_APPEND: Cell<bool> = const { Cell::new(false) };
         /// A sync on a batched root leaves the file's held appends in memory.
@@ -142,12 +149,39 @@ pub fn serve_root_from_object_store_batched(root: &Path, store: Arc<dyn ObjectSt
 
 fn serve(root: &Path, store: Arc<dyn ObjectStore>, prefix: &str, batched: bool) -> io::Result<()> {
     // Whatever an earlier serving of this root still holds is written BEFORE the load, whose seal
-    // would otherwise refuse it.
-    stop_serving_root(root);
+    // would otherwise refuse it. The earlier serving stays registered until the new one replaces
+    // it, so a path under the root resolves to the store for the whole load and never to the
+    // local disk.
+    #[cfg(test)]
+    if plants::armed(&plants::PLANT_STOP_BEFORE_LOAD) {
+        stop_serving_root(root);
+    }
+    let earlier: Vec<Arc<ServedRoot>> = served_roots()
+        .read()
+        .expect("served roots lock")
+        .iter()
+        .filter(|(existing, _)| existing == root)
+        .map(|(_, served)| Arc::clone(served))
+        .collect();
+    #[cfg(test)]
+    let earlier = if plants::armed(&plants::PLANT_SKIP_FLUSH_BEFORE_LOAD) { Vec::new() } else { earlier };
+    for served in &earlier {
+        write_held(root, served);
+    }
     let mut served = ServedRoot::load(store, prefix)?;
     served.batched = batched;
-    served_roots().write().expect("served roots lock").push((root.to_path_buf(), Arc::new(served)));
+    let mut roots = served_roots().write().expect("served roots lock");
+    take_root(&mut roots, root);
+    roots.push((root.to_path_buf(), Arc::new(served)));
     Ok(())
+}
+
+/// Write what `served` still holds. A failure loses those appends, exactly as a failed sync loses
+/// unsynced bytes on a local disk, so it is logged rather than dropped.
+fn write_held(root: &Path, served: &ServedRoot) {
+    if let Err(error) = served.flush_all() {
+        tracing::error!(root = %root.display(), %error, "a served root could not write the appends it held; they are lost");
+    }
 }
 
 fn take_root(roots: &mut Vec<(PathBuf, Arc<ServedRoot>)>, root: &Path) -> Vec<Arc<ServedRoot>> {
@@ -168,7 +202,7 @@ fn take_root(roots: &mut Vec<(PathBuf, Arc<ServedRoot>)>, root: &Path) -> Vec<Ar
 pub fn stop_serving_root(root: &Path) {
     let taken = take_root(&mut served_roots().write().expect("served roots lock"), root);
     for served in taken {
-        let _ = served.flush_all();
+        write_held(root, &served);
     }
 }
 
@@ -1592,6 +1626,15 @@ impl ServedRoot {
     /// Write `file`'s held appends to the store as one append. A failure loses them, as a failed
     /// sync loses unsynced bytes on a local disk, and is reported to the caller that synced.
     fn flush(&self, file: u64) -> io::Result<()> {
+        // A sync on a root another owner has taken over is refused, even with nothing to write: the
+        // caller learns it no longer owns the root, as it would from an append.
+        #[cfg(test)]
+        let look = !plants::armed(&plants::PLANT_SYNC_SKIPS_FENCE_CHECK);
+        #[cfg(not(test))]
+        let look = true;
+        if look {
+            self.check_fence()?;
+        }
         if !self.batched {
             return Ok(());
         }
@@ -1837,3 +1880,9 @@ impl ObjectHandle {
 #[cfg(test)]
 #[path = "served_storage_tests.rs"]
 pub(crate) mod tests;
+#[cfg(test)]
+#[path = "a_root_served_again_stays_served_tests.rs"]
+mod a_root_served_again_stays_served_tests;
+#[cfg(test)]
+#[path = "a_sync_on_a_fenced_root_is_refused_tests.rs"]
+mod a_sync_on_a_fenced_root_is_refused_tests;
