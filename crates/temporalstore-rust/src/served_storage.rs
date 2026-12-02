@@ -156,6 +156,9 @@ fn serve(root: &Path, store: Arc<dyn ObjectStore>, prefix: &str, batched: bool) 
     if plants::armed(&plants::PLANT_STOP_BEFORE_LOAD) {
         stop_serving_root(root);
     }
+    // `earlier` keeps the replaced root alive until the end of this function, so its last handle
+    // drops after the registry write lock is released: anything a `Drop` of a served root ever does
+    // (it has none today) must stay outside that lock.
     let earlier: Vec<Arc<ServedRoot>> = served_roots()
         .read()
         .expect("served roots lock")
