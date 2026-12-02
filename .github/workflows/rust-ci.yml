@@ -558,8 +558,13 @@ jobs:
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
+      - name: Build the stream control test binary
+        id: stream_test_build
+        timeout-minutes: 40
+        run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
       - name: Stream flush rollover and close controls
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -594,6 +599,38 @@ jobs:
         with:
           name: stream-state-controls
           path: ${{ runner.temp }}/stream-state-controls/
+          if-no-files-found: error
+
+      - name: String relocation claim controls
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/string-relocation-claims"
+          passed=0
+          for name in \
+            a_value_moved_out_of_the_log_refiles_its_bucket_under_the_records_sequence \
+            a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from \
+            a_string_move_preserves_a_bucket_that_was_already_dirty_with_an_unknown_claim
+          do
+            selector="engine::tests::a_moved_value_claims_its_source_record::$name"
+            log="$RUNNER_TEMP/string-relocation-claims/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            grep -Fqx "test $selector ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ' "$log"
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive String relocation claim controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: string-relocation-claims
+          path: ${{ runner.temp }}/string-relocation-claims/
           if-no-files-found: error
 
       - name: Node-local WAL cursor controls
@@ -650,6 +687,45 @@ jobs:
         with:
           name: wal-node-cursor-controls
           path: /tmp/wal-node-cursor-controls/
+
+      - name: Published slab writer directory controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/published-slab-writer-directory-controls"
+          passed=0
+          for name in \
+            warm_prepare_and_peer_append_do_not_wait_for_a_directory_publisher \
+            cold_creation_still_waits_and_rechecks_the_published_admission_fence \
+            concurrent_first_creators_publish_one_writer_and_exact_options \
+            an_unwinding_publisher_is_poisoned_and_does_not_publish_partial_membership \
+            selected_writer_lock_still_blocks_its_owner_while_a_peer_appends
+          do
+            selector="block_store::owned_writer::published_directory_tests::$name"
+            log="$RUNNER_TEMP/published-slab-writer-directory-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive published slab writer directory controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-slab-writer-directory-controls
+          path: ${{ runner.temp }}/published-slab-writer-directory-controls/
+          if-no-files-found: error
+
 
       - name: Atomic WAL batch cache checks
         timeout-minutes: 30
@@ -1691,15 +1767,36 @@ jobs:
 
       - name: Raft cache write admission checks
         run: |
-          set -o pipefail
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/raft-cache-admission"
+          passed=0
           for t in \
+            raft::tests::part2::a_replication_timeout_counts_confirmed_voters_not_alive_shadows \
+            raft::tests::part2::a_joint_replication_timeout_names_the_voting_set_missing_its_own_majority \
             raft::tests::part2::quorum_refusal_before_append_is_retryable_without_writing \
             raft::tests::part2::a_local_follower_cannot_propose_through_the_remote_leaders_shadow \
             raft::tests::part2::deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer; do
-            cargo test --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 2>&1 | tee /tmp/raft-cache-admission.log
-            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/raft-cache-admission.log
+            log="$RUNNER_TEMP/raft-cache-admission/test-$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed=$((passed + 1))
           done
+          test "$passed" -eq 5
+
+      - name: Archive Raft cache admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raft-cache-admission
+          path: ${{ runner.temp }}/raft-cache-admission/
+          if-no-files-found: error
 
       # The delta records of concurrent writers reach the index log as one write per batch.
       # `cargo test` EXITS 0 WHEN THE FILTER MATCHES NOTHING, so each name is run alone and the
