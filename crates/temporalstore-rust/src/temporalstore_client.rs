@@ -1590,7 +1590,8 @@ impl TemporalStoreTable {
         if write {
             self.refresh_table_topology_before_write_if_due()?;
         }
-        let shard_id = self.shard_id_for_command(&command);
+        let grpc = self.client.inner.options.meta_grpc_target.is_some();
+        let http_shard = (!grpc).then(|| self.shard_id_for_command(&command));
         let table_options = self.table_options();
         if command_is_dropped(&command, table_options.drop_percent) {
             return Ok(ExecuteResponse {
@@ -1598,15 +1599,12 @@ impl TemporalStoreTable {
                 response: CommandResponse::Empty,
             });
         }
-        let grpc = self.client.inner.options.meta_grpc_target.is_some();
         let force_primary = write || table_options.pin_primary;
         let retry_budget_attempts = retry_attempts_for(&table_options, write);
         let mut attempt = 0;
         let mut topology_refresh_used = false;
         let response = loop {
-            let current = if grpc {
-                self.execute_native_grpc(&command)?
-            } else {
+            let current = if let Some(shard_id) = http_shard {
                 self.client.execute_routed_with_http_and_policy(
                     ExecuteRequest {
                         shard_id,
@@ -1622,6 +1620,8 @@ impl TemporalStoreTable {
                         Some(table_options.preferred_location.as_str())
                     },
                 )?
+            } else {
+                self.execute_native_grpc(&command)?
             };
             let decision = classify_retry_decision(
                 &current.status,
