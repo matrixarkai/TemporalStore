@@ -124,13 +124,12 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     // forced dump has nothing to take; it only truncates up to the frontier the capped dumps
     // already moved, and the log is back under its floor.
     // As many rounds as the collector's per-round read takes (below); never a dump of its own.
-    // "No dump of its own" is read from the manifests, not from a per-stage counter, so this holds
-    // whichever stage counters exist: the newest manifest must stay the one phase 1 wrote.
-    let newest = |engine: &TemporalEngine| engine.list_bucket_dump_manifests(1).into_iter()
-        .max_by_key(|manifest| (manifest.index_log_sequence, manifest.created_unix_ms))
-        .map(|manifest| manifest.manifest_id);
+    // "No dump of its own" is read from the dumped frontier the index log records, as a dump leaves
+    // it, not from a per-stage counter or a manifest file: the frontier must stay where phase 1
+    // left it.
+    let newest = |engine: &TemporalEngine| engine.index_log_store().dumped_wal_sequence(1).ok().flatten();
     let phase_one_newest = newest(engine);
-    assert!(phase_one_newest.is_some(), "phase 1 wrote no manifest");
+    assert!(phase_one_newest.is_some(), "phase 1 recorded no dumped frontier");
     let full = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
     let mut lengths = Vec::new();
     // THE COLLECTOR TRUNCATES IN STEPS: a round reads at most 200 frames of the oldest sealed piece
@@ -142,7 +141,7 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
         let report = runtime.run_storage_manager_once(1, full.clone());
         assert!(report.status.ok, "{report:?}");
         assert_eq!(newest(engine), phase_one_newest,
-            "a full round wrote a dump: the capped dumps left work behind; lengths {lengths:?}");
+            "a full round moved the dumped frontier: the capped dumps left work behind; lengths {lengths:?}");
         let now = engine.index_log_store().log_len_bytes(1);
         lengths.push(now);
         if now < floor {
