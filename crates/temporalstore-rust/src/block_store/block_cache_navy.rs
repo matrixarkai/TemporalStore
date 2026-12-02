@@ -11,14 +11,33 @@ use matrixcache::{CacheError, SsdBlockStore, StringViewBuffer};
 
 type Handle = *mut c_void;
 type Key = *const c_char;
+type CopyBatchValue = unsafe extern "C" fn(*mut c_void, usize, *const u8, usize);
+
+#[repr(C)]
+struct NavyRead {
+    key: Key,
+    key_size: usize,
+}
+
 type CopyValue = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+
+#[repr(C)]
+struct NavyWrite {
+    key: Key,
+    key_size: usize,
+    value: *const u8,
+    size: usize,
+}
 
 #[derive(Debug)]
 pub(super) struct NavyStore {
     handle: NonNull<c_void>,
     close: unsafe extern "C" fn(Handle),
     get: unsafe extern "C" fn(Handle, Key, usize, *mut c_void, CopyValue) -> c_int,
+    get_batch:
+        unsafe extern "C" fn(Handle, *const NavyRead, usize, *mut c_void, CopyBatchValue) -> c_int,
     put: unsafe extern "C" fn(Handle, Key, usize, *const u8, usize) -> c_int,
+    put_batch: unsafe extern "C" fn(Handle, *const NavyWrite, usize) -> c_int,
     remove: unsafe extern "C" fn(Handle, Key, usize) -> c_int,
     reset: unsafe extern "C" fn(Handle) -> c_int,
     flush: unsafe extern "C" fn(Handle) -> c_int,
@@ -48,7 +67,9 @@ impl NavyStore {
             symbol!("open");
         let close = symbol!("close");
         let get = symbol!("get");
+        let get_batch = symbol!("get_batch");
         let put = symbol!("put");
+        let put_batch = symbol!("put_batch");
         let remove = symbol!("remove");
         let reset = symbol!("reset");
         let flush = symbol!("flush");
@@ -70,7 +91,9 @@ impl NavyStore {
             handle,
             close,
             get,
+            get_batch,
             put,
+            put_batch,
             remove,
             reset,
             flush,
@@ -111,6 +134,47 @@ impl SsdBlockStore for NavyStore {
         Ok(value)
     }
 
+    fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        const WINDOW: usize = 32;
+        unsafe extern "C" fn copy(
+            context: *mut c_void,
+            index: usize,
+            bytes: *const u8,
+            len: usize,
+        ) {
+            let output = unsafe { &mut *context.cast::<Vec<Option<Vec<u8>>>>() };
+            let value = if len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
+            };
+            output[index] = Some(value);
+        }
+        let mut result = Vec::with_capacity(keys.len());
+        let mut reads = Vec::with_capacity(WINDOW);
+        for window in keys.chunks(WINDOW) {
+            reads.extend(window.iter().map(|key| NavyRead {
+                key: key.as_ptr().cast(),
+                key_size: key.len(),
+            }));
+            let mut output: Vec<Option<Vec<u8>>> = vec![None; window.len()];
+            // Native jobs are drained before copying results back into this window.
+            let status = unsafe {
+                (self.get_batch)(
+                    self.handle.as_ptr(),
+                    reads.as_ptr(),
+                    reads.len(),
+                    (&mut output as *mut Vec<Option<Vec<u8>>>).cast(),
+                    copy,
+                )
+            };
+            Self::result(status, "batch read")?;
+            result.extend(output);
+            reads.clear();
+        }
+        Ok(result)
+    }
+
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
         let status = unsafe {
             (self.put)(
@@ -122,6 +186,45 @@ impl SsdBlockStore for NavyStore {
             )
         };
         Self::result(status, "write")
+    }
+
+    fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
+        const WINDOW: usize = 32;
+        let mut seen = std::collections::HashSet::with_capacity(WINDOW);
+        let mut writes = Vec::with_capacity(WINDOW);
+        for window in entries.chunks(WINDOW) {
+            seen.clear();
+            if !window.iter().all(|(key, _)| seen.insert(key.as_str())) {
+                for (key, value) in window {
+                    Self::result(
+                        unsafe {
+                            (self.put)(
+                                self.handle.as_ptr(),
+                                key.as_ptr().cast(),
+                                key.len(),
+                                value.as_ptr(),
+                                value.len(),
+                            )
+                        },
+                        "write",
+                    )?;
+                }
+                continue;
+            }
+            writes.extend(window.iter().map(|(key, value)| NavyWrite {
+                key: key.as_ptr().cast(),
+                key_size: key.len(),
+                value: value.as_ptr(),
+                size: value.len(),
+            }));
+            // All entry buffers stay alive until the native call drains the window.
+            Self::result(
+                unsafe { (self.put_batch)(self.handle.as_ptr(), writes.as_ptr(), writes.len()) },
+                "batch write",
+            )?;
+            writes.clear();
+        }
+        Ok(())
     }
 
     fn delete(&self, key: &str) -> Result<(), CacheError> {
