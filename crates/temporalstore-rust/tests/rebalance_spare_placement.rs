@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+use std::collections::BTreeSet;
+
+use serde_json::{from_value, json};
+use temporalstore_rust::meta::{
+    AutoRebalanceOptions, DataRaftShardRole, MetaMutation, ServerShardServingState,
+    ShardReassignmentReason,
+};
+use temporalstore_rust::raft::MetaRaftCluster;
+
+#[test]
+fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
+    let metadata = MetaRaftCluster::new([1, 2, 3]);
+    let addresses = [
+        "127.0.0.1:25301",
+        "127.0.0.1:25302",
+        "127.0.0.1:25303",
+        "127.0.0.1:25304",
+    ];
+    let register = |node: usize, location: &str| {
+        let status = metadata
+            .register_server(
+                from_value(json!({
+                    "server_addr": addresses[node - 1],
+                    "node_id": node,
+                    "location": location,
+                }))
+                .unwrap(),
+            )
+            .status;
+        assert!(status.ok, "{status:?}");
+    };
+
+    register(1, "zone1");
+    register(2, "zone2");
+    register(3, "zone3");
+    assert!(
+        metadata
+            .add_namespace(from_value(json!({ "namespace": "round" })).unwrap())
+            .status
+            .ok
+    );
+    for shard_id in 1..=8 {
+        let mutation = MetaMutation::RegisterShard(
+            from_value(json!({
+                "shard_id": shard_id,
+                "server_addr": addresses[1],
+            }))
+            .unwrap(),
+        );
+        assert!(metadata.propose_mutation(mutation).unwrap().ok);
+    }
+    assert!(
+        metadata
+            .add_table(
+                from_value(json!({
+                    "namespace": "round",
+                    "table_name": "balanced",
+                    "first_shard_id": 1,
+                    "shard_count": 8,
+                    "replica_count": 3,
+                    "serving_options": { "preferred_location": "zone1" },
+                }))
+                .unwrap()
+            )
+            .status
+            .ok
+    );
+
+    for (index, address) in addresses[..3].iter().enumerate() {
+        let replicas = (1..=8)
+            .map(|shard_id| ServerShardServingState {
+                shard_id,
+                loaded: true,
+                table_name: "balanced".to_string(),
+                raft_role: Some(DataRaftShardRole {
+                    term: 1,
+                    is_leader: index == 1,
+                    is_learner: false,
+                }),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            metadata
+                .server_heartbeat(
+                    from_value(json!({
+                        "server_addr": address,
+                        "shard_states": replicas,
+                    }))
+                    .unwrap()
+                )
+                .status
+                .ok
+        );
+    }
+    assert!(metadata
+        .plan_raft_rebalance_placements(AutoRebalanceOptions::default())
+        .0
+        .is_empty());
+
+    register(4, "zone1");
+    let (moves, _) = metadata.plan_raft_rebalance_placements(AutoRebalanceOptions::default());
+    assert_eq!(moves.len(), 4);
+    assert_eq!(
+        moves
+            .iter()
+            .map(|(plan, _)| plan.shard_id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        4
+    );
+    for (plan, target_node) in moves {
+        assert_eq!(plan.reason, ShardReassignmentReason::Rebalance);
+        assert_eq!(plan.from_server.as_deref(), Some(addresses[0]));
+        assert_eq!(plan.to_server, addresses[3]);
+        assert_eq!(target_node, 4);
+    }
+}
