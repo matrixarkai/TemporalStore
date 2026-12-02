@@ -836,6 +836,11 @@ fn main() {
     let handler_block_runtime = Arc::clone(&blob_runtime);
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
+    let dump_controller = if serve_roots {
+        RequestController { timeout_ms: env_u64("TS_SHARED_DUMP_TIMEOUT_MS", 30_000) }
+    } else {
+        RequestController::default()
+    };
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head, transfer| {
@@ -1353,7 +1358,7 @@ fn main() {
             }
             ("POST", "/dump") => match parse_json::<DumpShardRequest>(&request.body) {
                 Ok(req) => {
-                    json_response(200, &runtime.submit_dump(req, RequestController::default()))
+                    json_response(200, &runtime.submit_dump(req, dump_controller))
                 }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
