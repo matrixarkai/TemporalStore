@@ -480,17 +480,23 @@ impl ProductionRaftRuntime {
                 }
             }
         }
-        self.cluster.catch_up(target_id)?;
-        self.cluster.transfer_leader(target_id)?;
+        if self.scoped_rpc_shard.is_none() {
+            self.cluster.catch_up(target_id)?;
+            self.cluster.transfer_leader(target_id)?;
+        }
         if target_id != self.options.local_node_id {
             let addr = self
                 .options
                 .node_addr(target_id)
                 .ok_or(RaftError::NodeNotFound(target_id))?;
-            let status: Status = post_json_with_options(
+            let headers = self.peer_auth_token()
+                .map(|token| format!("Authorization: Bearer {token}\r\n"))
+                .unwrap_or_default();
+            let status: Status = crate::http::post_json_with_options_and_headers(
                 addr,
                 &super::scoped_raft_rpc_path(self.scoped_rpc_shard, "/raft/control/accept_leadership"),
                 &RaftControlLeadershipRequest { node_id: target_id },
+                &headers,
                 HttpRequestOptions {
                     connect_timeout_ms: self.options.rpc.deadline_ms,
                     io_timeout_ms: self.options.rpc.deadline_ms,
@@ -503,6 +509,41 @@ impl ProductionRaftRuntime {
             }
         }
         Ok(())
+    }
+
+    pub fn campaign_for_leadership_handoff(&self) -> Result<(), RaftError> {
+        let local = self.options.local_node_id;
+        let peers = self.options.peer_map();
+        let transport = self.transport();
+        let collect_votes = |template: VoteRequest| {
+            let mut grants = BTreeSet::from([local]);
+            let mut term = template.term;
+            for target_id in peers.keys() {
+                let request = VoteRequest { target_id: *target_id, ..template.clone() };
+                if let Ok(response) = transport.request_vote(request) {
+                    term = term.max(response.term);
+                    if response.vote_granted {
+                        grants.insert(*target_id);
+                    }
+                }
+            }
+            (grants, term)
+        };
+        let (pre_votes, _) = collect_votes(self.cluster.prepare_pre_vote(local)?);
+        if !self.cluster.voter_quorum_reached(&pre_votes) {
+            return Err(RaftError::LeaderUnavailable);
+        }
+        let campaign = self.cluster.prepare_campaign(local)?;
+        let term = campaign.term;
+        let (grants, highest_term) = collect_votes(campaign);
+        if highest_term > term {
+            self.cluster.observe_higher_term(local, highest_term)?;
+        } else if self.cluster.voter_quorum_reached(&grants)
+            && self.cluster.conclude_campaign(local, term, grants.len())?
+        {
+            return Ok(());
+        }
+        Err(RaftError::LeaderUnavailable)
     }
 
     pub fn read_local(

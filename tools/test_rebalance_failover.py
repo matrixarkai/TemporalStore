@@ -53,6 +53,7 @@ def main():
     parser.add_argument("--scoped-raft-rpc", action="store_true", help="use shard-scoped datanode peer RPCs")
     parser.add_argument("--extra-raft-shard", action="store_true", help="exercise a second data Raft group on the same endpoints")
     parser.add_argument("--secondary-move-only", action="store_true", help="replace a voter in the second group before starting metadata")
+    parser.add_argument("--retire-secondary-leader", action="store_true", help="replace the leader of the second group")
     args = parser.parse_args()
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
@@ -186,7 +187,15 @@ def main():
 
     def replace_extra_voter():
         leader, _ = wait_for("second group leader", lambda: observe_extra(old_voters))
-        retired = next(node for node in reversed(old_voters) if node != leader)
+        try:
+            request(addresses[leader], f"/raft/shards/{extra_shard}/control/accept_leadership",
+                    dict(node_id=leader), authenticate=False)
+        except urllib.error.HTTPError as error:
+            assert error.code == 401
+        else:
+            raise AssertionError("leadership handoff accepted without peer authentication")
+        retired = leader if args.retire_secondary_leader else next(
+            node for node in reversed(old_voters) if node != leader)
         extra_voters = sorted((set(old_voters) - {retired}) | {4})
         extra_joint = dict(old_voters=old_voters, new_voters=extra_voters)
 

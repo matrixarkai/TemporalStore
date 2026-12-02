@@ -210,6 +210,10 @@ fn handle_server_raft_route(
                                 state.local_node_id, req.node_id
                             ),
                         )
+                    } else if request.path != path {
+                        state.runtime.campaign_for_leadership_handoff()
+                            .map(|_| Status::ok())
+                            .unwrap_or_else(|err| Status::error("raft_error", err.to_string()))
                     } else {
                         state
                             .runtime

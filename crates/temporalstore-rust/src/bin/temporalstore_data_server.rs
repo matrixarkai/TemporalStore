@@ -777,9 +777,21 @@ fn main() {
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
     let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
+    let raft_peer_token = raft_groups.as_ref()
+        .and_then(|groups| groups.primary().runtime.peer_auth_token())
+        .map(str::to_owned);
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head, transfer| {
+            if head.path.strip_prefix("/raft/shards/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(_, endpoint)| endpoint == "control/accept_leadership")
+                && (raft_peer_token.is_none() || head.bearer_token != raft_peer_token)
+            {
+                let _ = transfer.drain_body();
+                write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid Raft peer token"));
+                return StreamAction::Handled;
+            }
             if matches!(head.path.as_str(),
                 "/raft/rebalance/change_voters" | "/shards/update_membership" | "/shards/unload_rebalance_source"
             ) && rebalance_admin_token.as_deref().is_some_and(|token| head.bearer_token.as_deref() != Some(token))

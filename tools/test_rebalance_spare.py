@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Measure live placement with eight Raft groups on four shared datanode endpoints."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+
+from test_rebalance_failover import admin_token, request, wait_for
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("datanode", type=Path)
+    parser.add_argument("metaserver", type=Path)
+    parser.add_argument("--planning-interval-ms", type=int, default=500)
+    args = parser.parse_args()
+    if args.planning_interval_ms <= 0:
+        parser.error("planning interval must be positive")
+    root = Path(tempfile.mkdtemp(prefix="rebalance-spare-"))
+    print(f"Logs at {root}", flush=True)
+    with ExitStack() as sockets:
+        addresses = {}
+        for node in range(1, 8):
+            reserved = sockets.enter_context(socket.socket())
+            reserved.bind(("127.0.0.1", 0))
+            addresses[node] = f"127.0.0.1:{reserved.getsockname()[1]}"
+
+    shards = range(1, 9)
+    data_nodes = (1, 2, 3, 4)
+    meta_nodes = (5, 6, 7)
+    processes = {}
+
+    def start(node, binary, **settings):
+        directory = root / str(node)
+        directory.mkdir()
+        config = dict(os.environ, TS_META_ADMIN_TOKEN=admin_token, **settings)
+        for key in ("TS_SERVER_GRPC_BIND_ADDR", "TS_META_GRPC_BIND_ADDR"):
+            config.pop(key, None)
+        with (directory / "process.log").open("wb") as log:
+            processes[node] = subprocess.Popen([binary.resolve()], env=config, cwd=directory,
+                                               stdout=log, stderr=subprocess.STDOUT)
+
+    def peers(nodes):
+        return ",".join(f"{node}={addresses[node]}" for node in nodes)
+
+    def meta_leader():
+        for node in meta_nodes:
+            try:
+                if request(addresses[node], "/meta/raft/leader").get("is_local"):
+                    return addresses[node]
+            except OSError:
+                continue
+
+    def mutate(path, payload):
+        def submit():
+            address = meta_leader()
+            if address:
+                response = request(address, path, payload)
+                if response["status"]["ok"]:
+                    return response
+        return wait_for(f"metadata mutation {path}", submit)
+
+    def start_data(node):
+        start(node, args.datanode, TS_SERVER_RAFT="true", TS_RAFT_SHARD_SCOPED_RPC="true",
+              TS_RAFT_NODE_ID=str(node), TS_RAFT_SHARD_ID="1", TS_SHARD_ID="1",
+              TS_RAFT_ADDITIONAL_SHARD_IDS="2,3,4,5,6,7,8", TS_RAFT_NODES=peers(data_nodes),
+              TS_RAFT_INITIAL_LEARNERS="4", TS_SERVER_JOIN_EMPTY="true",
+              TS_RAFT_WAL_DIR=str(root / str(node) / "raft"), TS_SERVER_NODE_ID=str(node),
+              TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
+              TS_SERVER_LOCATION={1: "zone1", 2: "zone2", 3: "zone3", 4: "zone1"}[node],
+              TS_META_ADDR=meta_addr, TS_SERVER_HEARTBEAT_INTERVAL_MS="250")
+
+    def group(shard, nodes):
+        observed = [request(addresses[node], f"/raft/shards/{shard}/rebalance/membership")
+                    for node in nodes]
+        voters = observed[0]["voters"]
+        if any(item["shard_id"] != shard or item["joint"] is not None or item["voters"] != voters
+               for item in observed):
+            return None
+        return voters
+
+    def placement(nodes):
+        membership = {shard: group(shard, nodes) for shard in shards}
+        if all(membership.values()):
+            return membership
+
+    def execute(shard, command):
+        path = f"/raft/shards/{shard}/rebalance/membership"
+        leader = request(addresses[2], path)["leader_id"]
+        if leader in addresses:
+            result = request(addresses[leader], "/execute", dict(shard_id=shard, command=command))
+            if result["status"]["ok"]:
+                return result["response"]
+
+    try:
+        for node in meta_nodes:
+            start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
+                  TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
+                  TS_META_RAFT_PEER_TOKEN=admin_token,
+                  TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
+                  TS_META_REBALANCE_TASK_INTERVAL_MS="500",
+                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND="8")
+        meta_addr = wait_for("metadata leader", meta_leader)
+        for node in data_nodes[:3]:
+            start_data(node)
+        for node in data_nodes[:3]:
+            addr = addresses[node]
+            for shard in shards:
+                def load():
+                    response = request(addr, "/load", dict(
+                        shard_id=shard, local_node_id=node, load_version=1, shard_uri="",
+                        start_routing_bucket=0, end_routing_bucket=255, readonly=False,
+                        table_name="balanced"))
+                    if response["status"]["ok"]:
+                        return response
+                wait_for(f"load shard {shard} on node {node}", load)
+        mutate("/namespaces", dict(namespace="round"))
+        for shard in shards:
+            mutate("/register_shard", dict(shard_id=shard, server_addr=addresses[2]))
+        mutate("/tables", dict(namespace="round", table_name="balanced", first_shard_id=1,
+                              shard_count=8, replica_count=3,
+                              serving_options=dict(preferred_location="zone1")))
+        initial = wait_for("eight stable groups on three datanodes", lambda: placement(data_nodes[:3]))
+        assert all(voters == [1, 2, 3] for voters in initial.values()), initial
+        for shard in shards:
+            wait_for(f"write on shard {shard}", lambda: execute(
+                shard, dict(kind="string_set", key="spare-probe", value=[shard])) is not None)
+        print("Initial placement has 24 voters, eight on each of three endpoints.", flush=True)
+        started = time.monotonic()
+        start_data(4)
+
+        def converged():
+            membership = placement(data_nodes)
+            if not membership:
+                return
+            counts = Counter(node for voters in membership.values() for node in voters)
+            if counts == {1: 4, 2: 8, 3: 8, 4: 4}:
+                return membership
+
+        try:
+            final = wait_for("four replacements on the spare with all 24 voters", converged)
+        except RuntimeError:
+            for shard in shards:
+                for node in data_nodes:
+                    try:
+                        observation = request(addresses[node], f"/raft/shards/{shard}/rebalance/membership")
+                        print(f"Shard {shard}, node {node}: {observation}", flush=True)
+                    except OSError as error:
+                        print(f"Shard {shard}, node {node}: {error}", flush=True)
+            raise
+        moved = [shard for shard, voters in final.items() if 4 in voters]
+        assert len(moved) == 4 and all(final[shard] == [2, 3, 4] for shard in moved), final
+        for shard in moved:
+            path = f"/get_info/{shard}"
+            wait_for(f"retire shard {shard} on node 1 and load it on the spare", lambda: (
+                not request(addresses[1], path)["status"]["ok"]
+                and request(addresses[4], path)["status"]["ok"]))
+        elapsed = time.monotonic() - started
+        for shard in shards:
+            value = wait_for(f"readback on shard {shard}", lambda: execute(
+                shard, dict(kind="string_get", key="spare-probe")))
+            assert value["value"] == [shard], value
+        print(f"Moved shards {moved} in {elapsed:.3f}s after spare launch and verified all eight values.")
+    finally:
+        for proc in processes.values():
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in processes.values():
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    main()
