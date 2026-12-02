@@ -1703,15 +1703,36 @@ jobs:
 
       - name: Raft cache write admission checks
         run: |
-          set -o pipefail
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/raft-cache-admission"
+          passed=0
           for t in \
+            raft::tests::part2::a_replication_timeout_counts_confirmed_voters_not_alive_shadows \
+            raft::tests::part2::a_joint_replication_timeout_names_the_voting_set_missing_its_own_majority \
             raft::tests::part2::quorum_refusal_before_append_is_retryable_without_writing \
             raft::tests::part2::a_local_follower_cannot_propose_through_the_remote_leaders_shadow \
             raft::tests::part2::deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer; do
-            cargo test --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 2>&1 | tee /tmp/raft-cache-admission.log
-            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/raft-cache-admission.log
+            log="$RUNNER_TEMP/raft-cache-admission/test-$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed=$((passed + 1))
           done
+          test "$passed" -eq 5
+
+      - name: Archive Raft cache admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raft-cache-admission
+          path: ${{ runner.temp }}/raft-cache-admission/
+          if-no-files-found: error
 
       # The delta records of concurrent writers reach the index log as one write per batch.
       # `cargo test` EXITS 0 WHEN THE FILTER MATCHES NOTHING, so each name is run alone and the
