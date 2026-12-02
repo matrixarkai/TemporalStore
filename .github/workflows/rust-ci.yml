@@ -1669,6 +1669,43 @@ jobs:
       - name: Networked durability startup fails closed
         run: python3 scripts/check_networked_startup_failure.py target/release/matrixark_rust_datanode
 
+      - name: Published Index stream handle controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/index-handle-controls"
+          passed=0
+          for name in \
+            existing_index_handles_and_durable_appends_do_not_wait_for_the_directory_writer \
+            racing_first_index_handle_creation_publishes_one_complete_identity \
+            a_selected_index_writer_still_serializes_its_shard_but_not_a_peer
+          do
+            selector="index_log::published_handles_tests::$name"
+            log="$RUNNER_TEMP/index-handle-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive published Index stream handles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-handle-controls
+          path: ${{ runner.temp }}/index-handle-controls/
+          if-no-files-found: error
+
+
       - name: Detached Index gate snapshot controls
         timeout-minutes: 20
         env:

@@ -14,6 +14,8 @@ mod background_flush;
 mod catalog_prefix_gc;
 mod live_share;
 mod storage;
+#[cfg(test)]
+mod published_handles_tests;
 pub(crate) use live_share::{live_share, AppendedItemTotals, LiveShare};
 pub(crate) use storage::truncation_mark_path;
 use storage::{read_truncation_mark, write_truncation_mark};
@@ -2773,7 +2775,7 @@ pub struct LocalIndexLogStore {
 #[derive(Debug, Default)]
 struct IndexStreams {
     // Handles are stable. Release the registry guard before using a writer.
-    handles: std::sync::RwLock<BTreeMap<ShardId, IndexStreamHandle>>,
+    handles: crate::engine::shard_table::ShardTable<Arc<IndexStreamHandle>>,
 }
 
 #[derive(Debug)]
@@ -3725,11 +3727,9 @@ impl LocalIndexLogStore {
         }
     }
 
-    fn stream(&self, shard_id: ShardId) -> Arc<Mutex<IndexLogInner>> {
-        if let Some(writer) = self.streams.handles.read().expect("index stream registry poisoned")
-            .get(&shard_id).map(|handle| Arc::clone(&handle.writer))
-        {
-            return writer;
+    fn handle(&self, shard_id: ShardId) -> Arc<IndexStreamHandle> {
+        if let Some(handle) = self.streams.handles.get(shard_id) {
+            return handle;
         }
         let mut handles = self.streams.handles.write().expect("index stream registry poisoned");
         let handle = handles.entry(shard_id).or_insert_with(|| {
@@ -3762,27 +3762,27 @@ impl LocalIndexLogStore {
                 queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
                 stuck: Vec::new(),
             }));
-            IndexStreamHandle {
+            Arc::new(IndexStreamHandle {
                 writer,
                 counters,
                 flush,
                 meta: Arc::new(Mutex::new(None)),
                 bucket_dumps: Arc::new(Mutex::new(Vec::new())),
-            }
+            })
         });
-        Arc::clone(&handle.writer)
+        Arc::clone(handle)
+    }
+
+    fn stream(&self, shard_id: ShardId) -> Arc<Mutex<IndexLogInner>> {
+        Arc::clone(&self.handle(shard_id).writer)
     }
 
     fn meta_slot(&self, shard_id: ShardId) -> Arc<Mutex<Option<MetaItem>>> {
-        let _ = self.stream(shard_id);
-        Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
-            .get(&shard_id).expect("stream registered above").meta)
+        Arc::clone(&self.handle(shard_id).meta)
     }
 
     fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u64, u64)>>> {
-        let _ = self.stream(shard_id);
-        Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
-            .get(&shard_id).expect("stream registered above").bucket_dumps)
+        Arc::clone(&self.handle(shard_id).bucket_dumps)
     }
 
     /// Replace what the store knows of the shard's bucket dump records above its base: the load's
