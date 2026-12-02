@@ -27,6 +27,8 @@ def main():
                         help="override the metaserver task polling interval")
     parser.add_argument("--max-moves-per-round", type=int, default=8)
     parser.add_argument("--fail-spare-after-move", action="store_true")
+    parser.add_argument("--distinct-hosts", action="store_true",
+                        help="give local processes distinct loopback host addresses")
     parser.add_argument("--unconfigured-spare", action="store_true",
                         help="add a spare that is absent from every table shard's initial peers")
     parser.add_argument("--verify-raft-replica-publication", action="store_true",
@@ -50,11 +52,12 @@ def main():
         parser.error("delayed startup requires an unconfigured spare")
     root = Path(tempfile.mkdtemp(prefix="rebalance-spare-"))
     print(f"Logs at {root}", flush=True)
+    distinct_hosts = args.distinct_hosts or args.provision_failover
     with ExitStack() as sockets:
         addresses = {}
         for node in range(1, 8):
             reserved = sockets.enter_context(socket.socket())
-            host = f"127.0.0.{node}" if args.provision_failover else "127.0.0.1"
+            host = f"127.0.0.{node}" if distinct_hosts else "127.0.0.1"
             reserved.bind((host, 0))
             addresses[node] = f"{host}:{reserved.getsockname()[1]}"
 
@@ -139,7 +142,7 @@ def main():
             start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
                   TS_META_RAFT_PEER_TOKEN=admin_token,
-                  TS_META_PROVISION_HOST_DEDUPLICATE=str(args.provision_failover).lower(),
+                  TS_META_PROVISION_HOST_DEDUPLICATE=str(distinct_hosts).lower(),
                   TS_META_AUTO_PROVISION_SHARDS=str(args.provision_failover).lower(),
                   TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
                   TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.scheduler_task_interval_ms or ""),
