@@ -818,11 +818,15 @@ impl RaftCluster {
                 reject_reason: Some("candidate_not_voter".to_string()),
             });
         }
+        let target_in_joint_quorum = inner.joint_membership.as_ref().is_some_and(|joint| {
+            joint.old_voters.contains(&request.target_id)
+                || joint.new_voters.contains(&request.target_id)
+        });
         let node = inner
             .nodes
             .get_mut(&request.target_id)
             .ok_or(RaftError::NodeNotFound(request.target_id))?;
-        if !node.replica_role.participates_in_quorum() {
+        if !node.replica_role.participates_in_quorum() && !target_in_joint_quorum {
             node.pipeline_state.election_rejections =
                 node.pipeline_state.election_rejections.saturating_add(1);
             return Ok(VoteResponse {

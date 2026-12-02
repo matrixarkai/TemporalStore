@@ -8,7 +8,38 @@ use temporalstore_rust::meta::{
     AutoRebalanceOptions, DataRaftShardRole, MetaMutation, ServerShardServingState,
     ShardReassignmentReason,
 };
-use temporalstore_rust::raft::MetaRaftCluster;
+use temporalstore_rust::raft::{MetaRaftCluster, RaftCluster, VoteRequest};
+
+#[test]
+fn incoming_voter_can_vote_during_joint_consensus() {
+    let cluster = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    for learner in [4, 5] {
+        cluster
+            .add_learner_with_auto_promote(learner, false)
+            .unwrap();
+    }
+    let probe = |target_id| {
+        cluster
+            .receive_vote_request(VoteRequest {
+                target_id,
+                ..cluster.prepare_pre_vote(2).unwrap()
+            })
+            .unwrap()
+    };
+    assert_eq!(probe(4).reject_reason.as_deref(), Some("target_not_voter"));
+    cluster.begin_joint_consensus([2, 3, 4]).unwrap();
+    assert!(probe(4).vote_granted);
+    assert_eq!(probe(5).reject_reason.as_deref(), Some("target_not_voter"));
+    let vote = VoteRequest {
+        target_id: 4,
+        ..cluster.prepare_campaign(2).unwrap()
+    };
+    let term = vote.term;
+    assert!(cluster.receive_vote_request(vote).unwrap().vote_granted);
+    let state = cluster.hard_state(4).unwrap();
+    assert_eq!(state.current_term, term);
+    assert_eq!(state.voted_for, Some(2));
+}
 
 #[test]
 fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
