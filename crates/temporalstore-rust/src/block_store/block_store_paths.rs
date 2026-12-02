@@ -141,7 +141,7 @@ pub(super) fn sync_required_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn now_unix_ms() -> u64 {
-    system_time_unix_ms(std::time::SystemTime::now()).unwrap_or_default()
+    crate::storage_clock::unix_ms()
 }
 
 pub(super) fn file_created_unix_ms(path: &Path) -> Option<u64> {
