@@ -23,26 +23,56 @@ impl SingleNodeMeta {
     pub(crate) fn initial_shard_candidates(
         &self,
         pending: &BTreeSet<ShardId>,
+        after: Option<(u64, ShardId)>,
         limit: usize,
     ) -> Vec<(ShardId, TableMetaInfo)> {
         let state = self.inner.read().expect("meta lock poisoned");
-        state.tables.values()
-            .filter(|table| table.info.state == MetaEntityState::Normal)
-            .flat_map(|table| {
-                let info = &table.info;
-                (0..info.shard_count).map_while(move |offset| {
-                    info.first_shard_id.checked_add(offset).map(|id| (id, info))
-                })
-            })
-            .filter(|(id, info)| {
-                *id != 0 && !state.shards.contains_key(id)
-                    && topology_helpers::table_for_shard(&state, *id)
-                        .is_some_and(|table| table.info.table_id == info.table_id)
-            })
-            .filter(|(id, _)| !pending.contains(id))
-            .take(limit)
-            .map(|(id, info)| (id, info.clone()))
-            .collect()
+        let mut candidates = Vec::new();
+        if limit == 0 {
+            return candidates;
+        }
+        let mut after = after;
+        for table in state.tables.values() {
+            let info = &table.info;
+            let mut first = info.first_shard_id.max(1);
+            if let Some((table_id, shard_id)) = after {
+                if info.table_id != table_id {
+                    continue;
+                }
+                after = None;
+                let Some(next) = shard_id.checked_add(1) else {
+                    continue;
+                };
+                first = first.max(next);
+            }
+            if info.state != MetaEntityState::Normal {
+                continue;
+            }
+            let Some(last_offset) = info.shard_count.checked_sub(1) else {
+                continue;
+            };
+            let last = info.first_shard_id.saturating_add(last_offset);
+            if first > last {
+                continue;
+            }
+            // Advance through registered shards once per table instead of
+            // looking up every ID in the tree during each provisioning round.
+            let mut registered = state.shards.range(first..=last).map(|(&id, _)| id).peekable();
+            for id in first..=last {
+                if registered.next_if_eq(&id).is_some() || pending.contains(&id) {
+                    continue;
+                }
+                if topology_helpers::table_for_shard(&state, id)
+                    .is_some_and(|owner| owner.info.table_id == info.table_id)
+                {
+                    candidates.push((id, info.clone()));
+                    if candidates.len() == limit {
+                        return candidates;
+                    }
+                }
+            }
+        }
+        candidates
     }
 
     pub fn add_table(&self, request: AddTableRequest) -> AckResponse {

@@ -2,7 +2,8 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{hash_map::RandomState, BTreeMap, BTreeSet};
+use std::hash::BuildHasher;
 use std::time::Duration;
 use temporalstore_rust::meta::{MetaEntityState, ServerMetaInfo, TableMetaInfo};
 use temporalstore_rust::raft::InitialShardAssignment;
@@ -15,14 +16,19 @@ pub(super) fn start(runtime: ProductionMetaRaftRuntime) -> std::thread::JoinHand
             error!("initial shard provisioning requires TS_META_ADMIN_TOKEN");
             return;
         }
+        let mut cursor = None;
         loop {
-            provision_round(&runtime, http);
+            provision_round(&runtime, http, &mut cursor);
             std::thread::sleep(interval);
         }
     })
 }
 
-fn provision_round(runtime: &ProductionMetaRaftRuntime, http: HttpRequestOptions) {
+fn provision_round(
+    runtime: &ProductionMetaRaftRuntime,
+    http: HttpRequestOptions,
+    cursor: &mut Option<(u64, u64)>,
+) {
     let meta = runtime.cluster();
     if runtime.leader_endpoint().map(|(id, _)| id) != Some(runtime.local_node_id())
         || meta.meta_change_muted() != Some(false)
@@ -32,6 +38,19 @@ fn provision_round(runtime: &ProductionMetaRaftRuntime, http: HttpRequestOptions
     let Ok(mut pending) = runtime.initial_shard_assignments() else {
         return;
     };
+    let ids = pending.keys().copied().collect();
+    let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
+    let candidates = meta.initial_shard_candidates(&ids, *cursor, limit);
+    // Move past a full batch even when placement could not admit it. The
+    // next pass wraps when it reaches the end, so later tables get a turn.
+    *cursor = if candidates.len() == limit {
+        candidates.last().map(|(id, table)| (table.table_id, *id))
+    } else {
+        None
+    };
+    if pending.is_empty() && candidates.is_empty() {
+        return;
+    }
     let servers = meta.list_servers();
     if !servers.status.ok {
         return;
@@ -42,6 +61,7 @@ fn provision_round(runtime: &ProductionMetaRaftRuntime, http: HttpRequestOptions
         .filter(|server| {
             server.state == MetaEntityState::Normal
                 && server.node_id != 0
+                && server.last_heartbeat_ms != 0
                 && !server.reboot_detected
         })
         .collect();
@@ -51,10 +71,14 @@ fn provision_round(runtime: &ProductionMetaRaftRuntime, http: HttpRequestOptions
             *assigned.entry(node.node_id).or_insert(0) += 1;
         }
     }
-    let ids = pending.keys().copied().collect();
-    let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
-    for (shard_id, table) in meta.initial_shard_candidates(&ids, limit) {
-        let Some(nodes) = choose_voters(&servers, &table, &assigned) else {
+    let placement = InitialPlacement {
+        distinct_hosts: env_bool("TS_META_PROVISION_HOST_DEDUPLICATE", true),
+        candidate_count: env_u64("TS_META_PROVISION_LOW_LOAD_CANDIDATES", 2).max(1) as usize,
+        random: RandomState::new(),
+    };
+    for (shard_id, table) in candidates {
+        let Some(nodes) = placement.choose_voters(shard_id, &servers, &table, &pending, &assigned)
+        else {
             continue;
         };
         let mut assignment = InitialShardAssignment { shard_id, nodes };
@@ -87,37 +111,101 @@ fn provision_round(runtime: &ProductionMetaRaftRuntime, http: HttpRequestOptions
     }
 }
 
-fn choose_voters(
-    servers: &[&ServerMetaInfo],
-    table: &TableMetaInfo,
-    assigned: &BTreeMap<RaftNodeId, usize>,
-) -> Option<Vec<ProductionRaftNode>> {
-    let mut voters = Vec::new();
-    let mut ids = BTreeSet::new();
-    let mut locations = BTreeSet::new();
-    for _ in 0..table.replica_count {
-        let server = servers
+struct InitialPlacement {
+    distinct_hosts: bool,
+    candidate_count: usize,
+    random: RandomState,
+}
+
+impl InitialPlacement {
+    fn choose_voters(
+        &self,
+        shard_id: u64,
+        servers: &[&ServerMetaInfo],
+        table: &TableMetaInfo,
+        pending: &BTreeMap<u64, InitialShardAssignment>,
+        assigned: &BTreeMap<RaftNodeId, usize>,
+    ) -> Option<Vec<ProductionRaftNode>> {
+        let belongs_to_table = |id: u64| {
+            id.checked_sub(table.first_shard_id)
+                .is_some_and(|offset| offset < table.shard_count)
+        };
+        let mut table_assignments = BTreeMap::new();
+        for assignment in pending
+            .values()
+            .filter(|assignment| belongs_to_table(assignment.shard_id))
+        {
+            for node in &assignment.nodes {
+                *table_assignments.entry(node.node_id).or_insert(0) += 1;
+            }
+        }
+        let scored: Vec<_> = servers
             .iter()
-            .filter(|server| !ids.contains(&server.node_id))
-            .min_by_key(|server| {
-                let preferred = !table.serving_options.preferred_location.is_empty()
-                    && table.serving_options.preferred_location == server.location;
-                (
-                    !server.location.is_empty() && locations.contains(&server.location),
-                    voters.is_empty() && !preferred,
-                    server.runtime_load.running_shard_count
-                        + assigned.get(&server.node_id).copied().unwrap_or(0),
-                    &server.server_addr,
-                )
-            })?;
-        ids.insert(server.node_id);
-        locations.insert(server.location.clone());
-        voters.push(ProductionRaftNode {
-            node_id: server.node_id,
-            addr: server.server_addr.clone(),
-        });
+            .filter_map(|server| {
+                let (host, _) = server.server_addr.rsplit_once(':')?;
+                let table_load = server
+                    .shard_states
+                    .iter()
+                    .filter(|shard| {
+                        shard.loaded
+                            && shard.table_name == table.table_name
+                            && belongs_to_table(shard.shard_id)
+                    })
+                    .count()
+                    + table_assignments.get(&server.node_id).copied().unwrap_or(0);
+                let total_load = server.runtime_load.running_shard_count
+                    + assigned.get(&server.node_id).copied().unwrap_or(0);
+                let domain = if self.distinct_hosts {
+                    host
+                } else {
+                    &server.server_addr
+                };
+                Some((*server, domain, table_load, total_load))
+            })
+            .collect();
+        let mut voters = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut domains = BTreeSet::new();
+        let mut locations = BTreeSet::new();
+        for replica in 0..table.replica_count {
+            let preferred = &table.serving_options.preferred_location;
+            let mut candidates: Vec<_> = scored
+                .iter()
+                .copied()
+                .filter(|(server, domain, _, _)| {
+                    !ids.contains(&server.node_id)
+                        && !domains.contains(domain)
+                        && (replica != 0 || preferred.is_empty() || &server.location == preferred)
+                })
+                .collect();
+            if candidates.is_empty() {
+                return None;
+            }
+            let size = candidates.len().min(self.candidate_count);
+            let score =
+                |(server, _, table_load, total_load): &(&ServerMetaInfo, &str, usize, usize)| {
+                    (
+                        locations.contains(&server.location),
+                        *table_load,
+                        *total_load,
+                        server.node_id,
+                    )
+                };
+            if size < candidates.len() {
+                candidates.select_nth_unstable_by_key(size, score);
+            }
+            let index = (self.random.hash_one((shard_id, replica)) % size as u64) as usize;
+            let (server, domain, _, _) = candidates[index];
+            ids.insert(server.node_id);
+            domains.insert(domain);
+            locations.insert(server.location.clone());
+            voters.push(ProductionRaftNode {
+                node_id: server.node_id,
+                addr: server.server_addr.clone(),
+            });
+        }
+        Some(voters)
     }
-    Some(voters)
 }
 
 fn provision_shard(

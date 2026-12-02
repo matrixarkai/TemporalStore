@@ -36,8 +36,9 @@ def main():
         addresses = {}
         for node in range(1, 8):
             reserved = sockets.enter_context(socket.socket())
-            reserved.bind(("127.0.0.1", 0))
-            addresses[node] = f"127.0.0.1:{reserved.getsockname()[1]}"
+            host = f"127.0.0.{node}" if args.provision_failover else "127.0.0.1"
+            reserved.bind((host, 0))
+            addresses[node] = f"{host}:{reserved.getsockname()[1]}"
 
     shards = range(1, 9)
     data_nodes = (1, 2, 3, 4)
@@ -116,7 +117,8 @@ def main():
                   TS_META_AUTO_PROVISION_SHARDS=str(args.provision_failover).lower(),
                   TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
                   TS_META_REBALANCE_TASK_INTERVAL_MS="500",
-                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND=str(args.max_moves_per_round))
+                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND=str(1 if args.provision_failover
+                                                           else args.max_moves_per_round))
         meta_addr = wait_for("metadata leader", meta_leader)
         for node in data_nodes[:3]:
             start_data(node)
@@ -144,6 +146,17 @@ def main():
             wait_for("three servers registered", lambda: (
                 {row["node_id"] for row in request(meta_leader(), "/servers")["servers"]}
                 >= set(data_nodes[:3])))
+            unavailable_shard = 10
+            mutate("/tables", dict(namespace="round", table_name="blocked-location",
+                                  first_shard_id=unavailable_shard, shard_count=1, replica_count=3,
+                                  serving_options=dict(preferred_location="unavailable")))
+            time.sleep(1.25)
+            missing = request(meta_leader(), f"/shards/{unavailable_shard}")
+            assert missing.get("location") is None, missing
+            for node in data_nodes[:3]:
+                manifest = root / str(node) / "raft" / "online-shards" / "assignments.json"
+                assert not manifest.exists(), manifest
+
             paused = processes[3]
             paused.send_signal(signal.SIGSTOP)
             try:

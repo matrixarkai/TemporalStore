@@ -518,10 +518,11 @@ impl MetaRaftCluster {
     pub fn initial_shard_candidates(
         &self,
         pending: &BTreeSet<ShardId>,
+        after: Option<(u64, ShardId)>,
         limit: usize,
     ) -> Vec<(ShardId, crate::meta::TableMetaInfo)> {
         self.read_meta().map_or_else(|_| Vec::new(), |meta| {
-            meta.initial_shard_candidates(pending, limit)
+            meta.initial_shard_candidates(pending, after, limit)
         })
     }
 
