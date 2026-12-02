@@ -225,3 +225,22 @@ fn a_range_includes_both_of_its_ends() {
     let inside = scan_range(&built.bytes, first + 1, last - 1).unwrap();
     assert_eq!(inside[..], built.records[2..=2], "one past the first and one before the last leave only the middle");
 }
+
+#[test]
+fn a_record_that_ends_exactly_at_the_end_of_a_blocks_data_is_followed_by_the_next_block() {
+    // A three-byte length makes a seven-byte header, so this record fills block 0's data exactly.
+    let first = DATA_SIZE - 7;
+    let built = build(&[first, 100, 5]);
+    let ids: Vec<u64> = built.records.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids[0], 0);
+    assert_eq!(ids[1], BLOCK_SIZE as u64, "the next record starts after the footer, not inside it");
+    assert_eq!(after_last_byte(0, first), DATA_SIZE as u64, "DENOMINATOR: the first record ends exactly where the data does");
+    assert_eq!(scan(&built.bytes).unwrap().records, built.records, "the same ids and bytes");
+    // Cut at the end of the data (footer not written), inside the footer, and at the end of the block.
+    for cut in [DATA_SIZE, DATA_SIZE + 1, DATA_SIZE + FOOTER_SIZE - 1, BLOCK_SIZE] {
+        let scanned = scan(&built.bytes[..cut]).unwrap_or_else(|error| panic!("cut {cut}: {error:?}"));
+        assert_eq!(scanned.records[..], built.records[..1], "cut {cut}: the record that ended the data is whole");
+    }
+    let tail = scan_from(&built.bytes, BLOCK_SIZE as u64).unwrap();
+    assert_eq!(tail.records[..], built.records[1..], "a seek to the start of block 1 finds the next records");
+}
