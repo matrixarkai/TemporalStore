@@ -66,6 +66,7 @@ pub mod llm_context;
 pub mod durable_log;
 pub(crate) mod served_storage;
 pub(crate) mod log_framing;
+pub(crate) mod stream_blocks;
 pub mod matrixobject_direct;
 #[cfg(test)]
 pub(crate) mod matrixobject_test_plane;
