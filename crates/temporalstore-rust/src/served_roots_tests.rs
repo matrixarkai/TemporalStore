@@ -156,3 +156,37 @@ fn the_roots_sit_where_the_engine_keeps_them() {
     assert_eq!(roots.slab, std::path::Path::new("/n/blocks"));
     assert_eq!(roots.named().map(|(name, _)| name), ["wal", "index_log", "slab"]);
 }
+
+#[test]
+fn a_node_that_does_not_opt_in_keeps_its_roots_on_the_local_disk_exactly_as_before() {
+    let node = dirs();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    // Nothing asked for serving: the decision is off, nothing is served, and the engine writes its
+    // log under the index directory on the local disk, where it always did.
+    assert!(!serving_enabled(true, None));
+    assert!(!serving_enabled(true, Some("0")));
+    let engine = open(&node);
+    set(&engine, "dumped", 1);
+    for (role, path) in roots.named() {
+        assert!(!crate::served_storage::is_served(path), "the {role} root is served without an opt-in");
+        let named = path.display().to_string();
+        assert!(!active_roots().iter().any(|(_, served)| *served == named), "the {role} root is listed as served");
+    }
+    let log_files = std::fs::read_dir(&roots.wal).map(|entries| entries.count()).unwrap_or(0);
+    assert!(log_files > 0, "the write-ahead log is files on the local disk");
+    assert!(losses_in(&engine, "dumped", 1).is_empty(), "and what was written reads back");
+    drop(engine);
+}
+
+/// Keys of `prefix` that do not read back as `generation`.
+fn losses_in(engine: &TemporalEngine, prefix: &str, generation: u8) -> Vec<String> {
+    let mut lost = Vec::new();
+    for i in 0..KEYS {
+        let key = format!("{prefix}-{i}");
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: key.clone() } });
+        if !(response.status.ok && response.response == (CommandResponse::Bytes { value: Some(value(generation)) })) {
+            lost.push(key);
+        }
+    }
+    lost
+}
