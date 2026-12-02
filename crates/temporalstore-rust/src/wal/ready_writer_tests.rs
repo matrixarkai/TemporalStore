@@ -33,6 +33,208 @@ fn buffer(store: &LocalWriteAheadLogStore, shard: ShardId, value: u64) -> u64 {
         .sequence
 }
 
+struct FlushThreshold(Option<usize>);
+impl FlushThreshold {
+    fn new(bytes: usize) -> Self {
+        assert!(bytes > 0);
+        set_wal_segment_bytes_for_test(Some(0));
+        Self(GROUP_FLUSH_BYTES_OVERRIDE.with(|value| value.replace(Some(bytes))))
+    }
+}
+impl Drop for FlushThreshold {
+    fn drop(&mut self) {
+        GROUP_FLUSH_BYTES_OVERRIDE.with(|value| value.set(self.0));
+        SHARD_WRITER_PHASE.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            drop(hook);
+        });
+    }
+}
+
+fn read_at(path: &std::path::Path, start: u64, len: usize) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).unwrap();
+    file.seek(SeekFrom::Start(start)).unwrap();
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_torn_threshold_flush_keeps_its_admitted_receipt_but_not_a_durable_receipt() {
+    let _buffered = Buffered::new();
+    let _threshold = FlushThreshold::new(1);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    set_torn_batch_write(3);
+    let (record, log_id) = store.append_for_group_commit_with_location(1, command(1), vec![], vec![]).unwrap();
+    assert_eq!(record.sequence, 1);
+    let owner = store.shard_writer(1);
+    let (path, start, bytes, verified) = {
+        let mut inner = owner.lock_inner_raw();
+        let pending = &inner.pending_by_shard[&1];
+        let start = pending.start;
+        let bytes = pending.bytes.clone();
+        assert!(bytes.len() > 3);
+        assert_eq!(inner.pending_total, bytes.len());
+        assert_eq!(inner.last_sequence_by_shard[&1], 1);
+        assert_eq!(inner.stats.last_flushed_sequence, 0);
+        let (base, header) = inner.base_by_shard[&1];
+        assert_eq!(log_id, base + start - header);
+        let verified = inner.verified_len_by_shard[&1];
+        (active_wal_path(&mut inner, 1), start, bytes, verified)
+    };
+    let mut encoded = Vec::new();
+    encode_buffered_record(&record, &mut encoded).unwrap();
+    assert_eq!(bytes, encoded);
+    assert_eq!(read_at(&path, start, 3), bytes[..3]);
+    assert!(store.ready_contains_for_test(1));
+    assert_eq!(owner.coordinator.state.lock().unwrap().durable_seq, 0);
+
+    set_torn_batch_write(3);
+    assert!(store.commit_barrier(1, record.sequence).is_err(), "explicit durability must still fail");
+    set_torn_batch_write(3);
+    assert!(store.append_for_group_commit_with_location(1, command(2), vec![], vec![]).is_err(),
+        "another record must not grow a still-failing full buffer");
+    {
+        let inner = owner.lock_inner_raw();
+        assert_eq!(inner.pending_by_shard[&1].start, start);
+        assert_eq!(inner.pending_by_shard[&1].bytes, bytes);
+        assert_eq!(inner.pending_total, bytes.len());
+        assert_eq!(inner.last_sequence_by_shard[&1], 1);
+        assert_eq!(inner.verified_len_by_shard[&1], verified);
+        assert_eq!(inner.stats.last_flushed_sequence, 0);
+        assert_eq!(inner.durable_sequence_by_shard.get(&1).copied().unwrap_or(0), 0);
+    }
+    assert_eq!(owner.coordinator.state.lock().unwrap().durable_seq, 0);
+    assert!(store.ready_contains_for_test(1));
+    set_torn_batch_write(-1);
+    assert_eq!(store.flush_ready_once(), 1);
+    assert_eq!(read_at(&path, start, bytes.len()), bytes);
+    assert_eq!(owner.lock_inner_raw().pending_total, 0);
+    assert!(owner.coordinator.state.lock().unwrap().durable_seq >= 1);
+    let (second, second_id) = store.append_for_group_commit_with_location(1, command(2), vec![], vec![]).unwrap();
+    assert_eq!(second.sequence, 2);
+    assert!(second_id > log_id);
+    store.commit_barrier(1, 2).unwrap();
+    assert!(!store.flusher_started.load(AtomicOrdering::Acquire));
+    drop(owner);
+    drop(store);
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    let (rows, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+    assert!(!truncated);
+    assert_eq!(rows.iter().map(|(_, record)| record.sequence).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(rows[0].0, log_id);
+    assert_eq!(rows[1].0, second_id);
+    assert_eq!(rows[0].1.command, Some(command(1)));
+    assert_eq!(rows[1].1.command, Some(command(2)));
+}
+
+#[test]
+fn threshold_failure_reporting_releases_the_selected_writer_before_peer_progress() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let _buffered = Buffered::new();
+    let _threshold = FlushThreshold::new(1);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    let (arrived, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let worker_store = store.clone();
+        let worker = scope.spawn(move || {
+            let _buffered = Buffered::new();
+            let _threshold = FlushThreshold::new(1);
+            let check_store = worker_store.clone();
+            SHARD_WRITER_PHASE.with(|slot| *slot.borrow_mut() = Some(("threshold_flush_error", Box::new(move || {
+                let owner = check_store.shard_writer(1);
+                assert!(owner.inner.try_lock().is_ok(), "error reporting held the writer");
+                assert!(owner.coordinator.buffered_append.try_lock().is_ok());
+                arrived.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).expect("explicit release of error reporting");
+            }))));
+            set_torn_batch_write(3);
+            worker_store.append_for_group_commit_with_location(1, command(1), vec![], vec![])
+        });
+        let entered = waiting.recv_timeout(Duration::from_secs(3));
+        let peer = if entered.is_ok() {
+            store.append_for_group_commit_with_location(2, command(20), vec![], vec![])
+                .and_then(|(record, _)| store.commit_barrier(2, record.sequence).map(|_| record.sequence))
+        } else { Err(std::io::Error::other("reporting hook was not reached").into()) };
+        release.send(()).unwrap();
+        let admitted = worker.join().unwrap().unwrap();
+        entered.expect("actual threshold error must reach reporting");
+        assert_eq!(admitted.0.sequence, 1);
+        assert_eq!(peer.unwrap(), 1);
+    });
+    store.commit_barrier(1, 1).unwrap();
+    assert!(!store.flusher_started.load(AtomicOrdering::Acquire));
+    drop(store);
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    for (shard, expected) in [(1, command(1)), (2, command(20))] {
+        let (rows, truncated) = reopened.scan_decoded(shard, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.command, Some(expected));
+    }
+}
+
+#[test]
+fn cold_unaccepted_and_unbuffered_appends_still_return_errors() {
+    for buffered in [true, false] {
+        let _mode = Buffered::new();
+        let _threshold = FlushThreshold::new(1);
+        GROUP_WRITE_OVERRIDE.with(|mode| mode.set(Some(buffered)));
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("not-a-directory");
+        std::fs::write(&blocked, b"blocked").unwrap();
+        let store = LocalWriteAheadLogStore::new(&blocked);
+        assert!(store.append_for_group_commit_with_location(1, command(1), vec![], vec![]).is_err());
+        assert_eq!(store.cached_last_sequence(1), 0);
+        assert_eq!(store.shard_writer(1).lock_inner_raw().pending_total, 0);
+        assert!(!store.ready_contains_for_test(1));
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"blocked");
+    }
+}
+
+#[test]
+fn a_cross_block_append_does_not_admit_past_a_failed_prior_drain() {
+    let _buffered = Buffered::new();
+    let _threshold = FlushThreshold::new(usize::MAX);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    buffer(&store, 1, 1);
+    let owner = store.shard_writer(1);
+    let before = owner.lock_inner_raw().pending_by_shard[&1].bytes.clone();
+    assert!(!before.is_empty());
+    let mut seed = 0x123456789abcdef0u64;
+    let payload: Vec<_> = (0..WAL_BLOCK_BYTES * 2).map(|_| {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as u8
+    }).collect();
+    let large = Command::StringSet { key: "cross-block".into(), value: payload };
+    let probe = WriteAheadLogRecord { shard_id: 1, sequence: 2,
+        metadata: Some(WriteAheadLogRecordMetadata::single_command(&large)),
+        command: Some(large.clone()), outcomes: vec![], staged_blocks: vec![] };
+    let mut frame = Vec::new();
+    encode_buffered_record(&probe, &mut frame).unwrap();
+    assert!(frame.len() as u64 > WAL_BLOCK_BYTES);
+    assert_eq!(owner.lock_inner_raw().block_mode_by_shard.get(&1), Some(&true));
+    set_torn_batch_write(3);
+    assert!(store.append_for_group_commit_with_location(1, large, vec![], vec![]).is_err());
+    assert_eq!(owner.lock_inner_raw().pending_by_shard[&1].bytes, before);
+    assert_eq!(owner.lock_inner_raw().last_sequence_by_shard[&1], 1);
+    assert!(store.ready_contains_for_test(1));
+    set_torn_batch_write(-1);
+    store.commit_barrier(1, 1).unwrap();
+    drop(owner);
+    drop(store);
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    let (rows, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+    assert!(!truncated);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.command, Some(command(1)));
+}
+
 #[test]
 fn cold_observations_do_not_publish_or_enroll_writers_with_flusher_enabled() {
     let _buffered = Buffered::new();

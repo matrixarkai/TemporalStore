@@ -1840,6 +1840,10 @@ fn wal_group_write_enabled() -> bool {
 /// of leaving it for the next commit. 512 KiB, the size at which a full batch is
 /// written without waiting for the timer.
 fn wal_group_flush_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = GROUP_FLUSH_BYTES_OVERRIDE.with(std::cell::Cell::get) {
+        return bytes;
+    }
     static FLUSH_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     crate::env_flag::startup_value(&FLUSH_BYTES, || {
         std::env::var("TS_WAL_GROUP_FLUSH_BYTES")
@@ -1870,6 +1874,7 @@ fn wal_group_loop_interval() -> std::time::Duration {
 #[cfg(test)]
 thread_local! {
     static GROUP_WRITE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static GROUP_FLUSH_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SELECTED_FLUSH_TAIL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SELECTED_FLUSH_BEFORE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_GROUP_COMMIT_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
@@ -2295,11 +2300,30 @@ impl LocalWriteAheadLogStore {
             recycle_encode_scratch(&mut inner, frame);
             return Err(error);
         }
+        let flush_threshold = wal_group_flush_bytes();
+        // Retry an already-full failed batch BEFORE admitting another record. An ordinary
+        // threshold failure retains at most the old sub-threshold batch plus one new frame.
+        if inner.pending_by_shard.get(&shard_id)
+            .is_some_and(|pending| pending.bytes.len() >= flush_threshold)
+        {
+            if let Err(error) = flush_pending_locked(&mut inner, shard_id) {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error);
+            }
+        }
+        // A receipt cannot fail its base lookup after bytes have already been admitted.
+        let buffered_base = match cached_wal_base(&mut inner, shard_id) {
+            Ok(base) => base,
+            Err(error) => {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error);
+            }
+        };
         let buffered = buffer_record_locked(&mut inner, &rec, &frame);
         recycle_encode_scratch(&mut inner, frame);
         drop(append);
-        let offset = match buffered? {
-            Some(offset) => offset,
+        let (offset, admitted) = match buffered? {
+            Some(offset) => (offset, true),
             None => {
                 // The record crosses a block boundary, where a footer has to be written at a
                 // computed offset: rare (once per block), so it takes the unbuffered path
@@ -2307,12 +2331,13 @@ impl LocalWriteAheadLogStore {
                 flush_pending_locked(&mut inner, shard_id)?;
                 let report = append_record_locked(&mut inner, &rec, false, None)?;
                 inner.verified_len_by_shard.insert(shard_id, report.persistent_bytes);
-                report.offset
+                (report.offset, false)
             }
         };
         inner.stats.last_sequence = seq;
         inner.last_sequence_by_shard.insert(shard_id, seq);
-        let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
+        let (base, header_len) = if admitted { buffered_base }
+            else { cached_wal_base(&mut inner, shard_id)? };
         let log_id = base.saturating_add(offset.saturating_sub(header_len));
         // Size trigger: a batch that has grown past the threshold is written by the appender that
         // grew it. It writes only; the fdatasync stays with the barrier. A full piece is rolled by
@@ -2321,8 +2346,23 @@ impl LocalWriteAheadLogStore {
             .pending_by_shard
             .get(&shard_id)
             .map_or(0, |pending| pending.bytes.len());
-        if buffered >= wal_group_flush_bytes() {
-            flush_pending_locked(&mut inner, shard_id)?;
+        let threshold_error = if buffered >= flush_threshold {
+            if admitted {
+                // Admission already retained these exact bytes and enrolled their retry. A
+                // failed size-trigger write is not a failed admission or a durable receipt.
+                flush_pending_locked(&mut inner, shard_id).err()
+            } else {
+                flush_pending_locked(&mut inner, shard_id)?;
+                None
+            }
+        } else { None };
+        drop(_append_lock);
+        drop(inner);
+        if let Some(error) = threshold_error {
+            #[cfg(test)]
+            shard_writer_phase("threshold_flush_error", shard_id);
+            tracing::warn!(shard_id, sequence = seq, error = %error,
+                "admitted WAL record retained after threshold flush failed; durability still pending");
         }
         Ok((rec, log_id))
     }

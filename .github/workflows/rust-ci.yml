@@ -601,6 +601,159 @@ jobs:
           path: ${{ runner.temp }}/stream-state-controls/
           if-no-files-found: error
 
+      - name: Sealed WAL collection geometry controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/sealed-wal-collection-geometry-controls"
+          passed=0
+          for name in \
+            a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
+            dump_only_rounds_keep_the_log_until_page_collection_is_enabled \
+            cold_inline_pages_keep_dump_publication_and_log_collection_separate \
+            cold_inline_eviction_does_not_collect_logs_with_the_page_stage_disabled \
+            page_collection_keeps_an_active_piece_until_it_is_sealed
+          do
+            selector="data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::$name"
+            log="$RUNNER_TEMP/sealed-wal-collection-geometry-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive sealed WAL collection geometry controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-wal-collection-geometry-controls
+          path: ${{ runner.temp }}/sealed-wal-collection-geometry-controls/
+          if-no-files-found: error
+
+
+      - name: Retained WAL admission controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/retained-wal-admission-controls"
+          passed=0
+          for name in \
+            a_torn_threshold_flush_keeps_its_admitted_receipt_but_not_a_durable_receipt \
+            threshold_failure_reporting_releases_the_selected_writer_before_peer_progress \
+            cold_unaccepted_and_unbuffered_appends_still_return_errors \
+            a_cross_block_append_does_not_admit_past_a_failed_prior_drain
+          do
+            selector="wal::ready_writer_tests::$name"
+            log="$RUNNER_TEMP/retained-wal-admission-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 4
+
+      - name: Archive retained WAL admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retained-wal-admission-controls
+          path: ${{ runner.temp }}/retained-wal-admission-controls/
+          if-no-files-found: error
+
+
+      - name: Accepted fallback batch claim controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/fallback-batch-claim-controls"
+          passed=0
+          for name in \
+            fallback_atomic_batches_claim_accepted_records_without_index_persistence \
+            fallback_atomic_batches_preserve_unknown_and_lower_prior_claims \
+            failed_fallback_atomic_appends_do_not_mint_claims \
+            readonly_and_mixed_batches_qualify_only_retained_writes \
+            declined_and_invalid_commands_cannot_qualify_fallback_claims
+          do
+            selector="engine::stream_batch_methods::fallback_batch_claim_tests::$name"
+            log="$RUNNER_TEMP/fallback-batch-claim-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive accepted fallback batch claims
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fallback-batch-claim-controls
+          path: ${{ runner.temp }}/fallback-batch-claim-controls/
+          if-no-files-found: error
+
+
+      - name: Bounded stream record read controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/stream-read-controls"
+          passed=0
+          for name in \
+            point_reads_copy_no_pending_bytes_for_durable_records_and_bound_buffered_record_copies \
+            bounded_tail_snapshots_keep_block_crossings_padding_and_checksum_refusal \
+            a_bounded_snapshot_reads_records_on_both_sides_of_actual_header_padding
+          do
+            selector="durable_log::tests::$name"
+            log="$RUNNER_TEMP/stream-read-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive bounded stream record reads
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-read-controls
+          path: ${{ runner.temp }}/stream-read-controls/
+          if-no-files-found: error
+
+
       - name: String relocation claim controls
         if: ${{ !cancelled() }}
         timeout-minutes: 15
