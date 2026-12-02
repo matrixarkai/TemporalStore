@@ -1394,10 +1394,14 @@ fn initialize_raft_rebalance_candidate(
     {
         return false;
     }
-    let Ok(raft) = get_shard_raft_json::<RaftClusterStatus>(&source_addr, shard_id, "status", http) else {
+    let Some(leader_addr) = servers.get(&source_membership.leader_id) else {
+        return false;
+    };
+    let Ok(raft) = get_shard_raft_json::<RaftClusterStatus>(leader_addr, shard_id, "status", http) else {
         return false;
     };
     if !raft.has_majority || raft.leader_id != source_membership.leader_id
+        || raft.current_term != source_membership.term
         || !raft.nodes.iter().any(|node| {
         node.node_id == target_node_id && node.alive && node.replica_role == RaftReplicaRole::Learner
     }) {
@@ -1504,12 +1508,16 @@ fn admit_raft_rebalance_move(
     {
         return false;
     }
+    let Some(leader_addr) = topology.member_addr(source_membership.leader_id) else {
+        return false;
+    };
     let Ok(raft) = get_shard_raft_json::<RaftClusterStatus>(
-        &source.server_addr, topology.shard_id, "status", http_options,
+        leader_addr, topology.shard_id, "status", http_options,
     ) else {
         return false;
     };
     if !raft.has_majority || raft.leader_id != source_membership.leader_id
+        || raft.current_term != source_membership.term
         || !raft.nodes.iter().any(|node| {
         node.node_id == target_node_id && node.alive && node.replica_role == RaftReplicaRole::Learner
     }) {

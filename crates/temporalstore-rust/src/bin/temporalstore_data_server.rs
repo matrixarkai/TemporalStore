@@ -3081,6 +3081,18 @@ impl ServerRaftGroups {
     }
 
     fn handle_route(&self, request: &HttpRequest) -> Option<(u16, Vec<u8>)> {
+        if request.method == "POST" && request.path == "/raft/rebalance/change_voters" {
+            let change = match parse_json::<temporalstore_rust::raft::RebalanceVoterChangeRequest>(&request.body) {
+                Ok(change) => change,
+                Err(err) => return Some(json_response(400, &Status::error("bad_request", err.to_string()))),
+            };
+            let status = match self.for_shard(change.shard_id) {
+                Ok(group) => group.runtime.apply_rebalance_voter_request(change)
+                    .map_or_else(|err| Status::error("raft_error", err.to_string()), |()| Status::ok()),
+                Err(status) => status,
+            };
+            return Some(json_response(200, &status));
+        }
         let raft = match request.path.strip_prefix("/raft/shards/") {
             Some(scoped) => {
                 let (shard, _) = scoped.split_once('/')?;

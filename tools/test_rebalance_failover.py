@@ -52,9 +52,12 @@ def main():
     parser.add_argument("--mute-meta", action="store_true", help="pause metadata changes during joint consensus")
     parser.add_argument("--scoped-raft-rpc", action="store_true", help="use shard-scoped datanode peer RPCs")
     parser.add_argument("--extra-raft-shard", action="store_true", help="exercise a second data Raft group on the same endpoints")
+    parser.add_argument("--secondary-move-only", action="store_true", help="replace a voter in the second group before starting metadata")
     args = parser.parse_args()
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
+    if args.secondary_move_only and not args.extra_raft_shard:
+        parser.error("--secondary-move-only requires --extra-raft-shard")
     binary = args.datanode.resolve()
     metaserver = args.metaserver.resolve() if args.metaserver else None
     stop_meta_during_move = args.fail_meta
@@ -163,22 +166,49 @@ def main():
                          dict(node_id=node, command=dict(kind="string_get", key=key)))
         return result["status"]["ok"] and result["response"].get("value") == value
 
-    def extra_leader():
+    def observe_extra(voters, joint=None):
         observations = [request(addresses[node], f"/raft/shards/{extra_shard}/rebalance/membership")
-                        for node in old_voters]
-        if any(item["shard_id"] != extra_shard or item["voters"] != old_voters
+                        for node in voters]
+        if any(item["shard_id"] != extra_shard or item["voters"] != voters or item["joint"] != joint
                for item in observations):
             return None
         leaders = {(item["leader_id"], item["term"]) for item in observations}
         if len(leaders) == 1:
-            return leaders.pop()[0]
+            return leaders.pop()
 
-    def extra_execute(command):
-        leader = extra_leader()
-        if leader is not None:
+    def extra_execute(command, voters=old_voters):
+        observed = observe_extra(voters)
+        if observed is not None:
+            leader, _ = observed
             result = request(addresses[leader], "/execute", dict(shard_id=extra_shard, command=command))
             if result["status"]["ok"]:
                 return result
+
+    def replace_extra_voter():
+        leader, _ = wait_for("second group leader", lambda: observe_extra(old_voters))
+        retired = next(node for node in reversed(old_voters) if node != leader)
+        extra_voters = sorted((set(old_voters) - {retired}) | {4})
+        extra_joint = dict(old_voters=old_voters, new_voters=extra_voters)
+
+        def submit(finalize):
+            if observe_extra(extra_voters):
+                return finalize
+            observed = observe_extra(old_voters, extra_joint if finalize else None)
+            if observed is not None:
+                leader, term = observed
+                result = request(addresses[leader], "/raft/rebalance/change_voters",
+                                 dict(shard_id=extra_shard, leader_id=leader, term=term,
+                                      finalize=finalize, **extra_joint))
+                if not result["ok"]:
+                    raise ValueError(result)
+                return not finalize
+
+        wait_for("enter joint consensus in the second group", lambda: submit(False))
+        wait_for("finalize the second group's voter replacement", lambda: submit(True))
+        moved = wait_for("second group still serves its value", lambda: extra_execute(
+            dict(kind="string_get", key=key), extra_voters))
+        assert moved["response"]["value"] == [123]
+        print(f"Shard {extra_shard} independently replaced peer {retired} with peer 4.")
 
     try:
         for node in addresses:
@@ -189,6 +219,10 @@ def main():
             assert wait_for("second group reads its value", lambda: extra_execute(
                 dict(kind="string_get", key=key)))["response"]["value"] == [123]
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
+        if args.secondary_move_only:
+            replace_extra_voter()
+            assert observe(old_voters), "second group replacement affected the first group"
+            return
         leader_address = addresses[original_leader]
         scoped = request(leader_address, f"/raft/shards/{shard_id}/rebalance/membership")
         assert scoped["shard_id"] == shard_id
@@ -284,6 +318,8 @@ def main():
                                     lambda: extra_execute(dict(kind="string_get", key=key)))
                 assert retained["response"]["value"] == [123]
                 print(f"Shard {extra_shard} kept voters {old_voters} and its independent value.")
+                replace_extra_voter()
+                assert observe(new_voters), "second group replacement affected the first group"
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
             return
         wait_for("commit joint configuration", lambda: attempt(old_voters, None, False))
@@ -318,6 +354,9 @@ def main():
             if node in addresses and process.poll() is None:
                 try:
                     print(node, request(addresses[node], "/raft/status"), flush=True)
+                    if args.extra_raft_shard:
+                        print(node, request(addresses[node],
+                                           f"/raft/shards/{extra_shard}/rebalance/membership"), flush=True)
                 except (OSError, ValueError):
                     pass
         raise

@@ -56,6 +56,7 @@ fn handle_server_raft_route(
                 ("POST", "request_vote") => "/raft/request_vote",
                 ("POST", "install_snapshot") => "/raft/install_snapshot",
                 ("POST", "install_snapshot_chunk") => "/raft/install_snapshot_chunk",
+                ("POST", "control/accept_leadership") => "/raft/control/accept_leadership",
                 _ => return None,
             };
             if shard_id.parse::<u64>().ok() != Some(state.raft_shard_id) {
@@ -84,15 +85,6 @@ fn handle_server_raft_route(
                 None => json_response(409, &Status::error(
                     "membership_unstable", "shard membership is not stable",
                 )),
-            }
-        }
-        ("POST", "/raft/rebalance/change_voters") => {
-            match parse_json::<temporalstore_rust::raft::RebalanceVoterChangeRequest>(&request.body) {
-                Ok(req) => match state.runtime.apply_rebalance_voter_request(req) {
-                    Ok(()) => json_response(200, &Status::ok()),
-                    Err(err) => json_response(200, &Status::error("raft_error", err.to_string())),
-                },
-                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             }
         }
         ("GET", "/raft/control/matrixraft_runtime_admin")

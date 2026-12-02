@@ -2059,10 +2059,7 @@ impl HttpRaftTransport {
     }
 
     fn rpc_path(&self, legacy: &'static str) -> std::borrow::Cow<'static, str> {
-        match self.shard_id {
-            Some(shard_id) => format!("/raft/shards/{shard_id}{}", &legacy["/raft".len()..]).into(),
-            None => legacy.into(),
-        }
+        scoped_raft_rpc_path(self.shard_id, legacy)
     }
 
     /// Send append-entries as JSON, for the test that keeps the receiver's JSON branch covered.
@@ -2076,6 +2073,16 @@ impl HttpRaftTransport {
             .get(&node_id)
             .map(String::as_str)
             .ok_or(RaftError::NodeNotFound(node_id))
+    }
+}
+
+fn scoped_raft_rpc_path(
+    shard_id: Option<ShardId>,
+    legacy: &'static str,
+) -> std::borrow::Cow<'static, str> {
+    match shard_id {
+        Some(shard_id) => format!("/raft/shards/{shard_id}{}", &legacy["/raft".len()..]).into(),
+        None => legacy.into(),
     }
 }
 

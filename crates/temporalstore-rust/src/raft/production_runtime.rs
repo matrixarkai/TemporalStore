@@ -489,7 +489,7 @@ impl ProductionRaftRuntime {
                 .ok_or(RaftError::NodeNotFound(target_id))?;
             let status: Status = post_json_with_options(
                 addr,
-                "/raft/control/accept_leadership",
+                &super::scoped_raft_rpc_path(self.scoped_rpc_shard, "/raft/control/accept_leadership"),
                 &RaftControlLeadershipRequest { node_id: target_id },
                 HttpRequestOptions {
                     connect_timeout_ms: self.options.rpc.deadline_ms,
