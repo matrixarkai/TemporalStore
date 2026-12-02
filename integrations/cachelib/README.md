@@ -59,6 +59,23 @@ Set `TS_BLOCK_CACHE_SSD_BYTES=0` for DRAM-only caching. CacheLib supports DRAM a
 
 `TS_BLOCK_CACHE_BACKEND=builtin` selects the shipped SLRU backend and remains the default when the block cache is enabled. The block cache is disabled by default.
 
+## Use Navy inside MatrixCache
+
+Keep `TS_BLOCK_CACHE_BACKEND=matrixcache` and select Navy for its SSD tier.
+
+```sh
+export TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND=navy
+export TS_BLOCK_CACHE_CACHELIB_LIBRARY=/absolute/path/to/bridge-build/libtemporalstore_cachelib.so
+```
+
+The MatrixCache memory and admission policies still run in Rust. The SSD
+tier writes and reads encoded MatrixCache blocks through the native Navy
+engine. Navy requires Linux and an SSD budget of at least 32 MiB. The
+slab-block cache is ephemeral and starts with a fresh file. Use
+`TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND=rocksdb` or omit the setting for
+MatrixCache's default RocksDB SSD tier.
+
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
