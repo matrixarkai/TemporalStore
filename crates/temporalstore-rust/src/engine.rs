@@ -1145,6 +1145,12 @@ impl TemporalEngine {
         carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
     ) -> ExecuteResponse {
+        if matches!(request.command, Command::RaftVoterChange { .. }) {
+            return ExecuteResponse {
+                status: Status::error("invalid_argument", "voter changes are applied by Raft"),
+                response: CommandResponse::Empty,
+            };
+        }
         let read = !command_validation::is_write_command(&request.command);
         block_read_failure::clear();
         let response = self.execute_command_unchecked(

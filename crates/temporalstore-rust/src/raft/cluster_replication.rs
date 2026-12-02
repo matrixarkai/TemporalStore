@@ -496,7 +496,7 @@ impl RaftCluster {
         let reorder_window_size = inner.config.reorder_window_size;
         let max_apply_batch_bytes = inner.config.max_apply_batch_bytes;
         let max_inflights_apply_task = inner.config.max_inflights_apply_task.max(1);
-        let (term, matched_index) = {
+        let (term, matched_index, previous_commit, next_commit) = {
             let node = inner
                 .nodes
                 .get_mut(&target_id)
@@ -640,7 +640,6 @@ impl RaftCluster {
                 return Ok(response);
             }
             node.role = RaftRole::Follower;
-            let before_reorder_depth = node.pipeline_state.reorder_queue_depth;
             // Raft Figure 2: commitIndex = min(leaderCommit, index of the last NEW entry
             // in THIS AppendEntries) -- NOT the whole-log tail. A divergent UNCOMMITTED
             // suffix that sits beyond this batch (e.g. an entry from a failed prior-term
@@ -661,9 +660,14 @@ impl RaftCluster {
                     append_entry(node, entry);
                 }
             }
-            node.commit_index = node
-                .commit_index
-                .max(leader_commit.min(last_new_entry_index));
+            let next_commit = node.commit_index.max(leader_commit.min(last_new_entry_index));
+            (node.current_term, last_new_entry_index, node.commit_index, next_commit)
+        };
+        inner.apply_committed_voter_changes(target_id, previous_commit, next_commit, leader_id)?;
+        {
+            let node = inner.nodes.get_mut(&target_id).expect("append target already resolved");
+            node.commit_index = next_commit;
+            let before_reorder_depth = node.pipeline_state.reorder_queue_depth;
             // Only the prefix named by this request was checked against the leader.
             if node.replica_role.can_serve_data() {
                 node.pipeline_state.apply_inflight_tasks =
@@ -705,8 +709,7 @@ impl RaftCluster {
                 .pipeline_state
                 .pre_vote_rejections
                 .saturating_add(u64::from(received_entries == 0 && received_bytes == 0));
-            (node.current_term, last_new_entry_index)
-        };
+        }
         inner.leader_id = leader_id;
         // Proof of life from the leader. A follower's timer loop diffs this to decide
         // whether the leader has gone quiet and it should stand for election.

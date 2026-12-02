@@ -420,6 +420,10 @@ fn installed_snapshot_to_proto(snapshot: &RaftSnapshot) -> io::Result<v1::WalIns
             .collect::<io::Result<Vec<_>>>()?,
         state_image_externalized: snapshot.state_image_externalized,
         format_version: INSTALLED_SNAPSHOT_FORMAT_VERSION,
+        membership: snapshot.membership.as_ref().map(|membership| v1::WalSnapshotMembership {
+            voters: membership.voters.clone(),
+            joint: membership.joint.as_ref().map(joint_membership_to_proto),
+        }),
         state_image: snapshot.state_image.as_ref().map(|image| v1::WalStateImage {
             index: image.index_bytes.clone(),
             next_block_id: image.next_block_id,
@@ -489,6 +493,10 @@ fn installed_snapshot_from_proto(snapshot: v1::WalInstalledSnapshot) -> io::Resu
             .collect::<io::Result<Vec<_>>>()?,
         state_image,
         state_image_externalized: snapshot.state_image_externalized,
+        membership: snapshot.membership.map(|membership| RaftSnapshotMembership {
+            voters: membership.voters,
+            joint: membership.joint.map(joint_membership_from_proto),
+        }),
     })
 }
 
@@ -706,6 +714,16 @@ pub(crate) fn command_encoding(command: &Command) -> io::Result<CommandEncoding<
         Command::LeaderEstablish => CommandEncoding::Owned(v1::WalCommand {
             kind: Some(v1::wal_command::Kind::SdkCommand(Vec::new())),
         }),
+        Command::RaftVoterChange { old_voters, new_voters, finalize } => {
+            validate_voter_change(old_voters, new_voters)?;
+            CommandEncoding::Owned(v1::WalCommand {
+                kind: Some(v1::wal_command::Kind::RaftVoterChange(v1::WalRaftVoterChange {
+                    old_voters: old_voters.clone(),
+                    new_voters: new_voters.clone(),
+                    finalize: *finalize,
+                })),
+            })
+        }
         other => CommandEncoding::Owned(v1::WalCommand {
             kind: Some(v1::wal_command::Kind::SdkCommand(
                 crate::shared_store::command_protobuf_bytes(other)?,
@@ -927,10 +945,29 @@ pub(crate) fn command_from_proto(kind: v1::wal_command::Kind) -> io::Result<Comm
             value: command.value,
         },
         v1::wal_command::Kind::SdkCommand(bytes) if bytes.is_empty() => Command::LeaderEstablish,
+        v1::wal_command::Kind::RaftVoterChange(change) => {
+            validate_voter_change(&change.old_voters, &change.new_voters)?;
+            Command::RaftVoterChange {
+                old_voters: change.old_voters,
+                new_voters: change.new_voters,
+                finalize: change.finalize,
+            }
+        }
         v1::wal_command::Kind::SdkCommand(bytes) => {
             crate::shared_store::command_from_protobuf_bytes(&bytes)?
         }
     })
+}
+
+pub(super) fn validate_voter_change(old_voters: &[u64], new_voters: &[u64]) -> io::Result<()> {
+    let valid_set = |voters: &[u64]| {
+        !voters.is_empty() && voters[0] != 0
+            && voters.windows(2).all(|pair| pair[0] < pair[1])
+    };
+    if !valid_set(old_voters) || !valid_set(new_voters) || old_voters == new_voters {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Raft voter change"));
+    }
+    Ok(())
 }
 
 fn entry_to_proto(entry: &RaftLogEntry) -> io::Result<v1::WalLogEntry> {
@@ -1232,7 +1269,7 @@ mod tests {
 /// `command_encoding` chooses the representation. The roster lists the native forms, and the
 /// test checks it from both ends: the source text that defines the arms, and the real encoder driven
 /// with real commands.
-const COMMANDS_THE_RAFT_WAL_MODELS: &[&str] = &["HashSet", "LeaderEstablish", "StringSet", "StringSetEx"];
+const COMMANDS_THE_RAFT_WAL_MODELS: &[&str] = &["HashSet", "LeaderEstablish", "RaftVoterChange", "StringSet", "StringSetEx"];
 
 #[test]
 fn every_command_the_raft_wal_carries_is_protobuf() {
@@ -1485,7 +1522,28 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
 
     #[test]
     fn election_marker_survives_the_local_wal_and_peer_replication() {
-        let envelope = envelope_with(Command::LeaderEstablish);
+        assert_internal_command_round_trips(Command::LeaderEstablish);
+    }
+
+    #[test]
+    fn voter_change_survives_the_local_wal_and_peer_replication() {
+        for finalize in [false, true] {
+            assert_internal_command_round_trips(Command::RaftVoterChange {
+                old_voters: vec![1, 2, 3],
+                new_voters: vec![1, 2, 4],
+                finalize,
+            });
+        }
+        let invalid = Command::RaftVoterChange {
+            old_voters: vec![1, 2, 3],
+            new_voters: vec![1, 4, 4],
+            finalize: true,
+        };
+        assert_eq!(command_to_proto(&invalid).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn assert_internal_command_round_trips(command: Command) {
+        let envelope = envelope_with(command.clone());
         let framed = encode_record_line(&envelope).unwrap();
         let (consumed, decoded) = next_envelope(&framed).unwrap();
         assert_eq!(consumed, framed.len());
@@ -1506,7 +1564,7 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
         assert_eq!(decode_append_entries(&encoded).unwrap(), request);
 
         // The marker has no public command representation.
-        assert!(crate::shared_store::command_protobuf_bytes(&Command::LeaderEstablish).is_err());
+        assert!(crate::shared_store::command_protobuf_bytes(&command).is_err());
     }
 
     /// A zero-TTL `StringSetEx` means "expires now", and nothing the log can carry says so: the
@@ -1889,6 +1947,13 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
                 }),
             }),
             state_image_externalized: true,
+            membership: Some(RaftSnapshotMembership {
+                voters: vec![1, 2, 3],
+                joint: Some(JointConsensusMembership {
+                    old_voters: vec![1, 2, 3],
+                    new_voters: vec![1, 2, 4],
+                }),
+            }),
         }
     }
 
@@ -1900,6 +1965,7 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
             external_snapshot_ref: None,
             state_image: None,
             state_image_externalized: false,
+            membership: None,
             ..a_snapshot_with_every_field_set()
         };
         assert_ne!(full, classic, "the two snapshots must differ, or this proves nothing");
@@ -2018,6 +2084,7 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
             state_image: None,
             external_snapshot_ref: None,
             state_image_externalized: false,
+            membership: None,
             ..a_snapshot_with_every_field_set()
         };
         let small_bytes = encode_snapshot_object(&small).expect("encode");

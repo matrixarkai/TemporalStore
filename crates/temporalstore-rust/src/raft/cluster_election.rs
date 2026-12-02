@@ -5,6 +5,17 @@
 use super::*;
 
 impl RaftCluster {
+    pub(super) fn voter_quorum_reached(&self, acknowledgements: &BTreeSet<RaftNodeId>) -> bool {
+        let inner = self.inner.read().expect("raft cluster lock poisoned");
+        let quorum = |voters: &[RaftNodeId]| {
+            voters.iter().filter(|id| acknowledgements.contains(id)).count() >= majority(voters.len())
+        };
+        if let Some(joint) = &inner.joint_membership {
+            quorum(&joint.old_voters) && quorum(&joint.new_voters)
+        } else {
+            quorum(&inner.voting_node_ids())
+        }
+    }
     /// Monotonic counter of AppendEntries accepted from a leader. A follower that sees
     /// it stall for an election timeout concludes the leader is gone.
     pub fn leader_contact_epoch(&self) -> u64 {

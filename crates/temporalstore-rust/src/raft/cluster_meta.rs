@@ -511,6 +511,30 @@ impl MetaRaftCluster {
         )
     }
 
+    pub fn plan_raft_rebalance_placements(
+        &self,
+        shard_id: Option<ShardId>,
+        exclude_shard_id: Option<ShardId>,
+        options: crate::meta::AutoRebalanceOptions,
+    ) -> Vec<(crate::meta::ShardReassignment, crate::meta::ServerMetaInfo)> {
+        let Ok(meta) = self.read_meta() else {
+            return Vec::new();
+        };
+        if meta.is_meta_change_muted() {
+            return Vec::new();
+        }
+        let targets = meta.list_servers().servers.into_iter()
+            .filter(|server| server.state == crate::meta::MetaEntityState::Normal && server.node_id != 0)
+            .map(|server| (server.server_addr.clone(), server))
+            .collect::<BTreeMap<_, _>>();
+        meta.plan_placement_aware_rebalance(options).into_iter()
+            .filter(|plan| shard_id.is_none_or(|id| plan.shard_id == id)
+                && exclude_shard_id != Some(plan.shard_id)
+                && plan.reason == crate::meta::ShardReassignmentReason::Rebalance)
+            .filter_map(|plan| targets.get(&plan.to_server).cloned().map(|target| (plan, target)))
+            .collect()
+    }
+
     pub fn list_proxies(&self) -> ListProxiesResponse {
         self.read_meta().map_or_else(
             |status| ListProxiesResponse {

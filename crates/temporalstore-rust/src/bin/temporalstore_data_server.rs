@@ -1037,6 +1037,12 @@ fn main() {
                 Ok(req) => json_response(200, &runtime.unload_shard_with(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
+            ("POST", "/shards/unload_rebalance_source") => {
+                match parse_json::<SchedulerLifecycleToken>(&request.body) {
+                    Ok(token) => json_response(200, &runtime.unload_rebalance_source(token)),
+                    Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+                }
+            }
             ("POST", "/async_load") => match parse_json::<LoadShardRequest>(&request.body) {
                 Ok(req) => {
                     json_response(200, &runtime.submit_load(req, RequestController::default()))
@@ -1356,8 +1362,11 @@ fn main() {
                     .unwrap_or_default();
                 json_response(200, &engine.get_stats(shard_id))
             }
-            ("POST", "/update_membership") => {
+            ("POST", "/update_membership") | ("POST", "/shards/update_membership") => {
                 match parse_json::<MembershipUpdateRequest>(&request.body) {
+                    Ok(req) if request.path == "/shards/update_membership" => {
+                        json_response(200, &engine.update_membership(req))
+                    }
                     Ok(req) => json_response(
                         200,
                         &update_membership_with_finish_callback(
@@ -3177,6 +3186,14 @@ fn start_server_raft_from_env(
         ProductionRaftRuntime::start(options)
     }
     .expect("failed to start server raft runtime");
+    if let Some(learners) = temporalstore_rust::env_flag::env_value("TS_RAFT_INITIAL_LEARNERS") {
+        let learners = learners.split(',').filter(|id| !id.trim().is_empty())
+            .map(|id| id.trim().parse::<RaftNodeId>())
+            .collect::<Result<BTreeSet<_>, _>>()
+            .expect("TS_RAFT_INITIAL_LEARNERS requires comma-separated node IDs");
+        runtime.initialize_rebalance_learners(&learners)
+            .expect("failed to initialize data raft learners");
+    }
     let _timer = runtime.start_timer_loop();
     Some(ServerRaftState {
         runtime,

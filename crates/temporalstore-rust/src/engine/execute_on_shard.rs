@@ -1592,6 +1592,7 @@ pub(crate) fn execute_on_shard(
         // Applied as nothing: `mutated` stays false, so it neither dirties a shard nor
         // invalidates a cache entry.
         Command::LeaderEstablish => CommandResponse::Empty,
+        Command::RaftVoterChange { .. } => unreachable!("voter changes cannot execute on a shard"),
         // Blob commands are dispatched before the shard lock (they live beside the engine,
         // not in shard record state); reaching this arm means the early dispatch was skipped.
         Command::ContextResourceBlobBegin { .. }
