@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! A DUMP WRITES ITS BUCKET RECORDS WHETHER OR NOT THE CLAIMS COULD ANSWER A FRONTIER.
+//!
+//! A dump clears the dirty state of the buckets it selected, and its bucket records are what a load
+//! folds for them afterwards. The records were appended only when the dump also recorded a frontier,
+//! and a frontier is recorded only when every dirty bucket's claim is known. A bucket with an unknown
+//! claim (claim 0) anywhere in the shard therefore made a dump clear its buckets and write NO record
+//! for them; once a later dump recorded a frontier past them the log behind them was trimmed, and
+//! what they held was in no record and no log.
+//!
+//! WHAT THIS DRIVES. A hash is written once. Another bucket is given an unknown claim, so the claims
+//! cannot answer a frontier. A dump of only the hash's bucket runs (it must record no frontier: the
+//! control), then a dump of everything else records one, the log is reclaimed past the hash's write,
+//! and the engine is reopened. Every field of the hash must read back.
+//!
+//! PLANT: `DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT` restores the old shape and must lose the hash.
+#![allow(clippy::all)]
+use super::*;
+
+const SHARD: u64 = 1;
+const FIELDS: usize = 20;
+
+fn open(dir: &std::path::Path) -> TemporalEngine {
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024,
+        dir.join("cache"),
+        dir.join("blocks"),
+        dir.join("indexes"),
+    );
+    let response = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: SHARD,
+        table_name: "records-without-a-frontier".to_string(),
+        shard_uri: "local://records-without-a-frontier/1".to_string(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 1023,
+        readonly: false,
+        load_version: 1,
+        local_node_id: Some(1),
+    });
+    assert!(response.status.ok, "load shard {SHARD}: {:?}", response.status);
+    let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+    assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: SHARD, config }).ok);
+    engine
+}
+
+fn field_name(field: usize) -> String {
+    format!("f{field:02}")
+}
+
+fn value(field: usize) -> Vec<u8> {
+    format!("kept-{field}").into_bytes()
+}
+
+/// Returns (fields of the hash that read back wrong after the reopen, log records the reclaim removed).
+fn run(plant: bool) -> (usize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let removed;
+    {
+        let engine = open(dir.path());
+        let hash = "kept-hash".to_string();
+        let response = engine.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::HashMultiSet {
+                key: hash.clone(),
+                entries: (0..FIELDS).map(|field| (field_name(field), value(field))).collect(),
+            },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+        let hash_bucket = engine.routing_bucket_for_key(SHARD, &hash);
+        // Filler strings in other buckets; one of their buckets is given an unknown claim.
+        let mut other_bucket = None;
+        for item in 0..64 {
+            let key = format!("filler-{item:03}");
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::StringSet { key: key.clone(), value: vec![b'f'; 48] },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+            let bucket = engine.routing_bucket_for_key(SHARD, &key);
+            if bucket != hash_bucket && other_bucket.is_none() {
+                other_bucket = Some(bucket);
+            }
+        }
+        let other_bucket = other_bucket.expect("every filler routed to the hash's bucket");
+        engine.write_ahead_log_store().flush(SHARD).unwrap();
+        engine.shards.with_state_mut(SHARD, |state| {
+            let nodes = &mut state.unwrap().bucket_index.bucket_map;
+            let mut node = nodes.get_mut(&other_bucket).expect("the filler's bucket is not dirty");
+            node.first_dirty_wal_sequence = 0;
+            node.first_dirty_index_log_sequence = 0;
+        });
+
+        // THE DUMP OF THE HASH'S BUCKET ALONE: the other bucket's claim is unknown, so no frontier.
+        crate::engine::bucket_dump_manifest_methods::DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT
+            .with(|cell| cell.set(plant));
+        engine.create_bucket_dump_manifest_and_clear(SHARD, vec![hash_bucket], true).unwrap();
+        crate::engine::bucket_dump_manifest_methods::DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT
+            .with(|cell| cell.set(false));
+        assert!(
+            engine.index_log_store.dumped_wal_sequence(SHARD).unwrap().is_none(),
+            "CONTROL: the dump recorded a frontier although another bucket's claim is unknown"
+        );
+
+        // A dump of everything left records a frontier past the hash's write; the log is reclaimed.
+        engine.create_bucket_dump_manifest_and_clear(SHARD, Vec::<u32>::new(), true).unwrap();
+        assert!(
+            engine.index_log_store.dumped_wal_sequence(SHARD).unwrap().is_some(),
+            "CONTROL: the second dump recorded no frontier, so nothing could be trimmed"
+        );
+        let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
+        removed = engine.apply_storage_wal_reclaim(plan).wal_records_removed as usize;
+    }
+    let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+    let Ok(reopened) = reopened else {
+        return (FIELDS, removed);
+    };
+    let wrong = (0..FIELDS)
+        .filter(|field| {
+            let response = reopened.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::HashGet { key: "kept-hash".to_string(), field: field_name(*field) },
+            });
+            let got = match response.response {
+                CommandResponse::Bytes { value } if response.status.ok => value,
+                _ => None,
+            };
+            got != Some(value(*field))
+        })
+        .count();
+    (wrong, removed)
+}
+
+#[test]
+fn a_hash_in_a_bucket_dumped_while_another_buckets_claim_is_unknown_survives_a_trim_and_a_reopen() {
+    let (wrong, removed) = run(false);
+    println!("RECORDS WITHOUT A FRONTIER: {wrong} of {FIELDS} fields wrong after the reopen; the reclaim removed {removed} records");
+    assert!(removed > 0, "the reclaim removed no record, so a clean reopen proves nothing");
+    assert_eq!(wrong, 0, "{wrong} of {FIELDS} fields of a hash dumped without a frontier read back wrong");
+}
+
+#[test]
+fn a_dump_planted_to_write_its_records_only_with_a_frontier_loses_the_hash() {
+    let (wrong, removed) = run(true);
+    println!("RECORDS WITHOUT A FRONTIER, PLANT: {wrong} of {FIELDS} fields wrong; the reclaim removed {removed} records");
+    assert!(wrong > 0, "PLANT: with the records tied to a frontier nothing was lost, so the test cannot see the loss");
+}
+
+/// A dump whose record append fails: returns (the dump failed, the hash's bucket is still dirty).
+fn failed_append(plant: bool) -> (bool, bool) {
+    use crate::engine::bucket_dump_manifest_methods as m;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let hash = "kept-hash".to_string();
+    let response = engine.execute(ExecuteRequest {
+        shard_id: SHARD,
+        command: Command::HashMultiSet {
+            key: hash.clone(),
+            entries: (0..FIELDS).map(|field| (field_name(field), value(field))).collect(),
+        },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    let hash_bucket = engine.routing_bucket_for_key(SHARD, &hash);
+    engine.write_ahead_log_store().flush(SHARD).unwrap();
+    let dirty = |engine: &TemporalEngine| {
+        engine.shards.with_state(SHARD, |state| {
+            state
+                .map(|shard| shard.bucket_index.bucket_map.dirty_buckets_by_claim().iter().any(|(_, b)| *b == hash_bucket))
+                .unwrap_or(false)
+        })
+    };
+    assert!(dirty(&engine), "CONTROL: the write left the hash's bucket clean");
+    m::DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|cell| cell.set(true));
+    m::DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(|cell| cell.set(plant));
+    let result = engine.create_bucket_dump_manifest_and_clear(SHARD, vec![hash_bucket], true);
+    m::DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|cell| cell.set(false));
+    m::DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(|cell| cell.set(false));
+    (result.is_err(), dirty(&engine))
+}
+
+#[test]
+fn a_dump_whose_record_append_fails_leaves_its_buckets_dirty() {
+    let (failed, still_dirty) = failed_append(false);
+    assert!(failed, "CONTROL: the injected append failure did not fail the dump");
+    assert!(still_dirty, "the dump cleared its bucket and then failed to record it");
+}
+
+#[test]
+fn a_dump_planted_to_append_after_the_clear_leaves_its_buckets_clean_with_no_record() {
+    let (failed, still_dirty) = failed_append(true);
+    assert!(failed, "CONTROL: the injected append failure did not fail the dump");
+    assert!(!still_dirty, "PLANT: appending after the clear must leave the bucket clean");
+}
