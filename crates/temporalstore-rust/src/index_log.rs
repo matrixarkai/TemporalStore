@@ -3004,6 +3004,8 @@ struct IndexLogInner {
     active_span_by_shard: HashMap<ShardId, ActiveIndexSegment>,
     // Append-maintained sequence/frame ends, never record payloads.
     active_gate_records_by_shard: HashMap<ShardId, ActiveIndexGateRecords>,
+    /// Changes whenever this writer invalidates the mutable piece, including failed renames.
+    active_piece_epoch: Arc<()>,
     /// The piece being written: its path and on-disk length, MAINTAINED rather than asked of the
     /// filesystem. Set from one `stat` the first time it is needed after the stream opens or the
     /// piece is replaced (roll, rewrite), then advanced by every append. See `active_piece_len`.
@@ -3289,6 +3291,7 @@ impl IndexLogInner {
     }
 
     fn invalidate_active_piece(&mut self) {
+        self.active_piece_epoch = Arc::new(());
         self.file_durability = None;
         self.active_span_by_shard.remove(&self.shard_id);
         self.active_gate_records_by_shard.remove(&self.shard_id);
@@ -3743,6 +3746,7 @@ impl LocalIndexLogStore {
                 last_sequence_by_shard: HashMap::new(),
                 active_span_by_shard: HashMap::new(),
                 active_gate_records_by_shard: HashMap::new(),
+                active_piece_epoch: Arc::new(()),
                 active_len_by_shard: HashMap::new(),
                 sealed_ledger_by_shard: HashMap::new(),
                 catalog_prefix_cursor: None,
@@ -5116,6 +5120,7 @@ impl LocalIndexLogStore {
         retain_from_sequence: u64,
     ) -> IndexLogGateSummary {
         let stream = self.stream(shard_id);
+        let mut retired_cache;
         let mut inner = lock_stream_flushed(&stream);
         if inner.failed_append.is_some() {
             return IndexLogGateSummary { shard_id, retain_from_sequence, ..Default::default() };
@@ -5170,9 +5175,18 @@ impl LocalIndexLogStore {
                 below.removable_records = below.removable_records.saturating_add(truncated);
                 below.removable_bytes = below.removable_bytes.saturating_add(truncated_bytes);
             } else {
-                inner.active_gate_records_by_shard.remove(&shard_id);
+                retired_cache = inner.active_gate_records_by_shard.remove(&shard_id);
                 if let Ok(file) = open_index_log_read(&active, &mut tally) {
-                    let mut reader = BufReader::new(file);
+                    let epoch = Arc::clone(&inner.active_piece_epoch);
+                    let identity = file.metadata().ok()
+                        .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok());
+                    // The gate is a snapshot of the published extent. Decode without the
+                    // writer; late appends belong to the next snapshot, not this scan.
+                    drop(inner);
+                    drop(retired_cache.take());
+                    #[cfg(test)]
+                    if let Some(hook) = GATE_CAPTURED.with(|cell| cell.borrow_mut().take()) { hook(); }
+                    let mut reader = BufReader::new(file.take(active_len));
                     let mut gate_records = Vec::new();
                     let mut cacheable = true;
                     let mut consumed = 0_u64;
@@ -5222,13 +5236,41 @@ impl LocalIndexLogStore {
                             gate_records.clear();
                         }
                     }
-                    if cacheable && consumed == active_len {
+                    let file = reader.into_inner().into_inner();
+                    let after = file.metadata().ok()
+                        .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok());
+                    let visible = storage::metadata(&active).ok()
+                        .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok());
+                    drop(file);
+                    inner = stream.lock().expect("index log lock poisoned");
+                    // Pressure metadata grants no retirement authority. Still never publish a
+                    // cold cache over a replacement, a late append, or a different prefix mark.
+                    let unchanged = identity.as_ref().is_some_and(|before| {
+                        before.len == active_len && after.as_ref() == Some(before)
+                            && visible.as_ref() == Some(before)
+                    }) && Arc::ptr_eq(&epoch, &inner.active_piece_epoch)
+                        && inner.failed_append.is_none()
+                        && inner.truncated_before(shard_id) == truncated_before
+                        && inner.active_len_by_shard.get(&shard_id).is_none_or(|(path, len)| {
+                            path == &active && *len == active_len
+                        });
+                    let mut unused_records = Some(gate_records);
+                    let displaced = if cacheable && consumed == active_len && unchanged {
                         inner.active_gate_records_by_shard.insert(shard_id, ActiveIndexGateRecords {
                             path: active.clone(),
                             len: consumed,
-                            records: gate_records,
-                        });
-                    }
+                            records: unused_records.take().expect("decoded gate records"),
+                        })
+                    } else { None };
+                    let counters = Arc::clone(&inner.counters);
+                    drop(inner);
+                    drop(displaced);
+                    drop(unused_records);
+                    take_off_truncated(&mut summary, &below);
+                    counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
+                    counters.bytes_read.fetch_add(summary.bytes_decoded, AtomicOrdering::Relaxed);
+                    counters.records_read.fetch_add(summary.records_decoded as u64, AtomicOrdering::Relaxed);
+                    return summary;
                 }
             }
         }
@@ -6723,6 +6765,16 @@ struct ActiveIndexSegment {
 // At most 64 KiB of sequence/frame-end metadata per active shard log. Larger or
 // irregular pieces keep the scanning path rather than growing an unbounded side index.
 const MAX_ACTIVE_GATE_RECORDS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static GATE_CAPTURED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[path = "index_log/detached_gate_tests.rs"]
+mod detached_gate_tests;
 
 #[derive(Debug)]
 struct ActiveIndexGateRecords {

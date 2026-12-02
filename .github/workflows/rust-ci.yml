@@ -1669,6 +1669,46 @@ jobs:
       - name: Networked durability startup fails closed
         run: python3 scripts/check_networked_startup_failure.py target/release/matrixark_rust_datanode
 
+      - name: Detached Index gate snapshot controls
+        timeout-minutes: 20
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/detached-index-gate-checks
+          passed_tests=0
+          for t in \
+            index_log::detached_gate_tests::a_cold_gate_allows_same_shard_and_peer_appends_before_decoding_its_fixed_extent \
+            index_log::detached_gate_tests::a_cold_gate_publishes_exact_warm_counts_without_advancing_the_mark \
+            index_log::detached_gate_tests::an_invalidated_piece_epoch_prevents_a_same_file_gate_cache_adoption \
+            index_log::detached_gate_tests::a_roll_during_gate_decode_keeps_the_successor_cache_and_all_records \
+            index_log::detached_gate_tests::an_invalid_complete_payload_cannot_become_a_warm_gate_cache_or_a_truncation_mark \
+            index_log::detached_gate_tests::a_changed_truncation_mark_refuses_old_gate_cache_adoption \
+            index_log::detached_gate_tests::a_pending_append_fence_prevents_gate_cache_adoption_without_repairing_its_debt \
+            index_log::detached_gate_tests::a_nested_cold_gate_does_not_reenter_a_borrowed_test_hook
+          do
+            log="/tmp/detached-index-gate-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 8 ]
+
+      - name: Retain detached Index gate snapshot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: detached-index-gate-checks
+          path: /tmp/detached-index-gate-checks/
+
       - name: Active index gate record accounting checks
         run: |
           set -o pipefail
@@ -1696,15 +1736,36 @@ jobs:
 
       - name: Raft cache write admission checks
         run: |
-          set -o pipefail
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/raft-cache-admission"
+          passed=0
           for t in \
+            raft::tests::part2::a_replication_timeout_counts_confirmed_voters_not_alive_shadows \
+            raft::tests::part2::a_joint_replication_timeout_names_the_voting_set_missing_its_own_majority \
             raft::tests::part2::quorum_refusal_before_append_is_retryable_without_writing \
             raft::tests::part2::a_local_follower_cannot_propose_through_the_remote_leaders_shadow \
             raft::tests::part2::deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer; do
-            cargo test --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 2>&1 | tee /tmp/raft-cache-admission.log
-            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/raft-cache-admission.log
+            log="$RUNNER_TEMP/raft-cache-admission/test-$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed=$((passed + 1))
           done
+          test "$passed" -eq 5
+
+      - name: Archive Raft cache admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raft-cache-admission
+          path: ${{ runner.temp }}/raft-cache-admission/
+          if-no-files-found: error
 
       # The delta records of concurrent writers reach the index log as one write per batch.
       # `cargo test` EXITS 0 WHEN THE FILTER MATCHES NOTHING, so each name is run alone and the
