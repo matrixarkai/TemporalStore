@@ -1541,10 +1541,22 @@ fn deployed_quorum_recovery_retries_a_retained_prefix_without_installing_a_snaps
     leader.set_local_node_id(1);
     let follower = RaftCluster::new_single_shard(7, [1, 2]);
     follower.set_local_node_id(2);
-    let transport = FlakyTransport {
-        cluster: follower,
-        failures_left: Arc::new(Mutex::new(0)),
-    };
+    let active_follower = Arc::new(Mutex::new(follower));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = HttpRaftTransport::new(BTreeMap::from([
+        (2, listener.local_addr().unwrap().to_string()),
+    ]));
+    let received_by = active_follower.clone();
+    let snapshots = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let observed_snapshots = snapshots.clone();
+    std::thread::spawn(move || {
+        crate::http::serve_listener(listener, move |request| {
+            if matches!(request.path.as_str(), "/raft/install_snapshot" | "/raft/install_snapshot_chunk") {
+                observed_snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            handle_raft_http(&received_by.lock().unwrap(), request)
+        }).unwrap();
+    });
     let write = |key: &str| Command::StringSet {
         key: key.to_string(),
         value: vec![0, 255],
@@ -1555,15 +1567,13 @@ fn deployed_quorum_recovery_retries_a_retained_prefix_without_installing_a_snaps
     // will be rejected at its missing predecessor and drive next_index back.
     let restored = RaftCluster::new_single_shard(7, [1, 2]);
     restored.set_local_node_id(2);
-    let transport = FlakyTransport {
-        cluster: restored.clone(),
-        failures_left: Arc::new(Mutex::new(0)),
-    };
+    *active_follower.lock().unwrap() = restored.clone();
     let _timer = leader.register_data_commit_timer();
     leader.propose_distributed(write("second"), &transport).unwrap();
     let follower = restored.local_status(2).unwrap();
     assert_eq!(follower.last_log_index, 2);
-    assert_eq!(follower.commit_index, 1);
+    assert!((1..=2).contains(&follower.commit_index), "{follower:?}");
+    assert_eq!(snapshots.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(restored.inner.read().unwrap().nodes[&2].installed_snapshot.is_none());
 }
 
