@@ -1196,8 +1196,7 @@ mod owned_slab_tests {
         let slab_id = address.block_slab_id();
         let active = store.active_block_slab_ids();
         let offset = store.active_slab_write_offset();
-        let path = slab_path(root.path(), slab_id);
-        let bytes = std::fs::read(path).unwrap();
+        let bytes = store.read_slab(slab_id).unwrap();
         let files = || {
             std::fs::read_dir(root.path())
                 .unwrap()
