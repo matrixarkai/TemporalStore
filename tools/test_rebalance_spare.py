@@ -23,6 +23,8 @@ def main():
     parser.add_argument("datanode", type=Path)
     parser.add_argument("metaserver", type=Path)
     parser.add_argument("--planning-interval-ms", type=int, default=500)
+    parser.add_argument("--scheduler-task-interval-ms", type=int,
+                        help="override the metaserver task polling interval")
     parser.add_argument("--max-moves-per-round", type=int, default=8)
     parser.add_argument("--fail-spare-after-move", action="store_true")
     parser.add_argument("--unconfigured-spare", action="store_true",
@@ -36,6 +38,8 @@ def main():
     args = parser.parse_args()
     if args.planning_interval_ms <= 0:
         parser.error("planning interval must be positive")
+    if args.scheduler_task_interval_ms is not None and args.scheduler_task_interval_ms <= 0:
+        parser.error("task interval must be positive")
     if args.max_moves_per_round <= 0:
         parser.error("moves per round must be positive")
     if args.fail_meta_after_learner_bootstrap and not args.unconfigured_spare:
@@ -133,7 +137,7 @@ def main():
                   TS_META_RAFT_PEER_TOKEN=admin_token,
                   TS_META_AUTO_PROVISION_SHARDS=str(args.provision_failover).lower(),
                   TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
-                  TS_META_REBALANCE_TASK_INTERVAL_MS="500",
+                  TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.scheduler_task_interval_ms or ""),
                   TS_META_REBALANCE_MAX_MOVES_PER_ROUND=str(1 if args.provision_failover
                                                            else args.max_moves_per_round))
         meta_addr = wait_for("metadata leader", meta_leader)

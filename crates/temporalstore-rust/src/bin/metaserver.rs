@@ -157,7 +157,8 @@ fn main() {
             }
             MetaBackend::Raft(runtime) => {
                 let interval_ms = env_u64("TS_META_AUTO_REBALANCE_INTERVAL_MS", 300_000);
-                let task_interval_ms = env_u64("TS_META_REBALANCE_TASK_INTERVAL_MS", 500.min(interval_ms));
+                let task_interval_ms = temporalstore_rust::env_flag::env_value("TS_META_REBALANCE_TASK_INTERVAL_MS")
+                    .and_then(|value| temporalstore_rust::env_flag::parse_number(&value));
                 Some(start_raft_rebalance_membership_loop(runtime.clone(), interval_ms, task_interval_ms))
             }
         }
@@ -1005,11 +1006,13 @@ fn fetch_node_lifecycle(
 fn start_raft_rebalance_membership_loop(
     runtime: ProductionMetaRaftRuntime,
     planning_interval_ms: u64,
-    task_interval_ms: u64,
+    task_interval_ms: Option<u64>,
 ) -> std::thread::JoinHandle<()> {
     let planning_interval = std::time::Duration::from_millis(planning_interval_ms.max(1));
-    let task_interval = std::time::Duration::from_millis(task_interval_ms.max(1));
-    let tick_interval = task_interval.min(planning_interval);
+    let idle_tick = std::time::Duration::from_millis(task_interval_ms.unwrap_or(500).max(1))
+        .min(planning_interval);
+    let active_tick = std::time::Duration::from_millis(task_interval_ms.unwrap_or(250).max(1))
+        .min(planning_interval);
     let http_options = peer_loop_http_options(1);
     std::thread::spawn(move || {
         let mut last_planned = std::time::Instant::now();
@@ -1018,9 +1021,10 @@ fn start_raft_rebalance_membership_loop(
         loop {
             let tick_started = std::time::Instant::now();
             let plan_due = tick_started.duration_since(last_planned) >= planning_interval;
-            if let Some(learner_pending) = dispatch_raft_rebalance_task(
+            let dispatch = dispatch_raft_rebalance_task(
                 &runtime, now_epoch_ms(), http_options, plan_due, round,
-            ) {
+            );
+            if let Some(learner_pending) = dispatch.learner_pending_after_plan {
                 round = round.wrapping_add(1);
                 // Admission can require several heartbeats. Limit the faster planner retries
                 // so a learner that never catches up cannot keep the planner running each tick.
@@ -1031,6 +1035,13 @@ fn start_raft_rebalance_membership_loop(
                     learner_retry_until = None;
                 }
             }
+            let retrying_learner = dispatch.learner_pending_after_plan == Some(true)
+                && learner_retry_until.is_some();
+            let tick_interval = if dispatch.has_tasks || retrying_learner {
+                active_tick
+            } else {
+                idle_tick
+            };
             // Count RPC work toward the tick. After an overrun, leave a full
             // interval before retrying so a slow peer cannot cause a busy loop.
             let delay = tick_interval.checked_sub(tick_started.elapsed()).unwrap_or(tick_interval);
@@ -1039,31 +1050,37 @@ fn start_raft_rebalance_membership_loop(
     })
 }
 
+#[derive(Default)]
+struct RebalanceDispatch {
+    learner_pending_after_plan: Option<bool>,
+    has_tasks: bool,
+}
+
 fn dispatch_raft_rebalance_task(
     runtime: &ProductionMetaRaftRuntime,
     now_ms: u64,
     http_options: HttpRequestOptions,
     plan_due: bool,
     round: usize,
-) -> Option<bool> {
+) -> RebalanceDispatch {
     if runtime.leader_endpoint().map(|(leader, _)| leader) != Some(runtime.local_node_id()) {
-        return None;
+        return RebalanceDispatch::default();
     }
     if runtime.cluster().meta_change_muted() != Some(false) {
-        return None;
+        return RebalanceDispatch::default();
     }
     let Ok(legacy) = runtime.rebalance_scheduler_state() else {
-        return None;
+        return RebalanceDispatch::default();
     };
     if let Some(legacy) = legacy {
         if !legacy.scheduler.tasks.is_empty() || legacy.pending_move.is_some() {
             dispatch_raft_rebalance_state(runtime, &legacy, false, now_ms, http_options);
-            return None;
+            return RebalanceDispatch { has_tasks: true, ..Default::default() };
         }
     }
     let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
     let Ok(active) = runtime.shard_rebalance_scheduler_states(&Default::default()) else {
-        return None;
+        return RebalanceDispatch::default();
     };
     let (mut candidates, servers) = if !plan_due || limit == 0 {
         Default::default()
@@ -1090,10 +1107,12 @@ fn dispatch_raft_rebalance_task(
         let candidate_ids = candidates.iter().map(|(placement, _)| placement.shard_id).collect();
         match runtime.shard_rebalance_scheduler_states(&candidate_ids) {
             Ok(shards) => shards,
-            Err(_) => return None,
+            Err(_) => return RebalanceDispatch::default(),
         }
     };
+    let mut has_tasks = false;
     for state in shards.values().filter(|state| !state.scheduler.tasks.is_empty()) {
+        has_tasks = true;
         dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
     }
     let mut attempted_by_table = std::collections::BTreeMap::new();
@@ -1108,12 +1127,12 @@ fn dispatch_raft_rebalance_task(
         if previous.is_some_and(|state| !state.scheduler.tasks.is_empty()) {
             continue;
         }
-        initialize_raft_rebalance_candidate(
+        has_tasks |= initialize_raft_rebalance_candidate(
             runtime, previous, placement, target, http_options, now_ms,
             limit, &mut attempted_by_table, &servers, &mut bootstrap_pending,
         );
     }
-    plan_due.then_some(bootstrap_pending)
+    RebalanceDispatch { learner_pending_after_plan: plan_due.then_some(bootstrap_pending), has_tasks }
 }
 
 fn dispatch_raft_rebalance_state(
