@@ -217,17 +217,25 @@ impl TemporalStoreSdkExecutor for TemporalStoreClient {
 #[derive(Clone)]
 pub struct TemporalStoreTonicAdapter {
     executor: Arc<dyn TemporalStoreSdkExecutor>,
+    point_read_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl TemporalStoreTonicAdapter {
     pub fn new(executor: impl TemporalStoreSdkExecutor) -> Self {
         Self {
             executor: Arc::new(executor),
+            point_read_slots: None,
         }
     }
 
     pub fn from_arc(executor: Arc<dyn TemporalStoreSdkExecutor>) -> Self {
-        Self { executor }
+        Self { executor, point_read_slots: None }
+    }
+
+    /// Allow point reads to skip the blocking-pool handoff on a multi-threaded runtime.
+    pub fn with_point_read_slots(mut self, slots: usize) -> Self {
+        self.point_read_slots = Some(Arc::new(tokio::sync::Semaphore::new(slots)));
+        self
     }
 
     async fn execute_command(
@@ -236,6 +244,22 @@ impl TemporalStoreTonicAdapter {
         load_version: Option<u64>,
     ) -> Result<Response<v1::ExecuteResponse>, TonicStatus> {
         let request = sdk_execute_request_to_types(request)?;
+        if let Some(slots) = &self.point_read_slots {
+            if matches!(&request.command, types::Command::StringGet { .. })
+                && tokio::runtime::Handle::current().runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread
+            {
+                // Disk-backed reads may block. Limit the number of replaced I/O workers and
+                // send excess point reads through the same blocking pool used for other calls.
+                if let Ok(_permit) = slots.try_acquire() {
+                    let response = tokio::task::block_in_place(|| match load_version {
+                        Some(version) => self.executor.execute_checked_sdk(request, version),
+                        None => self.executor.execute_sdk(request),
+                    });
+                    return Ok(Response::new(types_execute_response_to_sdk(response)));
+                }
+            }
+        }
         let executor = Arc::clone(&self.executor);
         let response = tokio::task::spawn_blocking(move || match load_version {
             Some(version) => executor.execute_checked_sdk(request, version),
@@ -2132,11 +2156,11 @@ mod tests {
         let _server_trait = std::any::type_name::<dyn TemporalStoreService>();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tonic_adapter_delegates_execute_to_engine_path() {
         let engine = TemporalEngine::new(MultiLayerCache::default());
         engine.load_shard(1);
-        let adapter = TemporalStoreTonicAdapter::new(engine);
+        let adapter = TemporalStoreTonicAdapter::new(engine).with_point_read_slots(1);
         let set = ExecuteRequest {
             shard_id: 1,
             trace_id: 10,
@@ -2167,11 +2191,14 @@ mod tests {
             }),
         };
         let get_response = adapter
-            .execute(Request::new(get))
+            .execute(Request::new(get.clone()))
             .await
             .expect("get response")
             .into_inner();
         assert_eq!(get_response.response.expect("response").value, b"value");
+        let _busy = adapter.point_read_slots.as_ref().unwrap().try_acquire().unwrap();
+        let fallback = adapter.execute(Request::new(get)).await.unwrap().into_inner();
+        assert_eq!(fallback.response.expect("response").value, b"value");
     }
 
     #[tokio::test]

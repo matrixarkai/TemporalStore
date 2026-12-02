@@ -3852,6 +3852,28 @@ impl BlockStore {
     /// quiet shard paid for the whole store's size each time: 3.8 ms at 100,000 keys and 13.4 ms
     /// at 300,000 inside one pressure snapshot.
     pub fn slab_block_counts(&self) -> Result<Vec<(u64, u64, u64)>, BlockStoreError> {
+        self.slab_block_counts_where(false)
+    }
+
+    /// The same census over SEALED slabs only: a slab a writer still holds is left out.
+    ///
+    /// The maintenance loop asks for reclaim candidates on every tick, and a compaction pass never
+    /// takes a writer's slab. But that slab is the one file whose length moves between ticks, so the
+    /// census missed its memo on every tick after a write and read the whole slab again to count
+    /// it -- for a row nothing downstream can act on. Sealed slabs never change, so on a quiet shard
+    /// this census opens no file beyond one `stat` per slab.
+    pub fn sealed_slab_block_counts(&self) -> Result<Vec<(u64, u64, u64)>, BlockStoreError> {
+        self.slab_block_counts_where(true)
+    }
+
+    /// The slab the writer is filling and its file length now.
+    #[cfg(test)]
+    pub(crate) fn writer_slab_and_len_for_test(&self) -> (u64, u64) {
+        let id = self.inner.lock().expect("block store lock poisoned").block_slab_id;
+        (id, std::fs::metadata(self.slab_file(id)).map(|meta| meta.len()).unwrap_or(0))
+    }
+
+    fn slab_block_counts_where(&self, sealed_only: bool) -> Result<Vec<(u64, u64, u64)>, BlockStoreError> {
         self.catalog().check_owned_recovery()?;
         let root = self
             .inner
@@ -3863,6 +3885,11 @@ impl BlockStore {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for block_slab_id in self.bound_slab_ids_at(&root)? {
+            if sealed_only && self.is_writer_slab(block_slab_id) {
+                // Left out, not forgotten: its memo stays for the full census to reuse.
+                seen.insert(block_slab_id);
+                continue;
+            }
             let incarnation = self.slab_read_guard(block_slab_id)?;
             // Taken BEFORE the read: a file that grows in between is then recorded under the
             // shorter length, and the next call sees a mismatch and counts it again.
@@ -4335,7 +4362,7 @@ fn slab_count_memo_retain(root: &PathBuf, seen: &BTreeSet<u64>) {
 #[cfg(test)]
 thread_local! {
     /// Slab files `slab_block_counts` read in full on this thread.
-    static SLAB_COUNT_FULL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static SLAB_COUNT_FULL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Default for BlockStore {

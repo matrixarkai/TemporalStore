@@ -115,6 +115,8 @@ pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLA
 #[cfg(test)]
 pub(crate) use storage_manager_cycle::CYCLE_MOVES_STRINGS_FOR_PLANT;
 #[cfg(test)]
+pub(crate) use persistence::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
 };
@@ -10088,7 +10090,9 @@ fn persist_control_state_block(
         return true;
     }
     // Two parallel packed arrays, protobuf only. There is no JSON path in the block codec at all.
-    let bytes = encode_control_state_block(series);
+    // The key's dedup ledger entries ride in the block, so a reload that reads the block restores
+    // them with the series.
+    let bytes = encode_control_state_block(series, &shard.control_state_dedup_of(key));
     append_control_state_block(
         cache,
         block_store,

@@ -13,6 +13,9 @@ thread_local! {
     /// Planted: the dump writes no control-state series block, so a key no block ever named is not
     /// anchored in the bucket index and the dump carries nothing for it.
     pub(crate) static DUMP_SKIPS_CONTROL_STATE_SERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Planted: the dump writes the series block into the log, as a write under the async config
+    /// does, so the block has no placement and the dump refuses.
+    pub(crate) static DUMP_WRITES_SERIES_INTO_THE_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct ResidentStringCapture {
@@ -3150,10 +3153,25 @@ impl TemporalEngine {
                 let Some(series) = shard.control_state().get(key.as_str()) else {
                     continue;
                 };
-                let bytes = super::control_state_block::encode_control_state_block(series);
-                if super::append_control_state_block(
-                    &cache, &self.block_store, shard_id, shard, &key, &bytes, start, end, true,
-                ) {
+                let bytes = super::control_state_block::encode_control_state_block(
+                    series,
+                    &shard.control_state_dedup_of(&key),
+                );
+                // A SLAB BLOCK, NOT A LOG BLOCK. The dump thread appends no record, so a block
+                // addressed into the log would be named by the bucket index with no placement
+                // behind it, and the dump would refuse every round ("resident model entry has no
+                // placement"). Written physically it needs none, and the dump's barrier makes it
+                // durable. The append also stages the bytes for "the next record"; nothing here
+                // will carry them, so drop them rather than leave them for an unrelated write.
+                #[cfg(test)]
+                let into_the_log = DUMP_WRITES_SERIES_INTO_THE_LOG.with(std::cell::Cell::get);
+                #[cfg(not(test))]
+                let into_the_log = false;
+                let appended = super::append_control_state_block(
+                    &cache, &self.block_store, shard_id, shard, &key, &bytes, start, end, into_the_log,
+                );
+                let _ = super::block_in_wal::take_staged();
+                if appended {
                     written += 1;
                 }
             }
@@ -3692,9 +3710,10 @@ impl TemporalEngine {
 
         let _guard = WalReplayGuard::enter();
         let replay_range = self.shard_routing_range(shard_id);
-        // What the load folded from bucket dump records: an outcome for a key whose bucket a folded
-        // record reflects at or past this record's sequence is already in the index, and is passed
-        // over. Registration, the config cursor and the continuity check still see every record.
+        // What the load folded from bucket dump records: an outcome for a key a folded record NAMED,
+        // at or below that record's dumped sequence, is already in the index and is passed over. A
+        // key no record named is replayed, whatever its bucket was stamped with. Registration, the
+        // config cursor and the continuity check still see every record.
         let bucket_dumped = super::persistence::take_bucket_dumped_at_load(shard_id);
         let bucket_of = self.routing_bucket_resolver(shard_id);
         let mut expected = watermark.saturating_add(1);
@@ -3905,8 +3924,8 @@ impl TemporalEngine {
                     let bindings = super::block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
                     for item in &record.outcomes {
                         if bucket_dumped
-                            .get(&bucket_of(item.object_key.as_str()))
-                            .is_some_and(|folded| *folded >= record.sequence)
+                            .reflected_through(item.object_key.as_str(), &bucket_of)
+                            .is_some_and(|folded| folded >= record.sequence)
                         {
                             #[cfg(test)]
                             super::persistence::BUCKET_REPLAY_SKIPPED

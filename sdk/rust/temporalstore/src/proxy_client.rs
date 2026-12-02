@@ -32,13 +32,20 @@ impl ProxyOptions {
 pub struct ProxyClient {
     pub(crate) endpoint: String,
     pub(crate) options: ProxyOptions,
+    pub(crate) transport: ureq::Agent,
 }
 
 #[cfg(feature = "proxy")]
 impl ProxyClient {
     pub fn connect(options: ProxyOptions) -> Self {
         let endpoint = options.endpoint.trim_end_matches('/').to_string();
-        Self { endpoint, options }
+        let transport = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        Self { endpoint, options, transport }
     }
 
     pub fn open_table(&self) -> Result<serde_json::Value> {

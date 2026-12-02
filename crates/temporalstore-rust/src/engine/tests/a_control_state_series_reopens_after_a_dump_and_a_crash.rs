@@ -173,10 +173,16 @@ fn retry_after_crash(plant: bool, dump_between: bool) -> BTreeMap<u64, i64> {
         let engine = open(dir.path());
         crate::engine::execute_on_shard::SKIP_CONTROL_UUID_OUTCOME.with(|cell| cell.set(plant));
         assert_eq!(with_uuid(&engine, "retry-1"), 5);
-        crate::engine::execute_on_shard::SKIP_CONTROL_UUID_OUTCOME.with(|cell| cell.set(false));
-        assert_eq!(with_uuid(&engine, "retry-1"), 5, "a repeat counted before the crash");
+        // A repeat restates the entry it matched, whatever the plant says, and that restatement
+        // alone would carry the dedup across the crash: so the planted run makes no repeat.
+        if !plant {
+            assert_eq!(with_uuid(&engine, "retry-1"), 5, "a repeat counted before the crash");
+        }
         if dump_between {
-            dump_and_reclaim(&engine);
+            // Enough writes behind the dump that the reclaim frees log, or the reopen below could
+            // be served by the log and say nothing about the image.
+            write_round(&engine, 0);
+            assert!(dump_and_reclaim(&engine) > 0, "no log was reclaimed behind the dump");
         }
     }
     let reopened = open(dir.path());
@@ -190,5 +196,85 @@ fn a_repeated_uuid_counts_once_across_a_crash() {
     let planted = retry_after_crash(true, false);
     assert_ne!(planted, once, "the plant still counted once, so this test cannot see the dedup outcome");
     assert_eq!(retry_after_crash(false, false), once, "a retry after a crash counted the uuid twice");
+}
+
+/// A retried `uuid` counts once after a dump, the reclaim of the log behind it and a crash: the dedup
+/// entries ride in the key's series block, which the dump writes and the reload reads. This was
+/// matrixarkai/TemporalStore#3921, hidden while the dump refused every round and reclaimed nothing.
+#[test]
+fn a_repeated_uuid_counts_once_across_a_dump_a_reclaim_and_a_crash() {
+    let once = BTreeMap::from([(5_000u64, 5i64)]);
     assert_eq!(retry_after_crash(false, true), once, "a retry after a dump and a crash counted the uuid twice");
+}
+
+/// THE PLANT for the test above: the series block states no dedup entries, so the dump carries none
+/// and the retry after the reopen counts the uuid twice. Without it the test above could pass because
+/// the log, not the block, restored the entry.
+#[test]
+fn a_series_block_without_its_dedup_entries_forgets_the_uuid() {
+    let once = BTreeMap::from([(5_000u64, 5i64)]);
+    crate::engine::control_state_block::BLOCK_OMITS_DEDUP.with(|cell| cell.set(true));
+    let planted = retry_after_crash(false, true);
+    crate::engine::control_state_block::BLOCK_OMITS_DEDUP.with(|cell| cell.set(false));
+    assert_ne!(planted, once, "the block carried no dedup entries and the uuid still counted once, so the test above cannot see them");
+}
+
+/// A dump under the ASYNC config must not refuse. The series block the dump writes is addressed
+/// onto a slab, not into the log: nothing on the dump thread appends a record to carry a log
+/// block, so a log-addressed one would be named by the bucket index with no placement behind it and
+/// every round's dump would refuse. The sync config above never reached that address.
+#[test]
+fn a_dump_under_the_async_config_writes_its_series_without_refusing() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    assert!(
+        engine
+            .set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+            })
+            .ok,
+        "the config must apply"
+    );
+    write_round(&engine, 0);
+    let before = engine.block_store().stats().bytes_written;
+    assert_eq!(engine.storage_dump_failures(), 0, "CONTROL: nothing has failed yet");
+    dump_and_reclaim(&engine);
+    assert_eq!(engine.storage_dump_failures(), 0, "the dump refused: a series block it wrote has no placement");
+    assert!(
+        engine.block_store().stats().bytes_written > before,
+        "CONTROL: the dump wrote no series block, so this test saw nothing"
+    );
+    let oracle: Vec<_> = keys().iter().map(|key| series_of(&engine, key)).collect();
+    drop(engine);
+    let reopened = open(dir.path());
+    for (key, wanted) in keys().iter().zip(oracle) {
+        assert_eq!(series_of(&reopened, key), wanted, "{key}: the reopen served another series");
+    }
+}
+
+/// THE PLANT for the test above: the dump writes the series into the log, as a write under the async
+/// config does. The dump must then refuse (it counts a failure), or the test above cannot see the
+/// address the series block is written to.
+#[test]
+fn a_series_block_written_into_the_log_makes_the_dump_refuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    assert!(
+        engine
+            .set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+            })
+            .ok,
+        "the config must apply"
+    );
+    write_round(&engine, 0);
+    crate::engine::lifecycle::DUMP_WRITES_SERIES_INTO_THE_LOG.with(|cell| cell.set(true));
+    dump_and_reclaim(&engine);
+    crate::engine::lifecycle::DUMP_WRITES_SERIES_INTO_THE_LOG.with(|cell| cell.set(false));
+    assert!(
+        engine.storage_dump_failures() > 0,
+        "a series block in the log left the dump whole, so the async-config test above cannot see its address"
+    );
 }

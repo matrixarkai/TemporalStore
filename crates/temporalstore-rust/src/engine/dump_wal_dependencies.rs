@@ -433,7 +433,7 @@ impl TemporalEngine {
                 expected_placements.insert(address_fold);
             }
             let placement = by_address.or(logical)
-                .ok_or_else(|| bad("resident model entry has no placement"))?;
+                .ok_or_else(|| Status::error("slot_dump_invalid_wal_binding", format!("resident model entry has no placement: {kind} {key} at {locator:?}")))?;
             if placement.sequence == 0 || placement.sequence > anchor {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }

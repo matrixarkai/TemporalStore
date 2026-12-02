@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Table-scoped commands through a TemporalStore protobuf proxy."""
 
+from time import monotonic
 from typing import Iterable, Iterator
 
 import grpc
@@ -20,12 +21,22 @@ class ProxyCommandClient:
     ) -> None:
         self._channel = command_channel(target, credentials)
         self._service = ProxyServiceStub(self._channel)
+        self._use_unary = True
 
     def stream(self, requests: Iterable[pb.ProxyStreamRequest], *, timeout_seconds: float):
         """Return the live reply stream. Cancel it when leaving before EOF."""
         return self._service.ProxyExecuteStream(iter(requests), timeout=timeout_seconds)
 
     def exchange(self, request: pb.ProxyStreamRequest, *, timeout_seconds: float) -> pb.ProxyStreamEvent:
+        if self._use_unary:
+            deadline = monotonic() + timeout_seconds
+            try:
+                return self._service.ProxyExecute(request, timeout=timeout_seconds)
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                self._use_unary = False
+                timeout_seconds = max(0, deadline - monotonic())
         replies = self.stream((request,), timeout_seconds=timeout_seconds)
         try:
             try:

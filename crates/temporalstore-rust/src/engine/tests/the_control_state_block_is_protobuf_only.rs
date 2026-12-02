@@ -38,9 +38,16 @@ fn a_series_block_codec_reads_protobuf_and_refuses_everything_else() {
     use prost::Message as _;
     // Negative values, a timestamp past 2^53 (which a double cannot hold) and the extremes.
     let original = series(&[(0, -1), (10, 7), (1_700_000_000_123, i64::MIN), (u64::MAX, i64::MAX)]);
-    let block = encode_control_state_block(&original);
+    let block = encode_control_state_block(&original, &[]);
     assert!(serde_json::from_slice::<serde_json::Value>(&block).is_err());
-    assert_eq!(decode(&block).unwrap(), original, "the block changed the series");
+    assert_eq!(decode(&block).unwrap().0, original, "the block changed the series");
+    // The dedup ledger entries of the key ride in the block, in order, with their expiries.
+    let with_dedup = encode_control_state_block(&original, &[("u1".to_string(), 7), ("u2".to_string(), u64::MAX)]);
+    assert_eq!(
+        decode(&with_dedup).unwrap(),
+        (original.clone(), vec![("u1".to_string(), 7), ("u2".to_string(), u64::MAX)]),
+        "the block changed the dedup entries"
+    );
 
     // ---- everything below is a REFUSAL, and none may come back as an empty series.
     let refused = |bytes: &[u8], what: &str| {
@@ -61,13 +68,23 @@ fn a_series_block_codec_reads_protobuf_and_refuses_everything_else() {
     let mismatched = crate::sdk::v1::DurableControlStateSeries {
         timestamps_ms: vec![1, 2],
         values: vec![5],
+        ..Default::default()
     };
     assert!(refused(&mismatched.encode_to_vec(), "mismatched arrays").contains("2 timestamps and 1 values"));
+    // Dedup uuids and expiries of different lengths are damage too.
+    let lopsided = crate::sdk::v1::DurableControlStateSeries {
+        timestamps_ms: vec![1],
+        values: vec![5],
+        dedup_uuids: vec!["a".to_string(), "b".to_string()],
+        dedup_expires_ms: vec![9],
+    };
+    assert!(refused(&lopsided.encode_to_vec(), "lopsided dedup arrays").contains("2 dedup uuids and 1 dedup expiries"));
     // A repeated or descending timestamp would silently keep only one of two values.
     for bad in [vec![5u64, 5], vec![9, 3]] {
         let unordered = crate::sdk::v1::DurableControlStateSeries {
             timestamps_ms: bad,
             values: vec![1, 2],
+            ..Default::default()
         };
         refused(&unordered.encode_to_vec(), "out-of-order timestamps");
     }
@@ -110,7 +127,7 @@ fn the_load_path_reads_a_protobuf_block_and_counts_the_unreadable() {
                     "{key}: the block was not stored"
                 );
             };
-            store("ctr-block", encode_control_state_block(&series(&[(10, 100), (20, 7)])));
+            store("ctr-block", encode_control_state_block(&series(&[(10, 100), (20, 7)]), &[]));
             // The JSON object the writer used to store: refused now, so a series stored that way is absent.
             store("ctr-json", serde_json::to_vec(&series(&[(10, 1)])).unwrap());
             store("ctr-garbage", b"{not json".to_vec());
@@ -194,12 +211,12 @@ fn a_counter_write_stores_a_block_a_fraction_of_the_json_size_and_a_restart_read
     assert_eq!(in_memory.len() as u64, points);
     assert_eq!(
         stored,
-        encode_control_state_block(&in_memory),
+        encode_control_state_block(&in_memory, &[]),
         "the counter writer did not store the block encoding of the series"
     );
     assert!(serde_json::from_slice::<serde_json::Value>(&stored).is_err());
     assert_eq!(
-        crate::engine::control_state_block::decode_control_state_block(&stored).unwrap(),
+        crate::engine::control_state_block::decode_control_state_block(&stored).unwrap().0,
         in_memory,
         "the stored block is not the in-memory series"
     );

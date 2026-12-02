@@ -147,11 +147,12 @@ impl TemporalStoreClient {
     fn metadata_read_from_peers<T>(
         &self,
         targets: &str,
-        read: impl Fn(&str) -> Result<T, ClientError>,
+        timeout_ms: u64,
+        read: impl Fn(&str, u64) -> Result<T, ClientError>,
         answered: impl Fn(&T) -> bool,
     ) -> Result<T, ClientError> {
         if !targets.contains(',') {
-            return read(targets);
+            return read(targets, timeout_ms);
         }
         let preferred = self
             .inner
@@ -170,11 +171,19 @@ impl TemporalStoreClient {
         let mut last = Err(ClientError::InvalidRequest(
             "metadata peer list is empty".into(),
         ));
-        for target in preferred
+        let peers = preferred
             .into_iter()
-            .chain(configured.filter(|entry| Some(*entry) != preferred))
-        {
-            let result = read(target);
+            .chain(configured.filter(|entry| Some(*entry) != preferred));
+        let peer_count = peers.clone().count();
+        let started = std::time::Instant::now();
+        for (index, target) in peers.enumerate() {
+            let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let remaining_ms = timeout_ms.saturating_sub(elapsed_ms);
+            if remaining_ms == 0 && index != 0 {
+                break;
+            }
+            // Leave time for the remaining peers if this one accepts a connection but stalls.
+            let result = read(target, remaining_ms / (peer_count - index) as u64);
             if result.as_ref().is_ok_and(&answered) {
                 return result;
             }
@@ -248,7 +257,8 @@ impl TemporalStoreClient {
     ) -> Result<TableTopologyResponse, ClientError> {
         self.metadata_read_from_peers(
             target,
-            |peer| self.get_table_topology_at(peer, req.clone()),
+            self.inner.options.meta_sync_http_options().io_timeout_ms,
+            |peer, timeout_ms| self.get_table_topology_at_with_timeout(peer, req.clone(), timeout_ms),
             |reply| metadata_answered(&reply.status),
         )
     }
@@ -259,6 +269,15 @@ impl TemporalStoreClient {
         req: GetTableTopologyRequest,
     ) -> Result<TableTopologyResponse, ClientError> {
         let timeout_ms = self.inner.options.meta_sync_http_options().io_timeout_ms;
+        self.get_table_topology_at_with_timeout(target, req, timeout_ms)
+    }
+
+    fn get_table_topology_at_with_timeout(
+        &self,
+        target: &str,
+        req: GetTableTopologyRequest,
+        timeout_ms: u64,
+    ) -> Result<TableTopologyResponse, ClientError> {
         let response = self.metadata_rpc(target, timeout_ms, move |channel, token| async move {
             let mut client =
                 MetadataClient::new(channel).max_decoding_message_size(40 * 1024 * 1024);
@@ -283,7 +302,8 @@ impl TemporalStoreClient {
     ) -> Result<TopologyVersionReport, ClientError> {
         self.metadata_read_from_peers(
             target,
-            |peer| self.get_topology_version_at(peer, old_topology_version),
+            self.inner.options.meta_sync_http_options().io_timeout_ms,
+            |peer, timeout_ms| self.get_topology_version_at(peer, old_topology_version, timeout_ms),
             |reply| metadata_answered(&reply.status),
         )
     }
@@ -292,8 +312,8 @@ impl TemporalStoreClient {
         &self,
         target: &str,
         old_topology_version: u64,
+        timeout_ms: u64,
     ) -> Result<TopologyVersionReport, ClientError> {
-        let timeout_ms = self.inner.options.meta_sync_http_options().io_timeout_ms;
         let response = self.metadata_rpc(target, timeout_ms, move |channel, token| async move {
             let mut client =
                 MetadataClient::new(channel).max_decoding_message_size(40 * 1024 * 1024);
@@ -512,7 +532,8 @@ impl TemporalStoreClient {
     ) -> Result<MetaRaftLeaderResponse, ClientError> {
         self.metadata_read_from_peers(
             target,
-            |peer| self.metadata_leader_at(peer, timeout_ms),
+            timeout_ms,
+            |peer, timeout_ms| self.metadata_leader_at(peer, timeout_ms),
             |reply| metadata_answered(&reply.status),
         )
     }
@@ -542,7 +563,8 @@ impl TemporalStoreClient {
     ) -> Result<(Vec<u64>, bool), ClientError> {
         self.metadata_read_from_peers(
             target,
-            |peer| self.metadata_shard_ids_at(peer, timeout_ms),
+            timeout_ms,
+            |peer, timeout_ms| self.metadata_shard_ids_at(peer, timeout_ms),
             |_| true,
         )
     }
@@ -651,6 +673,12 @@ mod tests {
 
     #[tokio::test]
     async fn rust_sdk_discovers_elected_grpc_route_and_topology_version_over_grpc() {
+        let stalled_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_target = stalled_listener.local_addr().unwrap().to_string();
+        let stalled_worker = tokio::spawn(async move {
+            let _socket = stalled_listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap().to_string();
         let worker = tokio::spawn(
@@ -661,16 +689,17 @@ mod tests {
                 .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()),
         );
         tokio::task::spawn_blocking(move || {
-            // Port zero cannot be a listening peer. The SDK must reach the
-            // second address and reuse it for the next topology request.
-            let targets = format!("127.0.0.1:0,{target}");
+            // The first peer accepts TCP but never completes a gRPC request.
+            let targets = format!("{stalled_target},{target}");
             let client = TemporalStoreClient::with_options(ClientOptions {
                 connect_timeout_ms: 3_000,
                 io_timeout_ms: 3_000,
                 meta_sync_deadline_ms: 3_000,
                 ..ClientOptions::direct(targets)
             });
+            let started = std::time::Instant::now();
             let table = client.open_table_from_meta("kvcache", "model").unwrap();
+            assert!(started.elapsed() < Duration::from_secs(3));
             assert_eq!(table.options().table_id, 13);
             let route = table.resolve_grpc_primary("chunk").unwrap();
             assert_eq!(
@@ -687,11 +716,12 @@ mod tests {
             );
             let cached = client.inner.meta_grpc_channels.lock().unwrap();
             assert_eq!(cached.preferred.as_deref(), Some(target.as_str()));
-            assert!(cached.peers.contains_key("127.0.0.1:0"));
+            assert!(cached.peers.contains_key(&stalled_target));
             assert!(cached.peers.contains_key(&target));
         })
         .await
         .unwrap();
         worker.abort();
+        stalled_worker.abort();
     }
 }

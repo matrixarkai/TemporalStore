@@ -798,7 +798,10 @@ impl TemporalEngine {
         shard_id: ShardId,
         fully_stale_slab_ids: &BTreeSet<u64>,
     ) -> Vec<StorageReclaimCandidate> {
-        let counts = self.block_store.slab_block_counts();
+        // SEALED SLABS ONLY. Execution never acts on a writer's slab (compaction filters it out
+        // of its pick, and the collector protects it), and counting it was the one census read the
+        // loop paid on every tick after a write. The detailed report still counts it.
+        let counts = self.block_store.sealed_slab_block_counts();
         // A successful empty header census has no physical work to rank.
         // Logical-only rows have zero physical bytes and zero block count, so
         // none can produce a candidate. On error retain the existing fallback.
@@ -3771,5 +3774,69 @@ pub(super) fn build_compaction_report(
         model_layouts: model_layouts_before,
         before,
         after,
+    }
+}
+
+#[cfg(test)]
+mod sealed_census_tests {
+    use super::*;
+
+    fn full_reads() -> u64 {
+        crate::block_store::SLAB_COUNT_FULL_READS.with(std::cell::Cell::get)
+    }
+
+    /// A write between two loop ticks lands on the writer's slab and moves its length. The tick's
+    /// slab pressure ranks candidates for execution, which never acts on that slab, so it must not
+    /// read the slab again to count it. The full census still does.
+    #[test]
+    fn a_write_between_ticks_does_not_make_the_next_tick_read_the_writer_slab() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        let write = |key: String, value: &[u8]| {
+            assert!(engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key, value: value.to_vec() },
+            }).status.ok);
+        };
+        for index in 0..200 {
+            write(format!("census-{index:04}"), b"first value");
+        }
+        engine.block_store().roll_slab().unwrap();
+        for index in 0..200 {
+            write(format!("census-{index:04}"), b"second value, longer");
+        }
+        let (writer, _) = engine.block_store.writer_slab_and_len_for_test();
+        let tick = engine.storage_slab_pressure(1, false, false);
+        assert!(
+            tick.reclaim_candidates.iter().any(|candidate| candidate.block_slab_id != writer
+                && candidate.stale_physical_bytes > 0),
+            "CONTROL: the fixture must leave a sealed candidate, or an empty census passes this test",
+        );
+        let slab_len = || {
+            let (id, len) = engine.block_store.writer_slab_and_len_for_test();
+            assert_eq!(id, writer, "CONTROL: the writer moved to another slab mid-test");
+            len
+        };
+        let before = full_reads();
+        for round in 0..3 {
+            let len_before = slab_len();
+            write(format!("census-late-{round}"), b"a write between two ticks");
+            assert!(slab_len() > len_before, "CONTROL: the write did not land on the writer's slab {writer}");
+            let tick = engine.storage_slab_pressure(1, false, false);
+            assert!(!tick.reclaim_candidates.is_empty(), "the sealed candidate went missing on round {round}");
+        }
+        assert_eq!(
+            full_reads() - before,
+            0,
+            "a tick read a slab in full to count it after a write that only moved the writer's slab",
+        );
+        // CONTROL: the full census, which still counts the writer's slab, reads it after a write.
+        write("census-control".to_string(), b"one more write");
+        let before_full = full_reads();
+        engine.block_store.slab_block_counts().unwrap();
+        assert!(full_reads() > before_full, "CONTROL: the full census did not read the grown writer slab");
     }
 }

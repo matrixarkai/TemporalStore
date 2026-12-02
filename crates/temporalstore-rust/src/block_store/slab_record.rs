@@ -1364,8 +1364,8 @@ mod shard_slab_space_tests {
         for (shard, slabs) in &written {
             for id in slabs {
                 assert_eq!(reopened.read_view.owners.owner_of(*id), Some(*shard), "reopened slab {id}");
-                // The layout is unchanged in this step: every owner still resolves to the root file.
-                assert_eq!(reopened.slab_file(*id), slab_path(root.path(), *id));
+                // Every owned slab resolves to its file in the owner's shard directory.
+                assert_eq!(reopened.slab_file(*id), slab_path_of(root.path(), Some(*shard), *id));
             }
         }
     }

@@ -452,6 +452,13 @@ impl proxy_service_server::ProxyService for GrpcRelay {
     type RouteCallbacksStream = RelayStream<v1::ProxyRouteAck>;
     type WatchProxyPreflightStream = ReplyStream<v1::ProxyPreflightEvent>;
 
+    async fn proxy_execute(
+        &self,
+        request: Request<RelayRequest>,
+    ) -> Result<Response<RelayEvent>, RpcStatus> {
+        Ok(Response::new(self.proxy.relay_execute(request.into_inner()).await))
+    }
+
     async fn proxy_execute_stream(
         &self,
         request: Request<Streaming<RelayRequest>>,
@@ -728,6 +735,19 @@ mod tests {
                 },
             )),
         };
+        let denied = client
+            .proxy_execute(single("denied"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(denied.status.unwrap().code, "proxy_account_denied");
+        let reply = client
+            .proxy_execute(single("kvcache"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(reply.status.unwrap().ok);
+        assert_eq!(reply.execute.unwrap().response.unwrap().value, first);
         let frames = tonic::codegen::tokio_stream::iter([
             single("denied"),
             single("kvcache"),
