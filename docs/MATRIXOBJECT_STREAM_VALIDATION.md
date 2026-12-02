@@ -116,3 +116,23 @@ requested bytes in the instrumented rounds. The direct path's gateway
 contributed zero to those counters. Shared-only improved single-client write
 throughput and p99 in this run, while data-Raft led at eight clients and
 used fewer allocations and fewer write bytes per payload byte at both loads.
+
+
+### Shared-only repeat with MatrixObject d26e2358
+
+This repeat used the same paired workload and TemporalStore binary with the
+MatrixObject range-read change at d26e2358. Timing and I/O results are medians
+of three rounds. Allocation columns come from a separate instrumented round.
+
+| Clients | Mode | Writes/s | Write p99 | Warm read p99 | Process write bytes / payload byte | Allocation calls / write | Requested heap bytes / write |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Shared-only | 62.3 | 27.497 ms | 0.300 ms | 75.52 | 7,375 | 1,669,231 |
+| 1 | Data-Raft | 52.3 | 33.687 ms | 0.288 ms | 66.86 | 882 | 153,998 |
+| 8 | Shared-only | 56.4 | 379.418 ms | 0.366 ms | 75.56 | 8,240 | 1,871,294 |
+| 8 | Data-Raft | 229.9 | 54.147 ms | 0.471 ms | 21.53 | 359 | 103,550 |
+
+This repeat again shows better single-client shared-only write throughput
+and write p99, and a concurrent write throughput, tail-latency and
+amplification gap versus data-Raft. The server revision differs from the
+pinned run by more than the range-read change, so comparing the two runs
+does not isolate that change's effect.
