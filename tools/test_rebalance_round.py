@@ -74,6 +74,17 @@ def main():
             for node in nodes
         )
 
+    def write_probe(nodes):
+        for node in nodes[:3]:
+            try:
+                result = request(addresses[node], "/raft/propose",
+                                 dict(command=dict(kind="string_set", key="round-probe", value=[42])))
+                if result["status"]["ok"]:
+                    return True
+            except OSError:
+                continue
+        return False
+
     try:
         for shard, nodes in groups.items():
             for node in nodes:
@@ -83,6 +94,8 @@ def main():
                       TS_SERVER_NODE_ID=str(node), TS_RAFT_INITIAL_LEARNERS=str(nodes[-1]),
                       TS_RAFT_WAL_DIR=str(root / str(node) / "raft"), TS_SERVER_BIND_ADDR=addr,
                       TS_SERVER_ADDR=addr, TS_SERVER_JOIN_EMPTY=str(node == nodes[-1]).lower())
+        for shard, nodes in groups.items():
+            wait_for(f"acknowledged write on shard {shard}", lambda: write_probe(nodes))
         for node in meta_nodes:
             start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
@@ -112,6 +125,15 @@ def main():
                      lambda: not request(addresses[nodes[2]], f"/get_info/{shard}")["status"]["ok"])
             route = request(addresses[successor], f"/shards/{shard}")["location"]["server_addr"]
             assert route in {addresses[node] for node in (*nodes[:2], nodes[3])}, route
+            serving_voter = next(node for node in nodes if addresses[node] == route)
+
+            def retained_probe():
+                result = request(route, "/raft/read", dict(
+                    node_id=serving_voter, command=dict(kind="string_get", key="round-probe"),
+                ))
+                return result["status"]["ok"] and result["response"].get("value") == [42]
+
+            wait_for(f"acknowledged value survives on shard {shard}", retained_probe)
         print(f"Metadata leader {successor} completed both moves after leader {original} stopped.", flush=True)
     finally:
         for process in processes.values():
