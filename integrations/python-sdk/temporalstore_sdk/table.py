@@ -2,10 +2,10 @@
 """Table-scoped data routing through the metaserver."""
 
 from contextlib import closing, contextmanager, ExitStack
-from itertools import islice
+from itertools import count, islice
 from math import isfinite
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Iterable, Iterator
 
 import grpc
@@ -163,26 +163,34 @@ class TableClient:
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS
         deadline = monotonic() + self._timeout if is_read else None
-        for attempt in range(2 if is_read else 1):
+        for attempt in count():
             topology = self._current_topology(deadline)
             shard = self._shard_for_command(topology, command)
-            channel = self._channel_for(shard, deadline)
-            options = {} if deadline is None else {"timeout_seconds": _remaining_batch_timeout(deadline)}
             try:
+                channel = self._channel_for(shard, deadline)
+                options = {} if deadline is None else {"timeout_seconds": _remaining_batch_timeout(deadline)}
                 response = channel.execute(shard.shard_id, command,
                                            load_version=shard.load_version or None, **options)
+            except RaftPrimaryUnavailable:
+                if deadline is None or monotonic() >= deadline:
+                    raise
+                self._invalidate_route(topology)
             except grpc.RpcError as error:
                 if error.code() != grpc.StatusCode.UNAVAILABLE:
                     raise
                 self._invalidate_route(topology)
-                if not is_read or attempt or monotonic() >= deadline:
+                if deadline is None or (attempt and not shard.uses_raft_route) or monotonic() >= deadline:
                     raise
-                continue
-            if response.status.code in _ROUTE_ERROR_CODES:
-                self._invalidate_route(topology)
-                if is_read and not attempt and response.status.code in _READ_ROUTE_ERRORS and monotonic() < deadline:
-                    continue
-            return response
+            else:
+                if response.status.code in _ROUTE_ERROR_CODES:
+                    self._invalidate_route(topology)
+                if (deadline is None or response.status.code not in _READ_ROUTE_ERRORS
+                        or (attempt and not shard.uses_raft_route) or monotonic() >= deadline):
+                    return response
+            if shard.uses_raft_route:
+                # A route refresh can precede the new leader's first heartbeat.
+                # Keep read retries inside the caller's deadline during that gap.
+                sleep(min(0.025 * 2 ** min(attempt, 3), max(0.0, deadline - monotonic())))
 
     def batch_execute(
         self, commands: Iterable[BatchCommand], *, timeout_seconds: float | None = None,
