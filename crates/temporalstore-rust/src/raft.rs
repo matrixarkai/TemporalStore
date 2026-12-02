@@ -8279,6 +8279,8 @@ fn push_raft_metric(out: &mut String, name: &str, labels: &[(&str, String)], val
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitialShardAssignment {
     pub shard_id: ShardId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<u64>,
     pub nodes: Vec<ProductionRaftNode>,
 }
 
@@ -8621,15 +8623,15 @@ impl MetaState {
                 if let Err(error) = assignment.normalize() {
                     return Status::error("bad_request", error);
                 }
+                if !meta.can_reserve_initial_shard(&assignment) {
+                    return Status::error("bootstrap_conflict", "shard is no longer eligible for provisioning");
+                }
                 if let Some(current) = self.initial_shard_assignments.get(&assignment.shard_id) {
                     return if current == &assignment {
                         Status::ok()
                     } else {
                         Status::error("bootstrap_conflict", "shard already has a voter assignment")
                     };
-                }
-                if !meta.can_reserve_initial_shard(assignment.shard_id, assignment.nodes.len()) {
-                    return Status::error("bootstrap_conflict", "shard is no longer eligible for provisioning");
                 }
                 self.initial_shard_assignments.insert(assignment.shard_id, assignment);
                 Status::ok()
@@ -8640,7 +8642,7 @@ impl MetaState {
                     return Status::error("bootstrap_conflict", "shard leader is outside the initial voter group");
                 };
                 if self.initial_shard_assignments.get(&shard_id) != Some(assignment)
-                    || !meta.can_reserve_initial_shard(shard_id, assignment.nodes.len())
+                    || !meta.can_reserve_initial_shard(assignment)
                 {
                     return Status::error("bootstrap_conflict", "shard reservation cannot be published");
                 }

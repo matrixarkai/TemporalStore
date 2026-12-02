@@ -81,7 +81,11 @@ fn provision_round(
         else {
             continue;
         };
-        let mut assignment = InitialShardAssignment { shard_id, nodes };
+        let mut assignment = InitialShardAssignment {
+            shard_id,
+            table_id: Some(table.table_id),
+            nodes,
+        };
         if assignment.normalize().is_ok()
             && runtime
                 .reserve_initial_shard_assignment(assignment.clone())
@@ -100,7 +104,9 @@ fn provision_round(
         let Some(table) = meta.initial_shard_table(shard_id) else {
             continue;
         };
-        if assignment.nodes.len() != table.replica_count as usize {
+        if assignment.table_id != Some(table.table_id)
+            || assignment.nodes.len() != table.replica_count as usize
+        {
             continue;
         }
         let preferred_location = &table.serving_options.preferred_location;
@@ -150,7 +156,7 @@ impl InitialPlacement {
         let mut table_assignments = BTreeMap::new();
         for assignment in pending
             .values()
-            .filter(|assignment| belongs_to_table(assignment.shard_id))
+            .filter(|assignment| assignment.table_id == Some(table.table_id))
         {
             for node in &assignment.nodes {
                 *table_assignments.entry(node.node_id).or_insert(0) += 1;

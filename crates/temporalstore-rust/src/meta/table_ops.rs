@@ -6,8 +6,11 @@
 use super::*;
 
 impl SingleNodeMeta {
-    pub(crate) fn can_reserve_initial_shard(&self, shard_id: ShardId, voters: usize) -> bool {
-        self.initial_shard_table(shard_id).is_some_and(|table| table.replica_count as usize == voters)
+    pub(crate) fn can_reserve_initial_shard(&self, assignment: &crate::raft::InitialShardAssignment) -> bool {
+        self.initial_shard_table(assignment.shard_id).is_some_and(|table| {
+            assignment.table_id == Some(table.table_id)
+                && assignment.nodes.len() == table.replica_count as usize
+        })
     }
 
     pub(crate) fn initial_shard_table(&self, shard_id: ShardId) -> Option<TableMetaInfo> {

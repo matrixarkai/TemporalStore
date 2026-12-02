@@ -5,6 +5,7 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import signal
@@ -184,6 +185,12 @@ def main():
 
             route = wait_for("successor publishes provisioned shard", published)
             assert route["server_addr"] == addresses[3], route
+            manifest = root / "1" / "raft" / "online-shards" / "assignments.json"
+            assignment = json.loads(manifest.read_text())[str(new_shard)]
+            conflicting = dict(assignment, table_id=assignment["table_id"] + 1)
+            response = request(addresses[1], "/raft/bootstrap_shard", conflicting)
+            assert response["code"] == "bootstrap_conflict", response
+            assert json.loads(manifest.read_text())[str(new_shard)] == assignment
             assert wait_for("three independent voters", lambda: group(new_shard, data_nodes[:3])) == [1, 2, 3]
 
             def elected_sdk_route():

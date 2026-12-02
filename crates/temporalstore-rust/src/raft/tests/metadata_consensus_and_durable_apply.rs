@@ -454,6 +454,7 @@ fn initial_shard_assignment_survives_leader_transfer_and_snapshot() {
     };
     let mut assignment = InitialShardAssignment {
         shard_id: 100,
+        table_id: None,
         nodes: vec![node(11, 18011), node(10, 18010)],
     };
     assert_eq!(
@@ -469,6 +470,13 @@ fn initial_shard_assignment_survives_leader_transfer_and_snapshot() {
         partition_version: 0,
         serving_options: Default::default(),
     }).status.ok);
+    let table_id = meta.list_tables().tables[0].table_id;
+    assignment.table_id = Some(table_id + 1);
+    assert_eq!(
+        runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assignment.table_id = Some(table_id);
     assert!(runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
     meta.transfer_leader(11).unwrap();
     let successor = runtime.local_fixture_peer(11);
@@ -485,6 +493,13 @@ fn initial_shard_assignment_survives_leader_transfer_and_snapshot() {
     let encoded = serde_json::to_vec(&snapshot.state).unwrap();
     let restored: MetaState = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(restored.initial_shard_assignments[&100], assignment);
+    let mut different_table = assignment.clone();
+    different_table.table_id = Some(table_id + 1);
+    assert_eq!(
+        successor.publish_initial_shard_assignment(different_table, 11).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert_eq!(successor.initial_shard_assignments().unwrap()[&100], assignment);
     assert!(meta.get(100).location.is_none());
     assert_eq!(
         successor.publish_initial_shard_assignment(assignment.clone(), 12).unwrap().code,
