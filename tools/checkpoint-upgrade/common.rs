@@ -159,8 +159,7 @@ fn checkpoint(engine: &TemporalEngine, root: &Path, version: u32, expected: &Led
     engine.flush_shard_index(SHARD);
     let bytes = fs::read(root.join("index/shard-1.index.json"))?;
     header(&bytes, version)?;
-    let manifest = engine.create_bucket_dump_manifest(SHARD, Vec::<u32>::new())
-        .map_err(|status| format!("dump failed: {status:?}"))?;
+    let manifest = publish_fixture_checkpoint(engine)?;
     engine.validate_bucket_dump_manifest(&manifest).map_err(|status| format!("manifest invalid: {status:?}"))?;
     header(&manifest.index_bytes, version)?;
     check(manifest.wal_sequence > 0, "checkpoint has no positive cut")?;
@@ -305,6 +304,11 @@ fn reopen(root: &Path, case: &str) -> Result<Value> {
         "unbound upgraded consumer")?;
     check(previous["expected"] == serde_json::to_value(ledger(case,true))?, "consumer ledger mismatch")?;
     check(previous["checkpoint_files"] == serde_json::to_value(checkpoint_files(root)?)?, "upgraded durable images changed")?;
+    // Reclaim preserves the last sequence record. Quarantine the remaining WAL
+    // from this disposable corpus before open so recovery cannot use it.
+    let wal_evidence = root.join("reclaimed-wal-evidence");
+    check(!wal_evidence.exists(), "reopen requires fresh WAL evidence")?;
+    fs::rename(root.join("index/wals"), &wal_evidence)?;
     let engine = open(root)?;
     check(scan(&engine)?.is_empty(), "upgraded reopen was rescued by retained WAL")?;
     verify(&engine, &ledger(case,true), true)?;

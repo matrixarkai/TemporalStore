@@ -179,16 +179,15 @@ fn a_dumped_bucket_does_not_hide_dirty_neighbours() {
     let dirty = scan_control(&engine, &BTreeSet::new());
     assert!(dirty.len() > 1);
     let covered = BTreeSet::from([dirty[0]]);
+    let expected = dirty[1..].to_vec();
     let manifest = engine
-        .create_bucket_dump_manifest(SHARD, covered.iter().copied())
+        .create_bucket_dump_manifest_and_clear(SHARD, covered.iter().copied(), true)
         .unwrap();
     assert_eq!(
         manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>(),
         covered
     );
-    let expected = scan_control(&engine, &covered);
-    assert!(!expected.is_empty());
-    assert_eq!(measured(&engine, &covered), expected);
+    assert_eq!(measured(&engine, &BTreeSet::new()), expected);
     assert_eq!(
         engine
             .storage_recovery_boundary_report_sampled(SHARD, 1)

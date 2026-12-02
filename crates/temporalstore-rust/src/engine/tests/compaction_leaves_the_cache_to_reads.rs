@@ -64,6 +64,7 @@ fn a_compaction_files_none_of_the_blocks_it_copies() {
         assert!(response.status.ok, "{response:?}");
     }
 
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let report = engine.compact_shard_blocks(1).unwrap();
     assert!(
         report.rewritten_object_blocks >= 1,

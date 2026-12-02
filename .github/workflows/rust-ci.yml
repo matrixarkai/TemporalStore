@@ -1401,7 +1401,7 @@ jobs:
             fi
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" -eq 17 ] || { echo '::error::expected all 17 owner recency and identity tests to execute and pass'; exit 1; }
+          [ "$passed_tests" -eq 20 ] || { echo '::error::expected all 20 owner recency and identity tests to execute and pass'; exit 1; }
 
       - name: cargo test (admitted restore batch reads, hard gate)
         timeout-minutes: 30

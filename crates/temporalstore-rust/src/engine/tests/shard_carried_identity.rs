@@ -506,7 +506,7 @@ const OWNER_RETIREMENT: &str = concat!(
 
 const OWNER_REPLACEMENT: &str = concat!(
     "letreplacement=Arc::new(ShardStateOwner{",
-    "value:RwLock::new(Some(state)),",
+    "value:diagnostics::StateLock::new(Some(state)),",
     "fast_read_recency:Mutex::new(BTreeMap::new()),",
     "evict_sampler:Mutex::new(Default::default()),",
     "});",
@@ -604,8 +604,7 @@ fn without_inline_test_modules(code: &str) -> String {
 /// list with its own matcher control, that `install_shard_state` is the ONLY production site that
 /// puts a `ShardState` into the served map. That list is what makes "every served shard is stamped"
 /// a property of the code; this adds the other half, read off the source: that the one site stamps,
-/// and that the setter is not being called anywhere else in production where it could stamp
-/// something other than the key the state is inserted under.
+/// and that the only other setter call supplies the same ID during index recovery.
 ///
 /// rust-internal: reads this crate's own source, no product behaviour
 #[test]
@@ -739,9 +738,18 @@ fn the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under
     assert_eq!(setter_call_count("#[cfg(test)]\nmod tests;\nfn prod() { s.set_shard_id(1); }"), 1);
 
 
-    // No other production site stamps an id. A second setter call site could stamp a shard with
-    // something other than the key it is served under, which is the one failure this field must
-    // not have.
+    // The loader needs the shard ID to reconcile owned storage before it returns the state.
+    // Only stamp an unstamped recovery state, using the same ID passed to the load.
+    let persistence = std::fs::read_to_string(root.join("engine/engine_persistence.rs"))
+        .expect("index recovery source");
+    let load = owner_install_body(&persistence, "finish_index_load");
+    let recovery_stamp = "ifwarm_cache&&shard.shard_id().is_none(){shard.set_shard_id(shard_id);}";
+    let reconcile = "reconcile_secondary_views_from_bucket_index(&self.block_store,&mutshard);";
+    assert_eq!(load.matches(recovery_stamp).count(), 1);
+    assert!(load.find(recovery_stamp).zip(load.find(reconcile))
+        .is_some_and(|(stamp, reconcile)| stamp < reconcile));
+
+    // No additional production site may stamp an ID.
     let mut pending = vec![root.clone()];
     let mut files_scanned = 0usize;
     let mut excluded = 0usize;
@@ -795,10 +803,8 @@ fn the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under
          in {setter_sites:?}"
     );
     assert_eq!(
-        vec!["engine.rs".to_string()],
+        vec!["engine.rs".to_string(), "engine/engine_persistence.rs".to_string()],
         setter_sites,
-        "the set of production files that stamp a shard's id has moved. The stamp must happen where \
-         the state is inserted into the served map, so that the id and the routing key are the same \
-         number by construction; a second site can stamp a different one."
+        "only index recovery and the served-map installer may stamp a shard ID"
     );
 }

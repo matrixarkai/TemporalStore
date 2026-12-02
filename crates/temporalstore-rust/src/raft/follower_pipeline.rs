@@ -211,13 +211,18 @@ impl RaftCluster {
 
     /// Wake every sender: new entries are in the log.
     pub(crate) fn ring_replication(&self) {
-        if let Some(pipeline) = self
-            .follower_pipeline
-            .lock()
-            .expect("pipeline lock poisoned")
-            .as_ref()
-        {
+        let no_senders = {
+            let pipeline = self.follower_pipeline.lock().expect("pipeline lock poisoned");
+            let Some(pipeline) = pipeline.as_ref() else {
+                return;
+            };
             pipeline.ring_entries();
+            pipeline.signals.is_empty()
+        };
+        if no_senders {
+            // With no follower callbacks, the proposer must run the same quorum
+            // commit check a sender would run after replication.
+            self.advance_quorum_commit();
         }
     }
 

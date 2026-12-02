@@ -276,6 +276,31 @@ fn legacy_unique_migrates_and_legacy_ambiguous_never_guesses() {
 }
 
 #[test]
+fn legacy_owned_slab_reopens_from_its_shard_directory() {
+    for interrupted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let id = 17;
+        let owner = 7;
+        let header = super::super::record::encode_slab_owner(id, owner);
+        let old_path = slab_path_of(root.path(), None, id);
+        let new_path = slab_path_of(root.path(), Some(owner), id);
+        fs::write(&old_path, header).unwrap();
+        fs::write(owned_writer::reservation_path(root.path(), id), header).unwrap();
+        if interrupted {
+            fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+            fs::hard_link(&old_path, &new_path).unwrap();
+        }
+
+        for _ in 0..2 {
+            let store = BlockStore::new(root.path());
+            assert_eq!(store.read_slab(id).unwrap(), header);
+            assert!(!old_path.exists());
+            assert!(new_path.is_file());
+        }
+    }
+}
+
+#[test]
 fn missing_or_corrupt_identity_manifest_rebuilds_and_a_downgraded_one_fails_closed() {
     for corruption in [0, 1, 2] {
         let root = tempfile::tempdir().unwrap();

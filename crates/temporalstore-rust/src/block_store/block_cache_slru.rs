@@ -543,8 +543,11 @@ mod tests {
     /// A REPLACED KEY IS CHARGED ONCE.
     #[test]
     fn a_replaced_key_is_charged_once() {
-        let tier = SlruTier::new(1000, false);
+        // The replacement must fit in its segment, while charging both values
+        // would exceed that segment's share.
+        let tier = SlruTier::new(NUM_SEGMENTS * 21, false);
         tier.put(Arc::from("k"), value(10));
+        assert_eq!(tier.used(), 11);
         tier.put(Arc::from("k"), value(20));
         assert_eq!(tier.used(), 21);
         assert_eq!(tier.get("k").map(|v| v.len()), Some(20));

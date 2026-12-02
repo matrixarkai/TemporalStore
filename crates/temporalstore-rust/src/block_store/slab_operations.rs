@@ -829,7 +829,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                let alias = std::fs::metadata(slab_path(root.path(), id)).unwrap();
+                let alias = std::fs::metadata(store.slab_file(id)).unwrap();
                 let anchor = std::fs::metadata(durable_namespace::object(root.path(), id, token)).unwrap();
                 assert_eq!((alias.dev(), alias.ino()), (anchor.dev(), anchor.ino()));
             }
