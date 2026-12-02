@@ -63,6 +63,10 @@ use crate::types::ShardId;
 #[path = "block_cache_cachelib.rs"]
 mod cachelib;
 
+#[cfg(target_os = "linux")]
+#[path = "block_cache_navy.rs"]
+mod navy;
+
 /// The memory tier when the cache is on and nothing sizes it: 1 GiB.
 pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
 /// The PMEM tier: none.
@@ -315,7 +319,15 @@ impl BlockCache {
         }
         match env_value("TS_BLOCK_CACHE_BACKEND").as_deref() {
             None | Some("builtin") => Self::open(&config),
-            Some("matrixcache") => Self::open_matrixcache(&config),
+            Some("matrixcache") => match env_value("TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND").as_deref() {
+                None | Some("rocksdb") => Self::open_matrixcache(&config),
+                Some("navy") => {
+                    let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
+                        .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
+                    Self::open_matrixcache_navy(&config, Path::new(&library))
+                }
+                Some(backend) => Err(format!("unknown TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND {backend:?}; expected rocksdb or navy")),
+            },
             Some("cachelib") => {
                 let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
                     .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the CacheLib bridge")?;
@@ -327,6 +339,33 @@ impl BlockCache {
 
     /// Opens MatrixCache for immutable slab records with a fresh disk tier.
     pub fn open_matrixcache(config: &BlockCacheConfig) -> Result<Option<Arc<Self>>, String> {
+        Self::open_matrixcache_with(config, |options, _| {
+            MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
+        })
+    }
+
+    /// Opens the MatrixCache block cache with Navy as its SSD store.
+    pub fn open_matrixcache_navy(config: &BlockCacheConfig, library: &Path) -> Result<Option<Arc<Self>>, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (config, library);
+            Err("the Navy SSD backend requires Linux".into())
+        }
+        #[cfg(target_os = "linux")]
+        Self::open_matrixcache_with(config, |mut options, dir| {
+            if options.ssd_capacity == 0 {
+                return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
+            }
+            options.ssd_block_durability = false;
+            let store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
+            MultiLayerCache::try_with_ssd_store(options, Arc::new(store)).map_err(|error| error.to_string())
+        })
+    }
+
+    fn open_matrixcache_with(
+        config: &BlockCacheConfig,
+        open: impl FnOnce(CacheOptions, &Path) -> Result<MultiLayerCache, String>,
+    ) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled {
             return Ok(None);
         }
@@ -345,7 +384,7 @@ impl BlockCache {
         };
         // Slab records already carry the store's compression and checksum.
         options.block_options.compression = matrixcache::CacheCompression::None;
-        let cache = MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())?;
+        let cache = open(options, dir.path())?;
         Ok(Some(Self::with_backend(Backend::MatrixCache { cache, _dir: dir })))
     }
 

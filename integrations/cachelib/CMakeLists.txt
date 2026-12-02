@@ -15,7 +15,7 @@ if(NOT TARGET NUMA::NUMA)
     INTERFACE_INCLUDE_DIRECTORIES "${NUMA_INCLUDE_DIR}")
 endif()
 
-add_library(temporalstore_cachelib SHARED bridge.cpp)
+add_library(temporalstore_cachelib SHARED bridge.cpp navy.cpp)
 target_compile_features(temporalstore_cachelib PRIVATE cxx_std_20)
 target_include_directories(temporalstore_cachelib PRIVATE "${CACHELIB_INCLUDE_DIR}/..")
 target_link_libraries(temporalstore_cachelib PRIVATE cachelib)
