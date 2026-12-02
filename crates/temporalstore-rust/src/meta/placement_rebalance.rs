@@ -287,18 +287,25 @@ fn compute_placement_rebalance(
         }
     }
 
-    // Pass 3 -- balance each domain independently.
+    // Pass 3 -- balance each domain against its own eligible capacity.
     if options.balance_load {
-        for domain in build_domains(&index, &state, options).values() {
+        let mut table_moves = BTreeMap::new();
+        for ((_, table), domain) in build_domains(&index, &state, options) {
+            let prior_moves = plans.len();
+            let moves_used = table_moves.entry(table).or_insert(0);
             let max_moves = if balance_only {
-                plans.len().saturating_add(options.max_moves)
+                prior_moves.saturating_add(options.max_moves.saturating_sub(*moves_used))
             } else {
                 options.max_moves
             };
-            if plans.len() >= max_moves {
-                return plans;
+            if prior_moves >= max_moves {
+                if !balance_only {
+                    break;
+                }
+                continue;
             }
-            balance_domain(domain, &index, &mut state, &mut plans, AutoRebalanceOptions { max_moves, ..options });
+            balance_domain(&domain, &index, &mut state, &mut plans, AutoRebalanceOptions { max_moves, ..options });
+            *moves_used += plans.len() - prior_moves;
         }
     }
 
@@ -415,7 +422,12 @@ fn compute_reported_replica_balance(
     options: AutoRebalanceOptions,
 ) -> Vec<ShardReassignment> {
     let mut plans = Vec::new();
-    for domain in domains.into_values() {
+    let mut table_moves = BTreeMap::new();
+    for ((_, table), domain) in domains {
+        let moves_used = table_moves.entry(table).or_insert(0);
+        if *moves_used >= options.max_moves {
+            continue;
+        }
         let mut shards_by_server: BTreeMap<&str, BTreeSet<ShardId>> = domain.eligible.iter()
             .map(|address| (address.as_str(), BTreeSet::new()))
             .collect();
@@ -440,7 +452,7 @@ fn compute_reported_replica_balance(
             .collect::<BTreeMap<_, _>>();
         for (&source, shards) in &shards_by_server {
             for &shard in shards.iter().rev() {
-                if scheduled.len() >= options.max_moves || projected_load[source] <= safe_line {
+                if *moves_used >= options.max_moves || projected_load[source] <= safe_line {
                     break;
                 }
                 if scheduled.contains(&shard) || projected_replicas.contains_key(&shard) {
@@ -455,6 +467,7 @@ fn compute_reported_replica_balance(
                     continue;
                 };
                 scheduled.insert(shard);
+                *moves_used += 1;
                 *projected_load.get_mut(source).expect("source in domain") -= 1;
                 *projected_load.get_mut(target).expect("target in domain") += 1;
                 plans.push(ShardReassignment {
@@ -708,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn raft_balance_candidates_are_budgeted_per_domain() {
+    fn raft_balance_candidates_have_independent_table_budgets() {
         let shard_owners = owners(&[
             (1, "offline"),
             (2, "a"), (3, "a"), (4, "a"),
@@ -728,6 +741,30 @@ mod tests {
         assert_eq!(balance.len(), 2);
         assert_eq!(balance.iter().map(|plan| plan.shard_id).collect::<Vec<_>>(), [4, 7]);
         assert!(balance.iter().all(|plan| plan.reason == ShardReassignmentReason::Rebalance));
+    }
+
+    #[test]
+    fn raft_balance_shares_a_table_budget_across_locations() {
+        let owners = owners(&[(1, "a"), (2, "a"), (3, "c"), (4, "c"), (5, "c"), (6, "c")]);
+        let placements = placement(&[
+            (1, "one", "east"), (2, "one", "east"),
+            (3, "one", "west"), (4, "one", "west"),
+            (5, "two", "west"), (6, "two", "west"),
+        ]);
+        let live = targets(&[("a", "east"), ("b", "east"), ("c", "west"), ("d", "west")]);
+        let reports = owners.iter()
+            .map(|(&id, addr)| (id, BTreeSet::from([addr.clone()])))
+            .collect();
+        let options = AutoRebalanceOptions { max_moves: 1, ..Default::default() };
+        for reports in [&BTreeMap::new(), &reports] {
+            let plans = compute_placement_rebalance(
+                &owners, &placements, &live, options, true, reports, &BTreeMap::new(),
+            );
+            assert_eq!(
+                plans.iter().map(|plan| plan.shard_id).collect::<Vec<_>>(),
+                [2, 6],
+            );
+        }
     }
 
     #[test]
