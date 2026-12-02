@@ -29,7 +29,6 @@ fn build_proxy_relay() {
             .input_type(input)
             .output_type(output)
             .codec_path("tonic::codec::ProstCodec")
-            .server_streaming()
     };
     // Generate a server for the public RPC names with wire-compatible relay
     // types for the data path. The public proto still generates typed clients.
@@ -40,12 +39,22 @@ fn build_proxy_relay() {
             .package("temporalstore.v1")
             .method(
                 method(
+                    "proxy_execute",
+                    "ProxyExecute",
+                    "super::RelayRequest",
+                    "super::RelayEvent",
+                )
+                .build(),
+            )
+            .method(
+                method(
                     "proxy_execute_stream",
                     "ProxyExecuteStream",
                     "super::RelayRequest",
                     "super::RelayEvent",
                 )
                 .client_streaming()
+                .server_streaming()
                 .build(),
             )
             .method(
@@ -56,6 +65,7 @@ fn build_proxy_relay() {
                     "crate::sdk::v1::ProxyRouteAck",
                 )
                 .client_streaming()
+                .server_streaming()
                 .build(),
             )
             .method(
@@ -65,6 +75,7 @@ fn build_proxy_relay() {
                     "crate::sdk::v1::ProxyPreflightWatchRequest",
                     "crate::sdk::v1::ProxyPreflightEvent",
                 )
+                .server_streaming()
                 .build(),
             )
             .build()]);

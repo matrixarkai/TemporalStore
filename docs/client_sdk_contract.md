@@ -72,8 +72,9 @@ adapters:
 - `LifecycleCallbacks`: streaming load/reload/unload callback channel with explicit ack status.
 - `WatchJobStatus`: server-streamed async job status updates for lifecycle and execute jobs.
 
-The Rust-native `ProxyService` contract covers proxy streaming and route callback shape:
+The Rust-native `ProxyService` contract covers command exchange, streaming, and route callbacks:
 
+- `ProxyExecute` exchanges one command, batch, or topology request using the same dispatch as the stream.
 - `ProxyExecuteStream`: bidirectional proxy execute/topology stream.
 - `RouteCallbacks`: streaming route-refresh callback channel with explicit ack status.
 - `WatchProxyPreflight`: server-streamed proxy readiness/degraded-mode updates.
