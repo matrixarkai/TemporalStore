@@ -3236,7 +3236,7 @@ fn start_server_raft_group(
     block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
     require_scoped_rpc: bool,
 ) -> ServerRaftState {
-    let nodes = parse_raft_nodes(advertised_addr, local_node_id);
+    let nodes = parse_raft_nodes(advertised_addr, local_node_id, raft_shard_id);
     // Reads TS_RAFT_AUTH_TOKEN plus TS_RAFT_SECURITY_MODE/cert paths for process auth.
     let security = production_raft_security_from_env(
         "local-raft-token",
@@ -3297,7 +3297,9 @@ fn start_server_raft_group(
     } else {
         runtime
     };
-    if let Some(learners) = temporalstore_rust::env_flag::env_value("TS_RAFT_INITIAL_LEARNERS") {
+    if let Ok(learners) = std::env::var(format!("TS_RAFT_INITIAL_LEARNERS_{raft_shard_id}"))
+        .or_else(|_| std::env::var("TS_RAFT_INITIAL_LEARNERS"))
+    {
         let learners = learners.split(',').filter(|id| !id.trim().is_empty())
             .map(|id| id.trim().parse::<RaftNodeId>())
             .collect::<Result<BTreeSet<_>, _>>()

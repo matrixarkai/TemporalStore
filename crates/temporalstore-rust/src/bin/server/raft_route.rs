@@ -18,19 +18,30 @@ fn data_raft_read_policy_from_env() -> DataRaftReadPolicy {
     }
 }
 
-fn parse_raft_nodes(advertised_addr: &str, local_node_id: RaftNodeId) -> Vec<ProductionRaftNode> {
+fn parse_raft_nodes(
+    advertised_addr: &str,
+    local_node_id: RaftNodeId,
+    shard_id: ShardId,
+) -> Vec<ProductionRaftNode> {
+    let parse_node = |part: &str| {
+        let (id, addr) = part.split_once('=')?;
+        Some(ProductionRaftNode {
+            node_id: id.trim().parse().ok()?,
+            addr: addr.trim().to_string(),
+        })
+    };
+    let scoped_key = format!("TS_RAFT_NODES_{shard_id}");
+    if let Ok(value) = std::env::var(&scoped_key) {
+        return value.split(',').map(|part| {
+            parse_node(part).unwrap_or_else(|| panic!("{scoped_key} requires comma-separated node=address pairs"))
+        }).collect();
+    }
     std::env::var("TS_RAFT_NODES")
         .ok()
         .map(|value| {
             value
                 .split(',')
-                .filter_map(|part| {
-                    let (id, addr) = part.split_once('=')?;
-                    Some(ProductionRaftNode {
-                        node_id: id.trim().parse().ok()?,
-                        addr: addr.trim().to_string(),
-                    })
-                })
+                .filter_map(parse_node)
                 .collect::<Vec<_>>()
         })
         .filter(|nodes| !nodes.is_empty())

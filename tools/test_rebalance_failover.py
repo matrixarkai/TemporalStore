@@ -78,6 +78,7 @@ def main():
         reserved.close()
     peers = ",".join(f"{node}={addr}" for node, addr in addresses.items())
     old_voters, new_voters = [1, 2, 3], [1, 2, 4]
+    extra_old_voters, extra_learner = [1, 2, 4], 3
     processes = {}
 
     def start(node):
@@ -92,6 +93,9 @@ def main():
                       TS_META_ADMIN_TOKEN=admin_token)
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
         config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
+        if args.extra_raft_shard:
+            config[f"TS_RAFT_NODES_{extra_shard}"] = peers
+            config[f"TS_RAFT_INITIAL_LEARNERS_{extra_shard}"] = str(extra_learner)
         if metaserver and node == 4:
             config["TS_SERVER_JOIN_EMPTY"] = "true"
         with (data / "datanode.log").open("ab") as log:
@@ -177,7 +181,7 @@ def main():
         if len(leaders) == 1:
             return leaders.pop()
 
-    def extra_execute(command, voters=old_voters):
+    def extra_execute(command, voters=extra_old_voters):
         observed = observe_extra(voters)
         if observed is not None:
             leader, _ = observed
@@ -186,7 +190,7 @@ def main():
                 return result
 
     def replace_extra_voter():
-        leader, _ = wait_for("second group leader", lambda: observe_extra(old_voters))
+        leader, _ = wait_for("second group leader", lambda: observe_extra(extra_old_voters))
         try:
             request(addresses[leader], f"/raft/shards/{extra_shard}/control/accept_leadership",
                     dict(node_id=leader), authenticate=False)
@@ -195,14 +199,14 @@ def main():
         else:
             raise AssertionError("leadership handoff accepted without peer authentication")
         retired = leader if args.retire_secondary_leader else next(
-            node for node in reversed(old_voters) if node != leader)
-        extra_voters = sorted((set(old_voters) - {retired}) | {4})
-        extra_joint = dict(old_voters=old_voters, new_voters=extra_voters)
+            node for node in reversed(extra_old_voters) if node != leader)
+        extra_voters = sorted((set(extra_old_voters) - {retired}) | {extra_learner})
+        extra_joint = dict(old_voters=extra_old_voters, new_voters=extra_voters)
 
         def submit(finalize):
             if observe_extra(extra_voters):
                 return finalize
-            observed = observe_extra(old_voters, extra_joint if finalize else None)
+            observed = observe_extra(extra_old_voters, extra_joint if finalize else None)
             if observed is not None:
                 leader, term = observed
                 result = request(addresses[leader], "/raft/rebalance/change_voters",
@@ -217,7 +221,8 @@ def main():
         moved = wait_for("second group still serves its value", lambda: extra_execute(
             dict(kind="string_get", key=key), extra_voters))
         assert moved["response"]["value"] == [123]
-        print(f"Shard {extra_shard} independently replaced peer {retired} with peer 4.")
+        print(f"Shard {extra_shard} independently replaced peer {retired} with peer {extra_learner}.")
+        return extra_voters
 
     try:
         for node in addresses:
@@ -229,7 +234,12 @@ def main():
                 dict(kind="string_get", key=key)))["response"]["value"] == [123]
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
         if args.secondary_move_only:
-            replace_extra_voter()
+            extra_voters = replace_extra_voter()
+            processes[extra_learner].terminate()
+            processes[extra_learner].wait(timeout=10)
+            start(extra_learner)
+            wait_for("promoted voter keeps the secondary membership after restart",
+                     lambda: observe_extra(extra_voters))
             assert observe(old_voters), "second group replacement affected the first group"
             return
         leader_address = addresses[original_leader]
@@ -326,7 +336,7 @@ def main():
                 retained = wait_for("second Raft group retained its voters and its value",
                                     lambda: extra_execute(dict(kind="string_get", key=key)))
                 assert retained["response"]["value"] == [123]
-                print(f"Shard {extra_shard} kept voters {old_voters} and its independent value.")
+                print(f"Shard {extra_shard} kept voters {extra_old_voters} and its independent value.")
                 replace_extra_voter()
                 assert observe(new_voters), "second group replacement affected the first group"
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
