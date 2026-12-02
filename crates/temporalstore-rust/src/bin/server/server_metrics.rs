@@ -51,6 +51,15 @@ fn append_storage_backend_metric(
         kind = kind,
         reason = escape_label_value(reason)
     ));
+    // The roots this node serves from the shared store: none on a node that keeps its own disk.
+    out.push_str("# HELP temporalstore_served_storage_root A root this node serves from the shared store (1 = served).\n");
+    out.push_str("# TYPE temporalstore_served_storage_root gauge\n");
+    for (role, path) in temporalstore_rust::served_roots::active_roots() {
+        out.push_str(&format!(
+            "temporalstore_served_storage_root{{role=\"{role}\",path=\"{}\"}} 1\n",
+            escape_label_value(&path)
+        ));
+    }
 }
 
 fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {

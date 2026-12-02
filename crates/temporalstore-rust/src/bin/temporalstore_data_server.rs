@@ -203,6 +203,59 @@ fn main() {
         disk_cache_tier,
         "deployment profile - cache tier follows the storage backend"
     );
+    // SERVED ROOTS, opt in (`TS_SERVED_ROOTS=1`, on a shared backend). The node then keeps no
+    // durable copy of its own: its write-ahead log, index log and slabs are objects in the shared
+    // store, so a restart on an empty disk reads them back. The three are served together, BEFORE
+    // the engine opens them, and the old mirror (a second copy written after the local commit, and
+    // a restore that replayed it) is off, because a node that restored a checkpoint and then
+    // loaded the served log would apply the log's tail twice. Without the setting nothing changes.
+    let networked_target = matrixobject_networked_target();
+    let serve_roots = temporalstore_rust::served_roots::serving_enabled(
+        matches!(storage_backend, StorageBackend::MatrixObject { .. } | StorageBackend::SharedPath { .. }),
+        std::env::var("TS_SERVED_ROOTS").ok().as_deref(),
+    );
+    if serve_roots {
+        let roots = temporalstore_rust::served_roots::SharedRoots::under(
+            std::path::Path::new(&index_dir),
+            std::path::Path::new(&block_store_dir),
+        );
+        let store: Arc<dyn temporalstore_snapshot::object_store::ObjectStore> = match &storage_backend {
+            StorageBackend::MatrixObject { .. } => match &networked_target {
+                Some((mode, target)) => match connect_networked_store(*mode, target) {
+                    Ok(store) => Arc::new(store),
+                    Err(err) => {
+                        eprintln!("refusing to start: cannot reach the shared store: {err}");
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    eprintln!(
+                        "refusing to start: the matrixobject storage backend ({}) needs a MatrixObject cluster; \
+                         set TS_SHARED_STORE_URI (gateway) or TS_MATRIXOBJECT_META (direct). There is no \
+                         node-local MatrixObject store.",
+                        storage_decision.reason
+                    );
+                    std::process::exit(2);
+                }
+            },
+            StorageBackend::SharedPath { root, .. } => Arc::new(FileObjectStore::new(root.clone())),
+            StorageBackend::RaftReplication => unreachable!("serving is off on local storage"),
+        };
+        let cluster_id = match &storage_backend {
+            StorageBackend::MatrixObject { cluster_id, .. } | StorageBackend::SharedPath { cluster_id, .. } => cluster_id.clone(),
+            StorageBackend::RaftReplication => String::new(),
+        };
+        let namespace = temporalstore_rust::served_roots::namespace(
+            &cluster_id,
+            node_id,
+            std::env::var("TS_SERVED_NAMESPACE").ok().as_deref(),
+        );
+        if let Err(err) = temporalstore_rust::served_roots::serve_shared_roots(&roots, store, &namespace) {
+            eprintln!("refusing to start: cannot serve the node's roots from the shared store: {err}");
+            std::process::exit(2);
+        }
+        info!(%namespace, "the node's write-ahead log, index log and slabs are served from the shared store");
+    }
     // ONE RESIDENT STORE PER LOADED SHARD: a command locks only its own shard's store. Each store is
     // memory only, with `TS_CACHE_MEMORY_BYTES` as its own ceiling (nothing is divided among the
     // shards); blocks read from slabs are cached by the block cache attached below, not here.
@@ -257,10 +310,11 @@ fn main() {
     // then loads (observing it), then replays the shared WAL tail on top. Every other
     // startup — no shared URI, or a node with intact local state, or join-empty
     // placement — loads here exactly as before, so default behavior is unchanged.
-    let networked_uri = matrixobject_networked_target();
+    // A node that serves its roots has no second copy to restore or mirror.
+    let networked_uri = if serve_roots { None } else { networked_target };
     // The MatrixObject backend IS the cluster: with no gateway and no metadata group named there
     // is nothing for it to talk to, and there is no node-local store to run on instead.
-    if matches!(storage_backend, StorageBackend::MatrixObject { .. }) && networked_uri.is_none() {
+    if matches!(storage_backend, StorageBackend::MatrixObject { .. }) && networked_uri.is_none() && !serve_roots {
         eprintln!(
             "refusing to start: the matrixobject storage backend ({}) needs a MatrixObject cluster; \
              set TS_SHARED_STORE_URI (gateway) or TS_MATRIXOBJECT_META (direct). There is no node-local \
@@ -273,7 +327,7 @@ fn main() {
         error!(%err, "cannot inspect saved lazy checkpoints");
         std::process::exit(1);
     });
-    if has_lazy_checkpoints && networked_uri.is_none() {
+    if has_lazy_checkpoints && networked_uri.is_none() && !serve_roots {
         let StorageBackend::SharedPath { root, cluster_id } = &storage_backend else {
             error!("refusing startup: saved lazy checkpoints require their configured shared backend");
             std::process::exit(1);

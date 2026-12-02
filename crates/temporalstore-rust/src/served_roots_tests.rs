@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! A node on the shared backend loses nothing when its disk is wiped.
+//!
+//! An engine runs with its three roots served from a store. Some keys are written and dumped, so
+//! the values are in slabs and the addresses in the index log; more keys are written after the
+//! dump, so they are only in the write-ahead log. Then the engine is dropped, the roots are
+//! stopped and every directory the node had is deleted. A new engine on fresh directories serves
+//! the same namespace and must read back every key.
+//!
+//! Run against both stores: MatrixObject (through the in-process test plane) and a file-backed
+//! object store. The plants each leave one root on the local disk, and the keys that lived only
+//! there are lost on the wiped disk.
+//!
+//! The reads below are for strings, the one model every build can read back with one command. The
+//! other models are exercised by the data-node reopen harness over the same served roots.
+
+use std::sync::Arc;
+
+use temporalstore_snapshot::object_store::{FileObjectStore, ObjectStore};
+
+use super::plants::{Armed, PLANT_SLAB_ROOT_LOCAL, PLANT_WAL_ROOT_LOCAL};
+use super::*;
+use crate::engine::TemporalEngine;
+use crate::served_storage::tests::matrixobject;
+use crate::types::{Command, CommandResponse, ExecuteRequest};
+
+struct Dirs {
+    _keep: tempfile::TempDir,
+    cache: std::path::PathBuf,
+    blocks: std::path::PathBuf,
+    indexes: std::path::PathBuf,
+}
+
+fn dirs() -> Dirs {
+    let keep = tempfile::tempdir().unwrap();
+    let base = keep.path().to_path_buf();
+    Dirs { cache: base.join("cache"), blocks: base.join("blocks"), indexes: base.join("indexes"), _keep: keep }
+}
+
+fn open(dirs: &Dirs) -> TemporalEngine {
+    let engine = TemporalEngine::with_local_dirs(16 * 1024 * 1024, dirs.cache.clone(), dirs.blocks.clone(), dirs.indexes.clone());
+    engine.load_shard(1);
+    engine
+}
+
+const KEYS: u64 = 48;
+
+fn value(generation: u8) -> Vec<u8> {
+    vec![generation; 96]
+}
+
+fn set(engine: &TemporalEngine, prefix: &str, generation: u8) {
+    for i in 0..KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("{prefix}-{i}"), value: value(generation) },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+}
+
+fn losses(engine: &TemporalEngine) -> Vec<String> {
+    let mut lost = Vec::new();
+    for (prefix, generation) in [("dumped", 1u8), ("logged", 2u8)] {
+        for i in 0..KEYS {
+            let key = format!("{prefix}-{i}");
+            let response = engine.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: key.clone() } });
+            if !(response.status.ok && response.response == (CommandResponse::Bytes { value: Some(value(generation)) })) {
+                lost.push(key);
+            }
+        }
+    }
+    lost
+}
+
+/// One node's life: write, dump, write more, drop, wipe the disk, come back on a fresh one.
+fn after_a_wiped_disk(store: Arc<dyn ObjectStore>) -> Vec<String> {
+    let namespace = namespace("cluster-a", 7, None);
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    set(&engine, "dumped", 1);
+    engine.block_store().roll_slab().unwrap();
+    assert!(engine.dump_index_catalog(1), "the dump did not publish");
+    set(&engine, "logged", 2);
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first); // every directory the node had is gone
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&second);
+    let lost = losses(&engine);
+    drop(engine);
+    stop_shared_roots(&roots);
+    lost
+}
+
+fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));
+    (dir, store)
+}
+
+#[test]
+fn a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped() {
+    let lost = after_a_wiped_disk(matrixobject());
+    assert!(lost.is_empty(), "{} keys lost on a wiped disk: {:?}", lost.len(), &lost[..lost.len().min(6)]);
+}
+
+#[test]
+fn a_node_on_a_file_backed_store_loses_no_key_when_its_disk_is_wiped() {
+    let (_dir, store) = file_store();
+    let lost = after_a_wiped_disk(store);
+    assert!(lost.is_empty(), "{} keys lost on a wiped disk: {:?}", lost.len(), &lost[..lost.len().min(6)]);
+}
+
+#[test]
+fn a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants() {
+    {
+        let _plant = Armed::new(&PLANT_SLAB_ROOT_LOCAL);
+        let lost = after_a_wiped_disk(matrixobject());
+        assert!(lost.iter().any(|key| key.starts_with("dumped-")), "with the slab root on the local disk, dumped values are lost: {lost:?}");
+    }
+    let _plant = Armed::new(&PLANT_WAL_ROOT_LOCAL);
+    let lost = after_a_wiped_disk(matrixobject());
+    assert!(lost.iter().any(|key| key.starts_with("logged-")), "with the log root on the local disk, logged-only keys are lost: {lost:?}");
+}
+
+#[test]
+fn the_namespace_names_the_cluster_and_the_node_unless_the_operator_names_it() {
+    assert_eq!(namespace("c1", 3, None), "c1/node-3/");
+    assert_eq!(namespace("c1", 3, Some("  /edge/a/ ")), "edge/a/");
+    assert_eq!(namespace("c1", 3, Some("   ")), "c1/node-3/", "a blank setting is no setting");
+}
+
+#[test]
+fn serving_is_off_unless_the_operator_asks_for_it_on_a_shared_backend() {
+    assert!(!serving_enabled(true, None), "off by default");
+    assert!(!serving_enabled(true, Some("0")));
+    assert!(!serving_enabled(true, Some("")));
+    assert!(serving_enabled(true, Some("1")));
+    assert!(serving_enabled(true, Some(" True ")));
+    assert!(!serving_enabled(false, Some("1")), "a node on local storage never serves");
+}
+
+#[test]
+fn the_roots_sit_where_the_engine_keeps_them() {
+    let roots = SharedRoots::under(std::path::Path::new("/n/indexes"), std::path::Path::new("/n/blocks"));
+    assert_eq!(roots.wal, std::path::Path::new("/n/indexes/wals"));
+    assert_eq!(roots.index_log, std::path::Path::new("/n/indexes/indexlogs"));
+    assert_eq!(roots.slab, std::path::Path::new("/n/blocks"));
+    assert_eq!(roots.named().map(|(name, _)| name), ["wal", "index_log", "slab"]);
+}
