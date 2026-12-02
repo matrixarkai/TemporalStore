@@ -159,3 +159,25 @@ reduction, dropping from about 59–60 to 36 metadata write bytes per payload
 byte. Median write p99 fell at both client counts in this trial. A separate
 fresh-process crash recovery at these sizes passed exact replay, attachment
 deletion and inventory checks with zero local files on the replacement node.
+
+
+### MatrixObject publication allocation comparison
+
+MatrixObject #838 (0611b181) was bracketed by two runs of its exact parent
+(4ccf2dd6), with the same TemporalStore 95dd42b9e binary and 400 individual
+writes per sample. The allocation probe was enabled for every arm, so these
+timings are separate from the uninstrumented shared-only versus data-Raft
+comparison. Ranges below show the two independent parent runs.
+
+| Clients | Revision | All allocator calls / write | Metadata allocator calls / write | Metadata heap bytes requested / write | Writes/s | Write p99 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Parent | 7,336–7,340 | 4,747 | 1,250,475–1,250,612 | 74.4–76.3 | 24.416–25.015 ms |
+| 1 | Candidate | 6,259 | 3,676 | 1,162,050 | 81.6 | 22.294 ms |
+| 8 | Parent | 8,363–8,371 | 5,475–5,480 | 1,438,996–1,439,777 | 73.2–78.2 | 161.291–184.736 ms |
+| 8 | Candidate | 7,114 | 4,225 | 1,335,742 | 82.4 | 171.719 ms |
+
+The change reduced metadata allocation calls by 23%, total allocation calls
+by about 15%, and metadata requested heap bytes by about 7%. At eight
+clients, candidate p99 was within the parent-run range. Fresh-process crash
+recovery passed, including exact replay, attachment deletion and inventory,
+and zero files under the served roots on the replacement node.
