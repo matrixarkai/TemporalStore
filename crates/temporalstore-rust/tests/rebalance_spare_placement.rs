@@ -8,7 +8,7 @@ use temporalstore_rust::meta::{
     AutoRebalanceOptions, DataRaftShardRole, MetaMutation, ServerShardServingState,
     ShardReassignmentReason,
 };
-use temporalstore_rust::raft::{MetaRaftCluster, RaftCluster, VoteRequest};
+use temporalstore_rust::raft::{AppendEntriesResponse, MetaRaftCluster, RaftCluster, VoteRequest};
 
 #[test]
 fn incoming_voter_can_vote_during_joint_consensus() {
@@ -149,4 +149,31 @@ fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
         assert_eq!(plan.to_server, addresses[3]);
         assert_eq!(target_node, 4);
     }
+}
+
+#[test]
+fn election_clears_old_replication_acknowledgments() {
+    let cluster = RaftCluster::new_single_shard(7, [1, 2, 3]);
+    cluster.set_local_node_id(1);
+    let previous_term = cluster.hard_state(1).unwrap().current_term;
+    let reply = |term| AppendEntriesResponse {
+        term,
+        success: true,
+        match_index: 1,
+        reject_reason: None,
+    };
+    let matched = || {
+        cluster.matrixraft_local_status_report().peers.iter()
+            .find(|peer| peer.status.node_id == 2).unwrap().pipeline_state.match_index
+    };
+    cluster.record_append_entries_response(2, &reply(previous_term)).unwrap();
+    assert_eq!(matched(), 1);
+
+    let campaign = cluster.prepare_campaign(1).unwrap();
+    assert!(cluster.conclude_campaign(1, campaign.term, 2).unwrap());
+    assert_eq!(matched(), 0);
+    cluster.record_append_entries_response(2, &reply(previous_term)).unwrap();
+    assert_eq!(matched(), 0);
+    cluster.record_append_entries_response(2, &reply(campaign.term)).unwrap();
+    assert_eq!(matched(), 1);
 }

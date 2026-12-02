@@ -318,6 +318,11 @@ impl RaftCluster {
         // well ahead of ours, and without this it rejects every append forever while we stay
         // leader at the old term, so it can never rejoin.
         let local_leader_id = inner.leader_id;
+        if inner.nodes.get(&local_leader_id).is_some_and(|leader| {
+            response.term < leader.current_term
+        }) {
+            return Ok(());
+        }
         let confirmed_commit = sent_commit.and_then(|(term, commit)| {
             (response.success
                 && response.term == term
