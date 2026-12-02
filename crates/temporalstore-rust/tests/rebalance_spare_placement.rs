@@ -168,6 +168,20 @@ fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
     assert_eq!(servers.get(&5).map(String::as_str), Some(addresses[4]));
     assert_eq!(moves.len(), 5);
     assert!(moves.iter().any(|(_, target)| *target == 5));
+
+    let updated = metadata.update_table(
+        from_value(json!({
+            "namespace": "round",
+            "table_name": "balanced",
+            "serving_options": { "preferred_location": "zone4" },
+        }))
+        .unwrap(),
+    );
+    assert!(updated.status.ok, "{:?}", updated.status);
+    assert!(metadata
+        .plan_raft_rebalance_placements(AutoRebalanceOptions::default())
+        .0
+        .is_empty());
 }
 
 #[test]

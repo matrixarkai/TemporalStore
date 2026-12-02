@@ -209,7 +209,7 @@ fn compute_placement_rebalance(
         return plans;
     }
 
-    let index = build_index(shard_owners, shard_placement, live_servers, options);
+    let index = build_index(shard_owners, shard_placement, live_servers, options, balance_only);
     let all_servers = index
         .eligible_sets
         .get(ANY_LOCATION)
@@ -310,6 +310,7 @@ fn build_index(
     shard_placement: &BTreeMap<ShardId, ShardPlacement>,
     live_servers: &[PlacementTarget],
     options: AutoRebalanceOptions,
+    balance_only: bool,
 ) -> PlacementIndex {
     let mut eligible_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let all = eligible_sets.entry(ANY_LOCATION.to_string()).or_default();
@@ -346,15 +347,15 @@ fn build_index(
         if let Some(placement) = placement {
             shard_table.insert(*shard_id, placement.table_key.clone());
         }
-        // A preference is honoured only while its location still has capacity;
-        // otherwise the shard falls back to anywhere rather than being stranded.
+        // A distributed balance round waits for capacity in the requested
+        // location. Owner recovery can still fall back to the full server set.
         let key = match placement {
             Some(placement)
                 if options.location_scoped
                     && !placement.preferred_location.is_empty()
-                    && eligible_sets
+                    && (balance_only || eligible_sets
                         .get(&placement.preferred_location)
-                        .is_some_and(|servers| !servers.is_empty()) =>
+                        .is_some_and(|servers| !servers.is_empty())) =>
             {
                 placement.preferred_location.clone()
             }
