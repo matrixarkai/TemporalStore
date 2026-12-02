@@ -266,6 +266,19 @@ def main():
                 return observed is not None and verify_legacy_vote_route(*observed)
 
             wait_for("unscoped peer vote reaches the secondary group", legacy_vote)
+            leader, term = wait_for("secondary leader before stale handoff",
+                                    lambda: observe_extra(extra_old_voters))
+            follower = next(node for node in extra_old_voters if node != leader)
+            def follower_term():
+                status = request(addresses[follower], f"/raft/shards/{extra_shard}/status")
+                return next(node["current_term"] for node in status["nodes"] if node["node_id"] == follower)
+
+            before = follower_term()
+            stale = request(addresses[follower], f"/raft/shards/{extra_shard}/control/accept_leadership",
+                            dict(node_id=follower, leader_id=leader, term=term - 1))
+            assert not stale["ok"], f"stale handoff was accepted: {stale}"
+            assert follower_term() == before, "stale handoff raised the follower term"
+            assert observe_extra(extra_old_voters) == (leader, term), "stale handoff changed leadership"
         if args.mixed_secondary_handoff:
             def primary_signature():
                 peers = [request(addresses[node], f"/raft/shards/{shard_id}/rebalance/membership")
@@ -288,7 +301,7 @@ def main():
                 if observed[0] == 1:
                     return True
                 request(addresses[1], f"/raft/shards/{extra_shard}/control/accept_leadership",
-                        dict(node_id=1))
+                        dict(node_id=1, leader_id=observed[0], term=observed[1]))
 
             wait_for("single-group datanode leads the secondary shard", lead_from_single_group)
             primary_before = wait_for("stable primary group before handoff", primary_signature)

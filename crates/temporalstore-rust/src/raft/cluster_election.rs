@@ -117,7 +117,25 @@ impl RaftCluster {
     }
 
     pub fn prepare_campaign(&self, candidate_id: RaftNodeId) -> Result<VoteRequest, RaftError> {
+        self.prepare_campaign_at_term(candidate_id, None)
+    }
+
+    pub(super) fn prepare_campaign_at_term(
+        &self,
+        candidate_id: RaftNodeId,
+        handoff: Option<(RaftNodeId, u64)>,
+    ) -> Result<VoteRequest, RaftError> {
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
+        if let Some((leader_id, term)) = handoff {
+            // A follower can learn a higher term before it learns the new leader.
+            // Validate its own term under the lock that records the campaign.
+            if inner.leader_id != leader_id
+                || !inner.nodes.get(&leader_id).is_some_and(|leader| leader.current_term == term)
+                || !inner.nodes.get(&candidate_id).is_some_and(|candidate| candidate.current_term == term)
+            {
+                return Err(RaftError::InvalidConfig("stale leadership handoff".to_owned()));
+            }
+        }
         if inner.config.prohibits_election {
             return Err(RaftError::ElectionProhibited);
         }

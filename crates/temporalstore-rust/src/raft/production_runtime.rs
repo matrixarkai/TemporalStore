@@ -435,13 +435,16 @@ impl ProductionRaftRuntime {
     }
 
     pub fn transfer_leader(&self, target_id: RaftNodeId) -> Result<(), RaftError> {
-        if self.cluster.leader_id() == target_id {
+        let (membership, term, _) = self.cluster
+            .rebalance_membership_observation(self.options.shard_id)
+            .ok_or(RaftError::LeaderUnavailable)?;
+        if membership.leader_id == target_id {
             return Ok(());
         }
-        if self.cluster.leader_id() != self.options.local_node_id {
-            return Err(RaftError::NotLeader {
-                node_id: self.options.local_node_id,
-            });
+        if membership.leader_id != self.options.local_node_id
+            || !self.cluster.is_local_leader(self.options.local_node_id)
+        {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
         }
         let transport = self.transport();
         let append = self.cluster.build_append_entries_request(target_id)?;
@@ -491,8 +494,13 @@ impl ProductionRaftRuntime {
         if let Some(token) = self.peer_auth_token() {
             let headers = format!("Authorization: Bearer {token}\r\n");
             let path = super::scoped_raft_rpc_path(Some(self.options.shard_id), legacy);
+            let handoff = ShardLeadershipHandoffRequest {
+                node_id: target_id,
+                leader_id: membership.leader_id,
+                term,
+            };
             match crate::http::post_json_with_options_and_headers::<_, Status>(
-                addr, &path, &request, &headers, options,
+                addr, &path, &handoff, &headers, options,
             ) {
                 Ok(status) if status.ok => return Ok(()),
                 Ok(status) => return Err(RaftError::Transport(status.message)),
@@ -514,8 +522,13 @@ impl ProductionRaftRuntime {
         if status.ok { Ok(()) } else { Err(RaftError::Transport(status.message)) }
     }
 
-    pub fn campaign_for_leadership_handoff(&self) -> Result<(), RaftError> {
+    pub fn campaign_for_leadership_handoff(
+        &self, request: ShardLeadershipHandoffRequest,
+    ) -> Result<(), RaftError> {
         let local = self.options.local_node_id;
+        if request.node_id != local {
+            return Err(RaftError::InvalidConfig("leadership handoff targets a different node".to_owned()));
+        }
         let peers = self.options.peer_map();
         let transport = self.transport();
         let collect_votes = |template: VoteRequest| {
@@ -536,7 +549,7 @@ impl ProductionRaftRuntime {
         if !self.cluster.voter_quorum_reached(&pre_votes) {
             return Err(RaftError::LeaderUnavailable);
         }
-        let campaign = self.cluster.prepare_campaign(local)?;
+        let campaign = self.cluster.prepare_campaign_at_term(local, Some((request.leader_id, request.term)))?;
         let term = campaign.term;
         let (grants, highest_term) = collect_votes(campaign);
         if highest_term > term {

@@ -235,6 +235,17 @@ fn handle_server_raft_route(
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             }
         }
+        ("POST", "/raft/control/accept_leadership") if request.path != path => {
+            match parse_json::<temporalstore_rust::raft::ShardLeadershipHandoffRequest>(&request.body) {
+                Ok(req) => {
+                    let status = state.runtime.campaign_for_leadership_handoff(req)
+                        .map(|_| Status::ok())
+                        .unwrap_or_else(|err| Status::error("raft_error", err.to_string()));
+                    json_response(200, &status)
+                }
+                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            }
+        }
         ("POST", "/raft/control/accept_leadership") => {
             match parse_json::<RaftControlLeadershipRequest>(&request.body) {
                 Ok(req) => {
@@ -246,10 +257,6 @@ fn handle_server_raft_route(
                                 state.local_node_id, req.node_id
                             ),
                         )
-                    } else if request.path != path {
-                        state.runtime.campaign_for_leadership_handoff()
-                            .map(|_| Status::ok())
-                            .unwrap_or_else(|err| Status::error("raft_error", err.to_string()))
                     } else {
                         state
                             .runtime

@@ -2338,6 +2338,13 @@ pub struct RaftControlLeadershipRequest {
     pub node_id: RaftNodeId,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShardLeadershipHandoffRequest {
+    pub node_id: RaftNodeId,
+    pub leader_id: RaftNodeId,
+    pub term: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DistributedRaftCommandResponse {
     pub status: Status,
