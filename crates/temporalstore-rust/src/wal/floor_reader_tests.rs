@@ -174,3 +174,46 @@ fn a_reader_that_ignores_the_floor_sees_the_hidden_records_again() {
     assert_eq!(records(&reopened), all);
     assert!(reopened.read_at_log_id(SHARD, all[0].0, 4096).unwrap().is_some());
 }
+
+#[test]
+fn a_floor_inside_the_active_piece_hides_its_prefix_and_appends_continue() {
+    // One piece (no rolling), so the floor falls inside the piece being written.
+    let _policy = SegmentPolicy::set(0);
+    let (dir, all) = closed_log(40);
+    assert_eq!(wal_segment_paths(dir.path(), SHARD).len(), 1);
+    let first_live = all[15];
+    raise_floor_unchecked(dir.path(), SHARD, floor_at(first_live)).unwrap();
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    let before = reopened.info(SHARD).unwrap();
+    // The record count and start are the floor's, and the length is the logical one: the hidden
+    // prefix of the active piece is not counted.
+    assert_eq!(before.records, all.len() - 15);
+    assert_eq!(before.start_sequence, first_live.1);
+    let physical = wal_all_segment_bytes(dir.path(), SHARD);
+    assert!(before.length_bytes < physical, "the hidden prefix is subtracted");
+    // Appends continue after the hidden prefix, and a reopen sees the same live records.
+    put(&reopened, 100);
+    put(&reopened, 101);
+    let after = records(&reopened);
+    assert_eq!(after.len(), all.len() - 15 + 2);
+    assert_eq!(after.first().copied(), Some(first_live));
+    drop(reopened);
+    let again = LocalWriteAheadLogStore::new(dir.path());
+    assert_eq!(records(&again), after);
+    assert_eq!(again.info(SHARD).unwrap().start_sequence, first_live.1);
+}
+
+#[test]
+fn the_batch_readers_agree_with_the_single_reader_about_a_hidden_record() {
+    let _policy = SegmentPolicy::set(0);
+    let (dir, all) = closed_log(30);
+    raise_floor_unchecked(dir.path(), SHARD, floor_at(all[10])).unwrap();
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    let ids = all.iter().map(|(log_id, _)| *log_id).collect::<Vec<_>>();
+    let batch = reopened.read_frames_at_log_ids(SHARD, &ids).unwrap();
+    for (index, (log_id, _)) in all.iter().enumerate() {
+        let single = reopened.read_frame_at_log_id(SHARD, *log_id).unwrap();
+        assert_eq!(batch[index], single, "log id {log_id}");
+        assert_eq!(single.is_none(), index < 10);
+    }
+}
