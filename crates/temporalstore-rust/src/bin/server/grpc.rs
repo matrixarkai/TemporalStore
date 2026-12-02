@@ -27,14 +27,19 @@ struct DataNodeExecutor {
 
 fn sdk_read_target(
     state: &ServerRaftState,
-) -> Result<temporalstore_rust::RaftCluster, temporalstore_rust::RaftError> {
+) -> Result<(temporalstore_rust::RaftCluster, Option<u64>), temporalstore_rust::RaftError> {
     let cluster = state.runtime.cluster();
     let node_id = state.local_node_id;
     let primary_only = matches!(
         state.read_policy.mode,
         DataRaftReadMode::Leader | DataRaftReadMode::Linearizable
     );
-    if primary_only && !cluster.is_local_leader(node_id) {
+    // Leader-mode admission already checks the identity before waiting; the
+    // final engine lookup checks the role and term. Keep the earlier role
+    // check for ReadIndex so a stepped-down replica skips quorum accounting.
+    if matches!(state.read_policy.mode, DataRaftReadMode::Linearizable)
+        && !cluster.is_local_leader(node_id)
+    {
         return Err(temporalstore_rust::RaftError::NotLeader { node_id });
     }
     let read = cluster.check_data_raft_read_policy(node_id, state.read_policy)?;
@@ -43,10 +48,7 @@ fn sdk_read_target(
         read.read_index,
         state.read_policy.read_index_timeout_ms,
     )?;
-    if primary_only && !cluster.is_local_leader(node_id) {
-        return Err(temporalstore_rust::RaftError::NotLeader { node_id });
-    }
-    Ok(cluster)
+    Ok((cluster, primary_only.then_some(read.term)))
 }
 
 fn sdk_read_error(error: temporalstore_rust::RaftError) -> Status {
@@ -64,7 +66,9 @@ pub(super) fn execute_raft_sdk_command(
 ) -> ExecuteResponse {
     if is_raft_read_command(&request.command) {
         return match sdk_read_target(raft)
-            .and_then(|cluster| cluster.read_from_replica_with_status(raft.local_node_id, request.command))
+            .and_then(|(cluster, term)| {
+                cluster.read_from_replica_with_term(raft.local_node_id, request.command, term)
+            })
         {
             Ok(response) => response,
             Err(error) => ExecuteResponse {
@@ -151,8 +155,8 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
         };
         if request.commands.len() > 1 && request.commands.iter().all(is_raft_read_command) {
             let count = request.commands.len();
-            let result = sdk_read_target(raft).and_then(|cluster| {
-                cluster.read_batch_from_replica_with_status(raft.local_node_id, request.commands)
+            let result = sdk_read_target(raft).and_then(|(cluster, term)| {
+                cluster.read_batch_from_replica_with_term(raft.local_node_id, request.commands, term)
             });
             return match result {
                 Ok(responses) => BatchExecuteResponse {
