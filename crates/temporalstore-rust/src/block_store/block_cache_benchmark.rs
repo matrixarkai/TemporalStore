@@ -6,6 +6,23 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::block_store::BlockStore;
 
+fn drain_navy_fills(cache: &BlockCache) {
+    if let Backend::MatrixCache { cache, batch_fills: true, .. } = &cache.backend {
+        cache.flush_async_writeback().unwrap();
+    }
+}
+
+fn navy_fill_counts(cache: &BlockCache) -> (u64, u64, u64) {
+    let fills = cache.fills.load(std::sync::atomic::Ordering::Relaxed);
+    match &cache.backend {
+        Backend::MatrixCache { cache, .. } => {
+            let stats = cache.stats();
+            (fills, stats.async_writeback_enqueued, stats.async_writeback_drained)
+        }
+        _ => (fills, 0, 0),
+    }
+}
+
 const BLOCKS: usize = 16_384;
 const BLOCK_BYTES: usize = 4096;
 const READS: usize = 100_000;
@@ -22,6 +39,7 @@ fn measure(
     backend: impl FnOnce(&BlockCacheConfig) -> Result<Option<Arc<BlockCache>>, String>,
     memory: usize,
     disk: usize,
+    measure_cold_fills: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path().join("slabs"));
@@ -67,17 +85,41 @@ fn measure(
             address.length(),
         );
         cache.put(key.clone(), vec![0; address.length() as usize]);
+        drain_navy_fills(cache);
         assert!(cache.contains(&key));
         read(0);
         assert_eq!(cache.stats().corrupt_hits, 1);
+        drain_navy_fills(cache);
         read(0);
         assert_eq!(cache.stats().hits, 2);
     }
 
+    let cold_before = if measure_cold_fills {
+        cache.as_deref().map(navy_fill_counts)
+    } else {
+        None
+    };
+    let cold_start = Instant::now();
     for index in 0..BLOCKS {
         read(index);
     }
-    if disk > 0 {
+    if measure_cold_fills {
+        let offered = cold_start.elapsed();
+        if let (Some(cache), Some((old_fills, old_queued, old_drained))) = (&cache, cold_before) {
+            drain_navy_fills(cache);
+            let completed = cold_start.elapsed();
+            let (fills, queued, drained) = navy_fill_counts(cache);
+            let queued = queued - old_queued;
+            let synchronous = fills - old_fills - queued;
+            println!(
+                "{name}: {BLOCKS} initial slab reads in {:.2} ms, fills completed in {:.2} ms; \
+                 {synchronous} synchronous fills, {queued} queued fills, {} drained jobs",
+                offered.as_secs_f64() * 1_000.0,
+                completed.as_secs_f64() * 1_000.0,
+                drained - old_drained,
+            );
+        }
+    } else if disk > 0 {
         // The built-in cache flushes queued writes once per second.
         std::thread::sleep(Duration::from_secs(2));
     }
@@ -129,14 +171,15 @@ fn measure(
 #[ignore = "release measurement with optional TS_BLOCK_CACHE_CACHELIB_LIBRARY"]
 fn block_cache_backend_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").map(PathBuf::from);
-    measure("off", BlockCache::open, 0, 0);
+    measure("off", BlockCache::open, 0, 0, false);
     for (tier, disk) in [("DRAM", 0), ("DRAM+SSD", 128 << 20)] {
-        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk);
+        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk, false);
         measure(
             &format!("matrixcache {tier}"),
             BlockCache::open_matrixcache,
             16 << 20,
             disk,
+            false,
         );
         if let Some(library) = &library {
             measure(
@@ -144,7 +187,21 @@ fn block_cache_backend_throughput() {
                 |config| BlockCache::open_cachelib(config, library),
                 16 << 20,
                 disk,
+                false,
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "release Navy slab-read measurement with a native batch bridge"]
+fn navy_fill_slab_read_throughput() {
+    let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
+        .map(PathBuf::from)
+        .expect("TS_BLOCK_CACHE_CACHELIB_LIBRARY points to the native batch bridge");
+    for (name, batch_size) in [("matrixcache Navy synchronous", 0), ("matrixcache Navy batch 32", 32)] {
+        measure(name, |config| BlockCache::open_matrixcache_navy_with_batch(
+            config, &library, batch_size,
+        ), 16 << 20, 128 << 20, true);
     }
 }
