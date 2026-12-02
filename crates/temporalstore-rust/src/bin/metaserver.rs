@@ -1013,24 +1013,54 @@ fn dispatch_raft_rebalance_task(
     if runtime.cluster().meta_change_muted() != Some(false) {
         return;
     }
-    let state = match runtime.rebalance_scheduler_state() {
-        Ok(Some(state)) => state,
-        Ok(None) => {
-            initialize_raft_rebalance(runtime, None, http_options);
+    let Ok(legacy) = runtime.rebalance_scheduler_state() else {
+        return;
+    };
+    if let Some(legacy) = legacy {
+        if !legacy.scheduler.tasks.is_empty() || legacy.pending_move.is_some() {
+            dispatch_raft_rebalance_state(runtime, &legacy, false, now_ms, http_options);
             return;
         }
-        Err(_) => return,
+    }
+    let Ok(shards) = runtime.shard_rebalance_scheduler_states() else {
+        return;
     };
+    for state in shards.values().filter(|state| !state.scheduler.tasks.is_empty()) {
+        dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
+    }
+    let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
+    if limit == 0 {
+        return;
+    }
+    let mut admitted_by_table = std::collections::BTreeMap::new();
+    let candidates = runtime.cluster().plan_raft_rebalance_placements(None, None, raft_rebalance_options());
+    for (placement, target) in candidates {
+        let previous = shards.get(&placement.shard_id);
+        if previous.is_some_and(|state| !state.scheduler.tasks.is_empty()) {
+            continue;
+        }
+        initialize_raft_rebalance_candidate(
+            runtime, previous, placement, target, http_options, now_ms,
+            limit, &mut admitted_by_table,
+        );
+    }
+}
+
+fn dispatch_raft_rebalance_state(
+    runtime: &ProductionMetaRaftRuntime,
+    state: &temporalstore_rust::rebalance::RaftPersistedSchedulerState,
+    shard_scoped: bool,
+    now_ms: u64,
+    http_options: HttpRequestOptions,
+) {
     let Some(move_plan) = &state.pending_move else {
         if let Some(task) = state.scheduler.tasks.iter().find(|task| task.next_run_time_ms <= now_ms) {
             match task.kind {
                 SchedulerTaskKind::RebalanceStep(RebalanceStep::UnloadSource { .. }) => {
-                    dispatch_raft_source_unload(runtime, &state, task, now_ms, http_options);
+                    dispatch_raft_source_unload(runtime, state, task, now_ms, http_options, shard_scoped);
                 }
-                _ => observe_raft_replacement_membership(runtime, &state, task, now_ms, http_options),
+                _ => observe_raft_replacement_membership(runtime, state, task, now_ms, http_options, shard_scoped),
             }
-        } else if state.scheduler.tasks.is_empty() {
-            admit_raft_rebalance_move(runtime, &state, now_ms, http_options);
         }
         return;
     };
@@ -1038,7 +1068,7 @@ fn dispatch_raft_rebalance_task(
         return;
     };
     if matches!(task.kind, SchedulerTaskKind::RebalanceStep(RebalanceStep::LoadTarget { .. })) {
-        dispatch_raft_replacement_load(runtime, &state, task, now_ms, http_options);
+        dispatch_raft_replacement_load(runtime, state, task, now_ms, http_options, shard_scoped);
         return;
     }
     let SchedulerTaskKind::UpdateMembership(plan) = &task.kind else {
@@ -1058,6 +1088,10 @@ fn dispatch_raft_rebalance_task(
         accepted |= status.ok || status.code == "shard_not_found";
     }
     if accepted {
+        if shard_scoped {
+            persist_shard_rebalance_transition(runtime, state, state.with_freeze_membership_applied(task.id, now_ms));
+            return;
+        }
         match runtime.complete_rebalance_freeze_membership(
             state.raft_generation, task.id, now_ms,
         ) {
@@ -1072,12 +1106,32 @@ fn dispatch_raft_rebalance_task(
     }
 }
 
+fn persist_shard_rebalance_transition(
+    runtime: &ProductionMetaRaftRuntime,
+    previous: &temporalstore_rust::rebalance::RaftPersistedSchedulerState,
+    transition: Result<
+        temporalstore_rust::rebalance::RaftPersistedSchedulerState,
+        temporalstore_rust::rebalance::RebalanceError,
+    >,
+) {
+    let shard_id = previous.topology.shard_id;
+    match transition {
+        Ok(next) => match runtime.persist_shard_rebalance_scheduler_state(Some(previous.raft_generation), next) {
+            Ok(status) if !status.ok => debug!(shard_id, code = %status.code, "rebalance transition rejected"),
+            Err(error) => debug!(shard_id, %error, "rebalance transition interrupted"),
+            _ => {}
+        },
+        Err(error) => debug!(shard_id, %error, "invalid rebalance transition"),
+    }
+}
+
 fn observe_raft_replacement_membership(
     runtime: &ProductionMetaRaftRuntime,
     state: &temporalstore_rust::rebalance::RaftPersistedSchedulerState,
     task: &SchedulerTask,
     now_ms: u64,
     http: HttpRequestOptions,
+    shard_scoped: bool,
 ) {
     let Ok((old, expected)) = state.replacement_voters(task) else {
         return;
@@ -1085,7 +1139,8 @@ fn observe_raft_replacement_membership(
     let observations = observe_rebalance_peers(&state.topology, old.union(&expected).copied(), http);
     if let Some((leader, _)) = confirm_rebalance_voters(&observations, &expected, None) {
         let voters = expected.into_iter().collect::<Vec<_>>();
-        if let Err(error) = runtime.complete_rebalance_replacement_membership(
+        if let Err(error) = runtime.commit_rebalance_replacement(
+            shard_scoped.then_some(state.topology.shard_id),
             state.raft_generation, task.id, &voters, leader, now_ms,
         ) {
             debug!(%error, task_id = task.id, "replacement membership acknowledgement interrupted");
@@ -1189,6 +1244,7 @@ fn dispatch_raft_source_unload(
     task: &SchedulerTask,
     now_ms: u64,
     http: HttpRequestOptions,
+    shard_scoped: bool,
 ) {
     use temporalstore_rust::rebalance::ShardReplicaState;
     let SchedulerTaskKind::RebalanceStep(RebalanceStep::UnloadSource {
@@ -1231,6 +1287,12 @@ fn dispatch_raft_source_unload(
         return;
     };
     if response.status.ok {
+        if shard_scoped {
+            persist_shard_rebalance_transition(
+                runtime, state, state.with_source_unloaded(task.id, *node_id, source.load_version, now_ms),
+            );
+            return;
+        }
         if let Err(error) = runtime.complete_rebalance_source_unload(
             state.raft_generation, task.id, *node_id, source.load_version, now_ms,
         ) {
@@ -1248,35 +1310,22 @@ fn raft_rebalance_options() -> AutoRebalanceOptions {
     }
 }
 
-fn initialize_raft_rebalance(
-    runtime: &ProductionMetaRaftRuntime,
-    previous: Option<&temporalstore_rust::rebalance::RaftPersistedSchedulerState>,
-    http: HttpRequestOptions,
-) {
-    let excluded = previous.map(|state| state.topology.shard_id);
-    let candidates = runtime.cluster().plan_raft_rebalance_placements(
-        None, excluded, raft_rebalance_options(),
-    );
-    for (placement, target) in candidates {
-        if initialize_raft_rebalance_candidate(runtime, previous, placement, target, http) {
-            break;
-        }
-    }
-}
-
 fn initialize_raft_rebalance_candidate(
     runtime: &ProductionMetaRaftRuntime,
     previous: Option<&temporalstore_rust::rebalance::RaftPersistedSchedulerState>,
     placement: ShardReassignment,
     target: temporalstore_rust::meta::ServerMetaInfo,
     http: HttpRequestOptions,
+    now_ms: u64,
+    limit: usize,
+    admitted_by_table: &mut std::collections::BTreeMap<u64, usize>,
 ) -> bool {
     use temporalstore_rust::meta::MetaEntityState;
     use temporalstore_rust::rebalance::{
         PartitionSetTopology, RaftPersistedSchedulerState, ShardReplica, ShardReplicaState, ShardRole,
     };
     let cluster = runtime.cluster();
-    let Some(source_addr) = placement.from_server else {
+    let Some(source_addr) = placement.from_server.clone() else {
         return false;
     };
     let shard_id = placement.shard_id;
@@ -1296,6 +1345,10 @@ fn initialize_raft_rebalance_candidate(
     let Some(table) = topology.table.filter(|table| topology.status.ok && table.state == MetaEntityState::Normal) else {
         return false;
     };
+    let admitted = admitted_by_table.entry(table.table_id).or_default();
+    if *admitted >= limit {
+        return false;
+    }
     let Some(source_membership) = observe_rebalance_membership(&source_addr, shard_id, http) else {
         return false;
     };
@@ -1368,9 +1421,7 @@ fn initialize_raft_rebalance_candidate(
     ) else {
         return false;
     };
-    let Some(raft_generation) = previous.map_or(Some(1), |state| state.raft_generation.checked_add(1)) else {
-        return false;
-    };
+    let expected_generation = previous.map(|state| state.raft_generation);
     let state = RaftPersistedSchedulerState {
         scheduler: previous.map_or_else(
             || DeterministicTaskScheduler::default().export_snapshot(),
@@ -1378,50 +1429,43 @@ fn initialize_raft_rebalance_candidate(
         ),
         topology,
         executions: Vec::new(),
-        raft_generation,
+        raft_generation: expected_generation.unwrap_or(0),
         pending_move: None,
         pending_load_request: None,
         replacement_replica_id: None,
     };
-    match runtime.persist_rebalance_scheduler_state(state) {
-        Ok(status) => status.ok || matches!(
-            status.code.as_str(), "scheduler_generation_conflict" | "scheduler_rotation_conflict"
-        ),
-        Err(error) => {
-            debug!(%error, shard_id, "rebalance checkpoint initialization interrupted");
-            true
-        }
+    let accepted = admit_raft_rebalance_move(runtime, &state, placement, target, expected_generation, now_ms, http);
+    if accepted {
+        *admitted += 1;
     }
+    accepted
 }
 
 fn admit_raft_rebalance_move(
     runtime: &ProductionMetaRaftRuntime,
     state: &temporalstore_rust::rebalance::RaftPersistedSchedulerState,
+    placement: ShardReassignment,
+    target: temporalstore_rust::meta::ServerMetaInfo,
+    expected_generation: Option<u64>,
     now_ms: u64,
     http_options: HttpRequestOptions,
-) {
+) -> bool {
     let topology = &state.topology;
-    let Some((placement, target)) = runtime.cluster()
-        .plan_raft_rebalance_placements(Some(topology.shard_id), None, raft_rebalance_options())
-        .into_iter().next() else {
-        initialize_raft_rebalance(runtime, Some(state), http_options);
-        return;
-    };
     let Some(source) = topology.members.iter().find(|member| {
         Some(member.server_addr.as_str()) == placement.from_server.as_deref()
             && member.state == temporalstore_rust::rebalance::ShardReplicaState::Normal
     }) else {
-        return;
+        return false;
     };
     let mut expected_voters = topology.members.iter().filter(|member| {
         topology.active_replica_ids.contains(&member.replica_id)
     }).map(|member| member.node_id).collect::<Vec<_>>();
     expected_voters.sort_unstable();
     let Some(source_membership) = observe_rebalance_membership(&source.server_addr, topology.shard_id, http_options) else {
-        return;
+        return false;
     };
     let Some(target_membership) = observe_rebalance_membership(&target.server_addr, topology.shard_id, http_options) else {
-        return;
+        return false;
     };
     if source_membership.voters != expected_voters || target_membership.voters != expected_voters
         || source_membership.joint.is_some() || target_membership.joint.is_some()
@@ -1429,37 +1473,37 @@ fn admit_raft_rebalance_move(
         || source_membership.term != target_membership.term
         || source_membership.node_id != source.node_id || target_membership.node_id != target.node_id
     {
-        return;
+        return false;
     }
     let Ok(raft) = get_json_with_options::<RaftClusterStatus>(
         &source.server_addr, "/raft/status", http_options,
     ) else {
-        return;
+        return false;
     };
     if !raft.has_majority || raft.leader_id != source_membership.leader_id
         || !raft.nodes.iter().any(|node| {
         node.node_id == target.node_id && node.alive && node.replica_role == RaftReplicaRole::Learner
     }) {
-        return;
+        return false;
     }
     let Ok(response) = get_json_with_options::<temporalstore_rust::control::GetInfoResponse>(
         &source.server_addr, &format!("/get_info/{}", topology.shard_id), http_options,
     ) else {
-        return;
+        return false;
     };
     let Some(info) = response.info.filter(|info| {
         response.status.ok && info.loaded && !info.recovering
             && info.shard_id == topology.shard_id && info.load_version == source.load_version
             && info.local_node_id == Some(source.node_id)
     }) else {
-        return;
+        return false;
     };
     let Some(target_replica_id) = topology.members.iter().map(|member| member.replica_id)
         .max().and_then(|id| id.checked_add(1)) else {
-        return;
+        return false;
     };
     let Some(load_version) = info.load_version.checked_add(1) else {
-        return;
+        return false;
     };
     let plan = temporalstore_rust::rebalance::ShardMovePlan {
         shard_id: topology.shard_id,
@@ -1479,10 +1523,15 @@ fn admit_raft_rebalance_move(
         readonly: info.readonly,
         table_name: info.table_name,
     };
-    if let Err(error) = runtime.submit_rebalance_move(
-        state.raft_generation, plan, target.server_addr, load, now_ms,
-    ) {
-        debug!(%error, shard_id = topology.shard_id, "rebalance move admission interrupted");
+    let Ok(next) = state.with_queued_move(plan, target.server_addr, load, now_ms) else {
+        return false;
+    };
+    match runtime.persist_shard_rebalance_scheduler_state(expected_generation, next) {
+        Ok(status) => status.ok,
+        Err(error) => {
+            debug!(%error, shard_id = topology.shard_id, "rebalance move admission interrupted");
+            false
+        }
     }
 }
 
@@ -1492,6 +1541,7 @@ fn dispatch_raft_replacement_load(
     task: &SchedulerTask,
     now_ms: u64,
     http_options: HttpRequestOptions,
+    shard_scoped: bool,
 ) {
     let (Some(load), Some(token)) = (&state.pending_load_request, task.lifecycle_token()) else {
         return;
@@ -1525,7 +1575,9 @@ fn dispatch_raft_replacement_load(
     }) {
         return;
     }
-    if let Err(error) = runtime.complete_rebalance_target_load(state.raft_generation, task.id, now_ms) {
+    if shard_scoped {
+        persist_shard_rebalance_transition(runtime, state, state.with_target_loaded(task.id, now_ms));
+    } else if let Err(error) = runtime.complete_rebalance_target_load(state.raft_generation, task.id, now_ms) {
         debug!(%error, task_id = task.id, "replacement load acknowledgement interrupted");
     }
 }

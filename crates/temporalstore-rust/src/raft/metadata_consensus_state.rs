@@ -75,6 +75,12 @@ impl MetaConsensusState {
         self.state.lock().await.routes.scheduler_state.clone()
     }
 
+    pub(super) async fn shard_rebalance_scheduler_states(
+        &self,
+    ) -> std::collections::BTreeMap<crate::types::ShardId, super::RaftPersistedSchedulerState> {
+        self.state.lock().await.routes.shard_scheduler_states.clone()
+    }
+
     async fn save_snapshot(&self, meta: &Meta, bytes: &[u8]) -> Result<(), StoreError> {
         let mut batch = WriteBatch::default();
         batch.put(META, encode(meta)?);

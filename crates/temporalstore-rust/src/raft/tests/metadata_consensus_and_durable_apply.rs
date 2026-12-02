@@ -652,6 +652,38 @@ fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
     assert_eq!(rotated.topology.shard_id, 43);
     assert!(rotated.scheduler.next_task_id > unload_id);
 
+    let queue_shard = |shard_id| {
+        let mut state = persisted.clone();
+        state.topology.shard_id = shard_id;
+        state.scheduler = DeterministicTaskScheduler::default().export_snapshot();
+        state.executions.clear();
+        let mut plan = queued.pending_move.clone().unwrap();
+        plan.shard_id = shard_id;
+        let mut load = queued.pending_load_request.clone().unwrap();
+        load.shard_id = shard_id;
+        state.with_queued_move(plan, "127.0.0.1:18012".to_string(), load, 1400).unwrap()
+    };
+    let first = queue_shard(44);
+    let second = queue_shard(45);
+    assert!(cleanup_leader.persist_shard_rebalance_scheduler_state(None, first.clone()).unwrap().ok);
+    assert!(cleanup_leader.persist_shard_rebalance_scheduler_state(None, second.clone()).unwrap().ok);
+    meta.transfer_leader(10).unwrap();
+    let first_generation = first.raft_generation;
+    let first = first.with_freeze_membership_applied(first.scheduler.tasks[0].id, 1401).unwrap();
+    assert_eq!(
+        runtime.persist_shard_rebalance_scheduler_state(None, first.clone()).unwrap().code,
+        "scheduler_generation_conflict"
+    );
+    assert!(runtime.persist_shard_rebalance_scheduler_state(Some(first_generation), first.clone()).unwrap().ok);
+    let expected = BTreeMap::from([(44, first), (45, second)]);
+    assert_eq!(runtime.shard_rebalance_scheduler_states().unwrap(), expected);
+    let snapshot = meta.create_snapshot().unwrap();
+    let encoded = serde_json::to_vec(&snapshot.state).unwrap();
+    let decoded: MetaState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.shard_scheduler_states, expected);
+    assert_eq!(decoded.scheduler_state, Some(rotated));
+    meta.transfer_leader(12).unwrap();
+
     assert!(matches!(runtime.rebalance_scheduler_state(), Err(RaftError::NotLeader { node_id: 10 })));
     assert!(matches!(runtime.persist_rebalance_scheduler_state(persisted), Err(RaftError::NotLeader { node_id: 10 })));
 }

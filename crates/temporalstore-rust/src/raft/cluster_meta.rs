@@ -1156,6 +1156,7 @@ impl MetaRaftCluster {
                 .map(|(id, location)| (*id, location.clone()))
                 .collect(),
             scheduler_state: None,
+            shard_scheduler_states: BTreeMap::new(),
         };
         let mut inner = self.inner.write().expect("meta raft lock poisoned");
         let leader = inner

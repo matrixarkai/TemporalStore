@@ -8254,7 +8254,13 @@ pub enum MetaCommand {
     RemoveShard(ShardId),
     ApplyMutation(MetaMutation),
     PersistSchedulerState(RaftPersistedSchedulerState),
+    PersistShardSchedulerState {
+        expected_generation: Option<u64>,
+        state: RaftPersistedSchedulerState,
+    },
     CommitRebalanceReplacement {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_id: Option<ShardId>,
         generation: u64,
         task_id: u64,
         voters: Vec<RaftNodeId>,
@@ -8268,6 +8274,8 @@ pub struct MetaState {
     pub shards: BTreeMap<ShardId, ShardLocation>,
     #[serde(default)]
     pub scheduler_state: Option<RaftPersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_scheduler_states: BTreeMap<ShardId, RaftPersistedSchedulerState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8422,7 +8430,12 @@ fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
 
 impl MetaState {
     fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
-        if matches!(command, MetaCommand::PersistSchedulerState(_) | MetaCommand::CommitRebalanceReplacement { .. })
+        if matches!(
+            command,
+            MetaCommand::PersistSchedulerState(_)
+                | MetaCommand::PersistShardSchedulerState { .. }
+                | MetaCommand::CommitRebalanceReplacement { .. }
+        )
             && meta.is_meta_change_muted()
         {
             return SingleNodeMeta::muted_status();
@@ -8490,15 +8503,20 @@ impl MetaState {
                             .map(|(&id, location)| (id, location.clone()))
                             .collect();
                         self.scheduler_state = None;
+                        self.shard_scheduler_states.clear();
                     }
                     _ => {}
                 }
                 status
             }
             MetaCommand::CommitRebalanceReplacement {
-                generation, task_id, voters, data_leader_id, now_ms,
+                shard_id, generation, task_id, voters, data_leader_id, now_ms,
             } => {
-                let Some(current) = &self.scheduler_state else {
+                let current = match shard_id {
+                    Some(shard_id) => self.shard_scheduler_states.get(shard_id),
+                    None => self.scheduler_state.as_ref(),
+                };
+                let Some(current) = current else {
                     return Status::error("scheduler_not_initialized", "partition-set topology is missing");
                 };
                 if current.raft_generation != *generation {
@@ -8510,36 +8528,53 @@ impl MetaState {
                     Ok(next) => next,
                     Err(error) => return Status::error("scheduler_membership_rejected", error.to_string()),
                 };
-                let shard_id = next.topology.shard_id;
-                let Some(leader_addr) = next.topology.member_addr(*data_leader_id) else {
-                    return Status::error("scheduler_membership_rejected", "data leader address is missing");
-                };
-                let Some(location) = meta.get(shard_id).location else {
-                    return Status::error("rebalance_route_conflict", "shard no longer has a route");
-                };
-                if location.state != crate::meta::MetaEntityState::Normal
-                    || !current.topology.members.iter().any(|member| {
-                        member.server_addr == location.server_addr
-                            && current.topology.active_replica_ids.contains(&member.replica_id)
+                let status = Self::publish_rebalance_route(
+                    &mut self.shards, meta, &current.topology, &next.topology, *data_leader_id,
+                );
+                if !status.ok {
+                    return status;
+                }
+                match shard_id {
+                    Some(shard_id) => {
+                        self.shard_scheduler_states.insert(*shard_id, next);
+                    }
+                    None => self.scheduler_state = Some(next),
+                }
+                Status::ok()
+            }
+            MetaCommand::PersistShardSchedulerState { expected_generation, state } => {
+                if let Err(error) = state.validate() {
+                    return Status::error("scheduler_state_rejected", error.to_string());
+                }
+                let shard_id = state.topology.shard_id;
+                if self.scheduler_state.as_ref().is_some_and(|legacy| {
+                    legacy.topology.shard_id == shard_id
+                        && (legacy.pending_move.is_some() || !legacy.scheduler.tasks.is_empty())
+                }) {
+                    return Status::error("scheduler_move_rejected", "shard has a legacy move in flight");
+                }
+                let current = self.shard_scheduler_states.get(&shard_id);
+                if current == Some(state) {
+                    return Status::ok();
+                }
+                if current.map(|current| current.raft_generation) != *expected_generation
+                    || expected_generation.is_some_and(|generation| {
+                        generation.checked_add(1) != Some(state.raft_generation)
                     })
                 {
-                    return Status::error("rebalance_route_conflict", "shard route changed during rebalance");
+                    return Status::error("scheduler_generation_conflict", "shard scheduler generation changed");
                 }
-                if location.server_addr != leader_addr {
-                    let status = meta.reassign_shard_with_reason(shard_id, leader_addr, "rebalance").status;
-                    if !status.ok {
-                        return status;
-                    }
-                }
-                self.shards.insert(shard_id, ShardLocation {
-                    server_addr: leader_addr.to_string(),
-                    ..location
-                });
-                self.scheduler_state = Some(next);
+                self.shard_scheduler_states.insert(shard_id, state.clone());
                 Status::ok()
             }
             MetaCommand::PersistSchedulerState(state) => match state.validate() {
                 Ok(()) => {
+                    if self.shard_scheduler_states.contains_key(&state.topology.shard_id) {
+                        return Status::error(
+                            "scheduler_move_rejected",
+                            "shard has a dedicated scheduler",
+                        );
+                    }
                     if self.scheduler_state.as_ref().is_some_and(|current| {
                         state.topology.shard_id != current.topology.shard_id
                             && (!current.scheduler.tasks.is_empty()
@@ -8566,6 +8601,40 @@ impl MetaState {
                 Err(err) => Status::error("scheduler_state_rejected", err.to_string()),
             },
         }
+    }
+    fn publish_rebalance_route(
+        shards: &mut BTreeMap<ShardId, ShardLocation>,
+        meta: &SingleNodeMeta,
+        current: &crate::rebalance::PartitionSetTopology,
+        next: &crate::rebalance::PartitionSetTopology,
+        data_leader_id: RaftNodeId,
+    ) -> Status {
+        let shard_id = next.shard_id;
+        let Some(leader_addr) = next.member_addr(data_leader_id) else {
+            return Status::error("scheduler_membership_rejected", "data leader address is missing");
+        };
+        let Some(location) = meta.get(shard_id).location else {
+            return Status::error("rebalance_route_conflict", "shard no longer has a route");
+        };
+        if location.state != crate::meta::MetaEntityState::Normal
+            || !current.members.iter().any(|member| {
+                member.server_addr == location.server_addr
+                    && current.active_replica_ids.contains(&member.replica_id)
+            })
+        {
+            return Status::error("rebalance_route_conflict", "shard route changed during rebalance");
+        }
+        if location.server_addr != leader_addr {
+            let status = meta.reassign_shard_with_reason(shard_id, leader_addr, "rebalance").status;
+            if !status.ok {
+                return status;
+            }
+        }
+        shards.insert(shard_id, ShardLocation {
+            server_addr: leader_addr.to_string(),
+            ..location
+        });
+        Status::ok()
     }
 }
 

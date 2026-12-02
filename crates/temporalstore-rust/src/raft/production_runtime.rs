@@ -1086,6 +1086,36 @@ impl ProductionMetaRaftRuntime {
     }
 
     /// Return the state-machine result so a scheduler can distinguish stale progress from success.
+    pub fn persist_shard_rebalance_scheduler_state(
+        &self,
+        expected_generation: Option<u64>,
+        state: RaftPersistedSchedulerState,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::PersistShardSchedulerState {
+            expected_generation,
+            state,
+        })?.ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn shard_rebalance_scheduler_states(
+        &self,
+    ) -> Result<BTreeMap<ShardId, RaftPersistedSchedulerState>, RaftError> {
+        self.validate_ready()?;
+        if let Some(network) = &self.cluster.network {
+            return Ok(network.run(network.state.shard_rebalance_scheduler_states()));
+        }
+        let inner = self.cluster.inner.read().expect("meta raft lock poisoned");
+        if inner.leader_id != self.options.local_node_id {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        Ok(leader.state.shard_scheduler_states.clone())
+    }
+
+    /// Return the state-machine result so a scheduler can distinguish stale progress from success.
     pub fn persist_rebalance_scheduler_state(
         &self,
         state: RaftPersistedSchedulerState,
@@ -1162,10 +1192,25 @@ impl ProductionMetaRaftRuntime {
         data_leader_id: RaftNodeId,
         now_ms: u64,
     ) -> Result<Status, RaftError> {
+        self.commit_rebalance_replacement(
+            None, expected_generation, task_id, committed_voters, data_leader_id, now_ms,
+        )
+    }
+
+    pub fn commit_rebalance_replacement(
+        &self,
+        shard_id: Option<ShardId>,
+        expected_generation: u64,
+        task_id: u64,
+        committed_voters: &[RaftNodeId],
+        data_leader_id: RaftNodeId,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
         if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
             return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
         }
         self.cluster.propose_inner(MetaCommand::CommitRebalanceReplacement {
+            shard_id,
             generation: expected_generation,
             task_id,
             voters: committed_voters.to_vec(),
