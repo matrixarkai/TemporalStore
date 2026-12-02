@@ -956,6 +956,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "librocksdb-sys"
 version = "0.19.0+11.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,7 +1035,7 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 [[package]]
 name = "matrixcache"
 version = "0.1.0"
-source = "git+https://github.com/matrixarkai/matrixcache.git?rev=9dddf7d9ee6cacb3ff96ab1549fd1229065a9b9e#9dddf7d9ee6cacb3ff96ab1549fd1229065a9b9e"
+source = "git+https://github.com/matrixarkai/matrixcache.git?rev=09118fd0f35ec0e2222841e47965870ea4fd6ca0#09118fd0f35ec0e2222841e47965870ea4fd6ca0"
 dependencies = [
  "ahash",
  "core_affinity",
@@ -2027,6 +2037,7 @@ dependencies = [
  "fastcdc",
  "futures-util",
  "hex",
+ "libloading",
  "matrixcache",
  "matrixobject-client",
  "matrixobjectstore-rs",

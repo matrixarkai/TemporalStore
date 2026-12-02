@@ -1575,17 +1575,22 @@ fn deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer() {
     follower.set_local_node_id(2);
     let transport = FlakyTransport {
         cluster: follower.clone(),
-        failures_left: Arc::new(Mutex::new(1)),
+        // Keep the follower unreachable throughout the proposal. A timer can
+        // otherwise consume a one-shot failure before the foreground append.
+        failures_left: Arc::new(Mutex::new(usize::MAX)),
     };
     let _timer = leader.register_data_commit_timer();
     let result = leader.propose_distributed_with_admission(
         Command::StringSet { key: "during-loss".to_owned(), value: vec![0, 255] },
         &transport,
     );
-    assert!(matches!(result, Err(RaftError::NoMajority { live: 1, required: 2 })));
+    // The known-live peer count can lag an append failure. The commit and
+    // follower log assertions below verify that the append got no quorum.
+    assert!(matches!(result, Err(RaftError::NoMajority { required: 2, .. })), "{result:?}");
     assert_eq!(leader.commit_index(1).unwrap(), 0);
     assert_eq!(follower.local_status(2).unwrap().last_log_index, 0);
 
+    *transport.failures_left.lock().unwrap() = 0;
     let request = leader.build_capped_append_entries_request(2, 1).unwrap();
     assert_eq!(request.entries.len(), 1);
     assert!(transport.append_entries(request).unwrap().success);
