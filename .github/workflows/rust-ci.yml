@@ -558,6 +558,49 @@ jobs:
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
+      - name: Build the stream control test binary
+        id: stream_test_build
+        timeout-minutes: 40
+        run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
+      - name: Stream flush rollover and close controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/stream-state-controls"
+          passed=0
+          for name in \
+            a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call \
+            a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another \
+            a_tail_reader_sees_the_inflight_prefix_and_later_buffer_without_waiting_for_storage \
+            rollover_keeps_buffering_and_tail_reads_open_until_the_successor_is_published \
+            a_fence_lost_during_roll_releases_waiters_without_publishing_the_buffer \
+            an_unwinding_storage_operation_makes_the_log_stale_instead_of_reusing_an_unknown_tail \
+            close_fences_new_appends_before_it_waits_for_storage \
+            a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment \
+            an_unwinding_close_releases_its_drain_ownership
+          do
+            selector="durable_log::tests::$name"
+            log="$RUNNER_TEMP/stream-state-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            grep -Fqx "test $selector ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ' "$log"
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 9
+
+      - name: Archive stream state controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-state-controls
+          path: ${{ runner.temp }}/stream-state-controls/
+          if-no-files-found: error
+
       - name: Node-local WAL cursor controls
         timeout-minutes: 30
         env:
@@ -2267,6 +2310,10 @@ jobs:
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_waits_for_the_log_up_to_its_anchor_and_a_crash_after_it_loses_nothing \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_dump_whose_anchor_is_in_a_new_piece_loses_nothing_to_a_crash \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::under_synchronous_acknowledgement_a_dump_syncs_nothing_in_the_log \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_hash_in_a_bucket_dumped_while_another_buckets_claim_is_unknown_survives_a_trim_and_a_reopen \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_write_its_records_only_with_a_frontier_loses_the_hash \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_whose_record_append_fails_leaves_its_buckets_dirty \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_append_after_the_clear_leaves_its_buckets_clean_with_no_record \
               engine::tests::a_moved_value_claims_its_source_record::a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from \
               engine::tests::a_moved_value_claims_its_source_record::a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
@@ -2409,6 +2456,8 @@ jobs:
             data_node::tests::part3::the_block_gc_budget_reaches_the_periodic_loop \
             index_log::index_log_sweep_bound::the_default_entry_budget_belongs_to_the_path_that_runs_when_asked \
             index_log::index_log_sweep_bound::a_sweep_lets_appends_through_while_it_unlinks_and_reads \
+            index_log::index_log_sweep_bound::a_mark_only_sweep_keeps_counts_not_all_retained_payloads \
+            index_log::index_log_sweep_bound::a_mark_only_sweep_refuses_a_bad_retained_frame_after_its_removal_budget \
             data_node::tests::part3::an_idle_shard_stops_accumulating_slabs \
             engine::tests::part4::the_recovery_boundary_reads_the_recorded_dump_frontier \
             data_node::tests::part3::the_shipped_default_bounds_the_log_by_size \

@@ -98,6 +98,35 @@ pub(crate) mod probe {
     /// Counted where the bytes are written, not from `retained.len()`: a change that builds the
     /// retained list correctly and then writes something else leaves the list untouched.
     pub(crate) static SWEEP_FRAMES_COPIED: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        pub(crate) static KEEP_SWEEP_PAYLOADS_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static SWEEP_PAYLOAD_BYTES_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Logical raw-frame bytes held by this collector, not allocator capacity or process RSS.
+    pub(crate) struct SweepPayloads {
+        kept: Vec<Vec<u8>>,
+        kept_bytes: usize,
+        plant: bool,
+    }
+
+    impl SweepPayloads {
+        pub(crate) fn new() -> Self {
+            SWEEP_PAYLOAD_BYTES_PEAK.with(|peak| peak.set(0));
+            Self { kept: Vec::new(), kept_bytes: 0, plant: KEEP_SWEEP_PAYLOADS_FOR_PLANT.with(std::cell::Cell::get) }
+        }
+
+        pub(crate) fn observe(&self, bytes: usize) {
+            SWEEP_PAYLOAD_BYTES_PEAK.with(|peak| peak.set(peak.get().max(self.kept_bytes + bytes)));
+        }
+
+        pub(crate) fn keep_for_plant(&mut self, payload: Vec<u8>) {
+            if self.plant {
+                self.kept_bytes += payload.len();
+                self.kept.push(payload);
+            }
+        }
+    }
     /// How many times a shard's truncation mark moved.
     pub(crate) static TRUNCATION_MARK_MOVES: AtomicU64 = AtomicU64::new(0);
     /// The sequences a sweep removed from the piece being written, in the order it decided them.
@@ -5371,34 +5400,24 @@ impl LocalIndexLogStore {
         &self,
         shard_id: ShardId,
         retain_from_sequence: u64,
-        // The bound applies to the REWRITE of the piece being written, which is the only part of
-        // a round that copies anything. Whole earlier pieces are unlinked, and that is not work a
-        // round needs protecting from: a stat and an unlink each, whatever they hold.
-        //
-        // It used to bound the whole round, and bounding the whole round cost MORE: the round
-        // rewrote what it retained, so removing fewer records meant copying more of them --
-        // 40,000 records were 357 ms in one unlimited round against 492 ms limited to 200. That
-        // inversion is what the pieces remove; see
-        // `reclaim_costs_what_it_removes_not_what_it_keeps`.
+        // This caps active records removed, not scanned records, sealed paths, or elapsed time.
+        // The active piece is fully validated before its prefix mark can advance; it is not
+        // rewritten. Whole covered sealed pieces are handled separately below.
         max_entries_per_round: usize,
     ) -> Result<IndexLogGcReport, IndexLogError> {
         #[cfg(test)]
         probe::SWEEP_ENTRIES_BUDGETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // THE APPEND LOCK IS HELD FOR MEMORY WORK ONLY. It is the lock every append to this
-        // shard's index log takes, so whatever it is held across, an append waits for. It is
-        // taken twice. First, to flush the queue and capture the piece being written: its length
-        // and an open handle. Then, after the listing, the unlinks and the read -- none of which
-        // needs it -- to update the sealed ledger and move the truncation mark. A piece wholly
-        // below the floor is never read again, so unlinking it races with nothing; and the read
-        // stops at the length captured under the lock, so a record appended meanwhile is never
-        // half-read.
+        // The append lock covers queue draining and active-file capture, then ledger/mark
+        // publication. Listing, unlinking and the bounded FD read run between those holds.
+        // Queue writes, capture metadata/open and truncation-mark persistence still perform I/O
+        // under this lock; releasing those boundaries requires a separate publication change.
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
         // AFTER the guard and dropped before the lock is released: the two readings bracket the
         // first hold. `a_sweep_lets_appends_through_while_it_unlinks_and_reads` reads the rest.
         #[cfg(test)]
         let lock_span = probe::SweepLockSpan::new();
+        flush_queued_locked(&mut inner)?;
         let root = inner.root.clone();
         let path = index_log_path(&root, shard_id);
         repair_index_gc_active_tail(&inner, shard_id, &path)?;
@@ -5417,7 +5436,8 @@ impl LocalIndexLogStore {
                 let end = published_end.map_or(metadata.len(), |len| len.min(metadata.len()));
                 Some((open_index_log_read(&path, &mut tally)?, end))
             }
-            Err(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
         };
         #[cfg(test)]
         drop(lock_span);
@@ -5451,7 +5471,9 @@ impl LocalIndexLogStore {
         let mut records_before = 0usize;
         let mut removed_this_round = 0usize;
         let mut removable_records_before_budget = 0usize;
-        let mut retained = Vec::new();
+        let mut retained_records = 0usize;
+        #[cfg(test)]
+        let mut payloads = probe::SweepPayloads::new();
         let mut reclaimable_bytes = 0u64;
         let mut last_removed: Option<u64> = None;
         if let Some((file, active_len)) = active {
@@ -5465,10 +5487,10 @@ impl LocalIndexLogStore {
                 records_before += 1;
                 #[cfg(test)]
                 probe::SWEEP_FRAMES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Preserve the exact on-disk payload for retained records so a delta record is
-                // not silently re-encoded as a whole-index record (which would drop its
-                // items/meta). Decode verifies the integrity envelope; the retained raw payload
-                // is re-framed on write-out below.
+                #[cfg(test)]
+                payloads.observe(payload.len());
+                // Decode still verifies the integrity envelope. The original bytes remain in
+                // the active file: this path advances a mark and never rewrites retained data.
                 let record: IndexRecordHead = decode_index_payload(&payload)?;
                 // Already truncated by an earlier round: not in the log, so not counted again.
                 if record.sequence < truncated_before {
@@ -5481,10 +5503,12 @@ impl LocalIndexLogStore {
                 }
                 // Truncation is a prefix: once one record is kept, every later one is kept too.
                 if record.sequence >= retain_from_sequence
-                    || !retained.is_empty()
+                    || retained_records > 0
                     || (max_entries_per_round > 0 && removed_this_round >= max_entries_per_round)
                 {
-                    retained.push(payload);
+                    retained_records += 1;
+                    #[cfg(test)]
+                    payloads.keep_for_plant(payload);
                 } else {
                     removed_this_round = removed_this_round.saturating_add(1);
                     reclaimable_bytes = reclaimable_bytes.saturating_add(frame_bytes as u64);
@@ -5517,13 +5541,13 @@ impl LocalIndexLogStore {
             .bytes_after(dropped_segment_bytes)
             .saturating_sub(reclaimable_bytes)
             .saturating_sub(truncated_active);
-        let removed_from_active = records_before.saturating_sub(retained.len());
+        let removed_from_active = records_before.saturating_sub(retained_records);
         Ok(IndexLogGcReport {
             shard_id,
             retain_from_sequence,
             max_entries_per_round,
             records_before: dropped_records.saturating_add(records_before),
-            records_after: retained.len(),
+            records_after: retained_records,
             records_removed: dropped_records.saturating_add(removed_from_active),
             removable_records_before_budget: dropped_records
                 .saturating_add(removable_records_before_budget),
