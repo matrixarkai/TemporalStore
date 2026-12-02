@@ -516,9 +516,10 @@ jobs:
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
-      - name: Build the stream control test binary
+      - name: Build the release test binary
         id: stream_test_build
-        timeout-minutes: 40
+        # Keep cold-cache compilation outside the stream controls' runtime budget.
+        timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
       - name: Stream flush rollover and close controls

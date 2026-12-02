@@ -2561,9 +2561,13 @@ mod off_guard_finish_tests {
     }
 
     fn check(engine: &TemporalEngine, updated: bool) {
+        check_key_zero(engine, updated.then_some(b"later".as_slice()));
+    }
+
+    fn check_key_zero(engine: &TemporalEngine, key_zero: Option<&[u8]>) {
         engine.cache().invalidate_shard(1).unwrap();
         for index in 0..8 {
-            let expected = if updated && index == 0 { b"later".to_vec() }
+            let expected = if index == 0 && key_zero.is_some() { key_zero.unwrap().to_vec() }
                 else { format!("value-{index}").into_bytes() };
             let response = engine.execute(ExecuteRequest {
                 shard_id: 1, command: Command::StringGet { key: format!("key-{index}") },
@@ -2599,13 +2603,17 @@ mod off_guard_finish_tests {
     }
 
     fn reopen(root: &std::path::Path, engine: TemporalEngine, updated: bool) -> TemporalEngine {
-        check(&engine, updated);
+        reopen_key_zero(root, engine, updated.then_some(b"later".as_slice()))
+    }
+
+    fn reopen_key_zero(root: &std::path::Path, engine: TemporalEngine, key_zero: Option<&[u8]>) -> TemporalEngine {
+        check_key_zero(&engine, key_zero);
         drop(engine);
         let recovered = TemporalEngine::with_local_dirs(
             1 << 20, root.join("restart-cache"), root.join("blocks"), root.join("indexes"),
         );
         recovered.load_shard(1);
-        check(&recovered, updated);
+        check_key_zero(&recovered, key_zero);
         recovered
     }
 
@@ -2845,7 +2853,7 @@ mod off_guard_finish_tests {
         })));
         engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
         OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take());
-        let recovered = reopen(root.path(), engine, false);
+        let recovered = reopen_key_zero(root.path(), engine, Some(b"replaced-before-the-choice"));
         let response = recovered.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringGet { key: "key-0".into() },
