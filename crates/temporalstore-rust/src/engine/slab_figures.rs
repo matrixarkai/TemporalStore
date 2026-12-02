@@ -49,6 +49,25 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// PLANT for `the_in_memory_slab_figures_never_call_a_slab_stale_that_the_tally_omits`: let the tally
+// alone authorize a stale slab again, as the first version of this file did.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLANT_THE_TALLY_ALONE_AUTHORIZES_STALE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn tally_alone_authorizes_stale() -> bool {
+    #[cfg(test)]
+    {
+        PLANT_THE_TALLY_ALONE_AUTHORIZES_STALE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 impl TemporalEngine {
     /// The slab figures from the catalog and the shard's live tally. `None` when the shard's tally
     /// is not derived yet: an empty tally cannot be told from a shard with no live blocks, which
@@ -88,6 +107,7 @@ impl TemporalEngine {
             if row.state != BlockStoreSlabState::DelayedDestroy
                 && !live.contains_key(&row.block_slab_id)
                 && !pinned.contains(&row.block_slab_id)
+                && !tally_alone_authorizes_stale()
             {
                 return None;
             }
@@ -102,6 +122,9 @@ impl TemporalEngine {
                 }
                 BlockStoreSlabState::Sealed if row.owned && !row.writer => {
                     let (refs, bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
+                    if tally_alone_authorizes_stale() && refs == 0 && !pinned.contains(&row.block_slab_id) {
+                        figures.stale_block_slab_ids.push(row.block_slab_id);
+                    }
                     // A dead block is on the slab when its stored bytes exceed what is live.
                     if refs == 0 || bytes < row.stored_record_bytes {
                         figures.reclaim_candidate_count += 1;
