@@ -66,6 +66,7 @@ fn a_torn_threshold_flush_keeps_its_admitted_receipt_but_not_a_durable_receipt()
     let _threshold = FlushThreshold::new(1);
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     set_torn_batch_write(3);
     let (record, log_id) = store.append_for_group_commit_with_location(1, command(1), vec![], vec![]).unwrap();
     assert_eq!(record.sequence, 1);
@@ -138,6 +139,7 @@ fn threshold_failure_reporting_releases_the_selected_writer_before_peer_progress
     let _threshold = FlushThreshold::new(1);
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     let (arrived, waiting) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -189,6 +191,7 @@ fn cold_unaccepted_and_unbuffered_appends_still_return_errors() {
         let blocked = dir.path().join("not-a-directory");
         std::fs::write(&blocked, b"blocked").unwrap();
         let store = LocalWriteAheadLogStore::new(&blocked);
+        store.disable_background_flush_for_test();
         assert!(store.append_for_group_commit_with_location(1, command(1), vec![], vec![]).is_err());
         assert_eq!(store.cached_last_sequence(1), 0);
         assert_eq!(store.shard_writer(1).lock_inner_raw().pending_total, 0);
@@ -203,6 +206,7 @@ fn a_cross_block_append_does_not_admit_past_a_failed_prior_drain() {
     let _threshold = FlushThreshold::new(usize::MAX);
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
+    store.disable_background_flush_for_test();
     buffer(&store, 1, 1);
     let owner = store.shard_writer(1);
     let before = owner.lock_inner_raw().pending_by_shard[&1].bytes.clone();
