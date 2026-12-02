@@ -558,6 +558,44 @@ jobs:
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
+      - name: Stream flush rollover and close controls
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/stream-state-controls"
+          passed=0
+          for name in \
+            a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call \
+            a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another \
+            a_tail_reader_sees_the_inflight_prefix_and_later_buffer_without_waiting_for_storage \
+            rollover_keeps_buffering_and_tail_reads_open_until_the_successor_is_published \
+            a_fence_lost_during_roll_releases_waiters_without_publishing_the_buffer \
+            an_unwinding_storage_operation_makes_the_log_stale_instead_of_reusing_an_unknown_tail \
+            close_fences_new_appends_before_it_waits_for_storage \
+            a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment \
+            an_unwinding_close_releases_its_drain_ownership
+          do
+            selector="durable_log::tests::$name"
+            log="$RUNNER_TEMP/stream-state-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            grep -Fqx "test $selector ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ' "$log"
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 9
+
+      - name: Archive stream state controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-state-controls
+          path: ${{ runner.temp }}/stream-state-controls/
+          if-no-files-found: error
+
       - name: Node-local WAL cursor controls
         timeout-minutes: 30
         env:
