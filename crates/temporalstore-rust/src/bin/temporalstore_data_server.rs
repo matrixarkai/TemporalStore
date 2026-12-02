@@ -214,6 +214,10 @@ fn main() {
         matches!(storage_backend, StorageBackend::MatrixObject { .. } | StorageBackend::SharedPath { .. }),
         std::env::var("TS_SERVED_ROOTS").ok().as_deref(),
     );
+    if serve_roots && env_bool("TS_SERVER_RAFT", false) {
+        eprintln!("refusing to start: TS_SERVED_ROOTS=1 on a shared backend requires TS_SERVER_RAFT=false");
+        std::process::exit(2);
+    }
     if serve_roots {
         let roots = temporalstore_rust::served_roots::SharedRoots::under(
             std::path::Path::new(&index_dir),
