@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import time
 
 from test_rebalance_failover import admin_token, request, wait_for
 
@@ -115,9 +116,11 @@ def main():
         wait_for("two shards in joint consensus simultaneously",
                  lambda: all(membership(nodes, True) for nodes in groups.values()))
         original = wait_for("active metadata leader", leader)
+        failure_started = time.monotonic()
         processes[original].kill()
         processes[original].wait(timeout=10)
         successor = wait_for("successor metadata leader", leader)
+        successor_ready = time.monotonic()
         assert successor != original
         for shard, nodes in groups.items():
             wait_for(f"committed replacement voters for shard {shard}", lambda: membership(nodes, False))
@@ -135,6 +138,8 @@ def main():
 
             wait_for(f"acknowledged value survives on shard {shard}", retained_probe)
         print(f"Metadata leader {successor} completed both moves after leader {original} stopped.", flush=True)
+        print(f"successor_ms={(successor_ready - failure_started) * 1000:.1f} "
+              f"both_verified_ms={(time.monotonic() - failure_started) * 1000:.1f}", flush=True)
     finally:
         for process in processes.values():
             if process.poll() is None:
