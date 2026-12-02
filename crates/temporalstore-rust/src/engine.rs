@@ -8301,10 +8301,7 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
+    crate::storage_clock::unix_ms()
 }
 
 /// Configurable, reference-style temporal-compression trigger for one context node.

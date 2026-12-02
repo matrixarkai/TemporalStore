@@ -322,6 +322,10 @@ fn log(engine: &TemporalEngine) -> Vec<crate::wal::WriteAheadLogRecord> {
 
 #[test]
 fn the_old_and_the_new_filing_store_the_same() {
+    crate::storage_clock::with_fixed_time(1_796_238_087_000, assert_filing_stores_match);
+}
+
+fn assert_filing_stores_match() {
     const BOUND: usize = 40;
     let dir_old = tempfile::tempdir().unwrap();
     let dir_new = tempfile::tempdir().unwrap();
