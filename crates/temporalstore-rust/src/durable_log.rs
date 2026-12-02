@@ -31,7 +31,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -363,6 +363,11 @@ struct State {
     /// Everything appended so far, and the part of it on the store.
     incoming: Position,
     durable: Position,
+    /// Bytes at the FRONT of `buffer` that one flush is writing to the store right now, with the
+    /// position the log reaches once they are durable. They stay in `buffer` until published, so
+    /// `buffer` always starts at `durable.length`. Zero: no flush in flight.
+    inflight: usize,
+    inflight_end: Position,
     buffer: Vec<u8>,
     /// Segments readable by `read_at` and `records`, oldest first. The last is the current one.
     segments: Vec<LogSegment>,
@@ -374,6 +379,11 @@ struct Inner {
     name: String,
     options: LogOptions,
     state: Mutex<State>,
+    /// Signalled when a flush in flight ends, so a commit that rides it can look again.
+    flushed: Condvar,
+    /// A test holds the storage append open here, outside the state lock.
+    #[cfg(test)]
+    append_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub struct DurableLog {
@@ -401,9 +411,14 @@ fn open_log(
             segment_physical: 0,
             incoming: Position::default(),
             durable: Position::default(),
+            inflight: 0,
+            inflight_end: Position::default(),
             buffer: Vec::new(),
             segments: Vec::new(),
         }),
+        flushed: Condvar::new(),
+        #[cfg(test)]
+        append_gate: Mutex::new(None),
     });
     if read_only {
         inner.load_read_only()?;
@@ -424,12 +439,13 @@ fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
         .spawn(move || loop {
             std::thread::sleep(interval);
             let Some(inner) = inner.upgrade() else { return };
-            let mut state = inner.lock();
+            let state = inner.lock();
             if state.closed {
                 return;
             }
-            if !state.buffer.is_empty() && !state.stale {
-                let _ = inner.flush(&mut state);
+            if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0 {
+                let target = state.incoming.length;
+                let _ = inner.flush(state, target);
             }
         })
         .expect("the log flush thread starts");
@@ -648,41 +664,92 @@ impl Inner {
         self.start_segment(state, current.blob_id + 1, live, current.obsolete_blobs.clone())
     }
 
-    /// Append the whole buffer to the store.
-    fn flush(&self, state: &mut State) -> LogResult<()> {
-        if state.stale {
-            return Err(LogError::Stale);
-        }
-        if state.buffer.is_empty() {
-            return Ok(());
-        }
-        let size = state.buffer.len() as u64;
-        let written_since_header = state.segment_physical - state.segments.last().map(|p| p.data_start).unwrap_or(0);
-        if written_since_header > 0 && state.segment_physical + size > self.options.max_segment_bytes {
-            self.roll(state)?;
-        }
-        let mut last_error = None;
-        for attempt in 0..FLUSH_ATTEMPTS {
-            if attempt > 0 {
-                self.roll(state)?;
+    /// Make everything up to log offset `target` durable and return the state guard again.
+    ///
+    /// ONE FLUSH IS IN FLIGHT AT A TIME, AND IT RUNS WITHOUT THE STATE LOCK. The leader takes the
+    /// bytes buffered so far, marks them in flight, releases the lock for the storage append, and
+    /// relocks to publish `durable` and drop exactly the bytes it wrote. A writer that only wants
+    /// to buffer takes the lock, frames, and returns; a commit that finds a flush in flight waits
+    /// for it and looks again, and leads the next one if its bytes were not covered. The bytes in
+    /// flight stay at the front of `buffer` until published, so a reader of the tail still sees
+    /// them. A rare roll to a new segment still runs under the lock.
+    fn flush<'a>(&'a self, mut state: MutexGuard<'a, State>, mut target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+        let mut failures = 0_usize;
+        loop {
+            if state.stale {
+                return (state, Err(LogError::Stale));
             }
-            match self.storage.append(&state.segment_key, &state.buffer) {
+            if state.durable.length >= target || state.buffer.is_empty() {
+                return (state, Ok(()));
+            }
+            if state.inflight > 0 {
+                state = self.flushed.wait(state).expect("log state poisoned");
+                continue;
+            }
+            let size = state.buffer.len();
+            if failures > 0 {
+                if let Err(error) = self.roll(&mut state) {
+                    return (state, Err(error));
+                }
+            } else {
+                let written_since_header =
+                    state.segment_physical - state.segments.last().map(|p| p.data_start).unwrap_or(0);
+                if written_since_header > 0 && state.segment_physical + size as u64 > self.options.max_segment_bytes {
+                    if let Err(error) = self.roll(&mut state) {
+                        return (state, Err(error));
+                    }
+                }
+            }
+            // Take what is buffered; the key is read now because a roll changes it.
+            state.inflight = size;
+            state.inflight_end = state.incoming;
+            let key = state.segment_key.clone();
+            let bytes = state.buffer.clone();
+            drop(state);
+            // If the append panics, the flush in flight must still end, or every waiter hangs.
+            let in_flight = InflightGuard { inner: self, armed: true };
+            #[cfg(test)]
+            {
+                let gate = self.append_gate.lock().expect("gate poisoned").clone();
+                if let Some(gate) = gate {
+                    gate();
+                }
+            }
+            let result = self.storage.append(&key, &bytes);
+            let mut in_flight = in_flight;
+            in_flight.armed = false;
+            state = self.lock();
+            state.inflight = 0;
+            match result {
                 Ok(_) => {
-                    let crossed = state.durable.length / BS != state.incoming.length / BS;
-                    let truncated = if crossed { state.incoming.truncated } else { state.durable.truncated };
-                    state.durable = Position { truncated, ..state.incoming };
-                    state.segment_physical += size;
-                    state.buffer.clear();
-                    return Ok(());
+                    let end = state.inflight_end;
+                    let crossed = state.durable.length / BS != end.length / BS;
+                    let truncated = if crossed { end.truncated } else { state.durable.truncated };
+                    state.durable = Position { truncated, ..end };
+                    state.segment_physical += size as u64;
+                    state.buffer.drain(..size);
+                    failures = 0;
+                    // Bytes buffered during the flush that already make a full batch go out now:
+                    // nothing else would send them when no flush loop runs.
+                    if state.buffer.len() >= self.options.flush_batch_bytes {
+                        target = target.max(state.incoming.length);
+                    }
+                    self.flushed.notify_all();
                 }
                 Err(error @ LogError::Fenced { .. }) => {
                     state.stale = true;
-                    return Err(error);
+                    self.flushed.notify_all();
+                    return (state, Err(error));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    self.flushed.notify_all();
+                    failures += 1;
+                    if failures >= FLUSH_ATTEMPTS {
+                        return (state, Err(error));
+                    }
+                }
             }
         }
-        Err(last_error.expect("a failed flush has an error"))
     }
 
     /// Frame one record into the buffer: the fast path when it fits in the
@@ -881,6 +948,22 @@ impl Inner {
     }
 }
 
+/// Ends a flush in flight if the storage call unwinds, so waiters see a failure and not a hang.
+struct InflightGuard<'a> {
+    inner: &'a Inner,
+    armed: bool,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.inflight = 0;
+            self.inner.flushed.notify_all();
+        }
+    }
+}
+
 fn decode_footer(slot: &[u8]) -> LogResult<BlockFooter> {
     let n = slot.len();
     let proto_len = u32::from_le_bytes(slot[n - 8..n - 4].try_into().unwrap()) as usize;
@@ -1073,8 +1156,10 @@ impl DurableLog {
             return Err(LogError::Stale);
         }
         let id = self.inner.frame(&mut state, parts);
-        if state.buffer.len() >= self.inner.options.flush_batch_bytes {
-            self.inner.flush(&mut state)?;
+        if state.buffer.len() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
+            let target = state.incoming.length;
+            let (_state, result) = self.inner.flush(state, target);
+            result?;
         }
         Ok(id)
     }
@@ -1083,11 +1168,12 @@ impl DurableLog {
         if self.inner.options.read_only {
             return Ok(());
         }
-        let mut state = self.inner.lock();
+        let state = self.inner.lock();
         if state.stale {
             return Err(LogError::Stale);
         }
-        self.inner.flush(&mut state)
+        let target = state.incoming.length;
+        self.inner.flush(state, target).1
     }
 
     pub fn truncate_before(&self, offset: u64) -> LogResult<()> {
@@ -1161,7 +1247,10 @@ impl DurableLog {
         let result = if self.inner.options.read_only || state.stale {
             Ok(())
         } else {
-            self.inner.flush(&mut state)
+            let target = state.incoming.length;
+            let (guard, result) = self.inner.flush(state, target);
+            state = guard;
+            result
         };
         state.closed = true;
         result

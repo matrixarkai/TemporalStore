@@ -371,3 +371,79 @@ fn the_test_default_store_is_matrixobject() {
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "nothing was written to local files");
     assert!(!logs.storage().list("a/").unwrap().is_empty());
 }
+
+/// Hold the next storage append of `log` open, outside the state lock. Returns a receiver that
+/// gets one message per append that enters the hold, and the sender that releases it.
+fn hold_appends(log: &DurableLog) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(entered_tx);
+    let release_rx = Mutex::new(release_rx);
+    let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        entered_tx.lock().unwrap().send(()).ok();
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    });
+    *log.inner.append_gate.lock().unwrap() = Some(gate);
+    (entered_rx, release_tx)
+}
+
+#[test]
+fn a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call() {
+    on_both(|store, logs| {
+        let log = Arc::new(logs.open_log(&LogFence::default(), "a/", quiet()).unwrap());
+        let first = log.append_parts(&[b"first"]).unwrap();
+        let (entered, release) = hold_appends(&log);
+        let committer = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || log.commit())
+        };
+        entered.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{store}: no flush began"));
+        // The flush is now inside the storage call. A writer must not wait for it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || done_tx.send(log.append_parts(&[b"second"])).ok())
+        };
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| panic!("{store}: a buffering writer waited for the flush in flight"))
+            .unwrap();
+        writer.join().unwrap();
+        release.send(()).unwrap();
+        committer.join().unwrap().unwrap();
+        // The flush made durable exactly what it wrote: the second record is still buffered.
+        let stats = log.stats();
+        assert!(stats.durable_length < stats.length, "{store}: the flush drained bytes it did not write");
+        assert_eq!(log.records(0, u64::MAX).unwrap(), vec![(first, b"first".to_vec())], "{store}");
+        log.commit().unwrap();
+        assert_eq!(
+            log.records(0, u64::MAX).unwrap(),
+            vec![(first, b"first".to_vec()), (second, b"second".to_vec())],
+            "{store}"
+        );
+    });
+}
+
+#[test]
+fn a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another() {
+    on_both(|store, logs| {
+        let log = Arc::new(logs.open_log(&LogFence::default(), "a/", quiet()).unwrap());
+        log.append_parts(&[b"one"]).unwrap();
+        let (entered, release) = hold_appends(&log);
+        let leader = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || log.commit())
+        };
+        entered.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{store}: no flush began"));
+        let rider = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || log.commit())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+        leader.join().unwrap().unwrap();
+        rider.join().unwrap().unwrap();
+        assert!(entered.try_recv().is_err(), "{store}: the rider started a second append");
+        assert_eq!(log.stats().durable_length, log.stats().length, "{store}");
+    });
+}
