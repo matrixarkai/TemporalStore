@@ -997,6 +997,19 @@ impl RaftClusterInner {
             .count()
     }
 
+    pub(super) fn voters_matching_proposal(&self, index: u64) -> usize {
+        self.nodes.iter()
+            .filter(|(id, node)| {
+                node.replica_role.participates_in_quorum()
+                    && if **id == self.leader_id {
+                        node.role == RaftRole::Leader && node_next_log_index(node) > index
+                    } else {
+                        node.pipeline_state.match_index >= index
+                    }
+            })
+            .count()
+    }
+
     pub(super) fn required_majority(&self) -> usize {
         self.joint_membership
             .as_ref()
