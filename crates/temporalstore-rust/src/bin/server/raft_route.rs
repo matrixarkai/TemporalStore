@@ -46,7 +46,25 @@ fn handle_server_raft_route(
     state: &ServerRaftState,
     request: &HttpRequest,
 ) -> Option<(u16, Vec<u8>)> {
-    let response = match (request.method.as_str(), request.path.as_str()) {
+    let path = match (request.method.as_str(), request.path.strip_prefix("/raft/shards/")) {
+        ("GET", Some(scoped_path)) => {
+            let (shard_id, endpoint) = scoped_path.split_once('/')?;
+            let path = match endpoint {
+                "status" => "/raft/status",
+                "rebalance/membership" => "/raft/rebalance/membership",
+                _ => return None,
+            };
+            if shard_id.parse::<u64>().ok() != Some(state.raft_shard_id) {
+                return Some(json_response(
+                    409,
+                    &Status::error("wrong_shard", "request does not match the local Raft shard"),
+                ));
+            }
+            path
+        }
+        _ => request.path.as_str(),
+    };
+    let response = match (request.method.as_str(), path) {
         ("GET", "/raft/status") => json_response(200, &state.runtime.status()),
         ("GET", "/raft/rebalance/membership") => {
             match state.runtime.cluster().rebalance_membership_observation(state.raft_shard_id) {

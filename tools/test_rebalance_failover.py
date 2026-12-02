@@ -162,6 +162,19 @@ def main():
         for node in addresses:
             start(node)
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
+        leader_address = addresses[original_leader]
+        scoped = request(leader_address, f"/raft/shards/{shard_id}/rebalance/membership")
+        assert scoped["shard_id"] == shard_id
+        assert scoped["leader_id"] == original_leader
+        status = request(leader_address, f"/raft/shards/{shard_id}/status")
+        assert status["leader_id"] == original_leader
+        for endpoint in ("status", "rebalance/membership"):
+            try:
+                request(leader_address, f"/raft/shards/{shard_id + 999}/{endpoint}")
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+            else:
+                raise AssertionError(f"wrong shard accepted for {endpoint}")
         try:
             request(addresses[original_leader], "/raft/rebalance/change_voters", {}, authenticate=False)
         except urllib.error.HTTPError as error:

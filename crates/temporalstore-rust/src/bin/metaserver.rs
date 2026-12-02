@@ -10,7 +10,7 @@ use temporalstore_rust::env_flag::env_bool;
 use temporalstore_rust::http::{
     get_json_with_options, json_response, parse_json, post_json_with_options,
     post_json_with_options_and_headers, serve,
-    serve_with_stream_handler, HttpRequest, HttpRequestOptions, RequestHead, StreamAction,
+    serve_with_stream_handler, HttpError, HttpRequest, HttpRequestOptions, RequestHead, StreamAction,
     StreamTransfer,
 };
 use temporalstore_rust::meta::MetaRaftLeaderResponse;
@@ -1233,13 +1233,31 @@ fn confirm_rebalance_voters(
     }).map(|(leader_term, _)| leader_term)
 }
 
+fn get_shard_raft_json<T: serde::de::DeserializeOwned>(
+    addr: &str,
+    shard_id: u64,
+    endpoint: &str,
+    http: HttpRequestOptions,
+) -> Result<T, HttpError> {
+    let path = format!("/raft/shards/{shard_id}/{endpoint}");
+    match get_json_with_options(addr, &path, http) {
+        Err(HttpError::BadResponse(status))
+            if status.starts_with("HTTP/1.1 404 ") || status.starts_with("HTTP/1.0 404 ") =>
+        {
+            // Older datanodes only serve unscoped routes.
+            get_json_with_options(addr, &format!("/raft/{endpoint}"), http)
+        }
+        result => result,
+    }
+}
+
 fn observe_rebalance_membership(
     addr: &str,
     shard_id: u64,
     http: HttpRequestOptions,
 ) -> Option<RebalanceMembershipObservation> {
-    let mut observed = get_json_with_options::<RebalanceMembershipObservation>(
-        addr, "/raft/rebalance/membership", http,
+    let mut observed = get_shard_raft_json::<RebalanceMembershipObservation>(
+        addr, shard_id, "rebalance/membership", http,
     ).ok()?;
     observed.voters.sort_unstable();
     if !observed.status.ok || observed.shard_id != shard_id
@@ -1376,7 +1394,7 @@ fn initialize_raft_rebalance_candidate(
     {
         return false;
     }
-    let Ok(raft) = get_json_with_options::<RaftClusterStatus>(&source_addr, "/raft/status", http) else {
+    let Ok(raft) = get_shard_raft_json::<RaftClusterStatus>(&source_addr, shard_id, "status", http) else {
         return false;
     };
     if !raft.has_majority || raft.leader_id != source_membership.leader_id
@@ -1486,8 +1504,8 @@ fn admit_raft_rebalance_move(
     {
         return false;
     }
-    let Ok(raft) = get_json_with_options::<RaftClusterStatus>(
-        &source.server_addr, "/raft/status", http_options,
+    let Ok(raft) = get_shard_raft_json::<RaftClusterStatus>(
+        &source.server_addr, topology.shard_id, "status", http_options,
     ) else {
         return false;
     };
