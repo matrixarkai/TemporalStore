@@ -76,7 +76,13 @@ impl Rpc {
             },
             local_admin_enabled: false, blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
         };
-        let executor = DataNodeExecutor { runtime, raft: Some(raft) };
+        let executor = DataNodeExecutor {
+            runtime,
+            raft: Some(Arc::new(ServerRaftGroups {
+                primary_shard_id: 1,
+                groups: std::collections::BTreeMap::from([(1, raft)]),
+            })),
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let worker = tokio::spawn(Server::builder()
