@@ -58,9 +58,25 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a bucket that already holds a claim keeps it when a value is moved out of the log, even
+    /// when that claim is newer than the record the value came from -- the shape this replaced.
+    pub(crate) static MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn moved_claim_left_unknown() -> bool {
     #[cfg(test)]
     if MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(std::cell::Cell::get) {
+        return true;
+    }
+    false
+}
+
+fn moved_claim_keeps_a_later_one() -> bool {
+    #[cfg(test)]
+    if MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT.with(std::cell::Cell::get) {
         return true;
     }
     false
@@ -3478,10 +3494,15 @@ impl TemporalEngine {
         // re-filed bucket added nothing to the undumped figures and the reclaim plan could not name
         // its floor, so only a forced dump cleared it. Claiming the source record keeps the log from
         // that record on until a dump captures the new address -- the crash order above -- and ranks
-        // the bucket among the dirty ones by the age of what it holds. An earlier claim stands.
+        // the bucket among the dirty ones by the age of what it holds. An OLDER claim stands; a
+        // LATER one does not. The record this value came from is what the last dump's record for the
+        // bucket still names, so a bucket whose claim is newer than it (a write dirtied the bucket
+        // after that dump) would let the log be trimmed past the record before a dump captures the
+        // new address, and a reload would find the value nowhere.
         if let Some(sequence) = moved_from.filter(|_| !moved_claim_left_unknown()) {
             if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
-                if bucket.dirty() && bucket.first_dirty_wal_sequence == 0 {
+                let claim = bucket.first_dirty_wal_sequence;
+                if bucket.dirty() && (claim == 0 || (claim > sequence && !moved_claim_keeps_a_later_one())) {
                     bucket.first_dirty_wal_sequence = sequence;
                 }
             }

@@ -12,7 +12,7 @@
 //! PLANT: `MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT` leaves the claim at 0, and the second test requires
 //! the old shape -- a dirty bucket with no claim -- so the first test's assertion can fail.
 
-use crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT;
+use crate::engine::{MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT, MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT};
 use crate::engine::{Command, ExecuteRequest, TemporalEngine};
 
 const SHARD: u64 = 1;
@@ -24,7 +24,21 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         dir.join("blocks"),
         dir.join("indexes"),
     );
-    engine.load_shard(SHARD);
+    // Routing buckets 0..1023, so that two keys can share a bucket.
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: SHARD,
+        table_name: "moved-claim".to_string(),
+        shard_uri: "local://moved-claim/1".to_string(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 1023,
+        readonly: false,
+        load_version: 1,
+        local_node_id: Some(1),
+    });
+    assert!(loaded.status.ok, "load shard {SHARD}: {:?}", loaded.status);
+    // THE LOG CARRIES VALUES, as it does on a server: a string stays in its log record until a move.
+    let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+    assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: SHARD, config }).ok);
     engine
 }
 
@@ -81,5 +95,78 @@ fn reading_a_moved_bucket_as_unclaimed_restores_the_claim_zero_refile() {
     assert!(
         engine.has_dirty_bucket_without_wal_claim(SHARD),
         "PLANT: with the claim left unknown the move must re-file a bucket with no claim"
+    );
+}
+
+/// Two keys of one routing bucket.
+fn two_keys_in_one_bucket(engine: &TemporalEngine) -> (String, String) {
+    let mut first_of = std::collections::BTreeMap::new();
+    for index in 0..8192 {
+        let key = format!("shared-{index:05}");
+        let bucket = engine.routing_bucket_for_key(SHARD, &key);
+        if let Some(other) = first_of.insert(bucket, key.clone()) {
+            return (other, key);
+        }
+    }
+    panic!("no two keys shared a routing bucket");
+}
+
+fn set(engine: &TemporalEngine, key: &str, byte: u8) {
+    let response = engine.execute(ExecuteRequest {
+        shard_id: SHARD,
+        command: Command::StringSet { key: key.to_string(), value: vec![byte; 128] },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+}
+
+/// A value is written and dumped, a NEWER write dirties its bucket, then the value is moved out of
+/// the log. Returns (the source record's sequence, the bucket's claim after the move).
+fn claim_after_moving_under_a_later_claim(dir: &std::path::Path, plant: bool) -> (u64, u64) {
+    let engine = open(dir);
+    let (older, newer) = two_keys_in_one_bucket(&engine);
+    set(&engine, &older, b'a');
+    engine.write_ahead_log_store().flush(SHARD).unwrap();
+    let source = engine.write_ahead_log_store().stats_without_rescan(SHARD).last_sequence;
+    set(&engine, &newer, b'b');
+    engine.write_ahead_log_store().flush(SHARD).unwrap();
+    let dirty: Vec<u32> = engine.shards.with_state(SHARD, |state| {
+        state
+            .map(|shard| shard.bucket_index.bucket_map.dirty_buckets_by_claim().iter().map(|(_, bucket)| *bucket).collect())
+            .unwrap_or_default()
+    });
+    assert!(!dirty.is_empty(), "CONTROL: the writes dirtied no bucket");
+    engine.dump_without_moving_for_test(SHARD, dirty);
+    assert_eq!(engine.dirty_bucket_count(SHARD), 0, "CONTROL: the dump left a bucket dirty");
+    // The later write: the bucket is dirty again, claiming a record after the older value's.
+    set(&engine, &newer, b'c');
+    engine.write_ahead_log_store().flush(SHARD).unwrap();
+    let later = engine.oldest_dirty_claim(SHARD).expect("the later write left no claim");
+    assert!(later > source, "CONTROL: the bucket's claim {later} is not later than the source record {source}");
+
+    MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT.with(|cell| cell.set(plant));
+    let moved = engine.materialize_periodic_resident_blocks(SHARD, 0);
+    MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT.with(|cell| cell.set(false));
+    assert!(moved > 0, "CONTROL: the periodic move moved nothing");
+    (source, engine.oldest_dirty_claim(SHARD).expect("the move left the bucket with no claim"))
+}
+
+#[test]
+fn a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, claim) = claim_after_moving_under_a_later_claim(dir.path(), false);
+    assert!(
+        claim <= source,
+        "the bucket still claims record {claim}, after the record {source} its moved value came from, \
+         so the log can be trimmed past the record the last dump's bucket record names"
+    );
+}
+
+#[test]
+fn a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, claim) = claim_after_moving_under_a_later_claim(dir.path(), true);
+    assert!(
+        claim > source,
+        "PLANT: with a later claim kept the bucket must claim after the source record: {claim} vs {source}"
     );
 }
