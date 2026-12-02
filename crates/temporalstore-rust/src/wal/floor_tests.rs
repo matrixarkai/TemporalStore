@@ -118,3 +118,53 @@ fn a_reader_that_ignores_the_floor_sees_the_hidden_record_again() {
     assert_eq!(FLOOR.clamp_sequence(5), 5);
     assert_eq!(FLOOR.hidden_prefix_bytes(1_000, 500), 0);
 }
+
+#[test]
+fn every_prefix_of_a_written_floor_reads_as_no_higher_a_floor() {
+    // A rename without a data barrier can leave a truncated file. The format is plain decimal, so
+    // every prefix of it parses to a floor that is lower or equal (more records), or to none.
+    let dir = tempfile::tempdir().unwrap();
+    let real = WalFloor { log_id: 123_456, first_sequence: 7_890 };
+    let text = format!("{} {}", real.log_id, real.first_sequence);
+    for cut in 0..=text.len() {
+        std::fs::write(floor_path(dir.path(), 3), &text.as_bytes()[..cut]).unwrap();
+        let read = read_floor(dir.path(), 3);
+        assert!(
+            read.log_id <= real.log_id && read.first_sequence <= real.first_sequence,
+            "prefix {cut} read a higher floor: {read:?}"
+        );
+    }
+}
+
+#[test]
+fn hiding_and_clamping_agree_below_the_floor() {
+    for value in [0u64, 1, 40, 41, 4_095, 4_096, 9_000] {
+        assert_eq!(FLOOR.hides_log_id(value), FLOOR.clamp_log_id(value) != value);
+        assert_eq!(FLOOR.hides_sequence(value), FLOOR.clamp_sequence(value) != value);
+    }
+}
+
+#[test]
+fn a_raise_beyond_what_is_retained_or_dumped_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // The floor's sequence (41) is above the retention floor (30): a record still needed would go.
+    assert!(raise_floor(dir.path(), 3, FLOOR, 30, u64::MAX).is_err());
+    // Or above what a dump reflects (through 39 -> 40 is the most that may go).
+    assert!(raise_floor(dir.path(), 3, FLOOR, u64::MAX, 39).is_err());
+    assert!(read_floor(dir.path(), 3).is_none());
+    // Within both bounds it is written.
+    assert!(raise_floor(dir.path(), 3, FLOOR, 41, 40).unwrap());
+    // Halves that disagree (sequence falling while the position rises) are refused.
+    let skewed = WalFloor { log_id: 8_192, first_sequence: 10 };
+    assert!(raise_floor(dir.path(), 3, skewed, u64::MAX, u64::MAX).is_err());
+    assert_eq!(read_floor(dir.path(), 3), FLOOR);
+}
+
+#[test]
+fn a_stale_temp_file_is_removed_when_the_floor_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("shard-3.wal.floor.tmp");
+    std::fs::write(&temp, "1 1").unwrap();
+    assert!(read_floor(dir.path(), 3).is_none());
+    assert!(!temp.exists());
+}
