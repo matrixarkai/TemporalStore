@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use temporalstore_rust::env_flag::env_bool;
 use temporalstore_rust::http::{
-    get_json_with_options, json_response, parse_json, post_json_with_options, serve,
+    get_json_with_options, json_response, parse_json, post_json_with_options,
+    post_json_with_options_and_headers, serve,
     serve_with_stream_handler, HttpRequest, HttpRequestOptions, RequestHead, StreamAction,
     StreamTransfer,
 };
@@ -1050,9 +1051,7 @@ fn dispatch_raft_rebalance_task(
         let Some(addr) = state.topology.member_addr(peer.node_id) else {
             continue;
         };
-        let status = post_status_or_error(
-            addr, "/shards/update_membership", &peer.request, http_options, false,
-        );
+        let status = post_rebalance_status(addr, "/shards/update_membership", &peer.request, http_options);
         accepted |= status.ok || status.code == "shard_not_found";
     }
     if accepted {
@@ -1107,11 +1106,18 @@ fn observe_raft_replacement_membership(
             new_voters: expected.into_iter().collect(),
             finalize,
         };
-        let status = post_status_or_error(addr, "/raft/rebalance/change_voters", &request, http, false);
+        let status = post_rebalance_status(addr, "/raft/rebalance/change_voters", &request, http);
         if !status.ok {
             debug!(code = %status.code, task_id = task.id, "replacement voter proposal deferred");
         }
     }
+}
+
+fn post_rebalance_status<T: serde::Serialize>(
+    addr: &str, path: &str, request: &T, http: HttpRequestOptions,
+) -> Status {
+    post_json_with_options_and_headers(addr, path, request, &temporalstore_rust::meta::admin_auth_header(), http)
+        .unwrap_or_else(|error| Status::error("node_request_failed", error.to_string()))
 }
 
 fn confirm_rebalance_voters(
@@ -1212,8 +1218,9 @@ fn dispatch_raft_source_unload(
         return;
     };
     token.load_version = source.load_version;
-    let Ok(response) = post_json_with_options::<_, UnloadShardResponse>(
-        &source.server_addr, "/shards/unload_rebalance_source", &token, http,
+    let Ok(response) = post_json_with_options_and_headers::<_, UnloadShardResponse>(
+        &source.server_addr, "/shards/unload_rebalance_source", &token,
+        &temporalstore_rust::meta::admin_auth_header(), http,
     ) else {
         return;
     };

@@ -778,9 +778,18 @@ fn main() {
     let handler_block_runtime = Arc::clone(&blob_runtime);
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
+    let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head, transfer| {
+            if matches!(head.path.as_str(),
+                "/raft/rebalance/change_voters" | "/shards/update_membership" | "/shards/unload_rebalance_source"
+            ) && rebalance_admin_token.as_deref().is_some_and(|token| head.bearer_token.as_deref() != Some(token))
+            {
+                let _ = transfer.drain_body();
+                write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid metaserver admin token"));
+                return StreamAction::Handled;
+            }
             if let StreamAction::Handled = context_explicit_route::handle(&stream_context_engine, head, transfer) {
                 return StreamAction::Handled;
             }
