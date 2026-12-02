@@ -49,6 +49,6 @@ impl BlockStore {
 /// The bytes a slab holds for its records: the file length less the owner header an owned slab
 /// starts with. This is the unit the live tally counts (each record's stored length).
 fn stored_record_bytes_of(owner: Option<u64>, physical_bytes: u64) -> u64 {
-    let header = owner.map_or(0, |_| super::block_store_record::OWNED_SLAB_HEADER_LEN as u64);
+    let header = owner.map_or(0, |_| super::record::OWNED_SLAB_HEADER_LEN as u64);
     physical_bytes.saturating_sub(header)
 }
