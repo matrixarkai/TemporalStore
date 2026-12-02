@@ -5388,6 +5388,11 @@ impl LocalWriteAheadLogStore {
         // The whole log, not just its newest piece.
         let length_bytes = wal_all_segment_bytes(&inner.root, shard_id);
         let sealed_bytes = length_bytes.saturating_sub(crate::served_storage::metadata(&path)?.len());
+        // A sealed piece the floor covers still sits on disk until a later pass unlinks it: its
+        // hidden bytes are not part of the log any reader sees.
+        let hidden = wal_hidden_sealed_bytes(&inner.root, shard_id, inner.floor);
+        let length_bytes = length_bytes.saturating_sub(hidden);
+        let sealed_bytes = sealed_bytes.saturating_sub(hidden);
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -6325,6 +6330,22 @@ fn wal_all_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
 /// The log directory's modification time, or `None` when it cannot be read (nothing is then kept).
 fn log_directory_modified(root: &Path) -> Option<SystemTime> {
     crate::served_storage::metadata(root).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// Bytes of this shard's sealed pieces that the truncation floor hides. Zero with no floor. The
+/// piece being written is not counted here: its base is not in its name.
+fn wal_hidden_sealed_bytes(root: &Path, shard_id: ShardId, floor: floor::WalFloor) -> u64 {
+    if floor.is_none() {
+        return 0;
+    }
+    wal_segment_pieces(root, shard_id)
+        .into_iter()
+        .filter_map(|piece| {
+            let base = piece.starts_at?;
+            let len = crate::served_storage::metadata(&piece.path).ok()?.len();
+            Some(floor.hidden_prefix_bytes(base, len))
+        })
+        .sum()
 }
 
 /// Bytes of this shard's sealed pieces only: every piece but the one being written.
