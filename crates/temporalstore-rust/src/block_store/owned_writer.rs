@@ -355,7 +355,7 @@ pub(super) fn check_imported_slab_owner(
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             if let Some(owner) = owner {
-                match crate::served_storage::open_read(slab_path_of(root, Some(owner), id)) {
+                match crate::served_storage::open_read(super::slab_ids::locate_slab_file(root, id)) {
                     Ok(mut file) => {
                         let mut existing = [0; OWNED_SLAB_HEADER_LEN];
                         if file.read_exact(&mut existing).is_err()
@@ -462,7 +462,7 @@ impl OwnedWriter {
         set_slab_state(&mut slabs, id, BlockStoreSlabState::Active);
         slabs.get_mut(&id).unwrap().owner_shard_id = Some(owner);
         self.roll_registered(root, owner, id, slabs.writer_lease(id).unwrap(), |header| {
-            let file = publish_new_header(&slab_path(root, id), header, true)?;
+            let file = publish_new_header(&slab_path_of(root, Some(owner), id), header, true)?;
             crate::served_storage::sync_dir(root)?;
             Ok(file)
         })
@@ -482,7 +482,7 @@ impl OwnedWriter {
         let previous_block_slab_id = previous.unwrap_or(id);
         let header = encode_slab_owner(id, owner);
         let path = slab_path_of(root, Some(owner), id);
-        if crate::served_storage::try_exists(&path)? {
+        if crate::served_storage::try_exists(&path)? || crate::served_storage::try_exists(slab_path_of(root, None, id))? {
             return Err(Error::new(ErrorKind::AlreadyExists, "slab ID already exists").into());
         }
         // A shard's first slab creates the shard's directory, durable in the root first.
@@ -2087,7 +2087,7 @@ mod tests {
             let worker = scope.spawn(move || store_ref.append_block_of_object_for_shard(7,
                 b"leased second", None, None, 1));
             let entered = entered_rx.recv_timeout(Duration::from_secs(5));
-            let bytes = fs::read(slab_path(root.path(), first.block_slab_id()));
+            let bytes = fs::read(slab_path_of(root.path(), Some(7), first.block_slab_id()));
             let import = bytes.as_ref().map(|bytes| store.install_slab_with_format(
                 first.block_slab_id(), bytes, Some(Some(7)), None, false));
             let gc = store.gc_slabs_before_with_live_refs(u64::MAX, []);
@@ -2220,7 +2220,7 @@ mod tests {
         store.sync_durable().unwrap();
         let mut retained = BlockStoreReadSnapshot::new(&store);
         retained.pin(store.capture_slab_read(old.block_slab_id()).unwrap()).unwrap();
-        let bytes = fs::read(slab_path(root.path(), old.block_slab_id())).unwrap();
+        let bytes = fs::read(slab_path_of(root.path(), Some(7), old.block_slab_id())).unwrap();
         assert!(matches!(store.install_slab_with_format(old.block_slab_id(), &bytes,
             Some(Some(7)), None, false), Err(BlockStoreError::Io(error)) if error.kind() == ErrorKind::WouldBlock));
         let report = store.gc_slabs_before_with_live_refs(u64::MAX, []).unwrap();
@@ -2355,8 +2355,9 @@ mod tests {
         // cleanup) in short catalog holds, none of them across file I/O, so it takes the catalog
         // more often than the allocator and the completion alone. What this pins is that every one
         // of those holds finished while the peer writer stayed parked, and that the count does not
-        // drift without someone looking.
-        assert_eq!((completed.1, completed.2), (14, 1), "short catalog holds of one roll, owner lookups");
+        // drift without someone looking. Two of them are the roll recording the shard's slabs in
+        // its meta, once inside the install and once after it (`record_shard_slabs`).
+        assert_eq!((completed.1, completed.2), (16, 1), "short catalog holds of one roll, owner lookups");
         assert!(completed.3);
         assert_eq!(fs::read(cursor_path(root.path(), 42)).unwrap(), peer_cursor);
         let next = append_deferred(&store, 7, b"target owner after roll");
@@ -2910,7 +2911,7 @@ mod tests {
                 if !keep_manifest {
                     fs::remove_file(slab_manifest_path(root)).unwrap();
                 }
-                let path = slab_path(root, id);
+                let path = slab_path_of(root, Some(7), id);
                 let mut header = fs::read(&path).unwrap();
                 header.truncate(length);
                 if length == OWNED_SLAB_HEADER_LEN {
@@ -2946,7 +2947,7 @@ mod tests {
         store.sync_durable().unwrap();
         drop(store);
         assert_eq!(first.block_slab_id(), last.block_slab_id());
-        let path = slab_path(root, middle.block_slab_id());
+        let path = slab_path_of(root, Some(7), middle.block_slab_id());
         let mut damaged = fs::read(&path).unwrap();
         damaged[(middle.offset() + middle.length() - 1) as usize] ^= 1;
         fs::write(&path, &damaged).unwrap();
@@ -3013,7 +3014,7 @@ mod tests {
         drop(store);
         assert_ne!(old.block_slab_id(), new.block_slab_id());
         zero_slab_file(root, old.block_slab_id());
-        let on_disk = fs::read(slab_path(root, old.block_slab_id())).unwrap();
+        let on_disk = fs::read(slab_path_of(root, Some(7), old.block_slab_id())).unwrap();
         assert!(on_disk.iter().all(|byte| *byte == 0), "the slab file was not zeroed");
 
         let reopened = BlockStore::new(root);
@@ -3138,7 +3139,7 @@ mod tests {
         if slab_manifest_path(root).exists() {
             fs::remove_file(slab_manifest_path(root)).unwrap();
         }
-        let path = slab_path(root, 17);
+        let path = slab_path_of(root, Some(42), 17);
         header[0] ^= 1;
         fs::write(&path, header).unwrap();
         let reopened = BlockStore::new(root);
@@ -3272,7 +3273,7 @@ mod tests {
             .unwrap();
         store.sync_durable().unwrap();
         drop(store);
-        let path = slab_path(root, first.block_slab_id());
+        let path = slab_path_of(root, Some(0), first.block_slab_id());
         let committed = fs::read(&path).unwrap();
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(b"TB\x00").unwrap();
@@ -3300,7 +3301,7 @@ mod tests {
                 .unwrap();
             store.sync_durable().unwrap();
             drop(store);
-            let path = slab_path(root, first.block_slab_id());
+            let path = slab_path_of(root, Some(0), first.block_slab_id());
             let committed = fs::read(&path).unwrap();
             let mut incomplete =
                 encode_block_record(b"second frame", 1, None, None, BlockStoreOptions::default())
