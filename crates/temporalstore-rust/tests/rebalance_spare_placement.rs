@@ -49,6 +49,7 @@ fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
         "127.0.0.1:25302",
         "127.0.0.1:25303",
         "127.0.0.1:25304",
+        "127.0.0.1:25300",
     ];
     let register = |node: usize, location: &str| {
         let status = metadata
@@ -133,7 +134,19 @@ fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
         .is_empty());
 
     register(4, "zone1");
-    let (moves, _) = metadata.plan_raft_rebalance_placements(AutoRebalanceOptions::default());
+    register(5, "zone1");
+    for boot_time_ms in [1_000, 2_000] {
+        let response = metadata.server_heartbeat(
+            from_value(json!({
+                "server_addr": addresses[4],
+                "boot_time_ms": boot_time_ms,
+            }))
+            .unwrap(),
+        );
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    let (moves, servers) = metadata.plan_raft_rebalance_placements(AutoRebalanceOptions::default());
+    assert!(!servers.contains_key(&5));
     assert_eq!(moves.len(), 4);
     assert_eq!(
         moves
@@ -149,6 +162,12 @@ fn a_new_datanode_receives_half_the_replicas_in_its_placement_domain() {
         assert_eq!(plan.to_server, addresses[3]);
         assert_eq!(target_node, 4);
     }
+
+    register(5, "zone1");
+    let (moves, servers) = metadata.plan_raft_rebalance_placements(AutoRebalanceOptions::default());
+    assert_eq!(servers.get(&5).map(String::as_str), Some(addresses[4]));
+    assert_eq!(moves.len(), 5);
+    assert!(moves.iter().any(|(_, target)| *target == 5));
 }
 
 #[test]

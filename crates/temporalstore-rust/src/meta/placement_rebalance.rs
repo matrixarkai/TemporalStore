@@ -551,19 +551,29 @@ fn balance_domain(
     }
 }
 
+fn eligible_for_raft_rebalance(server: &ServerMetaInfo) -> bool {
+    server.state == MetaEntityState::Normal && server.node_id != 0 && !server.reboot_detected
+}
+
 impl SingleNodeMeta {
     /// Live placement targets: Normal-state servers with the location they
     /// declared at registration.
     pub fn placement_targets(&self) -> Vec<PlacementTarget> {
         let state = self.inner.read().expect("meta lock poisoned");
-        Self::placement_targets_from_state(&state)
+        Self::placement_targets_from_state(&state, false)
     }
 
-    fn placement_targets_from_state(state: &MetaState) -> Vec<PlacementTarget> {
+    fn placement_targets_from_state(state: &MetaState, raft_only: bool) -> Vec<PlacementTarget> {
         let mut targets = state
             .servers
             .values()
-            .filter(|server| server.state == MetaEntityState::Normal)
+            .filter(|server| {
+                if raft_only {
+                    eligible_for_raft_rebalance(server)
+                } else {
+                    server.state == MetaEntityState::Normal
+                }
+            })
             .map(|server| PlacementTarget {
                 server_addr: server.server_addr.clone(),
                 location: server.location.clone(),
@@ -627,9 +637,8 @@ impl SingleNodeMeta {
 
     pub(crate) fn rebalance_server_addresses(&self) -> BTreeMap<String, u64> {
         let state = self.inner.read().expect("meta lock poisoned");
-        state.servers.values().filter(|server| {
-            server.state == MetaEntityState::Normal && server.node_id != 0 && !server.reboot_detected
-        }).map(|server| (server.server_addr.clone(), server.node_id)).collect()
+        state.servers.values().filter(|server| eligible_for_raft_rebalance(server))
+            .map(|server| (server.server_addr.clone(), server.node_id)).collect()
     }
 
     fn plan_placement_rebalance(
@@ -648,9 +657,7 @@ impl SingleNodeMeta {
                 .collect::<BTreeMap<_, _>>();
             let mut reports = BTreeMap::<ShardId, BTreeSet<String>>::new();
             if balance_only {
-                for server in state.servers.values().filter(|server| {
-                    server.state == MetaEntityState::Normal && !server.reboot_detected
-                }) {
+                for server in state.servers.values().filter(|server| eligible_for_raft_rebalance(server)) {
                     for shard in server.shard_states.iter().filter(|shard| {
                         shard.loaded && shard.raft_role.is_some_and(|role| !role.is_learner)
                     }) {
@@ -663,7 +670,7 @@ impl SingleNodeMeta {
             (
                 owners,
                 Self::shard_placements_from_state(&state),
-                Self::placement_targets_from_state(&state),
+                Self::placement_targets_from_state(&state, balance_only),
                 reports,
             )
         };
