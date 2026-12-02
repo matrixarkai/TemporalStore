@@ -78,10 +78,7 @@ impl Rpc {
         };
         let executor = DataNodeExecutor {
             runtime,
-            raft: Some(Arc::new(ServerRaftGroups {
-                primary_shard_id: 1,
-                groups: std::collections::BTreeMap::from([(1, raft)]),
-            })),
+            raft: Some(Arc::new(ServerRaftGroups::new(1, std::collections::BTreeMap::from([(1, raft)])))),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

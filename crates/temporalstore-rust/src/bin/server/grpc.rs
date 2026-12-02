@@ -187,7 +187,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             )?;
             Ok(raft)
         }) {
-            Ok(raft) => execute_raft_sdk_command(raft, request),
+            Ok(raft) => execute_raft_sdk_command(&raft, request),
             Err(status) => ExecuteResponse {
                 status,
                 response: CommandResponse::Empty,
@@ -208,7 +208,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
         };
         if request.commands.len() > 1 && request.commands.iter().all(is_raft_read_command) {
             let count = request.commands.len();
-            let result = sdk_read_target(raft).and_then(|(cluster, term)| {
+            let result = sdk_read_target(&raft).and_then(|(cluster, term)| {
                 cluster.read_batch_from_replica_with_term(raft.local_node_id, request.commands, term)
             });
             return match result {
@@ -237,7 +237,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             .into_iter()
             .map(|command| {
                 execute_raft_sdk_command(
-                    raft,
+                    &raft,
                     ExecuteRequest {
                         shard_id: request.shard_id,
                         command,

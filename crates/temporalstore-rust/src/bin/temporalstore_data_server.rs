@@ -1092,7 +1092,7 @@ fn main() {
                             )?;
                             Ok(raft_state)
                         }) {
-                            Ok(raft_state) => json_response(200, &execute_via_server_raft(raft_state, req)),
+                            Ok(raft_state) => json_response(200, &execute_via_server_raft(&raft_state, req)),
                             Err(status) => json_response(
                                 200,
                                 &ExecuteResponse {
@@ -3078,16 +3078,23 @@ struct ServerRaftState {
 #[derive(Debug)]
 struct ServerRaftGroups {
     primary_shard_id: ShardId,
-    groups: BTreeMap<ShardId, ServerRaftState>,
+    primary: Arc<ServerRaftState>,
+    groups: arc_swap::ArcSwap<BTreeMap<ShardId, Arc<ServerRaftState>>>,
 }
 
 impl ServerRaftGroups {
-    fn primary(&self) -> &ServerRaftState {
-        &self.groups[&self.primary_shard_id]
+    fn new(primary_shard_id: ShardId, groups: BTreeMap<ShardId, ServerRaftState>) -> Self {
+        let groups: BTreeMap<_, _> = groups.into_iter().map(|(id, group)| (id, Arc::new(group))).collect();
+        let primary = Arc::clone(&groups[&primary_shard_id]);
+        Self { primary_shard_id, primary, groups: arc_swap::ArcSwap::from_pointee(groups) }
     }
 
-    fn for_shard(&self, shard_id: ShardId) -> Result<&ServerRaftState, Status> {
-        self.groups.get(&shard_id).ok_or_else(|| {
+    fn primary(&self) -> &ServerRaftState {
+        &self.primary
+    }
+
+    fn for_shard(&self, shard_id: ShardId) -> Result<Arc<ServerRaftState>, Status> {
+        self.groups.load().get(&shard_id).cloned().ok_or_else(|| {
             Status::error("shard_mismatch", format!("no local Raft group serves shard {shard_id}"))
         })
     }
@@ -3115,19 +3122,19 @@ impl ServerRaftGroups {
                     )),
                 }
             }
-            None if self.groups.len() > 1 => match legacy_raft_peer_shard(request) {
+            None if self.groups.load().len() > 1 => match legacy_raft_peer_shard(request) {
                 Some(Ok(shard_id)) => shard_id,
                 Some(Err(error)) => return Some(json_response(403, &error)),
                 None => self.primary_shard_id,
             },
             None => self.primary_shard_id,
         };
-        let Some(raft) = self.groups.get(&shard_id) else {
+        let Ok(raft) = self.for_shard(shard_id) else {
             return Some(json_response(
                 409, &Status::error("wrong_shard", "no local Raft group matches the request"),
             ));
         };
-        handle_server_raft_route(raft, request)
+        handle_server_raft_route(&raft, request)
     }
 }
 
@@ -3150,18 +3157,18 @@ impl ShardLeadershipSource for RaftShardLeadership {
         limit: usize,
         authorized: &dyn Fn() -> bool,
     ) -> Option<(u64, usize)> {
-        self.groups.groups.get(&budget.shard_id)?
+        self.groups.for_shard(budget.shard_id).ok()?
             .runtime.reclaim_cache_budget(budget, limit, authorized)
     }
 
     fn shard_storage_engine(&self, shard_id: ShardId) -> Option<TemporalEngine> {
-        self.groups.groups.get(&shard_id)?.runtime.cluster().local_replica_engine(shard_id)
+        self.groups.for_shard(shard_id).ok()?.runtime.cluster().local_replica_engine(shard_id)
     }
 
     fn shard_leadership(&self, shard_id: ShardId) -> ShardLeadership {
         // A shard this node's raft does not cover. Consensus has no opinion about it, so
         // neither do we.
-        let Some(group) = self.groups.groups.get(&shard_id) else {
+        let Ok(group) = self.groups.for_shard(shard_id) else {
             return ShardLeadership::Unknown;
         };
         let cluster = group.runtime.cluster();
@@ -3232,7 +3239,7 @@ fn start_server_raft_from_env(
             }
         });
     }
-    Some(Arc::new(ServerRaftGroups { primary_shard_id: raft_shard_id, groups }))
+    Some(Arc::new(ServerRaftGroups::new(raft_shard_id, groups)))
 }
 
 fn start_server_raft_group(
@@ -3434,7 +3441,7 @@ fn send_heartbeat(
         .collect();
     if let Some(groups) = raft_groups {
         for shard in &mut shard_states {
-            let Some(raft) = groups.groups.get(&shard.shard_id) else { continue };
+            let Ok(raft) = groups.for_shard(shard.shard_id) else { continue };
             let status = raft.runtime.status();
             let Some(node) = status.nodes.iter().find(|node| node.node_id == raft.local_node_id) else { continue };
             shard.raft_role = Some(temporalstore_rust::meta::DataRaftShardRole {
@@ -5592,6 +5599,26 @@ mod tests {
             }
         }
         panic!("replica {node_id} did not receive its committed entries");
+    }
+
+    #[test]
+    fn raft_group_lookup_observes_new_registry_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let primary = test_server_raft_state(directory.path(), 1, vec![1], false);
+        let mut added = primary.clone();
+        added.raft_shard_id = 2;
+        let groups = ServerRaftGroups::new(1, BTreeMap::from([(1, primary)]));
+        let original = groups.for_shard(1).unwrap();
+        assert_eq!(groups.for_shard(2).unwrap_err().code, "shard_mismatch");
+
+        groups.groups.store(Arc::new(BTreeMap::from([
+            (1, original.clone()),
+            (2, Arc::new(added)),
+        ])));
+
+        assert!(Arc::ptr_eq(&original, &groups.for_shard(1).unwrap()));
+        assert_eq!(groups.primary().raft_shard_id, 1);
+        assert_eq!(groups.for_shard(2).unwrap().raft_shard_id, 2);
     }
 
     fn test_server_raft_state(
