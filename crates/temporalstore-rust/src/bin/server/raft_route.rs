@@ -48,6 +48,31 @@ fn handle_server_raft_route(
 ) -> Option<(u16, Vec<u8>)> {
     let response = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/raft/status") => json_response(200, &state.runtime.status()),
+        ("GET", "/raft/rebalance/membership") => {
+            match state.runtime.cluster().rebalance_membership_observation(state.raft_shard_id) {
+                Some((membership, term, joint)) => json_response(200, &serde_json::json!({
+                    "status": Status::ok(),
+                    "shard_id": membership.shard_id,
+                    "node_id": state.local_node_id,
+                    "leader_id": membership.leader_id,
+                    "term": term,
+                    "voters": membership.voters,
+                    "joint": joint,
+                })),
+                None => json_response(409, &Status::error(
+                    "membership_unstable", "shard membership is not stable",
+                )),
+            }
+        }
+        ("POST", "/raft/rebalance/change_voters") => {
+            match parse_json::<temporalstore_rust::raft::RebalanceVoterChangeRequest>(&request.body) {
+                Ok(req) => match state.runtime.apply_rebalance_voter_request(req) {
+                    Ok(()) => json_response(200, &Status::ok()),
+                    Err(err) => json_response(200, &Status::error("raft_error", err.to_string())),
+                },
+                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            }
+        }
         ("GET", "/raft/control/matrixraft_runtime_admin")
         | ("POST", "/raft/control/matrixraft_runtime_admin") => json_response(
             200,

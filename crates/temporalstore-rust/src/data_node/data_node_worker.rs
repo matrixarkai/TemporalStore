@@ -139,7 +139,7 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                     "data node unload canceled before lifecycle start",
                 );
             }
-            DataNodeTaskOutput::Unload(unload_shard_with_inner(inner, request.clone(), false))
+            DataNodeTaskOutput::Unload(unload_shard_with_inner(inner, request.clone(), false, None))
         }
         TaskRequest::Execute(request) => {
             if let Err(status) = validate_foreground_write_allowed_inner(

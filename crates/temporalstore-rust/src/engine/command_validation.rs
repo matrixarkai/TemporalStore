@@ -144,7 +144,7 @@ impl<'a> IntoIterator for &'a CommandObjectKeys {
 pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
     match command {
         // Touches no object, so it holds no object keys.
-        Command::LeaderEstablish => CommandObjectKeys::many(Vec::new()),
+        Command::LeaderEstablish | Command::RaftVoterChange { .. } => CommandObjectKeys::many(Vec::new()),
         Command::CommonDelete { key } => CommandObjectKeys::many(associated_record_keys(key)),
         Command::CommonPersist { key } => CommandObjectKeys::many(associated_record_keys(key)),
         Command::CommonExpire { key, .. }

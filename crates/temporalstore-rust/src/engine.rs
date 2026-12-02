@@ -1145,6 +1145,12 @@ impl TemporalEngine {
         carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
     ) -> ExecuteResponse {
+        if matches!(request.command, Command::RaftVoterChange { .. }) {
+            return ExecuteResponse {
+                status: Status::error("invalid_argument", "voter changes are applied by Raft"),
+                response: CommandResponse::Empty,
+            };
+        }
         let read = !command_validation::is_write_command(&request.command);
         block_read_failure::clear();
         let response = self.execute_command_unchecked(
@@ -8295,10 +8301,7 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
+    crate::storage_clock::unix_ms()
 }
 
 /// Configurable, reference-style temporal-compression trigger for one context node.

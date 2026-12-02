@@ -148,6 +148,14 @@ pub struct RaftSnapshot {
     /// whole image into every record that followed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub state_image_externalized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<RaftSnapshotMembership>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RaftSnapshotMembership {
+    pub voters: Vec<RaftNodeId>,
+    pub joint: Option<JointConsensusMembership>,
 }
 
 /// S2: an opaque engine STATE IMAGE — the exported served index plus every referenced block slab —
@@ -1604,6 +1612,8 @@ pub struct InstallSnapshotChunkRequest {
     pub chunk_index: u64,
     pub chunk_count: u64,
     pub entries: Vec<RaftLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<RaftSnapshotMembership>,
     /// S2: opaque engine state image, carried on chunk 0 of an image-based snapshot (whose
     /// `entries` are empty, so it is a single chunk). Default `None` keeps entry-carrying chunks
     /// and older peers byte-identical.
@@ -3688,12 +3698,23 @@ pub struct JointConsensusMembership {
     pub new_voters: Vec<RaftNodeId>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebalanceVoterChangeRequest {
+    pub shard_id: ShardId,
+    pub leader_id: RaftNodeId,
+    pub term: u64,
+    pub old_voters: Vec<RaftNodeId>,
+    pub new_voters: Vec<RaftNodeId>,
+    pub finalize: bool,
+}
+
 #[derive(Debug)]
 struct PendingSnapshotChunks {
     shard_id: ShardId,
     last_included_term: u64,
     last_included_index: u64,
     chunks: Vec<Option<Vec<RaftLogEntry>>>,
+    membership: Option<RaftSnapshotMembership>,
     // S2: opaque engine state image reassembled from the chunk stream (carried on chunk 0 of an
     // image-based snapshot). `None` for the classic entry-carrying stream.
     state_image: Option<RaftSnapshotStateImage>,
@@ -4466,7 +4487,7 @@ impl RaftCluster {
         node_ids: impl IntoIterator<Item = RaftNodeId>,
         config: RaftConfig,
     ) -> Result<Self, RaftError> {
-        Self::restore_single_shard_with_factory(root, shard_id, node_ids, config, None)
+        Self::restore_single_shard_with_factory(root, shard_id, node_ids, config, None, None)
     }
 
     fn restore_single_shard_with_factory(
@@ -4475,6 +4496,7 @@ impl RaftCluster {
         node_ids: impl IntoIterator<Item = RaftNodeId>,
         config: RaftConfig,
         local_factory: Option<(RaftNodeId, ReplicaEngineFactory)>,
+        local_node_id: Option<RaftNodeId>,
     ) -> Result<Self, RaftError> {
         config
             .validate()
@@ -4486,6 +4508,7 @@ impl RaftCluster {
         let mut latest_external_snapshot_ref = None;
         let mut read_safety_state = RaftReadSafetyRuntimeState::default();
         let mut membership_evidence = RaftMembershipRuntimeEvidence::default();
+        let mut local_membership = None;
         for node_id in node_ids {
             let factory = local_factory
                 .as_ref()
@@ -4497,6 +4520,9 @@ impl RaftCluster {
             let mut node = if let Some(record) = record {
                 validate_raft_apply_snapshot_fence(&record)?;
                 validate_raft_storage_apply_fence(&record)?;
+                if local_node_id == Some(node_id) {
+                    local_membership = Some((record.membership.clone(), record.joint_membership.clone()));
+                }
                 let mut node = new_node_with_factory(
                     node_id,
                     if record.membership.leader_id == node_id {
@@ -4544,6 +4570,29 @@ impl RaftCluster {
                 node.role = RaftRole::Leader;
             }
             nodes.insert(node_id, node);
+        }
+        if let Some((membership, joint)) = local_membership {
+            if membership.voters.iter().any(|id| !nodes.contains_key(id))
+                || joint.as_ref().is_some_and(|joint| {
+                    joint.old_voters.iter().chain(&joint.new_voters).any(|id| !nodes.contains_key(id))
+                })
+            {
+                return Err(RaftError::InvalidConfig(
+                    "configured peers omit a voter from the durable membership".to_string(),
+                ));
+            }
+            leader_id = Some(membership.leader_id);
+            joint_membership = joint;
+            for (id, node) in &mut nodes {
+                node.role = RaftRole::Follower;
+                if membership.voters.contains(id) {
+                    if node.replica_role == RaftReplicaRole::Learner {
+                        node.replica_role = RaftReplicaRole::Voter;
+                    }
+                } else {
+                    node.replica_role = RaftReplicaRole::Learner;
+                }
+            }
         }
         let leader_id = leader_id
             .or_else(|| nodes.keys().next().copied())
@@ -4850,7 +4899,7 @@ impl RaftCluster {
         };
         let mut last_response = CommandResponse::Empty;
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let result = self.propose_distributed_one(chunk, transport, None);
+            let result = self.propose_distributed_one(chunk, transport, None, None);
             // Earlier chunks may have committed. The entire command can be
             // retried only when the first chunk was rejected before append.
             last_response = if index == 0 {
@@ -4883,6 +4932,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
     ) -> Result<CommandResponse, RaftError>
     where
         T: RaftTransport + Clone + Send + 'static,
@@ -4898,7 +4948,7 @@ impl RaftCluster {
             (inner.follower_pipeline, inner.pipeline_concurrent_propose)
         };
         if pipeline && concurrent {
-            return self.propose_pipelined_concurrent(command, transport, reclaim_fence);
+            return self.propose_pipelined_concurrent(command, transport, reclaim_fence, expected_term);
         }
         // P2: serialize proposes into the log in order. Concurrent proposers otherwise append
         // under the write lock (sequential indices) but release it before the async network phase,
@@ -4927,9 +4977,9 @@ impl RaftCluster {
         // and barrier-join below are what propose_pipelined leaves for its caller, exactly as
         // the fan-out body does.
         let outcome = if pipeline {
-            self.propose_pipelined(command, transport, reclaim_fence, &mut entry_barrier)
+            self.propose_pipelined(command, transport, reclaim_fence, expected_term, &mut entry_barrier)
         } else {
-            self.propose_distributed_one_locked(command, transport, reclaim_fence, &mut entry_barrier)
+            self.propose_distributed_one_locked(command, transport, reclaim_fence, expected_term, &mut entry_barrier)
         };
         // Write what the deferral owes while the propose lock still orders it. Records carry the
         // log, so an older record landing after a newer one would regress the log on recovery --
@@ -5001,6 +5051,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
     ) -> Result<CommandResponse, RaftError>
     where
         T: RaftTransport + Clone + Send + 'static,
@@ -5009,6 +5060,7 @@ impl RaftCluster {
         let (entry_index, staged) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5087,8 +5139,7 @@ impl RaftCluster {
             inner.response_waiters.remove(&entry_index);
             if !committed {
                 inner.pending_responses.remove(&entry_index);
-                let required = inner.required_majority();
-                let live = inner.live_quorum_participants();
+                let (live, required) = inner.replication_quorum_progress(entry_index);
                 // The entry stays in the log and may commit later; the caller only learns that
                 // it did not commit within the deadline, which is all a replication deadline
                 // ever meant.
@@ -5125,6 +5176,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
         entry_barrier: &mut Option<thread::JoinHandle<Result<(), RaftError>>>,
     ) -> Result<CommandResponse, RaftError>
     where
@@ -5134,6 +5186,7 @@ impl RaftCluster {
         let entry_index = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5226,8 +5279,7 @@ impl RaftCluster {
         inner.response_waiters.remove(&entry_index);
         if !committed {
             inner.pending_responses.remove(&entry_index);
-            let required = inner.required_majority();
-            let live = inner.live_quorum_participants();
+            let (live, required) = inner.replication_quorum_progress(entry_index);
             // The entry stays in the log and may commit later; the caller only learns that it
             // did not commit within the deadline, which is all a replication deadline ever meant.
             return Err(RaftError::NoMajority { live, required });
@@ -5247,6 +5299,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
         entry_barrier: &mut Option<thread::JoinHandle<Result<(), RaftError>>>,
     ) -> Result<CommandResponse, RaftError>
     where
@@ -5255,6 +5308,7 @@ impl RaftCluster {
         let (entry, leader_id, target_ids, required, deployed) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5389,7 +5443,18 @@ impl RaftCluster {
         };
         let replication_deadline =
             Instant::now() + Duration::from_millis(replication_deadline_ms);
-        while replicated < required {
+        let joint = self.joint_membership();
+        let quorum_reached = |replicated: usize, acknowledged: &[RaftNodeId]| {
+            joint.as_ref().map_or(replicated >= required, |joint| {
+                [&joint.old_voters, &joint.new_voters].into_iter().all(|voters| {
+                    let matches = voters.iter().filter(|id| {
+                        **id == leader_id || acknowledged.contains(id)
+                    }).count();
+                    matches >= majority(voters.len())
+                })
+            })
+        };
+        while !quorum_reached(replicated, &successful_targets) {
             let remaining = replication_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -5452,7 +5517,7 @@ impl RaftCluster {
         }
         failed_targets.extend(fallback_targets);
         let timer_active = deployed && self.commit_timers.load(Ordering::Acquire) > 0;
-        if replicated < required
+        if !quorum_reached(replicated, &successful_targets)
             && timer_active
             && self.proposal_log_is_uncompacted(leader_id, entry.term)?
         {
@@ -5460,14 +5525,15 @@ impl RaftCluster {
             // prefix gets an AppendEntries retry from its updated next index. The
             // timer handles unreachable peers and any remaining replication lag.
             for target_id in rejected_targets {
-                if replicated >= required || Instant::now() >= replication_deadline {
+                if quorum_reached(replicated, &successful_targets) || Instant::now() >= replication_deadline {
                     break;
                 }
                 if self.retry_retained_proposal(target_id, leader_id, &entry, transport)? {
                     replicated += 1;
+                    successful_targets.push(target_id);
                 }
             }
-        } else if replicated < required {
+        } else if !quorum_reached(replicated, &successful_targets) {
             for target_id in failed_targets {
                 if transport
                     .install_snapshot(self.build_install_snapshot_request(target_id)?)
@@ -5541,11 +5607,25 @@ impl RaftCluster {
             if inner.leader_id != leader_id {
                 return Err(RaftError::NotLeader { node_id: leader_id });
             }
+            if let Some(joint) = &inner.joint_membership {
+                for voters in [&joint.old_voters, &joint.new_voters] {
+                    let live = voters.iter().filter(|id| {
+                        **id == leader_id || successful_targets.contains(id)
+                    }).count();
+                    let required = majority(voters.len());
+                    if live < required {
+                        return Err(RaftError::NoMajority { live, required });
+                    }
+                }
+            }
             let leader = inner
                 .nodes
-                .get_mut(&leader_id)
+                .get(&leader_id)
                 .filter(|node| node.role == RaftRole::Leader && node.current_term == entry.term)
                 .ok_or(RaftError::NotLeader { node_id: leader_id })?;
+            let previous_commit = leader.commit_index;
+            inner.apply_committed_voter_changes(leader_id, previous_commit, entry.index, leader_id)?;
+            let leader = inner.nodes.get_mut(&leader_id).expect("leader already validated");
             leader.commit_index = leader.commit_index.max(entry.index);
             let response = if leader.replica_role.can_serve_data() {
                 apply_committed(leader).unwrap_or(CommandResponse::Empty)
@@ -6399,7 +6479,7 @@ fn apply_committed_recording(
             batch.push((
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             ));
@@ -6458,7 +6538,7 @@ fn apply_committed(node: &mut RaftNode) -> Option<CommandResponse> {
             batch.push((
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             ));
@@ -6475,6 +6555,13 @@ fn apply_committed(node: &mut RaftNode) -> Option<CommandResponse> {
         }
     }
     last_response
+}
+
+fn storage_apply_command(command: &Command) -> Command {
+    match command {
+        Command::RaftVoterChange { .. } => Command::LeaderEstablish,
+        _ => command.clone(),
+    }
 }
 
 /// Build the engine a snapshot installs, WITHOUT touching the node it is destined for.
@@ -6517,7 +6604,7 @@ fn rebuild_snapshot_engine_in(snapshot: &RaftSnapshot, engine: TemporalEngine) -
             engine.execute_raft_apply_at(
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             );
@@ -8165,6 +8252,13 @@ pub enum MetaCommand {
     RemoveShard(ShardId),
     ApplyMutation(MetaMutation),
     PersistSchedulerState(RaftPersistedSchedulerState),
+    CommitRebalanceReplacement {
+        generation: u64,
+        task_id: u64,
+        voters: Vec<RaftNodeId>,
+        data_leader_id: RaftNodeId,
+        now_ms: u64,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -8326,6 +8420,11 @@ fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
 
 impl MetaState {
     fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
+        if matches!(command, MetaCommand::PersistSchedulerState(_) | MetaCommand::CommitRebalanceReplacement { .. })
+            && meta.is_meta_change_muted()
+        {
+            return SingleNodeMeta::muted_status();
+        }
         match command {
             MetaCommand::PutShardLocation(location) => {
                 self.shards.insert(location.shard_id, location.clone());
@@ -8394,8 +8493,71 @@ impl MetaState {
                 }
                 status
             }
+            MetaCommand::CommitRebalanceReplacement {
+                generation, task_id, voters, data_leader_id, now_ms,
+            } => {
+                let Some(current) = &self.scheduler_state else {
+                    return Status::error("scheduler_not_initialized", "partition-set topology is missing");
+                };
+                if current.raft_generation != *generation {
+                    return Status::error("scheduler_generation_conflict", "replacement membership acknowledgement is stale");
+                }
+                let next = match current.with_replacement_membership_committed(
+                    *task_id, voters, *data_leader_id, *now_ms,
+                ) {
+                    Ok(next) => next,
+                    Err(error) => return Status::error("scheduler_membership_rejected", error.to_string()),
+                };
+                let shard_id = next.topology.shard_id;
+                let Some(leader_addr) = next.topology.member_addr(*data_leader_id) else {
+                    return Status::error("scheduler_membership_rejected", "data leader address is missing");
+                };
+                let Some(location) = meta.get(shard_id).location else {
+                    return Status::error("rebalance_route_conflict", "shard no longer has a route");
+                };
+                if location.state != crate::meta::MetaEntityState::Normal
+                    || !current.topology.members.iter().any(|member| {
+                        member.server_addr == location.server_addr
+                            && current.topology.active_replica_ids.contains(&member.replica_id)
+                    })
+                {
+                    return Status::error("rebalance_route_conflict", "shard route changed during rebalance");
+                }
+                if location.server_addr != leader_addr {
+                    let status = meta.reassign_shard_with_reason(shard_id, leader_addr, "rebalance").status;
+                    if !status.ok {
+                        return status;
+                    }
+                }
+                self.shards.insert(shard_id, ShardLocation {
+                    server_addr: leader_addr.to_string(),
+                    ..location
+                });
+                self.scheduler_state = Some(next);
+                Status::ok()
+            }
             MetaCommand::PersistSchedulerState(state) => match state.validate() {
                 Ok(()) => {
+                    if self.scheduler_state.as_ref().is_some_and(|current| {
+                        state.topology.shard_id != current.topology.shard_id
+                            && (!current.scheduler.tasks.is_empty()
+                                || current.pending_move.is_some()
+                                || current.raft_generation.checked_add(1) != Some(state.raft_generation)
+                                || state.scheduler.next_task_id < current.scheduler.next_task_id)
+                    }) {
+                        return Status::error(
+                            "scheduler_rotation_conflict",
+                            "partition rotation requires idle scheduler state and the next generation",
+                        );
+                    }
+                    if self.scheduler_state.as_ref().is_some_and(|current| {
+                        state.raft_generation <= current.raft_generation && state != current
+                    }) {
+                        return Status::error(
+                            "scheduler_generation_conflict",
+                            "scheduler state must advance the committed generation",
+                        );
+                    }
                     self.scheduler_state = Some(state.clone());
                     Status::ok()
                 }

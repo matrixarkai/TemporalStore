@@ -1058,11 +1058,17 @@ fn safe_membership_change_replaces_voter_and_rejects_invalid_targets() {
     );
     cluster.set_alive(2, true).unwrap();
 
+    let stale = cluster.plan_membership_change([1, 2, 5]).unwrap();
     let report = cluster.apply_membership_change_safely([1, 2, 4]).unwrap();
     assert_eq!(report.plan.kind, RaftMembershipChangeKind::ReplaceVoter);
     assert_eq!(report.plan.add_voters, vec![4]);
     assert_eq!(report.plan.remove_voters, vec![3]);
     assert_eq!(report.committed_membership.voters, vec![1, 2, 4]);
+    assert!(matches!(
+        cluster.begin_joint_consensus_checked([1, 2, 5], Some(&stale)),
+        Err(RaftError::InvalidConfig(_))
+    ));
+    assert!(cluster.joint_membership().is_none());
     assert_eq!(cluster.commit_index(3), Err(RaftError::NodeNotFound(3)));
     assert!(cluster.read_index(4).is_ok());
 }

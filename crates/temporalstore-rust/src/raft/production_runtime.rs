@@ -129,6 +129,7 @@ impl ProductionRaftRuntime {
             options.voter_ids(),
             options.config.clone(),
             factory.map(|factory| (options.local_node_id, factory)),
+            Some(options.local_node_id),
         )?;
         // One node per process here, so the WAL persist and the committed-entry apply can both be
         // scoped to our own node instead of covering every peer's shadow copy.
@@ -142,6 +143,35 @@ impl ProductionRaftRuntime {
 
     pub fn peer_auth_token(&self) -> Option<&str> {
         self.options.security.auth_token.as_deref()
+    }
+
+    pub fn initialize_rebalance_learners(&self, learners: &BTreeSet<RaftNodeId>) -> Result<(), RaftError> {
+        if learners.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.cluster.inner.write().expect("raft cluster lock poisoned");
+        let wal = inner.wal.as_ref().ok_or_else(|| RaftError::Wal("data Raft WAL is missing".to_string()))?;
+        if wal.load_node(inner.shard_id, self.options.local_node_id)
+            .map_err(|error| RaftError::Wal(error.to_string()))?.is_some()
+        {
+            return Ok(());
+        }
+        if learners.iter().any(|id| !inner.nodes.contains_key(id)) {
+            return Err(RaftError::InvalidConfig("initial learners must be known configured peers".to_string()));
+        }
+        let voters = inner.nodes.keys().filter(|id| !learners.contains(id)).copied().collect::<Vec<_>>();
+        let Some(first_voter) = voters.first() else {
+            return Err(RaftError::CannotRemoveLastNode);
+        };
+        if !voters.contains(&inner.leader_id) {
+            inner.leader_id = *first_voter;
+        }
+        let leader = inner.leader_id;
+        inner.install_voter_roles(&voters);
+        for node in inner.nodes.values_mut() {
+            node.role = if node.id == leader { RaftRole::Leader } else { RaftRole::Follower };
+        }
+        inner.persist_configured_wal()
     }
 
     /// Advertised addresses of every raft node except this one. These are the same
@@ -279,9 +309,9 @@ impl ProductionRaftRuntime {
     /// Distinguish a request rejected before its first append from one that
     /// may already have executed on the previous leader.
     pub fn propose_with_admission(&self, command: Command) -> Result<CommandResponse, RaftError> {
-        if matches!(command, Command::LeaderEstablish) {
+        if matches!(command, Command::LeaderEstablish | Command::RaftVoterChange { .. }) {
             return Err(RaftError::InvalidConfig(
-                "leader establishment is a Raft runtime operation".to_string(),
+                "internal commands are Raft runtime operations".to_string(),
             ));
         }
         if self.cluster.leader_id() != self.options.local_node_id {
@@ -292,6 +322,45 @@ impl ProductionRaftRuntime {
         }
         let transport = self.transport();
         self.cluster.propose_distributed_with_admission(command, &transport)
+    }
+
+    pub fn apply_rebalance_voter_request(&self, request: RebalanceVoterChangeRequest) -> Result<(), RaftError> {
+        if request.shard_id != self.options.shard_id {
+            return Err(RaftError::InvalidConfig("voter change is for a different shard".to_string()));
+        }
+        wal_proto::validate_voter_change(&request.old_voters, &request.new_voters)
+            .map_err(|error| RaftError::InvalidConfig(error.to_string()))?;
+        let (membership, term, joint) = self.cluster.rebalance_membership_observation(request.shard_id)
+            .ok_or(RaftError::LeaderUnavailable)?;
+        if membership.leader_id != self.options.local_node_id
+            || request.leader_id != membership.leader_id || request.term != term
+        {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        if request.finalize && !request.new_voters.contains(&membership.leader_id) {
+            if joint.as_ref().is_none_or(|joint| {
+                joint.old_voters != request.old_voters || joint.new_voters != request.new_voters
+            }) {
+                return Err(RaftError::JointConsensusInProgress);
+            }
+            let target = self.status().nodes.into_iter().filter(|node| {
+                node.alive && node.replica_role == RaftReplicaRole::Voter
+                    && request.new_voters.contains(&node.node_id)
+                    && request.old_voters.contains(&node.node_id)
+            }).max_by_key(|node| (node.applied_index, node.commit_index))
+                .ok_or(RaftError::LeaderUnavailable)?;
+            return self.transfer_leader(target.node_id);
+        }
+        self.cluster.propose_distributed_one(
+            Command::RaftVoterChange {
+                old_voters: request.old_voters,
+                new_voters: request.new_voters,
+                finalize: request.finalize,
+            },
+            &self.transport(),
+            None,
+            Some(request.term),
+        ).map(|_| ())
     }
 
     /// Delete cache strings through the normal replication path. A proposal
@@ -334,6 +403,7 @@ impl ProductionRaftRuntime {
                 Command::CommonDelete { key },
                 &transport,
                 Some(fence),
+                None,
             ) {
                 Ok(CommandResponse::Empty) => {
                     fence.index = fence.index.saturating_add(1);
@@ -498,7 +568,6 @@ impl ProductionRaftRuntime {
         // Ticks of leader silence a follower tolerates before standing for election;
         // re-drawn after every attempt so two survivors do not stay locked in step.
         // Voters that must acknowledge for this node to keep leading (this node included).
-        let majority_size = self.options.nodes.len() / 2 + 1;
         let commit_timer = cluster.register_data_commit_timer();
         let handle = thread::spawn(move || {
             let _commit_timer = commit_timer;
@@ -583,8 +652,9 @@ impl ProductionRaftRuntime {
                             let window_ms = heartbeat_interval.as_millis() as u64
                                 * u64::from(peer_failure_threshold).max(1)
                                 + 250;
-                            let reached = 1 + cluster.pipeline_reached_within(window_ms);
-                            if reached < majority_size {
+                            let mut reached = cluster.pipeline_peers_reached_within(window_ms);
+                            reached.insert(local_node_id);
+                            if !cluster.voter_quorum_reached(&reached) {
                                 quorum_misses = quorum_misses.saturating_add(1);
                                 if quorum_misses >= peer_failure_threshold {
                                     quorum_misses = 0;
@@ -611,7 +681,7 @@ impl ProductionRaftRuntime {
                             Some(auth_token.clone()),
                         );
                         let mut remaining_entries = max_catchup_entries_per_heartbeat;
-                        let mut reached = 1usize; // self
+                        let mut reached = BTreeSet::from([local_node_id]);
                         // Rotate who spends the catch-up allowance first. Every peer still
                         // receives a consistency probe when the allowance is exhausted.
                         let peers = peer_ids
@@ -647,7 +717,7 @@ impl ProductionRaftRuntime {
                                         *target_id, &response, Some(sent_commit),
                                     );
                                     peer_failures.insert(*target_id, 0);
-                                    reached += 1;
+                                    reached.insert(*target_id);
                                     let _ = cluster.set_alive(*target_id, true);
                                     if !success && peer_term > 0 {
                                         // A peer that has moved to a newer term has seen a
@@ -671,7 +741,7 @@ impl ProductionRaftRuntime {
                         // Check-quorum: a leader that can no longer reach a majority has
                         // been superseded (or partitioned away) and must stop acting as
                         // one, otherwise it keeps accepting writes only it can see.
-                        if reached < majority_size {
+                        if !cluster.voter_quorum_reached(&reached) {
                             quorum_misses = quorum_misses.saturating_add(1);
                             if quorum_misses >= peer_failure_threshold {
                                 quorum_misses = 0;
@@ -714,17 +784,17 @@ impl ProductionRaftRuntime {
                         // timer and disrupts the cluster every time it is heard from again.
                         let could_win = match cluster.prepare_pre_vote(local_node_id) {
                             Ok(probe) => {
-                                let mut would_grant = 1usize; // itself
+                                let mut would_grant = BTreeSet::from([local_node_id]);
                                 for target_id in &peer_ids {
                                     let mut request = probe.clone();
                                     request.target_id = *target_id;
                                     if let Ok(response) = transport.request_vote(request) {
                                         if response.vote_granted {
-                                            would_grant += 1;
+                                            would_grant.insert(*target_id);
                                         }
                                     }
                                 }
-                                would_grant >= majority_size
+                                cluster.voter_quorum_reached(&would_grant)
                             }
                             Err(_) => false,
                         };
@@ -735,14 +805,14 @@ impl ProductionRaftRuntime {
                         }
                         if let Ok(template) = cluster.prepare_campaign(local_node_id) {
                             // The self-vote was made durable by prepare_campaign.
-                            let mut grants = 1usize;
+                            let mut grants = BTreeSet::from([local_node_id]);
                             let mut highest_term = template.term;
                             for target_id in &peer_ids {
                                 let mut request = template.clone();
                                 request.target_id = *target_id;
                                 if let Ok(response) = transport.request_vote(request) {
                                     if response.vote_granted {
-                                        grants += 1;
+                                        grants.insert(*target_id);
                                     }
                                     highest_term = highest_term.max(response.term);
                                 }
@@ -750,8 +820,8 @@ impl ProductionRaftRuntime {
                             if highest_term > template.term {
                                 let _ =
                                     cluster.observe_higher_term(local_node_id, highest_term);
-                            } else if matches!(
-                                cluster.conclude_campaign(local_node_id, template.term, grants),
+                            } else if cluster.voter_quorum_reached(&grants) && matches!(
+                                cluster.conclude_campaign(local_node_id, template.term, grants.len()),
                                 Ok(true)
                             ) {
                                 // Won: heartbeat at once, in this same iteration, so the
@@ -959,6 +1029,14 @@ impl ProductionMetaRaftRuntime {
         self.options.local_node_id
     }
 
+    #[cfg(test)]
+    pub(in crate::raft) fn local_fixture_peer(&self, node_id: RaftNodeId) -> Self {
+        assert!(self.cluster.network.is_none());
+        let mut peer = self.clone();
+        peer.options.local_node_id = node_id;
+        peer
+    }
+
     pub fn status(&self) -> RaftClusterStatus {
         self.cluster.status()
     }
@@ -991,6 +1069,129 @@ impl ProductionMetaRaftRuntime {
 
     pub fn propose_mutation(&self, mutation: MetaMutation) -> Result<Status, RaftError> {
         self.cluster.propose_mutation(mutation)
+    }
+
+    /// Read committed progress before the elected metaserver resumes scheduling.
+    pub fn rebalance_scheduler_state(&self) -> Result<Option<RaftPersistedSchedulerState>, RaftError> {
+        self.validate_ready()?;
+        if let Some(network) = &self.cluster.network {
+            return Ok(network.run(network.state.rebalance_scheduler_state()));
+        }
+        let inner = self.cluster.inner.read().expect("meta raft lock poisoned");
+        if inner.leader_id != self.options.local_node_id {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        Ok(leader.state.scheduler_state.clone())
+    }
+
+    /// Return the state-machine result so a scheduler can distinguish stale progress from success.
+    pub fn persist_rebalance_scheduler_state(
+        &self,
+        state: RaftPersistedSchedulerState,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::PersistSchedulerState(state))?
+            .ok_or(RaftError::LeaderUnavailable)
+    }
+
+    /// Admit a load and persist its move intent before any datanode action can run.
+    pub fn submit_rebalance_move(
+        &self,
+        expected_generation: u64,
+        plan: crate::rebalance::ShardMovePlan,
+        target_addr: String,
+        load_request: crate::control::LoadShardRequest,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
+        let Some(current) = self.rebalance_scheduler_state()? else {
+            return Ok(Status::error("scheduler_not_initialized", "partition-set topology is missing"));
+        };
+        if current.raft_generation != expected_generation {
+            return Ok(Status::error("scheduler_generation_conflict", "move plan is stale"));
+        }
+        match current.with_queued_move(plan, target_addr, load_request, now_ms) {
+            Ok(next) => self.persist_rebalance_scheduler_state(next),
+            Err(error) => Ok(Status::error("scheduler_move_rejected", error.to_string())),
+        }
+    }
+
+    pub fn complete_rebalance_target_load(
+        &self,
+        expected_generation: u64,
+        task_id: u64,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
+        let Some(current) = self.rebalance_scheduler_state()? else {
+            return Ok(Status::error("scheduler_not_initialized", "partition-set topology is missing"));
+        };
+        if current.raft_generation != expected_generation {
+            return Ok(Status::error("scheduler_generation_conflict", "load acknowledgement is stale"));
+        }
+        match current.with_target_loaded(task_id, now_ms) {
+            Ok(next) => self.persist_rebalance_scheduler_state(next),
+            Err(error) => Ok(Status::error("scheduler_load_rejected", error.to_string())),
+        }
+    }
+
+    pub fn complete_rebalance_freeze_membership(
+        &self,
+        expected_generation: u64,
+        task_id: u64,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
+        let Some(current) = self.rebalance_scheduler_state()? else {
+            return Ok(Status::error("scheduler_not_initialized", "partition-set topology is missing"));
+        };
+        if current.raft_generation != expected_generation {
+            return Ok(Status::error("scheduler_generation_conflict", "membership acknowledgement is stale"));
+        }
+        match current.with_freeze_membership_applied(task_id, now_ms) {
+            Ok(next) => self.persist_rebalance_scheduler_state(next),
+            Err(error) => Ok(Status::error("scheduler_membership_rejected", error.to_string())),
+        }
+    }
+
+    pub fn complete_rebalance_replacement_membership(
+        &self,
+        expected_generation: u64,
+        task_id: u64,
+        committed_voters: &[RaftNodeId],
+        data_leader_id: RaftNodeId,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::CommitRebalanceReplacement {
+            generation: expected_generation,
+            task_id,
+            voters: committed_voters.to_vec(),
+            data_leader_id,
+            now_ms,
+        })?.ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn complete_rebalance_source_unload(
+        &self,
+        expected_generation: u64,
+        task_id: u64,
+        source_node_id: RaftNodeId,
+        source_load_version: u64,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
+        let Some(current) = self.rebalance_scheduler_state()? else {
+            return Ok(Status::error("scheduler_not_initialized", "partition-set topology is missing"));
+        };
+        if current.raft_generation != expected_generation {
+            return Ok(Status::error("scheduler_generation_conflict", "source unload acknowledgement is stale"));
+        }
+        match current.with_source_unloaded(task_id, source_node_id, source_load_version, now_ms) {
+            Ok(next) => self.persist_rebalance_scheduler_state(next),
+            Err(error) => Ok(Status::error("scheduler_unload_rejected", error.to_string())),
+        }
     }
 
     pub fn list_membership(&self) -> Vec<RaftNodeId> {

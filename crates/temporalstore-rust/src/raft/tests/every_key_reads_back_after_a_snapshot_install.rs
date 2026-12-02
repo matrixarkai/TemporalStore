@@ -33,6 +33,7 @@ fn after_a_snapshot_install(model: &Model) -> TemporalEngine {
         entries: Vec::new(),
         state_image: Some(image),
         state_image_externalized: false,
+        membership: None,
     };
     crate::raft::rebuild_snapshot_engine(&snapshot).expect("the peer rebuilds from the image")
 }

@@ -373,8 +373,9 @@ fn assert_read_arms_hide_and_never_remove(source: &str) {
 }
 
 pub(super) fn assert_command_deadlines(source: &str) {
-    const EXEMPT: [(&str, &str); 7] = [
+    const EXEMPT: [(&str, &str); 8] = [
         ("LeaderEstablish", "touches no object"),
+        ("RaftVoterChange", "handled by Raft"),
         (
             "ContextResourceBlobBegin",
             "blob dispatch is outside shard record state",

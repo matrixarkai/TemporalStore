@@ -69,6 +69,12 @@ impl MetaConsensusState {
         self.view.clone()
     }
 
+    pub(super) async fn rebalance_scheduler_state(
+        &self,
+    ) -> Option<super::RaftPersistedSchedulerState> {
+        self.state.lock().await.routes.scheduler_state.clone()
+    }
+
     async fn save_snapshot(&self, meta: &Meta, bytes: &[u8]) -> Result<(), StoreError> {
         let mut batch = WriteBatch::default();
         batch.put(META, encode(meta)?);

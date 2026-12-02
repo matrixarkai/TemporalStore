@@ -137,15 +137,15 @@ impl FollowerPipeline {
 
     /// How many peers answered a send within the last `window_ms`. Check-quorum counts these
     /// plus the leader itself.
-    fn reached_within_ms(&self, window_ms: u64) -> usize {
+    fn peers_reached_within_ms(&self, window_ms: u64) -> BTreeSet<RaftNodeId> {
         let now = self.now_ms();
         self.health
-            .values()
-            .filter(|health| {
+            .iter()
+            .filter_map(|(node_id, health)| {
                 let at = health.last_ok_at_ms.load(Ordering::Relaxed);
-                at > 0 && now.saturating_sub(at) <= window_ms
+                (at > 0 && now.saturating_sub(at) <= window_ms).then_some(*node_id)
             })
-            .count()
+            .collect()
     }
 }
 
@@ -259,13 +259,18 @@ impl RaftCluster {
     }
 
     /// Peers that answered within `window_ms`, for check-quorum. The leader counts itself.
-    pub(crate) fn pipeline_reached_within(&self, window_ms: u64) -> usize {
+    pub(super) fn pipeline_peers_reached_within(&self, window_ms: u64) -> BTreeSet<RaftNodeId> {
         self.follower_pipeline
             .lock()
             .expect("pipeline lock poisoned")
             .as_ref()
-            .map(|pipeline| pipeline.reached_within_ms(window_ms))
-            .unwrap_or(0)
+            .map(|pipeline| pipeline.peers_reached_within_ms(window_ms))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pipeline_reached_within(&self, window_ms: u64) -> usize {
+        self.pipeline_peers_reached_within(window_ms).len()
     }
 
     /// Block until the quorum commit reaches `index`, or the deadline passes.

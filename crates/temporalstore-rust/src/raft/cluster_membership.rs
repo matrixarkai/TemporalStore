@@ -166,7 +166,9 @@ impl RaftCluster {
         new_voters: impl IntoIterator<Item = RaftNodeId>,
     ) -> Result<RaftMembershipChangeReport, RaftError> {
         let plan = self.plan_membership_change(new_voters)?;
-        let joint_membership = self.begin_joint_consensus(plan.new_voters.clone())?;
+        let joint_membership = self.begin_joint_consensus_checked(
+            plan.new_voters.iter().copied(), Some(&plan),
+        )?;
         let caught_up_voters = match self.catch_up_live_followers() {
             Ok(caught_up_voters) => caught_up_voters,
             Err(err) => {
@@ -196,6 +198,14 @@ impl RaftCluster {
         &self,
         new_voters: impl IntoIterator<Item = RaftNodeId>,
     ) -> Result<JointConsensusMembership, RaftError> {
+        self.begin_joint_consensus_checked(new_voters, None)
+    }
+
+    pub(super) fn begin_joint_consensus_checked(
+        &self,
+        new_voters: impl IntoIterator<Item = RaftNodeId>,
+        expected: Option<&RaftMembershipChangePlan>,
+    ) -> Result<JointConsensusMembership, RaftError> {
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
         if inner.joint_membership.is_some() {
             return Err(RaftError::JointConsensusInProgress);
@@ -206,6 +216,14 @@ impl RaftCluster {
         let mut new_voters = new_voters.into_iter().collect::<Vec<_>>();
         new_voters.sort_unstable();
         new_voters.dedup();
+        if expected.is_some_and(|plan| {
+            plan.shard_id != inner.shard_id || plan.old_voters != old_voters
+                || plan.new_voters != new_voters
+        }) {
+            return Err(RaftError::InvalidConfig(
+                "membership changed after planning the joint configuration".to_string(),
+            ));
+        }
         if new_voters.is_empty() {
             return Err(RaftError::CannotRemoveLastNode);
         }
@@ -300,6 +318,26 @@ impl RaftCluster {
             .expect("raft cluster lock poisoned")
             .joint_membership
             .clone()
+    }
+
+    pub fn stable_membership_observation(&self, shard_id: ShardId) -> Option<(RaftMembership, u64)> {
+        let (membership, term, joint) = self.rebalance_membership_observation(shard_id)?;
+        joint.is_none().then_some((membership, term))
+    }
+
+    pub fn rebalance_membership_observation(
+        &self, shard_id: ShardId,
+    ) -> Option<(RaftMembership, u64, Option<JointConsensusMembership>)> {
+        let inner = self.inner.read().expect("raft cluster lock poisoned");
+        if inner.shard_id != shard_id {
+            return None;
+        }
+        let leader = inner.nodes.get(&inner.leader_id)?;
+        Some((RaftMembership {
+            shard_id,
+            voters: inner.voting_node_ids(),
+            leader_id: inner.leader_id,
+        }, leader.current_term, inner.joint_membership.clone()))
     }
 
     pub fn set_alive(&self, node_id: RaftNodeId, alive: bool) -> Result<(), RaftError> {

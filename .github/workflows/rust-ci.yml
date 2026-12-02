@@ -1981,7 +1981,7 @@ jobs:
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage \
-            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_dirty_bucket_trigger_still_runs_the_stage_when_an_operator_sets_it
+            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_same_shard_runs_the_stage_once_its_log_reaches_the_byte_gate
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-byte-gate.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count too.
@@ -2227,7 +2227,7 @@ jobs:
             ${{ runner.temp }}/series-generation-controls/receipt.json
             ${{ runner.temp }}/series-generation-controls/new-controls-receipt.json
 
-      - name: cargo test (pending owner and durable image, three named tests, hard gate)
+      - name: cargo test (pending owner and durable recovery, four named tests, hard gate)
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -2236,7 +2236,8 @@ jobs:
           for t in \
             engine::tests::expiry_command_boundaries::first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd \
             engine::tests::expiry_command_boundaries::first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders \
-            engine::persistence::selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix
+            engine::tests::a_dump_records_its_frontier_in_the_index_log::a_bucket_record_above_an_older_base_is_folded_and_not_replayed \
+            engine::tests::a_dump_records_its_frontier_in_the_index_log::a_remove_and_an_overwrite_between_two_dumps_survive_a_trim_and_a_reload
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pending-owner-durable-image-gate.log
@@ -2253,7 +2254,7 @@ jobs:
             fi
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" -eq 3 ] || { echo '::error::expected all three owner and durable-image controls'; exit 1; }
+          [ "$passed_tests" -eq 4 ] || { echo '::error::expected all four owner and durable recovery controls'; exit 1; }
 
       - name: cargo test (read-safety guards, hard gate)
         timeout-minutes: 20
@@ -2466,7 +2467,7 @@ jobs:
             data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
             data_node::tests::evict_live::the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_clock \
-            engine::compaction::compaction_selection_tests::the_drain_set_spends_the_round_budget_on_the_best_value_slabs_first \
+            engine::compaction::compaction_selection_tests::a_pass_drains_the_one_slab_with_the_least_live_data \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_upsert_with_no_node_record_is_refused \
@@ -3424,13 +3425,12 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (a shard cache budget follows its demand, hard gate)
+      - name: cargo test (shard resident cache isolation, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
-          # The budgets follow each shard's recent demand above a floor, never add up to more than the
-          # whole, and each shard reports its own hit rate. Pinned by exact name.
-          for t in engine::engine_cache::tests::a_hot_shard_gets_more_than_an_even_share_within_the_cap engine::engine_cache::tests::a_demand_split_never_adds_up_to_more_than_the_whole engine::engine_cache::tests::each_shard_reports_its_own_hit_rate
+          # The resident cache is memory-only, with a fixed ceiling per shard. Pinned by exact name.
+          for t in engine::engine_cache::tests::a_shards_resident_store_is_memory_only_and_its_ceiling_is_not_shared_out
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-cache-demand.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -3584,16 +3584,16 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-lifecycle.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (compaction target slab rolled outside the shard guard, hard gate)
+      - name: cargo test (compaction reuses the writer slab, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
-          # A pass rolls its target slab with no shard guard held; the fallback under the guard is
-          # counted, and a pass the tally can gate never takes it. Pinned by exact name.
+          # A pass reuses the writer slab without rolling it early and tolerates a writer roll
+          # between slices. Pinned by exact name.
           for t in \
-            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_write_completes_while_a_pass_rolls_its_target_slab \
-            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_cannot_gate_rolls_under_the_guard_and_counts_it \
-            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_can_gate_does_not_roll_under_the_guard
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_seals_no_slab_early_and_fills_the_writer_slab \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_cannot_gate_takes_the_writer_slab_under_the_guard_and_rolls_nothing \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_survives_the_writer_rolling_between_its_slices
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-roll.log
             ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-roll.log | head -1)

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::control::MembershipUpdateRequest;
+use crate::control::{LoadShardRequest, MembershipUpdateRequest};
 use crate::raft::RaftNodeId;
 use crate::types::{ShardId, Status};
 
@@ -264,6 +264,12 @@ pub struct RaftPersistedSchedulerState {
     pub topology: PartitionSetTopology,
     pub executions: Vec<NetworkSchedulerTaskExecution>,
     pub raft_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_move: Option<ShardMovePlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_load_request: Option<LoadShardRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_replica_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +300,8 @@ pub struct RebalanceRoundReport {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebalanceController {
     replicas: BTreeMap<u64, ShardReplica>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_sources: BTreeMap<u64, u64>,
     membership_version: u64,
     next_replica_id: u64,
 }
@@ -304,6 +312,8 @@ pub enum RebalanceError {
     ReplicaNotFound(u64),
     #[error("cannot safely move primary replica {0} without a normal secondary")]
     CannotMovePrimary(u64),
+    #[error("cannot freeze replica {0} while every other replica in its partition unit is unhealthy")]
+    NoNormalSibling(u64),
     #[error("target node already hosts shard {shard_id}: node={node_id}")]
     TargetAlreadyHostsShard {
         shard_id: ShardId,
@@ -311,8 +321,16 @@ pub enum RebalanceError {
     },
     #[error("no target node is available")]
     NoTargetNode,
+    #[error("shard {0} already has a replica transition in progress")]
+    ReplicaTransitionInProgress(ShardId),
     #[error("move target is not loading: {0}")]
     TargetNotLoading(u64),
+    #[error("move source does not match a normal replica: {0}")]
+    InvalidMoveSource(u64),
+    #[error("move target has no recorded source: {0}")]
+    MissingMoveSource(u64),
+    #[error("move target replica ID is already in use: {0}")]
+    MoveTargetIdInUse(u64),
     #[error("active membership is empty for shard {0}")]
     EmptyMembership(ShardId),
     #[error("primary replica {primary_replica_id} is not active for shard {shard_id}")]
@@ -526,17 +544,12 @@ impl PartitionSetTopology {
         members.sort_by_key(|member| member.replica_id);
         let active_replica_ids = members
             .iter()
-            .filter(|member| matches!(member.state, ShardReplicaState::Normal))
+            .filter(|member| matches!(member.state, ShardReplicaState::Normal | ShardReplicaState::Freezing))
             .map(|member| member.replica_id)
             .collect::<Vec<_>>();
         let frozen_replica_ids = members
             .iter()
-            .filter(|member| {
-                matches!(
-                    member.state,
-                    ShardReplicaState::Freezing | ShardReplicaState::Frozen
-                )
-            })
+            .filter(|member| member.state == ShardReplicaState::Frozen)
             .map(|member| member.replica_id)
             .collect::<Vec<_>>();
         let primary_replica_id = members
@@ -630,8 +643,322 @@ impl PartitionSetTopology {
 }
 
 impl RaftPersistedSchedulerState {
+    pub fn replacement_voters(
+        &self,
+        task: &SchedulerTask,
+    ) -> Result<(BTreeSet<RaftNodeId>, BTreeSet<RaftNodeId>), RebalanceError> {
+        let SchedulerTaskKind::RebalanceStep(RebalanceStep::UpdateMembership {
+            shard_id, active_replica_ids, membership_version, ..
+        }) = &task.kind else {
+            return Err(RebalanceError::TaskNotFound(task.id));
+        };
+        if *shard_id != self.topology.shard_id
+            || *membership_version != self.topology.membership_version
+            || self.pending_move.is_some()
+        {
+            return Err(RebalanceError::TaskNotFound(task.id));
+        }
+        let mut old_voters = BTreeSet::new();
+        let mut new_voters = BTreeSet::new();
+        let mut retiring = Vec::new();
+        for member in &self.topology.members {
+            if member.state == ShardReplicaState::Freezing {
+                retiring.push(member.node_id);
+            }
+            if active_replica_ids.contains(&member.replica_id) {
+                if member.state != ShardReplicaState::Normal || !new_voters.insert(member.node_id) {
+                    return Err(RebalanceError::InvalidPartitionSetTopology(
+                        "replacement voters must be distinct normal replicas".to_string(),
+                    ));
+                }
+            } else if member.state == ShardReplicaState::Normal {
+                return Err(RebalanceError::InvalidPartitionSetTopology(
+                    "replacement membership omits a normal replica".to_string(),
+                ));
+            }
+        }
+        if let [source] = retiring.as_slice() {
+            if !new_voters.contains(source) && new_voters.len() == active_replica_ids.len() {
+                let replacement = self.topology.members.iter().find(|member| {
+                    self.replacement_replica_id == Some(member.replica_id)
+                        && active_replica_ids.contains(&member.replica_id)
+                        && member.state == ShardReplicaState::Normal
+                });
+                if let Some(replacement) = replacement {
+                    old_voters.extend(new_voters.iter().copied().filter(|id| *id != replacement.node_id));
+                    old_voters.insert(*source);
+                    return Ok((old_voters, new_voters));
+                }
+            }
+        }
+        Err(RebalanceError::InvalidPartitionSetTopology(
+            "voter replacement must retire one recorded source".to_string(),
+        ))
+    }
+
+    fn with_controller_progress(
+        &self,
+        controller: RebalanceController,
+        addresses: &BTreeMap<RaftNodeId, String>,
+        scheduler: DeterministicTaskScheduler,
+        pending_move: Option<ShardMovePlan>,
+        pending_load_request: Option<LoadShardRequest>,
+        replacement_replica_id: Option<u64>,
+    ) -> Result<Self, RebalanceError> {
+        let topology = PartitionSetTopology::from_replicas(
+            &self.topology.namespace,
+            &self.topology.table_name,
+            self.topology.table_id,
+            self.topology.partition_set_id,
+            self.topology.shard_id,
+            self.topology.topology_version,
+            controller.membership_version(),
+            self.topology.unit_version,
+            addresses,
+            controller.replicas(),
+        )?;
+        let next = Self {
+            scheduler: scheduler.export_snapshot(),
+            topology,
+            executions: self.executions.clone(),
+            raft_generation: self.raft_generation.checked_add(1).ok_or_else(|| {
+                RebalanceError::CorruptSchedulerSnapshot("scheduler generation exhausted".to_string())
+            })?,
+            pending_move,
+            pending_load_request,
+            replacement_replica_id,
+        };
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub fn with_queued_move(
+        &self,
+        plan: ShardMovePlan,
+        target_addr: String,
+        load_request: LoadShardRequest,
+        now_ms: u64,
+    ) -> Result<Self, RebalanceError> {
+        let mut scheduler = DeterministicTaskScheduler::restore_snapshot(self.scheduler.clone())?;
+        if scheduler.queue_len() != 0 {
+            return Err(RebalanceError::ReplicaTransitionInProgress(self.topology.shard_id));
+        }
+        let mut controller = self.restore_rebalance_controller()?;
+        let steps = controller.begin_move(&plan)?;
+        controller.freeze_move_source(&plan)?;
+        let primary = controller.primary_replica_id(plan.shard_id)
+            .ok_or(RebalanceError::EmptyMembership(plan.shard_id))?;
+        let membership = controller.plan_membership_update_task(
+            plan.source_replica_id,
+            controller.active_replica_ids(plan.shard_id),
+            primary,
+            controller.membership_version(),
+            MembershipUpdateTaskOptions::default(),
+        )?;
+        let mut addresses = self.topology.members.iter()
+            .map(|member| (member.node_id, member.server_addr.clone()))
+            .collect::<BTreeMap<_, _>>();
+        if let Some(current) = addresses.get(&plan.target_node_id) {
+            if current != &target_addr {
+                return Err(RebalanceError::InvalidPartitionSetTopology(
+                    "move target address conflicts with the recorded member".to_string(),
+                ));
+            }
+        }
+        addresses.insert(plan.target_node_id, target_addr);
+        scheduler.submit(0, now_ms, SchedulerTaskKind::UpdateMembership(membership));
+        for step in steps {
+            scheduler.submit(0, now_ms, SchedulerTaskKind::RebalanceStep(step));
+        }
+        self.with_controller_progress(controller, &addresses, scheduler, Some(plan), Some(load_request), None)
+    }
+
+    pub fn with_target_loaded(&self, task_id: u64, now_ms: u64) -> Result<Self, RebalanceError> {
+        let mut scheduler = DeterministicTaskScheduler::restore_snapshot(self.scheduler.clone())?;
+        let task = scheduler.pop_first_available(now_ms)
+            .filter(|task| task.id == task_id)
+            .ok_or(RebalanceError::TaskNotFound(task_id))?;
+        let Some(plan) = &self.pending_move else {
+            return Err(RebalanceError::CorruptSchedulerSnapshot("load has no pending move".to_string()));
+        };
+        let expected = SchedulerTaskKind::RebalanceStep(RebalanceStep::LoadTarget {
+            shard_id: plan.shard_id,
+            replica_id: plan.target_replica_id,
+            node_id: plan.target_node_id,
+            load_version: plan.load_version,
+        });
+        if task.kind != expected {
+            return Err(RebalanceError::TaskNotFound(task_id));
+        }
+        if scheduler.has_update_membership_task(plan.shard_id, self.topology.membership_version) {
+            return Err(RebalanceError::ReplicaTransitionInProgress(plan.shard_id));
+        }
+        let mut controller = self.restore_rebalance_controller()?;
+        for step in controller.finish_move_target_load(plan)? {
+            scheduler.submit(task.priority, now_ms, SchedulerTaskKind::RebalanceStep(step));
+        }
+        let addresses = self.topology.members.iter()
+            .map(|member| (member.node_id, member.server_addr.clone()))
+            .collect();
+        self.with_controller_progress(controller, &addresses, scheduler, None, None, Some(plan.target_replica_id))
+    }
+
+    pub fn with_freeze_membership_applied(
+        &self,
+        task_id: u64,
+        now_ms: u64,
+    ) -> Result<Self, RebalanceError> {
+        self.validate()?;
+        let mut scheduler = DeterministicTaskScheduler::restore_snapshot(self.scheduler.clone())?;
+        let task = scheduler.pop_first_available(now_ms)
+            .filter(|task| task.id == task_id)
+            .ok_or(RebalanceError::TaskNotFound(task_id))?;
+        let source_id = self.pending_move.as_ref().map(|plan| plan.source_replica_id);
+        if !matches!(task.kind, SchedulerTaskKind::UpdateMembership(ref membership)
+            if Some(membership.self_replica_id) == source_id
+                && membership.membership_version == self.topology.membership_version)
+        {
+            return Err(RebalanceError::TaskNotFound(task_id));
+        }
+        let mut next = self.clone();
+        next.scheduler = scheduler.export_snapshot();
+        next.raft_generation = self.raft_generation.checked_add(1).ok_or_else(|| {
+            RebalanceError::CorruptSchedulerSnapshot("scheduler generation exhausted".to_string())
+        })?;
+        Ok(next)
+    }
+
+    pub fn with_replacement_membership_committed(
+        &self,
+        task_id: u64,
+        committed_voters: &[RaftNodeId],
+        data_leader_id: RaftNodeId,
+        now_ms: u64,
+    ) -> Result<Self, RebalanceError> {
+        let mut scheduler = DeterministicTaskScheduler::restore_snapshot(self.scheduler.clone())?;
+        let task = scheduler.pop_first_available(now_ms)
+            .filter(|task| task.id == task_id)
+            .ok_or(RebalanceError::TaskNotFound(task_id))?;
+        let (_, expected_voters) = self.replacement_voters(&task)?;
+        let shard_id = self.topology.shard_id;
+        let mut controller = self.restore_rebalance_controller()?;
+        if committed_voters.iter().copied().collect::<BTreeSet<_>>() != expected_voters
+            || !expected_voters.contains(&data_leader_id)
+        {
+            return Err(RebalanceError::InvalidPartitionSetTopology(
+                "committed voters do not match the replacement membership".to_string(),
+            ));
+        }
+        let freeze = scheduler.pop_first_available(now_ms)
+            .ok_or(RebalanceError::TaskNotFound(task_id))?;
+        let SchedulerTaskKind::RebalanceStep(RebalanceStep::FreezeSource {
+            shard_id: source_shard, replica_id, node_id,
+        }) = freeze.kind else {
+            return Err(RebalanceError::TaskNotFound(freeze.id));
+        };
+        if source_shard != shard_id || expected_voters.contains(&node_id)
+            || !controller.replicas.get(&replica_id).is_some_and(|source| {
+                source.node_id == node_id && source.state == ShardReplicaState::Freezing
+            })
+        {
+            return Err(RebalanceError::InvalidMoveSource(replica_id));
+        }
+        for step in controller.finish_source_freeze(replica_id)? {
+            scheduler.submit(freeze.priority, now_ms, SchedulerTaskKind::RebalanceStep(step));
+        }
+        for replica in controller.replicas.values_mut() {
+            replica.role = if replica.node_id == data_leader_id && replica.state == ShardReplicaState::Normal {
+                ShardRole::Primary
+            } else {
+                ShardRole::Secondary
+            };
+        }
+        let addresses = self.topology.members.iter()
+            .map(|member| (member.node_id, member.server_addr.clone()))
+            .collect();
+        self.with_controller_progress(controller, &addresses, scheduler, None, None, None)
+    }
+
+    pub fn with_source_unloaded(
+        &self,
+        task_id: u64,
+        source_node_id: RaftNodeId,
+        source_load_version: u64,
+        now_ms: u64,
+    ) -> Result<Self, RebalanceError> {
+        self.validate()?;
+        let mut scheduler = DeterministicTaskScheduler::restore_snapshot(self.scheduler.clone())?;
+        let task = scheduler.pop_first_available(now_ms)
+            .filter(|task| task.id == task_id)
+            .ok_or(RebalanceError::TaskNotFound(task_id))?;
+        let SchedulerTaskKind::RebalanceStep(RebalanceStep::UnloadSource {
+            shard_id, replica_id, node_id,
+        }) = task.kind else {
+            return Err(RebalanceError::TaskNotFound(task_id));
+        };
+        if shard_id != self.topology.shard_id || node_id != source_node_id
+            || self.pending_move.is_some()
+            || !self.topology.members.iter().any(|member| {
+                member.replica_id == replica_id && member.node_id == source_node_id
+                    && member.load_version == source_load_version
+                    && member.state == ShardReplicaState::Frozen
+            })
+        {
+            return Err(RebalanceError::InvalidMoveSource(replica_id));
+        }
+        let mut next = self.clone();
+        next.scheduler = scheduler.export_snapshot();
+        next.raft_generation = self.raft_generation.checked_add(1).ok_or_else(|| {
+            RebalanceError::CorruptSchedulerSnapshot("scheduler generation exhausted".to_string())
+        })?;
+        Ok(next)
+    }
+
     pub fn validate(&self) -> Result<(), RebalanceError> {
         self.topology.validate()?;
+        if let Some(plan) = &self.pending_move {
+            if !self.pending_load_request.as_ref().is_some_and(|request| {
+                request.shard_id == plan.shard_id
+                    && request.load_version == plan.load_version
+                    && request.local_node_id == Some(plan.target_node_id)
+                    && request.start_routing_bucket <= request.end_routing_bucket
+            }) {
+                return Err(RebalanceError::CorruptSchedulerSnapshot(
+                    "replacement load request does not match the pending move".to_string(),
+                ));
+            }
+            let source_matches = self.topology.members.iter().any(|member| {
+                member.replica_id == plan.source_replica_id
+                    && member.node_id == plan.source_node_id
+                    && member.state == ShardReplicaState::Freezing
+            });
+            let target_matches = self.topology.members.iter().any(|member| {
+                member.replica_id == plan.target_replica_id
+                    && member.node_id == plan.target_node_id
+                    && member.load_version == plan.load_version
+                    && member.state == ShardReplicaState::Loading
+            });
+            if plan.shard_id != self.topology.shard_id
+                || plan.source_node_id == plan.target_node_id
+                || !source_matches
+                || !target_matches
+            {
+                return Err(RebalanceError::InvalidPartitionSetTopology(
+                    "pending move does not match the freezing source and loading target".to_string(),
+                ));
+            }
+        } else if self.pending_load_request.is_some() {
+            return Err(RebalanceError::CorruptSchedulerSnapshot(
+                "replacement load request has no pending move".to_string(),
+            ));
+        }
+        if self.replacement_replica_id.is_some() && !self.scheduler.tasks.iter()
+            .any(|task| self.replacement_voters(task).is_ok())
+        {
+            return Err(RebalanceError::CorruptSchedulerSnapshot(
+                "replacement replica has no matching voter change".to_string(),
+            ));
+        }
         let scheduler = DeterministicTaskScheduler::restore_snapshot(self.scheduler.clone())?;
         for task in scheduler.snapshot() {
             if let Some(token) = task.lifecycle_token() {
@@ -668,6 +995,25 @@ impl RaftPersistedSchedulerState {
         }
         Ok(())
     }
+
+    pub fn restore_rebalance_controller(&self) -> Result<RebalanceController, RebalanceError> {
+        self.validate()?;
+        let mut controller = RebalanceController::with_replicas(self.topology.members.iter().map(|member| {
+            ShardReplica {
+                shard_id: self.topology.shard_id,
+                replica_id: member.replica_id,
+                node_id: member.node_id,
+                role: member.role,
+                state: member.state,
+                load_version: member.load_version,
+            }
+        }));
+        controller.membership_version = self.topology.membership_version;
+        if let Some(plan) = &self.pending_move {
+            controller.pending_sources.insert(plan.target_replica_id, plan.source_replica_id);
+        }
+        Ok(controller)
+    }
 }
 
 impl RebalanceController {
@@ -680,6 +1026,7 @@ impl RebalanceController {
         }
         Self {
             replicas: map,
+            pending_sources: BTreeMap::new(),
             membership_version: 1,
             next_replica_id: max_replica_id + 1,
         }
@@ -744,6 +1091,10 @@ impl RebalanceController {
             return report;
         }
         let mut next_replica_id = self.next_replica_id;
+        let mut reserved_shards = self.replicas.values()
+            .filter(|replica| replica_transition_in_progress(replica.state))
+            .map(|replica| replica.shard_id)
+            .collect::<BTreeSet<_>>();
         let mut candidates = self
             .replicas
             .values()
@@ -756,6 +1107,9 @@ impl RebalanceController {
             if report.plans.len() >= options.max_moves_per_round {
                 break;
             }
+            if reserved_shards.contains(&source.shard_id) {
+                continue;
+            }
             if simulated_loads
                 .get(&source.node_id)
                 .copied()
@@ -766,6 +1120,10 @@ impl RebalanceController {
             }
             if source.role == ShardRole::Primary && !self.has_normal_secondary(source.shard_id) {
                 record_placement_fail(&mut report, "primary_without_normal_secondary");
+                continue;
+            }
+            if !self.can_freeze_replica(&source) {
+                record_placement_fail(&mut report, "no_normal_sibling");
                 continue;
             }
             let Some(target_node_id) = least_loaded_target(
@@ -789,6 +1147,7 @@ impl RebalanceController {
                 target_node_id,
                 load_version: source.load_version + 1,
             });
+            reserved_shards.insert(source.shard_id);
             next_replica_id += 1;
             *simulated_loads.entry(source.node_id).or_default() -= 1;
             *simulated_loads.entry(target_node_id).or_default() += 1;
@@ -805,8 +1164,22 @@ impl RebalanceController {
             .replicas
             .get(&plan.source_replica_id)
             .ok_or(RebalanceError::ReplicaNotFound(plan.source_replica_id))?;
+        if source.shard_id != plan.shard_id
+            || source.node_id != plan.source_node_id
+            || source.state != ShardReplicaState::Normal
+        {
+            return Err(RebalanceError::InvalidMoveSource(plan.source_replica_id));
+        }
         if source.role == ShardRole::Primary && !self.has_normal_secondary(source.shard_id) {
             return Err(RebalanceError::CannotMovePrimary(source.replica_id));
+        }
+        if !self.can_freeze_replica(source) {
+            return Err(RebalanceError::NoNormalSibling(source.replica_id));
+        }
+        if self.replicas.values().any(|replica| {
+            replica.shard_id == plan.shard_id && replica_transition_in_progress(replica.state)
+        }) {
+            return Err(RebalanceError::ReplicaTransitionInProgress(plan.shard_id));
         }
         if self.replicas.values().any(|replica| {
             replica.shard_id == plan.shard_id
@@ -817,6 +1190,10 @@ impl RebalanceController {
                 shard_id: plan.shard_id,
                 node_id: plan.target_node_id,
             });
+        }
+
+        if self.replicas.contains_key(&plan.target_replica_id) {
+            return Err(RebalanceError::MoveTargetIdInUse(plan.target_replica_id));
         }
 
         self.replicas.insert(
@@ -830,6 +1207,7 @@ impl RebalanceController {
                 load_version: plan.load_version,
             },
         );
+        self.pending_sources.insert(plan.target_replica_id, plan.source_replica_id);
         self.next_replica_id = self.next_replica_id.max(plan.target_replica_id + 1);
 
         Ok(vec![RebalanceStep::LoadTarget {
@@ -838,6 +1216,56 @@ impl RebalanceController {
             node_id: plan.target_node_id,
             load_version: plan.load_version,
         }])
+    }
+
+    fn freeze_move_source(&mut self, plan: &ShardMovePlan) -> Result<(), RebalanceError> {
+        let source = &self.replicas[&plan.source_replica_id];
+        let successor = if source.role == ShardRole::Primary {
+            Some(self.replicas.values().find(|replica| {
+                replica.shard_id == source.shard_id
+                    && replica.role == ShardRole::Secondary
+                    && replica.state == ShardReplicaState::Normal
+            }).ok_or(RebalanceError::CannotMovePrimary(source.replica_id))?.replica_id)
+        } else {
+            None
+        };
+        let source = self.replicas.get_mut(&plan.source_replica_id)
+            .expect("move source validated during admission");
+        source.state = ShardReplicaState::Freezing;
+        if let Some(successor) = successor {
+            source.role = ShardRole::Secondary;
+            self.replicas.get_mut(&successor).expect("selected successor").role = ShardRole::Primary;
+        }
+        self.membership_version += 1;
+        Ok(())
+    }
+
+    fn finish_move_target_load(
+        &mut self,
+        plan: &ShardMovePlan,
+    ) -> Result<Vec<RebalanceStep>, RebalanceError> {
+        let primary_replica_id = self.primary_replica_id(plan.shard_id)
+            .ok_or(RebalanceError::EmptyMembership(plan.shard_id))?;
+        self.replicas.get_mut(&plan.target_replica_id)
+            .ok_or(RebalanceError::ReplicaNotFound(plan.target_replica_id))?
+            .state = ShardReplicaState::Normal;
+        self.pending_sources.remove(&plan.target_replica_id);
+        self.membership_version += 1;
+        Ok(vec![
+            RebalanceStep::UpdateMembership {
+                shard_id: plan.shard_id,
+                active_replica_ids: self.active_replica_ids(plan.shard_id).into_iter()
+                    .filter(|id| *id != plan.source_replica_id)
+                    .collect(),
+                primary_replica_id,
+                membership_version: self.membership_version,
+            },
+            RebalanceStep::FreezeSource {
+                shard_id: plan.shard_id,
+                replica_id: plan.source_replica_id,
+                node_id: plan.source_node_id,
+            },
+        ])
     }
 
     pub fn finish_target_load(
@@ -852,15 +1280,13 @@ impl RebalanceController {
             if target.state != ShardReplicaState::Loading {
                 return Err(RebalanceError::TargetNotLoading(target_replica_id));
             }
-            let source = self
-                .replicas
-                .values()
-                .find(|replica| {
-                    replica.shard_id == target.shard_id
-                        && replica.state == ShardReplicaState::Normal
-                        && replica.node_id != target.node_id
-                })
-                .ok_or(RebalanceError::NoTargetNode)?;
+            let source_replica_id = *self.pending_sources.get(&target_replica_id)
+                .ok_or(RebalanceError::MissingMoveSource(target_replica_id))?;
+            let source = self.replicas.get(&source_replica_id)
+                .filter(|source| source.shard_id == target.shard_id
+                    && source.state == ShardReplicaState::Normal
+                    && source.node_id != target.node_id)
+                .ok_or(RebalanceError::InvalidMoveSource(source_replica_id))?;
             let primary_replica_id = self
                 .primary_replica_id(target.shard_id)
                 .unwrap_or(target_replica_id);
@@ -872,6 +1298,7 @@ impl RebalanceController {
             )
         };
 
+        self.pending_sources.remove(&target_replica_id);
         self.replicas
             .get_mut(&target_replica_id)
             .expect("checked target")
@@ -1077,8 +1504,24 @@ impl RebalanceController {
         if target.state == ShardReplicaState::Loading || target.state == ShardReplicaState::Creating
         {
             self.replicas.remove(&target_replica_id);
+            self.pending_sources.remove(&target_replica_id);
         }
         Ok(())
+    }
+
+    fn can_freeze_replica(&self, source: &ShardReplica) -> bool {
+        let mut has_sibling = false;
+        for sibling in self.replicas.values().filter(|replica| {
+            replica.shard_id == source.shard_id
+                && replica.replica_id != source.replica_id
+                && replica.state != ShardReplicaState::Frozen
+        }) {
+            has_sibling = true;
+            if sibling.state == ShardReplicaState::Normal {
+                return true;
+            }
+        }
+        !has_sibling
     }
 
     fn has_normal_secondary(&self, shard_id: ShardId) -> bool {
@@ -1109,6 +1552,10 @@ impl RebalanceController {
             .map(|replica| replica.replica_id)
             .collect()
     }
+}
+
+fn replica_transition_in_progress(state: ShardReplicaState) -> bool {
+    matches!(state, ShardReplicaState::Creating | ShardReplicaState::Loading | ShardReplicaState::Freezing)
 }
 
 fn least_loaded_target(
@@ -1231,6 +1678,168 @@ mod tests {
         assert_eq!(report.placement_fail_count, 0);
         assert_eq!(report.plans.len(), 1);
         assert_eq!(report.plans[0].target_node_id, 3);
+    }
+
+    #[test]
+    fn rebalance_reserves_each_shard_until_its_move_finishes() {
+        let mut controller = RebalanceController::with_replicas([
+            replica(1, 10, 1, ShardRole::Primary),
+            replica(2, 10, 2, ShardRole::Secondary),
+            replica(3, 20, 1, ShardRole::Primary),
+            replica(4, 20, 2, ShardRole::Secondary),
+        ]);
+        let nodes = [1, 2, 3, 4];
+        let plans = controller.plan_rebalance_round(nodes, RebalanceOptions::default());
+        assert_eq!(plans.iter().map(|plan| plan.shard_id).collect::<Vec<_>>(), [10, 20]);
+        controller.begin_move(&plans[0]).unwrap();
+
+        let competing = ShardMovePlan {
+            source_replica_id: 2,
+            source_node_id: 2,
+            target_replica_id: plans[0].target_replica_id + 1,
+            target_node_id: 4,
+            ..plans[0].clone()
+        };
+        assert!(matches!(controller.begin_move(&competing), Err(RebalanceError::ReplicaTransitionInProgress(10))));
+        assert!(controller.plan_rebalance_round(nodes, RebalanceOptions::default())
+            .iter().all(|plan| plan.shard_id != 10));
+    }
+
+    #[test]
+    fn rebalance_restore_preserves_the_freeze_before_the_replacement_load() {
+        let controller = RebalanceController::with_replicas([
+            replica(1, 10, 1, ShardRole::Primary),
+            replica(2, 10, 2, ShardRole::Secondary),
+        ]);
+        let plan = ShardMovePlan {
+            shard_id: 10,
+            source_replica_id: 2,
+            source_node_id: 2,
+            target_replica_id: 3,
+            target_node_id: 3,
+            load_version: 2,
+        };
+        let persisted = RaftPersistedSchedulerState {
+            scheduler: DeterministicTaskScheduler::default().export_snapshot(),
+            topology: PartitionSetTopology::from_replicas(
+                "ns", "table", 1, 10, 10, 1, controller.membership_version(), 1,
+                &BTreeMap::from([
+                    (1, "node-a".to_string()),
+                    (2, "node-b".to_string()),
+                ]),
+                controller.replicas(),
+            ).unwrap(),
+            executions: Vec::new(),
+            raft_generation: 1,
+            pending_move: None,
+            pending_load_request: None,
+            replacement_replica_id: None,
+        };
+        let load = LoadShardRequest {
+            shard_id: 10,
+            load_version: 2,
+            local_node_id: Some(3),
+            shard_uri: "file:///partitions/10".to_string(),
+            start_routing_bucket: 32,
+            end_routing_bucket: 63,
+            readonly: false,
+            table_name: "table".to_string(),
+        };
+        let bad_load = LoadShardRequest { load_version: 1, ..load.clone() };
+        assert!(persisted.with_queued_move(plan.clone(), "node-c".to_string(), bad_load, 100).is_err());
+        let primary_move = persisted.with_queued_move(ShardMovePlan {
+            source_replica_id: 1,
+            source_node_id: 1,
+            ..plan.clone()
+        }, "node-c".to_string(), load.clone(), 100).unwrap();
+        assert_eq!(primary_move.topology.primary_replica_id, 2);
+        assert_eq!(primary_move.topology.members[0].state, ShardReplicaState::Freezing);
+
+        let pending = persisted.with_queued_move(plan, "node-c".to_string(), load.clone(), 100).unwrap();
+        assert_eq!(pending.raft_generation, 2);
+        assert_eq!(pending.topology.members[1].state, ShardReplicaState::Freezing);
+        assert_eq!(pending.topology.members[2].state, ShardReplicaState::Loading);
+        let scheduler = DeterministicTaskScheduler::restore_snapshot(pending.scheduler.clone()).unwrap();
+        let tasks = scheduler.snapshot();
+        assert_eq!(tasks.len(), 2);
+        assert!(matches!(&tasks[0].kind, SchedulerTaskKind::UpdateMembership(plan)
+            if plan.self_replica_id == 2
+                && plan.membership_version == pending.topology.membership_version
+                && plan.requests.len() == 1
+                && plan.requests[0].replica_id == 1));
+        assert_eq!(tasks[1].kind, SchedulerTaskKind::RebalanceStep(RebalanceStep::LoadTarget {
+            shard_id: 10,
+            replica_id: 3,
+            node_id: 3,
+            load_version: 2,
+        }));
+        let snapshot = serde_json::to_vec(&pending).unwrap();
+        let decoded: RaftPersistedSchedulerState = serde_json::from_slice(&snapshot).unwrap();
+        assert_eq!(decoded.pending_load_request, Some(load));
+        assert!(decoded.with_target_loaded(tasks[1].id, 110).is_err());
+        let fenced = decoded.with_freeze_membership_applied(tasks[0].id, 110).unwrap();
+        let loaded = fenced.with_target_loaded(tasks[1].id, 111).unwrap();
+        assert_eq!(loaded.raft_generation, 4);
+        assert!(loaded.pending_move.is_none());
+        assert!(loaded.pending_load_request.is_none());
+        assert!(loaded.scheduler.tasks.iter().any(|task| task.kind == SchedulerTaskKind::RebalanceStep(RebalanceStep::FreezeSource {
+            shard_id: 10,
+            replica_id: 2,
+            node_id: 2,
+        })));
+        let restored = loaded.restore_rebalance_controller().unwrap();
+        assert_eq!(restored.replicas[&1].state, ShardReplicaState::Normal);
+        assert_eq!(restored.replicas[&2].state, ShardReplicaState::Freezing);
+        let update = &loaded.scheduler.tasks[0];
+        assert_eq!(loaded.replacement_voters(update).unwrap(),
+            (BTreeSet::from([1, 2]), BTreeSet::from([1, 3])));
+        let mut invalid = update.clone();
+        let SchedulerTaskKind::RebalanceStep(RebalanceStep::UpdateMembership {
+            active_replica_ids, ..
+        }) = &mut invalid.kind else {
+            panic!("expected a replacement membership task");
+        };
+        active_replica_ids.remove(0);
+        assert!(loaded.replacement_voters(&invalid).is_err());
+        assert!(loaded.with_replacement_membership_committed(update.id, &[1, 2, 3], 1, 112).is_err());
+        let committed = loaded.with_replacement_membership_committed(update.id, &[1, 3], 3, 112).unwrap();
+        assert_eq!(committed.topology.primary_replica_id, 3);
+        assert_eq!(committed.topology.active_replica_ids, vec![1, 3]);
+        assert_eq!(committed.topology.frozen_replica_ids, vec![2]);
+        assert!(matches!(committed.scheduler.tasks[0].kind,
+            SchedulerTaskKind::RebalanceStep(RebalanceStep::UnloadSource { replica_id: 2, .. })));
+        let unload = &committed.scheduler.tasks[0];
+        assert!(committed.with_source_unloaded(unload.id, 2, 9, 113).is_err());
+        let finished = committed.with_source_unloaded(unload.id, 2, 1, 113).unwrap();
+        assert!(finished.scheduler.tasks.is_empty());
+        assert_eq!(finished.topology.frozen_replica_ids, vec![2]);
+        assert_eq!(finished.raft_generation, committed.raft_generation + 1);
+    }
+
+    #[test]
+    fn rebalance_freeze_safety_checks_normal_siblings_in_the_same_shard() {
+        let source = replica(1, 10, 1, ShardRole::Secondary);
+        let mut sibling = replica(2, 10, 2, ShardRole::Primary);
+        sibling.state = ShardReplicaState::Loading;
+        let other_shard = replica(3, 20, 3, ShardRole::Primary);
+        let mut controller = RebalanceController::with_replicas([
+            source.clone(),
+            sibling.clone(),
+            other_shard,
+        ]);
+        let plan = ShardMovePlan {
+            shard_id: source.shard_id,
+            source_replica_id: source.replica_id,
+            source_node_id: source.node_id,
+            target_replica_id: 4,
+            target_node_id: 4,
+            load_version: source.load_version + 1,
+        };
+        assert_eq!(controller.begin_move(&plan), Err(RebalanceError::NoNormalSibling(1)));
+
+        controller.replicas.get_mut(&sibling.replica_id).unwrap().state =
+            ShardReplicaState::Frozen;
+        assert!(controller.begin_move(&plan).is_ok());
     }
 
     #[test]
@@ -1735,6 +2344,9 @@ mod tests {
                 lifecycle_token: task.lifecycle_token(),
             }],
             raft_generation: 22,
+            pending_move: None,
+            pending_load_request: None,
+            replacement_replica_id: None,
         };
         state.validate().unwrap();
 
