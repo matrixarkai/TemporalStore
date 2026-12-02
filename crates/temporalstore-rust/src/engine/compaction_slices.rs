@@ -883,15 +883,124 @@ pub(crate) fn set_slice_copy_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine
     SLICE_COPY.with(|cell| *cell.borrow_mut() = hook);
 }
 
+#[cfg(test)]
+mod pass_lookup_tests {
+    use super::*;
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+
+    fn engine(dir: &std::path::Path) -> TemporalEngine {
+        TemporalEngine::with_local_dirs(1 << 20, dir.join("cache"), dir.join("blocks"), dir.join("indexes"))
+    }
+
+    #[test]
+    fn a_published_pass_lookup_does_not_wait_for_directory_publication_or_a_peer_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let first = engine.pass_slot(1);
+        let expected = engine.pass_slot(2);
+        let _first_busy = first.lock().unwrap();
+        std::thread::scope(|scope| {
+            let publication = engine.compaction_passes.hold_writer_for_test();
+            let (tx, rx) = mpsc::channel();
+            let expected = Arc::clone(&expected);
+            let engine = &engine;
+            let worker = scope.spawn(move || {
+                let slot = engine.pass_slot(2);
+                let ready = slot.try_lock().is_ok();
+                tx.send((Arc::ptr_eq(&slot, &expected), ready)).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (true, true));
+            drop(publication);
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_peer_unload_finishes_while_pass_directory_publication_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        engine.load_shard(1);
+        engine.load_shard(2);
+        assert!(engine.shards.with_state(2, |state| state.is_some()));
+        let first = engine.pass_slot(1);
+        let _first_busy = first.lock().unwrap();
+        std::thread::scope(|scope| {
+            let publication = engine.compaction_passes.hold_writer_for_test();
+            let (tx, rx) = mpsc::channel();
+            let engine = &engine;
+            let worker = scope.spawn(move || {
+                let reply = engine.unload_shard_with(crate::control::UnloadShardRequest { shard_id: 2 });
+                tx.send((reply.status.ok, engine.shards.with_state(2, |state| state.is_none()))).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, true));
+            drop(publication);
+            worker.join().unwrap();
+        });
+        assert!(engine.shards.with_state(1, |state| state.is_some()));
+    }
+
+    #[test]
+    fn racing_first_pass_lookups_publish_one_shared_same_id_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let start = Barrier::new(9);
+        let slots = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| {
+                let engine = &engine;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    engine.pass_slot(77)
+                })
+            }).collect();
+            start.wait();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        let published = engine.pass_slot(77);
+        assert!(slots.iter().all(|slot| Arc::ptr_eq(slot, &published)));
+        assert_eq!(engine.compaction_passes.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unload_reload_keeps_the_original_same_id_pass_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        engine.load_shard(1);
+        let original = engine.pass_slot(1);
+        engine.unload_shard(1);
+        assert!(engine.shards.with_state(1, |state| state.is_none()));
+        assert!(Arc::ptr_eq(&original, &engine.pass_slot(1)));
+        engine.load_shard(1);
+        assert!(engine.shards.with_state(1, |state| state.is_some()));
+        assert!(Arc::ptr_eq(&original, &engine.pass_slot(1)));
+    }
+
+    #[test]
+    fn a_poisoned_pass_is_not_replaced_by_lookup_and_does_not_poison_its_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let original = engine.pass_slot(1);
+        let copied = Arc::clone(&original);
+        assert!(std::thread::spawn(move || {
+            let _guard = copied.lock().unwrap();
+            panic!("leave this pass poisoned");
+        }).join().is_err());
+        let looked_up = engine.pass_slot(1);
+        assert!(Arc::ptr_eq(&original, &looked_up));
+        assert!(looked_up.lock().is_err());
+        assert!(engine.pass_slot(2).lock().is_ok());
+    }
+}
+
 impl TemporalEngine {
     pub(in crate::engine) fn pass_slot(&self, shard_id: ShardId) -> PassSlot {
-        Arc::clone(
-            self.compaction_passes
-                .lock()
-                .expect("compaction pass registry poisoned")
-                .entry(shard_id)
-                .or_default(),
-        )
+        if let Some(slot) = self.compaction_passes.get(shard_id) {
+            return slot;
+        }
+        self.compaction_passes.update(|passes| {
+            Arc::clone(passes.entry(shard_id).or_default())
+        })
     }
 
     /// Whether a sliced pass is in flight on this shard, for a caller that steps one.

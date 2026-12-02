@@ -411,8 +411,9 @@ pub struct TemporalEngine {
     /// round then rolls, which is correct if wasteful once.
     compaction_rounds: Arc<RwLock<HashMap<ShardId, (u64, u64)>>>,
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
-    /// holds only its own shard's lock; see `compaction_slices.rs`.
-    compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// holds only its own shard's lock. Published lookups need no directory lock; slot creation
+    /// uses the table's writer. Slots remain stable across same-ID owner replacement.
+    compaction_passes: Arc<shard_table::ShardTable<recovery_sweep_compact::PassSlot>>,
     /// The resumable dead-slab confirmation pass each purpose has in flight, if any.
     slab_confirm_passes: Arc<
         std::sync::Mutex<HashMap<recovery_sweep_compact::ConfirmPurpose, recovery_sweep_compact::SlabConfirmPass>>,

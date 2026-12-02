@@ -51,6 +51,18 @@ fn append_storage_backend_metric(
         kind = kind,
         reason = escape_label_value(reason)
     ));
+    // What served roots have sent to the store. All zero while no root is served.
+    let counters = temporalstore_rust::served_storage_counters();
+    for (name, help, value) in [
+        ("temporalstore_served_storage_append_requests_total", "Appends sent to a served root's store.", counters.append_requests),
+        ("temporalstore_served_storage_append_bytes_total", "Bytes those appends carried.", counters.append_bytes),
+        ("temporalstore_served_storage_sync_writes_total", "Syncs of a batched root that wrote held appends; appends per sync is append_requests over this.", counters.sync_writes),
+        ("temporalstore_served_storage_directory_swaps_total", "Conditional replacements of a served root's directory record.", counters.directory_swaps),
+        ("temporalstore_served_storage_object_creates_total", "New objects put, one per extent opened.", counters.object_creates),
+        ("temporalstore_served_storage_seal_appends_total", "Seals appended to open extents when a root was loaded.", counters.seal_appends),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"));
+    }
 }
 
 fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
