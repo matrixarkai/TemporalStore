@@ -36,6 +36,9 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         local_node_id: Some(1),
     });
     assert!(loaded.status.ok, "load shard {SHARD}: {:?}", loaded.status);
+    // THE LOG CARRIES VALUES, as it does on a server: a string stays in its log record until a move.
+    let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+    assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: SHARD, config }).ok);
     engine
 }
 
