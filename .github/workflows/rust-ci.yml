@@ -332,6 +332,8 @@ jobs:
           for t in \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::productive_finish_publishes_physical_capture_off_guard \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shard_finishes_off_the_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shards_finish_chooses_its_retirements_off_the_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_choice_reads_back_new \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_retirement_reads_back_new \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_dump_between_the_image_and_the_retirement_loses_no_value \
             engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::no_capped_maintenance_hold_does_durability_io \
@@ -352,7 +354,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 10 ]
+          [ "$passed_tests" = 12 ]
 
       - name: Retain off-guard compaction publication controls evidence
         if: always()
