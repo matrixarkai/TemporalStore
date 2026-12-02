@@ -51,6 +51,7 @@ def main():
     parser.add_argument("--fail-meta", action="store_true", help="stop the metaserver leader during joint consensus")
     parser.add_argument("--mute-meta", action="store_true", help="pause metadata changes during joint consensus")
     parser.add_argument("--scoped-raft-rpc", action="store_true", help="use shard-scoped datanode peer RPCs")
+    parser.add_argument("--extra-raft-shard", action="store_true", help="exercise a second data Raft group on the same endpoints")
     args = parser.parse_args()
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
@@ -59,6 +60,7 @@ def main():
     stop_meta_during_move = args.fail_meta
     mute_during_move = args.mute_meta
     shard_id = 14 if metaserver else 1
+    extra_shard = shard_id + 1
     root = Path(tempfile.mkdtemp(prefix="rebalance-voter-processes-"))
     print(f"Logs at {root}", flush=True)
     sockets = [socket.socket() for _ in range(7 if metaserver else 4)]
@@ -85,6 +87,7 @@ def main():
                       TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
                       TS_META_ADMIN_TOKEN=admin_token)
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
+        config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
         if metaserver and node == 4:
             config["TS_SERVER_JOIN_EMPTY"] = "true"
         with (data / "datanode.log").open("ab") as log:
@@ -160,9 +163,31 @@ def main():
                          dict(node_id=node, command=dict(kind="string_get", key=key)))
         return result["status"]["ok"] and result["response"].get("value") == value
 
+    def extra_leader():
+        observations = [request(addresses[node], f"/raft/shards/{extra_shard}/rebalance/membership")
+                        for node in old_voters]
+        if any(item["shard_id"] != extra_shard or item["voters"] != old_voters
+               for item in observations):
+            return None
+        leaders = {(item["leader_id"], item["term"]) for item in observations}
+        if len(leaders) == 1:
+            return leaders.pop()[0]
+
+    def extra_execute(command):
+        leader = extra_leader()
+        if leader is not None:
+            result = request(addresses[leader], "/execute", dict(shard_id=extra_shard, command=command))
+            if result["status"]["ok"]:
+                return result
+
     try:
         for node in addresses:
             start(node)
+        if args.extra_raft_shard:
+            wait_for("second group writes an independent value", lambda: extra_execute(
+                dict(kind="string_set", key=key, value=[123])))
+            assert wait_for("second group reads its value", lambda: extra_execute(
+                dict(kind="string_get", key=key)))["response"]["value"] == [123]
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
         leader_address = addresses[original_leader]
         scoped = request(leader_address, f"/raft/shards/{shard_id}/rebalance/membership")
@@ -195,7 +220,11 @@ def main():
         assert not change(original_leader, original_term + 1, False), (
             "voter change endpoint accepted a request for the wrong election term"
         )
-        wait_for("write before rebalance", lambda: write_to(original_leader, initial_value))
+        def write_initial_value():
+            observed = observe(old_voters)
+            return observed is not None and write_to(observed[0], initial_value)
+
+        wait_for("write before rebalance", write_initial_value)
         if metaserver:
             for node in meta_addresses:
                 start_meta(node)
@@ -250,6 +279,11 @@ def main():
                 wait_for("restarted metaserver sees the replacement route",
                          lambda: request(meta_addresses[stopped_meta], f"/shards/{shard_id}")
                          .get("location", {}).get("server_addr") == route)
+            if args.extra_raft_shard:
+                retained = wait_for("second Raft group retained its voters and its value",
+                                    lambda: extra_execute(dict(kind="string_get", key=key)))
+                assert retained["response"]["value"] == [123]
+                print(f"Shard {extra_shard} kept voters {old_voters} and its independent value.")
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
             return
         wait_for("commit joint configuration", lambda: attempt(old_voters, None, False))

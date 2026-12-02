@@ -1631,7 +1631,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
-            --metaserver target/release/matrixark_rust_metaserver --fail-meta --mute-meta --scoped-raft-rpc
+            --metaserver target/release/matrixark_rust_metaserver --fail-meta --mute-meta \
+            --scoped-raft-rpc --extra-raft-shard
           python3 tools/test_rebalance_round.py target/release/matrixark_rust_datanode \
             target/release/matrixark_rust_metaserver --reported-replicas --offline-owners \
             --task-interval-ms 500 --fail-on-first-joint

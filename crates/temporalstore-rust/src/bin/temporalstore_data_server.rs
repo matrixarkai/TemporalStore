@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use temporalstore_rust::env_flag::env_bool;
+use temporalstore_rust::env_flag::{env_bool, env_value};
 use temporalstore_rust::context_workflow::{
     context_pipeline_manage_report, context_workflow_state_report, default_context_model_providers,
     context_provider_from_env, embed_drainer_config_from_env, embed_drainer_enabled,
@@ -474,7 +474,7 @@ fn main() {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(3_000);
-    let raft_state = start_server_raft_from_env(
+    let raft_groups = start_server_raft_from_env(
         shard_id,
         node_id,
         &advertised_addr,
@@ -483,22 +483,20 @@ fn main() {
         replica_block_store_options,
         block_cache.clone(),
     );
+    let raft_state = raft_groups.as_ref().map(|groups| groups.primary().clone());
 
     // The maintenance scheduler was started ~80 lines above this, BEFORE consensus existed, and
     // it re-reads this slot every round -- so the rounds before this point see `Unknown` and
     // compact, and the rounds after see a real answer. With `TS_SERVER_RAFT` unset (the shipped
     // default) nothing is installed at all and every round sees `Unknown` for ever, which is
     // byte-for-byte the behaviour this server had before the check existed.
-    if let Some(state) = raft_state.as_ref() {
+    if let Some(groups) = raft_groups.as_ref() {
         runtime.set_shard_leadership_source(std::sync::Arc::new(RaftShardLeadership {
-            runtime: state.runtime.clone(),
-            cluster: state.runtime.cluster(),
-            local_node_id: state.local_node_id,
-            raft_shard_id: state.raft_shard_id,
+            groups: Arc::clone(groups),
         }));
         info!(
-            raft_shard_id = state.raft_shard_id,
-            local_node_id = state.local_node_id,
+            raft_shard_id = groups.primary_shard_id,
+            local_node_id = groups.primary().local_node_id,
             "storage maintenance will skip block compaction on a shard this node does not lead"
         );
     }
@@ -517,7 +515,7 @@ fn main() {
     // Decided once, up where the deployment profile is named, so the profile the
     // node logs and the topology it actually runs cannot drift apart.
     let grpc_advertised_addr = grpc_bind.map(|grpc_addr| {
-        let bound = grpc::start(&grpc_addr, runtime.clone(), raft_state.clone())
+        let bound = grpc::start(&grpc_addr, runtime.clone(), raft_groups.clone())
             .expect("failed to start datanode gRPC listener");
         temporalstore_rust::env_flag::env_value("TS_SERVER_GRPC_ADVERTISE_ADDR")
             .unwrap_or_else(|| {
@@ -590,7 +588,7 @@ fn main() {
         start_heartbeat_loop(
             engine.clone(),
             runtime.clone(),
-            raft_state.clone(),
+            raft_groups.clone(),
             meta_control.clone(),
             advertised_addr.clone(),
             binary_version.clone(),
@@ -811,8 +809,8 @@ fn main() {
         if let Some(response) = handle_readiness_route(&request) {
             return response;
         }
-        if let Some(raft_state) = &raft_state {
-            if let Some(response) = handle_server_raft_route(raft_state, &request) {
+        if let Some(groups) = &raft_groups {
+            if let Some(response) = groups.handle_route(&request) {
                 return response;
             }
         }
@@ -985,7 +983,7 @@ fn main() {
                 &send_heartbeat(
                     &engine,
                     &runtime,
-                    raft_state.as_ref(),
+                    raft_groups.as_deref(),
                     &meta_control,
                     &advertised_addr,
                     &binary_version,
@@ -1074,12 +1072,15 @@ fn main() {
             },
             ("POST", "/execute") => match parse_json::<ExecuteRequest>(&request.body) {
                 Ok(req) => {
-                    if let Some(raft_state) = &raft_state {
-                        match runtime.validate_foreground_write_allowed(
-                            req.shard_id,
-                            std::slice::from_ref(&req.command),
-                        ) {
-                            Ok(()) => json_response(200, &execute_via_server_raft(raft_state, req)),
+                    if let Some(groups) = &raft_groups {
+                        match groups.for_shard(req.shard_id).and_then(|raft_state| {
+                            runtime.validate_foreground_write_allowed(
+                                req.shard_id,
+                                std::slice::from_ref(&req.command),
+                            )?;
+                            Ok(raft_state)
+                        }) {
+                            Ok(raft_state) => json_response(200, &execute_via_server_raft(raft_state, req)),
                             Err(status) => json_response(
                                 200,
                                 &ExecuteResponse {
@@ -3062,6 +3063,41 @@ struct ServerRaftState {
     blocked_peers: Arc<Mutex<BTreeSet<RaftNodeId>>>,
 }
 
+#[derive(Debug)]
+struct ServerRaftGroups {
+    primary_shard_id: ShardId,
+    groups: BTreeMap<ShardId, ServerRaftState>,
+}
+
+impl ServerRaftGroups {
+    fn primary(&self) -> &ServerRaftState {
+        &self.groups[&self.primary_shard_id]
+    }
+
+    fn for_shard(&self, shard_id: ShardId) -> Result<&ServerRaftState, Status> {
+        self.groups.get(&shard_id).ok_or_else(|| {
+            Status::error("shard_mismatch", format!("no local Raft group serves shard {shard_id}"))
+        })
+    }
+
+    fn handle_route(&self, request: &HttpRequest) -> Option<(u16, Vec<u8>)> {
+        let raft = match request.path.strip_prefix("/raft/shards/") {
+            Some(scoped) => {
+                let (shard, _) = scoped.split_once('/')?;
+                match shard.parse().ok().and_then(|id| self.groups.get(&id)) {
+                    Some(raft) => raft,
+                    None => return Some(json_response(
+                        409,
+                        &Status::error("wrong_shard", "no local Raft group matches the request"),
+                    )),
+                }
+            }
+            None => self.primary(),
+        };
+        handle_server_raft_route(raft, request)
+    }
+}
+
 /// Answers the maintenance scheduler's role question from this node's live raft state.
 ///
 /// Every branch below that cannot produce EVIDENCE answers `Unknown`, and `Unknown` compacts.
@@ -3069,21 +3105,9 @@ struct ServerRaftState {
 /// a `bool`, a `bool` has to pick a side for "I cannot tell", and picking `false` switches block
 /// compaction off on every deployment where the question is unanswerable -- which is far more
 /// damage than the waste it was meant to save.
+#[derive(Debug)]
 struct RaftShardLeadership {
-    runtime: ProductionRaftRuntime,
-    cluster: RaftCluster,
-    local_node_id: RaftNodeId,
-    raft_shard_id: ShardId,
-}
-
-impl std::fmt::Debug for RaftShardLeadership {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RaftShardLeadership")
-            .field("local_node_id", &self.local_node_id)
-            .field("raft_shard_id", &self.raft_shard_id)
-            .finish()
-    }
+    groups: Arc<ServerRaftGroups>,
 }
 
 impl ShardLeadershipSource for RaftShardLeadership {
@@ -3093,29 +3117,31 @@ impl ShardLeadershipSource for RaftShardLeadership {
         limit: usize,
         authorized: &dyn Fn() -> bool,
     ) -> Option<(u64, usize)> {
-        self.runtime.reclaim_cache_budget(budget, limit, authorized)
+        self.groups.groups.get(&budget.shard_id)?
+            .runtime.reclaim_cache_budget(budget, limit, authorized)
     }
 
     fn shard_storage_engine(&self, shard_id: ShardId) -> Option<TemporalEngine> {
-        self.cluster.local_replica_engine(shard_id)
+        self.groups.groups.get(&shard_id)?.runtime.cluster().local_replica_engine(shard_id)
     }
 
     fn shard_leadership(&self, shard_id: ShardId) -> ShardLeadership {
         // A shard this node's raft does not cover. Consensus has no opinion about it, so
         // neither do we.
-        if shard_id != self.raft_shard_id {
+        let Some(group) = self.groups.groups.get(&shard_id) else {
             return ShardLeadership::Unknown;
-        }
-        let membership = self.cluster.membership();
+        };
+        let cluster = group.runtime.cluster();
+        let membership = cluster.membership();
         // No leader elected yet (0 is the unset id), or this node is not a voter consensus
         // knows about. Either way there is no evidence that someone ELSE leads, which is the
         // only thing that would justify skipping.
-        if membership.leader_id == 0 || !membership.voters.contains(&self.local_node_id) {
+        if membership.leader_id == 0 || !membership.voters.contains(&group.local_node_id) {
             return ShardLeadership::Unknown;
         }
         // `is_local_leader` wants BOTH the recorded leader id and the held role: a restarted
         // node initialises `leader_id` to the lowest node id, so the id alone is not evidence.
-        if self.cluster.is_local_leader(self.local_node_id) {
+        if cluster.is_local_leader(group.local_node_id) {
             ShardLeadership::Leading
         } else {
             ShardLeadership::NotLeading
@@ -3131,15 +3157,46 @@ fn start_server_raft_from_env(
     disk_cache_tier: bool,
     block_store_options: BlockStoreOptions,
     block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
-) -> Option<ServerRaftState> {
+) -> Option<Arc<ServerRaftGroups>> {
     if !env_bool("TS_SERVER_RAFT", false) {
         return None;
     }
     let local_node_id = env_u64("TS_RAFT_NODE_ID", if node_id == 0 { 1 } else { node_id });
     let raft_shard_id = env_u64("TS_RAFT_SHARD_ID", shard_id);
-    let nodes = parse_raft_nodes(advertised_addr, local_node_id);
     let wal_dir = std::env::var("TS_RAFT_WAL_DIR")
         .unwrap_or_else(|_| format!("target/temporalstore-server-raft/node-{local_node_id}"));
+    let extra_shards = env_value("TS_RAFT_ADDITIONAL_SHARD_IDS").unwrap_or_default();
+    let mut groups = BTreeMap::new();
+    let shard_ids = extra_shards.split(',').map(str::trim).filter(|id| !id.is_empty())
+        .map(|id| id.parse::<ShardId>().expect("TS_RAFT_ADDITIONAL_SHARD_IDS requires comma-separated shard IDs"))
+        .chain(std::iter::once(raft_shard_id)).collect::<BTreeSet<_>>();
+    for id in shard_ids {
+        let wal_dir = if id == raft_shard_id {
+            wal_dir.clone()
+        } else {
+            format!("{wal_dir}/additional-shards/{id}")
+        };
+        let group = start_server_raft_group(
+            id, local_node_id, advertised_addr, wal_dir, cache_memory_bytes, disk_cache_tier,
+            block_store_options.clone(), block_cache.clone(), id != raft_shard_id,
+        );
+        groups.insert(id, group);
+    }
+    Some(Arc::new(ServerRaftGroups { primary_shard_id: raft_shard_id, groups }))
+}
+
+fn start_server_raft_group(
+    raft_shard_id: ShardId,
+    local_node_id: RaftNodeId,
+    advertised_addr: &str,
+    wal_dir: String,
+    cache_memory_bytes: usize,
+    disk_cache_tier: bool,
+    block_store_options: BlockStoreOptions,
+    block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
+    require_scoped_rpc: bool,
+) -> ServerRaftState {
+    let nodes = parse_raft_nodes(advertised_addr, local_node_id);
     // Reads TS_RAFT_AUTH_TOKEN plus TS_RAFT_SECURITY_MODE/cert paths for process auth.
     let security = production_raft_security_from_env(
         "local-raft-token",
@@ -3195,7 +3252,7 @@ fn start_server_raft_from_env(
         ProductionRaftRuntime::start(options)
     }
     .expect("failed to start server raft runtime");
-    let runtime = if env_bool("TS_RAFT_SHARD_SCOPED_RPC", false) {
+    let runtime = if require_scoped_rpc || env_bool("TS_RAFT_SHARD_SCOPED_RPC", false) {
         runtime.with_shard_scoped_rpc()
     } else {
         runtime
@@ -3209,14 +3266,14 @@ fn start_server_raft_from_env(
             .expect("failed to initialize data raft learners");
     }
     let _timer = runtime.start_timer_loop();
-    Some(ServerRaftState {
+    ServerRaftState {
         runtime,
         local_node_id,
         raft_shard_id,
         read_policy: data_raft_read_policy_from_env(),
         local_admin_enabled: env_bool("TS_RAFT_ENABLE_LOCAL_ADMIN", false),
         blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
-    })
+    }
 }
 
 include!("server/raft_route.rs");
@@ -3293,7 +3350,7 @@ fn validate_node_topology_from_meta(
 fn send_heartbeat(
     engine: &TemporalEngine,
     runtime: &DataNodeRuntime,
-    raft_state: Option<&ServerRaftState>,
+    raft_groups: Option<&ServerRaftGroups>,
     meta_control: &DatanodeMetadata,
     server_addr: &str,
     binary_version: &str,
@@ -3323,11 +3380,11 @@ fn send_heartbeat(
             shard_stat_info: stats.shard_stat_info,
         })
         .collect();
-    if let Some(raft) = raft_state {
-        let status = raft.runtime.status();
-        let local = status.nodes.iter().find(|node| node.node_id == raft.local_node_id);
-        let shard = shard_states.iter_mut().find(|shard| shard.shard_id == raft.raft_shard_id);
-        if let (Some(node), Some(shard)) = (local, shard) {
+    if let Some(groups) = raft_groups {
+        for shard in &mut shard_states {
+            let Some(raft) = groups.groups.get(&shard.shard_id) else { continue };
+            let status = raft.runtime.status();
+            let Some(node) = status.nodes.iter().find(|node| node.node_id == raft.local_node_id) else { continue };
             shard.raft_role = Some(temporalstore_rust::meta::DataRaftShardRole {
                 term: node.current_term,
                 is_leader: status.leader_id == raft.local_node_id

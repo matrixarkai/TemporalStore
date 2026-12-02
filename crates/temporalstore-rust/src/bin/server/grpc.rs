@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
 
 use temporalstore_rust::sdk::{
     v1::temporal_store_service_server::TemporalStoreServiceServer, TemporalStoreSdkExecutor,
@@ -12,8 +13,8 @@ use temporalstore_rust::types::BatchExecuteResponse;
 use tonic::transport::{server::TcpIncoming, Server};
 
 use super::{
-    is_raft_read_command, BatchExecuteRequest, Command, CommandResponse, DataNodeRuntime,
-    DataRaftReadMode, ExecuteRequest, ExecuteResponse, ServerRaftState, ShardId, Status,
+    is_raft_read_command, BatchExecuteRequest, CommandResponse, DataNodeRuntime,
+    DataRaftReadMode, ExecuteRequest, ExecuteResponse, ServerRaftGroups, ServerRaftState, Status,
 };
 
 const MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
@@ -21,25 +22,7 @@ const TRANSPORT_WORKERS: usize = 2;
 
 struct DataNodeExecutor {
     runtime: DataNodeRuntime,
-    raft: Option<ServerRaftState>,
-}
-
-impl DataNodeExecutor {
-    fn validate_raft_request(
-        &self,
-        raft: &ServerRaftState,
-        shard_id: ShardId,
-        commands: &[Command],
-    ) -> Result<(), Status> {
-        if shard_id != raft.raft_shard_id {
-            return Err(Status::error(
-                "shard_mismatch",
-                format!("this Raft group serves shard {}", raft.raft_shard_id),
-            ));
-        }
-        self.runtime
-            .validate_foreground_write_allowed(shard_id, commands)
-    }
+    raft: Option<Arc<ServerRaftGroups>>,
 }
 
 fn sdk_read_target(
@@ -138,15 +121,16 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
     }
 
     fn execute_sdk(&self, request: ExecuteRequest) -> ExecuteResponse {
-        let Some(raft) = &self.raft else {
+        let Some(groups) = &self.raft else {
             return self.runtime.execute(request);
         };
-        match self.validate_raft_request(
-            raft,
-            request.shard_id,
-            std::slice::from_ref(&request.command),
-        ) {
-            Ok(()) => execute_raft_sdk_command(raft, request),
+        match groups.for_shard(request.shard_id).and_then(|raft| {
+            self.runtime.validate_foreground_write_allowed(
+                request.shard_id, std::slice::from_ref(&request.command),
+            )?;
+            Ok(raft)
+        }) {
+            Ok(raft) => execute_raft_sdk_command(raft, request),
             Err(status) => ExecuteResponse {
                 status,
                 response: CommandResponse::Empty,
@@ -155,15 +139,16 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
     }
 
     fn batch_execute_sdk(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
-        let Some(raft) = &self.raft else {
+        let Some(groups) = &self.raft else {
             return self.runtime.batch_execute(request);
         };
-        if let Err(status) = self.validate_raft_request(raft, request.shard_id, &request.commands) {
-            return BatchExecuteResponse {
-                status,
-                responses: Vec::new(),
-            };
-        }
+        let raft = match groups.for_shard(request.shard_id).and_then(|raft| {
+            self.runtime.validate_foreground_write_allowed(request.shard_id, &request.commands)?;
+            Ok(raft)
+        }) {
+            Ok(raft) => raft,
+            Err(status) => return BatchExecuteResponse { status, responses: Vec::new() },
+        };
         if request.commands.len() > 1 && request.commands.iter().all(is_raft_read_command) {
             let count = request.commands.len();
             let result = sdk_read_target(raft).and_then(|cluster| {
@@ -214,7 +199,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
 pub(super) fn start(
     addr: &str,
     runtime: DataNodeRuntime,
-    raft: Option<ServerRaftState>,
+    raft: Option<Arc<ServerRaftGroups>>,
 ) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
