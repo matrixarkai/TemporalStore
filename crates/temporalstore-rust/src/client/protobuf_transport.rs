@@ -223,14 +223,15 @@ impl TemporalStoreTable {
         &self,
         command: v1::Command,
     ) -> Result<v1::ExecuteResponse, ClientError> {
-        let point_read = matches!(command.kind.as_ref(), Some(v1::command::Kind::StringGet(_)));
+        if let Some(v1::command::Kind::StringGet(get)) = command.kind.as_ref() {
+            return self.execute_point_read(&command, &get.key).await;
+        }
         let command = Bytes::from(command.encode_to_vec());
         let routing = protobuf_command_key(&command)
             .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(self.client.inner.options.io_timeout_ms);
-        let stream_deadline = point_read.then_some(deadline);
-        let mut reply = self.execute_routed_protobuf_once(&command, routing, 0, stream_deadline).await;
+        let mut reply = self.execute_routed_protobuf_once(&command, routing, 0).await;
         let mut backoff = Duration::from_millis(25);
         while routing.1 && (match &reply {
             Ok(reply) => reply.status.as_ref().is_some_and(|status| {
@@ -240,13 +241,16 @@ impl TemporalStoreTable {
         }) && self.uses_raft_grpc_route(routing.0) {
             reply = tokio::time::timeout_at(deadline, async {
                 tokio::time::sleep(backoff).await;
-                self.execute_routed_protobuf_once(&command, routing, 0, stream_deadline).await
+                self.execute_routed_protobuf_once(&command, routing, 0).await
             })
             .await
             .map_err(|_| ClientError::Status("gRPC read deadline expired during leader election".into()))?;
             backoff = (backoff * 2).min(Duration::from_millis(200));
         }
-        let reply = reply.map_err(|(error, _)| error)?;
+        Self::decode_typed_reply(reply.map_err(|(error, _)| error)?)
+    }
+
+    fn decode_typed_reply(reply: ProtobufExecuteReply) -> Result<v1::ExecuteResponse, ClientError> {
         Ok(v1::ExecuteResponse {
             status: reply.status,
             response: reply
@@ -300,18 +304,16 @@ impl TemporalStoreTable {
         routing: (&str, bool),
         trace_id: u64,
     ) -> Result<ProtobufExecuteReply, ClientError> {
-        self.execute_routed_protobuf_once(command, routing, trace_id, None).await
+        self.execute_routed_protobuf_once(command, routing, trace_id).await
             .map_err(|(error, _)| error)
     }
 
-    async fn execute_routed_protobuf_once(
+    async fn resolve_protobuf_route(
         &self,
-        command: &Bytes,
-        (key, read): (&str, bool),
-        trace_id: u64,
-        stream_deadline: Option<tokio::time::Instant>,
-    ) -> Result<ProtobufExecuteReply, (ClientError, bool)> {
-        let route = match self.cached_grpc_primary(key, true) {
+        key: &str,
+        read: bool,
+    ) -> Result<Arc<CachedGrpcPrimaryRoute>, (ClientError, bool)> {
+        match self.cached_grpc_primary(key, true) {
             Some(cached) => cached,
             None => {
                 let table = self.clone();
@@ -326,7 +328,19 @@ impl TemporalStoreTable {
             let missing_primary = read && self.cached_grpc_primary(key, false)
                 .is_some_and(|route| route.is_err());
             (before_protobuf_dispatch(error, read), missing_primary)
-        })?;
+        })
+    }
+
+    async fn execute_routed_protobuf_once(
+        &self, command: &Bytes, (key, read): (&str, bool), trace_id: u64,
+    ) -> Result<ProtobufExecuteReply, (ClientError, bool)> {
+        let route = self.resolve_protobuf_route(key, read).await?;
+        self.send_unary_execute(&route, command.clone(), trace_id, read).await
+    }
+
+    async fn send_unary_execute(
+        &self, route: &CachedGrpcPrimaryRoute, command: Bytes, trace_id: u64, read: bool,
+    ) -> Result<ProtobufExecuteReply, (ClientError, bool)> {
         let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/ExecuteChecked"
@@ -336,16 +350,11 @@ impl TemporalStoreTable {
         let request = EncodedExecuteRequest {
             shard_id: route.route.shard_id,
             trace_id,
-            command: command.clone(),
+            command,
             load_version: checked.then_some(route.route.load_version),
         };
-        if let Some(deadline) = stream_deadline {
-            if let Some(reply) = self.try_point_read_stream(&route, &request, deadline).await {
-                return reply;
-            }
-        }
         self.send_protobuf(
-            &route,
+            route,
             request,
             path,
             read,
@@ -354,12 +363,42 @@ impl TemporalStoreTable {
         .await
     }
 
+    async fn execute_point_read(
+        &self, command: &v1::Command, key: &str,
+    ) -> Result<v1::ExecuteResponse, ClientError> {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(self.client.inner.options.io_timeout_ms);
+        let execute = || async {
+            let route = self.resolve_protobuf_route(key, true).await?;
+            if let Some(reply) = self.try_point_read_stream(&route, command, deadline).await {
+                return reply;
+            }
+            let reply = self.send_unary_execute(&route, Bytes::from(command.encode_to_vec()), 0, true).await?;
+            Self::decode_typed_reply(reply).map_err(|error| (error, false))
+        };
+        let mut reply = execute().await;
+        let mut backoff = Duration::from_millis(25);
+        while (match &reply {
+            Ok(reply) => reply.status.as_ref().is_some_and(|status| {
+                matches!(status.code.as_str(), "raft_not_leader" | "load_version_mismatch")
+            }),
+            Err((_, retryable)) => *retryable,
+        }) && self.uses_raft_grpc_route(key) {
+            reply = tokio::time::timeout_at(deadline, async {
+                tokio::time::sleep(backoff).await;
+                execute().await
+            }).await.map_err(|_| ClientError::Status("gRPC read deadline expired during leader election".into()))?;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
+        }
+        reply.map_err(|(error, _)| error)
+    }
+
     async fn try_point_read_stream(
         &self,
         route: &CachedGrpcPrimaryRoute,
-        request: &EncodedExecuteRequest,
+        command: &v1::Command,
         deadline: tokio::time::Instant,
-    ) -> Option<Result<ProtobufExecuteReply, (ClientError, bool)>> {
+    ) -> Option<Result<v1::ExecuteResponse, (ClientError, bool)>> {
         if route.read_stream_unsupported.load(Ordering::Relaxed) {
             return None;
         }
@@ -384,14 +423,12 @@ impl TemporalStoreTable {
                     PointReadStream { requests, replies }
                 }
             };
-            let command = v1::Command::decode(request.command.clone())
-                .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
             stream.requests.send(v1::DataNodeStreamRequest {
                 kind: Some(v1::data_node_stream_request::Kind::Execute(v1::ExecuteRequest {
-                    shard_id: request.shard_id,
-                    trace_id: request.trace_id,
-                    command: Some(command),
-                    load_version: request.load_version,
+                    shard_id: route.route.shard_id,
+                    trace_id: 0,
+                    command: Some(command.clone()),
+                    load_version: (route.route.load_version != 0).then_some(route.route.load_version),
                 })),
             }).await.map_err(|_| tonic::Status::unavailable("point read stream closed"))?;
             let reply = stream.replies.message().await?.and_then(|event| event.execute)
@@ -407,11 +444,7 @@ impl TemporalStoreTable {
                 } else {
                     *cached = Some(stream);
                 }
-                Some(Ok(ProtobufExecuteReply {
-                    status: reply.status,
-                    response: reply.response.map(|response| Bytes::from(response.encode_to_vec())),
-                    topology_version: reply.topology_version,
-                }))
+                Some(Ok(reply))
             }
             Ok(Err(error)) if error.code() == tonic::Code::Unimplemented => {
                 route.read_stream_unsupported.store(true, Ordering::Relaxed);
