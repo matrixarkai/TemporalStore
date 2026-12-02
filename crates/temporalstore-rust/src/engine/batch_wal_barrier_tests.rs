@@ -23,6 +23,29 @@ fn invoke(root: &Path, phase: &str, anchor: bool, legacy: bool) -> std::process:
         .unwrap()
 }
 
+/// Every slab file under `blocks`, keyed by its path relative to it. Slabs live in a directory per shard,
+/// so the walk descends into those and skips the hidden identity directories, whose entries are hard
+/// links to the same files.
+fn slab_files(blocks: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut found = Vec::new();
+    let mut pending = vec![blocks.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')) {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|value| value == "seg") {
+                let name = path.strip_prefix(blocks).unwrap().to_string_lossy().into_owned();
+                found.push((name, path));
+            }
+        }
+    }
+    found
+}
+
 fn score(engine: &TemporalEngine, command: Command) -> CommandResponse {
     let response = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -54,23 +77,19 @@ fn check_recovery(root: &Path, anchor: bool, legacy: bool) {
                     .unwrap();
             assert!(!lengths.is_empty());
             let mut truncated = 0;
-            for entry in std::fs::read_dir(root.join("blocks")).unwrap() {
-                let entry = entry.unwrap();
-                if entry.path().extension().is_some_and(|value| value == "seg") {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let keep = lengths
-                        .iter()
-                        .find(|row| row.0 == name)
-                        .map_or(0, |row| row.1);
-                    if entry.metadata().unwrap().len() > keep {
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(entry.path())
-                            .unwrap()
-                            .set_len(keep)
-                            .unwrap();
-                        truncated += 1;
-                    }
+            for (name, path) in slab_files(&root.join("blocks")) {
+                let keep = lengths
+                    .iter()
+                    .find(|row| row.0 == name)
+                    .map_or(0, |row| row.1);
+                if path.metadata().unwrap().len() > keep {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_len(keep)
+                        .unwrap();
+                    truncated += 1;
                 }
             }
             assert!(
@@ -134,6 +153,15 @@ fn batch_wal_barrier_child() {
     );
     engine.load_shard(1);
     if phase == "write" {
+        // THE FIRST BLOCK OF A SHARD OPENS ITS SLAB WRITER, and opening one persists the slab catalog
+        // through the index log with a barrier of its own: a once-per-slab event, not a cost of a
+        // batch. It is done here, on a key nothing below asserts, so the measured rounds count only
+        // what a batch itself costs and the first of them is not charged the shard's first slab.
+        let primed = engine.batch_execute(BatchExecuteRequest {
+            shard_id: 1,
+            commands: vec![Command::HashSet { key: "prime".into(), field: "0".into(), value: vec![0u8; 8] }],
+        });
+        assert!(primed.status.ok, "{:?}", primed.status);
         for round in 0..ROUNDS {
             let mut commands = vec![
                 Command::HashSet {
@@ -210,16 +238,9 @@ fn batch_wal_barrier_child() {
             if round == 7 && std::env::var("TS_TEST_BATCH_BARRIER_ANCHOR").unwrap() == "1" {
                 engine.materialize_synthetic_blocks(1);
                 engine.flush_shard_index(1);
-                let lengths: Vec<_> = std::fs::read_dir(root.join("blocks"))
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .filter(|entry| entry.path().extension().is_some_and(|value| value == "seg"))
-                    .map(|entry| {
-                        (
-                            entry.file_name().to_string_lossy().into_owned(),
-                            entry.metadata().unwrap().len(),
-                        )
-                    })
+                let lengths: Vec<_> = slab_files(&root.join("blocks"))
+                    .into_iter()
+                    .map(|(name, path)| (name, path.metadata().unwrap().len()))
                     .collect();
                 std::fs::write(
                     root.join("durable-lengths.json"),

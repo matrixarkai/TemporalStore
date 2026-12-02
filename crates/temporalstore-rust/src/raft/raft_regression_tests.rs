@@ -50,3 +50,5 @@ mod the_conflict_is_floored_at_the_commit_point;
 mod a_catch_up_carries_the_state_machine_it_replaces;
 #[path = "tests/a_follower_catch_up_copies_only_what_the_follower_lacks.rs"]
 mod a_follower_catch_up_copies_only_what_the_follower_lacks;
+#[path = "tests/every_key_reads_back_after_a_snapshot_install.rs"]
+mod every_key_reads_back_after_a_snapshot_install;

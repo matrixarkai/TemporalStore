@@ -669,3 +669,102 @@ fn the_slab_storage_guard_refuses_a_direct_call() {
     assert_eq!(found.len(), 1, "the code after a declared test module is still read");
     assert_eq!(lines, 4);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Request counters.
+// ---------------------------------------------------------------------------------------------
+
+/// What one root has sent its store so far.
+fn root_counters(path: &Path) -> ServedStorageCounters {
+    let (served, _) = super::served(path).expect("served");
+    served.counters()
+}
+
+struct Requests {
+    after_small_writes: ServedStorageCounters,
+    after_sync: ServedStorageCounters,
+    opened: ServedStorageCounters,
+}
+
+/// Three small appends of three bytes, then a sync, on a root served batched or not.
+fn three_small_appends_then_a_sync(batched: bool) -> Requests {
+    let store = matrixobject();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("served");
+    let path = root.join("slab");
+    if batched {
+        serve_root_from_object_store_batched(&root, Arc::clone(&store), "count/").unwrap();
+    } else {
+        serve_root_from_object_store(&root, Arc::clone(&store), "count/").unwrap();
+    }
+    let mut file = open_append(&path).unwrap();
+    let opened = root_counters(&path);
+    for _ in 0..3 {
+        file.write_all(b"abc").unwrap();
+    }
+    let after_small_writes = root_counters(&path);
+    file.sync_data().unwrap();
+    let after_sync = root_counters(&path);
+    stop_serving_root(&root);
+    Requests { after_small_writes, after_sync, opened }
+}
+
+#[test]
+fn a_batched_root_counts_one_append_for_the_syncs_three_records() {
+    let seen = three_small_appends_then_a_sync(true);
+    assert_eq!(seen.after_small_writes, seen.opened, "three held appends sent nothing");
+    let sync = ServedStorageCounters {
+        append_requests: seen.after_sync.append_requests - seen.after_small_writes.append_requests,
+        append_bytes: seen.after_sync.append_bytes - seen.after_small_writes.append_bytes,
+        sync_writes: seen.after_sync.sync_writes - seen.after_small_writes.sync_writes,
+        object_creates: seen.after_sync.object_creates - seen.after_small_writes.object_creates,
+        directory_swaps: seen.after_sync.directory_swaps - seen.after_small_writes.directory_swaps,
+        seal_appends: 0,
+    };
+    assert_eq!(
+        sync,
+        ServedStorageCounters { append_requests: 1, append_bytes: 9, sync_writes: 1, object_creates: 1, directory_swaps: 1, seal_appends: 0 },
+        "the sync wrote the three records as one append to one new object"
+    );
+}
+
+#[test]
+fn a_batched_root_counts_one_append_for_the_syncs_three_records_goes_red_under_its_plant() {
+    let _plant = plants::Armed::new(&plants::PLANT_WRITE_EVERY_APPEND);
+    let seen = three_small_appends_then_a_sync(true);
+    assert_eq!(
+        seen.after_small_writes.append_requests - seen.opened.append_requests,
+        3,
+        "writing every append at once sends one request per record, and the counter says so"
+    );
+}
+
+#[test]
+fn a_root_that_writes_every_append_counts_one_request_per_record_and_no_sync_writes() {
+    let seen = three_small_appends_then_a_sync(false);
+    assert_eq!(seen.after_sync.append_requests - seen.opened.append_requests, 3, "one request per record");
+    assert_eq!(seen.after_sync.append_bytes - seen.opened.append_bytes, 9);
+    assert_eq!(seen.after_sync.sync_writes, 0, "nothing was held, so no sync wrote anything");
+}
+
+#[test]
+fn the_process_totals_cover_a_root_and_a_load_counts_its_seals() {
+    let before = served_storage_counters();
+    let seen = three_small_appends_then_a_sync(true);
+    let after = served_storage_counters();
+    assert!(
+        after.append_requests - before.append_requests >= seen.after_sync.append_requests,
+        "the process total includes this root's appends"
+    );
+    let store = matrixobject();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("served");
+    serve_root_from_object_store(&root, Arc::clone(&store), "seals/").unwrap();
+    let mut file = open_append(&root.join("log")).unwrap();
+    file.write_all(b"x").unwrap();
+    drop(file);
+    stop_serving_root(&root);
+    serve_root_from_object_store(&root, Arc::clone(&store), "seals/").unwrap();
+    assert_eq!(root_counters(&root.join("log")).seal_appends, 1, "the reload sealed the one open extent");
+    stop_serving_root(&root);
+}

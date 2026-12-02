@@ -93,6 +93,14 @@ thread_local! {
     pub(super) static DROP_THE_CAPTURED_LOG_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the container rows: a bucket record carries no element row, so a reload that
     /// folds it finds its containers empty.
+    /// PLANT: the bucket records are written only when the dump also records a frontier, the shape this
+    /// replaced: a dump whose claims cannot answer a frontier clears its buckets and writes no record.
+    pub(crate) static DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// TEST SWITCH: the append of the dump's bucket records fails, as an I/O error would.
+    pub(crate) static DUMP_RECORD_APPEND_FAILS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PLANT: the bucket records are appended after the clear again, the order this replaced: a failed
+    /// append then leaves the buckets clean with no record.
+    pub(crate) static DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static DROP_CARRIED_CONTAINER_ELEMENTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -838,6 +846,41 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("after the dump (rest of the round)");
         if let Some(mark_items_dumped) = completion {
+            // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
+            // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
+            // is retried; after the clear it would leave them clean with no record, and the next dump's
+            // frontier would let the log behind them go. A record for a bucket the clear then skips
+            // (its generation moved) is harmless: a record is authoritative as of its stamp and the
+            // bucket is recorded again later. An owner already superseded appends nothing: its stamp is old
+            // and would fold after the newer owner's records. The check is made outside the hold, so an
+            // owner superseded between the check and the append can still append one such record.
+            #[cfg(test)]
+            let defer_records = SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get)
+                || DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let defer_records = false;
+            #[cfg(test)]
+            let append_fails = DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(std::cell::Cell::get);
+            #[cfg(test)]
+            let append_after_the_clear = DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let append_after_the_clear = false;
+            let deferred_records = if defer_records || append_after_the_clear {
+                Some(bucket_dumps)
+            } else {
+                if !bucket_dumps.is_empty() && publication.is_completed_for_captured_owner() {
+                    #[cfg(test)]
+                    if append_fails {
+                        return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
+                    }
+                    let records_appended = bucket_dumps.len();
+                    self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                        Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
+                    })?;
+                    tracing::debug!(shard_id, records_appended, "dump: records appended before the clear");
+                }
+                None
+            };
             #[cfg(test)]
             BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
                 let hook = cell.borrow_mut().take();
@@ -912,14 +955,46 @@ impl TemporalEngine {
                     .min(captured_wal_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
                 // The dumped buckets' own records, then the meta: the order the storage manager
                 // keeps, each slot's index record before the dumped log id.
-                self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
-                    Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
-                })?;
+                if let Some(bucket_dumps) = deferred_records {
+                    #[cfg(test)]
+                    if append_fails {
+                        return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
+                    }
+                    self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                        Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
+                    })?;
+                }
+                tracing::debug!(
+                    shard_id,
+                    frontier = "recorded",
+                    recorded_wal_sequence = wal_sequence,
+                    claims_frontier_wal_sequence = frontier.wal_sequence,
+                    "dump: records appended"
+                );
                 self.index_log_store
                     .set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
                     .map_err(|err| Status::error("slot_dump_failed", format!(
                         "dumped frontier could not be recorded in the index log: {err}"
                     )))?;
+            } else {
+                // NO FRONTIER ANSWERED: the records were appended before the clear (above), so they
+                // are written whatever the claims could say. The frontier stays unrecorded; the last
+                // one recorded stands. Only the planted old order defers them to here, and only the
+                // plant that appends after the clear writes them now.
+                #[cfg(test)]
+                if let Some(bucket_dumps) = deferred_records {
+                    if append_after_the_clear && !bucket_dumps.is_empty() {
+                        if append_fails {
+                            return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
+                        }
+                        self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                            Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
+                        })?;
+                    }
+                }
+                #[cfg(not(test))]
+                let _ = deferred_records;
+                tracing::debug!(shard_id, frontier = "not answered by the claims", "dump: frontier not recorded");
             }
         }
         Ok(manifest)
