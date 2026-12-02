@@ -88,3 +88,31 @@ At the smaller segment sizes, a separate fresh-process crash-recovery test
 recovered exact list, feature, sequence, queued and dumped state and
 multi-chunk and batch attachments. The attachment deletion and inventory
 checks passed. Served roots had zero local files on the replacement node.
+
+
+## Shared-only storage versus data-Raft
+
+The shared-only arm used TemporalStore 95dd42b9e with served roots and
+MatrixObject 4cc0b4d, the dependency pinned by TemporalStore. The data-Raft
+arm used the same TemporalStore binary with three replicas and leader reads.
+The write workload used 400 individual 1 KiB incompressible writes per round.
+Throughput, p99, and process write amplification are medians of three rounds.
+Allocation counts and requested bytes are from separate instrumented rounds.
+
+| Clients | Mode | Writes/s | Write p99 | Warm read p99 | Process write bytes / payload byte | Allocation calls / write | Requested heap bytes / write |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Shared-only | 58.9 | 31.725 ms | 0.570 ms | 75.46 | 7,455 | 1,673,047 |
+| 1 | Data-Raft | 42.9 | 37.668 ms | 0.321 ms | 66.83 | 889 | 154,865 |
+| 8 | Shared-only | 67.0 | 247.672 ms | 0.836 ms | 74.24 | 8,275 | 1,861,618 |
+| 8 | Data-Raft | 182.7 | 60.105 ms | 0.407 ms | 21.56 | 369 | 104,551 |
+
+Allocation instrumentation counted allocator calls and cumulative requested
+bytes over each benchmark window across the services in each arm. Requested
+bytes are cumulative, independent of object lifetime or peak RSS. The
+shared-only datanode logged zero kernel-accounted write bytes in these windows.
+MatrixObject metadata voters accounted for about 76–78% of the shared-only
+write bytes, about 65–66% of allocator calls, and about 76–77% of the
+requested bytes in the instrumented rounds. The direct path's gateway
+contributed zero to those counters. Shared-only improved single-client write
+throughput and p99 in this run, while data-Raft led at eight clients and
+used fewer allocations and fewer write bytes per payload byte at both loads.
