@@ -205,3 +205,60 @@ fn an_expiry_planted_to_leave_its_buckets_unclaimed_is_seen_by_the_walk() {
         );
     }
 }
+
+fn get(engine: &TemporalEngine, key: &str) -> Option<String> {
+    let argv: Vec<Vec<u8>> = ["GET", key].iter().map(|a| a.as_bytes().to_vec()).collect();
+    match crate::execute_redis_command(argv, SHARD, |command| {
+        let response = engine.execute(ExecuteRequest { shard_id: SHARD, command });
+        if response.status.ok { Ok(response.response) } else { Err(response.status.message.clone()) }
+    }) {
+        crate::RespValue::Bulk(Some(bytes)) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        _ => None,
+    }
+}
+
+/// AN EXPIRED KEY STAYS GONE ACROSS A REOPEN, with its bucket claimed: the tombstone record the
+/// expiry round appends is what a reload replays, and the claim the round now gives the bucket must
+/// not change what it replays. Run under asynchronous and synchronous storage.
+#[test]
+fn an_expired_key_stays_gone_after_a_reopen_and_its_bucket_is_claimed() {
+    for async_storage in [true, false] {
+        let _value_once = crate::engine::value_once_in_test(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let runtime = DataNodeRuntime::new_without_workers_with_options(
+                open(dir.path(), Some(async_storage)),
+                DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
+            );
+            let engine = &runtime.inner.engine;
+            for item in 0..60 {
+                ok(engine, &["SET", &format!("keep:{item}"), &format!("kept-{item}")]);
+                ok(engine, &["SET", &format!("gone:{item}"), &format!("gone-{item}")]);
+                ok(engine, &["PEXPIRE", &format!("gone:{item}"), "100"]);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            cycle(engine);
+            assert!(
+                !engine.has_dirty_bucket_without_wal_claim(SHARD),
+                "an expiry round left a dirty bucket without a log claim (async {async_storage})"
+            );
+            for item in 0..60 {
+                assert_eq!(get(engine, &format!("gone:{item}")), None, "gone:{item} is served after its deadline");
+            }
+            engine.write_ahead_log_store().flush(SHARD).unwrap();
+        }
+        let reopened = open(dir.path(), None);
+        for item in 0..60 {
+            assert_eq!(
+                get(&reopened, &format!("gone:{item}")),
+                None,
+                "gone:{item} came back after a reopen (async {async_storage})"
+            );
+            assert_eq!(
+                get(&reopened, &format!("keep:{item}")).as_deref(),
+                Some(format!("kept-{item}").as_str()),
+                "keep:{item} was lost by the reopen (async {async_storage})"
+            );
+        }
+    }
+}
