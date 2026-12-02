@@ -319,55 +319,6 @@ jobs:
           name: expiry-round-budget-checks
           path: /tmp/expiry-round-budget-checks/
 
-      - name: Off-guard compaction publication controls
-        timeout-minutes: 30
-        env:
-          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
-        run: |
-          set -euo pipefail
-          export CARGO_TERM_COLOR=never
-          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
-          mkdir -p /tmp/off-guard-compaction-checks
-          passed_tests=0
-          for t in \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::productive_finish_publishes_physical_capture_off_guard \
-            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_published_pass_lookup_does_not_wait_for_directory_publication_or_a_peer_pass \
-            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_peer_unload_finishes_while_pass_directory_publication_is_held \
-            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::racing_first_pass_lookups_publish_one_shared_same_id_gate \
-            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::unload_reload_keeps_the_original_same_id_pass_gate \
-            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_poisoned_pass_is_not_replaced_by_lookup_and_does_not_poison_its_peer \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shard_finishes_off_the_guard \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shards_finish_chooses_its_retirements_off_the_guard \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_choice_reads_back_new \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_retirement_reads_back_new \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_dump_between_the_image_and_the_retirement_loses_no_value \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::no_capped_maintenance_hold_does_durability_io \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::newer_checkpoint_wins_while_finish_is_parked \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::failed_detached_barrier_keeps_sources_and_previous_base \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::history_anchor_stays_inside_the_same_publication_gate \
-            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup \
-            engine::recovery_sweep_compact::compaction_slices::relocation_barrier_tests::delta_flush_validates_destination_owner_before_publishing
-          do
-            log="/tmp/off-guard-compaction-checks/$passed_tests.log"
-            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
-              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
-            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
-            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
-            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
-            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
-            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
-            passed_tests=$((passed_tests + 1))
-          done
-          [ "$passed_tests" = 17 ]
-
-      - name: Retain off-guard compaction publication controls evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: off-guard-compaction-checks
-          path: /tmp/off-guard-compaction-checks/
-
       - name: Relocation reclamation admission controls
         timeout-minutes: 30
         env:
@@ -662,6 +613,96 @@ jobs:
         with:
           name: wal-node-cursor-controls
           path: /tmp/wal-node-cursor-controls/
+
+      - name: Sealed WAL collection geometry controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/sealed-wal-collection-geometry-controls"
+          passed=0
+          for name in \
+            a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
+            dump_only_rounds_keep_the_log_until_page_collection_is_enabled \
+            cold_inline_pages_keep_dump_publication_and_log_collection_separate \
+            cold_inline_eviction_does_not_collect_logs_with_the_page_stage_disabled \
+            page_collection_keeps_an_active_piece_until_it_is_sealed
+          do
+            selector="data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::$name"
+            log="$RUNNER_TEMP/sealed-wal-collection-geometry-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive sealed WAL collection geometry controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-wal-collection-geometry-controls
+          path: ${{ runner.temp }}/sealed-wal-collection-geometry-controls/
+          if-no-files-found: error
+
+
+      - name: Off-guard compaction publication controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/off-guard-compaction-checks
+          passed_tests=0
+          for t in \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::productive_finish_publishes_physical_capture_off_guard \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_published_pass_lookup_does_not_wait_for_directory_publication_or_a_peer_pass \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_peer_unload_finishes_while_pass_directory_publication_is_held \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::racing_first_pass_lookups_publish_one_shared_same_id_gate \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::unload_reload_keeps_the_original_same_id_pass_gate \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_poisoned_pass_is_not_replaced_by_lookup_and_does_not_poison_its_peer \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shard_finishes_off_the_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shards_finish_chooses_its_retirements_off_the_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_choice_reads_back_new \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_retirement_reads_back_new \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_dump_between_the_image_and_the_retirement_loses_no_value \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::no_capped_maintenance_hold_does_durability_io \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::newer_checkpoint_wins_while_finish_is_parked \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::failed_detached_barrier_keeps_sources_and_previous_base \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::history_anchor_stays_inside_the_same_publication_gate \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup \
+            engine::recovery_sweep_compact::compaction_slices::relocation_barrier_tests::delta_flush_validates_destination_owner_before_publishing
+          do
+            log="/tmp/off-guard-compaction-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 17 ]
+
+      - name: Retain off-guard compaction publication controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: off-guard-compaction-checks
+          path: /tmp/off-guard-compaction-checks/
+          if-no-files-found: error
 
       - name: Atomic WAL batch cache checks
         timeout-minutes: 30

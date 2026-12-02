@@ -228,9 +228,68 @@ fn cold_inline_eviction_does_not_collect_logs_with_the_page_stage_disabled() {
     check_hot_bucket_log_collection(false, true);
 }
 
-fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
+struct SegmentSize;
+impl SegmentSize {
+    fn new(bytes: u64) -> Self {
+        crate::wal::set_wal_segment_bytes_for_test(Some(bytes));
+        Self
+    }
+}
+impl Drop for SegmentSize {
+    fn drop(&mut self) {
+        crate::wal::set_wal_segment_bytes_for_test(None);
+    }
+}
+
+#[test]
+fn page_collection_keeps_an_active_piece_until_it_is_sealed() {
+    let _segment_size = SegmentSize::new(0);
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path(), 200);
+    let options = StorageManagerOptions {
+        min_undumped_wal_bytes: 1,
+        max_dump_buckets_per_round: 0,
+        enable_index_gc: false,
+        enable_block_compaction: false,
+        enable_block_gc: true,
+        enable_expire: false,
+        enable_evict: false,
+        ..StorageManagerOptions::default()
+    };
+    let before = runtime.inner.engine.write_ahead_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap().len();
+    assert_eq!(before, 200);
+    assert!(runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live(1).is_empty());
+    let report = runtime.run_storage_manager_once(1, options);
+    assert!(report.status.ok && report.wal_reclaim_round.dumped, "{report:?}");
+    assert_eq!(report.wal_reclaim_round.wal_records_removed, 0);
+    let checked = report.page_log_reclaim.expect("enabled page stage checks the completed frontier");
+    assert!(checked.applied, "{checked:?}");
+    assert_eq!(checked.wal_records_removed, 0);
+    assert_eq!(checked.wal_segments_dropped, 0);
+    assert_eq!(runtime.inner.engine.write_ahead_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), before);
+    assert!(runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live(1).is_empty());
+    drop(runtime);
+    let reopened = seeded(dir.path(), 0);
+    reopened.inner.engine.cache().invalidate_shard(1).unwrap();
+    for index in 0..200 {
+        let response = reopened.inner.engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: format!("gate-{index:06}") },
+        });
+        assert!(response.status.ok, "{response:?}");
+        assert_eq!(response.response, crate::CommandResponse::Bytes { value: Some(vec![b'v'; 96]) });
+    }
+}
+
+fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
+    // The periodic page stage removes whole sealed pieces, never the active piece. Make real
+    // seals within this small corpus instead of depending on encoding size reaching 256 KiB.
+    let _segment_size = SegmentSize::new(8 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path(), 200);
+    assert!(!runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live(1).is_empty(),
+        "the collection control requires an actual sealed WAL piece");
     let options = StorageManagerOptions {
         min_undumped_wal_bytes: 20_000,
         enable_index_gc: false,
