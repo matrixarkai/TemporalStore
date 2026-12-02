@@ -7116,6 +7116,14 @@ fn relocation_source_is_current(bucket_index: &CoreIndex, from: &crate::index_lo
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a string relocation is skipped at a load while the string has no row, the shape this
+    /// replaced. Inert unless a test sets it.
+    pub(crate) static STRING_RELOCATION_NEEDS_A_ROW_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Apply one relocation record to a state loaded from the base image alone: each `to[i]` replaces
 /// `from[i]`, but ONLY where the state still names `from[i]` (see `relocation_source_is_current`).
 /// A pair whose source is not current is skipped: the key was written after the base and the WAL
@@ -7141,7 +7149,23 @@ fn fold_relocation_record(
         // element must still be at the old address. An element rewritten after the base is not, and
         // the WAL tail re-derives it, so the record is skipped for it.
         if !series_applied[index] && !repoint_model_element(shard, old, new, element) {
-            continue;
+            // A STRING'S ROW IS BUILT FROM THE BUCKET INDEX AFTER THE FOLDS. A load that rebuilds from
+            // bucket records alone has no row to repoint yet: the bucket index is the only place that
+            // names the string, so repointing its block is the whole relocation. Without this a
+            // relocation record of a string was skipped at every such load, and the string stayed at
+            // the address the dump record names, which compaction has since emptied.
+            #[cfg(test)]
+            let needs_a_row = STRING_RELOCATION_NEEDS_A_ROW_FOR_PLANT.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let needs_a_row = false;
+            let string_not_built_yet = !needs_a_row
+                && repoint_blocks
+                && old.model_id == "string"
+                && shard.string_row_mut(&old.object_key).is_none()
+                && relocation_source_is_current(&shard.bucket_index, old);
+            if !string_not_built_yet {
+                continue;
+            }
         }
         applied += 1;
         // The bucket index names BLOCKS, and a batched container block carries many elements: the
