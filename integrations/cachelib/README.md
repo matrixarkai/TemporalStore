@@ -1,0 +1,71 @@
+# CacheLib block cache
+
+TemporalStore's process-wide block cache can use MatrixCache or Meta's OSS CacheLib. CacheLib is available on Linux. CacheLib caches immutable slab records in DRAM and, when configured, in an SSD file through Navy. TemporalStore still validates each cached record and retries the slab on a miss or invalid record. MatrixCache still serves the engine's resident values.
+
+## Build the bridge
+
+The following Linux build uses [CacheLib v2026.11.09.00](https://github.com/meta/CacheLib/tree/v2026.11.09.00),
+GCC 13, CMake 3.24 or newer, and a shared system libnuma from the development package.
+Run the first two blocks in the CacheLib checkout.
+
+```sh
+python3 build/fbcode_builder/getdeps.py install-system-deps --recursive cachelib
+# Match the Folly API used by the release's pinned Wangle revision.
+echo 'Subproject commit 1c3667fbe287e396be8c6029218f23ceedf62850' \
+  > build/deps/github_hashes/facebook/folly-rev.txt
+scratch=/absolute/path/to/cachelib-build
+python3 build/fbcode_builder/getdeps.py --allow-system-packages --shared-lib \
+  --scratch-path "$scratch" build cachelib --only-deps --no-tests --build-type Release
+```
+
+```sh
+export CMAKE_PREFIX_PATH="$(find "$scratch/installed" -mindepth 1 -maxdepth 1 -type d -printf '%p:' | sed 's/:$//')"
+export PATH="$(find "$scratch/installed" -name thrift1 -type f -printf '%h\n' | head -n1):$PATH"
+numa="$(gcc -print-file-name=libnuma.so)"
+cmake -G Ninja -S cachelib -B "$scratch/release" -DCMAKE_CXX_COMPILER=g++-13 \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTS=OFF -DNUMA_LIBRARIES="$numa" \
+  -DCMAKE_INSTALL_PREFIX="$scratch/cachelib-release"
+cmake --build "$scratch/release" --parallel 3
+cmake --install "$scratch/release"
+```
+
+Then run these commands in the TemporalStore checkout.
+
+```sh
+export CMAKE_PREFIX_PATH="$scratch/cachelib-release:$CMAKE_PREFIX_PATH"
+cmake -S integrations/cachelib -B /absolute/path/to/bridge-build \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-13 -DNUMA_LIBRARY="$numa"
+cmake --build /absolute/path/to/bridge-build
+```
+
+
+## Enable it
+
+Set these variables for the TemporalStore data server.
+
+```sh
+export TS_BLOCK_CACHE_ENABLED=true
+export TS_BLOCK_CACHE_BACKEND=cachelib
+export TS_BLOCK_CACHE_CACHELIB_LIBRARY=/absolute/path/to/bridge-build/libtemporalstore_cachelib.so
+export TS_BLOCK_CACHE_DIR=/path/on/ssd/temporalstore-block-cache
+export TS_BLOCK_CACHE_MEMORY_BYTES=1073741824
+export TS_BLOCK_CACHE_SSD_BYTES=10737418240
+```
+
+Set `TS_BLOCK_CACHE_SSD_BYTES=0` for DRAM-only caching. CacheLib supports DRAM and SSD, so leave `TS_BLOCK_CACHE_PMEM_BYTES` at zero. A Navy cache uses a private subdirectory under `TS_BLOCK_CACHE_DIR`. Clean shutdown removes it, and a restart allocates a fresh subdirectory. An abrupt termination can leave an unused cache file on disk.
+
+`TS_BLOCK_CACHE_BACKEND=matrixcache` selects MatrixCache for the same slab-read path and uses the memory, PMEM, and SSD budgets above. Each process starts with a fresh cache directory.
+
+`TS_BLOCK_CACHE_BACKEND=builtin` selects the shipped SLRU backend and remains the default when the block cache is enabled. The block cache is disabled by default.
+
+## Measure reads
+
+Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
+
+```sh
+cargo test --release -p temporalstore-rust --lib block_cache_backend_throughput \
+  -- --ignored --nocapture
+```
+
+The benchmark uses the same 100,000 reads and verifies payloads through TemporalStore's slab read path in every arm. It reports throughput, p50 and p99 latency, slab reads, cache hits, disk-tier hits, and writes. The built-in disk tier can serve queued blocks from memory, so its disk-tier hits include those hits. With `TS_BLOCK_CACHE_CACHELIB_LIBRARY` unset, the benchmark runs the baseline arms.

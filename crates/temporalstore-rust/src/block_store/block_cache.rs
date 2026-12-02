@@ -52,10 +52,16 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use matrixcache::{CacheKey, CacheOptions, CacheReadTier, CacheTier, MultiLayerCache};
+
 use super::block_cache_arc::AccessArc;
 use super::block_cache_disk::{DiskHit, DiskTier};
 use super::block_cache_slru::SlruTier;
 use crate::types::ShardId;
+
+#[cfg(target_os = "linux")]
+#[path = "block_cache_cachelib.rs"]
+mod cachelib;
 
 /// The memory tier when the cache is on and nothing sizes it: 1 GiB.
 pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
@@ -125,6 +131,15 @@ impl BlockCacheConfig {
 pub struct BlockCacheKey(Arc<str>);
 
 impl BlockCacheKey {
+    fn matrixcache_key(&self) -> CacheKey {
+        CacheKey {
+            shard_id: 0,
+            record_key: Arc::clone(&self.0),
+            namespace: "slab-block".into(),
+            selector: "".into(),
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -246,7 +261,15 @@ impl Tiers {
 }
 
 #[derive(Debug)]
-pub struct BlockCache {
+enum Backend {
+    Builtin(Builtin),
+    MatrixCache { cache: MultiLayerCache, _dir: tempfile::TempDir },
+    #[cfg(target_os = "linux")]
+    CacheLib(cachelib::CacheLib),
+}
+
+#[derive(Debug)]
+struct Builtin {
     tiers: Arc<Tiers>,
     /// Access records for the background applier; `None` without a disk tier. In a cache opened
     /// without background threads, records are applied on the caller's thread.
@@ -256,6 +279,11 @@ pub struct BlockCache {
     manual_writes: Option<(SyncSender<Block>, Mutex<Receiver<Block>>)>,
     workers: Vec<std::thread::JoinHandle<()>>,
     dir: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct BlockCache {
+    backend: Backend,
     lookups: AtomicU64,
     hits: AtomicU64,
     disk_hits: AtomicU64,
@@ -275,6 +303,102 @@ impl BlockCache {
     /// emptied first: nothing in it survives a restart.
     pub fn open(config: &BlockCacheConfig) -> Result<Option<Arc<Self>>, String> {
         Self::open_with(config, true)
+    }
+
+    /// Opens the process cache and applies the optional backend selection.
+    pub fn open_from_env(default_dir: impl Into<PathBuf>) -> Result<Option<Arc<Self>>, String> {
+        use crate::env_flag::env_value;
+
+        let config = BlockCacheConfig::from_env(default_dir)?;
+        if !config.enabled {
+            return Ok(None);
+        }
+        match env_value("TS_BLOCK_CACHE_BACKEND").as_deref() {
+            None | Some("builtin") => Self::open(&config),
+            Some("matrixcache") => Self::open_matrixcache(&config),
+            Some("cachelib") => {
+                let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
+                    .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the CacheLib bridge")?;
+                Self::open_cachelib(&config, Path::new(&library))
+            }
+            Some(backend) => Err(format!("unknown TS_BLOCK_CACHE_BACKEND {backend:?}; expected builtin, matrixcache, or cachelib")),
+        }
+    }
+
+    /// Opens MatrixCache for immutable slab records with a fresh disk tier.
+    pub fn open_matrixcache(config: &BlockCacheConfig) -> Result<Option<Arc<Self>>, String> {
+        if !config.enabled {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&config.dir).map_err(|error| error.to_string())?;
+        let dir = tempfile::Builder::new()
+            .prefix("matrixcache-")
+            .tempdir_in(&config.dir)
+            .map_err(|error| format!("could not create the MatrixCache working directory: {error}"))?;
+        let mut options = CacheOptions {
+            dram_capacity: config.memory_bytes,
+            pmem_capacity: config.pmem_bytes,
+            ssd_capacity: config.ssd_bytes,
+            pmem_paths: vec![dir.path().join("pmem")],
+            ssd_paths: vec![dir.path().join("ssd")],
+            ..CacheOptions::default()
+        };
+        // Slab records already carry the store's compression and checksum.
+        options.block_options.compression = matrixcache::CacheCompression::None;
+        let cache = MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())?;
+        Ok(Some(Self::with_backend(Backend::MatrixCache { cache, _dir: dir })))
+    }
+
+    /// Opens the OSS CacheLib backend with its native DRAM and optional Navy SSD tiers.
+    pub fn open_cachelib(config: &BlockCacheConfig, library: &Path) -> Result<Option<Arc<Self>>, String> {
+        if !config.enabled {
+            return Ok(None);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = library;
+            Err("the CacheLib block cache requires Linux".into())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if config.pmem_bytes != 0 {
+                return Err("CacheLib supports DRAM and SSD; set TS_BLOCK_CACHE_PMEM_BYTES=0".into());
+            }
+            if !library.is_absolute() {
+                return Err("TS_BLOCK_CACHE_CACHELIB_LIBRARY must be an absolute path".into());
+            }
+            // A private directory prevents reuse of Navy files after an unclean
+            // shutdown, and scopes cleanup to the directory this instance owns.
+            std::fs::create_dir_all(&config.dir).map_err(|error| {
+                format!("could not create the block cache directory {}: {error}", config.dir.display())
+            })?;
+            let dir = tempfile::Builder::new()
+                .prefix("cachelib-")
+                .tempdir_in(&config.dir)
+                .map_err(|error| format!("could not create the CacheLib working directory: {error}"))?;
+            let cachelib = cachelib::CacheLib::open(config, library, dir)?;
+            Ok(Some(Self::with_backend(Backend::CacheLib(cachelib))))
+        }
+    }
+
+    fn with_backend(backend: Backend) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            lookups: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            disk_hits: AtomicU64::new(0),
+            fills: AtomicU64::new(0),
+            corrupt_hits: AtomicU64::new(0),
+        })
+    }
+
+    fn builtin(&self) -> &Builtin {
+        match &self.backend {
+            Backend::Builtin(cache) => cache,
+            #[cfg(target_os = "linux")]
+            Backend::CacheLib(_) => unreachable!("built-in block cache operation"),
+            Backend::MatrixCache { .. } => unreachable!("built-in block cache operation"),
+        }
     }
 
     fn open_with(config: &BlockCacheConfig, background: bool) -> Result<Option<Arc<Self>>, String> {
@@ -332,19 +456,14 @@ impl BlockCache {
                 manual_writes = Some((write_to, Mutex::new(writes)));
             }
         }
-        Ok(Some(Arc::new(Self {
+        Ok(Some(Self::with_backend(Backend::Builtin(Builtin {
             tiers,
             access,
             background,
             manual_writes,
             workers,
             dir: config.dir.clone(),
-            lookups: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            disk_hits: AtomicU64::new(0),
-            fills: AtomicU64::new(0),
-            corrupt_hits: AtomicU64::new(0),
-        })))
+        }))))
     }
 
     /// An enabled, memory-only block cache of 16 MiB under `dir`, for tests.
@@ -365,14 +484,15 @@ impl BlockCache {
 
     /// Records an access for the disk tier's writer. Dropped when the queue is full.
     fn record(&self, access: Access) {
-        if self.tiers.disk.is_none() {
+        let cache = self.builtin();
+        if cache.tiers.disk.is_none() {
             return;
         }
-        match self.access.as_ref() {
+        match cache.access.as_ref() {
             Some(queue) => {
                 let _ = queue.try_send(access);
             }
-            None if !self.background => self.tiers.apply(access),
+            None if !cache.background => cache.tiers.apply(access),
             None => {}
         }
     }
@@ -382,57 +502,125 @@ impl BlockCache {
     /// spill included, before it is answered.
     pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<Arc<[u8]>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
+        if let Backend::MatrixCache { cache, .. } = &self.backend {
+            let record = cache.get_with_tier(&key.matrixcache_key()).ok()??;
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            if record.tier == CacheReadTier::Ssd {
+                self.disk_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(Arc::from(record.value));
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::CacheLib(cache) = &self.backend {
+            let (record, from_disk) = cache.get(key.as_str())?;
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            if from_disk {
+                self.disk_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(record);
+        }
         self.record(Access::Get(Arc::clone(&key.0)));
-        if let Some(record) = self.tiers.memory.get(key.as_str()) {
+        let tiers = &self.builtin().tiers;
+        if let Some(record) = tiers.memory.get(key.as_str()) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(record);
         }
-        let (record, hit) = self.tiers.disk.as_ref()?.get(key.as_str())?;
+        let (record, hit) = tiers.disk.as_ref()?.get(key.as_str())?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.disk_hits.fetch_add(1, Ordering::Relaxed);
         if hit == DiskHit::Device {
-            self.tiers.put_in_memory(Arc::clone(&key.0), Arc::clone(&record));
-            self.tiers.promotions.fetch_add(1, Ordering::Release);
+            tiers.put_in_memory(Arc::clone(&key.0), Arc::clone(&record));
+            tiers.promotions.fetch_add(1, Ordering::Release);
         }
         Some(record)
     }
 
     /// Whether `key` is cached in either tier, without counting a lookup or touching its recency.
     pub(crate) fn contains(&self, key: &BlockCacheKey) -> bool {
-        self.tiers.memory.peek(key.as_str()) || self.tiers.disk.as_ref().is_some_and(|disk| disk.holds(key.as_str()))
+        if let Backend::MatrixCache { cache, .. } = &self.backend {
+            return cache.peek(&key.matrixcache_key());
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::CacheLib(cache) = &self.backend {
+            return cache.contains(key.as_str());
+        }
+        let tiers = &self.builtin().tiers;
+        tiers.memory.peek(key.as_str()) || tiers.disk.as_ref().is_some_and(|disk| disk.holds(key.as_str()))
     }
 
     /// Caches the raw record a slab read returned. The only fill.
     pub(crate) fn put(&self, key: BlockCacheKey, record: Vec<u8>) {
         self.fills.fetch_add(1, Ordering::Relaxed);
+        if let Backend::MatrixCache { cache, .. } = &self.backend {
+            let _ = cache.put(key.matrixcache_key(), record);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::CacheLib(cache) = &self.backend {
+            cache.put(key.as_str(), &record);
+            return;
+        }
         self.record(Access::Put(Arc::clone(&key.0)));
-        self.tiers.put_in_memory(key.0, Arc::from(record));
+        self.builtin().tiers.put_in_memory(key.0, Arc::from(record));
     }
 
     /// Removes a hit whose record did not decode. The only removal.
     pub(crate) fn remove_corrupt(&self, key: &BlockCacheKey) {
         self.corrupt_hits.fetch_add(1, Ordering::Relaxed);
+        if let Backend::MatrixCache { cache, .. } = &self.backend {
+            let _ = cache.invalidate(&key.matrixcache_key());
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::CacheLib(cache) = &self.backend {
+            cache.remove(key.as_str());
+            return;
+        }
         self.record(Access::Delete(Arc::clone(&key.0)));
-        self.tiers.memory.remove(key.as_str());
-        if let Some(disk) = self.tiers.disk.as_ref() {
+        self.builtin().tiers.memory.remove(key.as_str());
+        if let Some(disk) = self.builtin().tiers.disk.as_ref() {
             disk.delete(key.as_str());
         }
     }
 
     /// Bytes the memory tier holds, keys and values.
     pub fn memory_used(&self) -> usize {
-        self.tiers.memory.used()
+        if let Backend::MatrixCache { cache, .. } = &self.backend {
+            return cache.used_space_for_tier(CacheTier::Memory);
+        }
+        #[cfg(target_os = "linux")]
+        if let Backend::CacheLib(cache) = &self.backend {
+            return cache.memory_used();
+        }
+        self.builtin().tiers.memory.used()
     }
 
     pub fn stats(&self) -> BlockCacheStats {
+        let mut stats = self.request_stats();
+        match &self.backend {
+            Backend::MatrixCache { cache, .. } => stats.device_writes = cache.stats().disk_fills,
+            Backend::Builtin(cache) => {
+                stats.device_writes = cache.tiers.device_writes.load(Ordering::Relaxed);
+                stats.promotions = cache.tiers.promotions.load(Ordering::Acquire);
+            }
+            #[cfg(target_os = "linux")]
+            Backend::CacheLib(cache) => {
+                stats.device_writes = cache.device_writes();
+                // CacheLib returns a Navy hit after inserting the item in DRAM.
+                stats.promotions = stats.disk_hits;
+            }
+        }
+        stats
+    }
+
+    fn request_stats(&self) -> BlockCacheStats {
         BlockCacheStats {
             lookups: self.lookups.load(Ordering::Relaxed),
             hits: self.hits.load(Ordering::Relaxed),
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             fills: self.fills.load(Ordering::Relaxed),
             corrupt_hits: self.corrupt_hits.load(Ordering::Relaxed),
-            device_writes: self.tiers.device_writes.load(Ordering::Relaxed),
-            promotions: self.tiers.promotions.load(Ordering::Acquire),
+            ..BlockCacheStats::default()
         }
     }
 
@@ -440,29 +628,29 @@ impl BlockCache {
     /// background threads).
     #[cfg(test)]
     fn write_round_for_test(&self) {
-        let (write_to, writes) = self.manual_writes.as_ref().expect("a cache opened without background threads");
-        self.tiers.tail_pass(true, write_to);
-        self.tiers.tail_pass(false, write_to);
-        self.tiers.write_pass(&writes.lock().unwrap());
+        let (write_to, writes) = self.builtin().manual_writes.as_ref().expect("a cache opened without background threads");
+        self.builtin().tiers.tail_pass(true, write_to);
+        self.builtin().tiers.tail_pass(false, write_to);
+        self.builtin().tiers.write_pass(&writes.lock().unwrap());
     }
 
     #[cfg(test)]
     fn memory_segments_for_test(&self) -> usize {
-        self.tiers.memory.segment_count()
+        self.builtin().tiers.memory.segment_count()
     }
 
     #[cfg(test)]
     fn in_memory_for_test(&self, key: &BlockCacheKey) -> bool {
-        self.tiers.memory.peek(key.as_str())
+        self.builtin().tiers.memory.peek(key.as_str())
     }
 
     #[cfg(test)]
     fn on_device_for_test(&self, key: &BlockCacheKey) -> bool {
-        self.tiers.disk.as_ref().is_some_and(|disk| disk.device_holds(key.as_str()))
+        self.builtin().tiers.disk.as_ref().is_some_and(|disk| disk.device_holds(key.as_str()))
     }
 }
 
-impl Drop for BlockCache {
+impl Drop for Builtin {
     /// Stops the background threads, closes the disk tier, then empties its directory: nothing
     /// survives a stop.
     fn drop(&mut self) {
@@ -492,6 +680,10 @@ fn clear_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "block_cache_benchmark.rs"]
+mod benchmark;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -517,7 +709,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = BlockCache::open_with(&config(dir.path(), 4 << 20, 8 << 20), false).unwrap().unwrap();
         assert_eq!(cache.memory_segments_for_test(), 256);
-        assert!(cache.tiers.disk.is_some());
+        assert!(cache.builtin().tiers.disk.is_some());
     }
 
     /// A BLOCK MEMORY EVICTS STAYS SERVABLE FROM THE DISK TIER, HELD IN MEMORY: NO DEVICE READ AND
