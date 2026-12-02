@@ -151,6 +151,16 @@ impl MetaRaftCluster {
         }
     }
 
+    pub fn add_table_with_placement_units(
+        &self,
+        table: AddTableRequest,
+        placement: crate::meta::TablePlacementUnits,
+    ) -> AckResponse {
+        AckResponse {
+            status: self.mutation_status(MetaMutation::AddTableWithPlacementUnits { table, placement }),
+        }
+    }
+
     pub fn delete_table(&self, request: DeleteTableRequest) -> AckResponse {
         AckResponse {
             status: self.mutation_status(MetaMutation::DeleteTable(request)),
@@ -517,6 +527,10 @@ impl MetaRaftCluster {
 
     pub fn initial_shard_table(&self, shard_id: ShardId) -> Option<crate::meta::TableMetaInfo> {
         self.read_meta().ok()?.initial_shard_table(shard_id)
+    }
+
+    pub fn initial_shard_placement_unit(&self, shard_id: ShardId) -> Option<crate::meta::PlacementUnit> {
+        self.read_meta().ok()?.initial_shard_placement_unit(shard_id)
     }
 
     pub fn initial_shard_candidates(

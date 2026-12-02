@@ -15,10 +15,35 @@ fn permits_initial_provisioning(state: &MetaState, table: &TableMetaInfo) -> boo
 
 impl SingleNodeMeta {
     pub(crate) fn can_reserve_initial_shard(&self, assignment: &crate::raft::InitialShardAssignment) -> bool {
-        self.initial_shard_table(assignment.shard_id).is_some_and(|table| {
+        let eligible = self.initial_shard_table(assignment.shard_id).is_some_and(|table| {
             assignment.table_id == Some(table.table_id)
                 && assignment.nodes.len() == table.replica_count as usize
-        })
+        });
+        if !eligible {
+            return false;
+        }
+        let Some(unit) = self.initial_shard_placement_unit(assignment.shard_id) else {
+            return true;
+        };
+        let state = self.inner.read().expect("meta lock poisoned");
+        let Some(voters) = assignment.nodes.iter().map(|node| {
+            state.servers.get(&node.addr)
+                .filter(|server| server.node_id == node.node_id && server.state == MetaEntityState::Normal)
+                .map(|server| Location::parse(&server.location))
+        }).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let preference = Location::parse(&unit.primary_preference);
+        if !preference.is_empty() && !voters.iter().any(|voter| voter.belongs_to(&preference)) {
+            return false;
+        }
+        let slots = unit.placement_set.iter().map(|location| {
+            let pattern = Location::parse(location);
+            voters.iter().enumerate()
+                .filter_map(|(index, voter)| voter.belongs_to(&pattern).then_some(index))
+                .collect()
+        }).collect::<Vec<_>>();
+        assign_placement_domains(&slots).is_some()
     }
 
     pub(crate) fn initial_shard_table(&self, shard_id: ShardId) -> Option<TableMetaInfo> {
@@ -26,9 +51,30 @@ impl SingleNodeMeta {
         if state.shards.contains_key(&shard_id) {
             return None;
         }
+        let group = crate::partition_id::PartitionId::from_raw(shard_id);
+        if group.table_id() != 0 {
+            for table in state.tables.values().filter(|table| {
+                table.info.table_id == u64::from(group.table_id())
+                    && permits_initial_provisioning(&state, &table.info)
+            }) {
+                if let Some(unit) = placement_unit_for_group(table, group) {
+                    return Some(provisioning_info_for_unit(&table.info, unit));
+                }
+            }
+        }
         topology_helpers::table_for_shard(&state, shard_id)
-            .filter(|table| permits_initial_provisioning(&state, &table.info))
+            .filter(|table| table.placement_units.is_none() && permits_initial_provisioning(&state, &table.info))
             .map(|table| table.info.clone())
+    }
+
+    pub(crate) fn initial_shard_placement_unit(&self, shard_id: ShardId) -> Option<PlacementUnit> {
+        let group = crate::partition_id::PartitionId::from_raw(shard_id);
+        if group.table_id() == 0 {
+            return None;
+        }
+        let state = self.inner.read().expect("meta lock poisoned");
+        let table = state.tables.values().find(|table| table.info.table_id == u64::from(group.table_id()))?;
+        placement_unit_for_group(table, group).cloned()
     }
 
     pub(crate) fn initial_shard_candidates(
@@ -45,7 +91,7 @@ impl SingleNodeMeta {
         let mut after = after;
         for table in state.tables.values() {
             let info = &table.info;
-            let mut first = info.first_shard_id.max(1);
+            let mut resume_at = 0;
             if let Some((table_id, shard_id)) = after {
                 if info.table_id != table_id {
                     continue;
@@ -54,11 +100,32 @@ impl SingleNodeMeta {
                 let Some(next) = shard_id.checked_add(1) else {
                     continue;
                 };
-                first = first.max(next);
+                resume_at = next;
             }
             if !permits_initial_provisioning(&state, info) {
                 continue;
             }
+            if let Some(layout) = &table.placement_units {
+                let first_set = u64::from(
+                    crate::partition_id::PartitionId::from_raw(resume_at).partition_set_index()
+                );
+                for set in first_set..info.shard_count {
+                    let Ok(groups) = layout.groups_for_partition_set(
+                        info.table_id, set, u64::from(info.partition_version),
+                    ) else { break };
+                    for (group, unit) in groups.into_iter().zip(&layout.units) {
+                        let id = group.id();
+                        if id >= resume_at && !state.shards.contains_key(&id) && !pending.contains(&id) {
+                            candidates.push((id, provisioning_info_for_unit(info, unit)));
+                            if candidates.len() == limit {
+                                return candidates;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let first = info.first_shard_id.max(1).max(resume_at);
             let Some(last_offset) = info.shard_count.checked_sub(1) else {
                 continue;
             };
@@ -96,10 +163,33 @@ impl SingleNodeMeta {
             return AckResponse { status };
         }
         self.record_mutation(MetaMutation::AddTable(request.clone()));
-        self.apply_add_table(request)
+        self.apply_add_table(request, None)
     }
 
-    pub(super) fn apply_add_table(&self, request: AddTableRequest) -> AckResponse {
+    pub fn add_table_with_placement_units(
+        &self,
+        table: AddTableRequest,
+        placement: TablePlacementUnits,
+    ) -> AckResponse {
+        if let Some(status) = self.meta_change_refusal() {
+            return AckResponse { status };
+        }
+        let mutation = MetaMutation::AddTableWithPlacementUnits {
+            table: table.clone(),
+            placement: placement.clone(),
+        };
+        if let Some(status) = self.admission_refusal(&mutation) {
+            return AckResponse { status };
+        }
+        self.record_mutation(mutation);
+        self.apply_add_table(table, Some(placement))
+    }
+
+    pub(super) fn apply_add_table(
+        &self,
+        request: AddTableRequest,
+        placement: Option<TablePlacementUnits>,
+    ) -> AckResponse {
         if request.namespace.is_empty() || request.table_name.is_empty() {
             return AckResponse {
                 status: Status::error("bad_request", "namespace and table_name are required"),
@@ -114,6 +204,17 @@ impl SingleNodeMeta {
             return AckResponse {
                 status: Status::error("bad_request", err),
             };
+        }
+        if let Some(layout) = &placement {
+            let set_count = u32::try_from(request.shard_count)
+                .ok()
+                .and_then(|count| crate::partition_id::validate_partition_set_count(count).ok());
+            if set_count.is_none() {
+                return AckResponse { status: Status::error("bad_request", "invalid partition set count") };
+            }
+            if let Err(message) = placement_units::placement_unit_offsets(&layout.units) {
+                return AckResponse { status: Status::error("bad_request", message) };
+            }
         }
         let mut state = self.write_topology_state();
         self.counters.table_create_total.fetch_add(1, Ordering::Relaxed);
@@ -152,11 +253,26 @@ impl SingleNodeMeta {
                 ),
             };
         }
-        state
-            .namespaces
-            .entry(request.namespace.clone())
-            .or_insert(MetaEntityState::Normal);
         let table_id = state.next_table_id;
+        if let Some(layout) = &placement {
+            if let Err(message) = layout.groups_for_partition_set(table_id, 0, u64::from(request.partition_version)) {
+                return AckResponse { status: Status::error("bad_request", message) };
+            }
+            let start = crate::partition_id::PartitionId::new(table_id, 0, 0, 0)
+                .expect("validated table identifier").id();
+            if state.shards.range(start..start + (1_u64 << 40)).next().is_some()
+                || state.tables.values().any(|table| {
+                    table.placement_units.is_none() && placement_units::overlaps_group_id_space(
+                        table.info.first_shard_id, table.info.shard_count, table_id,
+                    )
+                })
+            {
+                return AckResponse { status: placement_unit_range_conflict() };
+            }
+        } else if conflicts_with_unit_groups(&state, request.first_shard_id, request.shard_count) {
+            return AckResponse { status: placement_unit_range_conflict() };
+        }
+        state.namespaces.entry(request.namespace.clone()).or_insert(MetaEntityState::Normal);
         state.next_table_id += 1;
         let namespace = request.namespace.clone();
         let table_name = request.table_name.clone();
@@ -184,7 +300,7 @@ impl SingleNodeMeta {
             serving_options: request.serving_options,
         };
         state.note_table_range(&key, &info);
-        state.tables.insert(key, TableRecord { info });
+        state.tables.insert(key, TableRecord { info, placement_units: placement });
         AckResponse {
             status: Status::ok(),
         }
@@ -362,10 +478,22 @@ impl SingleNodeMeta {
         }
 
         let new_shard_count = request.shard_count.unwrap_or(existing.shard_count);
+        if state.tables.get(&key).is_some_and(|table| table.placement_units.is_none())
+            && conflicts_with_unit_groups(&state, existing.first_shard_id, new_shard_count)
+        {
+            return AckResponse { status: placement_unit_range_conflict() };
+        }
         let new_replica_count = request
             .replica_count
             .map(|replica_count| replica_count.max(1))
             .unwrap_or(existing.replica_count);
+        if state.tables.get(&key).is_some_and(|table| table.placement_units.is_some())
+            && (new_shard_count != existing.shard_count || new_replica_count != existing.replica_count)
+        {
+            return AckResponse {
+                status: Status::error("bad_request", "legacy table update cannot change an explicit placement-unit layout"),
+            };
+        }
         let new_serving_options = request
             .serving_options
             .as_ref()
@@ -422,6 +550,40 @@ impl SingleNodeMeta {
             status: Status::ok(),
         }
     }
+}
+
+fn placement_unit_range_conflict() -> Status {
+    Status::error("shard_id_overlap", "shard range overlaps placement-unit group identifiers")
+}
+
+fn conflicts_with_unit_groups(state: &MetaState, first: ShardId, count: u64) -> bool {
+    state.tables.values().any(|table| {
+        table.placement_units.is_some()
+            && placement_units::overlaps_group_id_space(first, count, table.info.table_id)
+    })
+}
+
+fn provisioning_info_for_unit(info: &TableMetaInfo, unit: &PlacementUnit) -> TableMetaInfo {
+    let mut info = info.clone();
+    info.replica_count = u64::from(unit.partition_count);
+    info.serving_options.preferred_location.clone_from(&unit.primary_preference);
+    info
+}
+
+pub(super) fn placement_unit_for_group(
+    table: &TableRecord,
+    group: crate::partition_id::PartitionId,
+) -> Option<&PlacementUnit> {
+    let layout = table.placement_units.as_ref()?;
+    let set = u64::from(group.partition_set_index());
+    if set >= table.info.shard_count {
+        return None;
+    }
+    let groups = layout.groups_for_partition_set(
+        table.info.table_id, set, u64::from(table.info.partition_version),
+    ).ok()?;
+    let ordinal = groups.iter().position(|candidate| *candidate == group)?;
+    layout.units.get(ordinal)
 }
 
 /// A cache shard can lose keys during reclamation, so it must belong to one table.

@@ -30,6 +30,16 @@ class TablePlacementTest(unittest.TestCase):
         with self.assertRaisesRegex(MetadataError, "missing shard"):
             topology.shard_for_key("alpha")
 
+    def test_routes_to_the_advertised_encoded_group(self):
+        ids = tuple((7 << 40) | (partition << 24) | (3 << 16) for partition in range(8))
+        topology = TableTopology(
+            "ns", "table", 1, 1, len(ids),
+            tuple(Shard(shard_id, None, (), 0) for shard_id in ids),
+            table_id=7,
+        )
+        for key in ("alpha", "beta", "gamma", "delta"):
+            self.assertEqual(topology.shard_for_key(key).shard_id, ids[(_crc64(key) >> 34) % len(ids)])
+
     def test_raft_routing_prefers_the_elected_endpoint_and_its_generation(self):
         row = {
             "shard_id": 73, "primary": "assigned:1000", "replicas": ["assigned:1000"],

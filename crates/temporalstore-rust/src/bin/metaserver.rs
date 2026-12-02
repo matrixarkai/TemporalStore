@@ -1442,7 +1442,7 @@ fn initialize_raft_rebalance_candidate(
     http: HttpRequestOptions,
     now_ms: u64,
     limit: usize,
-    attempted_by_table: &mut std::collections::BTreeMap<u64, usize>,
+    attempted_by_table: &mut std::collections::BTreeMap<(u64, Option<u32>), usize>,
     servers: &std::collections::BTreeMap<u64, String>,
     distinct_replica_hosts: bool,
     bootstrap_pending: &mut bool,
@@ -1471,7 +1471,10 @@ fn initialize_raft_rebalance_candidate(
     let Some(table) = topology.table.filter(|table| topology.status.ok && table.state == MetaEntityState::Normal) else {
         return false;
     };
-    let attempts = attempted_by_table.entry(table.table_id).or_default();
+    let unit = cluster.initial_shard_placement_unit(shard_id).map(|_| {
+        temporalstore_rust::partition_id::PartitionId::from_raw(shard_id).partition_index()
+    });
+    let attempts = attempted_by_table.entry((table.table_id, unit)).or_default();
     if *attempts >= limit {
         return false;
     }
@@ -2652,9 +2655,22 @@ fn handle(
             backend_call!(meta, set_reserved_names, req)
         }),
         ("GET", "/namespaces") => json_response(200, &backend_call!(meta, list_namespaces)),
-        ("POST", "/tables") => parse_or(&request.body, |req: AddTableRequest| {
-            backend_call!(meta, add_table, req)
-        }),
+        ("POST", "/tables") => {
+            #[derive(serde::Deserialize)]
+            struct CreateTable {
+                #[serde(flatten)]
+                table: AddTableRequest,
+                placement_units: Option<Vec<temporalstore_rust::meta::PlacementUnit>>,
+            }
+            parse_or(&request.body, |req: CreateTable| {
+                if let Some(units) = req.placement_units {
+                    backend_call!(meta, add_table_with_placement_units, req.table,
+                        temporalstore_rust::meta::TablePlacementUnits { units })
+                } else {
+                    backend_call!(meta, add_table, req.table)
+                }
+            })
+        }
         ("POST", "/tables/delete") | ("DELETE", "/tables") => {
             parse_or(&request.body, |req: DeleteTableRequest| {
                 backend_call!(meta, delete_table, req)
@@ -2676,7 +2692,7 @@ fn handle(
             &backend_call!(meta, list_shards, ListShardsRequest::default()),
         ),
         ("POST", "/shards/list") => parse_or(&request.body, |req: ListShardsRequest| {
-            json_response(200, &backend_call!(meta, list_shards, req))
+            backend_call!(meta, list_shards, req)
         }),
         ("GET", "/tables") => json_response(200, &backend_call!(meta, list_tables)),
         ("POST", "/tables/topology") | ("POST", "/table_topology") => {
