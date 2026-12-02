@@ -846,6 +846,11 @@ fn main() {
     } else {
         RequestController::default()
     };
+    let execute_controller = if serve_roots {
+        RequestController { timeout_ms: env_u64("TS_SHARED_EXECUTE_TIMEOUT_MS", 5_000) }
+    } else {
+        RequestController::default()
+    };
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head, transfer| {
@@ -1167,7 +1172,7 @@ fn main() {
             ("POST", "/async_execute") => match parse_json::<ExecuteRequest>(&request.body) {
                 Ok(req) => json_response(
                     200,
-                    &runtime.submit_execute(req, RequestController::default()),
+                    &runtime.submit_execute(req, execute_controller),
                 ),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
@@ -1175,7 +1180,7 @@ fn main() {
                 match parse_json::<CheckedExecuteRequest>(&request.body) {
                     Ok(req) => json_response(
                         200,
-                        &runtime.submit_checked_execute(req, RequestController::default()),
+                        &runtime.submit_checked_execute(req, execute_controller),
                     ),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
