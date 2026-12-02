@@ -382,7 +382,7 @@ fn cache_replacement_policy_soak() {
     });
 
     let cached_pages = engine.cache().entries_for_shard(1);
-    let evict_report = engine.apply_storage_eviction(1, 1, 4, true, false);
+    let evict_report = engine.apply_storage_eviction(1, 1, 4, true);
     assert_eq!(evict_report.mode, "evict_cache");
     assert!(evict_report.pressure_gate_open, "{evict_report:?}");
     assert!(evict_report.pressure_before > 0, "{evict_report:?}");
@@ -497,14 +497,10 @@ fn cache_replacement_policy_soak() {
                 .ok
         );
     }
-    let drop_report = drop_engine.apply_storage_eviction(7, 1, 2, true, true);
-    assert_eq!(drop_report.mode, "delete_drop");
+    let drop_report = drop_engine.apply_storage_eviction(7, 1, 2, true);
+    assert_eq!(drop_report.mode, "evict_cache");
     assert!(drop_report.pressure_gate_open, "{drop_report:?}");
     assert!(!drop_report.selected_victims.is_empty(), "{drop_report:?}");
-    assert!(
-        drop_report.dropped_object_count > 0,
-        "delete/drop eviction mode should drop selected cold objects: {drop_report:?}"
-    );
 }
 
 #[test]
@@ -1516,7 +1512,7 @@ fn eviction_ranks_victims_least_recently_used_first_like_native() {
             },
         });
     }
-    let report = engine.apply_storage_eviction(1, 0, 0, false, false);
+    let report = engine.apply_storage_eviction(1, 0, 0, false);
     assert!(
         report.selected_victims.len() >= 2,
         "expected multiple victim buckets: {report:?}"

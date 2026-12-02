@@ -1742,14 +1742,6 @@ jobs:
             grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/cache-wal-placement.log
           done
 
-      - name: Eviction WAL sync attribution check
-        run: |
-          set -o pipefail
-          cargo test --release -p temporalstore-rust --lib \
-            engine::storage_lifecycle_methods::eviction_round_scale::where_a_delete_drop_rounds_shard_guard_hold_actually_goes \
-            -- --exact --test-threads=1 2>&1 | tee /tmp/eviction-wal-sync.log
-          grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/eviction-wal-sync.log
-
       - name: Source naming checks
         run: |
           set -o pipefail
@@ -3147,7 +3139,6 @@ jobs:
             engine::maintenance_log::tests::dense_bucket_deletions_by_handle_name_no_bucket \
             engine::maintenance_log::tests::single_object_bucket_deletions_keep_the_key_projection_fast_path \
             engine::maintenance_log::tests::maintenance_log_failure_leaves_unlogged_records_live \
-            engine::maintenance_log::tests::maintenance_log_partial_failure_applies_and_mirrors_only_complete_frames \
             data_node::tests::part3::a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round \
             engine::tests::evict_scale::a_releasing_round_walks_nothing_in_both_batch_regimes \
             engine::tests::evict_scale::a_releasing_round_walks_nothing_whether_it_takes_one_victim_or_many \
