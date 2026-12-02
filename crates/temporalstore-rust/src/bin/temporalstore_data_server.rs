@@ -356,12 +356,11 @@ fn main() {
     // avoided this by spawning a reclaim thread of its own, which is why it had not been felt
     // here.
     //
-    // Thirty seconds, where the design being followed loops every thirty MILLISECONDS. That is
-    // three orders of magnitude apart and deliberate: their prepare phase does almost nothing,
-    // while ours builds its plan by reading every live block in the shard. One such pass every
-    // thirty seconds is a few milliseconds of work; thirty-three per second would be the
-    // dominant cost of running the server. The interval is what makes the survey affordable, and
-    // it is the survey that would have to change before this could go faster.
+    // MATRIXARK_STORAGE_MANAGER_INTERVAL_MS is the on/off switch for this maintenance: zero
+    // disables it and any other value enables it. Its value (30000 unless set) is only the period
+    // handed to the loop, and with the tick loop below no stage reads that period: every heavy
+    // stage is called on every tick and decides from its own counters whether it has work. How
+    // often the loop runs is the TICK, not this interval.
     //
     // Zero disables it, for a deployment whose control plane drives maintenance itself.
     let storage_manager_interval_ms = std::env::var("MATRIXARK_STORAGE_MANAGER_INTERVAL_MS")
@@ -371,9 +370,9 @@ fn main() {
     //
     // MATRIXARK_STORAGE_MANAGER_TICK_MS sets the short TICK (30 ms unless set) that does the
     // cheap work and then every heavy stage that has work, in stage order, sleeping a full tick
-    // after each tick. The write-ahead-log and memory stages run on their own thresholds, read from
-    // counters, on every tick; the others still fall due once per `interval` above, the five spread
-    // across it. 0 runs the whole-round loop once per interval.
+    // after each tick. Every stage is called on every tick and answers from its own gate, read
+    // from counters. 0 runs the whole-round loop once per interval instead, which is a far slower
+    // cadence, so the effective tick is printed in the startup line below.
     let storage_manager_tick_ms = temporalstore_rust::data_node::storage_manager_tick_ms(
         std::env::var("MATRIXARK_STORAGE_MANAGER_TICK_MS")
             .ok()
