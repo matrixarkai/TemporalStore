@@ -90,7 +90,7 @@ def main():
                       TS_RAFT_NODES=peers, TS_SERVER_NODE_ID=str(node),
                       TS_RAFT_INITIAL_LEARNERS="4", TS_RAFT_WAL_DIR=str(data / "raft"),
                       TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
-                      TS_META_ADMIN_TOKEN=admin_token)
+                      TS_META_ADMIN_TOKEN=admin_token, TS_RAFT_AUTH_TOKEN=admin_token)
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
         config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
         if args.extra_raft_shard:
@@ -189,6 +189,25 @@ def main():
             if result["status"]["ok"]:
                 return result
 
+    def verify_legacy_vote_route(leader, term):
+        target = next(node for node in extra_old_voters if node != leader)
+        status = request(addresses[leader], f"/raft/shards/{extra_shard}/status")
+        local = next(node for node in status["nodes"] if node["node_id"] == leader)
+        vote = dict(
+            shard_id=extra_shard, candidate_id=leader, target_id=target, term=term + 1,
+            last_log_index=local["last_log_index"], last_log_term=term, pre_vote=True,
+            rpc=dict(auth_token=admin_token, deadline_ms=1000, request_id="legacy-shard-vote"))
+        if not request(addresses[target], "/raft/request_vote", vote)["vote_granted"]:
+            return False
+        vote["rpc"]["auth_token"] = "invalid-test-token"
+        try:
+            request(addresses[target], "/raft/request_vote", vote)
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("unscoped peer vote accepted with invalid authentication")
+        return True
+
     def replace_extra_voter():
         leader, _ = wait_for("second group leader", lambda: observe_extra(extra_old_voters))
         try:
@@ -232,6 +251,11 @@ def main():
                 dict(kind="string_set", key=key, value=[123])))
             assert wait_for("second group reads its value", lambda: extra_execute(
                 dict(kind="string_get", key=key)))["response"]["value"] == [123]
+            def legacy_vote():
+                observed = observe_extra(extra_old_voters)
+                return observed is not None and verify_legacy_vote_route(*observed)
+
+            wait_for("unscoped peer vote reaches the secondary group", legacy_vote)
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
         if args.secondary_move_only:
             extra_voters = replace_extra_voter()

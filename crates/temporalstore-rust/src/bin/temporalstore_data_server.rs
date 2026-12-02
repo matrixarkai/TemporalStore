@@ -3105,18 +3105,27 @@ impl ServerRaftGroups {
             };
             return Some(json_response(200, &status));
         }
-        let raft = match request.path.strip_prefix("/raft/shards/") {
+        let shard_id = match request.path.strip_prefix("/raft/shards/") {
             Some(scoped) => {
                 let (shard, _) = scoped.split_once('/')?;
-                match shard.parse().ok().and_then(|id| self.groups.get(&id)) {
-                    Some(raft) => raft,
-                    None => return Some(json_response(
-                        409,
-                        &Status::error("wrong_shard", "no local Raft group matches the request"),
+                match shard.parse::<ShardId>() {
+                    Ok(shard_id) => shard_id,
+                    Err(_) => return Some(json_response(
+                        409, &Status::error("wrong_shard", "invalid Raft shard ID"),
                     )),
                 }
             }
-            None => self.primary(),
+            None if self.groups.len() > 1 => match legacy_raft_peer_shard(request) {
+                Some(Ok(shard_id)) => shard_id,
+                Some(Err(error)) => return Some(json_response(403, &error)),
+                None => self.primary_shard_id,
+            },
+            None => self.primary_shard_id,
+        };
+        let Some(raft) = self.groups.get(&shard_id) else {
+            return Some(json_response(
+                409, &Status::error("wrong_shard", "no local Raft group matches the request"),
+            ));
         };
         handle_server_raft_route(raft, request)
     }
@@ -3194,6 +3203,7 @@ fn start_server_raft_from_env(
         .map(|id| id.parse::<ShardId>().expect("TS_RAFT_ADDITIONAL_SHARD_IDS requires comma-separated shard IDs"))
         .chain(std::iter::once(raft_shard_id)).collect::<BTreeSet<_>>()
         .into_iter().collect::<Vec<_>>();
+    let multi_group = shard_ids.len() > 1;
     let open = |id| {
         let wal_dir = if id == raft_shard_id {
             wal_dir.clone()
@@ -3202,7 +3212,7 @@ fn start_server_raft_from_env(
         };
         let group = start_server_raft_group(
             id, local_node_id, advertised_addr, wal_dir, cache_memory_bytes, disk_cache_tier,
-            block_store_options.clone(), block_cache.clone(), id != raft_shard_id,
+            block_store_options.clone(), block_cache.clone(), multi_group,
         );
         (id, group)
     };

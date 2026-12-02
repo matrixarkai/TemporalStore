@@ -53,6 +53,31 @@ fn parse_raft_nodes(
         })
 }
 
+fn legacy_raft_peer_shard(request: &HttpRequest) -> Option<Result<ShardId, String>> {
+    #[derive(serde::Deserialize)]
+    struct PeerShard {
+        shard_id: ShardId,
+    }
+
+    if request.method != "POST"
+        || !matches!(
+            request.path.as_str(),
+            "/raft/append_entries" | "/raft/request_vote"
+                | "/raft/install_snapshot" | "/raft/install_snapshot_chunk"
+        )
+    {
+        return None;
+    }
+    if request.path == "/raft/append_entries" && temporalstore_rust::raft::is_binary_rpc(&request.body) {
+        return Some(temporalstore_rust::raft::decode_append_entries(&request.body)
+            .map(|append| append.shard_id)
+            .map_err(|error| error.to_string()));
+    }
+    Some(parse_json::<PeerShard>(&request.body)
+        .map(|peer| peer.shard_id)
+        .map_err(|error| error.to_string()))
+}
+
 fn handle_server_raft_route(
     state: &ServerRaftState,
     request: &HttpRequest,
