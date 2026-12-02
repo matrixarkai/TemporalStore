@@ -136,3 +136,26 @@ and write p99, and a concurrent write throughput, tail-latency and
 amplification gap versus data-Raft. The server revision differs from the
 pinned run by more than the range-read change, so comparing the two runs
 does not isolate that change's effect.
+
+
+### Intermediate segment sizes
+
+A follow-up trial used the same write workload and MatrixObject d26e2358,
+with the 128 KiB WAL and 32 KiB index-log settings bracketed by two default
+runs. Each row is the median of three rounds.
+
+| WAL / index-log segment | Clients | Writes/s | Write p99 | Process write bytes / payload byte |
+| --- | ---: | ---: | ---: | ---: |
+| 256 KiB / 64 KiB (first baseline) | 1 | 74.4 | 28.142 ms | 75.09 |
+| 128 KiB / 32 KiB | 1 | 78.9 | 21.964 ms | 52.71 |
+| 256 KiB / 64 KiB (repeated baseline) | 1 | 66.3 | 30.950 ms | 75.21 |
+| 256 KiB / 64 KiB (first baseline) | 8 | 79.3 | 185.679 ms | 75.81 |
+| 128 KiB / 32 KiB | 8 | 80.9 | 172.543 ms | 52.62 |
+| 256 KiB / 64 KiB (repeated baseline) | 8 | 61.9 | 250.089 ms | 75.42 |
+
+The intermediate setting cut kernel-accounted write amplification by about
+30% at both client counts. Metadata voters accounted for nearly all of the
+reduction, dropping from about 59–60 to 36 metadata write bytes per payload
+byte. Median write p99 fell at both client counts in this trial. A separate
+fresh-process crash recovery at these sizes passed exact replay, attachment
+deletion and inventory checks with zero local files on the replacement node.
