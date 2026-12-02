@@ -558,8 +558,13 @@ jobs:
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
+      - name: Build the stream control test binary
+        id: stream_test_build
+        timeout-minutes: 40
+        run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
       - name: Stream flush rollover and close controls
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail

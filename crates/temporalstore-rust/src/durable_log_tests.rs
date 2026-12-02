@@ -531,7 +531,8 @@ fn hold_appends(log: &DurableLog) -> (std::sync::mpsc::Receiver<()>, std::sync::
     let release_rx = Mutex::new(release_rx);
     let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         entered_tx.lock().unwrap().send(()).ok();
-        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10))
+            .expect("storage append was not released");
     });
     *log.inner.append_gate.lock().unwrap() = Some(gate);
     (entered_rx, release_tx)
@@ -561,6 +562,7 @@ fn a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call()
         writer.join().unwrap();
         release.send(()).unwrap();
         committer.join().unwrap().unwrap();
+        *log.inner.append_gate.lock().unwrap() = None;
         // The flush made durable exactly what it wrote: the second record is still buffered.
         let stats = log.stats();
         assert!(stats.durable_length < stats.length, "{store}: the flush drained bytes it did not write");
