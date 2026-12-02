@@ -745,7 +745,12 @@ impl RaftCluster {
         }
         refresh_all_pipeline_states(&mut inner.nodes, leader_id, local_node_id_for_refresh, &config);
         inner.renew_leader_lease();
-        inner.persist_configured_wal()?;
+        // The accepted append is written in order under the cluster lock; the barrier that makes
+        // it durable is taken after the lock is released, so a follower's state is not held for
+        // the length of an fsync and concurrent appends share one barrier.
+        let staged = inner.stage_configured_wal()?;
+        drop(inner);
+        self.finish_staged_unlocked(staged)?;
         Ok(AppendEntriesResponse {
             term,
             success: true,
