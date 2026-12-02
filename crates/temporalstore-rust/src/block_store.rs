@@ -2740,7 +2740,7 @@ impl BlockStore {
         inner.check_owned_recovery()?;
         let root = inner.root.clone();
         let existing_max = inner.unlocked(|| {
-            std::fs::create_dir_all(&root)?;
+            crate::served_storage::create_dir_all(&root)?;
             Ok(slab_ids_at(&root)?.into_iter().max())
         })?;
         inner.root_created = true;
@@ -2832,7 +2832,7 @@ impl BlockStore {
         let mut plans = Vec::new();
         for ticket in &tickets {
             let id = ticket.completion().slab();
-            if id == active || self.catalog().protects_writer_slab(id) || slab_path_of(&root, None, id).try_exists()? { continue; }
+            if id == active || self.catalog().protects_writer_slab(id) || crate::served_storage::try_exists(slab_path_of(&root, None, id))? { continue; }
             if self.catalog().read_pins.contains_key(&id) {
                 return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: id,
                     reason: "a retained physical incarnation cannot be rebound as lazy" });
@@ -2849,7 +2849,7 @@ impl BlockStore {
             }
             // If the slab is materialized locally (already fetched / a real local slab), its
             // existing descriptor reflects real on-disk bytes and is authoritative — leave it.
-            if slab_path_of(&root, None, slab.block_slab_id).exists() {
+            if crate::served_storage::exists(slab_path_of(&root, None, slab.block_slab_id)) {
                 continue;
             }
             let mut inner = self.catalog();
@@ -2898,7 +2898,7 @@ impl BlockStore {
     /// on-demand fetch. A no-op when the slab already exists locally or no source is
     /// attached; in the latter case the normal read path surfaces the miss.
     pub(crate) fn has_local_slab(&self, id: u64) -> std::io::Result<bool> {
-        self.slab_file(id).try_exists()
+        crate::served_storage::try_exists(self.slab_file(id))
     }
 
     /// The file of slab `id` as this store addresses it, for callers that hold only the id.
@@ -3144,7 +3144,7 @@ impl BlockStore {
                 inner.quarantine_checked_arrivals = arrivals;
             }
         };
-        let entries = match std::fs::read_dir(delayed_destroy_dir(&root)) {
+        let entries = match crate::served_storage::list(delayed_destroy_dir(&root)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 known_empty();
@@ -3385,7 +3385,7 @@ impl BlockStore {
         let mut processed = 0usize;
         let mut examined = 0usize;
         let mut budget_exhausted = false;
-        let trash_exists = inner.unlocked(|| Ok(trash_dir.try_exists()?))?;
+        let trash_exists = inner.unlocked(|| Ok(crate::served_storage::try_exists(&trash_dir)?))?;
         if !trash_exists {
             return Ok(BlockStorePurgeDelayedDestroyReport {
                 max_slabs_per_round,
@@ -3490,7 +3490,7 @@ impl BlockStore {
             // "too young to destroy", it is NOT FOR DESTROYING, and waiting longer would not
             // make it safe. It also must not be left where it is -- quarantine is a rename out
             // of the store, so the reader that needs it cannot reach it until the file is back.
-            let root_exists = self.slab_file(id).try_exists()?;
+            let root_exists = crate::served_storage::try_exists(self.slab_file(id))?;
             let live_now = {
                 let inner = self.catalog();
                 inner.slabs.protected(id) || (inner.block_slab_id == id && root_exists)
@@ -3893,7 +3893,7 @@ impl BlockStore {
             let incarnation = self.slab_read_guard(block_slab_id)?;
             // Taken BEFORE the read: a file that grows in between is then recorded under the
             // shorter length, and the next call sees a mismatch and counts it again.
-            let signature = std::fs::metadata(self.slab_file(block_slab_id))
+            let signature = crate::served_storage::metadata(self.slab_file(block_slab_id))
                 .ok()
                 .and_then(|meta| meta.modified().ok().map(|modified| (self.store_id(), incarnation.generation(), meta.len(), modified)));
             if let Some(signature) = signature {
@@ -4120,7 +4120,7 @@ impl catalog_publication::CatalogGuard<'_> {
         let root = self.root.clone();
         let cursor = self.block_slab_id;
         self.unlocked(|| {
-            std::fs::create_dir_all(&root)?;
+            crate::served_storage::create_dir_all(&root)?;
             Ok(slab_restore_bindings::persist_restore_watermark(&root, end, cursor)?)
         })?;
         Ok(highest + 1..=end)
@@ -4986,6 +4986,9 @@ mod open_read_scale;
 #[cfg(test)]
 #[path = "block_store/restore_only_tests.rs"]
 mod restore_only_tests;
+#[cfg(test)]
+#[path = "block_store/a_block_store_reaches_storage_through_served_storage_tests.rs"]
+mod a_block_store_reaches_storage_through_served_storage_tests;
 #[cfg(test)]
 #[path = "block_store/an_empty_quarantine_waits_tests.rs"]
 mod an_empty_quarantine_waits_tests;
