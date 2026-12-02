@@ -1641,7 +1641,20 @@ jobs:
             target/release/matrixark_rust_metaserver --reported-replicas --offline-owners \
             --task-interval-ms 500 --fail-on-first-joint
           python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
-            target/release/matrixark_rust_metaserver --fail-spare-after-move
+            target/release/matrixark_rust_metaserver --fail-spare-after-move --distinct-hosts
+
+      - name: Same-host spare preserves the existing placement
+        timeout-minutes: 2
+        run: |
+          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --unconfigured-spare --reject-same-host-spare
+
+      - name: Secondary-zone rebalance preserves the primary preference
+        timeout-minutes: 2
+        run: |
+          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --secondary-zone-spare \
+            --fail-spare-after-move --distinct-hosts
 
       - name: Active index gate record accounting checks
         run: |

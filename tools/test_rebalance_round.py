@@ -128,6 +128,7 @@ def main():
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
                   TS_META_RAFT_PEER_TOKEN=admin_token,
                   TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.task_interval_ms or args.interval_ms),
+                  TS_META_PROVISION_HOST_DEDUPLICATE="false",
                   TS_META_REBALANCE_MAX_MOVES_PER_ROUND="1", **planning)
         mutate("/namespaces", dict(namespace="round"))
         if args.offline_owners:

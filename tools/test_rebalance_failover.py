@@ -121,6 +121,7 @@ def main():
                       TS_META_RAFT_NODES=group, TS_META_RAFT_NODE_ID=str(node),
                       TS_META_RAFT_PEER_TOKEN="rebalance-process-fixture",
                       TS_META_ADMIN_TOKEN=admin_token,
+                      TS_META_PROVISION_HOST_DEDUPLICATE="false",
                       TS_META_AUTO_REBALANCE_INTERVAL_MS=interval,
                       TS_META_REBALANCE_TASK_INTERVAL_MS=interval)
         config.pop("TS_META_GRPC_BIND_ADDR", None)

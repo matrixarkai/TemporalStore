@@ -95,6 +95,8 @@ pub struct AutoRebalanceOptions {
     /// and moves data every round. Read only by
     /// [`compute_placement_aware_rebalance`].
     pub balance_safe_gap: usize,
+    /// Keep reported replicas on distinct hosts when selecting a Raft move.
+    pub distinct_replica_hosts: bool,
 }
 
 impl Default for AutoRebalanceOptions {
@@ -105,6 +107,7 @@ impl Default for AutoRebalanceOptions {
             location_scoped: true,
             per_table_balance: true,
             balance_safe_gap: 0,
+            distinct_replica_hosts: false,
         }
     }
 }
