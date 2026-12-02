@@ -1309,14 +1309,21 @@ fn dispatch_raft_source_unload(
         return;
     }
     let observations = observe_rebalance_peers(&state.topology, voters.iter().copied(), http);
-    let Some((leader, _)) = confirm_rebalance_voters(&observations, &voters, None) else {
+    let Some((leader, term)) = confirm_rebalance_voters(&observations, &voters, None) else {
         return;
     };
     let route = runtime.cluster().get(*shard_id);
     if !route.location.is_some_and(|location| {
         location.server_addr != source.server_addr
-            && state.topology.member_addr(leader) == Some(location.server_addr.as_str())
             && location.state == temporalstore_rust::meta::MetaEntityState::Normal
+            // The surviving voter published at commit can lose leadership before
+            // cleanup. Its current membership must still match the confirmed quorum.
+            && observations.iter().any(|observed| {
+                observed.leader_id == leader && observed.term == term
+                    && observed.joint.is_none()
+                    && observed.voters.iter().copied().eq(voters.iter().copied())
+                    && state.topology.member_addr(observed.node_id) == Some(location.server_addr.as_str())
+            })
     }) {
         return;
     }
