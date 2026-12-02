@@ -791,16 +791,17 @@ fn main() {
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head, transfer| {
-            if head.path.strip_prefix("/raft/shards/")
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(_, endpoint)| endpoint == "control/accept_leadership")
+            let scoped_raft_route = head.path.strip_prefix("/raft/shards/")
+                .and_then(|path| path.split_once('/')).map(|(_, endpoint)| endpoint);
+            if scoped_raft_route == Some("control/accept_leadership")
                 && (raft_peer_token.is_none() || head.bearer_token != raft_peer_token)
             {
                 let _ = transfer.drain_body();
                 write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid Raft peer token"));
                 return StreamAction::Handled;
             }
-            if matches!(head.path.as_str(), "/raft/bootstrap_shard" | "/raft/load_initial_shard")
+            if (matches!(head.path.as_str(), "/raft/bootstrap_shard" | "/raft/load_initial_shard")
+                || scoped_raft_route == Some("control/transfer_leader"))
                 && (rebalance_admin_token.is_none() || head.bearer_token != rebalance_admin_token)
             {
                 let _ = transfer.drain_body();

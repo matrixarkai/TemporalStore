@@ -103,7 +103,24 @@ fn provision_round(
         if assignment.nodes.len() != table.replica_count as usize {
             continue;
         }
-        if let Some(leader) = provision_shard(&assignment, &table, http) {
+        let preferred_location = &table.serving_options.preferred_location;
+        let preferred: BTreeSet<_> = assignment
+            .nodes
+            .iter()
+            .filter(|node| {
+                !preferred_location.is_empty()
+                    && servers.iter().any(|server| {
+                        server.node_id == node.node_id
+                            && server.server_addr == node.addr
+                            && &server.location == preferred_location
+                    })
+            })
+            .map(|node| node.node_id)
+            .collect();
+        if !preferred_location.is_empty() && preferred.is_empty() {
+            continue;
+        }
+        if let Some(leader) = provision_shard(&assignment, &table, &preferred, http) {
             if let Err(error) = runtime.publish_initial_shard_assignment(assignment, leader) {
                 debug!(shard_id, %error, "initial shard publication deferred");
             }
@@ -211,6 +228,7 @@ impl InitialPlacement {
 fn provision_shard(
     assignment: &InitialShardAssignment,
     table: &TableMetaInfo,
+    preferred: &BTreeSet<RaftNodeId>,
     http: HttpRequestOptions,
 ) -> Option<RaftNodeId> {
     for node in &assignment.nodes {
@@ -246,12 +264,33 @@ fn provision_shard(
         }
     }
     let voters: Vec<_> = assignment.nodes.iter().map(|node| node.node_id).collect();
-    assignment.nodes.iter().find_map(|node| {
+    let leader = assignment.nodes.iter().find_map(|node| {
         let membership = observe_rebalance_membership(&node.addr, assignment.shard_id, http)?;
         (membership.node_id == node.node_id
             && membership.leader_id == node.node_id
             && membership.joint.is_none()
             && membership.voters == voters)
-            .then_some(node.node_id)
-    })
+            .then_some(node)
+    })?;
+    let Some(&target) = preferred.first() else {
+        return Some(leader.node_id);
+    };
+    if preferred.contains(&leader.node_id) {
+        return Some(leader.node_id);
+    }
+    let path = format!(
+        "/raft/shards/{}/control/transfer_leader",
+        assignment.shard_id
+    );
+    let status = post_rebalance_status(
+        &leader.addr,
+        &path,
+        &serde_json::json!({ "node_id": target }),
+        http,
+    );
+    if !status.ok {
+        debug!(shard_id = assignment.shard_id, target, code = %status.code, "initial leadership handoff deferred");
+    }
+    // Publish after a subsequent observation confirms the elected leader.
+    None
 }

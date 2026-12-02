@@ -162,7 +162,7 @@ def main():
             try:
                 mutate("/tables", dict(namespace="round", table_name="new-table", first_shard_id=new_shard,
                                       shard_count=1, replica_count=3,
-                                      serving_options=dict(preferred_location="zone1")))
+                                      serving_options=dict(preferred_location="zone3")))
                 wait_for("assignment on first datanode", lambda: (
                     root / "1" / "raft" / "online-shards" / "assignments.json").exists())
                 owner = request(meta_leader(), f"/shards/{new_shard}")
@@ -183,7 +183,7 @@ def main():
                 return response.get("location")
 
             route = wait_for("successor publishes provisioned shard", published)
-            assert route["server_addr"] in [addresses[node] for node in data_nodes[:3]], route
+            assert route["server_addr"] == addresses[3], route
             assert wait_for("three independent voters", lambda: group(new_shard, data_nodes[:3])) == [1, 2, 3]
 
             def elected_sdk_route():

@@ -93,6 +93,7 @@ fn handle_server_raft_route(
                 ("POST", "install_snapshot") => "/raft/install_snapshot",
                 ("POST", "install_snapshot_chunk") => "/raft/install_snapshot_chunk",
                 ("POST", "control/accept_leadership") => "/raft/control/accept_leadership",
+                ("POST", "control/transfer_leader") => "/raft/control/transfer_leader",
                 _ => return None,
             };
             if shard_id.parse::<u64>().ok() != Some(state.raft_shard_id) {
@@ -219,6 +220,16 @@ fn handle_server_raft_route(
                     json_response(200, &response)
                 }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            }
+        }
+        ("POST", "/raft/control/transfer_leader") if request.path != path => {
+            match parse_json::<RaftControlNodeRequest>(&request.body) {
+                Ok(req) => {
+                    let status = state.runtime.transfer_leader(req.node_id)
+                        .map_or_else(|error| Status::error("raft_error", error.to_string()), |()| Status::ok());
+                    json_response(200, &status)
+                }
+                Err(error) => json_response(400, &Status::error("bad_request", error.to_string())),
             }
         }
         ("POST", "/raft/control/transfer_leader") => {
