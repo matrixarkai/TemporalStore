@@ -1022,18 +1022,20 @@ fn dispatch_raft_rebalance_task(
             return;
         }
     }
-    let Ok(shards) = runtime.shard_rebalance_scheduler_states() else {
+    let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
+    let candidates = if limit == 0 {
+        Vec::new()
+    } else {
+        runtime.cluster().plan_raft_rebalance_placements(None, None, raft_rebalance_options())
+    };
+    let candidate_ids = candidates.iter().map(|(placement, _)| placement.shard_id).collect();
+    let Ok(shards) = runtime.shard_rebalance_scheduler_states(&candidate_ids) else {
         return;
     };
     for state in shards.values().filter(|state| !state.scheduler.tasks.is_empty()) {
         dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
     }
-    let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
-    if limit == 0 {
-        return;
-    }
     let mut admitted_by_table = std::collections::BTreeMap::new();
-    let candidates = runtime.cluster().plan_raft_rebalance_placements(None, None, raft_rebalance_options());
     for (placement, target) in candidates {
         let previous = shards.get(&placement.shard_id);
         if previous.is_some_and(|state| !state.scheduler.tasks.is_empty()) {

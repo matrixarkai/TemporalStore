@@ -676,11 +676,20 @@ fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
     );
     assert!(runtime.persist_shard_rebalance_scheduler_state(Some(first_generation), first.clone()).unwrap().ok);
     let expected = BTreeMap::from([(44, first), (45, second)]);
-    assert_eq!(runtime.shard_rebalance_scheduler_states().unwrap(), expected);
+    let mut idle_shard = rotated.clone();
+    idle_shard.topology.shard_id = 46;
+    assert!(runtime.persist_shard_rebalance_scheduler_state(None, idle_shard.clone()).unwrap().ok);
+    assert_eq!(runtime.shard_rebalance_scheduler_states(&BTreeSet::new()).unwrap(), expected);
+    let mut all_states = expected;
+    all_states.insert(46, idle_shard);
+    assert_eq!(
+        runtime.shard_rebalance_scheduler_states(&BTreeSet::from([46, 47])).unwrap(),
+        all_states,
+    );
     let snapshot = meta.create_snapshot().unwrap();
     let encoded = serde_json::to_vec(&snapshot.state).unwrap();
     let decoded: MetaState = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(decoded.shard_scheduler_states, expected);
+    assert_eq!(decoded.shard_scheduler_states, all_states);
     assert_eq!(decoded.scheduler_state, Some(rotated));
     meta.transfer_leader(12).unwrap();
 

@@ -77,8 +77,9 @@ impl MetaConsensusState {
 
     pub(super) async fn shard_rebalance_scheduler_states(
         &self,
+        candidates: &std::collections::BTreeSet<crate::types::ShardId>,
     ) -> std::collections::BTreeMap<crate::types::ShardId, super::RaftPersistedSchedulerState> {
-        self.state.lock().await.routes.shard_scheduler_states.clone()
+        self.state.lock().await.routes.selected_shard_scheduler_states(candidates)
     }
 
     async fn save_snapshot(&self, meta: &Meta, bytes: &[u8]) -> Result<(), StoreError> {

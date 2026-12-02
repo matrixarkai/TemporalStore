@@ -8429,6 +8429,18 @@ fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
 }
 
 impl MetaState {
+    fn selected_shard_scheduler_states(
+        &self,
+        candidates: &BTreeSet<ShardId>,
+    ) -> BTreeMap<ShardId, RaftPersistedSchedulerState> {
+        self.shard_scheduler_states.iter()
+            .filter(|(id, state)| {
+                candidates.contains(id) || state.pending_move.is_some() || !state.scheduler.tasks.is_empty()
+            })
+            .map(|(&id, state)| (id, state.clone()))
+            .collect()
+    }
+
     fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
         if matches!(
             command,

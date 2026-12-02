@@ -1102,17 +1102,18 @@ impl ProductionMetaRaftRuntime {
 
     pub fn shard_rebalance_scheduler_states(
         &self,
+        candidates: &BTreeSet<ShardId>,
     ) -> Result<BTreeMap<ShardId, RaftPersistedSchedulerState>, RaftError> {
         self.validate_ready()?;
         if let Some(network) = &self.cluster.network {
-            return Ok(network.run(network.state.shard_rebalance_scheduler_states()));
+            return Ok(network.run(network.state.shard_rebalance_scheduler_states(candidates)));
         }
         let inner = self.cluster.inner.read().expect("meta raft lock poisoned");
         if inner.leader_id != self.options.local_node_id {
             return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
         }
         let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
-        Ok(leader.state.shard_scheduler_states.clone())
+        Ok(leader.state.selected_shard_scheduler_states(candidates))
     }
 
     /// Return the state-machine result so a scheduler can distinguish stale progress from success.
