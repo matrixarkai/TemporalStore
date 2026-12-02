@@ -1348,7 +1348,6 @@ fn initialize_raft_rebalance_candidate(
     let listed = cluster.list_shards(ListShardsRequest { after_shard_id, limit: 1, ..Default::default() });
     let Some(shard) = listed.shards.into_iter().find(|shard| {
         shard.shard_id == shard_id && shard.state == MetaEntityState::Normal
-            && shard.server_addr == source_addr
     }) else {
         return false;
     };
@@ -1425,6 +1424,7 @@ fn initialize_raft_rebalance_candidate(
         || !addresses.contains_key(&raft.leader_id)
         || !addresses.keys().copied().eq(source_membership.voters)
         || addresses.get(&source_membership.node_id) != Some(&source_addr)
+        || !addresses.values().any(|address| address == &shard.server_addr)
     {
         return false;
     }

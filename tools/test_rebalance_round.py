@@ -26,6 +26,8 @@ def main():
                         help="stop the leader as soon as either shard reaches joint consensus")
     parser.add_argument("--offline-owners", action="store_true",
                         help="add enough unavailable shard owners to exhaust a shared planner budget")
+    parser.add_argument("--reported-replicas", action="store_true",
+                        help="balance a reported follower even though registered owners are balanced")
     args = parser.parse_args()
     if args.interval_ms <= 0:
         parser.error("--interval-ms must be positive")
@@ -46,6 +48,7 @@ def main():
     processes = {}
     meta_nodes = (9, 10, 11)
     groups = {14: (1, 2, 3, 4), 28: (5, 6, 7, 8)}
+    retired = {nodes: nodes[2] for nodes in groups.values()}
 
     def start(node, binary, **settings):
         directory = root / str(node)
@@ -82,7 +85,8 @@ def main():
         return wait_for(f"metadata mutation {path}", submit)
 
     def membership(nodes, joint):
-        old, new = list(nodes[:3]), [*nodes[:2], nodes[3]]
+        old = list(nodes[:3])
+        new = [node for node in nodes if node != retired[nodes]]
         expected = dict(old_voters=old, new_voters=new) if joint else None
         return all(
             (result := request(addresses[node], "/raft/rebalance/membership"))["joint"] == expected
@@ -112,6 +116,9 @@ def main():
                       TS_SERVER_ADDR=addr, TS_SERVER_JOIN_EMPTY=str(node == nodes[-1]).lower())
         for shard, nodes in groups.items():
             wait_for(f"acknowledged write on shard {shard}", lambda: write_probe(nodes))
+            if args.reported_replicas:
+                data_leader = request(addresses[nodes[0]], "/raft/rebalance/membership")["leader_id"]
+                retired[nodes] = next(node for node in reversed(nodes[:3]) if node != data_leader)
         metadata_spawned = time.monotonic()
         for node in meta_nodes:
             planning = {} if args.verify_default_planning_delay else {
@@ -131,8 +138,27 @@ def main():
             for node in nodes:
                 mutate("/servers/register", dict(server_addr=addresses[node], node_id=node, location=location))
             owners = [nodes[0]] * 3 + [nodes[1]] * 3 + [nodes[2]] * 8
-            for part, owner in enumerate(owners, start=shard - 13):
+            if args.reported_replicas:
+                route_owner = next(node for node in nodes[:3] if node != retired[nodes])
+                owners = [owner for owner in nodes[:3] for _ in range(4)] + [nodes[3], route_owner]
+                owners.remove(route_owner)
+                owners.insert(-1, nodes[3])
+            first = shard - 13
+            for part, owner in enumerate(owners, start=first):
                 mutate("/register_shard", dict(shard_id=part, server_addr=addresses[owner]))
+            if args.reported_replicas:
+                for node in nodes[:3]:
+                    parts = range(first, shard + 1) if node == retired[nodes] else [shard]
+                    mutate("/servers/heartbeat", dict(server_addr=addresses[node], shard_states=[
+                        dict(shard_id=part, loaded=True, readonly=False, serving_state="serving",
+                             worker_index=0, worker_threads=1, load_version=1, table_name=f"table-{shard}",
+                             shard_uri="", start_routing_bucket=0, end_routing_bucket=255,
+                             total_records=0, storage_bytes=0, cache_memory_bytes=0,
+                             block_store_bytes_written=0, wal_sequence=0,
+                             dirty_object_count=0, dirty_bucket_count=0,
+                             raft_role=dict(term=1, is_leader=False))
+                        for part in parts
+                    ]))
             mutate("/tables", dict(namespace="round", table_name=f"table-{shard}",
                                    first_shard_id=shard - 13, shard_count=14, replica_count=3,
                                    serving_options=dict(preferred_location=location)))
@@ -181,9 +207,9 @@ def main():
         for shard, nodes in groups.items():
             wait_for(f"committed replacement voters for shard {shard}", lambda: membership(nodes, False))
             wait_for(f"source unload for shard {shard}",
-                     lambda: not request(addresses[nodes[2]], f"/get_info/{shard}")["status"]["ok"])
+                     lambda: not request(addresses[retired[nodes]], f"/get_info/{shard}")["status"]["ok"])
             route = request(addresses[successor], f"/shards/{shard}")["location"]["server_addr"]
-            assert route in {addresses[node] for node in (*nodes[:2], nodes[3])}, route
+            assert route in {addresses[node] for node in nodes if node != retired[nodes]}, route
             serving_voter = next(node for node in nodes if addresses[node] == route)
 
             def retained_probe():
