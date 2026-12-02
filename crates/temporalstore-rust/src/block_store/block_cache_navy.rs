@@ -20,6 +20,9 @@ struct NavyRead {
 }
 
 type CopyValue = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+type ReadBatch =
+    unsafe extern "C" fn(Handle, *const NavyRead, usize, *mut c_void, CopyBatchValue) -> c_int;
+type WriteBatch = unsafe extern "C" fn(Handle, *const NavyWrite, usize) -> c_int;
 
 #[repr(C)]
 struct NavyWrite {
@@ -34,10 +37,9 @@ pub(super) struct NavyStore {
     handle: NonNull<c_void>,
     close: unsafe extern "C" fn(Handle),
     get: unsafe extern "C" fn(Handle, Key, usize, *mut c_void, CopyValue) -> c_int,
-    get_batch:
-        unsafe extern "C" fn(Handle, *const NavyRead, usize, *mut c_void, CopyBatchValue) -> c_int,
+    get_batch: Option<ReadBatch>,
     put: unsafe extern "C" fn(Handle, Key, usize, *const u8, usize) -> c_int,
-    put_batch: unsafe extern "C" fn(Handle, *const NavyWrite, usize) -> c_int,
+    put_batch: Option<WriteBatch>,
     remove: unsafe extern "C" fn(Handle, Key, usize) -> c_int,
     reset: unsafe extern "C" fn(Handle) -> c_int,
     flush: unsafe extern "C" fn(Handle) -> c_int,
@@ -67,9 +69,9 @@ impl NavyStore {
             symbol!("open");
         let close = symbol!("close");
         let get = symbol!("get");
-        let get_batch = symbol!("get_batch");
+        let get_batch = unsafe { library.get::<ReadBatch>(b"ts_navy_v1_get_batch\0") }.ok().map(|symbol| *symbol);
         let put = symbol!("put");
-        let put_batch = symbol!("put_batch");
+        let put_batch = unsafe { library.get::<WriteBatch>(b"ts_navy_v1_put_batch\0") }.ok().map(|symbol| *symbol);
         let remove = symbol!("remove");
         let reset = symbol!("reset");
         let flush = symbol!("flush");
@@ -110,6 +112,10 @@ impl NavyStore {
             _ => Err(std::io::Error::other(format!("Navy {operation} failed")).into()),
         }
     }
+
+    pub(super) fn supports_batch_writes(&self) -> bool {
+        self.put_batch.is_some()
+    }
 }
 
 impl SsdBlockStore for NavyStore {
@@ -135,6 +141,13 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        let Some(read_batch) = self.get_batch else {
+            return keys.iter().map(|key| match self.get(key) {
+                Ok(value) => Ok(Some(value)),
+                Err(CacheError::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            }).collect();
+        };
         const WINDOW: usize = 32;
         unsafe extern "C" fn copy(
             context: *mut c_void,
@@ -160,7 +173,7 @@ impl SsdBlockStore for NavyStore {
             let mut output: Vec<Option<Vec<u8>>> = vec![None; window.len()];
             // Native jobs are drained before copying results back into this window.
             let status = unsafe {
-                (self.get_batch)(
+                read_batch(
                     self.handle.as_ptr(),
                     reads.as_ptr(),
                     reads.len(),
@@ -189,6 +202,9 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
+        let Some(write_batch) = self.put_batch else {
+            return entries.into_iter().try_for_each(|(key, value)| self.put(&key, value));
+        };
         const WINDOW: usize = 32;
         let mut seen = std::collections::HashSet::with_capacity(WINDOW);
         let mut writes = Vec::with_capacity(WINDOW);
@@ -219,7 +235,7 @@ impl SsdBlockStore for NavyStore {
             }));
             // All entry buffers stay alive until the native call drains the window.
             Self::result(
-                unsafe { (self.put_batch)(self.handle.as_ptr(), writes.as_ptr(), writes.len()) },
+                unsafe { write_batch(self.handle.as_ptr(), writes.as_ptr(), writes.len()) },
                 "batch write",
             )?;
             writes.clear();

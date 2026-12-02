@@ -75,6 +75,13 @@ slab-block cache is ephemeral and starts with a fresh file. Use
 `TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND=rocksdb` or omit the setting for
 MatrixCache's default RocksDB SSD tier.
 
+Set `TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE=32` to queue slab-read fills and
+submit up to 32 at a time through the native Navy bridge. This requires a
+bridge built with batch support. The queue is bounded and falls back to
+synchronous writes when full. A read can miss before its pending fill is
+drained and will read the slab as usual. Omit the setting or use `0` for
+synchronous fills.
+
 
 ## Measure reads
 

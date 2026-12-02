@@ -267,7 +267,11 @@ impl Tiers {
 #[derive(Debug)]
 enum Backend {
     Builtin(Builtin),
-    MatrixCache { cache: MultiLayerCache, _dir: tempfile::TempDir },
+    MatrixCache {
+        cache: MultiLayerCache,
+        _dir: tempfile::TempDir,
+        batch_fills: bool,
+    },
     #[cfg(target_os = "linux")]
     CacheLib(cachelib::CacheLib),
 }
@@ -324,7 +328,17 @@ impl BlockCache {
                 Some("navy") => {
                     let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
                         .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
-                    Self::open_matrixcache_navy(&config, Path::new(&library))
+                    match env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE") {
+                        None => Self::open_matrixcache_navy(&config, Path::new(&library)),
+                        Some(value) => {
+                            let fill_batch_size = value.trim().parse::<usize>().ok()
+                                .filter(|size| *size <= 32)
+                                .ok_or("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")?;
+                            Self::open_matrixcache_navy_with_batch(
+                                &config, Path::new(&library), fill_batch_size,
+                            )
+                        }
+                    }
                 }
                 Some(backend) => Err(format!("unknown TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND {backend:?}; expected rocksdb or navy")),
             },
@@ -339,31 +353,43 @@ impl BlockCache {
 
     /// Opens MatrixCache for immutable slab records with a fresh disk tier.
     pub fn open_matrixcache(config: &BlockCacheConfig) -> Result<Option<Arc<Self>>, String> {
-        Self::open_matrixcache_with(config, |options, _| {
+        Self::open_matrixcache_with(config, 0, |options, _| {
             MultiLayerCache::try_with_options(options).map_err(|error| error.to_string())
         })
     }
 
     /// Opens the MatrixCache block cache with Navy as its SSD store.
     pub fn open_matrixcache_navy(config: &BlockCacheConfig, library: &Path) -> Result<Option<Arc<Self>>, String> {
+        Self::open_matrixcache_navy_with_batch(config, library, 0)
+    }
+
+    fn open_matrixcache_navy_with_batch(
+        config: &BlockCacheConfig,
+        library: &Path,
+        fill_batch_size: usize,
+    ) -> Result<Option<Arc<Self>>, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (config, library);
+            let _ = (config, library, fill_batch_size);
             Err("the Navy SSD backend requires Linux".into())
         }
         #[cfg(target_os = "linux")]
-        Self::open_matrixcache_with(config, |mut options, dir| {
+        Self::open_matrixcache_with(config, fill_batch_size, |mut options, dir| {
             if options.ssd_capacity == 0 {
                 return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
             }
             options.ssd_block_durability = false;
             let store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
+            if fill_batch_size != 0 && !store.supports_batch_writes() {
+                return Err("Navy fill batching needs a bridge with native batch writes".into());
+            }
             MultiLayerCache::try_with_ssd_store(options, Arc::new(store)).map_err(|error| error.to_string())
         })
     }
 
     fn open_matrixcache_with(
         config: &BlockCacheConfig,
+        fill_batch_size: usize,
         open: impl FnOnce(CacheOptions, &Path) -> Result<MultiLayerCache, String>,
     ) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled {
@@ -382,10 +408,19 @@ impl BlockCache {
             ssd_paths: vec![dir.path().join("ssd")],
             ..CacheOptions::default()
         };
+        if fill_batch_size != 0 {
+            let queue_bytes = config.ssd_bytes.min(16 << 20) as u64;
+            options = options.with_async_writeback_limits(fill_batch_size * 4, queue_bytes)
+                .with_async_writeback_worker(fill_batch_size, 1);
+        }
         // Slab records already carry the store's compression and checksum.
         options.block_options.compression = matrixcache::CacheCompression::None;
         let cache = open(options, dir.path())?;
-        Ok(Some(Self::with_backend(Backend::MatrixCache { cache, _dir: dir })))
+        Ok(Some(Self::with_backend(Backend::MatrixCache {
+            cache,
+            _dir: dir,
+            batch_fills: fill_batch_size != 0,
+        })))
     }
 
     /// Opens the OSS CacheLib backend with its native DRAM and optional Navy SSD tiers.
@@ -590,8 +625,12 @@ impl BlockCache {
     /// Caches the raw record a slab read returned. The only fill.
     pub(crate) fn put(&self, key: BlockCacheKey, record: Vec<u8>) {
         self.fills.fetch_add(1, Ordering::Relaxed);
-        if let Backend::MatrixCache { cache, .. } = &self.backend {
-            let _ = cache.put(key.matrixcache_key(), record);
+        if let Backend::MatrixCache { cache, batch_fills, .. } = &self.backend {
+            if *batch_fills {
+                let _ = cache.submit_async_writeback_or_write_through(key.matrixcache_key(), record);
+            } else {
+                let _ = cache.put(key.matrixcache_key(), record);
+            }
             return;
         }
         #[cfg(target_os = "linux")]
@@ -686,6 +725,14 @@ impl BlockCache {
     #[cfg(test)]
     fn on_device_for_test(&self, key: &BlockCacheKey) -> bool {
         self.builtin().tiers.disk.as_ref().is_some_and(|disk| disk.device_holds(key.as_str()))
+    }
+}
+
+impl Drop for BlockCache {
+    fn drop(&mut self) {
+        if let Backend::MatrixCache { cache, batch_fills: true, .. } = &self.backend {
+            cache.stop_async_writeback_worker();
+        }
     }
 }
 
