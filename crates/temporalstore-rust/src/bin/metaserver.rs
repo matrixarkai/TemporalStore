@@ -1046,6 +1046,11 @@ fn dispatch_raft_rebalance_task(
         dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
     }
     let mut admitted_by_table = std::collections::BTreeMap::new();
+    let servers = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        runtime.cluster().list_servers().servers
+    };
     for (placement, target) in candidates {
         let previous = shards.get(&placement.shard_id);
         if previous.is_some_and(|state| !state.scheduler.tasks.is_empty()) {
@@ -1053,7 +1058,7 @@ fn dispatch_raft_rebalance_task(
         }
         initialize_raft_rebalance_candidate(
             runtime, previous, placement, target, http_options, now_ms,
-            limit, &mut admitted_by_table,
+            limit, &mut admitted_by_table, &servers,
         );
     }
     plan_due
@@ -1332,6 +1337,7 @@ fn initialize_raft_rebalance_candidate(
     now_ms: u64,
     limit: usize,
     admitted_by_table: &mut std::collections::BTreeMap<u64, usize>,
+    servers: &[temporalstore_rust::meta::ServerMetaInfo],
 ) -> bool {
     use temporalstore_rust::meta::MetaEntityState;
     use temporalstore_rust::rebalance::{
@@ -1384,7 +1390,6 @@ fn initialize_raft_rebalance_candidate(
     }) {
         return false;
     }
-    let servers = cluster.list_servers();
     let mut addresses = std::collections::BTreeMap::new();
     let mut replicas = Vec::new();
     let mut membership_version = 1;
@@ -1393,7 +1398,7 @@ fn initialize_raft_rebalance_candidate(
         if !node.alive {
             return false;
         }
-        let Some(server) = servers.servers.iter().find(|server| {
+        let Some(server) = servers.iter().find(|server| {
             server.node_id == node.node_id && server.state == MetaEntityState::Normal
         }) else {
             return false;
