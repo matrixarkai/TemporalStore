@@ -1002,11 +1002,13 @@ fn start_raft_rebalance_membership_loop(
     let http_options = peer_loop_http_options(1);
     std::thread::spawn(move || {
         let mut last_planned = std::time::Instant::now();
+        let mut round = 0_usize;
         loop {
             let tick_started = std::time::Instant::now();
             let plan_due = tick_started.duration_since(last_planned) >= planning_interval;
-            if dispatch_raft_rebalance_task(&runtime, now_epoch_ms(), http_options, plan_due) {
+            if dispatch_raft_rebalance_task(&runtime, now_epoch_ms(), http_options, plan_due, round) {
                 last_planned = tick_started;
+                round = round.wrapping_add(1);
             }
             // Count RPC work toward the tick. After an overrun, leave a full
             // interval before retrying so a slow peer cannot cause a busy loop.
@@ -1021,6 +1023,7 @@ fn dispatch_raft_rebalance_task(
     now_ms: u64,
     http_options: HttpRequestOptions,
     plan_due: bool,
+    round: usize,
 ) -> bool {
     if runtime.leader_endpoint().map(|(leader, _)| leader) != Some(runtime.local_node_id()) {
         return false;
@@ -1038,7 +1041,7 @@ fn dispatch_raft_rebalance_task(
         }
     }
     let limit = env_u64("TS_META_REBALANCE_MAX_MOVES_PER_ROUND", 10) as usize;
-    let (candidates, servers) = if !plan_due || limit == 0 {
+    let (mut candidates, servers) = if !plan_due || limit == 0 {
         Default::default()
     } else {
         runtime.cluster().plan_raft_rebalance_placements(raft_rebalance_options())
@@ -1050,7 +1053,12 @@ fn dispatch_raft_rebalance_task(
     for state in shards.values().filter(|state| !state.scheduler.tasks.is_empty()) {
         dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
     }
-    let mut admitted_by_table = std::collections::BTreeMap::new();
+    let mut attempted_by_table = std::collections::BTreeMap::new();
+    if !candidates.is_empty() {
+        // Give later candidates a turn when earlier ones repeatedly fail admission.
+        let offset = round % candidates.len();
+        candidates.rotate_left(offset);
+    }
     for (placement, target) in candidates {
         let previous = shards.get(&placement.shard_id);
         if previous.is_some_and(|state| !state.scheduler.tasks.is_empty()) {
@@ -1058,7 +1066,7 @@ fn dispatch_raft_rebalance_task(
         }
         initialize_raft_rebalance_candidate(
             runtime, previous, placement, target, http_options, now_ms,
-            limit, &mut admitted_by_table, &servers,
+            limit, &mut attempted_by_table, &servers,
         );
     }
     plan_due
@@ -1354,7 +1362,7 @@ fn initialize_raft_rebalance_candidate(
     http: HttpRequestOptions,
     now_ms: u64,
     limit: usize,
-    admitted_by_table: &mut std::collections::BTreeMap<u64, usize>,
+    attempted_by_table: &mut std::collections::BTreeMap<u64, usize>,
     servers: &std::collections::BTreeMap<u64, String>,
 ) -> bool {
     use temporalstore_rust::meta::MetaEntityState;
@@ -1381,10 +1389,12 @@ fn initialize_raft_rebalance_candidate(
     let Some(table) = topology.table.filter(|table| topology.status.ok && table.state == MetaEntityState::Normal) else {
         return false;
     };
-    let admitted = admitted_by_table.entry(table.table_id).or_default();
-    if *admitted >= limit {
+    let attempts = attempted_by_table.entry(table.table_id).or_default();
+    if *attempts >= limit {
         return false;
     }
+    // Bound placement attempts even when a candidate fails its safety checks.
+    *attempts += 1;
     let Some(source_membership) = observe_rebalance_membership(&source_addr, shard_id, http) else {
         return false;
     };
@@ -1472,11 +1482,7 @@ fn initialize_raft_rebalance_candidate(
         pending_load_request: None,
         replacement_replica_id: None,
     };
-    let accepted = admit_raft_rebalance_move(runtime, &state, placement, target_node_id, expected_generation, now_ms, http);
-    if accepted {
-        *admitted += 1;
-    }
-    accepted
+    admit_raft_rebalance_move(runtime, &state, placement, target_node_id, expected_generation, now_ms, http)
 }
 
 fn admit_raft_rebalance_move(

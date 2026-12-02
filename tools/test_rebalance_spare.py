@@ -20,9 +20,12 @@ def main():
     parser.add_argument("datanode", type=Path)
     parser.add_argument("metaserver", type=Path)
     parser.add_argument("--planning-interval-ms", type=int, default=500)
+    parser.add_argument("--max-moves-per-round", type=int, default=8)
     args = parser.parse_args()
     if args.planning_interval_ms <= 0:
         parser.error("planning interval must be positive")
+    if args.max_moves_per_round <= 0:
+        parser.error("moves per round must be positive")
     root = Path(tempfile.mkdtemp(prefix="rebalance-spare-"))
     print(f"Logs at {root}", flush=True)
     with ExitStack() as sockets:
@@ -106,7 +109,7 @@ def main():
                   TS_META_RAFT_PEER_TOKEN=admin_token,
                   TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.planning_interval_ms),
                   TS_META_REBALANCE_TASK_INTERVAL_MS="500",
-                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND="8")
+                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND=str(args.max_moves_per_round))
         meta_addr = wait_for("metadata leader", meta_leader)
         for node in data_nodes[:3]:
             start_data(node)
