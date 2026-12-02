@@ -702,8 +702,10 @@ fn three_small_appends_then_a_sync(batched: bool) -> Requests {
     for _ in 0..3 {
         file.write_all(b"abc").unwrap();
     }
+    assert_eq!(read(&path).unwrap(), b"abcabcabc");
     let after_small_writes = root_counters(&path);
     file.sync_data().unwrap();
+    assert_eq!(read(&path).unwrap(), b"abcabcabc");
     let after_sync = root_counters(&path);
     stop_serving_root(&root);
     Requests { after_small_writes, after_sync, opened }
