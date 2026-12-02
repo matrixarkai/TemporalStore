@@ -12,14 +12,14 @@ fn drain_navy_fills(cache: &BlockCache) {
     }
 }
 
-fn navy_fill_counts(cache: &BlockCache) -> (u64, u64, u64) {
+fn navy_fill_counts(cache: &BlockCache) -> Option<(u64, u64, u64)> {
     let fills = cache.fills.load(std::sync::atomic::Ordering::Relaxed);
     match &cache.backend {
         Backend::MatrixCache { cache, .. } => {
             let stats = cache.stats();
-            (fills, stats.async_writeback_enqueued, stats.async_writeback_drained)
+            Some((fills, stats.async_writeback_enqueued, stats.async_writeback_drained))
         }
-        _ => (fills, 0, 0),
+        _ => None,
     }
 }
 
@@ -95,7 +95,7 @@ fn measure(
     }
 
     let cold_before = if measure_cold_fills {
-        cache.as_deref().map(navy_fill_counts)
+        cache.as_deref().and_then(navy_fill_counts)
     } else {
         None
     };
@@ -105,19 +105,24 @@ fn measure(
     }
     if measure_cold_fills {
         let offered = cold_start.elapsed();
-        if let (Some(cache), Some((old_fills, old_queued, old_drained))) = (&cache, cold_before) {
+        if let Some(cache) = &cache {
             drain_navy_fills(cache);
             let completed = cold_start.elapsed();
-            let (fills, queued, drained) = navy_fill_counts(cache);
-            let queued = queued - old_queued;
-            let synchronous = fills - old_fills - queued;
             println!(
-                "{name}: {BLOCKS} initial slab reads in {:.2} ms, fills completed in {:.2} ms; \
-                 {synchronous} synchronous fills, {queued} queued fills, {} drained jobs",
+                "{name}: {BLOCKS} initial slab reads in {:.2} ms, post-drain elapsed {:.2} ms",
                 offered.as_secs_f64() * 1_000.0,
                 completed.as_secs_f64() * 1_000.0,
-                drained - old_drained,
             );
+            if let Some(((old_fills, old_queued, old_drained), (fills, queued, drained))) =
+                cold_before.zip(navy_fill_counts(cache))
+            {
+                let queued = queued - old_queued;
+                let synchronous = fills - old_fills - queued;
+                println!(
+                    "{name}: {synchronous} synchronous fills, {queued} queued fills, {} drained jobs",
+                    drained - old_drained,
+                );
+            }
         }
     } else if disk > 0 {
         // The built-in cache flushes queued writes once per second.
@@ -204,4 +209,11 @@ fn navy_fill_slab_read_throughput() {
             config, &library, batch_size,
         ), 16 << 20, 128 << 20, true);
     }
+    measure(
+        "cachelib Navy",
+        |config| BlockCache::open_cachelib(config, &library),
+        16 << 20,
+        128 << 20,
+        true,
+    );
 }
