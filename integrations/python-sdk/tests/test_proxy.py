@@ -31,13 +31,31 @@ class EchoProxy(ProxyServiceServicer):
             )
 
 
-def test_proxy_table_client_preserves_binary_and_partial_outcomes():
+class UnaryEchoProxy(EchoProxy):
+    def __init__(self):
+        self.unary_calls = 0
+        self.stream_calls = 0
+
+    def ProxyExecute(self, request, context):
+        self.unary_calls += 1
+        if request.table_name == "unavailable":
+            context.abort(grpc.StatusCode.UNAVAILABLE, "injected transport failure")
+        return next(super().ProxyExecuteStream((request,), context))
+
+    def ProxyExecuteStream(self, requests, context):
+        self.stream_calls += 1
+        yield from super().ProxyExecuteStream(requests, context)
+
+
+@pytest.mark.parametrize("service_type", [EchoProxy, UnaryEchoProxy])
+def test_proxy_table_client_preserves_binary_and_partial_outcomes(service_type):
     metadata = SimpleNamespace(table_topology=lambda *_: SimpleNamespace(
         table_id=51, version=2, shards=(),
     ))
     with ThreadPoolExecutor(max_workers=2) as workers:
         server = grpc.server(workers)
-        add_ProxyServiceServicer_to_server(EchoProxy(), server)
+        service = service_type()
+        add_ProxyServiceServicer_to_server(service, server)
         port = server.add_insecure_port("127.0.0.1:0")
         server.start()
         proxy = ProxyCommandClient(f"127.0.0.1:{port}")
@@ -54,6 +72,13 @@ def test_proxy_table_client_preserves_binary_and_partial_outcomes():
             with ProxyTableClient(metadata, proxy, "kvcache", "denied") as denied:
                 with pytest.raises(MetadataError, match="proxy_account_denied"):
                     denied.batch_execute([first])
+            if isinstance(service, UnaryEchoProxy):
+                with ProxyTableClient(metadata, proxy, "kvcache", "unavailable") as unavailable:
+                    with pytest.raises(grpc.RpcError) as error:
+                        unavailable.execute(first)
+                    assert error.value.code() == grpc.StatusCode.UNAVAILABLE
+                assert service.unary_calls == 4
+                assert service.stream_calls == 0
         finally:
             proxy.close()
             server.stop(0).wait()

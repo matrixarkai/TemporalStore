@@ -190,6 +190,7 @@ message MetadataServerEndpoint {
 // not claim legacy wire compatibility; existing legacy callers must migrate
 // through the Rust-native HTTP/RESP/tonic surfaces.
 service ProxyService {
+  rpc ProxyExecute(ProxyStreamRequest) returns (ProxyStreamEvent);
   rpc ProxyExecuteStream(stream ProxyStreamRequest) returns (stream ProxyStreamEvent);
   rpc RouteCallbacks(stream ProxyRouteCallback) returns (stream ProxyRouteAck);
   rpc WatchProxyPreflight(ProxyPreflightWatchRequest) returns (stream ProxyPreflightEvent);
