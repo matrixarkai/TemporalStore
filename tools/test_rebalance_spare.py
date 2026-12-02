@@ -135,6 +135,9 @@ def main():
         print("Initial placement has 24 voters, eight on each of three endpoints.", flush=True)
         started = time.monotonic()
         start_data(4)
+        wait_for("spare serves all eight Raft groups", lambda: all(
+            request(addresses[4], f"/raft/shards/{shard}/status") for shard in shards))
+        ready = time.monotonic()
 
         def converged():
             membership = placement(data_nodes)
@@ -155,6 +158,7 @@ def main():
                     except OSError as error:
                         print(f"Shard {shard}, node {node}: {error}", flush=True)
             raise
+        membership_committed = time.monotonic()
         moved = [shard for shard, voters in final.items() if 4 in voters]
         assert len(moved) == 4 and all(final[shard] == [2, 3, 4] for shard in moved), final
         for shard in moved:
@@ -168,6 +172,8 @@ def main():
                 shard, dict(kind="string_get", key="spare-probe")))
             assert value["value"] == [shard], value
         print(f"Moved shards {moved} in {elapsed:.3f}s after spare launch and verified all eight values.")
+        print(f"Spare ready at {ready - started:.3f}s, voters converged at "
+              f"{membership_committed - started:.3f}s, and lifecycle converged at {elapsed:.3f}s.")
     finally:
         for proc in processes.values():
             if proc.poll() is None:

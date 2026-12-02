@@ -3190,11 +3190,11 @@ fn start_server_raft_from_env(
     let wal_dir = std::env::var("TS_RAFT_WAL_DIR")
         .unwrap_or_else(|_| format!("target/temporalstore-server-raft/node-{local_node_id}"));
     let extra_shards = env_value("TS_RAFT_ADDITIONAL_SHARD_IDS").unwrap_or_default();
-    let mut groups = BTreeMap::new();
     let shard_ids = extra_shards.split(',').map(str::trim).filter(|id| !id.is_empty())
         .map(|id| id.parse::<ShardId>().expect("TS_RAFT_ADDITIONAL_SHARD_IDS requires comma-separated shard IDs"))
-        .chain(std::iter::once(raft_shard_id)).collect::<BTreeSet<_>>();
-    for id in shard_ids {
+        .chain(std::iter::once(raft_shard_id)).collect::<BTreeSet<_>>()
+        .into_iter().collect::<Vec<_>>();
+    let open = |id| {
         let wal_dir = if id == raft_shard_id {
             wal_dir.clone()
         } else {
@@ -3204,7 +3204,23 @@ fn start_server_raft_from_env(
             id, local_node_id, advertised_addr, wal_dir, cache_memory_bytes, disk_cache_tier,
             block_store_options.clone(), block_cache.clone(), id != raft_shard_id,
         );
-        groups.insert(id, group);
+        (id, group)
+    };
+    // Each group restores its own WAL and engine. Bound concurrent restores so a
+    // larger assignment cannot open every database at once during recovery.
+    let concurrency = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+    let mut groups = BTreeMap::new();
+    for batch in shard_ids.chunks(concurrency) {
+        if let [id] = *batch {
+            groups.extend([open(id)]);
+            continue;
+        }
+        std::thread::scope(|scope| {
+            let restores = batch.iter().map(|&id| scope.spawn(move || open(id))).collect::<Vec<_>>();
+            for restore in restores {
+                groups.extend([restore.join().expect("Raft group restore panicked")]);
+            }
+        });
     }
     Some(Arc::new(ServerRaftGroups { primary_shard_id: raft_shard_id, groups }))
 }

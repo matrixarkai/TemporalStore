@@ -998,15 +998,20 @@ fn start_raft_rebalance_membership_loop(
 ) -> std::thread::JoinHandle<()> {
     let planning_interval = std::time::Duration::from_millis(planning_interval_ms.max(1));
     let task_interval = std::time::Duration::from_millis(task_interval_ms.max(1));
+    let tick_interval = task_interval.min(planning_interval);
     let http_options = peer_loop_http_options(1);
     std::thread::spawn(move || {
         let mut last_planned = std::time::Instant::now();
         loop {
-            let plan_due = last_planned.elapsed() >= planning_interval;
+            let tick_started = std::time::Instant::now();
+            let plan_due = tick_started.duration_since(last_planned) >= planning_interval;
             if dispatch_raft_rebalance_task(&runtime, now_epoch_ms(), http_options, plan_due) {
-                last_planned = std::time::Instant::now();
+                last_planned = tick_started;
             }
-            std::thread::sleep(task_interval.min(planning_interval));
+            // Count RPC work toward the tick. After an overrun, leave a full
+            // interval before retrying so a slow peer cannot cause a busy loop.
+            let delay = tick_interval.checked_sub(tick_started.elapsed()).unwrap_or(tick_interval);
+            std::thread::sleep(delay);
         }
     })
 }
