@@ -93,12 +93,13 @@ def main():
         directory = root / f"meta-{node}"
         directory.mkdir(exist_ok=True)
         group = ",".join(f"{member}={addr}" for member, addr in meta_addresses.items())
+        interval = "1500" if stop_meta_during_move or mute_during_move else "250"
         config = dict(os.environ, TS_META_RAFT="true", TS_META_BIND_ADDR=meta_addresses[node],
                       TS_META_RAFT_NODES=group, TS_META_RAFT_NODE_ID=str(node),
                       TS_META_RAFT_PEER_TOKEN="rebalance-process-fixture",
                       TS_META_ADMIN_TOKEN=admin_token,
-                      TS_META_AUTO_REBALANCE_INTERVAL_MS="1500"
-                      if stop_meta_during_move or mute_during_move else "250")
+                      TS_META_AUTO_REBALANCE_INTERVAL_MS=interval,
+                      TS_META_REBALANCE_TASK_INTERVAL_MS=interval)
         config.pop("TS_META_GRPC_BIND_ADDR", None)
         with (directory / "metaserver.log").open("ab") as log:
             processes[node] = subprocess.Popen([metaserver], env=config, cwd=directory,
