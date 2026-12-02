@@ -134,6 +134,15 @@ fn batch_wal_barrier_child() {
     );
     engine.load_shard(1);
     if phase == "write" {
+        // THE FIRST BLOCK OF A SHARD OPENS ITS SLAB WRITER, and opening one persists the slab catalog
+        // through the index log with a barrier of its own: a once-per-slab event, not a cost of a
+        // batch. It is done here, on a key nothing below asserts, so the measured rounds count only
+        // what a batch itself costs and the first of them is not charged the shard's first slab.
+        let primed = engine.batch_execute(BatchExecuteRequest {
+            shard_id: 1,
+            commands: vec![Command::HashSet { key: "prime".into(), field: "0".into(), value: vec![0u8; 8] }],
+        });
+        assert!(primed.status.ok, "{:?}", primed.status);
         for round in 0..ROUNDS {
             let mut commands = vec![
                 Command::HashSet {
