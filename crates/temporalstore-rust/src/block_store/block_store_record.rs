@@ -1092,6 +1092,7 @@ fn record_slab_inspection_error(
 #[cfg(test)]
 mod owned_slab_tests {
     use super::*;
+    use super::super::slab_path;
     use super::super::BlockStore;
 
     fn owned_slab(slab_id: u64, owner: u64) -> Vec<u8> {
