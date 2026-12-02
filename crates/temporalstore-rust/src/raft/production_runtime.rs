@@ -93,15 +93,15 @@ impl ProductionRaftRuntimeOptions {
             .map(|node| node.addr.as_str())
     }
 
-    pub(super) fn voter_ids(&self) -> Vec<RaftNodeId> {
-        self.nodes.iter().map(|node| node.node_id).collect()
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ProductionRaftRuntime {
     options: ProductionRaftRuntimeOptions,
+    scoped_rpc_shard: Option<ShardId>,
     cluster: RaftCluster,
+    peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
+    peer_registration: Arc<Mutex<()>>,
 }
 
 impl ProductionRaftRuntime {
@@ -123,10 +123,36 @@ impl ProductionRaftRuntime {
         factory: Option<ReplicaEngineFactory>,
     ) -> Result<Self, RaftError> {
         options.validate()?;
+        let mut peers = options.peer_map();
+        let peer_file = Path::new(&options.wal_dir).join("rebalance-peers.json");
+        match std::fs::read(&peer_file) {
+            Ok(bytes) => {
+                let registered: BTreeMap<RaftNodeId, String> = serde_json::from_slice(&bytes)
+                    .map_err(|error| RaftError::Wal(error.to_string()))?;
+                if !registered.is_empty()
+                    && LocalRaftWal::new(PathBuf::from(&options.wal_dir))
+                        .load_node(options.shard_id, options.local_node_id)
+                        .map_err(|error| RaftError::Wal(error.to_string()))?
+                        .is_none()
+                {
+                    return Err(RaftError::InvalidConfig(
+                        "registered rebalance peers require durable shard membership".into(),
+                    ));
+                }
+                for (node_id, addr) in registered {
+                    Self::validate_rebalance_peer(&options, &peers, node_id, &addr)?;
+                    peers.insert(node_id, addr);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(RaftError::Wal(error.to_string())),
+        }
         let cluster = RaftCluster::restore_single_shard_with_factory(
             &options.wal_dir,
             options.shard_id,
-            options.voter_ids(),
+            options.nodes.iter().map(|node| node.node_id).chain(
+                peers.keys().copied().filter(|id| options.node_addr(*id).is_none()),
+            ),
             options.config.clone(),
             factory.map(|factory| (options.local_node_id, factory)),
             Some(options.local_node_id),
@@ -134,7 +160,88 @@ impl ProductionRaftRuntime {
         // One node per process here, so the WAL persist and the committed-entry apply can both be
         // scoped to our own node instead of covering every peer's shadow copy.
         cluster.set_local_node_id(options.local_node_id);
-        Ok(Self { options, cluster })
+        Ok(Self {
+            options,
+            cluster,
+            scoped_rpc_shard: None,
+            peers: Arc::new(arc_swap::ArcSwap::from_pointee(peers)),
+            peer_registration: Arc::new(Mutex::new(())),
+        })
+    }
+
+    fn validate_rebalance_peer(
+        options: &ProductionRaftRuntimeOptions,
+        peers: &BTreeMap<RaftNodeId, String>,
+        node_id: RaftNodeId,
+        addr: &str,
+    ) -> Result<(), RaftError> {
+        if node_id == 0 || node_id == options.local_node_id
+            || !addr.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
+            })
+            || addr.trim() != addr || options.node_addr(options.local_node_id) == Some(addr)
+            || peers.get(&node_id).is_some_and(|known| known != addr)
+            || peers.iter().any(|(other, known)| *other != node_id && known == addr)
+        {
+            return Err(RaftError::InvalidConfig("conflicting rebalance peer identity".into()));
+        }
+        Ok(())
+    }
+
+    /// Register the endpoint and an inactive learner shadow before membership changes.
+    /// Persist the old voting set first so a restart never treats the learner as an initial voter.
+    pub fn register_rebalance_peer(&self, request: RegisterRebalancePeerRequest) -> Result<(), RaftError> {
+        use std::io::Write;
+
+        let RegisterRebalancePeerRequest { shard_id, peer: ProductionRaftNode { node_id, addr }, expected_voters } = request;
+        if shard_id != self.options.shard_id {
+            return Err(RaftError::InvalidConfig("rebalance peer targets a different shard".into()));
+        }
+        let _registration = self.peer_registration.lock().expect("Raft peer registration lock poisoned");
+        let peers = self.peers.load_full();
+        Self::validate_rebalance_peer(&self.options, &peers, node_id, &addr)?;
+        let mut inner = self.cluster.inner.write().expect("raft cluster lock poisoned");
+        if inner.joint_membership.is_some() || inner.voting_node_ids() != expected_voters {
+            return Err(RaftError::InvalidConfig("rebalance peer registration has stale voters".into()));
+        }
+        if peers.contains_key(&node_id) {
+            return Ok(());
+        }
+        inner.persist_configured_wal()?;
+
+        let mut next = (*peers).clone();
+        next.insert(node_id, addr);
+        let registered = next.iter()
+            .filter(|(id, _)| self.options.node_addr(**id).is_none())
+            .collect::<BTreeMap<_, _>>();
+        let directory = Path::new(&self.options.wal_dir);
+        (|| -> std::io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(&mut file, &registered).map_err(std::io::Error::other)?;
+            file.flush()?;
+            file.as_file().sync_all()?;
+            file.persist(directory.join("rebalance-peers.json")).map_err(|error| error.error)?;
+            #[cfg(unix)]
+            std::fs::File::open(directory)?.sync_all()?;
+            Ok(())
+        })()
+        .map_err(|error| RaftError::Wal(error.to_string()))?;
+
+        let shard_id = inner.shard_id;
+        inner.nodes.entry(node_id).or_insert_with(|| {
+            let mut node = new_node(node_id, RaftRole::Follower, shard_id);
+            node.replica_role = RaftReplicaRole::Learner;
+            node.alive = false;
+            node
+        });
+        drop(inner);
+        self.peers.store(Arc::new(next));
+        Ok(())
+    }
+
+    pub fn with_shard_scoped_rpc(mut self) -> Self {
+        self.scoped_rpc_shard = Some(self.options.shard_id);
+        self
     }
 
     pub fn cluster(&self) -> RaftCluster {
@@ -179,7 +286,7 @@ impl ProductionRaftRuntime {
     /// advertised server addr), so they double as the cross-peer blob-fetch target
     /// list. Empty for a single-node cluster.
     pub fn peer_addrs(&self) -> Vec<String> {
-        self.options.peer_map().into_values().collect()
+        self.peers.load().values().cloned().collect()
     }
 
     pub fn local_node_id(&self) -> RaftNodeId {
@@ -273,7 +380,8 @@ impl ProductionRaftRuntime {
             io_timeout_ms: self.options.rpc.deadline_ms,
             max_retries: self.options.rpc.max_retries,
         };
-        let http = HttpRaftTransport::with_options(self.options.peer_map(), http_options);
+        let http = HttpRaftTransport::with_shared_peers(self.peers.clone(), http_options)
+            .scoped_to_shard(self.scoped_rpc_shard);
         let auth = AuthenticatedRaftTransport::new(
             http,
             self.options
@@ -428,13 +536,16 @@ impl ProductionRaftRuntime {
     }
 
     pub fn transfer_leader(&self, target_id: RaftNodeId) -> Result<(), RaftError> {
-        if self.cluster.leader_id() == target_id {
+        let (membership, term, _) = self.cluster
+            .rebalance_membership_observation(self.options.shard_id)
+            .ok_or(RaftError::LeaderUnavailable)?;
+        if membership.leader_id == target_id {
             return Ok(());
         }
-        if self.cluster.leader_id() != self.options.local_node_id {
-            return Err(RaftError::NotLeader {
-                node_id: self.options.local_node_id,
-            });
+        if membership.leader_id != self.options.local_node_id
+            || !self.cluster.is_local_leader(self.options.local_node_id)
+        {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
         }
         let transport = self.transport();
         let append = self.cluster.build_append_entries_request(target_id)?;
@@ -473,29 +584,84 @@ impl ProductionRaftRuntime {
                 }
             }
         }
+        let addr = self.peers.load()
+            .get(&target_id).cloned().ok_or(RaftError::NodeNotFound(target_id))?;
+        let options = HttpRequestOptions {
+            connect_timeout_ms: self.options.rpc.deadline_ms,
+            io_timeout_ms: self.options.rpc.deadline_ms,
+            max_retries: self.options.rpc.max_retries,
+        };
+        let request = RaftControlLeadershipRequest { node_id: target_id };
+        let legacy = "/raft/control/accept_leadership";
+        if let Some(token) = self.peer_auth_token() {
+            let headers = format!("Authorization: Bearer {token}\r\n");
+            let path = super::scoped_raft_rpc_path(Some(self.options.shard_id), legacy);
+            let handoff = ShardLeadershipHandoffRequest {
+                node_id: target_id,
+                leader_id: membership.leader_id,
+                term,
+            };
+            match crate::http::post_json_with_options_and_headers::<_, Status>(
+                &addr, &path, &handoff, &headers, options,
+            ) {
+                Ok(status) if status.ok => return Ok(()),
+                Ok(status) => return Err(RaftError::Transport(status.message)),
+                Err(crate::http::HttpError::BadResponse(status))
+                    if self.scoped_rpc_shard.is_none()
+                        && (status.starts_with("HTTP/1.1 404 ") || status.starts_with("HTTP/1.0 404 ")) =>
+                {
+                    // A single-group deployment can still hand off to an older peer.
+                }
+                Err(err) => return Err(RaftError::Transport(err.to_string())),
+            }
+        } else if self.scoped_rpc_shard.is_some() {
+            return Err(RaftError::Transport("scoped leadership handoff requires peer authentication".to_owned()));
+        }
         self.cluster.catch_up(target_id)?;
         self.cluster.transfer_leader(target_id)?;
-        if target_id != self.options.local_node_id {
-            let addr = self
-                .options
-                .node_addr(target_id)
-                .ok_or(RaftError::NodeNotFound(target_id))?;
-            let status: Status = post_json_with_options(
-                addr,
-                "/raft/control/accept_leadership",
-                &RaftControlLeadershipRequest { node_id: target_id },
-                HttpRequestOptions {
-                    connect_timeout_ms: self.options.rpc.deadline_ms,
-                    io_timeout_ms: self.options.rpc.deadline_ms,
-                    max_retries: self.options.rpc.max_retries,
-                },
-            )
+        let status: Status = post_json_with_options(&addr, legacy, &request, options)
             .map_err(|err| RaftError::Transport(err.to_string()))?;
-            if !status.ok {
-                return Err(RaftError::Transport(status.message));
-            }
+        if status.ok { Ok(()) } else { Err(RaftError::Transport(status.message)) }
+    }
+
+    pub fn campaign_for_leadership_handoff(
+        &self, request: ShardLeadershipHandoffRequest,
+    ) -> Result<(), RaftError> {
+        let local = self.options.local_node_id;
+        if request.node_id != local {
+            return Err(RaftError::InvalidConfig("leadership handoff targets a different node".to_owned()));
         }
-        Ok(())
+        let peers = self.peers.load();
+        let transport = self.transport();
+        let collect_votes = |template: VoteRequest| {
+            let mut grants = BTreeSet::from([local]);
+            let mut term = template.term;
+            for target_id in peers.keys() {
+                let request = VoteRequest { target_id: *target_id, ..template.clone() };
+                if let Ok(response) = transport.request_vote(request) {
+                    term = term.max(response.term);
+                    if response.vote_granted {
+                        grants.insert(*target_id);
+                    }
+                }
+            }
+            (grants, term)
+        };
+        let (pre_votes, _) = collect_votes(self.cluster.prepare_pre_vote(local)?);
+        if !self.cluster.voter_quorum_reached(&pre_votes) {
+            return Err(RaftError::LeaderUnavailable);
+        }
+        let campaign = self.cluster.prepare_campaign_at_term(local, Some((request.leader_id, request.term)))?;
+        let term = campaign.term;
+        let (grants, highest_term) = collect_votes(campaign);
+        if highest_term > term {
+            self.cluster.observe_higher_term(local, highest_term)?;
+        } else if self.cluster.voter_quorum_reached(&grants)
+            && self.cluster.conclude_campaign(local, term, grants.len())?
+        {
+            return Ok(());
+        }
+        Err(RaftError::LeaderUnavailable)
     }
 
     pub fn read_local(
@@ -533,12 +699,8 @@ impl ProductionRaftRuntime {
         let heartbeat_interval = Duration::from_millis(self.options.heartbeat_interval_ms);
         let election_tick = Duration::from_millis(self.options.election_tick_ms);
         let max_catchup_entries_per_heartbeat = self.options.max_catchup_entries_per_heartbeat;
-        let peer_map = self.options.peer_map();
-        let peer_ids = peer_map
-            .keys()
-            .copied()
-            .filter(|peer_id| *peer_id != self.options.local_node_id)
-            .collect::<Vec<_>>();
+        let peers = self.peers.clone();
+        let scoped_rpc_shard = self.scoped_rpc_shard;
         let http_options = HttpRequestOptions {
             connect_timeout_ms: self.options.rpc.deadline_ms,
             io_timeout_ms: self.options.rpc.deadline_ms,
@@ -582,7 +744,17 @@ impl ProductionRaftRuntime {
             let mut election_timeout_ticks = randomized_election_timeout_ticks(local_node_id);
             let mut last_snapshot_check = InstantCompat::now();
             let mut last_stall_report = InstantCompat::now();
+            let mut last_peers = Arc::new(BTreeMap::new());
+            let mut peer_ids = Vec::new();
             while !stop_thread.load(Ordering::SeqCst) {
+                {
+                    let current_peers = peers.load();
+                    if !Arc::ptr_eq(&current_peers, &last_peers) {
+                        peer_ids = current_peers.keys().copied().collect();
+                        first_heartbeat_peer %= peer_ids.len().max(1);
+                        last_peers = arc_swap::Guard::into_inner(current_peers);
+                    }
+                }
                 if snapshot_check_interval > 0
                     && last_snapshot_check.elapsed()
                         >= Duration::from_millis(snapshot_check_interval)
@@ -638,10 +810,10 @@ impl ProductionRaftRuntime {
                             // pipeline exists to end. Check-quorum reads what the senders saw.
                             let transport = RaftRpcRuntime::with_auth_token(
                                 AuthenticatedRaftTransport::new(
-                                    HttpRaftTransport::with_options(
-                                        peer_map.clone(),
+                                    HttpRaftTransport::with_shared_peers(
+                                        peers.clone(),
                                         http_options,
-                                    ),
+                                    ).scoped_to_shard(scoped_rpc_shard),
                                     auth_token.clone(),
                                 ),
                                 rpc_options,
@@ -674,7 +846,8 @@ impl ProductionRaftRuntime {
                         }
                         let transport = RaftRpcRuntime::with_auth_token(
                             AuthenticatedRaftTransport::new(
-                                HttpRaftTransport::with_options(peer_map.clone(), http_options),
+                                HttpRaftTransport::with_shared_peers(peers.clone(), http_options)
+                                    .scoped_to_shard(scoped_rpc_shard),
                                 auth_token.clone(),
                             ),
                             rpc_options,
@@ -772,7 +945,8 @@ impl ProductionRaftRuntime {
                         }
                         let transport = RaftRpcRuntime::with_auth_token(
                             AuthenticatedRaftTransport::new(
-                                HttpRaftTransport::with_options(peer_map.clone(), http_options),
+                                HttpRaftTransport::with_shared_peers(peers.clone(), http_options)
+                                    .scoped_to_shard(scoped_rpc_shard),
                                 auth_token.clone(),
                             ),
                             rpc_options,
@@ -1086,6 +1260,75 @@ impl ProductionMetaRaftRuntime {
     }
 
     /// Return the state-machine result so a scheduler can distinguish stale progress from success.
+    pub fn persist_shard_rebalance_scheduler_state(
+        &self,
+        expected_generation: Option<u64>,
+        state: RaftPersistedSchedulerState,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::PersistShardSchedulerState {
+            expected_generation,
+            state,
+        })?.ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn reserve_initial_shard_assignment(
+        &self,
+        assignment: InitialShardAssignment,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::ReserveInitialShardAssignment(assignment))?
+            .ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn publish_initial_shard_assignment(
+        &self,
+        assignment: InitialShardAssignment,
+        leader_id: RaftNodeId,
+    ) -> Result<Status, RaftError> {
+        if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        self.cluster.propose_inner(MetaCommand::PublishInitialShardAssignment {
+            assignment,
+            leader_id,
+        })?.ok_or(RaftError::LeaderUnavailable)
+    }
+
+    pub fn initial_shard_assignments(&self) -> Result<BTreeMap<ShardId, InitialShardAssignment>, RaftError> {
+        self.validate_ready()?;
+        if let Some(network) = &self.cluster.network {
+            return Ok(network.run(network.state.initial_shard_assignments()));
+        }
+        let inner = self.cluster.inner.read().expect("meta raft lock poisoned");
+        if inner.leader_id != self.options.local_node_id {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        Ok(leader.state.initial_shard_assignments.clone())
+    }
+
+    pub fn shard_rebalance_scheduler_states(
+        &self,
+        candidates: &BTreeSet<ShardId>,
+    ) -> Result<BTreeMap<ShardId, RaftPersistedSchedulerState>, RaftError> {
+        self.validate_ready()?;
+        if let Some(network) = &self.cluster.network {
+            return Ok(network.run(network.state.shard_rebalance_scheduler_states(candidates)));
+        }
+        let inner = self.cluster.inner.read().expect("meta raft lock poisoned");
+        if inner.leader_id != self.options.local_node_id {
+            return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
+        }
+        let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        Ok(leader.state.selected_shard_scheduler_states(candidates))
+    }
+
+    /// Return the state-machine result so a scheduler can distinguish stale progress from success.
     pub fn persist_rebalance_scheduler_state(
         &self,
         state: RaftPersistedSchedulerState,
@@ -1162,10 +1405,25 @@ impl ProductionMetaRaftRuntime {
         data_leader_id: RaftNodeId,
         now_ms: u64,
     ) -> Result<Status, RaftError> {
+        self.commit_rebalance_replacement(
+            None, expected_generation, task_id, committed_voters, data_leader_id, now_ms,
+        )
+    }
+
+    pub fn commit_rebalance_replacement(
+        &self,
+        shard_id: Option<ShardId>,
+        expected_generation: u64,
+        task_id: u64,
+        committed_voters: &[RaftNodeId],
+        data_leader_id: RaftNodeId,
+        now_ms: u64,
+    ) -> Result<Status, RaftError> {
         if self.leader_endpoint().map(|(leader, _)| leader) != Some(self.options.local_node_id) {
             return Err(RaftError::NotLeader { node_id: self.options.local_node_id });
         }
         self.cluster.propose_inner(MetaCommand::CommitRebalanceReplacement {
+            shard_id,
             generation: expected_generation,
             task_id,
             voters: committed_voters.to_vec(),

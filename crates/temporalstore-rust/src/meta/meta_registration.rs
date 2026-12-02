@@ -28,7 +28,19 @@ pub(super) fn update_data_raft_reporters(
             }
         }
     }
+    let reported_tables = state.servers.get(addr).into_iter()
+        .flat_map(|server| raft_reports(&server.shard_states))
+        .map(|(shard_id, _, table_name, _, _, _)| (shard_id, table_name))
+        .collect::<BTreeMap<_, _>>();
     for &shard_id in current {
+        let table_id = table_for_shard(state, shard_id).filter(|table| {
+            reported_tables.get(&shard_id).is_some_and(|name| {
+                name.is_empty() || *name == table.info.table_name
+            })
+        }).map(|table| table.info.table_id);
+        if let Some(table_id) = table_id {
+            state.data_raft_shards.insert(shard_id, table_id);
+        }
         state.data_raft_reporters.entry(shard_id).or_default().insert(addr.to_string());
     }
     let version = record_topology_event(state, "data_raft_role", format!("server:{addr}"), "");
@@ -94,6 +106,7 @@ impl SingleNodeMeta {
         let placement_changed = state.servers.get(&request.server_addr).is_none_or(|server| {
             server.state != MetaEntityState::Normal
                 || server.reboot_detected
+                || server.node_id != request.node_id
                 || server.grpc_addr != request.grpc_addr
                 || server.location != request.location
         });
@@ -160,6 +173,7 @@ impl SingleNodeMeta {
         }
         if placement_changed {
             let topology_version = state.topology_version;
+            state.last_server_placement_change = topology_version;
             for table in state.tables.values_mut() {
                 table.info.topology_version = topology_version;
             }

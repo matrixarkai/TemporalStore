@@ -388,6 +388,8 @@ pub struct ServerRuntimeLoad {
 pub struct DataRaftShardRole {
     pub term: u64,
     pub is_leader: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_learner: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1902,6 +1904,10 @@ pub(crate) struct MetaState {
     servers: BTreeMap<String, ServerMetaInfo>,
     #[serde(default)]
     data_raft_reporters: BTreeMap<ShardId, BTreeSet<String>>,
+    #[serde(default)]
+    data_raft_shards: BTreeMap<ShardId, u64>,
+    #[serde(default)]
+    last_server_placement_change: u64,
     proxies: BTreeMap<String, ProxyMetaInfo>,
     proxy_groups: BTreeMap<String, ProxyGroupInfo>,
     namespaces: BTreeMap<String, MetaEntityState>,
@@ -1999,6 +2005,9 @@ pub struct MetaSnapshot {
     /// operator reserved.
     #[serde(default)]
     pub reserved_names: ReservedNames,
+    /// The table identity for each shard known to use data Raft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_raft_shards: BTreeMap<ShardId, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2050,7 +2059,7 @@ struct CachedTableTopology {
     under_replicated: usize,
 }
 
-type TableTopologyCache = HashMap<(u64, String), Arc<OnceLock<CachedTableTopology>>>;
+type TableTopologyCache = HashMap<(u64, String, bool), Arc<OnceLock<CachedTableTopology>>>;
 
 impl Default for SingleNodeMeta {
     fn default() -> Self {
@@ -2071,6 +2080,11 @@ impl Default for SingleNodeMeta {
 }
 
 impl SingleNodeMeta {
+    pub(crate) fn rebalance_placement_revision(&self) -> Option<u64> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        (!state.meta_change_muted).then_some(state.last_server_placement_change)
+    }
+
     fn write_topology_state(&self) -> std::sync::RwLockWriteGuard<'_, MetaState> {
         let state = self.inner.write().expect("meta lock poisoned");
         // Placement also reads live load, which can change without advancing
@@ -3816,6 +3830,36 @@ mod tests {
             2,
             "spreading turned a fill into a shortfall: {replicas:?}"
         );
+    }
+
+    #[test]
+    fn rebalance_placement_revision_advances_only_for_changed_registration() {
+        let meta = SingleNodeMeta::default();
+        let register = |location: &str| meta.register_server(RegisterServerRequest {
+            server_addr: "node-a:1000".into(),
+            grpc_addr: None,
+            node_id: 1,
+            location: location.into(),
+            binary_version: "v1".into(),
+            numa_nodes: Vec::new(),
+            registered_at_ms: 0,
+        });
+
+        assert_eq!(meta.rebalance_placement_revision(), Some(0));
+        assert!(register("zone1").status.ok);
+        let first = meta.rebalance_placement_revision().unwrap();
+        assert!(first > 0);
+        assert!(register("zone1").status.ok);
+        assert_eq!(meta.rebalance_placement_revision(), Some(first));
+        assert!(register("zone2").status.ok);
+        let moved = meta.rebalance_placement_revision().unwrap();
+        assert!(moved > first);
+
+        let restored = SingleNodeMeta::default();
+        assert!(restored.install_snapshot(meta.export_snapshot()).status.ok);
+        assert_eq!(restored.rebalance_placement_revision(), Some(moved));
+        assert!(meta.set_meta_change_muted(true).status.ok);
+        assert_eq!(meta.rebalance_placement_revision(), None);
     }
 
     #[test]
@@ -5713,7 +5757,7 @@ mod tests {
     fn topology_reuses_placement_until_metadata_changes() {
         let meta = counted_meta();
         let first = meta.get_table_topology(topology_request());
-        let key = (first.table.as_ref().unwrap().table_id, String::new());
+        let key = (first.table.as_ref().unwrap().table_id, String::new(), false);
         let cached = meta.topology_cache.lock().unwrap()[&key].clone();
 
         let repeated = meta.get_table_topology(topology_request());

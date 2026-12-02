@@ -31,7 +31,7 @@ def request(addr, path, payload=None, authenticate=True):
         return json.load(response)
 
 
-def wait_for(description, poll):
+def wait_for(description, poll, poll_interval=0.2):
     deadline = time.monotonic() + 50
     last = None
     while time.monotonic() < deadline:
@@ -40,7 +40,7 @@ def wait_for(description, poll):
                 return result
         except (OSError, urllib.error.URLError, ValueError) as error:
             last = error
-        time.sleep(0.2)
+        time.sleep(poll_interval)
     raise RuntimeError(f"{description}: {last}")
 
 
@@ -50,14 +50,26 @@ def main():
     parser.add_argument("--metaserver", type=Path, help="exercise automatic rebalance through this binary")
     parser.add_argument("--fail-meta", action="store_true", help="stop the metaserver leader during joint consensus")
     parser.add_argument("--mute-meta", action="store_true", help="pause metadata changes during joint consensus")
+    parser.add_argument("--scoped-raft-rpc", action="store_true", help="use shard-scoped datanode peer RPCs")
+    parser.add_argument("--extra-raft-shard", action="store_true", help="exercise a second data Raft group on the same endpoints")
+    parser.add_argument("--secondary-move-only", action="store_true", help="replace a voter in the second group before starting metadata")
+    parser.add_argument("--retire-secondary-leader", action="store_true", help="replace the leader of the second group")
+    parser.add_argument("--mixed-secondary-handoff", action="store_true",
+                        help="hand off from a single-group peer to a multi-group peer")
     args = parser.parse_args()
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
+    if args.secondary_move_only and not args.extra_raft_shard:
+        parser.error("--secondary-move-only requires --extra-raft-shard")
+    if args.mixed_secondary_handoff and not (
+            args.secondary_move_only and args.retire_secondary_leader and not args.scoped_raft_rpc):
+        parser.error("--mixed-secondary-handoff requires a secondary-only leader move with default peer routing")
     binary = args.datanode.resolve()
     metaserver = args.metaserver.resolve() if args.metaserver else None
     stop_meta_during_move = args.fail_meta
     mute_during_move = args.mute_meta
     shard_id = 14 if metaserver else 1
+    extra_shard = shard_id + 1
     root = Path(tempfile.mkdtemp(prefix="rebalance-voter-processes-"))
     print(f"Logs at {root}", flush=True)
     sockets = [socket.socket() for _ in range(7 if metaserver else 4)]
@@ -71,18 +83,29 @@ def main():
         reserved.close()
     peers = ",".join(f"{node}={addr}" for node, addr in addresses.items())
     old_voters, new_voters = [1, 2, 3], [1, 2, 4]
+    extra_old_voters, extra_learner = [1, 2, 4], 3
     processes = {}
 
     def start(node):
         data = root / str(node)
         data.mkdir(exist_ok=True)
         config = dict(os.environ, TS_SERVER_RAFT="true", TS_RAFT_NODE_ID=str(node),
+                      TS_RAFT_SHARD_SCOPED_RPC="true" if args.scoped_raft_rpc else "false",
                       TS_RAFT_SHARD_ID=str(shard_id), TS_SHARD_ID=str(shard_id),
                       TS_RAFT_NODES=peers, TS_SERVER_NODE_ID=str(node),
                       TS_RAFT_INITIAL_LEARNERS="4", TS_RAFT_WAL_DIR=str(data / "raft"),
                       TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
-                      TS_META_ADMIN_TOKEN=admin_token)
+                      TS_META_ADMIN_TOKEN=admin_token, TS_RAFT_AUTH_TOKEN=admin_token)
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
+        config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
+        if args.extra_raft_shard:
+            config[f"TS_RAFT_NODES_{extra_shard}"] = peers
+            config[f"TS_RAFT_INITIAL_LEARNERS_{extra_shard}"] = str(extra_learner)
+        if args.mixed_secondary_handoff and node == 1:
+            config.update(TS_RAFT_SHARD_ID=str(extra_shard), TS_SHARD_ID=str(extra_shard),
+                          TS_RAFT_ADDITIONAL_SHARD_IDS="")
+        if args.mixed_secondary_handoff:
+            config["RUST_LOG"] = "warn,matrixark_rust_datanode=debug"
         if metaserver and node == 4:
             config["TS_SERVER_JOIN_EMPTY"] = "true"
         with (data / "datanode.log").open("ab") as log:
@@ -93,12 +116,13 @@ def main():
         directory = root / f"meta-{node}"
         directory.mkdir(exist_ok=True)
         group = ",".join(f"{member}={addr}" for member, addr in meta_addresses.items())
+        interval = "1500" if stop_meta_during_move or mute_during_move else "250"
         config = dict(os.environ, TS_META_RAFT="true", TS_META_BIND_ADDR=meta_addresses[node],
                       TS_META_RAFT_NODES=group, TS_META_RAFT_NODE_ID=str(node),
                       TS_META_RAFT_PEER_TOKEN="rebalance-process-fixture",
                       TS_META_ADMIN_TOKEN=admin_token,
-                      TS_META_AUTO_REBALANCE_INTERVAL_MS="1500"
-                      if stop_meta_during_move or mute_during_move else "250")
+                      TS_META_AUTO_REBALANCE_INTERVAL_MS=interval,
+                      TS_META_REBALANCE_TASK_INTERVAL_MS=interval)
         config.pop("TS_META_GRPC_BIND_ADDR", None)
         with (directory / "metaserver.log").open("ab") as log:
             processes[node] = subprocess.Popen([metaserver], env=config, cwd=directory,
@@ -157,10 +181,169 @@ def main():
                          dict(node_id=node, command=dict(kind="string_get", key=key)))
         return result["status"]["ok"] and result["response"].get("value") == value
 
+    def observe_extra(voters, joint=None):
+        observations = [request(addresses[node], f"/raft/shards/{extra_shard}/rebalance/membership")
+                        for node in voters]
+        if any(item["shard_id"] != extra_shard or item["voters"] != voters or item["joint"] != joint
+               for item in observations):
+            return None
+        leaders = {(item["leader_id"], item["term"]) for item in observations}
+        if len(leaders) == 1:
+            return leaders.pop()
+
+    def extra_execute(command, voters=extra_old_voters):
+        observed = observe_extra(voters)
+        if observed is not None:
+            leader, _ = observed
+            result = request(addresses[leader], "/execute", dict(shard_id=extra_shard, command=command))
+            if result["status"]["ok"]:
+                return result
+
+    def verify_legacy_vote_route(leader, term):
+        target = next(node for node in extra_old_voters if node != leader)
+        status = request(addresses[leader], f"/raft/shards/{extra_shard}/status")
+        local = next(node for node in status["nodes"] if node["node_id"] == leader)
+        vote = dict(
+            shard_id=extra_shard, candidate_id=leader, target_id=target, term=term + 1,
+            last_log_index=local["last_log_index"], last_log_term=term, pre_vote=True,
+            rpc=dict(auth_token=admin_token, deadline_ms=1000, request_id="legacy-shard-vote"))
+        if not request(addresses[target], "/raft/request_vote", vote)["vote_granted"]:
+            return False
+        vote["rpc"]["auth_token"] = "invalid-test-token"
+        try:
+            request(addresses[target], "/raft/request_vote", vote)
+        except urllib.error.HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("unscoped peer vote accepted with invalid authentication")
+        return True
+
+    def replace_extra_voter():
+        leader, _ = wait_for("second group leader", lambda: observe_extra(extra_old_voters))
+        try:
+            request(addresses[leader], f"/raft/shards/{extra_shard}/control/accept_leadership",
+                    dict(node_id=leader), authenticate=False)
+        except urllib.error.HTTPError as error:
+            assert error.code == 401
+        else:
+            raise AssertionError("leadership handoff accepted without peer authentication")
+        retired = leader if args.retire_secondary_leader else next(
+            node for node in reversed(extra_old_voters) if node != leader)
+        extra_voters = sorted((set(extra_old_voters) - {retired}) | {extra_learner})
+        extra_joint = dict(old_voters=extra_old_voters, new_voters=extra_voters)
+
+        def submit(finalize):
+            if observe_extra(extra_voters):
+                return finalize
+            observed = observe_extra(extra_old_voters, extra_joint if finalize else None)
+            if observed is not None:
+                leader, term = observed
+                result = request(addresses[leader], "/raft/rebalance/change_voters",
+                                 dict(shard_id=extra_shard, leader_id=leader, term=term,
+                                      finalize=finalize, **extra_joint))
+                if not result["ok"]:
+                    raise ValueError(result)
+                return not finalize
+
+        wait_for("enter joint consensus in the second group", lambda: submit(False))
+        wait_for("finalize the second group's voter replacement", lambda: submit(True))
+        moved = wait_for("second group still serves its value", lambda: extra_execute(
+            dict(kind="string_get", key=key), extra_voters))
+        assert moved["response"]["value"] == [123]
+        print(f"Shard {extra_shard} independently replaced peer {retired} with peer {extra_learner}.")
+        return extra_voters
+
     try:
         for node in addresses:
             start(node)
+        if args.extra_raft_shard:
+            wait_for("second group writes an independent value", lambda: extra_execute(
+                dict(kind="string_set", key=key, value=[123])))
+            assert wait_for("second group reads its value", lambda: extra_execute(
+                dict(kind="string_get", key=key)))["response"]["value"] == [123]
+            def legacy_vote():
+                observed = observe_extra(extra_old_voters)
+                return observed is not None and verify_legacy_vote_route(*observed)
+
+            wait_for("unscoped peer vote reaches the secondary group", legacy_vote)
+            leader, term = wait_for("secondary leader before stale handoff",
+                                    lambda: observe_extra(extra_old_voters))
+            follower = next(node for node in extra_old_voters if node != leader)
+            def follower_term():
+                status = request(addresses[follower], f"/raft/shards/{extra_shard}/status")
+                return next(node["current_term"] for node in status["nodes"] if node["node_id"] == follower)
+
+            before = follower_term()
+            stale = request(addresses[follower], f"/raft/shards/{extra_shard}/control/accept_leadership",
+                            dict(node_id=follower, leader_id=leader, term=term - 1))
+            assert not stale["ok"], f"stale handoff was accepted: {stale}"
+            assert follower_term() == before, "stale handoff raised the follower term"
+            assert observe_extra(extra_old_voters) == (leader, term), "stale handoff changed leadership"
+        if args.mixed_secondary_handoff:
+            def primary_signature():
+                peers = [request(addresses[node], f"/raft/shards/{shard_id}/rebalance/membership")
+                         for node in (2, 3, 4)]
+                if any(peer["voters"] != old_voters or peer["joint"] is not None for peer in peers):
+                    return None
+                leaders = {(peer["leader_id"], peer["term"]) for peer in peers}
+                if len(leaders) == 1:
+                    leader, term = leaders.pop()
+                    if leader in (2, 3):
+                        status = request(addresses[leader], f"/raft/shards/{shard_id}/status")
+                        local = next(peer for peer in status["nodes"] if peer["node_id"] == leader)
+                        if local["role"] == "Leader" and local["current_term"] == term:
+                            return leader, term
+
+            def lead_from_single_group():
+                observed = observe_extra(extra_old_voters)
+                if observed is None:
+                    return
+                if observed[0] == 1:
+                    return True
+                request(addresses[1], f"/raft/shards/{extra_shard}/control/accept_leadership",
+                        dict(node_id=1, leader_id=observed[0], term=observed[1]))
+
+            wait_for("single-group datanode leads the secondary shard", lead_from_single_group)
+            primary_before = wait_for("stable primary group before handoff", primary_signature)
+            extra_voters = replace_extra_voter()
+            assert extra_voters == [2, 3, 4], extra_voters
+            assert primary_signature() == primary_before, "secondary handoff changed the primary term"
+            scoped_path = f"/raft/shards/{extra_shard}/control/accept_leadership"
+            assert any(scoped_path in (root / str(node) / "datanode.log").read_text()
+                       for node in (2, 3, 4)), "single-group sender did not use a scoped handoff"
+            return
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
+        if args.secondary_move_only:
+            extra_voters = replace_extra_voter()
+            processes[extra_learner].terminate()
+            processes[extra_learner].wait(timeout=10)
+            start(extra_learner)
+            wait_for("promoted voter keeps the secondary membership after restart",
+                     lambda: observe_extra(extra_voters))
+            assert observe(old_voters), "second group replacement affected the first group"
+            return
+        leader_address = addresses[original_leader]
+        scoped = request(leader_address, f"/raft/shards/{shard_id}/rebalance/membership")
+        assert scoped["shard_id"] == shard_id
+        assert scoped["leader_id"] == original_leader
+        status = request(leader_address, f"/raft/shards/{shard_id}/status")
+        assert status["leader_id"] == original_leader
+        for endpoint in ("status", "rebalance/membership"):
+            try:
+                request(leader_address, f"/raft/shards/{shard_id + 999}/{endpoint}")
+            except urllib.error.HTTPError as error:
+                assert error.code == 409
+            else:
+                raise AssertionError(f"wrong shard accepted for {endpoint}")
+        for endpoint in ("append_entries", "request_vote", "install_snapshot", "install_snapshot_chunk"):
+            for requested_shard, expected_status in ((shard_id, 403), (shard_id + 999, 409)):
+                try:
+                    request(leader_address, f"/raft/shards/{requested_shard}/{endpoint}", {},
+                            authenticate=False)
+                except urllib.error.HTTPError as error:
+                    assert error.code == expected_status
+                else:
+                    raise AssertionError(f"invalid request accepted for {endpoint}")
         try:
             request(addresses[original_leader], "/raft/rebalance/change_voters", {}, authenticate=False)
         except urllib.error.HTTPError as error:
@@ -170,7 +353,11 @@ def main():
         assert not change(original_leader, original_term + 1, False), (
             "voter change endpoint accepted a request for the wrong election term"
         )
-        wait_for("write before rebalance", lambda: write_to(original_leader, initial_value))
+        def write_initial_value():
+            observed = observe(old_voters)
+            return observed is not None and write_to(observed[0], initial_value)
+
+        wait_for("write before rebalance", write_initial_value)
         if metaserver:
             for node in meta_addresses:
                 start_meta(node)
@@ -225,6 +412,13 @@ def main():
                 wait_for("restarted metaserver sees the replacement route",
                          lambda: request(meta_addresses[stopped_meta], f"/shards/{shard_id}")
                          .get("location", {}).get("server_addr") == route)
+            if args.extra_raft_shard:
+                retained = wait_for("second Raft group retained its voters and its value",
+                                    lambda: extra_execute(dict(kind="string_get", key=key)))
+                assert retained["response"]["value"] == [123]
+                print(f"Shard {extra_shard} kept voters {extra_old_voters} and its independent value.")
+                replace_extra_voter()
+                assert observe(new_voters), "second group replacement affected the first group"
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
             return
         wait_for("commit joint configuration", lambda: attempt(old_voters, None, False))
@@ -259,6 +453,9 @@ def main():
             if node in addresses and process.poll() is None:
                 try:
                     print(node, request(addresses[node], "/raft/status"), flush=True)
+                    if args.extra_raft_shard:
+                        print(node, request(addresses[node],
+                                           f"/raft/shards/{extra_shard}/rebalance/membership"), flush=True)
                 except (OSError, ValueError):
                     pass
         raise

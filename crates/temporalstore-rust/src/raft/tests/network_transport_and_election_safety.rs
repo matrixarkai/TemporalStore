@@ -1541,10 +1541,22 @@ fn deployed_quorum_recovery_retries_a_retained_prefix_without_installing_a_snaps
     leader.set_local_node_id(1);
     let follower = RaftCluster::new_single_shard(7, [1, 2]);
     follower.set_local_node_id(2);
-    let transport = FlakyTransport {
-        cluster: follower,
-        failures_left: Arc::new(Mutex::new(0)),
-    };
+    let active_follower = Arc::new(Mutex::new(follower));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = HttpRaftTransport::new(BTreeMap::from([
+        (2, listener.local_addr().unwrap().to_string()),
+    ]));
+    let received_by = active_follower.clone();
+    let snapshots = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let observed_snapshots = snapshots.clone();
+    std::thread::spawn(move || {
+        crate::http::serve_listener(listener, move |request| {
+            if matches!(request.path.as_str(), "/raft/install_snapshot" | "/raft/install_snapshot_chunk") {
+                observed_snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            handle_raft_http(&received_by.lock().unwrap(), request)
+        }).unwrap();
+    });
     let write = |key: &str| Command::StringSet {
         key: key.to_string(),
         value: vec![0, 255],
@@ -1555,15 +1567,13 @@ fn deployed_quorum_recovery_retries_a_retained_prefix_without_installing_a_snaps
     // will be rejected at its missing predecessor and drive next_index back.
     let restored = RaftCluster::new_single_shard(7, [1, 2]);
     restored.set_local_node_id(2);
-    let transport = FlakyTransport {
-        cluster: restored.clone(),
-        failures_left: Arc::new(Mutex::new(0)),
-    };
+    *active_follower.lock().unwrap() = restored.clone();
     let _timer = leader.register_data_commit_timer();
     leader.propose_distributed(write("second"), &transport).unwrap();
     let follower = restored.local_status(2).unwrap();
     assert_eq!(follower.last_log_index, 2);
-    assert_eq!(follower.commit_index, 1);
+    assert!((1..=2).contains(&follower.commit_index), "{follower:?}");
+    assert_eq!(snapshots.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(restored.inner.read().unwrap().nodes[&2].installed_snapshot.is_none());
 }
 
@@ -1722,6 +1732,52 @@ fn cache_reclamation_preserves_new_writes_and_respects_the_table_budget() {
     assert_eq!(runtime.reclaim_cache_budget(budget, 2, &|| false), None);
     assert_eq!(runtime.reclaim_cache_budget(budget, 2, &|| true), Some((8192, 1)));
     assert_eq!(runtime.reclaim_cache_budget(budget, 2, &|| true), Some((4096, 0)));
+}
+
+#[test]
+fn production_rebalance_peer_survives_restart_without_changing_voters() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = ProductionRaftRuntimeOptions {
+        engine: ProductionRaftEngineKind::TemporalRaft,
+        shard_id: 91,
+        local_node_id: 1,
+        nodes: (1..=3).map(|node_id| ProductionRaftNode {
+            node_id,
+            addr: format!("127.0.0.1:{}", 19100 + node_id),
+        }).collect(),
+        wal_dir: directory.path().display().to_string(),
+        config: RaftConfig::default(),
+        rpc: RaftRpcRuntimeOptions::default(),
+        security: ProductionRaftSecurity::plaintext_for_local_chaos("token"),
+        heartbeat_interval_ms: 100,
+        election_tick_ms: 10,
+        max_catchup_entries_per_heartbeat: 64,
+        allow_plaintext_for_local_chaos: true,
+        snapshot_check_interval_ms: 0,
+    };
+    let runtime = ProductionRaftRuntime::start(options.clone()).unwrap();
+    let original_voters = runtime.cluster().rebalance_membership_observation(91).unwrap().0.voters;
+    let addr = "127.0.0.1:19104";
+    let request = |node_id, addr: &str| RegisterRebalancePeerRequest {
+        shard_id: 91,
+        peer: ProductionRaftNode { node_id, addr: addr.to_owned() },
+        expected_voters: original_voters.clone(),
+    };
+    let mut stale = request(4, addr);
+    stale.expected_voters.pop();
+    assert!(runtime.register_rebalance_peer(stale).is_err());
+    assert!(runtime.register_rebalance_peer(request(4, "127.0.0.1:0")).is_err());
+    runtime.register_rebalance_peer(request(4, addr)).unwrap();
+    runtime.register_rebalance_peer(request(4, addr)).unwrap();
+    assert!(runtime.register_rebalance_peer(request(4, "127.0.0.1:19105")).is_err());
+    assert!(runtime.register_rebalance_peer(request(5, addr)).is_err());
+    for current in [runtime, ProductionRaftRuntime::start(options).unwrap()] {
+        let cluster = current.cluster();
+        assert_eq!(cluster.rebalance_membership_observation(91).unwrap().0.voters, original_voters);
+        assert_eq!(cluster.status().nodes.iter().find(|node| node.node_id == 4).unwrap().replica_role,
+            RaftReplicaRole::Learner);
+        assert!(current.peer_addrs().iter().any(|peer| peer == addr));
+    }
 }
 
 #[test]

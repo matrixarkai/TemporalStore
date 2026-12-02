@@ -318,6 +318,11 @@ impl RaftCluster {
         // well ahead of ours, and without this it rejects every append forever while we stay
         // leader at the old term, so it can never rejoin.
         let local_leader_id = inner.leader_id;
+        if inner.nodes.get(&local_leader_id).is_some_and(|leader| {
+            response.term < leader.current_term
+        }) {
+            return Ok(());
+        }
         let confirmed_commit = sent_commit.and_then(|(term, commit)| {
             (response.success
                 && response.term == term
@@ -818,11 +823,15 @@ impl RaftCluster {
                 reject_reason: Some("candidate_not_voter".to_string()),
             });
         }
+        let target_in_joint_quorum = inner.joint_membership.as_ref().is_some_and(|joint| {
+            joint.old_voters.contains(&request.target_id)
+                || joint.new_voters.contains(&request.target_id)
+        });
         let node = inner
             .nodes
             .get_mut(&request.target_id)
             .ok_or(RaftError::NodeNotFound(request.target_id))?;
-        if !node.replica_role.participates_in_quorum() {
+        if !node.replica_role.participates_in_quorum() && !target_in_joint_quorum {
             node.pipeline_state.election_rejections =
                 node.pipeline_state.election_rejections.saturating_add(1);
             return Ok(VoteResponse {

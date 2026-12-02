@@ -3,17 +3,22 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::pin::Pin;
+use std::sync::Arc;
 
+use futures_util::{Stream, StreamExt};
 use temporalstore_rust::sdk::{
+    v1::{self, data_node_service_server::{DataNodeService, DataNodeServiceServer}},
+    v1::temporal_store_service_server::TemporalStoreService,
     v1::temporal_store_service_server::TemporalStoreServiceServer, TemporalStoreSdkExecutor,
     TemporalStoreTonicAdapter,
 };
 use temporalstore_rust::types::BatchExecuteResponse;
-use tonic::transport::{server::TcpIncoming, Server};
+use tonic::{Request, Response, Status as RpcStatus, Streaming, transport::{server::TcpIncoming, Server}};
 
 use super::{
-    is_raft_read_command, BatchExecuteRequest, Command, CommandResponse, DataNodeRuntime,
-    DataRaftReadMode, ExecuteRequest, ExecuteResponse, ServerRaftState, ShardId, Status,
+    is_raft_read_command, BatchExecuteRequest, CommandResponse, DataNodeRuntime,
+    DataRaftReadMode, ExecuteRequest, ExecuteResponse, ServerRaftGroups, ServerRaftState, Status,
 };
 
 const MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
@@ -21,37 +26,73 @@ const TRANSPORT_WORKERS: usize = 2;
 
 struct DataNodeExecutor {
     runtime: DataNodeRuntime,
-    raft: Option<ServerRaftState>,
+    raft: Option<Arc<ServerRaftGroups>>,
 }
 
-impl DataNodeExecutor {
-    fn validate_raft_request(
-        &self,
-        raft: &ServerRaftState,
-        shard_id: ShardId,
-        commands: &[Command],
-    ) -> Result<(), Status> {
-        if shard_id != raft.raft_shard_id {
-            return Err(Status::error(
-                "shard_mismatch",
-                format!("this Raft group serves shard {}", raft.raft_shard_id),
-            ));
-        }
-        self.runtime
-            .validate_foreground_write_allowed(shard_id, commands)
+type Replies<T> = Pin<Box<dyn Stream<Item = Result<T, RpcStatus>> + Send>>;
+
+struct ReadStream(Arc<TemporalStoreTonicAdapter>);
+
+#[tonic::async_trait]
+impl DataNodeService for ReadStream {
+    type ExecuteStreamStream = Replies<v1::DataNodeStreamEvent>;
+    type LifecycleCallbacksStream = Replies<v1::DataNodeLifecycleAck>;
+    type WatchJobStatusStream = Replies<v1::DataNodeJobStatusEvent>;
+
+    async fn execute_stream(&self, request: Request<Streaming<v1::DataNodeStreamRequest>>)
+        -> Result<Response<Self::ExecuteStreamStream>, RpcStatus>
+    {
+        let adapter = self.0.clone();
+        let replies = request.into_inner().then(move |request| {
+            let adapter = adapter.clone();
+            async move {
+                let Some(v1::data_node_stream_request::Kind::Execute(execute)) = request?.kind else {
+                    return Err(RpcStatus::invalid_argument("expected a point read"));
+                };
+                if !matches!(execute.command.as_ref().and_then(|command| command.kind.as_ref()),
+                    Some(v1::command::Kind::StringGet(_)))
+                {
+                    return Err(RpcStatus::invalid_argument("expected a point read"));
+                }
+                let checked = if execute.load_version.is_some() {
+                    adapter.execute_checked(Request::new(execute)).await?
+                } else {
+                    adapter.execute(Request::new(execute)).await?
+                }.into_inner();
+                Ok(v1::DataNodeStreamEvent { execute: Some(checked), ..Default::default() })
+            }
+        });
+        Ok(Response::new(Box::pin(replies)))
+    }
+
+    async fn lifecycle_callbacks(&self, _: Request<Streaming<v1::DataNodeLifecycleCallback>>)
+        -> Result<Response<Self::LifecycleCallbacksStream>, RpcStatus>
+    {
+        Err(RpcStatus::unimplemented("lifecycle callbacks are unavailable"))
+    }
+
+    async fn watch_job_status(&self, _: Request<v1::DataNodeJobStatusRequest>)
+        -> Result<Response<Self::WatchJobStatusStream>, RpcStatus>
+    {
+        Err(RpcStatus::unimplemented("job status streaming is unavailable"))
     }
 }
 
 fn sdk_read_target(
     state: &ServerRaftState,
-) -> Result<temporalstore_rust::RaftCluster, temporalstore_rust::RaftError> {
+) -> Result<(temporalstore_rust::RaftCluster, Option<u64>), temporalstore_rust::RaftError> {
     let cluster = state.runtime.cluster();
     let node_id = state.local_node_id;
     let primary_only = matches!(
         state.read_policy.mode,
         DataRaftReadMode::Leader | DataRaftReadMode::Linearizable
     );
-    if primary_only && !cluster.is_local_leader(node_id) {
+    // Leader-mode admission already checks the identity before waiting; the
+    // final engine lookup checks the role and term. Keep the earlier role
+    // check for ReadIndex so a stepped-down replica skips quorum accounting.
+    if matches!(state.read_policy.mode, DataRaftReadMode::Linearizable)
+        && !cluster.is_local_leader(node_id)
+    {
         return Err(temporalstore_rust::RaftError::NotLeader { node_id });
     }
     let read = cluster.check_data_raft_read_policy(node_id, state.read_policy)?;
@@ -60,10 +101,7 @@ fn sdk_read_target(
         read.read_index,
         state.read_policy.read_index_timeout_ms,
     )?;
-    if primary_only && !cluster.is_local_leader(node_id) {
-        return Err(temporalstore_rust::RaftError::NotLeader { node_id });
-    }
-    Ok(cluster)
+    Ok((cluster, primary_only.then_some(read.term)))
 }
 
 fn sdk_read_error(error: temporalstore_rust::RaftError) -> Status {
@@ -81,7 +119,9 @@ pub(super) fn execute_raft_sdk_command(
 ) -> ExecuteResponse {
     if is_raft_read_command(&request.command) {
         return match sdk_read_target(raft)
-            .and_then(|cluster| cluster.read_from_replica_with_status(raft.local_node_id, request.command))
+            .and_then(|(cluster, term)| {
+                cluster.read_from_replica_with_term(raft.local_node_id, request.command, term)
+            })
         {
             Ok(response) => response,
             Err(error) => ExecuteResponse {
@@ -138,15 +178,16 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
     }
 
     fn execute_sdk(&self, request: ExecuteRequest) -> ExecuteResponse {
-        let Some(raft) = &self.raft else {
+        let Some(groups) = &self.raft else {
             return self.runtime.execute(request);
         };
-        match self.validate_raft_request(
-            raft,
-            request.shard_id,
-            std::slice::from_ref(&request.command),
-        ) {
-            Ok(()) => execute_raft_sdk_command(raft, request),
+        match groups.for_shard(request.shard_id).and_then(|raft| {
+            self.runtime.validate_foreground_write_allowed(
+                request.shard_id, std::slice::from_ref(&request.command),
+            )?;
+            Ok(raft)
+        }) {
+            Ok(raft) => execute_raft_sdk_command(&raft, request),
             Err(status) => ExecuteResponse {
                 status,
                 response: CommandResponse::Empty,
@@ -155,19 +196,20 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
     }
 
     fn batch_execute_sdk(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
-        let Some(raft) = &self.raft else {
+        let Some(groups) = &self.raft else {
             return self.runtime.batch_execute(request);
         };
-        if let Err(status) = self.validate_raft_request(raft, request.shard_id, &request.commands) {
-            return BatchExecuteResponse {
-                status,
-                responses: Vec::new(),
-            };
-        }
+        let raft = match groups.for_shard(request.shard_id).and_then(|raft| {
+            self.runtime.validate_foreground_write_allowed(request.shard_id, &request.commands)?;
+            Ok(raft)
+        }) {
+            Ok(raft) => raft,
+            Err(status) => return BatchExecuteResponse { status, responses: Vec::new() },
+        };
         if request.commands.len() > 1 && request.commands.iter().all(is_raft_read_command) {
             let count = request.commands.len();
-            let result = sdk_read_target(raft).and_then(|cluster| {
-                cluster.read_batch_from_replica_with_status(raft.local_node_id, request.commands)
+            let result = sdk_read_target(&raft).and_then(|(cluster, term)| {
+                cluster.read_batch_from_replica_with_term(raft.local_node_id, request.commands, term)
             });
             return match result {
                 Ok(responses) => BatchExecuteResponse {
@@ -195,7 +237,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             .into_iter()
             .map(|command| {
                 execute_raft_sdk_command(
-                    raft,
+                    &raft,
                     ExecuteRequest {
                         shard_id: request.shard_id,
                         command,
@@ -214,7 +256,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
 pub(super) fn start(
     addr: &str,
     runtime: DataNodeRuntime,
-    raft: Option<ServerRaftState>,
+    raft: Option<Arc<ServerRaftGroups>>,
 ) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
@@ -231,16 +273,17 @@ pub(super) fn start(
             if let Err(error) = transport.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let incoming = TcpIncoming::from_listener(listener, true, None)?;
-                let service =
-                    TemporalStoreServiceServer::new(
-                        TemporalStoreTonicAdapter::new(executor)
-                            .with_point_read_slots(TRANSPORT_WORKERS),
-                    )
+                let adapter = Arc::new(TemporalStoreTonicAdapter::new(executor)
+                    .with_point_read_slots(TRANSPORT_WORKERS));
+                let service = TemporalStoreServiceServer::from_arc(adapter.clone())
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
                 Server::builder()
                     .add_service(service)
+                    .add_service(DataNodeServiceServer::new(ReadStream(adapter))
+                        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_MESSAGE_BYTES))
                     .serve_with_incoming(incoming)
                     .await?;
                 Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())

@@ -444,6 +444,73 @@ fn metaserver_raft_replicates_shard_location_metadata() {
 }
 
 #[test]
+fn initial_shard_assignment_survives_leader_transfer_and_snapshot() {
+    let runtime = ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(0, 18010))
+        .unwrap();
+    let meta = runtime.cluster();
+    let node = |node_id, port| ProductionRaftNode {
+        node_id,
+        addr: format!("127.0.0.1:{port}"),
+    };
+    let mut assignment = InitialShardAssignment {
+        shard_id: 100,
+        table_id: None,
+        nodes: vec![node(11, 18011), node(10, 18010)],
+    };
+    assert_eq!(
+        runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert!(meta.add_table(AddTableRequest {
+        namespace: "feature".to_owned(),
+        table_name: "provisioning".to_owned(),
+        first_shard_id: 100,
+        shard_count: 1,
+        replica_count: 2,
+        partition_version: 0,
+        serving_options: Default::default(),
+    }).status.ok);
+    let table_id = meta.list_tables().tables[0].table_id;
+    assignment.table_id = Some(table_id + 1);
+    assert_eq!(
+        runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assignment.table_id = Some(table_id);
+    assert!(runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
+    meta.transfer_leader(11).unwrap();
+    let successor = runtime.local_fixture_peer(11);
+    assignment.normalize().unwrap();
+    assert_eq!(successor.initial_shard_assignments().unwrap()[&100], assignment);
+    assert!(successor.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
+    let mut conflict = assignment.clone();
+    conflict.nodes[1] = node(12, 18012);
+    assert_eq!(
+        successor.reserve_initial_shard_assignment(conflict).unwrap().code,
+        "bootstrap_conflict"
+    );
+    let snapshot = meta.create_snapshot().unwrap();
+    let encoded = serde_json::to_vec(&snapshot.state).unwrap();
+    let restored: MetaState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored.initial_shard_assignments[&100], assignment);
+    let mut different_table = assignment.clone();
+    different_table.table_id = Some(table_id + 1);
+    assert_eq!(
+        successor.publish_initial_shard_assignment(different_table, 11).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert_eq!(successor.initial_shard_assignments().unwrap()[&100], assignment);
+    assert!(meta.get(100).location.is_none());
+    assert_eq!(
+        successor.publish_initial_shard_assignment(assignment.clone(), 12).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert!(successor.publish_initial_shard_assignment(assignment, 11).unwrap().ok);
+    assert!(successor.initial_shard_assignments().unwrap().is_empty());
+    assert_eq!(meta.get(100).location.unwrap().server_addr, "127.0.0.1:18011");
+}
+
+#[test]
 fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
     let runtime = ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(0, 18010))
         .unwrap();
@@ -651,6 +718,47 @@ fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
     let rotated = cleanup_leader.rebalance_scheduler_state().unwrap().unwrap();
     assert_eq!(rotated.topology.shard_id, 43);
     assert!(rotated.scheduler.next_task_id > unload_id);
+
+    let queue_shard = |shard_id| {
+        let mut state = persisted.clone();
+        state.topology.shard_id = shard_id;
+        state.scheduler = DeterministicTaskScheduler::default().export_snapshot();
+        state.executions.clear();
+        let mut plan = queued.pending_move.clone().unwrap();
+        plan.shard_id = shard_id;
+        let mut load = queued.pending_load_request.clone().unwrap();
+        load.shard_id = shard_id;
+        state.with_queued_move(plan, "127.0.0.1:18012".to_string(), load, 1400).unwrap()
+    };
+    let first = queue_shard(44);
+    let second = queue_shard(45);
+    assert!(cleanup_leader.persist_shard_rebalance_scheduler_state(None, first.clone()).unwrap().ok);
+    assert!(cleanup_leader.persist_shard_rebalance_scheduler_state(None, second.clone()).unwrap().ok);
+    meta.transfer_leader(10).unwrap();
+    let first_generation = first.raft_generation;
+    let first = first.with_freeze_membership_applied(first.scheduler.tasks[0].id, 1401).unwrap();
+    assert_eq!(
+        runtime.persist_shard_rebalance_scheduler_state(None, first.clone()).unwrap().code,
+        "scheduler_generation_conflict"
+    );
+    assert!(runtime.persist_shard_rebalance_scheduler_state(Some(first_generation), first.clone()).unwrap().ok);
+    let expected = BTreeMap::from([(44, first), (45, second)]);
+    let mut idle_shard = rotated.clone();
+    idle_shard.topology.shard_id = 46;
+    assert!(runtime.persist_shard_rebalance_scheduler_state(None, idle_shard.clone()).unwrap().ok);
+    assert_eq!(runtime.shard_rebalance_scheduler_states(&BTreeSet::new()).unwrap(), expected);
+    let mut all_states = expected;
+    all_states.insert(46, idle_shard);
+    assert_eq!(
+        runtime.shard_rebalance_scheduler_states(&BTreeSet::from([46, 47])).unwrap(),
+        all_states,
+    );
+    let snapshot = meta.create_snapshot().unwrap();
+    let encoded = serde_json::to_vec(&snapshot.state).unwrap();
+    let decoded: MetaState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.shard_scheduler_states, all_states);
+    assert_eq!(decoded.scheduler_state, Some(rotated));
+    meta.transfer_leader(12).unwrap();
 
     assert!(matches!(runtime.rebalance_scheduler_state(), Err(RaftError::NotLeader { node_id: 10 })));
     assert!(matches!(runtime.persist_rebalance_scheduler_state(persisted), Err(RaftError::NotLeader { node_id: 10 })));
@@ -4556,7 +4664,7 @@ fn metaserver_raft_keeps_reported_data_leadership_after_metadata_failover() {
             loaded: true,
             load_version: 7,
             table_name: "table".into(),
-            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true }),
+            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true, is_learner: false }),
             ..Default::default()
         }],
     };

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use temporalstore_rust::env_flag::env_bool;
+use temporalstore_rust::env_flag::{env_bool, env_value};
 use temporalstore_rust::context_workflow::{
     context_pipeline_manage_report, context_workflow_state_report, default_context_model_providers,
     context_provider_from_env, embed_drainer_config_from_env, embed_drainer_enabled,
@@ -51,14 +51,14 @@ use temporalstore_rust::{
     CompactionRequest, DataNodeRuntime, DataNodeRuntimeOptions, DistributedRaftCommandResponse,
 
     DistributedRaftProposeRequest, DistributedRaftReadRequest, DumpShardRequest, GcRequest,
-    LoadShardRequest, MembershipUpdateRequest, ProductionRaftEngineKind,
+    LoadShardRequest, LoadShardResponse, MembershipUpdateRequest, ProductionRaftEngineKind,
     ProductionRaftNode,
     ProductionRaftRuntime, ProductionRaftRuntimeOptions, RaftConfig, RaftControlLeadershipRequest,
     RaftFailoverReport, RaftMembershipChangeReport, RaftNodeId, RaftRpcRuntimeOptions,
     RequestController, ScanStreamRequest, SchedulerLifecycleToken, SetConfigRequest,
     SharedStoreReplicationError, SharedStoreReplicator, SharedStoreWalEntry, StorageBackend,
     StorageCacheInvalidateBucketRequest, StorageLifecycleRequest,
-    StorageProductionReadinessRequest, StreamReadRequest, UnloadShardRequest,
+    StorageProductionReadinessRequest, StreamReadRequest, UnloadShardRequest, UnloadShardResponse,
 };
 use temporalstore_snapshot::object_store::{
     resolve_matrixobject_mode, MatrixObjectMode, NetworkedMatrixObject, ObjectStore,
@@ -474,7 +474,7 @@ fn main() {
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(3_000);
-    let raft_state = start_server_raft_from_env(
+    let raft_groups = start_server_raft_from_env(
         shard_id,
         node_id,
         &advertised_addr,
@@ -483,22 +483,20 @@ fn main() {
         replica_block_store_options,
         block_cache.clone(),
     );
+    let raft_state = raft_groups.as_ref().map(|groups| groups.primary().clone());
 
     // The maintenance scheduler was started ~80 lines above this, BEFORE consensus existed, and
     // it re-reads this slot every round -- so the rounds before this point see `Unknown` and
     // compact, and the rounds after see a real answer. With `TS_SERVER_RAFT` unset (the shipped
     // default) nothing is installed at all and every round sees `Unknown` for ever, which is
     // byte-for-byte the behaviour this server had before the check existed.
-    if let Some(state) = raft_state.as_ref() {
+    if let Some(groups) = raft_groups.as_ref() {
         runtime.set_shard_leadership_source(std::sync::Arc::new(RaftShardLeadership {
-            runtime: state.runtime.clone(),
-            cluster: state.runtime.cluster(),
-            local_node_id: state.local_node_id,
-            raft_shard_id: state.raft_shard_id,
+            groups: Arc::clone(groups),
         }));
         info!(
-            raft_shard_id = state.raft_shard_id,
-            local_node_id = state.local_node_id,
+            raft_shard_id = groups.primary_shard_id,
+            local_node_id = groups.primary().local_node_id,
             "storage maintenance will skip block compaction on a shard this node does not lead"
         );
     }
@@ -517,7 +515,7 @@ fn main() {
     // Decided once, up where the deployment profile is named, so the profile the
     // node logs and the topology it actually runs cannot drift apart.
     let grpc_advertised_addr = grpc_bind.map(|grpc_addr| {
-        let bound = grpc::start(&grpc_addr, runtime.clone(), raft_state.clone())
+        let bound = grpc::start(&grpc_addr, runtime.clone(), raft_groups.clone())
             .expect("failed to start datanode gRPC listener");
         temporalstore_rust::env_flag::env_value("TS_SERVER_GRPC_ADVERTISE_ADDR")
             .unwrap_or_else(|| {
@@ -528,7 +526,7 @@ fn main() {
     });
     let standalone = is_single_node;
     let meta_control = if standalone {
-        DatanodeMetadata::Http(meta_addr.clone())
+        DatanodeMetadata::http(&meta_addr)
     } else {
         datanode_metadata(&meta_addr)
     };
@@ -590,7 +588,7 @@ fn main() {
         start_heartbeat_loop(
             engine.clone(),
             runtime.clone(),
-            raft_state.clone(),
+            raft_groups.clone(),
             meta_control.clone(),
             advertised_addr.clone(),
             binary_version.clone(),
@@ -678,6 +676,14 @@ fn main() {
         } else {
             None
         };
+
+    if let Some(groups) = &raft_groups {
+        if let Some(bootstrap) = &groups.bootstrap {
+            bootstrap.restore_serving(groups, |request| {
+                load_with_shared_storage(&runtime, &shard_replicator, &blob_runtime, &engine, request)
+            }).expect("failed to restore online shard serving state");
+        }
+    }
 
     // NOTHING COLLECTED THE SHARED TIER. The local write-ahead and index logs have the
     // storage-manager scheduler started above; the objects a shared-path backend publishes had
@@ -779,9 +785,31 @@ fn main() {
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
     let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
+    let raft_peer_token = raft_groups.as_ref()
+        .and_then(|groups| groups.primary().runtime.peer_auth_token())
+        .map(str::to_owned);
     if let Err(err) = serve_with_stream_handler(
         &addr,
         move |head, transfer| {
+            let scoped_raft_route = head.path.strip_prefix("/raft/shards/")
+                .and_then(|path| path.split_once('/')).map(|(_, endpoint)| endpoint);
+            if scoped_raft_route == Some("control/accept_leadership")
+                && (raft_peer_token.is_none() || head.bearer_token != raft_peer_token)
+            {
+                let _ = transfer.drain_body();
+                write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid Raft peer token"));
+                return StreamAction::Handled;
+            }
+            if (matches!(head.path.as_str(),
+                "/raft/bootstrap_shard" | "/raft/load_initial_shard"
+                    | "/raft/rebalance/register_peer" | "/raft/rebalance/bootstrap_learner")
+                || scoped_raft_route == Some("control/transfer_leader"))
+                && (rebalance_admin_token.is_none() || head.bearer_token != rebalance_admin_token)
+            {
+                let _ = transfer.drain_body();
+                write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid metaserver admin token"));
+                return StreamAction::Handled;
+            }
             if matches!(head.path.as_str(),
                 "/raft/rebalance/change_voters" | "/shards/update_membership" | "/shards/unload_rebalance_source"
             ) && rebalance_admin_token.as_deref().is_some_and(|token| head.bearer_token.as_deref() != Some(token))
@@ -811,8 +839,8 @@ fn main() {
         if let Some(response) = handle_readiness_route(&request) {
             return response;
         }
-        if let Some(raft_state) = &raft_state {
-            if let Some(response) = handle_server_raft_route(raft_state, &request) {
+        if let Some(groups) = &raft_groups {
+            if let Some(response) = groups.handle_route(&request) {
                 return response;
             }
         }
@@ -985,7 +1013,7 @@ fn main() {
                 &send_heartbeat(
                     &engine,
                     &runtime,
-                    raft_state.as_ref(),
+                    raft_groups.as_deref(),
                     &meta_control,
                     &advertised_addr,
                     &binary_version,
@@ -1029,11 +1057,36 @@ fn main() {
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
             }
+            ("POST", "/raft/load_initial_shard") => match parse_json::<LoadShardRequest>(&request.body) {
+                Ok(req) => {
+                    let Some((groups, bootstrap)) = raft_groups.as_ref().and_then(|groups| {
+                        groups.bootstrap.as_ref().map(|bootstrap| (groups, bootstrap))
+                    }) else {
+                        return json_response(200, &LoadShardResponse {
+                            status: Status::error("bootstrap_unavailable", "Raft bootstrap is unavailable"),
+                        });
+                    };
+                    let result = bootstrap.load_initial(req, groups, &engine, false, |req| {
+                        load_with_shared_storage(&runtime, &handler_replicator, &handler_block_runtime, &engine, req)
+                    });
+                    json_response(200, &result)
+                }
+                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            },
             ("POST", "/load") => match parse_json::<LoadShardRequest>(&request.body) {
                 Ok(req) => {
-                    let load_response = load_with_shared_storage(
+                    let load = |req| load_with_shared_storage(
                         &runtime, &handler_replicator, &handler_block_runtime, &engine, req,
                     );
+                    let load_response = match &raft_groups {
+                        Some(groups) if groups.for_shard(req.shard_id).is_ok_and(|group| group.bootstrap_learner) => {
+                            match &groups.bootstrap {
+                                Some(bootstrap) => bootstrap.load_initial(req, groups, &engine, true, load),
+                                None => load(req),
+                            }
+                        }
+                        _ => load(req),
+                    };
                     json_response(200, &load_response)
                 }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
@@ -1043,12 +1096,26 @@ fn main() {
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/unload") => match parse_json::<UnloadShardRequest>(&request.body) {
-                Ok(req) => json_response(200, &runtime.unload_shard_with(req)),
+                Ok(req) => {
+                    let shard_id = req.shard_id;
+                    let response = match raft_groups.as_ref().and_then(|groups| groups.bootstrap.as_ref()) {
+                        Some(bootstrap) => bootstrap.unload_and_forget(shard_id, None, || runtime.unload_shard_with(req)),
+                        None => runtime.unload_shard_with(req),
+                    };
+                    json_response(200, &response)
+                },
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/shards/unload_rebalance_source") => {
                 match parse_json::<SchedulerLifecycleToken>(&request.body) {
-                    Ok(token) => json_response(200, &runtime.unload_rebalance_source(token)),
+                    Ok(token) => {
+                        let (shard_id, version) = (token.shard_id, token.load_version);
+                        let response = match raft_groups.as_ref().and_then(|groups| groups.bootstrap.as_ref()) {
+                            Some(bootstrap) => bootstrap.unload_and_forget(shard_id, Some(version), || runtime.unload_rebalance_source(token)),
+                            None => runtime.unload_rebalance_source(token),
+                        };
+                        json_response(200, &response)
+                    },
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
             }
@@ -1074,12 +1141,15 @@ fn main() {
             },
             ("POST", "/execute") => match parse_json::<ExecuteRequest>(&request.body) {
                 Ok(req) => {
-                    if let Some(raft_state) = &raft_state {
-                        match runtime.validate_foreground_write_allowed(
-                            req.shard_id,
-                            std::slice::from_ref(&req.command),
-                        ) {
-                            Ok(()) => json_response(200, &execute_via_server_raft(raft_state, req)),
+                    if let Some(groups) = &raft_groups {
+                        match groups.for_shard(req.shard_id).and_then(|raft_state| {
+                            runtime.validate_foreground_write_allowed(
+                                req.shard_id,
+                                std::slice::from_ref(&req.command),
+                            )?;
+                            Ok(raft_state)
+                        }) {
+                            Ok(raft_state) => json_response(200, &execute_via_server_raft(&raft_state, req)),
                             Err(status) => json_response(
                                 200,
                                 &ExecuteResponse {
@@ -3059,7 +3129,98 @@ struct ServerRaftState {
     raft_shard_id: ShardId,
     read_policy: DataRaftReadPolicy,
     local_admin_enabled: bool,
+    bootstrap_learner: bool,
     blocked_peers: Arc<Mutex<BTreeSet<RaftNodeId>>>,
+}
+
+#[derive(Debug)]
+struct ServerRaftGroups {
+    primary_shard_id: ShardId,
+    primary: Arc<ServerRaftState>,
+    groups: arc_swap::ArcSwap<BTreeMap<ShardId, Arc<ServerRaftState>>>,
+    bootstrap: Option<raft_bootstrap::RaftBootstrap>,
+}
+
+impl ServerRaftGroups {
+    fn new(primary_shard_id: ShardId, groups: BTreeMap<ShardId, ServerRaftState>) -> Self {
+        let groups: BTreeMap<_, _> = groups.into_iter().map(|(id, group)| (id, Arc::new(group))).collect();
+        let primary = Arc::clone(&groups[&primary_shard_id]);
+        Self { primary_shard_id, primary, groups: arc_swap::ArcSwap::from_pointee(groups), bootstrap: None }
+    }
+
+    fn primary(&self) -> &ServerRaftState {
+        &self.primary
+    }
+
+    fn for_shard(&self, shard_id: ShardId) -> Result<Arc<ServerRaftState>, Status> {
+        self.groups.load().get(&shard_id).cloned().ok_or_else(|| {
+            Status::error("shard_mismatch", format!("no local Raft group serves shard {shard_id}"))
+        })
+    }
+
+    fn handle_route(&self, request: &HttpRequest) -> Option<(u16, Vec<u8>)> {
+        if request.path == "/raft/load_initial_shard" {
+            return None;
+        }
+        if request.method == "POST"
+            && matches!(request.path.as_str(), "/raft/bootstrap_shard" | "/raft/rebalance/bootstrap_learner")
+        {
+            let learner = request.path == "/raft/rebalance/bootstrap_learner";
+            let status = match (&self.bootstrap, parse_json(&request.body)) {
+                (_, Err(error)) => Status::error("bad_request", error.to_string()),
+                (Some(bootstrap), Ok(assignment)) => bootstrap.install(&self.groups, assignment, learner),
+                (None, Ok(_)) => Status::error("bootstrap_unavailable", "Raft bootstrap is unavailable"),
+            };
+            return Some(json_response(200, &status));
+        }
+        if request.method == "POST" && request.path == "/raft/rebalance/register_peer" {
+            let peer = match parse_json::<temporalstore_rust::raft::RegisterRebalancePeerRequest>(&request.body) {
+                Ok(peer) => peer,
+                Err(err) => return Some(json_response(400, &Status::error("bad_request", err.to_string()))),
+            };
+            let status = match self.for_shard(peer.shard_id) {
+                Ok(group) => group.runtime.register_rebalance_peer(peer)
+                    .map_or_else(|err| Status::error("raft_error", err.to_string()), |()| Status::ok()),
+                Err(status) => status,
+            };
+            return Some(json_response(200, &status));
+        }
+        if request.method == "POST" && request.path == "/raft/rebalance/change_voters" {
+            let change = match parse_json::<temporalstore_rust::raft::RebalanceVoterChangeRequest>(&request.body) {
+                Ok(change) => change,
+                Err(err) => return Some(json_response(400, &Status::error("bad_request", err.to_string()))),
+            };
+            let status = match self.for_shard(change.shard_id) {
+                Ok(group) => group.runtime.apply_rebalance_voter_request(change)
+                    .map_or_else(|err| Status::error("raft_error", err.to_string()), |()| Status::ok()),
+                Err(status) => status,
+            };
+            return Some(json_response(200, &status));
+        }
+        let shard_id = match request.path.strip_prefix("/raft/shards/") {
+            Some(scoped) => {
+                let (shard, _) = scoped.split_once('/')?;
+                match shard.parse::<ShardId>() {
+                    Ok(shard_id) => shard_id,
+                    Err(_) => return Some(json_response(
+                        409, &Status::error("wrong_shard", "invalid Raft shard ID"),
+                    )),
+                }
+            }
+            None if self.groups.load().len() > 1 => match legacy_raft_peer_shard(request) {
+                Some(Ok(shard_id)) => shard_id,
+                Some(Err(error)) => return Some(json_response(403, &error)),
+                None => self.primary_shard_id,
+            },
+            None => self.primary_shard_id,
+        };
+        let Ok(raft) = self.for_shard(shard_id) else {
+            return Some(json_response(
+                409, &Status::error("wrong_shard", "no local Raft group matches the request"),
+            ));
+        };
+        handle_server_raft_route(&raft, request)
+    }
 }
 
 /// Answers the maintenance scheduler's role question from this node's live raft state.
@@ -3069,21 +3230,9 @@ struct ServerRaftState {
 /// a `bool`, a `bool` has to pick a side for "I cannot tell", and picking `false` switches block
 /// compaction off on every deployment where the question is unanswerable -- which is far more
 /// damage than the waste it was meant to save.
+#[derive(Debug)]
 struct RaftShardLeadership {
-    runtime: ProductionRaftRuntime,
-    cluster: RaftCluster,
-    local_node_id: RaftNodeId,
-    raft_shard_id: ShardId,
-}
-
-impl std::fmt::Debug for RaftShardLeadership {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RaftShardLeadership")
-            .field("local_node_id", &self.local_node_id)
-            .field("raft_shard_id", &self.raft_shard_id)
-            .finish()
-    }
+    groups: Arc<ServerRaftGroups>,
 }
 
 impl ShardLeadershipSource for RaftShardLeadership {
@@ -3093,29 +3242,31 @@ impl ShardLeadershipSource for RaftShardLeadership {
         limit: usize,
         authorized: &dyn Fn() -> bool,
     ) -> Option<(u64, usize)> {
-        self.runtime.reclaim_cache_budget(budget, limit, authorized)
+        self.groups.for_shard(budget.shard_id).ok()?
+            .runtime.reclaim_cache_budget(budget, limit, authorized)
     }
 
     fn shard_storage_engine(&self, shard_id: ShardId) -> Option<TemporalEngine> {
-        self.cluster.local_replica_engine(shard_id)
+        self.groups.for_shard(shard_id).ok()?.runtime.cluster().local_replica_engine(shard_id)
     }
 
     fn shard_leadership(&self, shard_id: ShardId) -> ShardLeadership {
         // A shard this node's raft does not cover. Consensus has no opinion about it, so
         // neither do we.
-        if shard_id != self.raft_shard_id {
+        let Ok(group) = self.groups.for_shard(shard_id) else {
             return ShardLeadership::Unknown;
-        }
-        let membership = self.cluster.membership();
+        };
+        let cluster = group.runtime.cluster();
+        let membership = cluster.membership();
         // No leader elected yet (0 is the unset id), or this node is not a voter consensus
         // knows about. Either way there is no evidence that someone ELSE leads, which is the
         // only thing that would justify skipping.
-        if membership.leader_id == 0 || !membership.voters.contains(&self.local_node_id) {
+        if membership.leader_id == 0 || !membership.voters.contains(&group.local_node_id) {
             return ShardLeadership::Unknown;
         }
         // `is_local_leader` wants BOTH the recorded leader id and the held role: a restarted
         // node initialises `leader_id` to the lowest node id, so the id alone is not evidence.
-        if self.cluster.is_local_leader(self.local_node_id) {
+        if cluster.is_local_leader(group.local_node_id) {
             ShardLeadership::Leading
         } else {
             ShardLeadership::NotLeading
@@ -3131,15 +3282,74 @@ fn start_server_raft_from_env(
     disk_cache_tier: bool,
     block_store_options: BlockStoreOptions,
     block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
-) -> Option<ServerRaftState> {
+) -> Option<Arc<ServerRaftGroups>> {
     if !env_bool("TS_SERVER_RAFT", false) {
         return None;
     }
     let local_node_id = env_u64("TS_RAFT_NODE_ID", if node_id == 0 { 1 } else { node_id });
     let raft_shard_id = env_u64("TS_RAFT_SHARD_ID", shard_id);
-    let nodes = parse_raft_nodes(advertised_addr, local_node_id);
     let wal_dir = std::env::var("TS_RAFT_WAL_DIR")
         .unwrap_or_else(|_| format!("target/temporalstore-server-raft/node-{local_node_id}"));
+    let extra_shards = env_value("TS_RAFT_ADDITIONAL_SHARD_IDS").unwrap_or_default();
+    let shard_ids = extra_shards.split(',').map(str::trim).filter(|id| !id.is_empty())
+        .map(|id| id.parse::<ShardId>().expect("TS_RAFT_ADDITIONAL_SHARD_IDS requires comma-separated shard IDs"))
+        .chain(std::iter::once(raft_shard_id)).collect::<BTreeSet<_>>()
+        .into_iter().collect::<Vec<_>>();
+    let multi_group = shard_ids.len() > 1;
+    let open = |id| {
+        let wal_dir = if id == raft_shard_id {
+            wal_dir.clone()
+        } else {
+            format!("{wal_dir}/additional-shards/{id}")
+        };
+        let group = start_server_raft_group(
+            id, local_node_id, advertised_addr, wal_dir, cache_memory_bytes, disk_cache_tier,
+            block_store_options, block_cache.clone(), multi_group, None,
+        ).expect("failed to start server raft runtime");
+        (id, group)
+    };
+    // Each group restores its own WAL and engine. Bound concurrent restores so a
+    // larger assignment cannot open every database at once during recovery.
+    let concurrency = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+    let mut groups = BTreeMap::new();
+    for batch in shard_ids.chunks(concurrency) {
+        if let [id] = *batch {
+            groups.extend([open(id)]);
+            continue;
+        }
+        std::thread::scope(|scope| {
+            let restores = batch.iter().map(|&id| scope.spawn(move || open(id))).collect::<Vec<_>>();
+            for restore in restores {
+                groups.extend([restore.join().expect("Raft group restore panicked")]);
+            }
+        });
+    }
+    let bootstrap = raft_bootstrap::RaftBootstrap::new(
+        PathBuf::from(wal_dir), local_node_id, advertised_addr.to_owned(),
+        cache_memory_bytes, disk_cache_tier, block_store_options, block_cache,
+    );
+    bootstrap.restore(&mut groups).expect("failed to restore online Raft groups");
+    let mut groups = ServerRaftGroups::new(raft_shard_id, groups);
+    groups.bootstrap = Some(bootstrap);
+    Some(Arc::new(groups))
+}
+
+fn start_server_raft_group(
+    raft_shard_id: ShardId,
+    local_node_id: RaftNodeId,
+    advertised_addr: &str,
+    wal_dir: String,
+    cache_memory_bytes: usize,
+    disk_cache_tier: bool,
+    block_store_options: BlockStoreOptions,
+    block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
+    require_scoped_rpc: bool,
+    assignment: Option<(Vec<ProductionRaftNode>, bool)>,
+) -> Result<ServerRaftState, temporalstore_rust::RaftError> {
+    let uses_startup_membership = assignment.is_none();
+    let (nodes, bootstrap_learner) = assignment.unwrap_or_else(|| {
+        (parse_raft_nodes(advertised_addr, local_node_id, raft_shard_id), false)
+    });
     // Reads TS_RAFT_AUTH_TOKEN plus TS_RAFT_SECURITY_MODE/cert paths for process auth.
     let security = production_raft_security_from_env(
         "local-raft-token",
@@ -3193,9 +3403,17 @@ fn start_server_raft_from_env(
         })
     } else {
         ProductionRaftRuntime::start(options)
-    }
-    .expect("failed to start server raft runtime");
-    if let Some(learners) = temporalstore_rust::env_flag::env_value("TS_RAFT_INITIAL_LEARNERS") {
+    }?;
+    let runtime = if require_scoped_rpc || env_bool("TS_RAFT_SHARD_SCOPED_RPC", false) {
+        runtime.with_shard_scoped_rpc()
+    } else {
+        runtime
+    };
+    if bootstrap_learner {
+        runtime.initialize_rebalance_learners(&BTreeSet::from([local_node_id]))?;
+    } else if let Some(learners) = std::env::var(format!("TS_RAFT_INITIAL_LEARNERS_{raft_shard_id}"))
+        .or_else(|_| std::env::var("TS_RAFT_INITIAL_LEARNERS")).ok().filter(|_| uses_startup_membership)
+    {
         let learners = learners.split(',').filter(|id| !id.trim().is_empty())
             .map(|id| id.trim().parse::<RaftNodeId>())
             .collect::<Result<BTreeSet<_>, _>>()
@@ -3204,15 +3422,19 @@ fn start_server_raft_from_env(
             .expect("failed to initialize data raft learners");
     }
     let _timer = runtime.start_timer_loop();
-    Some(ServerRaftState {
+    Ok(ServerRaftState {
         runtime,
         local_node_id,
         raft_shard_id,
         read_policy: data_raft_read_policy_from_env(),
         local_admin_enabled: env_bool("TS_RAFT_ENABLE_LOCAL_ADMIN", false),
+        bootstrap_learner,
         blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
     })
 }
+
+#[path = "server/raft_bootstrap.rs"]
+mod raft_bootstrap;
 
 include!("server/raft_route.rs");
 include!("server/datanode_metadata.rs");
@@ -3288,7 +3510,7 @@ fn validate_node_topology_from_meta(
 fn send_heartbeat(
     engine: &TemporalEngine,
     runtime: &DataNodeRuntime,
-    raft_state: Option<&ServerRaftState>,
+    raft_groups: Option<&ServerRaftGroups>,
     meta_control: &DatanodeMetadata,
     server_addr: &str,
     binary_version: &str,
@@ -3318,16 +3540,21 @@ fn send_heartbeat(
             shard_stat_info: stats.shard_stat_info,
         })
         .collect();
-    if let Some(raft) = raft_state {
-        let status = raft.runtime.status();
-        let local = status.nodes.iter().find(|node| node.node_id == raft.local_node_id);
-        let shard = shard_states.iter_mut().find(|shard| shard.shard_id == raft.raft_shard_id);
-        if let (Some(node), Some(shard)) = (local, shard) {
+    if let Some(groups) = raft_groups {
+        for shard in &mut shard_states {
+            let Ok(raft) = groups.for_shard(shard.shard_id) else { continue };
+            let status = raft.runtime.status();
+            let Some(node) = status.nodes.iter().find(|node| node.node_id == raft.local_node_id) else { continue };
+            // A witness can vote but has no replica data to serve.
+            if node.replica_role == temporalstore_rust::raft::RaftReplicaRole::Witness {
+                shard.loaded = false;
+            }
             shard.raft_role = Some(temporalstore_rust::meta::DataRaftShardRole {
                 term: node.current_term,
                 is_leader: status.leader_id == raft.local_node_id
                     && node.role == temporalstore_rust::raft::RaftRole::Leader
                     && node.alive,
+                is_learner: node.replica_role == temporalstore_rust::raft::RaftReplicaRole::Learner,
             });
         }
     }
@@ -4396,7 +4623,7 @@ mod tests {
             &engine,
             &runtime,
             None,
-            &DatanodeMetadata::Http(meta_addr),
+            &DatanodeMetadata::http(&meta_addr),
             "127.0.0.1:19",
             "test",
             boot_time_ms,
@@ -5479,6 +5706,26 @@ mod tests {
         panic!("replica {node_id} did not receive its committed entries");
     }
 
+    #[test]
+    fn raft_group_lookup_observes_new_registry_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let primary = test_server_raft_state(directory.path(), 1, vec![1], false);
+        let mut added = primary.clone();
+        added.raft_shard_id = 2;
+        let groups = ServerRaftGroups::new(1, BTreeMap::from([(1, primary)]));
+        let original = groups.for_shard(1).unwrap();
+        assert_eq!(groups.for_shard(2).unwrap_err().code, "shard_mismatch");
+
+        groups.groups.store(Arc::new(BTreeMap::from([
+            (1, original.clone()),
+            (2, Arc::new(added)),
+        ])));
+
+        assert!(Arc::ptr_eq(&original, &groups.for_shard(1).unwrap()));
+        assert_eq!(groups.primary().raft_shard_id, 1);
+        assert_eq!(groups.for_shard(2).unwrap().raft_shard_id, 2);
+    }
+
     fn test_server_raft_state(
         root: &std::path::Path,
         local_node_id: RaftNodeId,
@@ -5545,6 +5792,7 @@ mod tests {
             raft_shard_id: 1,
             read_policy: DataRaftReadPolicy::default(),
             local_admin_enabled,
+            bootstrap_learner: false,
             blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }

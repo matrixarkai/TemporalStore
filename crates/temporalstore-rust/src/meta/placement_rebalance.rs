@@ -192,13 +192,25 @@ pub fn compute_placement_aware_rebalance(
     live_servers: &[PlacementTarget],
     options: AutoRebalanceOptions,
 ) -> Vec<ShardReassignment> {
+    compute_placement_rebalance(shard_owners, shard_placement, live_servers, options, false, &BTreeMap::new(), &BTreeMap::new())
+}
+
+fn compute_placement_rebalance(
+    shard_owners: &BTreeMap<ShardId, String>,
+    shard_placement: &BTreeMap<ShardId, ShardPlacement>,
+    live_servers: &[PlacementTarget],
+    options: AutoRebalanceOptions,
+    balance_only: bool,
+    reported_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+) -> Vec<ShardReassignment> {
     let mut plans = Vec::new();
     if live_servers.is_empty() {
         // Nowhere to place shards; leave the map untouched rather than drop routes.
         return plans;
     }
 
-    let index = build_index(shard_owners, shard_placement, live_servers, options);
+    let index = build_index(shard_owners, shard_placement, live_servers, options, balance_only);
     let all_servers = index
         .eligible_sets
         .get(ANY_LOCATION)
@@ -223,9 +235,14 @@ pub fn compute_placement_aware_rebalance(
             state.owner.insert(*shard_id, None);
         }
     }
+    if balance_only && options.balance_load && (!reported_replicas.is_empty() || !projected_replicas.is_empty()) {
+        return compute_reported_replica_balance(
+            shard_owners, reported_replicas, projected_replicas, build_domains(&index, &state, options), options,
+        );
+    }
 
     // Pass 1 -- evacuate every shard whose owner is no longer live.
-    for (shard_id, current) in shard_owners {
+    for (shard_id, current) in shard_owners.iter().filter(|_| !balance_only) {
         if plans.len() >= options.max_moves {
             return plans;
         }
@@ -246,7 +263,7 @@ pub fn compute_placement_aware_rebalance(
     // Pass 2 -- pull back shards whose live owner sits outside their table's
     // location. Evacuation never catches these: the owner is perfectly healthy,
     // it is just in the wrong place.
-    if options.location_scoped {
+    if !balance_only && options.location_scoped {
         for (shard_id, current) in shard_owners {
             if plans.len() >= options.max_moves {
                 return plans;
@@ -270,13 +287,25 @@ pub fn compute_placement_aware_rebalance(
         }
     }
 
-    // Pass 3 -- balance each domain independently.
+    // Pass 3 -- balance each domain against its own eligible capacity.
     if options.balance_load {
-        for domain in build_domains(&index, &state, options).values() {
-            if plans.len() >= options.max_moves {
-                return plans;
+        let mut table_moves = BTreeMap::new();
+        for ((_, table), domain) in build_domains(&index, &state, options) {
+            let prior_moves = plans.len();
+            let moves_used = table_moves.entry(table).or_insert(0);
+            let max_moves = if balance_only {
+                prior_moves.saturating_add(options.max_moves.saturating_sub(*moves_used))
+            } else {
+                options.max_moves
+            };
+            if prior_moves >= max_moves {
+                if !balance_only {
+                    break;
+                }
+                continue;
             }
-            balance_domain(domain, &index, &mut state, &mut plans, options);
+            balance_domain(&domain, &index, &mut state, &mut plans, AutoRebalanceOptions { max_moves, ..options });
+            *moves_used += plans.len() - prior_moves;
         }
     }
 
@@ -289,6 +318,7 @@ fn build_index(
     shard_placement: &BTreeMap<ShardId, ShardPlacement>,
     live_servers: &[PlacementTarget],
     options: AutoRebalanceOptions,
+    balance_only: bool,
 ) -> PlacementIndex {
     let mut eligible_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let all = eligible_sets.entry(ANY_LOCATION.to_string()).or_default();
@@ -325,15 +355,15 @@ fn build_index(
         if let Some(placement) = placement {
             shard_table.insert(*shard_id, placement.table_key.clone());
         }
-        // A preference is honoured only while its location still has capacity;
-        // otherwise the shard falls back to anywhere rather than being stranded.
+        // A distributed balance round waits for capacity in the requested
+        // location. Owner recovery can still fall back to the full server set.
         let key = match placement {
             Some(placement)
                 if options.location_scoped
                     && !placement.preferred_location.is_empty()
-                    && eligible_sets
+                    && (balance_only || eligible_sets
                         .get(&placement.preferred_location)
-                        .is_some_and(|servers| !servers.is_empty()) =>
+                        .is_some_and(|servers| !servers.is_empty())) =>
             {
                 placement.preferred_location.clone()
             }
@@ -384,6 +414,74 @@ fn build_domains(
 /// Move shards off the busiest servers in one domain until nobody sits more than
 /// `balance_safe_gap` above the domain's fair share. Each move strictly reduces
 /// the spread, so this terminates.
+fn compute_reported_replica_balance(
+    owners: &BTreeMap<ShardId, String>,
+    reports: &BTreeMap<ShardId, BTreeSet<String>>,
+    projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    domains: BTreeMap<(String, String), BalanceDomain>,
+    options: AutoRebalanceOptions,
+) -> Vec<ShardReassignment> {
+    let mut plans = Vec::new();
+    let mut table_moves = BTreeMap::new();
+    for ((_, table), domain) in domains {
+        let moves_used = table_moves.entry(table).or_insert(0);
+        if *moves_used >= options.max_moves {
+            continue;
+        }
+        let mut shards_by_server: BTreeMap<&str, BTreeSet<ShardId>> = domain.eligible.iter()
+            .map(|address| (address.as_str(), BTreeSet::new()))
+            .collect();
+        if shards_by_server.is_empty() {
+            continue;
+        }
+        for shard in domain.shards {
+            let reported = projected_replicas.get(&shard).or_else(|| reports.get(&shard));
+            let locations = reported.into_iter().flatten().chain(
+                owners.get(&shard).filter(|_| reported.is_none()),
+            );
+            for address in locations {
+                if let Some(shards) = shards_by_server.get_mut(address.as_str()) {
+                    shards.insert(shard);
+                }
+            }
+        }
+        let count: usize = shards_by_server.values().map(BTreeSet::len).sum();
+        let safe_line = count.div_ceil(shards_by_server.len()).saturating_add(options.balance_safe_gap);
+        let mut scheduled = BTreeSet::new();
+        let mut projected_load = shards_by_server.iter().map(|(&addr, shards)| (addr, shards.len()))
+            .collect::<BTreeMap<_, _>>();
+        for (&source, shards) in &shards_by_server {
+            for &shard in shards.iter().rev() {
+                if *moves_used >= options.max_moves || projected_load[source] <= safe_line {
+                    break;
+                }
+                if scheduled.contains(&shard) || projected_replicas.contains_key(&shard) {
+                    continue;
+                }
+                let Some((&target, _)) = projected_load.iter()
+                    .filter(|(target, load)| {
+                        **load < safe_line && !shards_by_server[**target].contains(&shard)
+                    })
+                    .min_by_key(|(&addr, &load)| (load, addr))
+                else {
+                    continue;
+                };
+                scheduled.insert(shard);
+                *moves_used += 1;
+                *projected_load.get_mut(source).expect("source in domain") -= 1;
+                *projected_load.get_mut(target).expect("target in domain") += 1;
+                plans.push(ShardReassignment {
+                    shard_id: shard,
+                    from_server: Some(source.to_string()),
+                    to_server: target.to_string(),
+                    reason: ShardReassignmentReason::Rebalance,
+                });
+            }
+        }
+    }
+    plans
+}
+
 fn balance_domain(
     domain: &BalanceDomain,
     index: &PlacementIndex,
@@ -469,19 +567,29 @@ fn balance_domain(
     }
 }
 
+fn eligible_for_raft_rebalance(server: &ServerMetaInfo) -> bool {
+    server.state == MetaEntityState::Normal && server.node_id != 0 && !server.reboot_detected
+}
+
 impl SingleNodeMeta {
     /// Live placement targets: Normal-state servers with the location they
     /// declared at registration.
     pub fn placement_targets(&self) -> Vec<PlacementTarget> {
         let state = self.inner.read().expect("meta lock poisoned");
-        Self::placement_targets_from_state(&state)
+        Self::placement_targets_from_state(&state, false)
     }
 
-    fn placement_targets_from_state(state: &MetaState) -> Vec<PlacementTarget> {
+    fn placement_targets_from_state(state: &MetaState, raft_only: bool) -> Vec<PlacementTarget> {
         let mut targets = state
             .servers
             .values()
-            .filter(|server| server.state == MetaEntityState::Normal)
+            .filter(|server| {
+                if raft_only {
+                    eligible_for_raft_rebalance(server)
+                } else {
+                    server.state == MetaEntityState::Normal
+                }
+            })
             .map(|server| PlacementTarget {
                 server_addr: server.server_addr.clone(),
                 location: server.location.clone(),
@@ -536,22 +644,58 @@ impl SingleNodeMeta {
         &self,
         options: AutoRebalanceOptions,
     ) -> Vec<ShardReassignment> {
+        self.plan_placement_rebalance(options, false, &BTreeMap::new())
+    }
+
+    pub(crate) fn plan_raft_placement_rebalance(
+        &self,
+        options: AutoRebalanceOptions,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> Vec<ShardReassignment> {
+        self.plan_placement_rebalance(options, true, projected_replicas)
+    }
+
+    pub(crate) fn rebalance_server_addresses(&self) -> BTreeMap<String, u64> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        state.servers.values().filter(|server| eligible_for_raft_rebalance(server))
+            .map(|server| (server.server_addr.clone(), server.node_id)).collect()
+    }
+
+    fn plan_placement_rebalance(
+        &self,
+        options: AutoRebalanceOptions,
+        balance_only: bool,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> Vec<ShardReassignment> {
         // This planner drops the lock before planning, so it needs names of
         // its own. Copied here, while the lock is still held and the names are
         // still there to copy.
-        let (shard_owners, shard_placement, live_servers) = {
+        let (shard_owners, shard_placement, live_servers, reports) = {
             let state = self.inner.read().expect("meta lock poisoned");
             let owners = rebalance_shard_owners(&state)
                 .into_iter()
                 .map(|(shard_id, owner)| (shard_id, owner.to_string()))
                 .collect::<BTreeMap<_, _>>();
+            let mut reports = BTreeMap::<ShardId, BTreeSet<String>>::new();
+            if balance_only {
+                for server in state.servers.values().filter(|server| eligible_for_raft_rebalance(server)) {
+                    for shard in server.shard_states.iter().filter(|shard| {
+                        shard.loaded && shard.raft_role.is_some_and(|role| !role.is_learner)
+                    }) {
+                        if owners.contains_key(&shard.shard_id) {
+                            reports.entry(shard.shard_id).or_default().insert(server.server_addr.clone());
+                        }
+                    }
+                }
+            }
             (
                 owners,
                 Self::shard_placements_from_state(&state),
-                Self::placement_targets_from_state(&state),
+                Self::placement_targets_from_state(&state, balance_only),
+                reports,
             )
         };
-        compute_placement_aware_rebalance(&shard_owners, &shard_placement, &live_servers, options)
+        compute_placement_rebalance(&shard_owners, &shard_placement, &live_servers, options, balance_only, &reports, projected_replicas)
     }
 }
 
@@ -574,6 +718,69 @@ mod tests {
                 location: (*location).to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn raft_balance_candidates_have_independent_table_budgets() {
+        let shard_owners = owners(&[
+            (1, "offline"),
+            (2, "a"), (3, "a"), (4, "a"),
+            (5, "a"), (6, "a"), (7, "a"),
+        ]);
+        let placements = placement(&[
+            (1, "one", ""),
+            (2, "one", ""), (3, "one", ""), (4, "one", ""),
+            (5, "two", ""), (6, "two", ""), (7, "two", ""),
+        ]);
+        let live = targets(&[("a", ""), ("b", "")]);
+        let options = AutoRebalanceOptions { max_moves: 1, ..Default::default() };
+
+        let general = compute_placement_aware_rebalance(&shard_owners, &placements, &live, options);
+        assert_eq!(general[0].reason, ShardReassignmentReason::OwnerUnavailable);
+        let balance = compute_placement_rebalance(&shard_owners, &placements, &live, options, true, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(balance.len(), 2);
+        assert_eq!(balance.iter().map(|plan| plan.shard_id).collect::<Vec<_>>(), [4, 7]);
+        assert!(balance.iter().all(|plan| plan.reason == ShardReassignmentReason::Rebalance));
+    }
+
+    #[test]
+    fn raft_balance_shares_a_table_budget_across_locations() {
+        let owners = owners(&[(1, "a"), (2, "a"), (3, "c"), (4, "c"), (5, "c"), (6, "c")]);
+        let placements = placement(&[
+            (1, "one", "east"), (2, "one", "east"),
+            (3, "one", "west"), (4, "one", "west"),
+            (5, "two", "west"), (6, "two", "west"),
+        ]);
+        let live = targets(&[("a", "east"), ("b", "east"), ("c", "west"), ("d", "west")]);
+        let reports = owners.iter()
+            .map(|(&id, addr)| (id, BTreeSet::from([addr.clone()])))
+            .collect();
+        let options = AutoRebalanceOptions { max_moves: 1, ..Default::default() };
+        for reports in [&BTreeMap::new(), &reports] {
+            let plans = compute_placement_rebalance(
+                &owners, &placements, &live, options, true, reports, &BTreeMap::new(),
+            );
+            assert_eq!(
+                plans.iter().map(|plan| plan.shard_id).collect::<Vec<_>>(),
+                [2, 6],
+            );
+        }
+    }
+
+    #[test]
+    fn raft_balance_can_move_a_reported_follower_to_an_unoccupied_server() {
+        let owners = owners(&[(1, "c"), (2, "c"), (3, "c")]);
+        let placements = placement(&[(1, "table", ""), (2, "table", ""), (3, "table", "")]);
+        let live = targets(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+        let reports = [1, 2, 3].into_iter()
+            .map(|id| (id, BTreeSet::from(["a".to_string(), "b".to_string()])))
+            .collect();
+        let options = AutoRebalanceOptions { max_moves: 1, ..Default::default() };
+        let plans = compute_placement_rebalance(&owners, &placements, &live, options, true, &reports, &BTreeMap::new());
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].shard_id, 3);
+        assert_eq!(plans[0].from_server.as_deref(), Some("a"));
+        assert_eq!(plans[0].to_server, "c");
     }
 
     /// Every shard `ids` belongs to `table`, pinned to `location` ("" = anywhere).

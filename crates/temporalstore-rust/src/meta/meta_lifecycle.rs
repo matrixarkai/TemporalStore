@@ -37,7 +37,15 @@ impl SingleNodeMeta {
 
     #[doc(hidden)]
     pub fn get_shared_table_topology(&self, request: GetTableTopologyRequest) -> SharedTableTopologyResponse {
-        let response = self.get_table_topology_answered(request);
+        self.get_shared_table_topology_with_routes(request, false)
+    }
+
+    pub(crate) fn get_shared_table_topology_with_routes(
+        &self,
+        request: GetTableTopologyRequest,
+        require_registered_owner: bool,
+    ) -> SharedTableTopologyResponse {
+        let response = self.get_table_topology_answered(request, require_registered_owner);
         if !response.status.ok {
             // The request counter counts a refusal as a query like any other, so
             // a client looping against a name that is not there looked exactly
@@ -50,13 +58,14 @@ impl SingleNodeMeta {
     fn get_table_topology_answered(
         &self,
         request: GetTableTopologyRequest,
+        require_registered_owner: bool,
     ) -> SharedTableTopologyResponse {
         // Timed around the whole answer, lock included: a client waiting on a
         // metaserver that is busy waits for the lock as surely as for the work,
         // and timing only the work would report the metaserver as fast while
         // every caller saw it as slow.
         let started = std::time::Instant::now();
-        let response = self.get_table_topology_timed(request);
+        let response = self.get_table_topology_timed(request, require_registered_owner);
         self.metrics
             .record_topology_latency(started.elapsed().as_micros() as u64);
         response
@@ -65,6 +74,7 @@ impl SingleNodeMeta {
     fn get_table_topology_timed(
         &self,
         request: GetTableTopologyRequest,
+        require_registered_owner: bool,
     ) -> SharedTableTopologyResponse {
         self.counters.topology_query_total.fetch_add(1, Ordering::Relaxed);
         // Resolving a topology only reads. It took the exclusive lock solely to
@@ -122,7 +132,10 @@ impl SingleNodeMeta {
         }
         let mut table_info = table.info.clone();
         let last = table_info.first_shard_id.saturating_add(table_info.shard_count.saturating_sub(1));
-        if state.data_raft_reporters.range(table_info.first_shard_id..=last).next().is_some() {
+        if require_registered_owner
+            || state.data_raft_reporters.range(table_info.first_shard_id..=last).next().is_some()
+            || state.data_raft_shards.range(table_info.first_shard_id..=last).next().is_some()
+        {
             table_info.topology_version = state.topology_version;
         }
         if request.old_topology_version >= table_info.topology_version {
@@ -133,7 +146,7 @@ impl SingleNodeMeta {
                 unchanged: true,
             };
         }
-        let key = (table.info.table_id, request.client_location);
+        let key = (table.info.table_id, request.client_location, require_registered_owner);
         let cached = {
             let mut cache = self.topology_cache.lock().expect("topology cache lock poisoned");
             // Caller-provided locations must not make the cache unbounded.
@@ -146,7 +159,7 @@ impl SingleNodeMeta {
             }
         };
         let build = || {
-            let shards = build_shards(&state, &table.info, &key.1);
+            let shards = build_shards(&state, &table.info, &key.1, require_registered_owner);
             let under_replicated = shards
                 .iter()
                 .filter(|shard| {

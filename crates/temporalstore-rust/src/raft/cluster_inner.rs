@@ -815,6 +815,7 @@ impl RaftClusterInner {
                 continue;
             }
             node.pipeline_state.next_index = next_index;
+            node.pipeline_state.match_index = 0;
             node.pipeline_state.inflight_entries = 0;
             node.pipeline_state.inflight_bytes = 0;
             node.pipeline_state.append_queue_depth = 0;

@@ -1668,6 +1668,23 @@ jobs:
       - name: Networked durability startup fails closed
         run: python3 scripts/check_networked_startup_failure.py target/release/matrixark_rust_datanode
 
+      - name: Distributed rebalance survives metadata leader loss
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
+            --metaserver target/release/matrixark_rust_metaserver --fail-meta --mute-meta \
+            --scoped-raft-rpc --extra-raft-shard --retire-secondary-leader
+          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
+            --extra-raft-shard --secondary-move-only --retire-secondary-leader
+          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
+            --extra-raft-shard --secondary-move-only --retire-secondary-leader --mixed-secondary-handoff
+          python3 tools/test_rebalance_round.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --reported-replicas --offline-owners \
+            --task-interval-ms 500 --fail-on-first-joint
+          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --fail-spare-after-move
+
       - name: Active index gate record accounting checks
         run: |
           set -o pipefail

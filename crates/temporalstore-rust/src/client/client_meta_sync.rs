@@ -336,6 +336,8 @@ impl TemporalStoreClient {
                 topology_version: table.topology_version,
                 refreshed_at: Some(now),
                 shards: routes,
+                raft_shards: shards.iter().filter(|shard| shard.raft_route.is_some())
+                    .map(|shard| shard.shard_id).collect(),
             },
         );
     }

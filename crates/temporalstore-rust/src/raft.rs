@@ -2023,8 +2023,9 @@ where
 
 #[derive(Debug, Clone)]
 pub struct HttpRaftTransport {
-    peers: BTreeMap<RaftNodeId, String>,
+    peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
     options: HttpRequestOptions,
+    shard_id: Option<ShardId>,
     /// Whether replicated batches go out in the binary encoding.
     ///
     /// True everywhere: a receiver sniffs the body and accepts either, so this is the sender's
@@ -2035,19 +2036,32 @@ pub struct HttpRaftTransport {
 
 impl HttpRaftTransport {
     pub fn new(peers: BTreeMap<RaftNodeId, String>) -> Self {
+        Self::with_options(peers, HttpRequestOptions::default())
+    }
+
+    pub fn with_options(peers: BTreeMap<RaftNodeId, String>, options: HttpRequestOptions) -> Self {
+        Self::with_shared_peers(Arc::new(arc_swap::ArcSwap::from_pointee(peers)), options)
+    }
+
+    fn with_shared_peers(
+        peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
+        options: HttpRequestOptions,
+    ) -> Self {
         Self {
             peers,
-            options: HttpRequestOptions::default(),
+            options,
+            shard_id: None,
             binary_replication: true,
         }
     }
 
-    pub fn with_options(peers: BTreeMap<RaftNodeId, String>, options: HttpRequestOptions) -> Self {
-        Self {
-            peers,
-            options,
-            binary_replication: true,
-        }
+    fn scoped_to_shard(mut self, shard_id: Option<ShardId>) -> Self {
+        self.shard_id = shard_id;
+        self
+    }
+
+    fn rpc_path(&self, legacy: &'static str) -> std::borrow::Cow<'static, str> {
+        scoped_raft_rpc_path(self.shard_id, legacy)
     }
 
     /// Send append-entries as JSON, for the test that keeps the receiver's JSON branch covered.
@@ -2056,11 +2070,22 @@ impl HttpRaftTransport {
         self.binary_replication = false;
     }
 
-    fn peer_addr(&self, node_id: RaftNodeId) -> Result<&str, RaftError> {
+    fn peer_addr(&self, node_id: RaftNodeId) -> Result<String, RaftError> {
         self.peers
+            .load()
             .get(&node_id)
-            .map(String::as_str)
+            .cloned()
             .ok_or(RaftError::NodeNotFound(node_id))
+    }
+}
+
+fn scoped_raft_rpc_path(
+    shard_id: Option<ShardId>,
+    legacy: &'static str,
+) -> std::borrow::Cow<'static, str> {
+    match shard_id {
+        Some(shard_id) => format!("/raft/shards/{shard_id}{}", &legacy["/raft".len()..]).into(),
+        None => legacy.into(),
     }
 }
 
@@ -2069,7 +2094,8 @@ impl RaftTransport for HttpRaftTransport {
         &self,
         request: AppendEntriesRequest,
     ) -> Result<AppendEntriesResponse, RaftError> {
-        let addr = self.peer_addr(request.target_id)?.to_string();
+        let addr = self.peer_addr(request.target_id)?;
+        let path = self.rpc_path("/raft/append_entries");
         if self.binary_replication {
             let body = wal_proto::encode_append_entries(&request)
                 .map_err(|err| RaftError::Transport(err.to_string()))?;
@@ -2078,7 +2104,7 @@ impl RaftTransport for HttpRaftTransport {
             let raw = crate::http::request_bytes_with_options(
                 &addr,
                 "POST",
-                "/raft/append_entries",
+                &path,
                 &body,
                 "application/x-protobuf",
                 self.options,
@@ -2089,7 +2115,7 @@ impl RaftTransport for HttpRaftTransport {
         }
         Ok(post_json_with_options(
             &addr,
-            "/raft/append_entries",
+            &path,
             &request,
             self.options,
         )
@@ -2098,8 +2124,8 @@ impl RaftTransport for HttpRaftTransport {
 
     fn request_vote(&self, request: VoteRequest) -> Result<VoteResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
-            "/raft/request_vote",
+            &self.peer_addr(request.target_id)?,
+            &self.rpc_path("/raft/request_vote"),
             &request,
             self.options,
         )
@@ -2111,8 +2137,8 @@ impl RaftTransport for HttpRaftTransport {
         request: InstallSnapshotRequest,
     ) -> Result<InstallSnapshotResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
-            "/raft/install_snapshot",
+            &self.peer_addr(request.target_id)?,
+            &self.rpc_path("/raft/install_snapshot"),
             &request,
             self.options,
         )
@@ -2124,8 +2150,8 @@ impl RaftTransport for HttpRaftTransport {
         request: InstallSnapshotChunkRequest,
     ) -> Result<InstallSnapshotChunkResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
-            "/raft/install_snapshot_chunk",
+            &self.peer_addr(request.target_id)?,
+            &self.rpc_path("/raft/install_snapshot_chunk"),
             &request,
             self.options,
         )
@@ -2313,6 +2339,13 @@ pub struct DistributedRaftReadRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RaftControlLeadershipRequest {
     pub node_id: RaftNodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShardLeadershipHandoffRequest {
+    pub node_id: RaftNodeId,
+    pub leader_id: RaftNodeId,
+    pub term: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3696,6 +3729,13 @@ struct RaftNode {
 pub struct JointConsensusMembership {
     pub old_voters: Vec<RaftNodeId>,
     pub new_voters: Vec<RaftNodeId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRebalancePeerRequest {
+    pub shard_id: ShardId,
+    pub peer: ProductionRaftNode,
+    pub expected_voters: Vec<RaftNodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8246,13 +8286,51 @@ fn push_raft_metric(out: &mut String, name: &str, labels: &[(&str, String)], val
     out.push('\n');
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialShardAssignment {
+    pub shard_id: ShardId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<u64>,
+    pub nodes: Vec<ProductionRaftNode>,
+}
+
+impl InitialShardAssignment {
+    pub fn normalize(&mut self) -> Result<(), &'static str> {
+        self.nodes.sort_unstable_by_key(|node| node.node_id);
+        let mut ids = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        if self.shard_id == 0 || self.nodes.is_empty() || !self.nodes.iter().all(|node| {
+            node.node_id != 0
+                && ids.insert(node.node_id)
+                && addresses.insert(&node.addr)
+                && node.addr.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
+                })
+        }) {
+            return Err("invalid shard voter assignment");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MetaCommand {
     PutShardLocation(ShardLocation),
     RemoveShard(ShardId),
     ApplyMutation(MetaMutation),
     PersistSchedulerState(RaftPersistedSchedulerState),
+    ReserveInitialShardAssignment(InitialShardAssignment),
+    PublishInitialShardAssignment {
+        assignment: InitialShardAssignment,
+        leader_id: RaftNodeId,
+    },
+    PersistShardSchedulerState {
+        expected_generation: Option<u64>,
+        state: RaftPersistedSchedulerState,
+    },
     CommitRebalanceReplacement {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_id: Option<ShardId>,
         generation: u64,
         task_id: u64,
         voters: Vec<RaftNodeId>,
@@ -8266,6 +8344,10 @@ pub struct MetaState {
     pub shards: BTreeMap<ShardId, ShardLocation>,
     #[serde(default)]
     pub scheduler_state: Option<RaftPersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_scheduler_states: BTreeMap<ShardId, RaftPersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial_shard_assignments: BTreeMap<ShardId, InitialShardAssignment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8419,8 +8501,27 @@ fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
 }
 
 impl MetaState {
+    fn selected_shard_scheduler_states(
+        &self,
+        candidates: &BTreeSet<ShardId>,
+    ) -> BTreeMap<ShardId, RaftPersistedSchedulerState> {
+        self.shard_scheduler_states.iter()
+            .filter(|(id, state)| {
+                candidates.contains(id) || state.pending_move.is_some() || !state.scheduler.tasks.is_empty()
+            })
+            .map(|(&id, state)| (id, state.clone()))
+            .collect()
+    }
+
     fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
-        if matches!(command, MetaCommand::PersistSchedulerState(_) | MetaCommand::CommitRebalanceReplacement { .. })
+        if matches!(
+            command,
+            MetaCommand::PersistSchedulerState(_)
+                | MetaCommand::PersistShardSchedulerState { .. }
+                | MetaCommand::ReserveInitialShardAssignment(_)
+                | MetaCommand::PublishInitialShardAssignment { .. }
+                | MetaCommand::CommitRebalanceReplacement { .. }
+        )
             && meta.is_meta_change_muted()
         {
             return SingleNodeMeta::muted_status();
@@ -8488,15 +8589,20 @@ impl MetaState {
                             .map(|(&id, location)| (id, location.clone()))
                             .collect();
                         self.scheduler_state = None;
+                        self.shard_scheduler_states.clear();
                     }
                     _ => {}
                 }
                 status
             }
             MetaCommand::CommitRebalanceReplacement {
-                generation, task_id, voters, data_leader_id, now_ms,
+                shard_id, generation, task_id, voters, data_leader_id, now_ms,
             } => {
-                let Some(current) = &self.scheduler_state else {
+                let current = match shard_id {
+                    Some(shard_id) => self.shard_scheduler_states.get(shard_id),
+                    None => self.scheduler_state.as_ref(),
+                };
+                let Some(current) = current else {
                     return Status::error("scheduler_not_initialized", "partition-set topology is missing");
                 };
                 if current.raft_generation != *generation {
@@ -8508,36 +8614,93 @@ impl MetaState {
                     Ok(next) => next,
                     Err(error) => return Status::error("scheduler_membership_rejected", error.to_string()),
                 };
-                let shard_id = next.topology.shard_id;
-                let Some(leader_addr) = next.topology.member_addr(*data_leader_id) else {
-                    return Status::error("scheduler_membership_rejected", "data leader address is missing");
+                let status = Self::publish_rebalance_route(
+                    &mut self.shards, meta, &current.topology, &next.topology, *data_leader_id,
+                );
+                if !status.ok {
+                    return status;
+                }
+                match shard_id {
+                    Some(shard_id) => {
+                        self.shard_scheduler_states.insert(*shard_id, next);
+                    }
+                    None => self.scheduler_state = Some(next),
+                }
+                Status::ok()
+            }
+            MetaCommand::ReserveInitialShardAssignment(assignment) => {
+                let mut assignment = assignment.clone();
+                if let Err(error) = assignment.normalize() {
+                    return Status::error("bad_request", error);
+                }
+                if !meta.can_reserve_initial_shard(&assignment) {
+                    return Status::error("bootstrap_conflict", "shard is no longer eligible for provisioning");
+                }
+                if let Some(current) = self.initial_shard_assignments.get(&assignment.shard_id) {
+                    return if current == &assignment {
+                        Status::ok()
+                    } else {
+                        Status::error("bootstrap_conflict", "shard already has a voter assignment")
+                    };
+                }
+                self.initial_shard_assignments.insert(assignment.shard_id, assignment);
+                Status::ok()
+            }
+            MetaCommand::PublishInitialShardAssignment { assignment, leader_id } => {
+                let shard_id = assignment.shard_id;
+                let Some(leader) = assignment.nodes.iter().find(|node| node.node_id == *leader_id) else {
+                    return Status::error("bootstrap_conflict", "shard leader is outside the initial voter group");
                 };
-                let Some(location) = meta.get(shard_id).location else {
-                    return Status::error("rebalance_route_conflict", "shard no longer has a route");
-                };
-                if location.state != crate::meta::MetaEntityState::Normal
-                    || !current.topology.members.iter().any(|member| {
-                        member.server_addr == location.server_addr
-                            && current.topology.active_replica_ids.contains(&member.replica_id)
+                if self.initial_shard_assignments.get(&shard_id) != Some(assignment)
+                    || !meta.can_reserve_initial_shard(assignment)
+                {
+                    return Status::error("bootstrap_conflict", "shard reservation cannot be published");
+                }
+                let status = self.apply(meta, &MetaCommand::ApplyMutation(MetaMutation::RegisterShard(
+                    RegisterShardRequest {
+                        shard_id,
+                        server_addr: leader.addr.clone(),
+                        registered_at_ms: leader_time_ms,
+                    },
+                )), leader_time_ms);
+                if status.ok {
+                    self.initial_shard_assignments.remove(&shard_id);
+                }
+                status
+            }
+            MetaCommand::PersistShardSchedulerState { expected_generation, state } => {
+                if let Err(error) = state.validate() {
+                    return Status::error("scheduler_state_rejected", error.to_string());
+                }
+                let shard_id = state.topology.shard_id;
+                if self.scheduler_state.as_ref().is_some_and(|legacy| {
+                    legacy.topology.shard_id == shard_id
+                        && (legacy.pending_move.is_some() || !legacy.scheduler.tasks.is_empty())
+                }) {
+                    return Status::error("scheduler_move_rejected", "shard has a legacy move in flight");
+                }
+                let current = self.shard_scheduler_states.get(&shard_id);
+                if current == Some(state) {
+                    return Status::ok();
+                }
+                if current.map(|current| current.raft_generation) != *expected_generation
+                    || expected_generation.is_some_and(|generation| {
+                        generation.checked_add(1) != Some(state.raft_generation)
                     })
                 {
-                    return Status::error("rebalance_route_conflict", "shard route changed during rebalance");
+                    return Status::error("scheduler_generation_conflict", "shard scheduler generation changed");
                 }
-                if location.server_addr != leader_addr {
-                    let status = meta.reassign_shard_with_reason(shard_id, leader_addr, "rebalance").status;
-                    if !status.ok {
-                        return status;
-                    }
-                }
-                self.shards.insert(shard_id, ShardLocation {
-                    server_addr: leader_addr.to_string(),
-                    ..location
-                });
-                self.scheduler_state = Some(next);
+                self.shard_scheduler_states.insert(shard_id, state.clone());
                 Status::ok()
             }
             MetaCommand::PersistSchedulerState(state) => match state.validate() {
                 Ok(()) => {
+                    if self.shard_scheduler_states.contains_key(&state.topology.shard_id) {
+                        return Status::error(
+                            "scheduler_move_rejected",
+                            "shard has a dedicated scheduler",
+                        );
+                    }
                     if self.scheduler_state.as_ref().is_some_and(|current| {
                         state.topology.shard_id != current.topology.shard_id
                             && (!current.scheduler.tasks.is_empty()
@@ -8564,6 +8727,40 @@ impl MetaState {
                 Err(err) => Status::error("scheduler_state_rejected", err.to_string()),
             },
         }
+    }
+    fn publish_rebalance_route(
+        shards: &mut BTreeMap<ShardId, ShardLocation>,
+        meta: &SingleNodeMeta,
+        current: &crate::rebalance::PartitionSetTopology,
+        next: &crate::rebalance::PartitionSetTopology,
+        data_leader_id: RaftNodeId,
+    ) -> Status {
+        let shard_id = next.shard_id;
+        let Some(leader_addr) = next.member_addr(data_leader_id) else {
+            return Status::error("scheduler_membership_rejected", "data leader address is missing");
+        };
+        let Some(location) = meta.get(shard_id).location else {
+            return Status::error("rebalance_route_conflict", "shard no longer has a route");
+        };
+        if location.state != crate::meta::MetaEntityState::Normal
+            || !current.members.iter().any(|member| {
+                member.server_addr == location.server_addr
+                    && current.active_replica_ids.contains(&member.replica_id)
+            })
+        {
+            return Status::error("rebalance_route_conflict", "shard route changed during rebalance");
+        }
+        if location.server_addr != leader_addr {
+            let status = meta.reassign_shard_with_reason(shard_id, leader_addr, "rebalance").status;
+            if !status.ok {
+                return status;
+            }
+        }
+        shards.insert(shard_id, ShardLocation {
+            server_addr: leader_addr.to_string(),
+            ..location
+        });
+        Status::ok()
     }
 }
 

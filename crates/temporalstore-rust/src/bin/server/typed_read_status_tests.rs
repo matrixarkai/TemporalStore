@@ -74,9 +74,14 @@ impl Rpc {
             read_policy: temporalstore_rust::raft::DataRaftReadPolicy {
                 mode, read_index_timeout_ms: 100, ..Default::default()
             },
-            local_admin_enabled: false, blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
+            local_admin_enabled: false,
+            bootstrap_learner: false,
+            blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
         };
-        let executor = DataNodeExecutor { runtime, raft: Some(raft) };
+        let executor = DataNodeExecutor {
+            runtime,
+            raft: Some(Arc::new(ServerRaftGroups::new(1, std::collections::BTreeMap::from([(1, raft)])))),
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let worker = tokio::spawn(Server::builder()
