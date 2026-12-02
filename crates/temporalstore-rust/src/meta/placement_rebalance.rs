@@ -192,6 +192,16 @@ pub fn compute_placement_aware_rebalance(
     live_servers: &[PlacementTarget],
     options: AutoRebalanceOptions,
 ) -> Vec<ShardReassignment> {
+    compute_placement_rebalance(shard_owners, shard_placement, live_servers, options, false)
+}
+
+fn compute_placement_rebalance(
+    shard_owners: &BTreeMap<ShardId, String>,
+    shard_placement: &BTreeMap<ShardId, ShardPlacement>,
+    live_servers: &[PlacementTarget],
+    options: AutoRebalanceOptions,
+    balance_only: bool,
+) -> Vec<ShardReassignment> {
     let mut plans = Vec::new();
     if live_servers.is_empty() {
         // Nowhere to place shards; leave the map untouched rather than drop routes.
@@ -225,7 +235,7 @@ pub fn compute_placement_aware_rebalance(
     }
 
     // Pass 1 -- evacuate every shard whose owner is no longer live.
-    for (shard_id, current) in shard_owners {
+    for (shard_id, current) in shard_owners.iter().filter(|_| !balance_only) {
         if plans.len() >= options.max_moves {
             return plans;
         }
@@ -246,7 +256,7 @@ pub fn compute_placement_aware_rebalance(
     // Pass 2 -- pull back shards whose live owner sits outside their table's
     // location. Evacuation never catches these: the owner is perfectly healthy,
     // it is just in the wrong place.
-    if options.location_scoped {
+    if !balance_only && options.location_scoped {
         for (shard_id, current) in shard_owners {
             if plans.len() >= options.max_moves {
                 return plans;
@@ -273,10 +283,15 @@ pub fn compute_placement_aware_rebalance(
     // Pass 3 -- balance each domain independently.
     if options.balance_load {
         for domain in build_domains(&index, &state, options).values() {
-            if plans.len() >= options.max_moves {
+            let max_moves = if balance_only {
+                plans.len().saturating_add(options.max_moves)
+            } else {
+                options.max_moves
+            };
+            if plans.len() >= max_moves {
                 return plans;
             }
-            balance_domain(domain, &index, &mut state, &mut plans, options);
+            balance_domain(domain, &index, &mut state, &mut plans, AutoRebalanceOptions { max_moves, ..options });
         }
     }
 
@@ -536,6 +551,18 @@ impl SingleNodeMeta {
         &self,
         options: AutoRebalanceOptions,
     ) -> Vec<ShardReassignment> {
+        self.plan_placement_rebalance(options, false)
+    }
+
+    pub(crate) fn plan_raft_placement_rebalance(&self, options: AutoRebalanceOptions) -> Vec<ShardReassignment> {
+        self.plan_placement_rebalance(options, true)
+    }
+
+    fn plan_placement_rebalance(
+        &self,
+        options: AutoRebalanceOptions,
+        balance_only: bool,
+    ) -> Vec<ShardReassignment> {
         // This planner drops the lock before planning, so it needs names of
         // its own. Copied here, while the lock is still held and the names are
         // still there to copy.
@@ -551,7 +578,7 @@ impl SingleNodeMeta {
                 Self::placement_targets_from_state(&state),
             )
         };
-        compute_placement_aware_rebalance(&shard_owners, &shard_placement, &live_servers, options)
+        compute_placement_rebalance(&shard_owners, &shard_placement, &live_servers, options, balance_only)
     }
 }
 
@@ -574,6 +601,29 @@ mod tests {
                 location: (*location).to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn raft_balance_candidates_are_budgeted_per_domain() {
+        let shard_owners = owners(&[
+            (1, "offline"),
+            (2, "a"), (3, "a"), (4, "a"),
+            (5, "a"), (6, "a"), (7, "a"),
+        ]);
+        let placements = placement(&[
+            (1, "one", ""),
+            (2, "one", ""), (3, "one", ""), (4, "one", ""),
+            (5, "two", ""), (6, "two", ""), (7, "two", ""),
+        ]);
+        let live = targets(&[("a", ""), ("b", "")]);
+        let options = AutoRebalanceOptions { max_moves: 1, ..Default::default() };
+
+        let general = compute_placement_aware_rebalance(&shard_owners, &placements, &live, options);
+        assert_eq!(general[0].reason, ShardReassignmentReason::OwnerUnavailable);
+        let balance = compute_placement_rebalance(&shard_owners, &placements, &live, options, true);
+        assert_eq!(balance.len(), 2);
+        assert_eq!(balance.iter().map(|plan| plan.shard_id).collect::<Vec<_>>(), [4, 7]);
+        assert!(balance.iter().all(|plan| plan.reason == ShardReassignmentReason::Rebalance));
     }
 
     /// Every shard `ids` belongs to `table`, pinned to `location` ("" = anywhere).

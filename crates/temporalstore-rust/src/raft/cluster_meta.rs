@@ -527,10 +527,9 @@ impl MetaRaftCluster {
             .filter(|server| server.state == crate::meta::MetaEntityState::Normal && server.node_id != 0)
             .map(|server| (server.server_addr.clone(), server))
             .collect::<BTreeMap<_, _>>();
-        meta.plan_placement_aware_rebalance(options).into_iter()
+        meta.plan_raft_placement_rebalance(options).into_iter()
             .filter(|plan| shard_id.is_none_or(|id| plan.shard_id == id)
-                && exclude_shard_id != Some(plan.shard_id)
-                && plan.reason == crate::meta::ShardReassignmentReason::Rebalance)
+                && exclude_shard_id != Some(plan.shard_id))
             .filter_map(|plan| targets.get(&plan.to_server).cloned().map(|target| (plan, target)))
             .collect()
     }

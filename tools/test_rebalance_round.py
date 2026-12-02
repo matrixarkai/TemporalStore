@@ -24,6 +24,8 @@ def main():
                         help="unset the planning override and check that no move starts immediately")
     parser.add_argument("--fail-on-first-joint", action="store_true",
                         help="stop the leader as soon as either shard reaches joint consensus")
+    parser.add_argument("--offline-owners", action="store_true",
+                        help="add enough unavailable shard owners to exhaust a shared planner budget")
     args = parser.parse_args()
     if args.interval_ms <= 0:
         parser.error("--interval-ms must be positive")
@@ -110,6 +112,7 @@ def main():
                       TS_SERVER_ADDR=addr, TS_SERVER_JOIN_EMPTY=str(node == nodes[-1]).lower())
         for shard, nodes in groups.items():
             wait_for(f"acknowledged write on shard {shard}", lambda: write_probe(nodes))
+        metadata_spawned = time.monotonic()
         for node in meta_nodes:
             planning = {} if args.verify_default_planning_delay else {
                 "TS_META_AUTO_REBALANCE_INTERVAL_MS": str(args.interval_ms),
@@ -120,6 +123,9 @@ def main():
                   TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.task_interval_ms or args.interval_ms),
                   TS_META_REBALANCE_MAX_MOVES_PER_ROUND="1", **planning)
         mutate("/namespaces", dict(namespace="round"))
+        if args.offline_owners:
+            for shard in range(100, 164):
+                mutate("/register_shard", dict(shard_id=shard, server_addr="127.0.0.1:1"))
         for shard, nodes in groups.items():
             location = f"zone-{shard}"
             for node in nodes:
@@ -131,15 +137,28 @@ def main():
                                    first_shard_id=shard - 13, shard_count=14, replica_count=3,
                                    serving_options=dict(preferred_location=location)))
         if args.verify_default_planning_delay:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
+            first_allowed = metadata_spawned + 300
+            next_heartbeat = 0
+            while time.monotonic() < first_allowed:
+                active = leader()
+                assert active is not None, "metadata leader disappeared during startup-delay test"
+                if time.monotonic() >= next_heartbeat:
+                    for nodes in groups.values():
+                        for node in nodes:
+                            mutate("/servers/heartbeat", dict(server_addr=addresses[node]))
+                    next_heartbeat = time.monotonic() + 5
                 for shard, nodes in groups.items():
                     result = request(addresses[nodes[0]], "/raft/rebalance/membership")
                     assert result["joint"] is None and result["voters"] == list(nodes[:3]), result
-                    route = request(addresses[leader()], f"/shards/{shard}")["location"]["server_addr"]
+                    route = request(addresses[active], f"/shards/{shard}")["location"]["server_addr"]
                     assert route == addresses[nodes[2]], route
-                time.sleep(0.2)
-            print("No placement move started during the 15-second observation window.", flush=True)
+                time.sleep(min(0.5, max(0, first_allowed - time.monotonic())))
+            for shard, nodes in groups.items():
+                wait_for(f"replacement voters after the default interval for shard {shard}",
+                         lambda: membership(nodes, False))
+            elapsed = time.monotonic() - metadata_spawned
+            print(f"Both shards kept their original routes and voters until the default interval. "
+                  f"Replacement voters observed after {elapsed:.2f} seconds.", flush=True)
             return
         joint_condition = any if args.fail_on_first_joint else all
         try:
