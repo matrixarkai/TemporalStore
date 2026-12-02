@@ -5,6 +5,24 @@
 use super::*;
 use crate::index_log::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 
+/// PROCESS-WIDE, as the drain plant is: an install may run on a thread other than the test's.
+#[cfg(test)]
+static INSTALL_KEEPS_SENDER_LOG_IDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static INSTALL_STAMPS_FRONTIER_ABOVE_ANCHOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// TEST ONLY: the install leaves the sender's log ids in the placements instead of rewriting them.
+#[cfg(test)]
+pub(crate) fn install_keeps_sender_log_ids_for_test(keep: bool) {
+    INSTALL_KEEPS_SENDER_LOG_IDS.store(keep, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// TEST ONLY: the install stamps the applied frontier one above the last record shipped.
+#[cfg(test)]
+pub(crate) fn install_stamps_frontier_above_anchor_for_test(above: bool) {
+    INSTALL_STAMPS_FRONTIER_ABOVE_ANCHOR.store(above, std::sync::atomic::Ordering::SeqCst);
+}
+
 // Only an owned durable image, before it is served or its WAL suffix is replayed.
 // Locators, deletion authority, generations, model maps and deadlines remain intact.
 pub(super) fn clear_durable_image_dirty_flags(shard: &mut ShardState) {
@@ -184,6 +202,99 @@ impl TemporalEngine {
         }
         snapshot.applied_wal_sequence = Some(0);
         snapshot.wal_resident_blocks.clear();
+        self.install_index_bytes(shard_id, &serialize_index(&snapshot), routing_range)
+    }
+
+    /// Install an index that may name log-resident values, together with the log records those values
+    /// live in. With no records this is [`Self::install_index_bytes_in_empty_wal`], which refuses an
+    /// index that depends on log frames.
+    ///
+    /// With records: each is appended to this (empty) log at the sequence the sender gave it, the log
+    /// is made durable, and the index is installed with
+    ///   * its placements REWRITTEN to this log: a placement is a log id and a sequence, and the log id
+    ///     is a position in the sender's log, which this log does not share (it starts at the first
+    ///     record shipped). The sequence is shared, so each placement takes the log id this log gave
+    ///     the record at its sequence. A placement for a sequence the tail does not hold is refused.
+    ///   * its applied frontier set to the last record shipped, which the sender guarantees is its
+    ///     anchor: records after it are replayed on load, and this log numbers its next write after it.
+    pub(crate) fn install_index_bytes_with_log_tail(
+        &self,
+        shard_id: ShardId,
+        bytes: &[u8],
+        routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
+        log_tail: &[Vec<u8>],
+    ) -> Result<(), std::io::Error> {
+        if log_tail.is_empty() {
+            return self.install_index_bytes_in_empty_wal(shard_id, bytes, routing_range);
+        }
+        let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        if self.shards.handle(shard_id).is_some()
+            || self.wal_store.stats_without_rescan(shard_id).last_sequence != 0
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "an index with a log tail requires an unloaded shard and an empty local WAL"));
+        }
+        let mut snapshot = decode_index_bytes(bytes).map_err(|err| invalid(err.to_string()))?;
+        let mut log_id_of_sequence = std::collections::BTreeMap::<u64, u64>::new();
+        let mut last_sequence = 0u64;
+        for line in log_tail {
+            let record = crate::wal::decode_wal_line(line).map_err(|err| invalid(err.to_string()))?;
+            if record.shard_id != shard_id {
+                return Err(invalid(format!(
+                    "a log tail record belongs to shard {}, not shard {shard_id}", record.shard_id
+                )));
+            }
+            if record.sequence <= last_sequence {
+                return Err(invalid(format!(
+                    "the log tail is not in increasing sequence order: {} after {last_sequence}", record.sequence
+                )));
+            }
+            let sequence = record.sequence;
+            let report = self.wal_store.append_replayed_record(record).map_err(std::io::Error::other)?;
+            if !report.appended {
+                return Err(invalid(format!("the log tail record at sequence {sequence} was not appended")));
+            }
+            last_sequence = sequence;
+        }
+        // The tail is the only copy of the log-resident values on this node: durable before it serves.
+        self.wal_store.flush(shard_id).map_err(std::io::Error::other)?;
+        // WHERE EACH RECORD LANDED, READ BACK FROM THIS LOG. The append report's offset is a position in
+        // the active FILE (header included), not a log id, and the log id of a record is what a
+        // placement names; asking the log itself for its (log id, record) pairs is the one way the
+        // placements are built from the same numbers a load will use.
+        let (landed, truncated) = self.wal_store
+            .scan_decoded(shard_id, 0, u64::MAX, u64::MAX)
+            .map_err(std::io::Error::other)?;
+        if truncated || landed.len() != log_tail.len() {
+            return Err(invalid(format!(
+                "the log tail was appended as {} records and read back as {}", log_tail.len(), landed.len()
+            )));
+        }
+        for (log_id, record) in &landed {
+            log_id_of_sequence.insert(record.sequence, *log_id);
+        }
+        #[cfg(test)]
+        let keep_sender_log_ids = INSTALL_KEEPS_SENDER_LOG_IDS.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let keep_sender_log_ids = false;
+        for placement in snapshot.wal_resident_blocks.values_mut() {
+            if keep_sender_log_ids {
+                continue;
+            }
+            let Some(log_id) = log_id_of_sequence.get(&placement.sequence) else {
+                return Err(invalid(format!(
+                    "the index places a block at sequence {}, which the log tail does not hold", placement.sequence
+                )));
+            };
+            placement.log_id = *log_id;
+        }
+        #[cfg(test)]
+        let last_sequence = if INSTALL_STAMPS_FRONTIER_ABOVE_ANCHOR.load(std::sync::atomic::Ordering::SeqCst) {
+            last_sequence + 1
+        } else {
+            last_sequence
+        };
+        snapshot.applied_wal_sequence = Some(last_sequence);
         self.install_index_bytes(shard_id, &serialize_index(&snapshot), routing_range)
     }
 

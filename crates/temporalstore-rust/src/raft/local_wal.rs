@@ -261,6 +261,7 @@ impl LocalRaftWal {
                     owner_shard_id: slab.owner_shard_id,
                 })
                 .collect(),
+            log_tail: message.log_tail,
         });
         snapshot.state_image_externalized = false;
         Ok(())
