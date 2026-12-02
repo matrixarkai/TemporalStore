@@ -118,6 +118,7 @@ fn handle_server_raft_route(
                     "term": term,
                     "voters": membership.voters,
                     "joint": joint,
+                    "bootstrap_learner": state.bootstrap_learner,
                 })),
                 None => json_response(409, &Status::error(
                     "membership_unstable", "shard membership is not stable",

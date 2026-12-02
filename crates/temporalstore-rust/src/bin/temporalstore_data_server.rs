@@ -800,7 +800,9 @@ fn main() {
                 write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid Raft peer token"));
                 return StreamAction::Handled;
             }
-            if (matches!(head.path.as_str(), "/raft/bootstrap_shard" | "/raft/load_initial_shard")
+            if (matches!(head.path.as_str(),
+                "/raft/bootstrap_shard" | "/raft/load_initial_shard"
+                    | "/raft/rebalance/register_peer" | "/raft/rebalance/bootstrap_learner")
                 || scoped_raft_route == Some("control/transfer_leader"))
                 && (rebalance_admin_token.is_none() || head.bearer_token != rebalance_admin_token)
             {
@@ -1064,7 +1066,7 @@ fn main() {
                             status: Status::error("bootstrap_unavailable", "Raft bootstrap is unavailable"),
                         });
                     };
-                    let result = bootstrap.load_initial(req, groups, &engine, |req| {
+                    let result = bootstrap.load_initial(req, groups, &engine, false, |req| {
                         load_with_shared_storage(&runtime, &handler_replicator, &handler_block_runtime, &engine, req)
                     });
                     json_response(200, &result)
@@ -1073,9 +1075,18 @@ fn main() {
             },
             ("POST", "/load") => match parse_json::<LoadShardRequest>(&request.body) {
                 Ok(req) => {
-                    let load_response = load_with_shared_storage(
+                    let load = |req| load_with_shared_storage(
                         &runtime, &handler_replicator, &handler_block_runtime, &engine, req,
                     );
+                    let load_response = match &raft_groups {
+                        Some(groups) if groups.for_shard(req.shard_id).is_ok_and(|group| group.bootstrap_learner) => {
+                            match &groups.bootstrap {
+                                Some(bootstrap) => bootstrap.load_initial(req, groups, &engine, true, load),
+                                None => load(req),
+                            }
+                        }
+                        _ => load(req),
+                    };
                     json_response(200, &load_response)
                 }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
@@ -3118,6 +3129,7 @@ struct ServerRaftState {
     raft_shard_id: ShardId,
     read_policy: DataRaftReadPolicy,
     local_admin_enabled: bool,
+    bootstrap_learner: bool,
     blocked_peers: Arc<Mutex<BTreeSet<RaftNodeId>>>,
 }
 
@@ -3150,11 +3162,26 @@ impl ServerRaftGroups {
         if request.path == "/raft/load_initial_shard" {
             return None;
         }
-        if request.method == "POST" && request.path == "/raft/bootstrap_shard" {
+        if request.method == "POST"
+            && matches!(request.path.as_str(), "/raft/bootstrap_shard" | "/raft/rebalance/bootstrap_learner")
+        {
+            let learner = request.path == "/raft/rebalance/bootstrap_learner";
             let status = match (&self.bootstrap, parse_json(&request.body)) {
                 (_, Err(error)) => Status::error("bad_request", error.to_string()),
-                (Some(bootstrap), Ok(assignment)) => bootstrap.install(&self.groups, assignment),
+                (Some(bootstrap), Ok(assignment)) => bootstrap.install(&self.groups, assignment, learner),
                 (None, Ok(_)) => Status::error("bootstrap_unavailable", "Raft bootstrap is unavailable"),
+            };
+            return Some(json_response(200, &status));
+        }
+        if request.method == "POST" && request.path == "/raft/rebalance/register_peer" {
+            let peer = match parse_json::<temporalstore_rust::raft::RegisterRebalancePeerRequest>(&request.body) {
+                Ok(peer) => peer,
+                Err(err) => return Some(json_response(400, &Status::error("bad_request", err.to_string()))),
+            };
+            let status = match self.for_shard(peer.shard_id) {
+                Ok(group) => group.runtime.register_rebalance_peer(peer)
+                    .map_or_else(|err| Status::error("raft_error", err.to_string()), |()| Status::ok()),
+                Err(status) => status,
             };
             return Some(json_response(200, &status));
         }
@@ -3317,10 +3344,12 @@ fn start_server_raft_group(
     block_store_options: BlockStoreOptions,
     block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
     require_scoped_rpc: bool,
-    assigned_nodes: Option<Vec<ProductionRaftNode>>,
+    assignment: Option<(Vec<ProductionRaftNode>, bool)>,
 ) -> Result<ServerRaftState, temporalstore_rust::RaftError> {
-    let uses_startup_membership = assigned_nodes.is_none();
-    let nodes = assigned_nodes.unwrap_or_else(|| parse_raft_nodes(advertised_addr, local_node_id, raft_shard_id));
+    let uses_startup_membership = assignment.is_none();
+    let (nodes, bootstrap_learner) = assignment.unwrap_or_else(|| {
+        (parse_raft_nodes(advertised_addr, local_node_id, raft_shard_id), false)
+    });
     // Reads TS_RAFT_AUTH_TOKEN plus TS_RAFT_SECURITY_MODE/cert paths for process auth.
     let security = production_raft_security_from_env(
         "local-raft-token",
@@ -3380,7 +3409,9 @@ fn start_server_raft_group(
     } else {
         runtime
     };
-    if let Some(learners) = std::env::var(format!("TS_RAFT_INITIAL_LEARNERS_{raft_shard_id}"))
+    if bootstrap_learner {
+        runtime.initialize_rebalance_learners(&BTreeSet::from([local_node_id]))?;
+    } else if let Some(learners) = std::env::var(format!("TS_RAFT_INITIAL_LEARNERS_{raft_shard_id}"))
         .or_else(|_| std::env::var("TS_RAFT_INITIAL_LEARNERS")).ok().filter(|_| uses_startup_membership)
     {
         let learners = learners.split(',').filter(|id| !id.trim().is_empty())
@@ -3397,6 +3428,7 @@ fn start_server_raft_group(
         raft_shard_id,
         read_policy: data_raft_read_policy_from_env(),
         local_admin_enabled: env_bool("TS_RAFT_ENABLE_LOCAL_ADMIN", false),
+        bootstrap_learner,
         blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
     })
 }
@@ -3513,6 +3545,10 @@ fn send_heartbeat(
             let Ok(raft) = groups.for_shard(shard.shard_id) else { continue };
             let status = raft.runtime.status();
             let Some(node) = status.nodes.iter().find(|node| node.node_id == raft.local_node_id) else { continue };
+            // A witness can vote but has no replica data to serve.
+            if node.replica_role == temporalstore_rust::raft::RaftReplicaRole::Witness {
+                shard.loaded = false;
+            }
             shard.raft_role = Some(temporalstore_rust::meta::DataRaftShardRole {
                 term: node.current_term,
                 is_leader: status.leader_id == raft.local_node_id
@@ -5756,6 +5792,7 @@ mod tests {
             raft_shard_id: 1,
             read_policy: DataRaftReadPolicy::default(),
             local_admin_enabled,
+            bootstrap_learner: false,
             blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }

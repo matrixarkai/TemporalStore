@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError
 
 from test_rebalance_failover import admin_token, request, wait_for
 
@@ -24,6 +25,12 @@ def main():
     parser.add_argument("--planning-interval-ms", type=int, default=500)
     parser.add_argument("--max-moves-per-round", type=int, default=8)
     parser.add_argument("--fail-spare-after-move", action="store_true")
+    parser.add_argument("--unconfigured-spare", action="store_true",
+                        help="add a spare that is absent from every table shard's initial peers")
+    parser.add_argument("--verify-raft-replica-publication", action="store_true",
+                        help="verify routing before spare admission and after voter reports disappear")
+    parser.add_argument("--fail-meta-after-learner-bootstrap", action="store_true",
+                        help="stop the metaserver leader once the new spare opens a learner")
     parser.add_argument("--provision-failover", action="store_true",
                         help="provision a new shard across a metaserver leader failure")
     args = parser.parse_args()
@@ -31,6 +38,8 @@ def main():
         parser.error("planning interval must be positive")
     if args.max_moves_per_round <= 0:
         parser.error("moves per round must be positive")
+    if args.fail_meta_after_learner_bootstrap and not args.unconfigured_spare:
+        parser.error("learner bootstrap failover requires an unconfigured spare")
     root = Path(tempfile.mkdtemp(prefix="rebalance-spare-"))
     print(f"Logs at {root}", flush=True)
     with ExitStack() as sockets:
@@ -52,7 +61,7 @@ def main():
         config = dict(os.environ, TS_META_ADMIN_TOKEN=admin_token, **settings)
         for key in ("TS_SERVER_GRPC_BIND_ADDR", "TS_META_GRPC_BIND_ADDR"):
             config.pop(key, None)
-        with (directory / "process.log").open("wb") as log:
+        with (directory / "process.log").open("ab") as log:
             processes[node] = subprocess.Popen([binary.resolve()], env=config, cwd=directory,
                                                stdout=log, stderr=subprocess.STDOUT)
 
@@ -77,16 +86,23 @@ def main():
         return wait_for(f"metadata mutation {path}", submit)
 
     def start_data(node):
+        unconfigured = args.unconfigured_spare or args.verify_raft_replica_publication
+        new_spare = unconfigured and node == 4
+        startup_shard = "99" if new_spare else "1"
+        startup_peers = (4,) if new_spare else data_nodes[:3] if unconfigured else data_nodes
+        spare_zone = "zone4" if args.verify_raft_replica_publication else "zone1"
         start(node, args.datanode, TS_SERVER_RAFT="true", TS_RAFT_SHARD_SCOPED_RPC="true",
-              TS_RAFT_NODE_ID=str(node), TS_RAFT_SHARD_ID="1", TS_SHARD_ID="1",
-              TS_RAFT_ADDITIONAL_SHARD_IDS="2,3,4,5,6,7,8", TS_RAFT_NODES=peers(data_nodes),
-              TS_RAFT_INITIAL_LEARNERS="4", TS_SERVER_JOIN_EMPTY="true",
+              TS_RAFT_NODE_ID=str(node), TS_RAFT_SHARD_ID=startup_shard, TS_SHARD_ID=startup_shard,
+              TS_RAFT_ADDITIONAL_SHARD_IDS="" if new_spare else "2,3,4,5,6,7,8",
+              TS_RAFT_NODES=peers(startup_peers),
+              TS_RAFT_INITIAL_LEARNERS="" if unconfigured else "4",
+              TS_SERVER_JOIN_EMPTY="true",
               TS_RAFT_WAL_DIR=str(root / str(node) / "raft"), TS_SERVER_NODE_ID=str(node),
               TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
-              TS_SERVER_LOCATION={1: "zone1", 2: "zone2", 3: "zone3", 4: "zone1"}[node],
+              TS_SERVER_LOCATION={1: "zone1", 2: "zone2", 3: "zone3", 4: spare_zone}[node],
               TS_META_ADDR=meta_addr, TS_SERVER_HEARTBEAT_INTERVAL_MS="250",
               TS_META_HTTP_ENDPOINTS=",".join(addresses[node] for node in meta_nodes)
-              if args.provision_failover else "")
+              if args.provision_failover or args.fail_meta_after_learner_bootstrap else "")
 
     def group(shard, nodes):
         observed = [request(addresses[node], f"/raft/shards/{shard}/rebalance/membership")
@@ -269,14 +285,84 @@ def main():
         print("Initial placement has 24 voters, eight on each of three endpoints.", flush=True)
         started = time.monotonic()
         start_data(4)
-        wait_for("spare serves all eight Raft groups", lambda: all(
-            request(addresses[4], f"/raft/shards/{shard}/status") for shard in shards))
+        wait_for("spare registers with metadata", lambda: any(
+            server["node_id"] == 4 for server in request(meta_leader(), "/servers")["servers"]))
         ready = time.monotonic()
+        if args.verify_raft_replica_publication:
+            wait_for("cross-zone spare is eligible for placement", lambda: any(
+                server["node_id"] == 4 and server["state"] == "normal"
+                for server in request(meta_leader(), "/servers")["servers"]
+            ))
+
+            def table_routes():
+                address = meta_leader()
+                if not address:
+                    return
+                result = request(address, "/tables/topology",
+                                 dict(namespace="round", table_name="balanced"))
+                entries = result.get("shards", [])
+                if result["status"]["ok"] and len(entries) == len(shards):
+                    return entries
+
+            expected = {addresses[node] for node in data_nodes[:3]}
+            wait_for("metadata publishes only the three serving voters for every shard", lambda: (
+                (entries := table_routes()) and all(
+                    entry.get("raft_route") and set(entry["replicas"]) == expected for entry in entries
+                )
+            ))
+            assert placement(data_nodes[:3]) == initial
+            print("Metadata excluded the unassigned cross-zone spare from all eight shard routes.")
+            for node in data_nodes[:3]:
+                processes[node].terminate()
+                processes[node].wait(timeout=5)
+                mutate("/servers/register", dict(server_addr=addresses[node], grpc_addr=None,
+                       node_id=node, location=f"zone{node}", binary_version="", numa_nodes=[],
+                       registered_at_ms=0))
+            withdrawn = wait_for("table topology after voter reports disappear", table_routes)
+            assert all(
+                not entry["replicas"] and entry["primary"] is None and entry.get("raft_route")
+                and entry["raft_route"]["endpoint"] is None for entry in withdrawn
+            ), withdrawn
+            print("Metadata withdrew all Raft shard routes after the last voter report disappeared.")
+            return
+        if args.unconfigured_spare:
+            for node, path in ((4, "/raft/rebalance/bootstrap_learner"),
+                               (1, "/raft/rebalance/register_peer")):
+                try:
+                    request(addresses[node], path, {}, authenticate=False)
+                except HTTPError as error:
+                    assert error.code == 401, (path, error)
+                else:
+                    raise AssertionError(f"{path} accepted an unauthenticated request")
+        if args.fail_meta_after_learner_bootstrap:
+            def bootstrapped_learner():
+                for shard in shards:
+                    try:
+                        membership = request(addresses[4], f"/raft/shards/{shard}/rebalance/membership")
+                    except OSError:
+                        continue
+                    if (membership.get("bootstrap_learner") and membership["voters"] == [1, 2, 3]
+                            and membership["joint"] is None):
+                        return shard
+
+            learner = wait_for("spare opens a learner before joining the voter set",
+                               bootstrapped_learner, poll_interval=0.05)
+            leader_addr = wait_for("metadata leader before learner failover", meta_leader)
+            leader_node = next(node for node in meta_nodes if addresses[node] == leader_addr)
+            processes[leader_node].terminate()
+            processes[leader_node].wait(timeout=5)
+            wait_for("new metadata leader after learner bootstrap", meta_leader)
+            print(f"Stopped metadata leader after learner bootstrap on shard {learner}.", flush=True)
 
         def converged():
-            membership = placement(data_nodes)
-            if not membership:
-                return
+            membership = {}
+            for shard in shards:
+                voters = group(shard, data_nodes[:3])
+                if voters is None:
+                    return
+                if 4 in voters and group(shard, data_nodes) != voters:
+                    return
+                membership[shard] = voters
             counts = Counter(node for voters in membership.values() for node in voters)
             if counts == {1: 4, 2: 8, 3: 8, 4: 4}:
                 return membership
@@ -315,8 +401,19 @@ def main():
                 assert source["info"]["load_version"] == 1, (shard, source)
                 assert target["status"]["code"] == "shard_not_found", (shard, target)
         print(f"Moved shards {moved} in {elapsed:.3f}s after spare launch and verified all eight values.")
-        print(f"Spare ready at {ready - started:.3f}s, voters converged at "
+        print(f"Spare registered at {ready - started:.3f}s, voters converged at "
               f"{membership_committed - started:.3f}s, and lifecycle converged at {elapsed:.3f}s.")
+        if args.unconfigured_spare:
+            processes[4].terminate()
+            processes[4].wait(timeout=5)
+            start_data(4)
+            for shard in moved:
+                info = wait_for(f"spare restores serving shard {shard}", lambda: (
+                    request(addresses[4], f"/get_info/{shard}").get("info")
+                ))
+                assert info["loaded"] and info["load_version"] == 2, info
+            assert wait_for("replacement voters recover after restart", converged) == final
+            print("Verified all moved shards remained serving after the spare restarted.")
         if args.fail_spare_after_move:
             processes[4].terminate()
             processes[4].wait(timeout=5)
@@ -348,6 +445,13 @@ def main():
                     shard, dict(kind="string_get", key="spare-probe")))
                 assert value["value"] == [shard], value
             print("Verified SDK routes and readbacks on all four moved shards after spare loss.")
+        if args.unconfigured_spare:
+            processes[2].terminate()
+            processes[2].wait(timeout=5)
+            start_data(2)
+            wait_for("existing voter restores the admitted peer after restart",
+                     lambda: placement(data_nodes[:3]) == final)
+            print("Verified an original voter restored the new voter endpoint after restart.")
     finally:
         for proc in processes.values():
             if proc.poll() is None:

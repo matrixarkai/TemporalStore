@@ -132,7 +132,10 @@ impl SingleNodeMeta {
         }
         let mut table_info = table.info.clone();
         let last = table_info.first_shard_id.saturating_add(table_info.shard_count.saturating_sub(1));
-        if require_registered_owner || state.data_raft_reporters.range(table_info.first_shard_id..=last).next().is_some() {
+        if require_registered_owner
+            || state.data_raft_reporters.range(table_info.first_shard_id..=last).next().is_some()
+            || state.data_raft_shards.range(table_info.first_shard_id..=last).next().is_some()
+        {
             table_info.topology_version = state.topology_version;
         }
         if request.old_topology_version >= table_info.topology_version {

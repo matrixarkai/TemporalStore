@@ -59,6 +59,7 @@ impl SingleNodeMeta {
             shards: snapshot.shards.into_iter().collect(),
             servers: snapshot.servers,
             data_raft_reporters: BTreeMap::new(),
+            data_raft_shards: snapshot.data_raft_shards,
             proxies: snapshot.proxies,
             proxy_groups: snapshot.proxy_groups,
             namespaces: snapshot.namespaces,
@@ -89,6 +90,11 @@ impl SingleNodeMeta {
             for shard in server.shard_states.iter().filter(|shard| shard.raft_role.is_some()) {
                 restored.data_raft_reporters.entry(shard.shard_id)
                     .or_default().insert(addr.clone());
+            }
+        }
+        for &shard_id in restored.data_raft_reporters.keys() {
+            if let Some(table_id) = table_for_shard(&restored, shard_id).map(|table| table.info.table_id) {
+                restored.data_raft_shards.insert(shard_id, table_id);
             }
         }
         Ok(restored)
@@ -142,6 +148,7 @@ impl MetaSnapshot {
     pub(crate) fn from_state(state: &MetaState, counters: &MetaCounters) -> Self {
         MetaSnapshot {
             format_version: 1,
+            data_raft_shards: state.data_raft_shards.clone(),
             created_at_ms: now_ms(),
             shards: state
                 .shards

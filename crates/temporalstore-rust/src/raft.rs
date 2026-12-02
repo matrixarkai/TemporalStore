@@ -2023,7 +2023,7 @@ where
 
 #[derive(Debug, Clone)]
 pub struct HttpRaftTransport {
-    peers: BTreeMap<RaftNodeId, String>,
+    peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
     options: HttpRequestOptions,
     shard_id: Option<ShardId>,
     /// Whether replicated batches go out in the binary encoding.
@@ -2036,15 +2036,17 @@ pub struct HttpRaftTransport {
 
 impl HttpRaftTransport {
     pub fn new(peers: BTreeMap<RaftNodeId, String>) -> Self {
-        Self {
-            peers,
-            options: HttpRequestOptions::default(),
-            shard_id: None,
-            binary_replication: true,
-        }
+        Self::with_options(peers, HttpRequestOptions::default())
     }
 
     pub fn with_options(peers: BTreeMap<RaftNodeId, String>, options: HttpRequestOptions) -> Self {
+        Self::with_shared_peers(Arc::new(arc_swap::ArcSwap::from_pointee(peers)), options)
+    }
+
+    fn with_shared_peers(
+        peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
+        options: HttpRequestOptions,
+    ) -> Self {
         Self {
             peers,
             options,
@@ -2068,10 +2070,11 @@ impl HttpRaftTransport {
         self.binary_replication = false;
     }
 
-    fn peer_addr(&self, node_id: RaftNodeId) -> Result<&str, RaftError> {
+    fn peer_addr(&self, node_id: RaftNodeId) -> Result<String, RaftError> {
         self.peers
+            .load()
             .get(&node_id)
-            .map(String::as_str)
+            .cloned()
             .ok_or(RaftError::NodeNotFound(node_id))
     }
 }
@@ -2091,7 +2094,7 @@ impl RaftTransport for HttpRaftTransport {
         &self,
         request: AppendEntriesRequest,
     ) -> Result<AppendEntriesResponse, RaftError> {
-        let addr = self.peer_addr(request.target_id)?.to_string();
+        let addr = self.peer_addr(request.target_id)?;
         let path = self.rpc_path("/raft/append_entries");
         if self.binary_replication {
             let body = wal_proto::encode_append_entries(&request)
@@ -2121,7 +2124,7 @@ impl RaftTransport for HttpRaftTransport {
 
     fn request_vote(&self, request: VoteRequest) -> Result<VoteResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
+            &self.peer_addr(request.target_id)?,
             &self.rpc_path("/raft/request_vote"),
             &request,
             self.options,
@@ -2134,7 +2137,7 @@ impl RaftTransport for HttpRaftTransport {
         request: InstallSnapshotRequest,
     ) -> Result<InstallSnapshotResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
+            &self.peer_addr(request.target_id)?,
             &self.rpc_path("/raft/install_snapshot"),
             &request,
             self.options,
@@ -2147,7 +2150,7 @@ impl RaftTransport for HttpRaftTransport {
         request: InstallSnapshotChunkRequest,
     ) -> Result<InstallSnapshotChunkResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
+            &self.peer_addr(request.target_id)?,
             &self.rpc_path("/raft/install_snapshot_chunk"),
             &request,
             self.options,
@@ -3726,6 +3729,13 @@ struct RaftNode {
 pub struct JointConsensusMembership {
     pub old_voters: Vec<RaftNodeId>,
     pub new_voters: Vec<RaftNodeId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRebalancePeerRequest {
+    pub shard_id: ShardId,
+    pub peer: ProductionRaftNode,
+    pub expected_voters: Vec<RaftNodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

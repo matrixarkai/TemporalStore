@@ -1735,6 +1735,52 @@ fn cache_reclamation_preserves_new_writes_and_respects_the_table_budget() {
 }
 
 #[test]
+fn production_rebalance_peer_survives_restart_without_changing_voters() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = ProductionRaftRuntimeOptions {
+        engine: ProductionRaftEngineKind::TemporalRaft,
+        shard_id: 91,
+        local_node_id: 1,
+        nodes: (1..=3).map(|node_id| ProductionRaftNode {
+            node_id,
+            addr: format!("127.0.0.1:{}", 19100 + node_id),
+        }).collect(),
+        wal_dir: directory.path().display().to_string(),
+        config: RaftConfig::default(),
+        rpc: RaftRpcRuntimeOptions::default(),
+        security: ProductionRaftSecurity::plaintext_for_local_chaos("token"),
+        heartbeat_interval_ms: 100,
+        election_tick_ms: 10,
+        max_catchup_entries_per_heartbeat: 64,
+        allow_plaintext_for_local_chaos: true,
+        snapshot_check_interval_ms: 0,
+    };
+    let runtime = ProductionRaftRuntime::start(options.clone()).unwrap();
+    let original_voters = runtime.cluster().rebalance_membership_observation(91).unwrap().0.voters;
+    let addr = "127.0.0.1:19104";
+    let request = |node_id, addr: &str| RegisterRebalancePeerRequest {
+        shard_id: 91,
+        peer: ProductionRaftNode { node_id, addr: addr.to_owned() },
+        expected_voters: original_voters.clone(),
+    };
+    let mut stale = request(4, addr);
+    stale.expected_voters.pop();
+    assert!(runtime.register_rebalance_peer(stale).is_err());
+    assert!(runtime.register_rebalance_peer(request(4, "127.0.0.1:0")).is_err());
+    runtime.register_rebalance_peer(request(4, addr)).unwrap();
+    runtime.register_rebalance_peer(request(4, addr)).unwrap();
+    assert!(runtime.register_rebalance_peer(request(4, "127.0.0.1:19105")).is_err());
+    assert!(runtime.register_rebalance_peer(request(5, addr)).is_err());
+    for current in [runtime, ProductionRaftRuntime::start(options).unwrap()] {
+        let cluster = current.cluster();
+        assert_eq!(cluster.rebalance_membership_observation(91).unwrap().0.voters, original_voters);
+        assert_eq!(cluster.status().nodes.iter().find(|node| node.node_id == 4).unwrap().replica_role,
+            RaftReplicaRole::Learner);
+        assert!(current.peer_addrs().iter().any(|peer| peer == addr));
+    }
+}
+
+#[test]
 fn production_raft_runtime_validates_security_timer_and_chaos_contracts() {
     let dir = tempfile::tempdir().unwrap();
     let options = ProductionRaftRuntimeOptions {

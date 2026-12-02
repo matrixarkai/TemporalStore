@@ -358,6 +358,7 @@ impl SingleNodeMeta {
             if let Some(record) = state.tables.get(key) {
                 let info = record.info.clone();
                 state.forget_table_range(key, &info);
+                state.data_raft_shards.retain(|_, table_id| *table_id != info.table_id);
             }
             state.tables.remove(key);
             state.dropped_since_ms.remove(&dropped_key("table", key));

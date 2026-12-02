@@ -1904,6 +1904,8 @@ pub(crate) struct MetaState {
     servers: BTreeMap<String, ServerMetaInfo>,
     #[serde(default)]
     data_raft_reporters: BTreeMap<ShardId, BTreeSet<String>>,
+    #[serde(default)]
+    data_raft_shards: BTreeMap<ShardId, u64>,
     proxies: BTreeMap<String, ProxyMetaInfo>,
     proxy_groups: BTreeMap<String, ProxyGroupInfo>,
     namespaces: BTreeMap<String, MetaEntityState>,
@@ -2001,6 +2003,9 @@ pub struct MetaSnapshot {
     /// operator reserved.
     #[serde(default)]
     pub reserved_names: ReservedNames,
+    /// The table identity for each shard known to use data Raft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_raft_shards: BTreeMap<ShardId, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

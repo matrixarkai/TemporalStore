@@ -8,6 +8,14 @@ use temporalstore_rust::raft::RaftReplicaRole;
 
 use temporalstore_rust::raft::InitialShardAssignment as Assignment;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct LocalAssignment {
+    #[serde(flatten)]
+    assignment: Assignment,
+    #[serde(default)]
+    learner: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct RaftBootstrap {
     directory: PathBuf,
@@ -42,7 +50,7 @@ impl RaftBootstrap {
         }
     }
 
-    fn assignments(&self) -> io::Result<BTreeMap<ShardId, Assignment>> {
+    fn assignments(&self) -> io::Result<BTreeMap<ShardId, LocalAssignment>> {
         match std::fs::read(self.directory.join("assignments.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -50,7 +58,7 @@ impl RaftBootstrap {
         }
     }
 
-    fn persist(&self, assignments: &BTreeMap<ShardId, Assignment>) -> io::Result<()> {
+    fn persist(&self, assignments: &BTreeMap<ShardId, LocalAssignment>) -> io::Result<()> {
         std::fs::create_dir_all(&self.directory)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
         serde_json::to_writer(&mut file, assignments).map_err(io::Error::other)?;
@@ -87,8 +95,9 @@ impl RaftBootstrap {
 
     fn open(
         &self,
-        assignment: Assignment,
+        local: LocalAssignment,
     ) -> Result<ServerRaftState, temporalstore_rust::RaftError> {
+        let assignment = local.assignment;
         let wal_dir = self.directory.join(assignment.shard_id.to_string());
         start_server_raft_group(
             assignment.shard_id,
@@ -100,7 +109,7 @@ impl RaftBootstrap {
             self.block_store_options,
             self.block_cache.clone(),
             true,
-            Some(assignment.nodes),
+            Some((assignment.nodes, local.learner)),
         )
     }
 
@@ -108,14 +117,14 @@ impl RaftBootstrap {
         &self,
         groups: &mut BTreeMap<ShardId, ServerRaftState>,
     ) -> io::Result<()> {
-        for (id, mut assignment) in self.assignments()? {
-            self.validate(&mut assignment)?;
-            if assignment.shard_id != id || groups.contains_key(&id) {
+        for (id, mut local) in self.assignments()? {
+            self.validate(&mut local.assignment)?;
+            if local.assignment.shard_id != id || groups.contains_key(&id) {
                 return Err(io::Error::other(
                     "online Raft assignment conflicts with startup membership",
                 ));
             }
-            groups.insert(id, self.open(assignment).map_err(io::Error::other)?);
+            groups.insert(id, self.open(local).map_err(io::Error::other)?);
         }
         Ok(())
     }
@@ -148,6 +157,7 @@ impl RaftBootstrap {
         request: LoadShardRequest,
         groups: &ServerRaftGroups,
         engine: &TemporalEngine,
+        replacement: bool,
         load: impl FnOnce(LoadShardRequest) -> LoadShardResponse,
     ) -> LoadShardResponse {
         let _installation = self
@@ -167,7 +177,7 @@ impl RaftBootstrap {
                 ),
             };
         }
-        if !self.is_serving_voter(groups, request.shard_id) {
+        if !replacement && !self.is_serving_voter(groups, request.shard_id) {
             return LoadShardResponse {
                 status: Status::error("bootstrap_conflict", "local node is not an active voter"),
             };
@@ -309,22 +319,27 @@ impl RaftBootstrap {
         &self,
         groups: &arc_swap::ArcSwap<BTreeMap<ShardId, Arc<ServerRaftState>>>,
         mut assignment: Assignment,
+        learner: bool,
     ) -> Status {
         if let Err(error) = self.validate(&mut assignment) {
             return Status::error("bad_request", error.to_string());
+        }
+        if learner && assignment.nodes.len() < 2 {
+            return Status::error("bad_request", "learner bootstrap requires an existing voter");
         }
         let _installation = self
             .installation
             .lock()
             .expect("Raft bootstrap lock poisoned");
         let shard_id = assignment.shard_id;
+        let local = LocalAssignment { assignment, learner };
         let mut assignments = match self.assignments() {
             Ok(assignments) => assignments,
             Err(error) => return Status::error("bootstrap_io", error.to_string()),
         };
         let installed = groups.load();
         if let Some(existing) = assignments.get(&shard_id) {
-            if existing != &assignment {
+            if existing != &local {
                 return Status::error(
                     "bootstrap_conflict",
                     "a different voter assignment is already durable",
@@ -339,12 +354,12 @@ impl RaftBootstrap {
             }
             // Persist the membership before creating WAL files so a retry or a
             // process restart cannot initialize this shard with a different quorum.
-            assignments.insert(shard_id, assignment.clone());
+            assignments.insert(shard_id, local.clone());
         }
         if let Err(error) = self.persist(&assignments) {
             return Status::error("bootstrap_io", error.to_string());
         }
-        match self.open(assignment) {
+        match self.open(local) {
             Ok(group) => {
                 let mut next = (**installed).clone();
                 next.insert(shard_id, Arc::new(group));

@@ -2628,6 +2628,7 @@ message MfMetaSnapshot {
   map<string, uint64> frozen_since_ms = 15;
   repeated MfTopologyChangeEvent topology_events = 16;
   MfReservedNames reserved_names = 17;
+  map<uint64, uint64> data_raft_shards = 18;
 }
 
 message MfTaskSchedulerSnapshot {
