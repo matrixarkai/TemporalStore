@@ -386,18 +386,19 @@ impl DataNodeRuntime {
             );
         }
         let dump_call_started = std::time::Instant::now();
-        // INTERIM: AT THE SHIPPED CAP, EVERY DIRTY BUCKET. A dump still writes the shard's WHOLE
-        // index image however few buckets it selects, so a capped dump costs what an uncapped
-        // one does and the cap only multiplies image writes; capped at the shipped 200, a 100k
-        // run's dump floor fell behind its writes and the log stopped trimming. Until a dump
-        // writes only the buckets it selects, a round at the shipped cap dumps them all. A cap a
-        // caller set explicitly is still honoured. The planted switch
-        // `TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP` keeps the shipped cap.
-        let shipped_cap = options.max_dump_buckets_per_round
-            == crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND;
+        // AT MOST THE CAP, OLDEST CLAIM FIRST. A round dumps no more dirty buckets than
+        // `max_dump_buckets_per_round` (200 shipped), the ones whose first-dirty log claim is
+        // oldest, and the next round takes the next. A dump writes only the buckets it selects, so
+        // the cap bounds a round's cost instead of multiplying it. The planted switch
+        // `TS_PLANT_WAL_STAGE_TAKES_EVERY_DIRTY_BUCKET` takes every dirty bucket at the shipped cap,
+        // as this stage once did while a dump still rewrote the whole index image.
         #[cfg(test)]
-        let shipped_cap = shipped_cap && std::env::var_os("TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP").is_none();
-        let dump_cap = if shipped_cap { 0 } else { options.max_dump_buckets_per_round };
+        let takes_every_bucket = options.max_dump_buckets_per_round
+            == crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND
+            && std::env::var_os("TS_PLANT_WAL_STAGE_TAKES_EVERY_DIRTY_BUCKET").is_some();
+        #[cfg(not(test))]
+        let takes_every_bucket = false;
+        let dump_cap = if takes_every_bucket { 0 } else { options.max_dump_buckets_per_round };
         let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
             item_amplification_full_dump_ppm: 0,
             shard_id,

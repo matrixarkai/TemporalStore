@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! AT THE SHIPPED CAP, ONE RECLAIM_WAL ROUND DUMPS EVERY DIRTY BUCKET.
+//! ONE RECLAIM_WAL ROUND DUMPS AT MOST ITS CAP OF DIRTY BUCKETS, OLDEST CLAIM FIRST.
 //!
-//! While a dump writes the shard's whole index image, a capped dump costs as much as an uncapped
-//! one, so a round at the shipped cap dumps all the dirty buckets; an explicit cap is still a cap.
-//! The planted switch `TS_PLANT_WAL_STAGE_KEEPS_SHIPPED_DUMP_CAP` keeps the shipped cap and must
-//! turn the first test red.
+//! A dump writes only the buckets it selects, so a round at the shipped cap (200) takes that many
+//! and no more, and the next round takes the next. The rounds drain the dirty set; none of them
+//! takes it whole. The planted switch `TS_PLANT_WAL_STAGE_TAKES_EVERY_DIRTY_BUCKET` takes every
+//! dirty bucket at the shipped cap, as the stage once did, and must turn the first test red.
 #![allow(clippy::all)]
 use super::*;
 
@@ -61,18 +61,49 @@ fn wal_stage_only(cap: usize) -> StorageManagerOptions {
 }
 
 #[test]
-fn one_round_at_the_shipped_cap_dumps_every_dirty_bucket() {
+fn one_round_at_the_shipped_cap_dumps_no_more_than_the_cap() {
     let shipped = crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND;
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime(dir.path());
-    let report = runtime.run_storage_manager_once(1, wal_stage_only(shipped));
-    assert!(report.status.ok, "{report:?}");
+    let first = runtime.run_storage_manager_once(1, wal_stage_only(shipped));
+    assert!(first.status.ok, "{first:?}");
+    // NON-VACUITY: the writes dirtied more buckets than the cap, so the first round cannot have
+    // taken them all; its pressure, read before it dumped, counted them.
+    assert!(
+        first.pressure.dirty_bucket_count > shipped,
+        "the writes dirtied {} buckets, not more than the cap {shipped}",
+        first.pressure.dirty_bucket_count,
+    );
     let dumped = runtime.stats().storage_manager_dump_buckets;
-    // NON-VACUITY: the writes dirtied more buckets than the shipped cap, so a capped round leaves some.
-    assert!(dumped > shipped as u64, "the round dumped {dumped} buckets, not past the shipped cap {shipped}");
-    let after = runtime.run_storage_manager_once(1, wal_stage_only(shipped));
-    assert!(after.status.ok, "{after:?}");
-    assert_eq!(after.pressure.dirty_bucket_count, 0, "buckets stayed dirty after a round at the shipped cap");
+    assert!(
+        dumped > 0 && dumped <= shipped as u64 + 1,
+        "the round dumped {dumped} buckets at a cap of {shipped}",
+    );
+    let second = runtime.run_storage_manager_once(1, wal_stage_only(shipped));
+    assert!(second.status.ok, "{second:?}");
+    assert!(
+        second.pressure.dirty_bucket_count > 0,
+        "no bucket was left dirty after one round at the cap, so the round took them all",
+    );
+}
+
+#[test]
+fn rounds_at_the_shipped_cap_drain_the_dirty_buckets() {
+    let shipped = crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND;
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime(dir.path());
+    let mut rounds = 0;
+    loop {
+        let report = runtime.run_storage_manager_once(1, wal_stage_only(shipped));
+        assert!(report.status.ok, "{report:?}");
+        rounds += 1;
+        if report.pressure.dirty_bucket_count == 0 {
+            break;
+        }
+        assert!(rounds < 20, "{rounds} rounds at the cap left {} buckets dirty", report.pressure.dirty_bucket_count);
+    }
+    // DENOMINATOR: it took more than one round, so the cap was what spread the work.
+    assert!(rounds > 2, "the dirty buckets drained in {rounds} rounds, so the cap bound nothing");
 }
 
 #[test]
