@@ -371,3 +371,153 @@ fn the_test_default_store_is_matrixobject() {
     assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "nothing was written to local files");
     assert!(!logs.storage().list("a/").unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// A record read by its id, the writer's own tail, damage that fails the open, copying a log.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_record_is_read_by_the_id_its_append_returned_on_both_stores() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let written = write(&log, 12);
+        for (id, bytes) in &written {
+            assert_eq!(&log.read_record(*id).unwrap(), bytes, "{store}: the record at {id}");
+        }
+        let (id, _) = &written[1];
+        assert!(
+            matches!(log.read_record(id + 1), Err(LogError::Corrupt { .. })),
+            "{store}: an offset that does not start a record is refused, not read as the next one"
+        );
+        let end = log.stats().length;
+        assert!(matches!(log.read_record(end), Err(LogError::OutOfRange { .. })), "{store}: past the end");
+    });
+}
+
+#[test]
+fn the_writer_reads_its_own_records_before_they_are_flushed() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let first = payload(4); // spans several blocks
+        let second = payload(1);
+        let first_id = log.append_parts(&[&first]).unwrap();
+        let second_id = log.append_parts(&[&second]).unwrap();
+        assert_eq!(log.stats().durable_length, 0, "{store}: nothing is flushed yet");
+        assert_eq!(log.read_record(first_id).unwrap(), first, "{store}");
+        assert_eq!(log.read_record(second_id).unwrap(), second, "{store}");
+        assert!(log.records(0, u64::MAX).unwrap().is_empty(), "{store}: records() still shows only what is durable");
+        log.commit().unwrap();
+        assert_eq!(log.read_record(first_id).unwrap(), first, "{store}: and the same after the flush");
+    });
+}
+
+#[test]
+fn a_record_that_straddles_the_durable_end_reads_whole() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let durable = write(&log, 3);
+        let big = payload(4);
+        let id = log.append_parts(&[&big]).unwrap();
+        assert!(id >= durable.last().unwrap().0, "{store}");
+        assert_eq!(log.read_record(id).unwrap(), big, "{store}: read from the buffer");
+        assert_eq!(log.read_record(durable[2].0).unwrap(), durable[2].1, "{store}: and a durable one beside it");
+    });
+}
+
+/// Flip one payload byte of the last record in the newest segment of a log on local files.
+fn flip_the_last_records_payload(dir: &Path, log: &DurableLog, id: u64) {
+    let tail = log.export_tail();
+    let segment = tail.segments.last().unwrap();
+    let path = dir.join("a/").join(segment_name(segment.id));
+    let mut bytes = std::fs::read(&path).unwrap();
+    // A one-byte length, four CRC bytes, then the payload.
+    let at = (segment.data_start + (id - segment.start_offset)) as usize + 5 + 1;
+    bytes[at] ^= 0x01;
+    std::fs::write(&path, bytes).unwrap();
+}
+
+fn three_small_records_then_damage(dir: &Path) -> LogResult<Arc<DurableLog>> {
+    let logs = file_logs(dir);
+    {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        log.append_durable(b"first record").unwrap();
+        log.append_durable(b"second record").unwrap();
+        let id = log.append_durable(b"third record").unwrap();
+        flip_the_last_records_payload(dir, &log, id);
+    }
+    file_logs(dir).open_log(&LogFence::default(), "a/", quiet())
+}
+
+#[test]
+fn a_whole_record_that_does_not_check_fails_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    match three_small_records_then_damage(dir.path()) {
+        Err(LogError::Corrupt { detail, .. }) => assert!(detail.contains("checksum"), "{detail}"),
+        Err(other) => panic!("the wrong error: {other:?}"),
+        Ok(_) => panic!("a log with a damaged record opened"),
+    }
+}
+
+#[test]
+fn a_whole_record_that_does_not_check_fails_the_open_goes_red_under_its_plant() {
+    SILENT_END_ON_DAMAGE.with(|on| on.set(true));
+    let dir = tempfile::tempdir().unwrap();
+    let opened = three_small_records_then_damage(dir.path());
+    SILENT_END_ON_DAMAGE.with(|on| on.set(false));
+    let log = opened.expect("with the plant the damaged log opens, as it used to");
+    let records = log.records(0, u64::MAX).unwrap();
+    assert_eq!(records.len(), 2, "and the damaged record and what followed it are quietly gone: {records:?}");
+}
+
+#[test]
+fn an_unfinished_record_at_the_tail_is_still_only_a_torn_tail() {
+    // The shapes a crash leaves: a length with no checksum, a checksum with part of the payload.
+    for torn in [&[0x05_u8][..], &[0x05, 1, 2][..], &[0x05, 1, 2, 3, 4, b'a', b'b'][..]] {
+        on_both(|store, logs| {
+            let written = {
+                let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+                write(&log, 4)
+            };
+            let segments = logs.storage().list("a/").unwrap();
+            logs.storage().append(&format!("a/{}", segments.last().unwrap()), torn).unwrap();
+            let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap_or_else(|error| panic!("{store}: {error}"));
+            assert_eq!(log.records(0, u64::MAX).unwrap(), written, "{store}: {torn:?}");
+        });
+    }
+}
+
+#[test]
+fn a_log_copied_to_another_name_and_another_store_keeps_every_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = matrixobject_logs();
+    let to = file_logs(dir.path());
+    let options = || LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+    let source = from.open_log(&LogFence::default(), "a/", options()).unwrap();
+    let mut written = Vec::new();
+    for i in 0..14 {
+        let bytes = payload(i);
+        written.push((source.append_parts(&[&bytes]).unwrap(), bytes));
+        source.commit().unwrap();
+    }
+    assert!(source.export_tail().segments.len() > 3, "DENOMINATOR: the source rolled");
+    let copied = from.copy_log_to("a/", &to, &LogFence::default(), "b/").unwrap();
+    assert!(copied > 3 * BLOCK_SIZE as u64, "DENOMINATOR: {copied} bytes copied");
+    let copy = to.open_log(&LogFence::default(), "b/", options()).unwrap();
+    assert_eq!(copy.records(0, u64::MAX).unwrap(), written, "the same records at the same ids");
+    for (id, bytes) in &written {
+        assert_eq!(&copy.read_record(*id).unwrap(), bytes, "read by id from the copy");
+    }
+    let id = copy.append_durable(b"after the copy").unwrap();
+    assert!(id >= written.last().unwrap().0, "a writer opened on the copy continues after the copied records");
+    assert_eq!(copy.read_record(id).unwrap(), b"after the copy");
+}
+
+#[test]
+fn the_slab_target_cap_keeps_the_last_record_id_in_thirty_two_bits() {
+    let cap = max_slab_log_target_bytes();
+    let blocks = cap.div_ceil((BLOCK_SIZE - FOOTER_SIZE) as u64);
+    let last_id = (blocks + 1) * BLOCK_SIZE as u64;
+    assert!(last_id <= u64::from(u32::MAX), "ids reach {last_id} at the cap {cap}");
+    assert!(cap > 4_000_000_000, "DENOMINATOR: the cap is still about 4 GiB, {cap}");
+    assert!(cap < 1 << 32, "and below the 4 GiB a file-shaped slab may reach");
+}

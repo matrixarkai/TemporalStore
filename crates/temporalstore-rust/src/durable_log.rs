@@ -168,6 +168,46 @@ impl DurableLogs {
     }
 
     /// Delete every segment of the log `name`, under the fence. A segment already gone is fine.
+    /// Copy every installed segment of the log `from` into `target` under `to`, byte for byte, and
+    /// answer how many bytes were copied. Ids are logical offsets, so a copy keeps every id: a log
+    /// opened at `to` reads the same records at the same ids, and a writer opened there continues
+    /// after them. The copy may be to another store (files to objects, or back). `fence` must be
+    /// the fence for `to`. A source still being written is copied up to the length it has now; an
+    /// unfinished record at its end is a torn tail like any other, which opening `to` ends.
+    pub fn copy_log_to(&self, from: &str, target: &DurableLogs, fence: &LogFence, to: &str) -> LogResult<u64> {
+        let mut ids = Vec::new();
+        for name in self.storage().list(from)? {
+            if let Some((id, false)) = parse_segment(&name) {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+        let mut copied = 0_u64;
+        for id in ids {
+            let source = format!("{from}{}", segment_name(id));
+            let destination = format!("{to}{}", segment_name(id));
+            let length = self.storage().len(&source)?;
+            let first = length.min(COPY_CHUNK_BYTES);
+            let head = self.storage().read(&source, 0, first as usize)?;
+            target.storage().install(fence, &destination, &head)?;
+            let mut at = first;
+            while at < length {
+                let take = (length - at).min(COPY_CHUNK_BYTES);
+                let chunk = self.storage().read(&source, at, take as usize)?;
+                target.storage().append(&destination, &chunk)?;
+                at += take;
+            }
+            // As a load does: a seal that is refused does not stop the copy; a lost fence does.
+            if let Err(error) = target.storage().seal(fence, &destination) {
+                if matches!(error, LogError::Fenced { .. }) {
+                    return Err(error);
+                }
+            }
+            copied += length;
+        }
+        Ok(copied)
+    }
+
     pub fn delete_log(&self, fence: &LogFence, name: &str) -> LogResult<()> {
         for segment in self.storage.list(name)? {
             self.storage.delete(fence, &format!("{name}{segment}"))?;
@@ -303,6 +343,27 @@ const BS: u64 = BLOCK_SIZE as u64;
 const FS: u64 = FOOTER_SIZE as u64;
 /// Attempts at one flush, each on a fresh segment after the first fails.
 const FLUSH_ATTEMPTS: usize = 3;
+/// How much of a segment `copy_log_to` reads and writes at a time.
+const COPY_CHUNK_BYTES: u64 = 4 << 20;
+
+/// The largest slab target, in payload bytes, whose records still have ids that fit in 32 bits.
+///
+/// A block address keeps its offset in the low 32 bits of a 64-bit word. On a log the offset is
+/// the record's id, which counts the 128-byte footer that ends every 128 KiB block, so a log of
+/// `n` payload bytes has ids up to about `n * 131072 / 130944`. This is the target at which the
+/// last id still fits, with one block to spare for the padding a record header that does not fit
+/// leaves.
+pub const fn max_slab_log_target_bytes() -> u64 {
+    let blocks = (u32::MAX as u64) / BS - 1;
+    blocks * (BS - FS)
+}
+
+/// Test-only switch: opening a log ends it quietly at damage, as it did before damage failed the
+/// open. Off unless a test arms it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SILENT_END_ON_DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -800,6 +861,37 @@ impl Inner {
         Ok(out)
     }
 
+    /// As `read_raw`, over the durable segments and then the writer's unflushed `tail` (which starts
+    /// at `tail_start`), up to `limit`.
+    fn read_raw_with_tail(
+        &self,
+        segments: &[LogSegment],
+        limit: u64,
+        tail: &[u8],
+        tail_start: u64,
+        offset: u64,
+        len: usize,
+    ) -> LogResult<Vec<u8>> {
+        if tail.is_empty() {
+            return self.read_raw(segments, limit, offset, len);
+        }
+        let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
+        let end = offset.checked_add(len as u64).unwrap_or(u64::MAX);
+        if offset < first || end > limit {
+            return Err(LogError::OutOfRange { offset, first, end: limit });
+        }
+        let mut out = Vec::with_capacity(len);
+        if offset < tail_start {
+            let stored_end = end.min(tail_start);
+            out.extend(self.read_raw(segments, tail_start, offset, (stored_end - offset) as usize)?);
+        }
+        if end > tail_start {
+            let from = offset.max(tail_start);
+            out.extend_from_slice(&tail[(from - tail_start) as usize..(end - tail_start) as usize]);
+        }
+        Ok(out)
+    }
+
     /// The footer of the block holding `block_start - 1`, if it is readable.
     fn footer_before(&self, segments: &[LogSegment], limit: u64, block_start: u64) -> Option<BlockFooter> {
         let slot = self.read_raw(segments, limit, block_start - FS, FOOTER_SIZE).ok()?;
@@ -833,7 +925,7 @@ impl Inner {
             }
         }
         let mut out = Vec::new();
-        let mut reader = RecordReader { log: self, segments, limit };
+        let mut reader = RecordReader { log: self, segments, limit, tail: &[], tail_start: limit };
         while at < limit {
             match reader.next(at)? {
                 Some((id, payload, next)) => {
@@ -870,11 +962,20 @@ impl Inner {
             sequence: header.start_record_sequence,
             truncated: header.truncated_offset,
         };
-        let mut reader = RecordReader { log: self, segments: &segments, limit };
+        let mut reader = RecordReader { log: self, segments: &segments, limit, tail: &[], tail_start: limit };
         loop {
             match reader.next_checked(&mut position) {
                 Ok(true) => continue,
-                Ok(false) | Err(_) => break,
+                // A record or footer that stops short is the tail a crash left, and the log ends
+                // before it. Anything whole that does not check is damage, and the open fails.
+                Ok(false) => break,
+                Err(error) => {
+                    #[cfg(test)]
+                    if SILENT_END_ON_DAMAGE.with(std::cell::Cell::get) {
+                        break;
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(position)
@@ -904,11 +1005,15 @@ struct RecordReader<'a> {
     log: &'a Inner,
     segments: &'a [LogSegment],
     limit: u64,
+    /// Bytes past the store's end that the writer has framed and not yet flushed, starting at
+    /// `tail_start`. Empty for every read that must see only what is durable.
+    tail: &'a [u8],
+    tail_start: u64,
 }
 
 impl RecordReader<'_> {
     fn read(&self, at: u64, len: usize) -> LogResult<Vec<u8>> {
-        self.log.read_raw(self.segments, self.limit, at, len)
+        self.log.read_raw_with_tail(self.segments, self.limit, self.tail, self.tail_start, at, len)
     }
 
     /// Where data stops in the block holding `at`: the footer's `block_end` if the block is
@@ -1028,7 +1133,7 @@ impl RecordReader<'_> {
         let header_bytes = self.read(at, (body - at) as usize)?;
         let (payload, next) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
-            return Ok(false);
+            return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
         // Recompute the block checksum the way the writer kept it: every record byte in the
         // block, footers excluded, reset at each block boundary.
@@ -1106,6 +1211,32 @@ impl DurableLog {
             (state.segments.clone(), state.durable.length)
         };
         self.inner.read_raw(&segments, limit, offset, len)
+    }
+
+    /// The payload of the record `append_parts` returned `id` for, checked against its CRC.
+    ///
+    /// Unlike `read_at` and `records` this also reads a record the writer has framed and not yet
+    /// flushed: the writer reads its own appends. A record is readable until its segment is
+    /// reclaimed, whatever the truncation mark says. An `id` that is not the start of a record is
+    /// an error, not the next record.
+    pub fn read_record(&self, id: u64) -> LogResult<Vec<u8>> {
+        let (segments, durable, tail, incoming) = {
+            let state = self.inner.lock();
+            (state.segments.clone(), state.durable.length, state.buffer.clone(), state.incoming.length)
+        };
+        let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
+        if id < first || id >= incoming {
+            return Err(LogError::OutOfRange { offset: id, first, end: incoming });
+        }
+        let mut reader = RecordReader { log: &self.inner, segments: &segments, limit: incoming, tail: &tail, tail_start: durable };
+        match reader.next(id)? {
+            Some((at, payload, _)) if at == id => Ok(payload),
+            Some((at, _, _)) => Err(corrupt(
+                &self.inner.name,
+                format!("offset {id} does not start a record (the next one starts at {at})"),
+            )),
+            None => Err(LogError::OutOfRange { offset: id, first, end: incoming }),
+        }
     }
 
     pub fn records(&self, start: u64, end: u64) -> LogResult<Vec<(u64, Vec<u8>)>> {
