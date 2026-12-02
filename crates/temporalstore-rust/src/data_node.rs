@@ -267,9 +267,6 @@ pub struct DataNodeRuntimeStats {
     /// Rounds that took longer than the loop interval, so the loop never idled.
     #[serde(default)]
     pub storage_manager_overrun_rounds: u64,
-    /// Counter-gated slot runs that made no progress and started a backoff.
-    #[serde(default)]
-    pub storage_manager_slot_backoffs: u64,
     /// Times the tick republished the per-slab live tally, and what that cost in total and at most.
     #[serde(default)]
     pub storage_manager_slab_tally_publishes: u64,
@@ -2490,7 +2487,6 @@ struct MutableRuntimeStats {
     storage_manager_stage_skips: u64,
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     storage_manager_overrun_rounds: u64,
-    storage_manager_slot_backoffs: u64,
     storage_manager_slab_tally_publishes: u64,
     storage_manager_slab_tally_publish_us_total: u64,
     storage_manager_slab_tally_publish_us_max: u64,
