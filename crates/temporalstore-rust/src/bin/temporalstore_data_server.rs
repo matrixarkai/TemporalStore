@@ -792,6 +792,13 @@ fn main() {
                 write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid Raft peer token"));
                 return StreamAction::Handled;
             }
+            if head.path == "/raft/bootstrap_shard"
+                && (rebalance_admin_token.is_none() || head.bearer_token != rebalance_admin_token)
+            {
+                let _ = transfer.drain_body();
+                write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid metaserver admin token"));
+                return StreamAction::Handled;
+            }
             if matches!(head.path.as_str(),
                 "/raft/rebalance/change_voters" | "/shards/update_membership" | "/shards/unload_rebalance_source"
             ) && rebalance_admin_token.as_deref().is_some_and(|token| head.bearer_token.as_deref() != Some(token))
@@ -3080,13 +3087,14 @@ struct ServerRaftGroups {
     primary_shard_id: ShardId,
     primary: Arc<ServerRaftState>,
     groups: arc_swap::ArcSwap<BTreeMap<ShardId, Arc<ServerRaftState>>>,
+    bootstrap: Option<raft_bootstrap::RaftBootstrap>,
 }
 
 impl ServerRaftGroups {
     fn new(primary_shard_id: ShardId, groups: BTreeMap<ShardId, ServerRaftState>) -> Self {
         let groups: BTreeMap<_, _> = groups.into_iter().map(|(id, group)| (id, Arc::new(group))).collect();
         let primary = Arc::clone(&groups[&primary_shard_id]);
-        Self { primary_shard_id, primary, groups: arc_swap::ArcSwap::from_pointee(groups) }
+        Self { primary_shard_id, primary, groups: arc_swap::ArcSwap::from_pointee(groups), bootstrap: None }
     }
 
     fn primary(&self) -> &ServerRaftState {
@@ -3100,6 +3108,14 @@ impl ServerRaftGroups {
     }
 
     fn handle_route(&self, request: &HttpRequest) -> Option<(u16, Vec<u8>)> {
+        if request.method == "POST" && request.path == "/raft/bootstrap_shard" {
+            let status = match (&self.bootstrap, parse_json(&request.body)) {
+                (_, Err(error)) => Status::error("bad_request", error.to_string()),
+                (Some(bootstrap), Ok(assignment)) => bootstrap.install(&self.groups, assignment),
+                (None, Ok(_)) => Status::error("bootstrap_unavailable", "Raft bootstrap is unavailable"),
+            };
+            return Some(json_response(200, &status));
+        }
         if request.method == "POST" && request.path == "/raft/rebalance/change_voters" {
             let change = match parse_json::<temporalstore_rust::raft::RebalanceVoterChangeRequest>(&request.body) {
                 Ok(change) => change,
@@ -3219,8 +3235,8 @@ fn start_server_raft_from_env(
         };
         let group = start_server_raft_group(
             id, local_node_id, advertised_addr, wal_dir, cache_memory_bytes, disk_cache_tier,
-            block_store_options.clone(), block_cache.clone(), multi_group,
-        );
+            block_store_options, block_cache.clone(), multi_group, None,
+        ).expect("failed to start server raft runtime");
         (id, group)
     };
     // Each group restores its own WAL and engine. Bound concurrent restores so a
@@ -3239,7 +3255,14 @@ fn start_server_raft_from_env(
             }
         });
     }
-    Some(Arc::new(ServerRaftGroups::new(raft_shard_id, groups)))
+    let bootstrap = raft_bootstrap::RaftBootstrap::new(
+        PathBuf::from(wal_dir), local_node_id, advertised_addr.to_owned(),
+        cache_memory_bytes, disk_cache_tier, block_store_options, block_cache,
+    );
+    bootstrap.restore(&mut groups).expect("failed to restore online Raft groups");
+    let mut groups = ServerRaftGroups::new(raft_shard_id, groups);
+    groups.bootstrap = Some(bootstrap);
+    Some(Arc::new(groups))
 }
 
 fn start_server_raft_group(
@@ -3252,8 +3275,10 @@ fn start_server_raft_group(
     block_store_options: BlockStoreOptions,
     block_cache: Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>,
     require_scoped_rpc: bool,
-) -> ServerRaftState {
-    let nodes = parse_raft_nodes(advertised_addr, local_node_id, raft_shard_id);
+    assigned_nodes: Option<Vec<ProductionRaftNode>>,
+) -> Result<ServerRaftState, temporalstore_rust::RaftError> {
+    let uses_startup_membership = assigned_nodes.is_none();
+    let nodes = assigned_nodes.unwrap_or_else(|| parse_raft_nodes(advertised_addr, local_node_id, raft_shard_id));
     // Reads TS_RAFT_AUTH_TOKEN plus TS_RAFT_SECURITY_MODE/cert paths for process auth.
     let security = production_raft_security_from_env(
         "local-raft-token",
@@ -3307,15 +3332,14 @@ fn start_server_raft_group(
         })
     } else {
         ProductionRaftRuntime::start(options)
-    }
-    .expect("failed to start server raft runtime");
+    }?;
     let runtime = if require_scoped_rpc || env_bool("TS_RAFT_SHARD_SCOPED_RPC", false) {
         runtime.with_shard_scoped_rpc()
     } else {
         runtime
     };
-    if let Ok(learners) = std::env::var(format!("TS_RAFT_INITIAL_LEARNERS_{raft_shard_id}"))
-        .or_else(|_| std::env::var("TS_RAFT_INITIAL_LEARNERS"))
+    if let Some(learners) = std::env::var(format!("TS_RAFT_INITIAL_LEARNERS_{raft_shard_id}"))
+        .or_else(|_| std::env::var("TS_RAFT_INITIAL_LEARNERS")).ok().filter(|_| uses_startup_membership)
     {
         let learners = learners.split(',').filter(|id| !id.trim().is_empty())
             .map(|id| id.trim().parse::<RaftNodeId>())
@@ -3325,15 +3349,18 @@ fn start_server_raft_group(
             .expect("failed to initialize data raft learners");
     }
     let _timer = runtime.start_timer_loop();
-    ServerRaftState {
+    Ok(ServerRaftState {
         runtime,
         local_node_id,
         raft_shard_id,
         read_policy: data_raft_read_policy_from_env(),
         local_admin_enabled: env_bool("TS_RAFT_ENABLE_LOCAL_ADMIN", false),
         blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
-    }
+    })
 }
+
+#[path = "server/raft_bootstrap.rs"]
+mod raft_bootstrap;
 
 include!("server/raft_route.rs");
 include!("server/datanode_metadata.rs");
