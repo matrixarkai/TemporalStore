@@ -767,5 +767,7 @@ mod a_relocation_dump_refreshes_a_slice_per_round;
 mod what_a_point_read_costs_without_a_kept_answer;
 #[path = "tests/an_unknown_retention_floor_trims_nothing.rs"]
 mod an_unknown_retention_floor_trims_nothing;
+#[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
+mod a_dump_writes_its_records_without_a_frontier;
 #[path = "tests/a_moved_value_claims_its_source_record.rs"]
 mod a_moved_value_claims_its_source_record;
