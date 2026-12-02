@@ -12672,6 +12672,18 @@ impl ShardState {
         self.u64s_of(SideTable::ControlStateUuid)
     }
 
+    /// The ledger entries of one series key as (uuid, expiry), in uuid order: the composite key is
+    /// the series key, a separator and the uuid, so they are the contiguous run under that prefix.
+    /// What the key's series block carries, so a dump that anchors the series anchors them.
+    pub(super) fn control_state_dedup_of(&self, key: &str) -> Vec<(String, u64)> {
+        let prefix = format!("{key}\u{1}");
+        self.control_state_uuid()
+            .range::<str, _>((std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded))
+            .take_while(|(composite, _)| composite.starts_with(prefix.as_str()))
+            .map(|(composite, expires)| (composite[prefix.len()..].to_string(), *expires))
+            .collect()
+    }
+
     /// The dedup ledger, for writing. Creates the domain's table on first use.
     pub(super) fn control_state_uuid_mut(&mut self) -> &mut BTreeMap<ModelKey, u64> {
         u64s_in(&mut self.side_tables, SideTable::ControlStateUuid)

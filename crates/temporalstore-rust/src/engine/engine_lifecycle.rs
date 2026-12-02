@@ -3153,7 +3153,10 @@ impl TemporalEngine {
                 let Some(series) = shard.control_state().get(key.as_str()) else {
                     continue;
                 };
-                let bytes = super::control_state_block::encode_control_state_block(series);
+                let bytes = super::control_state_block::encode_control_state_block(
+                    series,
+                    &shard.control_state_dedup_of(&key),
+                );
                 // A SLAB BLOCK, NOT A LOG BLOCK. The dump thread appends no record, so a block
                 // addressed into the log would be named by the bucket index with no placement
                 // behind it, and the dump would refuse every round ("resident model entry has no
