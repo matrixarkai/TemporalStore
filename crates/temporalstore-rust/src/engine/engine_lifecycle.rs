@@ -35,7 +35,7 @@ pub(crate) struct ReleasedResident {
 }
 
 // A pre-existing unknown debt cannot be narrowed to the record being replayed.
-fn replay_unknown_owner_claims<'a>(
+pub(super) fn replay_unknown_owner_claims<'a>(
     shard: &ShardState,
     keys: impl Iterator<Item = &'a str>,
     range: (u32, u32),
@@ -82,7 +82,10 @@ fn moved_claim_keeps_a_later_one() -> bool {
     false
 }
 
-fn note_replayed_owner_claims<'a>(
+/// Gives each bucket the keys live in the claim of the log record that dirtied it, unless it was
+/// already dirty at claim 0 (`unknown`, taken before the record was applied). Replay does this for
+/// every record it re-applies; an expiry round does it for the tombstone record it appends.
+pub(super) fn note_replayed_owner_claims<'a>(
     shard: &mut ShardState,
     keys: impl Iterator<Item = &'a str>,
     range: (u32, u32),

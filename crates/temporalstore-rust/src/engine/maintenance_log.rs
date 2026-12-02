@@ -13,6 +13,11 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// PLANT: a maintenance deletion run (an expiry round) re-files the buckets of the keys it
+    /// removed dirty without the claim of the tombstone record it appended, the shape this
+    /// replaced: each such bucket sits at claim 0, which holds the recorded log frontier unknown.
+    pub(crate) static MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct MaintenanceDeletion {
@@ -169,9 +174,35 @@ impl TemporalEngine {
                 }
             };
             let apply_started = std::time::Instant::now();
+            // EACH BUCKET THESE DELETES DIRTY CARRIES THE CLAIM OF THE RECORD THAT DIRTIED IT. A
+            // bucket already dirty at claim 0 keeps it (an unknown debt cannot be narrowed to this
+            // record), so those are read before the deletes apply, as replay reads them before it
+            // applies a record. Without this an expiry round left every bucket it touched at claim
+            // 0, and a bucket at claim 0 holds the recorded log frontier unknown until a dump
+            // clears it.
+            let range = (start, end);
+            let unknown = super::lifecycle::replay_unknown_owner_claims(
+                &*shard,
+                record.outcomes.iter().map(|item| item.object_key.as_str()),
+                range,
+            );
             for item in &record.outcomes {
                 delete_record_exact_with_identity_batch(
                     shard, &item.object_key, Some(&mut identities),
+                );
+            }
+            #[cfg(test)]
+            let claim_the_buckets =
+                !MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let claim_the_buckets = true;
+            if claim_the_buckets {
+                super::lifecycle::note_replayed_owner_claims(
+                    shard,
+                    record.outcomes.iter().map(|item| item.object_key.as_str()),
+                    range,
+                    &unknown,
+                    record.sequence,
                 );
             }
             shard.note_wal_application(record.sequence, record.sequence);

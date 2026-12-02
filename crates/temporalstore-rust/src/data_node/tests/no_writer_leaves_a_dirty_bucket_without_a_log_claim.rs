@@ -94,7 +94,7 @@ fn check(label: &str, engine: &TemporalEngine, left: &mut Vec<String>) {
 }
 
 /// The labels of the steps after which a dirty bucket had no log claim.
-fn walk(async_storage: bool, plant_moved_claim_unknown: bool) -> Vec<String> {
+fn walk(async_storage: bool, plant_moved_claim_unknown: bool, plant_expiry_unclaimed: bool) -> Vec<String> {
     let _value_once = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().expect("tempdir");
     let mut left = Vec::new();
@@ -119,20 +119,27 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool) -> Vec<String> {
             ok(engine, &["PEXPIRE", &format!("s:{item}"), "100"]);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
+        if plant_expiry_unclaimed {
+            crate::engine::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT.with(|cell| cell.set(true));
+        }
         cycle(engine);
+        crate::engine::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT.with(|cell| cell.set(false));
         check("an expiry", engine, &mut left);
         for round in 0..3 {
             cycle(engine);
             check(&format!("a dump cycle round {round}"), engine, &mut left);
         }
-        write_every_model(engine, 2);
-        check("a write after a dump", engine, &mut left);
+        // THE MOVE COMES BEFORE ANY NEW WRITE: the buckets the cycles dumped are clean while their
+        // strings are still in the log, which is the case a move re-files without a claim. Written
+        // again first, every bucket already holds a claim and the move has nothing to leave at 0.
         if plant_moved_claim_unknown {
             crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(true));
         }
         let moved = engine.materialize_periodic_resident_blocks(SHARD, 50);
         crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(false));
         check(&format!("a value moved out of the log ({moved} moved)"), engine, &mut left);
+        write_every_model(engine, 2);
+        check("a write after a dump", engine, &mut left);
         // An owner released by eviction, then written again.
         let options = StorageManagerOptions {
             enable_evict: true,
@@ -161,20 +168,20 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool) -> Vec<String> {
 
 #[test]
 fn no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_asynchronous_storage() {
-    let left = walk(true, false);
+    let left = walk(true, false, false);
     assert!(left.is_empty(), "these steps left a dirty bucket with no log claim: {left:?}");
 }
 
 #[test]
 fn no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_synchronous_storage() {
-    let left = walk(false, false);
+    let left = walk(false, false, false);
     assert!(left.is_empty(), "these steps left a dirty bucket with no log claim: {left:?}");
 }
 
 /// PLANT: a moved value's bucket is left at claim 0, so the walk must name the step that moved it.
 #[test]
 fn a_moved_value_planted_to_leave_its_claim_unknown_is_seen_by_the_walk() {
-    let left = walk(true, true);
+    let left = walk(true, true, false);
     // NON-VACUITY: the move moved something, so the plant had a value to leave unclaimed.
     assert!(
         !left.iter().any(|label| label.contains("(0 moved)")),
@@ -184,4 +191,17 @@ fn a_moved_value_planted_to_leave_its_claim_unknown_is_seen_by_the_walk() {
         left.iter().any(|label| label.starts_with("a value moved out of the log")),
         "the planted claim-0 move was not seen, so the walk would miss a real one: {left:?}"
     );
+}
+
+/// PLANT: an expiry round re-files the buckets of the keys it removed without the claim of its
+/// tombstone record, so the walk must name the expiry step, in both storage modes.
+#[test]
+fn an_expiry_planted_to_leave_its_buckets_unclaimed_is_seen_by_the_walk() {
+    for async_storage in [true, false] {
+        let left = walk(async_storage, false, true);
+        assert!(
+            left.iter().any(|label| label == "an expiry"),
+            "the planted unclaimed expiry was not seen (async {async_storage}), so the walk would miss a real one: {left:?}"
+        );
+    }
 }
