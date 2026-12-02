@@ -20,6 +20,8 @@ def main():
     parser.add_argument("metaserver", type=Path)
     parser.add_argument("--interval-ms", type=int, default=4000)
     parser.add_argument("--task-interval-ms", type=int)
+    parser.add_argument("--verify-default-planning-delay", action="store_true",
+                        help="unset the planning override and check that no move starts immediately")
     parser.add_argument("--fail-on-first-joint", action="store_true",
                         help="stop the leader as soon as either shard reaches joint consensus")
     args = parser.parse_args()
@@ -47,6 +49,9 @@ def main():
         directory = root / str(node)
         directory.mkdir()
         config = dict(os.environ, TS_META_ADMIN_TOKEN=admin_token, **settings)
+        if args.verify_default_planning_delay:
+            config.pop("TS_META_AUTO_REBALANCE_INTERVAL_MS", None)
+            config.pop("TS_META_REBALANCE_TASK_INTERVAL_MS", None)
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
         config.pop("TS_META_GRPC_BIND_ADDR", None)
         with (directory / "process.log").open("wb") as log:
@@ -106,12 +111,14 @@ def main():
         for shard, nodes in groups.items():
             wait_for(f"acknowledged write on shard {shard}", lambda: write_probe(nodes))
         for node in meta_nodes:
+            planning = {} if args.verify_default_planning_delay else {
+                "TS_META_AUTO_REBALANCE_INTERVAL_MS": str(args.interval_ms),
+            }
             start(node, args.metaserver, TS_META_RAFT="true", TS_META_BIND_ADDR=addresses[node],
                   TS_META_RAFT_NODES=peers(meta_nodes), TS_META_RAFT_NODE_ID=str(node),
                   TS_META_RAFT_PEER_TOKEN=admin_token,
-                  TS_META_AUTO_REBALANCE_INTERVAL_MS=str(args.interval_ms),
                   TS_META_REBALANCE_TASK_INTERVAL_MS=str(args.task_interval_ms or args.interval_ms),
-                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND="1")
+                  TS_META_REBALANCE_MAX_MOVES_PER_ROUND="1", **planning)
         mutate("/namespaces", dict(namespace="round"))
         for shard, nodes in groups.items():
             location = f"zone-{shard}"
@@ -123,6 +130,17 @@ def main():
             mutate("/tables", dict(namespace="round", table_name=f"table-{shard}",
                                    first_shard_id=shard - 13, shard_count=14, replica_count=3,
                                    serving_options=dict(preferred_location=location)))
+        if args.verify_default_planning_delay:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                for shard, nodes in groups.items():
+                    result = request(addresses[nodes[0]], "/raft/rebalance/membership")
+                    assert result["joint"] is None and result["voters"] == list(nodes[:3]), result
+                    route = request(addresses[leader()], f"/shards/{shard}")["location"]["server_addr"]
+                    assert route == addresses[nodes[2]], route
+                time.sleep(0.2)
+            print("No placement move started during the 15-second observation window.", flush=True)
+            return
         joint_condition = any if args.fail_on_first_joint else all
         try:
             original = wait_for(

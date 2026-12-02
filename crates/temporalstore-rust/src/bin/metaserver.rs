@@ -150,7 +150,7 @@ fn main() {
                 ))
             }
             MetaBackend::Raft(runtime) => {
-                let interval_ms = env_u64("TS_META_AUTO_REBALANCE_INTERVAL_MS", detector_interval_ms);
+                let interval_ms = env_u64("TS_META_AUTO_REBALANCE_INTERVAL_MS", 300_000);
                 let task_interval_ms = env_u64("TS_META_REBALANCE_TASK_INTERVAL_MS", 500.min(interval_ms));
                 Some(start_raft_rebalance_membership_loop(runtime.clone(), interval_ms, task_interval_ms))
             }
@@ -1000,11 +1000,11 @@ fn start_raft_rebalance_membership_loop(
     let task_interval = std::time::Duration::from_millis(task_interval_ms.max(1));
     let http_options = peer_loop_http_options(1);
     std::thread::spawn(move || {
-        let mut last_planned: Option<std::time::Instant> = None;
+        let mut last_planned = std::time::Instant::now();
         loop {
-            let plan_due = last_planned.is_none_or(|last| last.elapsed() >= planning_interval);
+            let plan_due = last_planned.elapsed() >= planning_interval;
             if dispatch_raft_rebalance_task(&runtime, now_epoch_ms(), http_options, plan_due) {
-                last_planned = Some(std::time::Instant::now());
+                last_planned = std::time::Instant::now();
             }
             std::thread::sleep(task_interval.min(planning_interval));
         }
