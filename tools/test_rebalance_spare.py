@@ -21,6 +21,7 @@ def main():
     parser.add_argument("metaserver", type=Path)
     parser.add_argument("--planning-interval-ms", type=int, default=500)
     parser.add_argument("--max-moves-per-round", type=int, default=8)
+    parser.add_argument("--fail-spare-after-move", action="store_true")
     args = parser.parse_args()
     if args.planning_interval_ms <= 0:
         parser.error("planning interval must be positive")
@@ -186,6 +187,37 @@ def main():
         print(f"Moved shards {moved} in {elapsed:.3f}s after spare launch and verified all eight values.")
         print(f"Spare ready at {ready - started:.3f}s, voters converged at "
               f"{membership_committed - started:.3f}s, and lifecycle converged at {elapsed:.3f}s.")
+        if args.fail_spare_after_move:
+            processes[4].terminate()
+            processes[4].wait(timeout=5)
+
+            def surviving_route(shard):
+                path = f"/raft/shards/{shard}/rebalance/membership"
+                observations = [request(addresses[node], path) for node in (2, 3)]
+                leader = observations[0]["leader_id"]
+                term = observations[0]["term"]
+                if leader not in (2, 3) or any(
+                    observation["leader_id"] != leader or observation["term"] != term
+                    for observation in observations
+                ):
+                    return
+                metadata = meta_leader()
+                if not metadata:
+                    return
+                topology = request(metadata, "/tables/topology",
+                                   dict(namespace="round", table_name="balanced"))
+                entry = next((row for row in topology.get("shards", []) if row["shard_id"] == shard), {})
+                route = entry.get("raft_route") or {}
+                endpoint = route.get("endpoint") or {}
+                return endpoint.get("server_addr") == addresses[leader] and route.get("load_version") == 1
+
+            for shard in moved:
+                wait_for(f"SDK route on surviving leader for shard {shard}",
+                         lambda: surviving_route(shard))
+                value = wait_for(f"readback after spare loss for shard {shard}", lambda: execute(
+                    shard, dict(kind="string_get", key="spare-probe")))
+                assert value["value"] == [shard], value
+            print("Verified SDK routes and readbacks on all four moved shards after spare loss.")
     finally:
         for proc in processes.values():
             if proc.poll() is None:
