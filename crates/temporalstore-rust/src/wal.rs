@@ -1398,6 +1398,13 @@ fn retained_block_floor(
         .chain(lease_floor).min()
 }
 
+#[path = "wal/floor.rs"]
+pub(crate) mod floor;
+
+#[cfg(test)]
+#[path = "wal/floor_tests.rs"]
+mod floor_tests;
+
 #[cfg(test)]
 #[path = "wal/read_retention_tests.rs"]
 mod read_retention_tests;
