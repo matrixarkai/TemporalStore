@@ -171,6 +171,7 @@ impl LocalRaftWal {
                         owner_shard_id: slab.owner_shard_id,
                     })
                     .collect(),
+                log_tail: image.log_tail.clone(),
             };
             let bytes = compress_state_image(prost::Message::encode_to_vec(&message));
             let tmp = path.with_extension("tmp");

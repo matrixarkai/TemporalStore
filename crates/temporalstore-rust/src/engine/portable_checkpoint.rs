@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
-use crate::_store::slab_restore_bindings::SlabRestoreBindings;
+use crate::block_store::slab_restore_bindings::SlabRestoreBindings;
 use object_record::BlockAddress as ObjectBlockAddress;
 use timestamped_series::TimestampedSeries;
 
