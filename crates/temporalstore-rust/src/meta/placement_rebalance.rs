@@ -474,6 +474,10 @@ impl SingleNodeMeta {
     /// declared at registration.
     pub fn placement_targets(&self) -> Vec<PlacementTarget> {
         let state = self.inner.read().expect("meta lock poisoned");
+        Self::placement_targets_from_state(&state)
+    }
+
+    fn placement_targets_from_state(state: &MetaState) -> Vec<PlacementTarget> {
         let mut targets = state
             .servers
             .values()
@@ -488,11 +492,14 @@ impl SingleNodeMeta {
     }
 
     /// Placement constraints for every registered shard, derived from the table
-    /// that owns it. A shard whose table is missing, dropped or frozen carries
-    /// no constraint and is planned as unconstrained.
+    /// that owns it. Only normal tables contribute placement constraints.
     pub fn shard_placements(&self) -> BTreeMap<ShardId, ShardPlacement> {
         let state = self.inner.read().expect("meta lock poisoned");
-        shard_owning_tables(&state)
+        Self::shard_placements_from_state(&state)
+    }
+
+    fn shard_placements_from_state(state: &MetaState) -> BTreeMap<ShardId, ShardPlacement> {
+        shard_owning_tables(state)
             .into_iter()
             .filter_map(|(shard_id, table)| {
                 if table.info.state != MetaEntityState::Normal {
@@ -529,17 +536,20 @@ impl SingleNodeMeta {
         &self,
         options: AutoRebalanceOptions,
     ) -> Vec<ShardReassignment> {
-        let live_servers = self.placement_targets();
-        let shard_placement = self.shard_placements();
         // This planner drops the lock before planning, so it needs names of
         // its own. Copied here, while the lock is still held and the names are
         // still there to copy.
-        let shard_owners = {
+        let (shard_owners, shard_placement, live_servers) = {
             let state = self.inner.read().expect("meta lock poisoned");
-            serving_shard_owners(&state)
+            let owners = rebalance_shard_owners(&state)
                 .into_iter()
                 .map(|(shard_id, owner)| (shard_id, owner.to_string()))
-                .collect::<BTreeMap<_, _>>()
+                .collect::<BTreeMap<_, _>>();
+            (
+                owners,
+                Self::shard_placements_from_state(&state),
+                Self::placement_targets_from_state(&state),
+            )
         };
         compute_placement_aware_rebalance(&shard_owners, &shard_placement, &live_servers, options)
     }
