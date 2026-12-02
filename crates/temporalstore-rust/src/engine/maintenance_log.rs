@@ -13,9 +13,6 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    /// PLANT: a maintenance deletion run (an expiry round) re-files the buckets of the keys it
-    /// removed dirty without the claim of the tombstone record it appended, the shape this
-    /// replaced: each such bucket sits at claim 0, which holds the recorded log frontier unknown.
     pub(crate) static MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -174,37 +171,45 @@ impl TemporalEngine {
                 }
             };
             let apply_started = std::time::Instant::now();
-            // EACH BUCKET THESE DELETES DIRTY CARRIES THE CLAIM OF THE RECORD THAT DIRTIED IT. A
-            // bucket already dirty at claim 0 keeps it (an unknown debt cannot be narrowed to this
-            // record), so those are read before the deletes apply, as replay reads them before it
-            // applies a record. Without this an expiry round left every bucket it touched at claim
-            // 0, and a bucket at claim 0 holds the recorded log frontier unknown until a dump
-            // clears it.
-            let range = (start, end);
-            let unknown = super::lifecycle::replay_unknown_owner_claims(
-                &*shard,
-                record.outcomes.iter().map(|item| item.object_key.as_str()),
-                range,
-            );
+            // Capture before any deletion dirties the bucket. This record covers its own
+            // outcomes, not an older unknown debt already held by the same owner.
+            let prior_claims: BTreeMap<_, _> = record.outcomes.iter().map(|item| {
+                let id = item.routing_bucket;
+                let logical = shard.dirty_objects.has_bucket(id);
+                let (unknown, sequence) = shard.bucket_index.bucket_map.get(&id)
+                    .map(|bucket| {
+                        ((bucket.dirty() || logical) && bucket.first_dirty_wal_sequence == 0,
+                         bucket.first_dirty_wal_sequence)
+                    })
+                    .unwrap_or((logical, 0));
+                (id, (unknown, sequence))
+            }).collect();
             for item in &record.outcomes {
                 delete_record_exact_with_identity_batch(
                     shard, &item.object_key, Some(&mut identities),
                 );
             }
             #[cfg(test)]
-            let claim_the_buckets =
-                !MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT.with(std::cell::Cell::get);
+            let claim_buckets = !MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT
+                .with(std::cell::Cell::get);
             #[cfg(not(test))]
-            let claim_the_buckets = true;
-            if claim_the_buckets {
-                super::lifecycle::note_replayed_owner_claims(
-                    shard,
-                    record.outcomes.iter().map(|item| item.object_key.as_str()),
-                    range,
-                    &unknown,
-                    record.sequence,
-                );
+            let claim_buckets = true;
+            if claim_buckets {
+                for item in &record.outcomes {
+                    let id = item.routing_bucket;
+                    storage_bucket_internals::mark_object_dirty_at_bucket(shard, &item.object_key, id);
+                    if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&id) {
+                        let (unknown, prior) = prior_claims[&id];
+                        bucket.first_dirty_wal_sequence = if unknown {
+                            0
+                        } else {
+                            [prior, bucket.first_dirty_wal_sequence, record.sequence]
+                                .into_iter().filter(|sequence| *sequence != 0).min().unwrap_or(0)
+                        };
+                    }
+                }
             }
+            // An accepted WAL position is not an IndexLog durability receipt.
             shard.note_wal_application(record.sequence, record.sequence);
             let applied_ns = apply_started.elapsed().as_nanos() as u64;
             let applied_keys = std::mem::take(keys);

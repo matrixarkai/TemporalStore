@@ -1092,7 +1092,7 @@ fn record_slab_inspection_error(
 #[cfg(test)]
 mod owned_slab_tests {
     use super::*;
-    use super::super::{BlockStore, slab_path};
+    use super::super::{BlockStore, slab_path, slab_path_of};
 
     fn owned_slab(slab_id: u64, owner: u64) -> Vec<u8> {
         encode_slab_owner(slab_id, owner).to_vec()
@@ -1196,12 +1196,16 @@ mod owned_slab_tests {
         let slab_id = address.block_slab_id();
         let active = store.active_block_slab_ids();
         let offset = store.active_slab_write_offset();
-        let path = slab_path(root.path(), slab_id);
-        let bytes = std::fs::read(path).unwrap();
+        let owner = store.read_view.owners.owner_of(slab_id);
+        assert_eq!(owner, Some(42));
+        let path = slab_path_of(root.path(), owner, slab_id);
+        let owner_dir = path.parent().unwrap();
+        assert_ne!(owner_dir, root.path(), "the fixture must use an owned slab directory");
+        let bytes = std::fs::read(&path).unwrap();
         let files = || {
-            std::fs::read_dir(root.path())
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
+            [root.path(), owner_dir].into_iter()
+                .flat_map(|directory| std::fs::read_dir(directory).unwrap())
+                .map(|entry| entry.unwrap().path().strip_prefix(root.path()).unwrap().to_path_buf())
                 .collect::<BTreeSet<_>>()
         };
         let before = files();
@@ -1212,8 +1216,17 @@ mod owned_slab_tests {
         assert_eq!(files(), before);
         assert_eq!(store.active_block_slab_ids(), active);
         assert_eq!(store.active_slab_write_offset(), offset);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(store.read_slab(slab_id).unwrap(), bytes);
         assert_eq!(store.read(&address).unwrap(), b"existing value");
+        let next = store.append_block_of_object_for_shard(42, b"next value", None, None, 0).unwrap();
+        assert_eq!(next.block_slab_id(), slab_id);
+        assert!(next.offset() >= address.offset() + address.length());
+        assert_eq!(store.read(&next).unwrap(), b"next value");
+        drop(store);
+        let reopened = BlockStore::new(root.path());
+        assert_eq!(reopened.read(&address).unwrap(), b"existing value");
+        assert_eq!(reopened.read(&next).unwrap(), b"next value");
     }
 
     #[test]

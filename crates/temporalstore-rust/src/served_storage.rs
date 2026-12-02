@@ -43,7 +43,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -966,7 +966,69 @@ impl Directory {
     }
 }
 
+/// How many requests a served root has sent to the store, by kind. Each is counted once the store
+/// has answered, so a request that failed is not in it. `served_storage_counters` totals every
+/// root served by this process; a root also keeps its own, which a test reads.
+#[derive(Default)]
+struct RequestCounts {
+    append_requests: AtomicU64,
+    append_bytes: AtomicU64,
+    sync_writes: AtomicU64,
+    directory_swaps: AtomicU64,
+    object_creates: AtomicU64,
+    seal_appends: AtomicU64,
+}
+
+static TOTAL_REQUESTS: RequestCounts = RequestCounts {
+    append_requests: AtomicU64::new(0),
+    append_bytes: AtomicU64::new(0),
+    sync_writes: AtomicU64::new(0),
+    directory_swaps: AtomicU64::new(0),
+    object_creates: AtomicU64::new(0),
+    seal_appends: AtomicU64::new(0),
+};
+
+impl RequestCounts {
+    fn read(&self) -> ServedStorageCounters {
+        ServedStorageCounters {
+            append_requests: self.append_requests.load(Ordering::Relaxed),
+            append_bytes: self.append_bytes.load(Ordering::Relaxed),
+            sync_writes: self.sync_writes.load(Ordering::Relaxed),
+            directory_swaps: self.directory_swaps.load(Ordering::Relaxed),
+            object_creates: self.object_creates.load(Ordering::Relaxed),
+            seal_appends: self.seal_appends.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The requests served roots have sent to the store, by kind.
+///
+/// - `append_requests`, `append_bytes`: appends to a file's open object, and what they carried.
+///   On a root that writes every append at once this is one per record; on a batched root it is
+///   one per sync, per full batch, per truncation and per stop.
+/// - `sync_writes`: syncs of a batched root that had held appends to write. Appends per sync is
+///   `append_requests / sync_writes`.
+/// - `directory_swaps`: conditional replacements of a root's directory record (a file created,
+///   renamed, removed or given a new extent).
+/// - `object_creates`: new objects put, one for each extent a file opens.
+/// - `seal_appends`: seals appended to open extents when a root is loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServedStorageCounters {
+    pub append_requests: u64,
+    pub append_bytes: u64,
+    pub sync_writes: u64,
+    pub directory_swaps: u64,
+    pub object_creates: u64,
+    pub seal_appends: u64,
+}
+
+/// Totals for every root this process has served.
+pub fn served_storage_counters() -> ServedStorageCounters {
+    TOTAL_REQUESTS.read()
+}
+
 struct ServedRoot {
+    counts: RequestCounts,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     directory: Mutex<Directory>,
@@ -1025,6 +1087,16 @@ enum OpenAs {
 }
 
 impl ServedRoot {
+    fn count(&self, pick: fn(&RequestCounts) -> &AtomicU64, n: u64) {
+        pick(&self.counts).fetch_add(n, Ordering::Relaxed);
+        pick(&TOTAL_REQUESTS).fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn counters(&self) -> ServedStorageCounters {
+        self.counts.read()
+    }
+
     fn directory_key(&self) -> String {
         format!("{}directory", self.prefix)
     }
@@ -1081,6 +1153,7 @@ impl ServedRoot {
             store,
             prefix: prefix.to_string(),
             directory: Mutex::new(Directory::default()),
+            counts: RequestCounts::default(),
             fenced: AtomicBool::new(false),
             appending: Mutex::new(HashMap::new()),
             batched: false,
@@ -1207,6 +1280,7 @@ impl ServedRoot {
             }))
             .await
         })?;
+        self.count(|c| &c.seal_appends, marked.len() as u64);
         #[cfg(test)]
         let earlier: &[Vec<u8>] = if plants::armed(&plants::PLANT_IGNORE_EARLIER_SEALS) { &[] } else { earlier };
         let mut sealed = Vec::with_capacity(marked.len());
@@ -1295,6 +1369,7 @@ impl ServedRoot {
         let new = Bytes::from(record.clone());
         match self.call_raw(move |store| async move { store.compare_and_swap(&key, expected, new).await }) {
             Ok(()) => {
+                self.count(|c| &c.directory_swaps, 1);
                 next.written = Some(record);
                 Ok(())
             }
@@ -1314,6 +1389,7 @@ impl ServedRoot {
         let object = directory.take_number();
         let key = self.object_key(object);
         self.call(move |store| async move { store.put(&key, bytes).await })?;
+        self.count(|c| &c.object_creates, 1);
         Ok(object)
     }
 
@@ -1611,7 +1687,10 @@ impl ServedRoot {
             return Ok(());
         }
         match self.append_now(file, &held, true) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.count(|c| &c.sync_writes, 1);
+                Ok(())
+            }
             Err(error) => {
                 self.unwritten().remove(&file);
                 Err(error)
@@ -1657,6 +1736,8 @@ impl ServedRoot {
         let key = self.object_key(object);
         let payload = Bytes::copy_from_slice(bytes);
         let receipt = self.call(move |store| async move { store.append_blob(&key, payload).await })?;
+        self.count(|c| &c.append_requests, 1);
+        self.count(|c| &c.append_bytes, bytes.len() as u64);
         let mut unwritten = self.unwritten();
         let mut directory = self.lock();
         // A removal that ran meanwhile left these bytes in an object no name holds.

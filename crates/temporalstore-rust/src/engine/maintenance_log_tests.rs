@@ -3,6 +3,167 @@
 
 use super::*;
 
+fn claim_load_request() -> LoadShardRequest {
+    LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 7,
+        readonly: false,
+        table_name: String::new(),
+    }
+}
+
+const CLAIM_VICTIM: &str = "maintenance-claim-victim";
+
+fn clean_expiry_claim_owner(engine: &TemporalEngine) -> (u32, String) {
+    assert!(engine.load_shard_with(claim_load_request()).status.ok);
+    assert!(engine.execute_durable(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSetEx {
+            key: CLAIM_VICTIM.into(), value: b"remove".to_vec(), ttl_ms: 60_000,
+        },
+    }).status.ok);
+    let bucket = engine.routing_bucket_for_key(1, CLAIM_VICTIM);
+    let live = (0..1024).map(|n| format!("claim-live-{n}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) == bucket).unwrap();
+    write(engine, &live, b"keep");
+    engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        // Existing deadline control: make the real TTL record due without sleeping or reading it.
+        set_expiry(shard, CLAIM_VICTIM.into(), now_ms().saturating_sub(1).max(1));
+        let owner = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(!owner.dirty());
+        assert_eq!(owner.first_dirty_wal_sequence, 0);
+        assert!(!shard.dirty_objects.has_bucket(bucket));
+        assert!(shard.strings().contains_key(CLAIM_VICTIM));
+    });
+    (bucket, live)
+}
+
+fn sweep_claim_victim(engine: &TemporalEngine) -> Result<ShardExpirySweepReport, Status> {
+    engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1,
+        max_hot_buckets_per_round: 8,
+        max_cold_buckets_per_round: 8,
+        load_cold_buckets: true,
+        ..Default::default()
+    })
+}
+
+fn assert_deletion_claim(engine: &TemporalEngine, bucket: u32, sequence: u64) {
+    engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        let owner = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(owner.dirty());
+        assert_eq!(owner.first_dirty_wal_sequence, sequence);
+        assert!(shard.dirty_objects.has_bucket(bucket));
+        assert!(!shard.strings().contains_key(CLAIM_VICTIM));
+        assert!(!shard.expires_at_ms().contains_key(CLAIM_VICTIM));
+    });
+}
+
+#[test]
+fn a_clean_expiry_owner_claims_its_accepted_deletion_record_and_replays_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "indexes");
+    let (bucket, live) = clean_expiry_claim_owner(&engine);
+    let before = engine.wal_store.cached_last_sequence(1);
+    let before_index_claim = engine.shards.with_state(1, |state| {
+        state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap().first_dirty_index_log_sequence
+    });
+    assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+    let (records, truncated) = engine.wal_store.scan_decoded(1, before, u64::MAX, u64::MAX).unwrap();
+    assert!(!truncated);
+    let accepted: Vec<_> = records.iter().filter(|(_, record)| record.sequence > before).collect();
+    assert_eq!(accepted.len(), 1);
+    let record = &accepted[0].1;
+    assert_eq!(record.sequence, before + 1);
+    assert!(record.command.is_none());
+    assert_eq!(record.outcomes.len(), 1);
+    let item = &record.outcomes[0];
+    assert_eq!(item.object_key, CLAIM_VICTIM);
+    assert_eq!(item.routing_bucket, bucket);
+    assert!(item.deleted && item.meta && item.address.is_none());
+    assert_deletion_claim(&engine, bucket, record.sequence);
+    engine.shards.with_state(1, |state| {
+        assert_eq!(state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap()
+            .first_dirty_index_log_sequence, before_index_claim);
+    });
+    assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+    engine.wal_store.flush(1).unwrap();
+    drop(engine);
+
+    let restored = engine_at(dir.path(), "indexes");
+    assert!(restored.load_shard_with(claim_load_request()).status.ok);
+    assert_eq!(value(&restored, CLAIM_VICTIM), None);
+    assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+    drop(restored);
+
+    // A distinct Index directory forces recovery from the actual local WAL, not the dump image.
+    let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
+    wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
+    assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+    assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
+    assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
+}
+
+#[test]
+fn maintenance_deletion_preserves_unknown_and_lower_prior_claims() {
+    for unknown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path(), "indexes");
+        let (bucket, live) = clean_expiry_claim_owner(&engine);
+        write(&engine, &live, b"newer");
+        let prior = engine.wal_store.cached_last_sequence(1);
+        assert!(prior > 0);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let mut owner = shard.bucket_index.bucket_map.get_mut(&bucket).unwrap();
+            assert!(owner.dirty());
+            assert_eq!(owner.first_dirty_wal_sequence, prior);
+            // Deliberately model legacy unknown debt; the lower positive case is an actual write.
+            if unknown { owner.first_dirty_wal_sequence = 0; }
+        });
+        assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+        assert_eq!(engine.wal_store.cached_last_sequence(1), prior + 1);
+        assert_deletion_claim(&engine, bucket, if unknown { 0 } else { prior });
+        assert_eq!(value(&engine, &live), Some(b"newer".to_vec()));
+    }
+}
+
+#[test]
+fn a_failed_maintenance_append_mints_no_claim_and_retry_uses_the_accepted_record() {
+    struct ResetAppendFailure;
+    impl Drop for ResetAppendFailure {
+        fn drop(&mut self) { FAIL_APPEND_AFTER.with(|slot| slot.set(None)); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "indexes");
+    let (bucket, live) = clean_expiry_claim_owner(&engine);
+    let before = engine.wal_store.cached_last_sequence(1);
+    let _reset = ResetAppendFailure;
+    FAIL_APPEND_AFTER.with(|slot| slot.set(Some(0)));
+    assert_eq!(sweep_claim_victim(&engine).unwrap_err().code, "maintenance_log_append_failed");
+    assert_eq!(engine.wal_store.cached_last_sequence(1), before);
+    engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        let owner = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(!owner.dirty());
+        assert_eq!(owner.first_dirty_wal_sequence, 0);
+        assert!(!shard.dirty_objects.has_bucket(bucket));
+        assert!(shard.strings().contains_key(CLAIM_VICTIM));
+        assert!(shard.expires_at_ms().contains_key(CLAIM_VICTIM));
+    });
+    assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+    assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+    assert_eq!(engine.wal_store.cached_last_sequence(1), before + 1);
+    assert_deletion_claim(&engine, bucket, before + 1);
+}
+
 fn engine_at(root: &std::path::Path, indexes: &str) -> TemporalEngine {
     TemporalEngine::with_local_dirs(
         16 << 20,
