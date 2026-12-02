@@ -74,7 +74,9 @@ impl Rpc {
             read_policy: temporalstore_rust::raft::DataRaftReadPolicy {
                 mode, read_index_timeout_ms: 100, ..Default::default()
             },
-            local_admin_enabled: false, blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
+            local_admin_enabled: false,
+            bootstrap_learner: false,
+            blocked_peers: Arc::new(Mutex::new(BTreeSet::new())),
         };
         let executor = DataNodeExecutor {
             runtime,
