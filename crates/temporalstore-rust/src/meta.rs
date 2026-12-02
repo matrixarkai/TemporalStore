@@ -7837,6 +7837,30 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         .status
     }
 
+    #[test]
+    fn rebalance_skips_frozen_tables_until_they_unfreeze() {
+        let meta = pinnable("");
+        let request = DeleteTableRequest {
+            namespace: "ns".to_string(),
+            table_name: "orders".to_string(),
+        };
+        let plan = || [
+            meta.plan_auto_rebalance(),
+            meta.plan_placement_aware_rebalance(AutoRebalanceOptions::default()),
+        ];
+        for moves in plan() {
+            assert_eq!(moves.len(), 1);
+        }
+        assert!(meta.freeze_table(request.clone()).status.ok);
+        for moves in plan() {
+            assert!(moves.is_empty());
+        }
+        assert!(meta.unfreeze_table(request).status.ok);
+        for moves in plan() {
+            assert_eq!(moves.len(), 1);
+        }
+    }
+
     fn wanted(meta: &SingleNodeMeta, shard_id: ShardId) -> String {
         meta.shard_placements()
             .get(&shard_id)

@@ -407,3 +407,15 @@ pub(super) fn serving_shard_owners(state: &MetaState) -> BTreeMap<ShardId, &str>
         .map(|location| (location.shard_id, location.server_addr.as_str()))
         .collect()
 }
+
+pub(super) fn rebalance_shard_owners(state: &MetaState) -> BTreeMap<ShardId, &str> {
+    let mut owners = serving_shard_owners(state);
+    if state.tables.values().any(|table| table.info.state != MetaEntityState::Normal) {
+        for (shard_id, table) in shard_owning_tables(state) {
+            if table.info.state != MetaEntityState::Normal {
+                owners.remove(&shard_id);
+            }
+        }
+    }
+    owners
+}

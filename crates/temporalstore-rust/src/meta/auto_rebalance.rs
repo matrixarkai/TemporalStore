@@ -295,7 +295,7 @@ impl SingleNodeMeta {
             .filter(|server| server.state == MetaEntityState::Normal)
             .map(|server| server.server_addr.clone())
             .collect::<BTreeSet<_>>();
-        let shard_owners = serving_shard_owners(&state);
+        let shard_owners = rebalance_shard_owners(&state);
         // Which shards an operator has placed by hand. Read here rather than
         // inside the planner so the planner stays a function of what it is
         // given.
