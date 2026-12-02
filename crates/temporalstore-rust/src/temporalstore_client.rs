@@ -761,6 +761,7 @@ struct CachedGrpcTableRoutes {
     topology_version: u64,
     refreshed_at: Option<Instant>,
     shards: HashMap<ShardId, Arc<CachedGrpcPrimaryRoute>>,
+    raft_shards: std::collections::HashSet<ShardId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1267,6 +1268,14 @@ impl TemporalStoreTable {
         Some(route.cloned().ok_or_else(|| {
             ClientError::Status(format!("shard {shard_id} has no gRPC primary"))
         }))
+    }
+
+    fn uses_raft_grpc_route(&self, key: &str) -> bool {
+        let tables = self.client.inner.grpc_routes.read().expect("gRPC route cache lock poisoned");
+        tables.get(&self.combined_name).is_some_and(|table| {
+            let shard_id = shard_id_for_key(key, table.first_shard_id, table.shard_count, self.shard_id);
+            table.raft_shards.contains(&shard_id)
+        })
     }
 
     pub fn options(&self) -> TableOptions {

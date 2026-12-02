@@ -207,13 +207,33 @@ impl TemporalStoreTable {
     }
 
     /// Execute a typed command against the table's elected gRPC primary.
+    /// Read-only requests can re-resolve a Raft route during an election.
     pub async fn execute_grpc(
         &self,
         command: v1::Command,
     ) -> Result<v1::ExecuteResponse, ClientError> {
-        let reply = self
-            .execute_protobuf(Bytes::from(command.encode_to_vec()))
-            .await?;
+        let command = Bytes::from(command.encode_to_vec());
+        let routing = protobuf_command_key(&command)
+            .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(self.client.inner.options.io_timeout_ms);
+        let mut reply = self.execute_routed_protobuf_once(&command, routing, 0).await;
+        let mut backoff = Duration::from_millis(25);
+        while routing.1 && (match &reply {
+            Ok(reply) => reply.status.as_ref().is_some_and(|status| {
+                matches!(status.code.as_str(), "raft_not_leader" | "load_version_mismatch")
+            }),
+            Err((_, retryable)) => *retryable,
+        }) && self.uses_raft_grpc_route(routing.0) {
+            reply = tokio::time::timeout_at(deadline, async {
+                tokio::time::sleep(backoff).await;
+                self.execute_routed_protobuf_once(&command, routing, 0).await
+            })
+            .await
+            .map_err(|_| ClientError::Status("gRPC read deadline expired during leader election".into()))?;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
+        }
+        let reply = reply.map_err(|(error, _)| error)?;
         Ok(v1::ExecuteResponse {
             status: reply.status,
             response: reply
@@ -261,9 +281,19 @@ impl TemporalStoreTable {
     pub(crate) async fn execute_routed_protobuf(
         &self,
         command: &Bytes,
-        (key, read): (&str, bool),
+        routing: (&str, bool),
         trace_id: u64,
     ) -> Result<ProtobufExecuteReply, ClientError> {
+        self.execute_routed_protobuf_once(command, routing, trace_id).await
+            .map_err(|(error, _)| error)
+    }
+
+    async fn execute_routed_protobuf_once(
+        &self,
+        command: &Bytes,
+        (key, read): (&str, bool),
+        trace_id: u64,
+    ) -> Result<ProtobufExecuteReply, (ClientError, bool)> {
         let route = match self.cached_grpc_primary(key, true) {
             Some(cached) => cached,
             None => {
@@ -275,7 +305,11 @@ impl TemporalStoreTable {
                     .and_then(|result| result)
             }
         }
-        .map_err(|error| before_protobuf_dispatch(error, read))?;
+        .map_err(|error| {
+            let missing_primary = read && self.cached_grpc_primary(key, false)
+                .is_some_and(|route| route.is_err());
+            (before_protobuf_dispatch(error, read), missing_primary)
+        })?;
         let checked = route.route.load_version != 0;
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/ExecuteChecked"
@@ -521,6 +555,7 @@ impl TemporalStoreTable {
             |reply: &ProtobufBatchExecuteReply| reply.status.as_ref(),
         )
         .await
+        .map_err(|(error, _)| error)
     }
 
     async fn send_protobuf<E, D>(
@@ -530,7 +565,7 @@ impl TemporalStoreTable {
         path: &'static str,
         read_only: bool,
         status: impl Fn(&D) -> Option<&crate::sdk::v1::Status>,
-    ) -> Result<D, ClientError>
+    ) -> Result<D, (ClientError, bool)>
     where
         E: prost::Message + Send + 'static,
         D: prost::Message + Default + Send + 'static,
@@ -538,7 +573,8 @@ impl TemporalStoreTable {
         let channel = match route.channel.get() {
             Some(channel) => channel.clone(),
             None => {
-                let channel = self.client.grpc_channel(&route.route.address)?;
+                let channel = self.client.grpc_channel(&route.route.address)
+                    .map_err(|error| (error, false))?;
                 let _ = route.channel.set(channel.clone());
                 channel
             }
@@ -548,10 +584,9 @@ impl TemporalStoreTable {
             .max_encoding_message_size(MESSAGE_LIMIT);
         if let Err(error) = client.ready().await {
             self.invalidate_grpc_route(&route.route);
-            return Err(before_protobuf_dispatch(
-                ClientError::Status(error.to_string()),
-                read_only,
-            ));
+            return Err((before_protobuf_dispatch(
+                ClientError::Status(error.to_string()), read_only,
+            ), read_only));
         }
         let response = client
             .unary(
@@ -576,9 +611,10 @@ impl TemporalStoreTable {
         }
         response.map(tonic::Response::into_inner).map_err(|error| {
             if read_only {
-                ClientError::Status(error.to_string())
+                let unavailable = error.code() == tonic::Code::Unavailable;
+                (ClientError::Status(error.to_string()), unavailable)
             } else {
-                ClientError::WriteOutcomeUnknown(error.to_string())
+                (ClientError::WriteOutcomeUnknown(error.to_string()), false)
             }
         })
     }
