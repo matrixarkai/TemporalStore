@@ -934,18 +934,21 @@ fn cursor_slab_id(cursor: &[u8]) -> Result<u64, BlockStoreError> {
 
 impl BlockStore {
     /// What a shard's first adoption checks before it changes anything: every slab reserved for
-    /// the shard that the store still binds has a row, in the meta the shard brings or already in
-    /// the catalog, and its file's header still names the shard, at the root or in quarantine.
-    /// Returns those slabs. A reservation whose slab is no longer bound is the allocator's mark
-    /// and needs none.
+    /// the shard that the store still binds has a file whose header still names the shard, at the
+    /// root or in quarantine. Returns those slabs, and which of them the meta the shard brings
+    /// does not list and the catalog does not hold: an older checkpoint recorded a reservation
+    /// and not a meta row, and the slab file itself is the record of such a slab, so the adoption
+    /// builds its row from the file. A slab whose header names another shard refuses the load.
+    /// A reservation whose slab is no longer bound is the allocator's mark and needs nothing.
     pub(super) fn check_shard_reservations(
         &self,
         shard_id: u64,
         rows: &[crate::index_log::SlabCatalogEntry],
-    ) -> Result<Vec<u64>, BlockStoreError> {
+    ) -> Result<(Vec<u64>, Vec<u64>), BlockStoreError> {
         let root = self.read_view.root.clone();
         let reserved = reserved_by(&root, shard_id)?;
         let mut bound = Vec::new();
+        let mut unlisted = Vec::new();
         let mut headers = Vec::new();
         {
             let inner = self.catalog();
@@ -964,9 +967,7 @@ impl BlockStore {
                     row.block_slab_id == id && row.state != crate::index_log::SlabCatalogState::Purged
                 });
                 if !listed && !inner.slabs.contains_key(&id) {
-                    return Err(adoption_refused(format!(
-                        "slab {id} is reserved for shard {shard_id} but the shard's meta has no row for it"
-                    )));
+                    unlisted.push(id);
                 }
                 bound.push(id);
             }
@@ -983,7 +984,7 @@ impl BlockStore {
                 }
             }
         }
-        Ok(bound)
+        Ok((bound, unlisted))
     }
 
     /// The rest of a shard's first adoption, once its rows are in the catalog: every reserved
@@ -3869,41 +3870,45 @@ mod tests {
     }
 
     #[test]
-    fn a_shards_load_fails_when_a_reservation_of_its_slab_is_missing_from_its_meta() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        let store = BlockStore::new(root);
-        let written = two_shards_over_several_slabs(&store);
-        let metas = metas_by_shard(&store);
-        drop(store);
+    fn a_reserved_slab_the_meta_does_not_list_is_adopted_from_its_file() {
+        // An older checkpoint recorded a reservation and no meta row. Two reopens, one with the
+        // row dropped from the meta and one with it listed as purged while the store still binds
+        // the slab: either way the file is the record, so the shard loads and every key reads.
+        for purged in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            let store = BlockStore::new(root);
+            let written = two_shards_over_several_slabs(&store);
+            let metas = metas_by_shard(&store);
+            drop(store);
 
-        let reopened = BlockStore::new(root);
-        let descriptors = reopened.slab_descriptors();
-        let manifest = fs::read(slab_manifest_path(root)).unwrap();
-        // A sealed slab of shard 7 that the store still binds, with its row dropped from the meta.
-        let dropped = written[&7][0].0.block_slab_id();
-        assert!(reopened.catalog().namespace.binds_root(dropped));
-        let mut missing = metas[&7].clone();
-        missing.retain(|row| row.block_slab_id != dropped);
-        assert_eq!(missing.len() + 1, metas[&7].len());
-        // A row the meta says was purged does not cover a slab that is still bound either.
-        let mut purged = metas[&7].clone();
-        for row in purged.iter_mut().filter(|row| row.block_slab_id == dropped) {
-            row.state = crate::index_log::SlabCatalogState::Purged;
-        }
-        for meta in [&missing, &purged] {
-            let error = reopened.adopt_shard_slabs(7, meta).expect_err("a reserved slab with no row refuses the load");
-            assert!(error.to_string().contains(&format!("slab {dropped} ")), "{error}");
-            assert_eq!(reopened.slab_descriptors(), descriptors, "a refused adoption changes no row");
-            assert_eq!(fs::read(slab_manifest_path(root)).unwrap(), manifest, "nor the manifest");
-            assert!(reopened.read(&written[&7][0].0).is_err());
-            assert!(reopened.append_block_of_object_for_shard(7, b"refused", None, None, 9).is_err());
-        }
-        // The other shard is untouched, and the whole meta still adopts.
-        reopened.adopt_shard_slabs(9, &metas[&9]).unwrap();
-        reopened.adopt_shard_slabs(7, &metas[&7]).unwrap();
-        for (address, bytes) in written.values().flatten() {
-            assert_eq!(&reopened.read(address).unwrap(), bytes);
+            let reopened = BlockStore::new(root);
+            let dropped = written[&7][0].0.block_slab_id();
+            assert!(reopened.catalog().namespace.binds_root(dropped));
+            let mut meta = metas[&7].clone();
+            if purged {
+                for row in meta.iter_mut().filter(|row| row.block_slab_id == dropped) {
+                    row.state = crate::index_log::SlabCatalogState::Purged;
+                }
+            } else {
+                meta.retain(|row| row.block_slab_id != dropped);
+                assert_eq!(meta.len() + 1, metas[&7].len());
+            }
+            reopened.adopt_shard_slabs(7, &meta).expect("an unlisted reserved slab is adopted from its file");
+            let row = reopened
+                .slab_descriptors()
+                .into_iter()
+                .find(|row| row.block_slab_id == dropped)
+                .expect("the adopted slab has a row");
+            assert_eq!(row.owner_shard_id, Some(7));
+            assert_ne!(row.state, BlockStoreSlabState::Purged);
+            assert!(row.physical_bytes > 0, "its size comes from the file");
+            reopened.adopt_shard_slabs(9, &metas[&9]).unwrap();
+            for (address, bytes) in written.values().flatten() {
+                assert_eq!(&reopened.read(address).unwrap(), bytes);
+            }
+            let next = reopened.append_block_of_object_for_shard(7, b"after adoption", None, None, 9).unwrap();
+            assert_eq!(reopened.read(&next).unwrap(), b"after adoption");
         }
     }
 }

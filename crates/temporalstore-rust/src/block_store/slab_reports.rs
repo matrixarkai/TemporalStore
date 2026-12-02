@@ -228,7 +228,8 @@ impl BlockStore {
     ///
     /// The store's open builds no row for a shard's slabs and resumes no shard's writer, so the
     /// shard's first adoption in this store's lifetime also brings them in: a slab reserved for
-    /// the shard with no row in its meta refuses the load before anything changes, the writer
+    /// the shard that the meta does not list is adopted from its file when the file's header names
+    /// the shard, and refuses the load before anything changes when it names another; the writer
     /// slab and the active slabs are read and verified, and the writer resumes at its cursor. A
     /// later adoption of the same shard only refines its rows.
     pub fn adopt_shard_slabs(
@@ -244,7 +245,24 @@ impl BlockStore {
         if self.owned_directory.has_adopted(shard_id) {
             return self.install_catalog_rows(&rows);
         }
-        let reserved = self.check_shard_reservations(shard_id, &rows)?;
+        let (reserved, unlisted) = self.check_shard_reservations(shard_id, &rows)?;
+        // A bound reserved slab the meta does not list (or lists as purged) is recorded by its
+        // file alone: it enters as an active row owned by the shard, and the recovery below reads
+        // the file for its sizes and seals it unless the cursor names it.
+        let mut rows = rows;
+        rows.retain(|row| !unlisted.contains(&row.block_slab_id));
+        rows.extend(unlisted.iter().map(|&block_slab_id| crate::index_log::SlabCatalogEntry {
+            block_slab_id,
+            state: crate::index_log::SlabCatalogState::Active,
+            physical_bytes: 0,
+            logical_bytes: 0,
+            created_unix_ms: None,
+            updated_unix_ms: None,
+            first_block_id: None,
+            last_block_id: None,
+            version: 0,
+            owner_shard_id: Some(shard_id),
+        }));
         // The shard's rows this adoption adds. A refused adoption takes them out again, so a
         // shard that did not load leaves no row the collector could act on.
         let inner = self.catalog();
