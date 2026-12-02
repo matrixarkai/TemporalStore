@@ -17,6 +17,7 @@ use super::{
 };
 
 const MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
+const TRANSPORT_WORKERS: usize = 2;
 
 struct DataNodeExecutor {
     runtime: DataNodeRuntime,
@@ -219,7 +220,9 @@ pub(super) fn start(
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
     let executor = DataNodeExecutor { runtime, raft };
-    let transport = tokio::runtime::Builder::new_current_thread()
+    let transport = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(TRANSPORT_WORKERS)
+        .thread_name("ts-grpc-io")
         .enable_all()
         .build()?;
     std::thread::Builder::new()
@@ -229,7 +232,10 @@ pub(super) fn start(
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let incoming = TcpIncoming::from_listener(listener, true, None)?;
                 let service =
-                    TemporalStoreServiceServer::new(TemporalStoreTonicAdapter::new(executor))
+                    TemporalStoreServiceServer::new(
+                        TemporalStoreTonicAdapter::new(executor)
+                            .with_point_read_slots(TRANSPORT_WORKERS),
+                    )
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
