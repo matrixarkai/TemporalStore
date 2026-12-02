@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MatrixArkAI
+
+"""Start local Raft processes and verify voter replacement and failover."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+admin_token = secrets.token_urlsafe(24)
+
+
+def request(addr, path, payload=None, authenticate=True):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(f"http://{addr}{path}", data=data)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if authenticate:
+        req.add_header("Authorization", f"Bearer {admin_token}")
+    with urllib.request.urlopen(req, timeout=5) as response:
+        return json.load(response)
+
+
+def wait_for(description, poll):
+    deadline = time.monotonic() + 50
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            if result := poll():
+                return result
+        except (OSError, urllib.error.URLError, ValueError) as error:
+            last = error
+        time.sleep(0.2)
+    raise RuntimeError(f"{description}: {last}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("datanode", type=Path, help="path to the datanode binary")
+    parser.add_argument("--metaserver", type=Path, help="exercise automatic rebalance through this binary")
+    parser.add_argument("--fail-meta", action="store_true", help="stop the metaserver leader during joint consensus")
+    parser.add_argument("--mute-meta", action="store_true", help="pause metadata changes during joint consensus")
+    args = parser.parse_args()
+    if (args.fail_meta or args.mute_meta) and args.metaserver is None:
+        parser.error("--fail-meta and --mute-meta require --metaserver")
+    binary = args.datanode.resolve()
+    metaserver = args.metaserver.resolve() if args.metaserver else None
+    stop_meta_during_move = args.fail_meta
+    mute_during_move = args.mute_meta
+    shard_id = 14 if metaserver else 1
+    root = Path(tempfile.mkdtemp(prefix="rebalance-voter-processes-"))
+    print(f"Logs at {root}", flush=True)
+    sockets = [socket.socket() for _ in range(7 if metaserver else 4)]
+    for reserved in sockets:
+        reserved.bind(("127.0.0.1", 0))
+    allocated = {node: f"127.0.0.1:{reserved.getsockname()[1]}"
+                 for node, reserved in enumerate(sockets, start=1)}
+    addresses = {node: allocated[node] for node in range(1, 5)}
+    meta_addresses = {node: addr for node, addr in allocated.items() if node > 4}
+    for reserved in sockets:
+        reserved.close()
+    peers = ",".join(f"{node}={addr}" for node, addr in addresses.items())
+    old_voters, new_voters = [1, 2, 3], [1, 2, 4]
+    processes = {}
+
+    def start(node):
+        data = root / str(node)
+        data.mkdir(exist_ok=True)
+        config = dict(os.environ, TS_SERVER_RAFT="true", TS_RAFT_NODE_ID=str(node),
+                      TS_RAFT_SHARD_ID=str(shard_id), TS_SHARD_ID=str(shard_id),
+                      TS_RAFT_NODES=peers, TS_SERVER_NODE_ID=str(node),
+                      TS_RAFT_INITIAL_LEARNERS="4", TS_RAFT_WAL_DIR=str(data / "raft"),
+                      TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
+                      TS_META_ADMIN_TOKEN=admin_token)
+        config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
+        if metaserver and node == 4:
+            config["TS_SERVER_JOIN_EMPTY"] = "true"
+        with (data / "datanode.log").open("ab") as log:
+            processes[node] = subprocess.Popen([binary], env=config, cwd=data,
+                                               stdout=log, stderr=subprocess.STDOUT)
+
+    def start_meta(node):
+        directory = root / f"meta-{node}"
+        directory.mkdir(exist_ok=True)
+        group = ",".join(f"{member}={addr}" for member, addr in meta_addresses.items())
+        config = dict(os.environ, TS_META_RAFT="true", TS_META_BIND_ADDR=meta_addresses[node],
+                      TS_META_RAFT_NODES=group, TS_META_RAFT_NODE_ID=str(node),
+                      TS_META_RAFT_PEER_TOKEN="rebalance-process-fixture",
+                      TS_META_ADMIN_TOKEN=admin_token,
+                      TS_META_AUTO_REBALANCE_INTERVAL_MS="1500"
+                      if stop_meta_during_move or mute_during_move else "250")
+        config.pop("TS_META_GRPC_BIND_ADDR", None)
+        with (directory / "metaserver.log").open("ab") as log:
+            processes[node] = subprocess.Popen([metaserver], env=config, cwd=directory,
+                                               stdout=log, stderr=subprocess.STDOUT)
+
+    def meta_leader():
+        for node, addr in meta_addresses.items():
+            if processes[node].poll() is not None:
+                continue
+            try:
+                response = request(addr, "/meta/raft/leader")
+                if response["status"]["ok"] and response["is_local"]:
+                    return addr
+            except OSError:
+                continue
+
+    def mutate_meta(path, payload):
+        def submit():
+            addr = meta_leader()
+            if addr:
+                response = request(addr, path, payload)
+                if response["status"]["ok"]:
+                    return response
+        return wait_for(f"metadata mutation {path}", submit)
+
+    def observe(voters, joint=None, excluded=None, voters_only=False):
+        observations = [request(addr, "/raft/rebalance/membership")
+                        for node, addr in addresses.items()
+                        if node != excluded and (not voters_only or node in voters)]
+        if any(item["voters"] != voters or item["joint"] != joint for item in observations):
+            return None
+        leaders = {(item["leader_id"], item["term"]) for item in observations}
+        if len(leaders) == 1:
+            return leaders.pop()
+
+    def change(leader, term, finalize):
+        result = request(addresses[leader], "/raft/rebalance/change_voters",
+                         dict(shard_id=shard_id, leader_id=leader, term=term, finalize=finalize,
+                              old_voters=old_voters, new_voters=new_voters))
+        return result["ok"]
+
+    def attempt(voters, joint, finalize):
+        observed = observe(voters, joint)
+        return observed is not None and change(*observed, finalize)
+
+    key = "rebalance-durability-probe"
+    initial_value = [17, 33, 255]
+
+    def write_to(node, value):
+        result = request(addresses[node], "/raft/propose",
+                         dict(command=dict(kind="string_set", key=key, value=value)))
+        return result["status"]["ok"]
+
+    def verifies_value(node, value):
+        result = request(addresses[node], "/raft/read",
+                         dict(node_id=node, command=dict(kind="string_get", key=key)))
+        return result["status"]["ok"] and result["response"].get("value") == value
+
+    try:
+        for node in addresses:
+            start(node)
+        original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
+        try:
+            request(addresses[original_leader], "/raft/rebalance/change_voters", {}, authenticate=False)
+        except urllib.error.HTTPError as error:
+            assert error.code == 401, error
+        else:
+            raise AssertionError("voter change endpoint accepted a request without authorization")
+        assert not change(original_leader, original_term + 1, False), (
+            "voter change endpoint accepted a request for the wrong election term"
+        )
+        wait_for("write before rebalance", lambda: write_to(original_leader, initial_value))
+        if metaserver:
+            for node in meta_addresses:
+                start_meta(node)
+            for node, addr in addresses.items():
+                mutate_meta("/servers/register", dict(server_addr=addr, node_id=node))
+            for shard, owner in enumerate([1] * 3 + [2] * 3 + [3] * 8, start=1):
+                mutate_meta("/register_shard", dict(shard_id=shard, server_addr=addresses[owner]))
+            mutate_meta("/namespaces", dict(namespace="rebalance"))
+            mutate_meta("/tables", dict(namespace="rebalance", table_name="table",
+                                        first_shard_id=1, shard_count=14, replica_count=3))
+            stopped_meta = None
+            if stop_meta_during_move or mute_during_move:
+                joint = dict(old_voters=old_voters, new_voters=new_voters)
+                wait_for("joint configuration before metaserver interruption",
+                         lambda: observe(old_voters, joint))
+                active_meta = wait_for("metaserver leader before failure", meta_leader)
+                before = request(active_meta, f"/shards/{shard_id}")["location"]["server_addr"]
+                assert before == addresses[3], before
+            if mute_during_move:
+                mutate_meta("/meta/mute", {})
+            if stop_meta_during_move:
+                stopped_meta = next(node for node, addr in meta_addresses.items() if addr == active_meta)
+                processes[stopped_meta].kill()
+                processes[stopped_meta].wait(timeout=10)
+                successor = wait_for("successor metaserver leader", meta_leader)
+                assert successor != active_meta
+                print(f"Stopped metaserver {stopped_meta} during joint consensus. Successor at {successor}.", flush=True)
+            if mute_during_move:
+                deadline = time.monotonic() + 3.5
+                while time.monotonic() < deadline:
+                    assert observe(old_voters, joint), "rebalance advanced while metadata was muted"
+                    assert request(addresses[3], f"/get_info/{shard_id}")["status"]["ok"]
+                    current_meta = meta_leader()
+                    route = request(current_meta, f"/shards/{shard_id}")["location"]["server_addr"]
+                    assert route == addresses[3], "shard route changed while metadata was muted"
+                    time.sleep(0.2)
+                mutate_meta("/meta/resume", {})
+                print("Joint consensus stayed in place while metadata was muted.", flush=True)
+            wait_for("metaserver replaces data voters", lambda: observe(new_voters))
+
+            def source_unloaded():
+                return not request(addresses[3], f"/get_info/{shard_id}")["status"]["ok"]
+
+            wait_for("metaserver unloads the retired source", source_unloaded)
+            route = request(meta_leader(), f"/shards/{shard_id}")["location"]["server_addr"]
+            assert route in {addresses[voter] for voter in new_voters}, route
+            serving_voter = next(node for node, addr in addresses.items() if addr == route)
+            wait_for("acknowledged value survives metaserver rebalance",
+                     lambda: verifies_value(serving_voter, initial_value))
+            if stopped_meta is not None:
+                start_meta(stopped_meta)
+                wait_for("restarted metaserver sees the replacement route",
+                         lambda: request(meta_addresses[stopped_meta], f"/shards/{shard_id}")
+                         .get("location", {}).get("server_addr") == route)
+            print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
+            return
+        wait_for("commit joint configuration", lambda: attempt(old_voters, None, False))
+        joint = dict(old_voters=old_voters, new_voters=new_voters)
+        wait_for("joint configuration on every peer", lambda: observe(old_voters, joint))
+        wait_for("finalize replacement", lambda: attempt(old_voters, joint, True))
+        wait_for("replacement configuration on every peer", lambda: observe(new_voters))
+        processes[3].terminate()
+        processes[3].wait(timeout=10)
+        start(3)
+        leader, _ = wait_for("replacement configuration after peer restart", lambda: observe(new_voters))
+        print(f"Restarted retired peer 3. Stopping leader {leader}.", flush=True)
+        processes[leader].terminate()
+        processes[leader].wait(timeout=10)
+
+        def new_leader():
+            result = observe(new_voters, excluded=leader, voters_only=True)
+            return result if result and result[0] != leader else None
+
+        elected, _ = wait_for("leader election with replacement voters", new_leader)
+        wait_for("acknowledged value survives data leader loss",
+                 lambda: verifies_value(elected, initial_value))
+        updated_value = [19, 31, 253]
+        wait_for("successor leader accepts a new write", lambda: write_to(elected, updated_value))
+        start(leader)
+        wait_for("replacement survives leader restart", lambda: observe(new_voters))
+        wait_for("restarted peer catches up to the successor write",
+                 lambda: verifies_value(leader, updated_value))
+        print(f"Committed {old_voters} to {new_voters}, restarted peer 3, and elected peer {elected} after stopping peer {leader}.")
+    except Exception:
+        for node, process in processes.items():
+            if node in addresses and process.poll() is None:
+                try:
+                    print(node, request(addresses[node], "/raft/status"), flush=True)
+                except (OSError, ValueError):
+                    pass
+        raise
+    finally:
+        for process in processes.values():
+            if process.poll() is None:
+                process.terminate()
+        for process in processes.values():
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    main()
