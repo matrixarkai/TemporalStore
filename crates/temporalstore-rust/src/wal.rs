@@ -4318,14 +4318,20 @@ impl LocalWriteAheadLogStore {
         let mut out = Vec::with_capacity(log_ids.len());
         let mut rest = log_ids;
         while !rest.is_empty() {
-            let (mut spans, hits) = {
+            let (mut spans, hits, floor) = {
                 let inner = writer.lock_inner();
-                open_log_frames_locked(&inner.root, shard_id, rest)?
+                let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, rest)?;
+                (spans, hits, inner.floor)
             };
             #[cfg(test)]
             after_log_frames_opened();
             let covered = hits.len();
             for (&log_id, hit) in rest[..covered].iter().zip(hits) {
+                // A hidden id answers as a removed one, exactly as the single reader does.
+                if floor.hides_log_id(log_id) {
+                    out.push(None);
+                    continue;
+                }
                 let Some(index) = hit else {
                     out.push(None);
                     continue;
@@ -9500,7 +9506,7 @@ mod tests {
                 .flatten()
                 .filter(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    name.contains("wal.") && name != "shard-1.wal.bin"
+                    name.contains("wal.") && name != "shard-1.wal.bin" && !name.contains(".floor")
                 })
                 .count()
         };
@@ -14503,7 +14509,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| name.starts_with("shard-1.wal."))
+                    .is_some_and(|name| name.starts_with("shard-1.wal.") && !name.contains(".floor"))
             })
             .count();
         assert!(pieces > 1, "the log should be in more than one piece, saw {pieces}");

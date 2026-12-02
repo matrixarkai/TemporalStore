@@ -9,7 +9,7 @@
 //! and every scan, which share one walk) must agree on the first live record, in the piece being
 //! written and in a sealed piece.
 
-use super::floor::{floor_path, raise_floor, WalFloor, WAL_FLOOR_IGNORED_FOR_PLANT};
+use super::floor::{floor_path, raise_floor_unchecked, WalFloor, WAL_FLOOR_IGNORED_FOR_PLANT};
 use super::*;
 
 const SHARD: ShardId = 3;
@@ -99,7 +99,7 @@ fn a_floor_hides_the_records_below_it_from_every_reader() {
     let _policy = SegmentPolicy::set(0);
     let (dir, all) = closed_log(40);
     let first_live = all[15];
-    assert!(raise_floor(dir.path(), SHARD, floor_at(first_live)).unwrap());
+    assert!(raise_floor_unchecked(dir.path(), SHARD, floor_at(first_live)).unwrap());
     let reopened = LocalWriteAheadLogStore::new(dir.path());
     // A scan from the start, a count, and a windowed replay see the live records only.
     assert_eq!(records(&reopened), all[15..].to_vec());
@@ -129,7 +129,7 @@ fn a_position_reader_and_a_sequence_reader_agree_on_the_first_live_record() {
     let _policy = SegmentPolicy::set(0);
     let (dir, all) = closed_log(30);
     let first_live = all[10];
-    raise_floor(dir.path(), SHARD, floor_at(first_live)).unwrap();
+    raise_floor_unchecked(dir.path(), SHARD, floor_at(first_live)).unwrap();
     let reopened = LocalWriteAheadLogStore::new(dir.path());
     let by_scan = records(&reopened).first().copied().unwrap();
     let by_replay = reopened.replay_start_after_sequence(SHARD, 0).unwrap();
@@ -144,7 +144,7 @@ fn a_floor_inside_a_sealed_piece_hides_the_same_records() {
     let (dir, all) = closed_log(120);
     assert!(wal_segment_paths(dir.path(), SHARD).len() > 1, "the log should span pieces");
     let first_live = all[30];
-    raise_floor(dir.path(), SHARD, floor_at(first_live)).unwrap();
+    raise_floor_unchecked(dir.path(), SHARD, floor_at(first_live)).unwrap();
     let reopened = LocalWriteAheadLogStore::new(dir.path());
     assert_eq!(records(&reopened), all[30..].to_vec());
     assert_eq!(reopened.read_at_log_id(SHARD, all[29].0, 4096).unwrap(), None);
@@ -155,7 +155,7 @@ fn a_floor_inside_a_sealed_piece_hides_the_same_records() {
 fn a_lost_floor_makes_the_log_longer_and_never_shorter() {
     let _policy = SegmentPolicy::set(0);
     let (dir, all) = closed_log(40);
-    raise_floor(dir.path(), SHARD, floor_at(all[15])).unwrap();
+    raise_floor_unchecked(dir.path(), SHARD, floor_at(all[15])).unwrap();
     assert_eq!(records(&LocalWriteAheadLogStore::new(dir.path())), all[15..].to_vec());
     // The mark is lost (it is written without a barrier): every record is back, none is missing.
     std::fs::remove_file(floor_path(dir.path(), SHARD)).unwrap();
@@ -166,7 +166,7 @@ fn a_lost_floor_makes_the_log_longer_and_never_shorter() {
 fn a_reader_that_ignores_the_floor_sees_the_hidden_records_again() {
     let _policy = SegmentPolicy::set(0);
     let (dir, all) = closed_log(40);
-    raise_floor(dir.path(), SHARD, floor_at(all[15])).unwrap();
+    raise_floor_unchecked(dir.path(), SHARD, floor_at(all[15])).unwrap();
     let _plant = Plant::on();
     let reopened = LocalWriteAheadLogStore::new(dir.path());
     // The planted fault: every reader ignores the floor, so the truncated records reappear. A

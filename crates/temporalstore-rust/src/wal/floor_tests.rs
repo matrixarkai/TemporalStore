@@ -6,7 +6,7 @@
 //! clamps the readers will use, and the plant that shows a reader ignoring the floor is seen.
 
 use super::floor::{
-    floor_path, raise_floor, read_floor, WalFloor, WAL_FLOOR_IGNORED_FOR_PLANT,
+    floor_path, raise_floor, raise_floor_unchecked, read_floor, WalFloor, WAL_FLOOR_IGNORED_FOR_PLANT,
 };
 
 /// Clears the plant however the test ends.
@@ -46,7 +46,7 @@ fn a_shard_with_no_floor_file_has_no_floor_and_clamps_nothing() {
 #[test]
 fn a_floor_round_trips_and_leaves_no_temp_file() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(raise_floor(dir.path(), 3, FLOOR).unwrap());
+    assert!(raise_floor_unchecked(dir.path(), 3, FLOOR).unwrap());
     assert_eq!(read_floor(dir.path(), 3), FLOOR);
     assert!(floor_path(dir.path(), 3).exists());
     assert!(!dir.path().join("shard-3.wal.floor.tmp").exists());
@@ -57,13 +57,13 @@ fn a_floor_round_trips_and_leaves_no_temp_file() {
 #[test]
 fn the_floor_never_moves_down() {
     let dir = tempfile::tempdir().unwrap();
-    raise_floor(dir.path(), 3, FLOOR).unwrap();
+    raise_floor_unchecked(dir.path(), 3, FLOOR).unwrap();
     let lower = WalFloor { log_id: 1_024, first_sequence: 11 };
-    assert!(!raise_floor(dir.path(), 3, lower).unwrap(), "a lower floor is not written");
-    assert!(!raise_floor(dir.path(), 3, FLOOR).unwrap(), "an equal floor is not written");
+    assert!(!raise_floor_unchecked(dir.path(), 3, lower).unwrap(), "a lower floor is not written");
+    assert!(!raise_floor_unchecked(dir.path(), 3, FLOOR).unwrap(), "an equal floor is not written");
     assert_eq!(read_floor(dir.path(), 3), FLOOR);
     let higher = WalFloor { log_id: 8_192, first_sequence: 81 };
-    assert!(raise_floor(dir.path(), 3, higher).unwrap());
+    assert!(raise_floor_unchecked(dir.path(), 3, higher).unwrap());
     assert_eq!(read_floor(dir.path(), 3), higher);
 }
 

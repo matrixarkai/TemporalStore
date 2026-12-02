@@ -19,6 +19,10 @@
 //! shard's floor is [`WalFloor::NONE`], which clamps nothing, so a log reads exactly as it did
 //! before. The reclaim pass that moves it is a later change.
 //!
+//! The format stays plain decimal on purpose: a rename without a data barrier can leave a
+//! truncated file after a crash, and every prefix of a decimal number is smaller or equal, so a
+//! truncated pair reads as a LOWER floor (more records), never a higher one.
+//!
 //! The mark is written by rename with no barrier. A record is truncated only once a dump reflects
 //! it, and replay filters by sequence before anything else, so a lost mark can only make the log
 //! longer, never shorter. A mark that cannot be parsed reads as [`WalFloor::NONE`] for the same
@@ -111,6 +115,8 @@ pub(crate) fn floor_path(root: &Path, shard_id: ShardId) -> PathBuf {
 
 /// The shard's floor as last written, or [`WalFloor::NONE`] when none was or it cannot be read.
 pub(crate) fn read_floor(root: &Path, shard_id: ShardId) -> WalFloor {
+    // A temp file a crash left behind is never read and never renamed: drop it.
+    let _ = crate::served_storage::remove(&temp_path(root, shard_id));
     let Ok(bytes) = crate::served_storage::read(floor_path(root, shard_id)) else {
         return WalFloor::NONE;
     };
@@ -129,14 +135,39 @@ pub(crate) fn read_floor(root: &Path, shard_id: ShardId) -> WalFloor {
 /// Moves the shard's floor up to `floor`. A floor that does not rise (its log id is not above the
 /// one on disk) is not written: the floor never moves down. Returns whether it was written.
 ///
+/// The caller computes the retention inputs under the publication hold and passes them here, so a
+/// call that forgets them cannot compile: `retention_floor_sequence` is the lowest sequence any
+/// retained manifest or registered live value still needs, and `durable_ceiling` is the highest
+/// sequence a dump reflects. A floor whose `first_sequence` is above
+/// `min(retention_floor_sequence, durable_ceiling + 1)` would hide a record something still reads,
+/// and is refused. `floor` must be the pair (log id of the START of the record at that sequence,
+/// that sequence): both halves must rise together and agree.
+///
 /// Written by rename, so a reader sees the old floor or the new one, never half of one, and with
 /// no barrier: see the module doc for why a lost floor is safe.
-pub(crate) fn raise_floor(root: &Path, shard_id: ShardId, floor: WalFloor) -> io::Result<bool> {
-    if floor.log_id <= read_floor(root, shard_id).log_id {
+pub(crate) fn raise_floor(
+    root: &Path,
+    shard_id: ShardId,
+    floor: WalFloor,
+    retention_floor_sequence: u64,
+    durable_ceiling: u64,
+) -> io::Result<bool> {
+    let on_disk = read_floor(root, shard_id);
+    if floor.log_id <= on_disk.log_id {
         return Ok(false);
     }
+    let allowed = retention_floor_sequence.min(durable_ceiling.saturating_add(1));
+    if floor.first_sequence == 0
+        || floor.first_sequence < on_disk.first_sequence
+        || floor.first_sequence > allowed
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the WAL floor must rise on both halves and stay within what is retained and dumped",
+        ));
+    }
     let path = floor_path(root, shard_id);
-    let temp = path.with_extension("floor.tmp");
+    let temp = temp_path(root, shard_id);
     {
         use std::io::Write as _;
         crate::served_storage::create(&temp)?
@@ -144,4 +175,14 @@ pub(crate) fn raise_floor(root: &Path, shard_id: ShardId, floor: WalFloor) -> io
     }
     crate::served_storage::rename(&temp, &path)?;
     Ok(true)
+}
+
+fn temp_path(root: &Path, shard_id: ShardId) -> PathBuf {
+    floor_path(root, shard_id).with_extension("floor.tmp")
+}
+
+/// Raises with no retention bound, for tests that write a floor to read it back.
+#[cfg(test)]
+pub(crate) fn raise_floor_unchecked(root: &Path, shard_id: ShardId, floor: WalFloor) -> io::Result<bool> {
+    raise_floor(root, shard_id, floor, u64::MAX, u64::MAX)
 }
