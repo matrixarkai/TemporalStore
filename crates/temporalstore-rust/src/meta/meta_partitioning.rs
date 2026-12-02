@@ -473,7 +473,7 @@ mod raft_route_tests {
                 runtime_load: Default::default(),
                 shard_states: vec![ServerShardServingState {
                     shard_id: 100, loaded: true, load_version: 7, table_name: "model".into(),
-                    raft_role: Some(DataRaftShardRole { term, is_leader }),
+                    raft_role: Some(DataRaftShardRole { term, is_leader, is_learner: false }),
                     ..Default::default()
                 }],
             });

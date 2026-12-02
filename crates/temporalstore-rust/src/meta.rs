@@ -388,6 +388,8 @@ pub struct ServerRuntimeLoad {
 pub struct DataRaftShardRole {
     pub term: u64,
     pub is_leader: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_learner: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -147,7 +147,7 @@ def main():
             for part, owner in enumerate(owners, start=first):
                 mutate("/register_shard", dict(shard_id=part, server_addr=addresses[owner]))
             if args.reported_replicas:
-                for node in nodes[:3]:
+                for node in nodes:
                     parts = range(first, shard + 1) if node == retired[nodes] else [shard]
                     mutate("/servers/heartbeat", dict(server_addr=addresses[node], shard_states=[
                         dict(shard_id=part, loaded=True, readonly=False, serving_state="serving",
@@ -156,7 +156,7 @@ def main():
                              total_records=0, storage_bytes=0, cache_memory_bytes=0,
                              block_store_bytes_written=0, wal_sequence=0,
                              dirty_object_count=0, dirty_bucket_count=0,
-                             raft_role=dict(term=1, is_leader=False))
+                             raft_role=dict(term=1, is_leader=False, is_learner=node == nodes[-1]))
                         for part in parts
                     ]))
             mutate("/tables", dict(namespace="round", table_name=f"table-{shard}",

@@ -644,7 +644,9 @@ impl SingleNodeMeta {
                 for server in state.servers.values().filter(|server| {
                     server.state == MetaEntityState::Normal && !server.reboot_detected
                 }) {
-                    for shard in server.shard_states.iter().filter(|shard| shard.loaded && shard.raft_role.is_some()) {
+                    for shard in server.shard_states.iter().filter(|shard| {
+                        shard.loaded && shard.raft_role.is_some_and(|role| !role.is_learner)
+                    }) {
                         if owners.contains_key(&shard.shard_id) {
                             reports.entry(shard.shard_id).or_default().insert(server.server_addr.clone());
                         }

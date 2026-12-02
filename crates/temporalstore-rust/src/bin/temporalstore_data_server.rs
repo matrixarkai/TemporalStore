@@ -3328,6 +3328,7 @@ fn send_heartbeat(
                 is_leader: status.leader_id == raft.local_node_id
                     && node.role == temporalstore_rust::raft::RaftRole::Leader
                     && node.alive,
+                is_learner: node.replica_role == temporalstore_rust::raft::RaftReplicaRole::Learner,
             });
         }
     }

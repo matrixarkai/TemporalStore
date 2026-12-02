@@ -345,12 +345,12 @@ pub fn shard_canonical_storage_stats_from_proto(m: v1::MfShardCanonicalStorageSt
 }
 
 pub fn data_raft_shard_role_to_proto(v: &crate::meta::DataRaftShardRole) -> v1::MfDataRaftShardRole {
-    let crate::meta::DataRaftShardRole { term, is_leader } = v;
-    v1::MfDataRaftShardRole { term: *term, is_leader: *is_leader }
+    let crate::meta::DataRaftShardRole { term, is_leader, is_learner } = v;
+    v1::MfDataRaftShardRole { term: *term, is_leader: *is_leader, is_learner: *is_learner }
 }
 
 pub fn data_raft_shard_role_from_proto(m: v1::MfDataRaftShardRole) -> Result<crate::meta::DataRaftShardRole, String> {
-    Ok(crate::meta::DataRaftShardRole { term: Ok::<_, String>(m.term)?, is_leader: Ok::<_, String>(m.is_leader)? })
+    Ok(crate::meta::DataRaftShardRole { term: Ok::<_, String>(m.term)?, is_leader: Ok::<_, String>(m.is_leader)?, is_learner: Ok::<_, String>(m.is_learner)? })
 }
 
 pub fn membership_update_task_plan_to_proto(v: &crate::rebalance::MembershipUpdateTaskPlan) -> v1::MfMembershipUpdateTaskPlan {
@@ -573,7 +573,7 @@ pub(crate) mod generated_round_trips {
     }
 
     pub fn sample_data_raft_shard_role(n: &mut u64, depth: u8) -> crate::meta::DataRaftShardRole {
-        crate::meta::DataRaftShardRole { term: ((next(n) + 1) as u64), is_leader: (next(n) % 2 == 0) }
+        crate::meta::DataRaftShardRole { term: ((next(n) + 1) as u64), is_leader: (next(n) % 2 == 0), is_learner: (next(n) % 2 == 0) }
     }
 
     pub fn sample_membership_update_task_plan(n: &mut u64, depth: u8) -> crate::rebalance::MembershipUpdateTaskPlan {

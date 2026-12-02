@@ -4597,7 +4597,7 @@ fn metaserver_raft_keeps_reported_data_leadership_after_metadata_failover() {
             loaded: true,
             load_version: 7,
             table_name: "table".into(),
-            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true }),
+            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true, is_learner: false }),
             ..Default::default()
         }],
     };
