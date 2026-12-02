@@ -480,35 +480,38 @@ impl ProductionRaftRuntime {
                 }
             }
         }
-        if self.scoped_rpc_shard.is_none() {
-            self.cluster.catch_up(target_id)?;
-            self.cluster.transfer_leader(target_id)?;
-        }
-        if target_id != self.options.local_node_id {
-            let addr = self
-                .options
-                .node_addr(target_id)
-                .ok_or(RaftError::NodeNotFound(target_id))?;
-            let headers = self.peer_auth_token()
-                .map(|token| format!("Authorization: Bearer {token}\r\n"))
-                .unwrap_or_default();
-            let status: Status = crate::http::post_json_with_options_and_headers(
-                addr,
-                &super::scoped_raft_rpc_path(self.scoped_rpc_shard, "/raft/control/accept_leadership"),
-                &RaftControlLeadershipRequest { node_id: target_id },
-                &headers,
-                HttpRequestOptions {
-                    connect_timeout_ms: self.options.rpc.deadline_ms,
-                    io_timeout_ms: self.options.rpc.deadline_ms,
-                    max_retries: self.options.rpc.max_retries,
-                },
-            )
-            .map_err(|err| RaftError::Transport(err.to_string()))?;
-            if !status.ok {
-                return Err(RaftError::Transport(status.message));
+        let addr = self.options.node_addr(target_id).ok_or(RaftError::NodeNotFound(target_id))?;
+        let options = HttpRequestOptions {
+            connect_timeout_ms: self.options.rpc.deadline_ms,
+            io_timeout_ms: self.options.rpc.deadline_ms,
+            max_retries: self.options.rpc.max_retries,
+        };
+        let request = RaftControlLeadershipRequest { node_id: target_id };
+        let legacy = "/raft/control/accept_leadership";
+        if let Some(token) = self.peer_auth_token() {
+            let headers = format!("Authorization: Bearer {token}\r\n");
+            let path = super::scoped_raft_rpc_path(Some(self.options.shard_id), legacy);
+            match crate::http::post_json_with_options_and_headers::<_, Status>(
+                addr, &path, &request, &headers, options,
+            ) {
+                Ok(status) if status.ok => return Ok(()),
+                Ok(status) => return Err(RaftError::Transport(status.message)),
+                Err(crate::http::HttpError::BadResponse(status))
+                    if self.scoped_rpc_shard.is_none()
+                        && (status.starts_with("HTTP/1.1 404 ") || status.starts_with("HTTP/1.0 404 ")) =>
+                {
+                    // A single-group deployment can still hand off to an older peer.
+                }
+                Err(err) => return Err(RaftError::Transport(err.to_string())),
             }
+        } else if self.scoped_rpc_shard.is_some() {
+            return Err(RaftError::Transport("scoped leadership handoff requires peer authentication".to_owned()));
         }
-        Ok(())
+        self.cluster.catch_up(target_id)?;
+        self.cluster.transfer_leader(target_id)?;
+        let status: Status = post_json_with_options(addr, legacy, &request, options)
+            .map_err(|err| RaftError::Transport(err.to_string()))?;
+        if status.ok { Ok(()) } else { Err(RaftError::Transport(status.message)) }
     }
 
     pub fn campaign_for_leadership_handoff(&self) -> Result<(), RaftError> {

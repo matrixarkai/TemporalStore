@@ -54,11 +54,16 @@ def main():
     parser.add_argument("--extra-raft-shard", action="store_true", help="exercise a second data Raft group on the same endpoints")
     parser.add_argument("--secondary-move-only", action="store_true", help="replace a voter in the second group before starting metadata")
     parser.add_argument("--retire-secondary-leader", action="store_true", help="replace the leader of the second group")
+    parser.add_argument("--mixed-secondary-handoff", action="store_true",
+                        help="hand off from a single-group peer to a multi-group peer")
     args = parser.parse_args()
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
     if args.secondary_move_only and not args.extra_raft_shard:
         parser.error("--secondary-move-only requires --extra-raft-shard")
+    if args.mixed_secondary_handoff and not (
+            args.secondary_move_only and args.retire_secondary_leader and not args.scoped_raft_rpc):
+        parser.error("--mixed-secondary-handoff requires a secondary-only leader move with default peer routing")
     binary = args.datanode.resolve()
     metaserver = args.metaserver.resolve() if args.metaserver else None
     stop_meta_during_move = args.fail_meta
@@ -96,6 +101,11 @@ def main():
         if args.extra_raft_shard:
             config[f"TS_RAFT_NODES_{extra_shard}"] = peers
             config[f"TS_RAFT_INITIAL_LEARNERS_{extra_shard}"] = str(extra_learner)
+        if args.mixed_secondary_handoff and node == 1:
+            config.update(TS_RAFT_SHARD_ID=str(extra_shard), TS_SHARD_ID=str(extra_shard),
+                          TS_RAFT_ADDITIONAL_SHARD_IDS="")
+        if args.mixed_secondary_handoff:
+            config["RUST_LOG"] = "warn,matrixark_rust_datanode=debug"
         if metaserver and node == 4:
             config["TS_SERVER_JOIN_EMPTY"] = "true"
         with (data / "datanode.log").open("ab") as log:
@@ -256,6 +266,39 @@ def main():
                 return observed is not None and verify_legacy_vote_route(*observed)
 
             wait_for("unscoped peer vote reaches the secondary group", legacy_vote)
+        if args.mixed_secondary_handoff:
+            def primary_signature():
+                peers = [request(addresses[node], f"/raft/shards/{shard_id}/rebalance/membership")
+                         for node in (2, 3, 4)]
+                if any(peer["voters"] != old_voters or peer["joint"] is not None for peer in peers):
+                    return None
+                leaders = {(peer["leader_id"], peer["term"]) for peer in peers}
+                if len(leaders) == 1:
+                    leader, term = leaders.pop()
+                    if leader in (2, 3):
+                        status = request(addresses[leader], f"/raft/shards/{shard_id}/status")
+                        local = next(peer for peer in status["nodes"] if peer["node_id"] == leader)
+                        if local["role"] == "Leader" and local["current_term"] == term:
+                            return leader, term
+
+            def lead_from_single_group():
+                observed = observe_extra(extra_old_voters)
+                if observed is None:
+                    return
+                if observed[0] == 1:
+                    return True
+                request(addresses[1], f"/raft/shards/{extra_shard}/control/accept_leadership",
+                        dict(node_id=1))
+
+            wait_for("single-group datanode leads the secondary shard", lead_from_single_group)
+            primary_before = wait_for("stable primary group before handoff", primary_signature)
+            extra_voters = replace_extra_voter()
+            assert extra_voters == [2, 3, 4], extra_voters
+            assert primary_signature() == primary_before, "secondary handoff changed the primary term"
+            scoped_path = f"/raft/shards/{extra_shard}/control/accept_leadership"
+            assert any(scoped_path in (root / str(node) / "datanode.log").read_text()
+                       for node in (2, 3, 4)), "single-group sender did not use a scoped handoff"
+            return
         original_leader, original_term = wait_for("initial voter configuration", lambda: observe(old_voters))
         if args.secondary_move_only:
             extra_voters = replace_extra_voter()
