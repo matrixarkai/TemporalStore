@@ -42,6 +42,8 @@ mod lifecycle;
 #[cfg(test)]
 pub(crate) use lifecycle::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT;
 #[cfg(test)]
+pub(crate) use lifecycle::CONTAINER_MOVE_CLAIMS_NOTHING_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use lifecycle::MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT;
 mod object_manager;
 mod packed_blocks;
