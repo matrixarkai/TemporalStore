@@ -422,3 +422,25 @@ segment size kept the WAL swap counts and did not improve write p99.
 The larger WAL more than doubled one-client write amplification. This
 experiment retains the current defaults and motivates reducing work per
 rollover.
+
+#### MatrixObject append client allocation bracket
+
+The gateway path compared MatrixObject `53d8f973` against two runs of
+`0611b181`, using the same TemporalStore release binary and the default
+shared WAL settings. Each cell is one 400-write allocation-instrumented
+round. The gateway column includes allocations made by the object server
+that runs the append client.
+
+| Clients | Revision | Gateway allocator calls / write | All allocator calls / write | Heap bytes requested / write |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | 0611b181, first control | 1143.12 | 3678.25 | 911042 |
+| 1 | 53d8f973 | 1143.04 | 3674.26 | 910551 |
+| 1 | 0611b181, repeat control | 1142.22 | 3671.05 | 909990 |
+| 8 | 0611b181, first control | 87.54 | 362.76 | 99814 |
+| 8 | 53d8f973 | 92.44 | 384.12 | 103465 |
+| 8 | 0611b181, repeat control | 86.03 | 365.24 | 99235 |
+
+Single-client allocator calls fell within the control range. The
+eight-client candidate had 5–6% more allocator calls across all processes
+and requested 4% more heap bytes. This bracket did not demonstrate an
+end-to-end allocation improvement from the append-client follow-up.
