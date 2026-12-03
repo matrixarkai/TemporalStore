@@ -82,6 +82,43 @@ synchronous writes when full. A read can miss before its pending fill is
 drained and will read the slab as usual. Omit the setting or use `0` for
 synchronous fills.
 
+### Keep the Navy cache across a clean restart
+
+Build the Linux data server with `--features navy-recovery` and rebuild the
+native bridge with the Navy persistence entry point. Set
+`TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED=true` and give `TS_BLOCK_CACHE_DIR` a
+dedicated local directory for this BlockStore. Keep both directories across
+restarts. Recovery requires locally served slabs and a single BlockStore
+root, so it is unavailable with shared served roots or `TS_SERVER_RAFT=true`.
+
+SIGTERM and SIGINT stop new HTTP accepts and drain the cache before publishing
+its clean-stop marker. The next process reuses validated entries for sealed
+slabs. If the process is killed before publishing the marker or validation
+fails, the next process starts with a cold cache and reads from the durable
+slabs. Use the `disk_hits` and `fills` samples in
+`temporalstore_block_cache_operations_total` to verify reuse.
+
+For a small Navy device, `TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS=4096` reduces
+the sparse index metadata written at shutdown and read on reopen. Choose
+a power of two from 4096 to 65536. The native default is 65536. Benchmark
+your workload before reducing the bucket count on a heavily populated
+device. Keep the setting fixed across restarts because it changes the
+native index layout. To change it, stop the service and choose a new
+dedicated cache directory.
+
+The MatrixCache Navy backend also accepts
+`TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
+The default is 4096. Smaller I/O blocks can reduce device reads for small
+cache records. They require a rebuilt bridge and a successful direct I/O
+probe in the cache directory. Use a new dedicated cache directory when
+changing this setting because it changes the persisted layout.
+
+Set `TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to batch physical
+MatrixCache lookups for context vector projections in windows of up to 32.
+The default uses point reads. In recoverable Navy mode, the option batches
+keys restored from a clean checkpoint and uses point I/O for keys written
+since startup. Benchmark the expected workload on your storage before
+enabling the option.
 
 ## Measure reads
 

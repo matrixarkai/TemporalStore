@@ -1011,10 +1011,15 @@ pub(super) fn load_context_node_vector_projections(
 
     resolved_hashes
         .into_iter()
-        .zip(read_blocks_shared(cache, block_store, shard_id, &reads))
-        .filter_map(|(node_hash, bytes)| {
-            let mut projection =
-                crate::types::decode_context_node_vector_projection(&bytes?)?;
+        .zip(read_blocks_shared(
+            cache,
+            block_store,
+            shard_id,
+            &reads,
+            crate::types::decode_context_node_vector_projection,
+        ))
+        .filter_map(|(node_hash, projection)| {
+            let mut projection = projection?;
             projection.node_hash = node_hash;
             Some(projection)
         })

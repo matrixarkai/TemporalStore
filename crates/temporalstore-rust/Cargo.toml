@@ -28,7 +28,7 @@ base64 = "0.22"
 bloomfilter = { version = "3.0.2", default-features = false }
 sha2 = "0.10"
 matrixraft = { package = "matrixraft", git = "https://github.com/matrixarkai/MatrixRaft.git", rev = "58fb9573db087635877323dfbc2bb2ddf2e65702" }
-matrixcache = { git = "https://github.com/matrixarkai/matrixcache.git", rev = "ca07eb8661852159292e550799c1ef4e6add605b", features = ["rocksdb-ssd"] }
+matrixcache = { git = "https://github.com/matrixarkai/matrixcache.git", rev = "21d201d9bd16aa374bdcadba38a9e9fb2dd465ac", features = ["rocksdb-ssd"] }
 # The block cache's disk tier. The same crate and features matrixcache's "rocksdb-ssd" already builds.
 rocksdb = { version = "0.25", default-features = false }
 openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
@@ -44,6 +44,7 @@ uuid = { version = "=1.8.0", features = ["v4", "serde"] }
 zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 libloading = "0.8"
 rustix = { version = "0.38.44", features = ["fs"] }
 
@@ -55,6 +56,8 @@ tonic-build = "0.12"
 default = ["temporal-raft-engine"]
 temporal-raft-engine = []
 open-source-surface = []
+# Opt-in Linux support for the restart-persistent Navy cache.
+navy-recovery = ["dep:libc"]
 # Installs a counting global allocator in TEST builds so a request path's allocations can be
 # measured directly; process RSS cannot resolve a per-request change. Off by default and never
 # part of a normal `cargo test`: a global allocator wrapper adds two atomics to every allocation

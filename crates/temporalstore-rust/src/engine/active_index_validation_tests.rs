@@ -1003,7 +1003,10 @@ fn sealing_does_not_flush_or_rename_accepted_queued_records_into_the_old_source(
     assert!(initial <= 200);
     let source_last = *log.physical_survivor_sequences_for_test(1).last().unwrap();
     assert!(matches!(start(&engine, 200), CatalogPrefixStep::Active(Step::Pending { physical_frames }) if physical_frames == initial));
-    let queued = log.refresh_meta(1).unwrap();
+    let queued = {
+        let _grouped = crate::index_log::group_write_in_test(true);
+        log.refresh_meta(1).unwrap()
+    };
     assert!(queued > source_last);
     assert_eq!(log.validation_queued_for_test(1), 1);
     assert_eq!(std::fs::read(&active).unwrap(), original);

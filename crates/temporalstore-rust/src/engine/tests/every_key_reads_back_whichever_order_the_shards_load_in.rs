@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
 //! The store's open brings in no shard's slabs: each shard's load adopts its own, from its meta.
 //! Every key of every shard reads back whichever order the shards load in.
 

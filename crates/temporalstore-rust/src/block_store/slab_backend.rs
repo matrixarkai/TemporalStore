@@ -169,6 +169,17 @@ pub(crate) fn read_block_store_file<'a>(
     Ok(CountedSlabRead::of(bytes, tally))
 }
 
+pub(super) fn read_open_slab_range<'a>(
+    file: &crate::served_storage::StorageFile,
+    offset: u64,
+    length: u64,
+    tally: &'a mut BlockStoreReadTally,
+) -> io::Result<CountedSlabRead<'a>> {
+    let mut bytes = vec![0_u8; length as usize];
+    file.read_exact_at(&mut bytes, offset)?;
+    Ok(CountedSlabRead::of(bytes, tally))
+}
+
 /// Bytes read off a block-store file, and the charge for having read them.
 ///
 /// The bytes are PRIVATE and [`CountedSlabRead::charge`] is the only way to them, so a read path
@@ -375,9 +386,7 @@ impl SlabBackend for LocalSlabBackend<'_> {
         tally: &'a mut BlockStoreReadTally,
     ) -> io::Result<CountedSlabRead<'a>> {
         let file = crate::served_storage::open_read(self.path(slab_id))?;
-        let mut bytes = vec![0_u8; length as usize];
-        file.read_exact_at(&mut bytes, offset)?;
-        Ok(CountedSlabRead::of(bytes, tally))
+        read_open_slab_range(&file, offset, length, tally)
     }
 
     fn read_range_at_most<'a>(

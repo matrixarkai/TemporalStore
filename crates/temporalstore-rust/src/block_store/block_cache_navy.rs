@@ -3,11 +3,46 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(any(test, feature = "navy-recovery"))]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr::NonNull;
+#[cfg(any(test, feature = "navy-recovery"))]
+use std::{collections::BTreeMap, sync::{Arc, Mutex, RwLock}};
+#[cfg(any(test, feature = "navy-recovery"))]
+use std::sync::{atomic::{AtomicBool, Ordering}, RwLockReadGuard, RwLockWriteGuard};
 
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 use matrixcache::{CacheError, SsdBlockStore, StringViewBuffer};
+
+/// Stop admitting durable block reads before waiting for those already in progress.
+#[cfg(any(test, feature = "navy-recovery"))]
+#[derive(Debug, Default)]
+pub(super) struct NavyRecoveryGate {
+    closing: AtomicBool,
+    active: RwLock<()>,
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+impl NavyRecoveryGate {
+    pub(super) fn admit(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.active.try_read().ok()?;
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(guard)
+    }
+
+    pub(super) fn close(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(self.active.write().expect("Navy recovery admission poisoned"))
+    }
+}
 
 type Handle = *mut c_void;
 type Key = *const c_char;
@@ -45,6 +80,12 @@ pub(super) struct NavyStore {
     flush: unsafe extern "C" fn(Handle) -> c_int,
     #[cfg(test)]
     device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
+    #[cfg(any(test, feature = "navy-recovery"))]
+    persist: Option<unsafe extern "C" fn(Handle) -> c_int>,
+    #[cfg(any(test, feature = "navy-recovery"))]
+    device_path: std::path::PathBuf,
+    #[cfg(any(test, feature = "navy-recovery"))]
+    device_identity: (u64, u64),
     _library: Library,
 }
 
@@ -52,11 +93,56 @@ pub(super) struct NavyStore {
 unsafe impl Send for NavyStore {}
 unsafe impl Sync for NavyStore {}
 
+fn validate_io_alignment(device: &Path) -> Result<u32, String> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+    let Some(value) = std::env::var_os("TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT") else {
+        return Ok(4096);
+    };
+    let alignment = match value.to_str() {
+        Some("512") => 512,
+        Some("1024") => 1024,
+        Some("2048") => 2048,
+        Some("4096") => return Ok(4096),
+        _ => return Err("TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT must be 512, 1024, 2048 or 4096".into()),
+    };
+    let directory = device.parent().ok_or("Navy device has no cache directory")?;
+    #[repr(align(4096))]
+    struct Aligned([u8; 4096]);
+    let probe = || -> std::io::Result<()> {
+        let scratch = tempfile::NamedTempFile::new_in(directory)?;
+        let file = std::fs::OpenOptions::new().read(true).write(true)
+            .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32)
+            .open(scratch.path())?;
+        let mut buffer = Aligned([0x5a; 4096]);
+        let size = alignment as usize;
+        if file.write_at(&buffer.0[..size], alignment.into())? != size {
+            return Err(std::io::Error::other("short direct write"));
+        }
+        buffer.0[..size].fill(0);
+        if file.read_at(&mut buffer.0[..size], alignment.into())? != size
+            || buffer.0[..size].iter().any(|&byte| byte != 0x5a)
+        {
+            return Err(std::io::Error::other("direct read did not return the probe data"));
+        }
+        Ok(())
+    };
+    probe().map_err(|error| format!("Cache directory does not support {alignment}-byte Navy direct I/O: {error}"))?;
+    Ok(alignment)
+}
+
 impl NavyStore {
     pub(super) fn open(file: &Path, capacity: usize, bridge: &Path) -> Result<Self, String> {
+        let alignment = validate_io_alignment(file)?;
+        Self::open_file(file, capacity, bridge, true, alignment)
+    }
+
+    fn open_file(file: &Path, capacity: usize, bridge: &Path, fresh: bool, alignment: u32) -> Result<Self, String> {
         if !bridge.is_absolute() {
             return Err("TS_BLOCK_CACHE_CACHELIB_LIBRARY must be an absolute path".into());
         }
+        #[cfg(any(test, feature = "navy-recovery"))]
+        let device_path = file.to_path_buf();
         let file = CString::new(file.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
         let library = unsafe { Library::open(Some(bridge), RTLD_NOW | RTLD_LOCAL) }
             .map_err(|error| format!("could not load Navy bridge {}: {error}", bridge.display()))?;
@@ -67,9 +153,7 @@ impl NavyStore {
                     .map_err(|error| format!("Navy bridge symbol {name:?}: {error}"))?
             }};
         }
-        let open: unsafe extern "C" fn(Key, u64, bool, *mut c_char, usize) -> Handle =
-            symbol!("open");
-        let close = symbol!("close");
+        let close: unsafe extern "C" fn(Handle) = symbol!("close");
         let get = symbol!("get");
         let get_batch = unsafe { library.get::<ReadBatch>(b"ts_navy_v1_get_batch\0") }.ok().map(|symbol| *symbol);
         let put = symbol!("put");
@@ -81,20 +165,31 @@ impl NavyStore {
         let device_bytes = unsafe { library.get(b"ts_navy_v1_device_bytes\0") }
             .ok()
             .map(|symbol| *symbol);
+        #[cfg(any(test, feature = "navy-recovery"))]
+        let persist = unsafe { library.get(b"ts_navy_v1_persist\0") }
+            .ok()
+            .map(|symbol| *symbol);
         let mut error = [0; 1024];
-        let handle = unsafe {
-            open(
-                file.as_ptr(),
-                capacity as u64,
-                true,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let handle = if alignment == 4096 {
+            let open: unsafe extern "C" fn(Key, u64, bool, *mut c_char, usize) -> Handle = symbol!("open");
+            unsafe { open(file.as_ptr(), capacity as u64, fresh, error.as_mut_ptr(), error.len()) }
+        } else {
+            let open: unsafe extern "C" fn(Key, u64, bool, u32, *mut c_char, usize) -> Handle =
+                symbol!("open_aligned");
+            unsafe { open(file.as_ptr(), capacity as u64, fresh, alignment, error.as_mut_ptr(), error.len()) }
         };
         let handle = NonNull::new(handle).ok_or_else(|| {
             let reason = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
             format!("could not open Navy: {reason}")
         })?;
+        #[cfg(any(test, feature = "navy-recovery"))]
+        let device_identity = match std::fs::symlink_metadata(&device_path) {
+            Ok(metadata) if metadata.is_file() => (metadata.dev(), metadata.ino()),
+            _ => {
+                unsafe { close(handle.as_ptr()) };
+                return Err("Navy recovery requires a regular device file".into());
+            }
+        };
         Ok(Self {
             handle,
             close,
@@ -107,6 +202,12 @@ impl NavyStore {
             flush,
             #[cfg(test)]
             device_bytes,
+            #[cfg(any(test, feature = "navy-recovery"))]
+            persist,
+            #[cfg(any(test, feature = "navy-recovery"))]
+            device_path,
+            #[cfg(any(test, feature = "navy-recovery"))]
+            device_identity,
             _library: library,
         })
     }
@@ -121,6 +222,55 @@ impl NavyStore {
         }
     }
 
+    fn put_value(&self, key: &str, value: &[u8]) -> Result<(), CacheError> {
+        Self::result(
+            unsafe {
+                (self.put)(
+                    self.handle.as_ptr(), key.as_ptr().cast(), key.len(), value.as_ptr(), value.len(),
+                )
+            },
+            "write",
+        )
+    }
+
+    fn put_batch_with_progress(
+        &self,
+        entries: &[(String, Vec<u8>)],
+        mut finished: impl FnMut(&[(String, Vec<u8>)], bool),
+    ) -> Result<(), CacheError> {
+        const WINDOW: usize = 32;
+        let batch_capacity = if self.put_batch.is_some() { WINDOW.min(entries.len()) } else { 0 };
+        let mut seen = std::collections::HashSet::with_capacity(batch_capacity);
+        let mut writes = Vec::with_capacity(batch_capacity);
+        for window in entries.chunks(WINDOW) {
+            seen.clear();
+            if let Some(write_batch) = self.put_batch.filter(|_| {
+                window.iter().all(|(key, _)| seen.insert(key.as_str()))
+            }) {
+                writes.extend(window.iter().map(|(key, value)| NavyWrite {
+                    key: key.as_ptr().cast(),
+                    key_size: key.len(),
+                    value: value.as_ptr(),
+                    size: value.len(),
+                }));
+                // The native call drains accepted writes even when another write fails.
+                let result = Self::result(
+                    unsafe { write_batch(self.handle.as_ptr(), writes.as_ptr(), writes.len()) },
+                    "batch write",
+                );
+                finished(window, result.is_ok());
+                result?;
+                writes.clear();
+            } else {
+                for entry in window {
+                    self.put_value(&entry.0, &entry.1)?;
+                    finished(std::slice::from_ref(entry), true);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn supports_batch_writes(&self) -> bool {
         self.put_batch.is_some()
     }
@@ -131,9 +281,445 @@ impl NavyStore {
         let (mut read, mut written) = (0.0, 0.0);
         unsafe { poll(self.handle.as_ptr(), &mut read, &mut written) }.then_some((read, written))
     }
+
+    #[cfg(any(test, feature = "navy-recovery"))]
+    fn persist_before_close(&mut self) -> Result<(), CacheError> {
+        let persist = self.persist.ok_or_else(|| {
+            CacheError::InvalidConfig("Navy bridge does not expose persistence".into())
+        })?;
+        Self::result(unsafe { persist(self.handle.as_ptr()) }, "persist")
+    }
+
+    #[cfg(any(test, feature = "navy-recovery"))]
+    pub(super) fn persist_with_key_manifest(
+        mut self,
+        lease: &NavyRecoveryDirectory,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<(), CacheError> {
+        use std::io::Write;
+
+        let directory = &lease.path;
+        if self.device_path.parent() != Some(directory.as_path()) {
+            return Err(CacheError::InvalidConfig("Navy device is outside the leased directory".into()));
+        }
+        let device = std::fs::OpenOptions::new().write(true).open(&self.device_path)?;
+        let metadata = device.metadata()?;
+        if (metadata.dev(), metadata.ino()) != self.device_identity {
+            return Err(CacheError::InvalidConfig("Navy device was replaced before shutdown".into()));
+        }
+        self.persist_before_close()?;
+        // The marker can only outlive a handle that has stopped accepting writes.
+        drop(self);
+        device.sync_all()?;
+        let stamp = device_stamp(&device.metadata()?);
+        let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut staging, &(2_u32, namespace, stamp, keys))
+            .map_err(std::io::Error::other)?;
+        staging.flush()?;
+        staging.as_file().sync_all()?;
+        staging.persist_noclobber(directory.join("navy.clean-keys")).map_err(|error| error.error)?;
+        std::fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+type NavyDeviceStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(any(test, feature = "navy-recovery"))]
+fn device_stamp(metadata: &std::fs::Metadata) -> NavyDeviceStamp {
+    (
+        metadata.dev(), metadata.ino(), metadata.len(),
+        metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec(),
+    )
+}
+
+/// Hold this lease until the native cache has closed.
+#[cfg(any(test, feature = "navy-recovery"))]
+#[derive(Debug)]
+pub(super) struct NavyRecoveryDirectory {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+impl NavyRecoveryDirectory {
+    pub(super) fn acquire(path: &Path) -> std::io::Result<Self> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.join("navy.recovery-lock"))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(Self { path: path.to_owned(), _lock: lock })
+    }
+}
+
+/// Consume the prior clean-shutdown record before opening the cache for writes.
+#[cfg(any(test, feature = "navy-recovery"))]
+pub(super) fn take_clean_key_manifest(
+    lease: &NavyRecoveryDirectory,
+    namespace: &str,
+    device_path: &Path,
+) -> Result<Option<Vec<String>>, CacheError> {
+    use std::io::Read;
+    let directory = &lease.path;
+    let path = directory.join("navy.clean-keys");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    std::fs::remove_file(path)?;
+    std::fs::File::open(directory)?.sync_all()?;
+    const MAX_MARKER_BYTES: u64 = 64 << 20;
+    if file.metadata()?.len() > MAX_MARKER_BYTES {
+        return Ok(None);
+    }
+    let mut input = Vec::new();
+    file.take(MAX_MARKER_BYTES + 1).read_to_end(&mut input)?;
+    if input.len() as u64 > MAX_MARKER_BYTES {
+        return Ok(None);
+    }
+    let Ok((2, stored_namespace, stamp, keys)) =
+        serde_json::from_slice::<(u32, String, NavyDeviceStamp, Vec<String>)>(&input)
+    else {
+        return Ok(None);
+    };
+    if stored_namespace != namespace || device_path.parent() != Some(directory.as_path()) {
+        return Ok(None);
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(device_path) else {
+        return Ok(None);
+    };
+    Ok((metadata.is_file() && device_stamp(&metadata) == stamp).then_some(keys))
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+#[derive(Debug)]
+struct RecoveryKeys {
+    capacity: usize,
+    next: u64,
+    recovered_before: u64,
+    by_key: BTreeMap<Arc<str>, u64>,
+    by_age: BTreeMap<u64, Arc<str>>,
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+impl RecoveryKeys {
+    fn new(capacity: usize) -> Self {
+        Self { capacity, next: 0, recovered_before: 0, by_key: BTreeMap::new(), by_age: BTreeMap::new() }
+    }
+
+    fn was_recovered(&self, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(|age| *age < self.recovered_before)
+    }
+
+    fn remember(&mut self, key: &str) {
+        // The native prototype uses Navy's default maximum key size.
+        if self.capacity == 0 || key.len() > 255 {
+            return;
+        }
+        let shared = match self.by_key.remove_entry(key) {
+            Some((shared, age)) => {
+                self.by_age.remove(&age);
+                shared
+            }
+            None => {
+                if self.by_age.len() == self.capacity {
+                    let (_, oldest) = self.by_age.pop_first().expect("full recovery inventory");
+                    self.by_key.remove(oldest.as_ref());
+                }
+                Arc::from(key)
+            }
+        };
+        self.by_key.insert(Arc::clone(&shared), self.next);
+        self.by_age.insert(self.next, shared);
+        self.next += 1;
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(age) = self.by_key.remove(key) {
+            self.by_age.remove(&age);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_key.clear();
+        self.by_age.clear();
+        self.next = 0;
+        self.recovered_before = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_inventory_excludes_replaced_removed_and_reset_keys() {
+    let mut keys = RecoveryKeys::new(3);
+    keys.remember("preserved");
+    keys.remember("replaced");
+    keys.remember("removed");
+    keys.recovered_before = keys.next;
+    assert!(keys.was_recovered("preserved"));
+    assert!(keys.was_recovered("replaced"));
+    assert!(keys.was_recovered("removed"));
+
+    keys.remember("replaced");
+    keys.remove("removed");
+    keys.remember("new");
+    assert!(keys.was_recovered("preserved"));
+    assert!(!keys.was_recovered("replaced"));
+    assert!(!keys.was_recovered("removed"));
+    assert!(!keys.was_recovered("new"));
+
+    keys.clear();
+    keys.remember("preserved");
+    assert!(!keys.was_recovered("preserved"));
+}
+
+/// A leased device and its recovery inventory. Field order keeps the lease
+/// until after the native handle closes, including on ordinary drop.
+#[cfg(any(test, feature = "navy-recovery"))]
+#[derive(Debug)]
+pub(super) struct RecoverableNavy {
+    store: RwLock<Option<NavyStore>>,
+    lease: NavyRecoveryDirectory,
+    namespace: String,
+    keys: Mutex<RecoveryKeys>,
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+impl RecoverableNavy {
+    pub(super) fn has_recovered_inventory(&self) -> bool {
+        let keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        keys.by_age.first_key_value().is_some_and(|(age, _)| *age < keys.recovered_before)
+    }
+
+    pub(super) fn supports_batch_writes(&self) -> bool {
+        self.with_store(|store| Ok(store.supports_batch_writes())).unwrap_or(false)
+    }
+
+    /// The flag reports that the existing device was opened with an inventory.
+    /// The index recovery worker still verifies which entries Navy retained.
+    pub(super) fn open(
+        device: &Path,
+        capacity: usize,
+        bridge: &Path,
+        namespace: &str,
+    ) -> Result<(Self, bool), CacheError> {
+        Self::open_with_key_limit(device, capacity, bridge, namespace, (capacity / 4096).max(1))
+    }
+
+    pub(super) fn open_with_key_limit(
+        device: &Path,
+        capacity: usize,
+        bridge: &Path,
+        namespace: &str,
+        key_limit: usize,
+    ) -> Result<(Self, bool), CacheError> {
+        // Caps both the in-memory inventory and the maximum escaped marker size.
+        let key_limit = key_limit.min(32768);
+        let directory = device.parent().ok_or_else(|| {
+            CacheError::InvalidConfig("Navy device has no recovery directory".into())
+        })?;
+        let lease = NavyRecoveryDirectory::acquire(directory)?;
+        let alignment = validate_io_alignment(device).map_err(CacheError::InvalidConfig)?;
+        let alternate_namespace;
+        let namespace = if alignment == 4096 {
+            namespace
+        } else {
+            alternate_namespace = format!("{namespace}:io{alignment}");
+            &alternate_namespace
+        };
+        let keys = take_clean_key_manifest(&lease, namespace, device)?;
+        let reopened = keys.and_then(|keys| {
+            NavyStore::open_file(device, capacity, bridge, false, alignment).ok().map(|store| (store, keys))
+        });
+        let (store, keys, recovered) = match reopened {
+            Some((store, keys)) => (store, keys, true),
+            None => (
+                NavyStore::open_file(device, capacity, bridge, true, alignment).map_err(std::io::Error::other)?,
+                Vec::new(),
+                false,
+            ),
+        };
+        if store.persist.is_none() {
+            return Err(CacheError::InvalidConfig("Navy recovery needs a bridge with persistence support".into()));
+        }
+        let mut inventory = RecoveryKeys::new(key_limit);
+        for key in keys {
+            inventory.remember(&key);
+        }
+        inventory.recovered_before = inventory.next;
+        Ok((Self {
+            store: RwLock::new(Some(store)),
+            lease,
+            namespace: namespace.to_owned(),
+            keys: Mutex::new(inventory),
+        }, recovered))
+    }
+
+    fn with_store<T>(&self, operation: impl FnOnce(&NavyStore) -> Result<T, CacheError>) -> Result<T, CacheError> {
+        let store = self.store.read().expect("Navy recovery store poisoned");
+        operation(store.as_ref().ok_or(CacheError::Stopped)?)
+    }
+
+    pub(super) fn shutdown(&self) -> Result<(), CacheError> {
+        let keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        let store = self.store.write().expect("Navy recovery store poisoned").take()
+            .ok_or(CacheError::Stopped)?;
+        let keys: Vec<_> = keys.by_age.values().map(|key| key.to_string()).collect();
+        store.persist_with_key_manifest(&self.lease, &self.namespace, &keys)
+    }
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+impl SsdBlockStore for RecoverableNavy {
+    fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
+        self.with_store(|store| store.get(key))
+    }
+
+    fn probe(&self, key: &str) -> Result<(), CacheError> {
+        self.with_store(|store| store.probe(key))
+    }
+
+    fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        let mut results = Vec::new();
+        const WINDOW: usize = 32;
+        for window in keys.chunks(WINDOW) {
+            let mut recovered = [false; WINDOW];
+            {
+                let inventory = self.keys.lock().expect("Navy recovery keys poisoned");
+                for (flag, key) in recovered.iter_mut().zip(window) {
+                    *flag = inventory.was_recovered(key);
+                }
+            }
+            if window.len() == keys.len() && recovered[..window.len()].iter().all(|flag| *flag) {
+                return self.with_store(|store| store.get_batch(window));
+            }
+            if results.is_empty() {
+                results.reserve_exact(keys.len());
+            }
+            // This is a scheduling hint. A concurrent replacement can
+            // change the residence of a key without changing how it is read.
+            self.with_store(|store| {
+                let mut first = 0;
+                for run in recovered[..window.len()].chunk_by(|left, right| left == right) {
+                    let end = first + run.len();
+                    if run[0] && run.len() > 1 {
+                        results.extend(store.get_batch(&window[first..end])?);
+                    } else {
+                        for key in &window[first..end] {
+                            match store.get(key) {
+                                Ok(value) => results.push(Some(value)),
+                                Err(CacheError::NotFound) => results.push(None),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    first = end;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(results)
+    }
+
+    fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
+        let mut keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        self.with_store(|store| store.put(key, value))?;
+        keys.remember(key);
+        Ok(())
+    }
+
+    fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
+        let mut keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        self.with_store(|store| store.put_batch_with_progress(&entries, |window, complete| {
+            for (key, value) in window {
+                // An aggregate error does not identify accepted writes. Only
+                // re-read the uncertain window, and preserve prior inventory
+                // entries if a replacement did not land.
+                if complete || store.get(key).is_ok_and(|stored| stored == *value) {
+                    keys.remember(key);
+                }
+            }
+        }))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), CacheError> {
+        let mut keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        self.with_store(|store| store.delete(key))?;
+        keys.remove(key);
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<(), CacheError> {
+        let mut keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        self.with_store(SsdBlockStore::reset)?;
+        keys.clear();
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), CacheError> {
+        self.with_store(SsdBlockStore::flush)
+    }
+
+    fn visit(&self, visitor: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
+        let keys: Vec<_> = self.keys.lock().expect("Navy recovery keys poisoned")
+            .by_age.values().cloned().collect();
+        const WINDOW: usize = 32;
+        for window in keys.chunks(WINDOW) {
+            let mut names = [""; WINDOW];
+            for (name, key) in names.iter_mut().zip(window) {
+                *name = key.as_ref();
+            }
+            let mut prefetched = self.with_store(|store| {
+                if window.len() > 1 && store.get_batch.is_some() {
+                    return store.get_batch(&names[..window.len()]).map(Some);
+                }
+                Ok(None)
+            }).ok().flatten().map(Vec::into_iter);
+            for &key in &names[..window.len()] {
+                let block = match prefetched.as_mut() {
+                    Some(values) => values.next().expect("a result for every Navy key"),
+                    // Replay a failed batch in order so a later error cannot hide an
+                    // earlier visitor stop. Older native bridges also use this path.
+                    None => match self.get(key) {
+                        Ok(block) => Some(block),
+                        Err(CacheError::NotFound) => None,
+                        Err(error) => return Err(error),
+                    },
+                };
+                if let Some(block) = block {
+                    if !visitor(key, StringViewBuffer::from_cache_block(key, &block)?) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SsdBlockStore for NavyStore {
+    fn probe(&self, key: &str) -> Result<(), CacheError> {
+        unsafe extern "C" fn discard(_: *mut c_void, _: *const u8, _: usize) {}
+
+        // Use the full Navy lookup so a hash alias cannot certify a retained copy.
+        let status = unsafe {
+            (self.get)(
+                self.handle.as_ptr(),
+                key.as_ptr().cast(),
+                key.len(),
+                std::ptr::null_mut(),
+                discard,
+            )
+        };
+        Self::result(status, "probe")
+    }
+
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
         unsafe extern "C" fn copy(context: *mut c_void, bytes: *const u8, len: usize) {
             let output = unsafe { &mut *context.cast::<Vec<u8>>() };
@@ -204,58 +790,11 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
-        let status = unsafe {
-            (self.put)(
-                self.handle.as_ptr(),
-                key.as_ptr().cast(),
-                key.len(),
-                value.as_ptr(),
-                value.len(),
-            )
-        };
-        Self::result(status, "write")
+        self.put_value(key, &value)
     }
 
     fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
-        let Some(write_batch) = self.put_batch else {
-            return entries.into_iter().try_for_each(|(key, value)| self.put(&key, value));
-        };
-        const WINDOW: usize = 32;
-        let mut seen = std::collections::HashSet::with_capacity(WINDOW);
-        let mut writes = Vec::with_capacity(WINDOW);
-        for window in entries.chunks(WINDOW) {
-            seen.clear();
-            if !window.iter().all(|(key, _)| seen.insert(key.as_str())) {
-                for (key, value) in window {
-                    Self::result(
-                        unsafe {
-                            (self.put)(
-                                self.handle.as_ptr(),
-                                key.as_ptr().cast(),
-                                key.len(),
-                                value.as_ptr(),
-                                value.len(),
-                            )
-                        },
-                        "write",
-                    )?;
-                }
-                continue;
-            }
-            writes.extend(window.iter().map(|(key, value)| NavyWrite {
-                key: key.as_ptr().cast(),
-                key_size: key.len(),
-                value: value.as_ptr(),
-                size: value.len(),
-            }));
-            // All entry buffers stay alive until the native call drains the window.
-            Self::result(
-                unsafe { write_batch(self.handle.as_ptr(), writes.as_ptr(), writes.len()) },
-                "batch write",
-            )?;
-            writes.clear();
-        }
-        Ok(())
+        self.put_batch_with_progress(&entries, |_, _| {})
     }
 
     fn delete(&self, key: &str) -> Result<(), CacheError> {

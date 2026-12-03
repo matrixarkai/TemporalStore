@@ -36,8 +36,7 @@ fn warm_prepare_and_peer_append_do_not_wait_for_a_directory_publisher() {
     let next = outcome.0.expect("warm operations must finish before publisher release");
     assert_eq!(outcome.1, 0);
     assert_eq!(next.block_slab_id(), peer.block_slab_id());
-    drop(store);
-    let reopened = BlockStore::new(root.path());
+    let reopened = store.reopen_adopting_for_test();
     assert_eq!(reopened.read(&first).unwrap(), b"first owner");
     assert_eq!(reopened.read(&peer).unwrap(), b"peer before");
     assert_eq!(reopened.read(&next).unwrap(), b"peer while publisher parked");
@@ -147,8 +146,7 @@ fn selected_writer_lock_still_blocks_its_owner_while_a_peer_appends() {
     assert_eq!(next.block_slab_id(), first.block_slab_id());
     store.sync_durable().unwrap();
     drop(selected);
-    drop(store);
-    let reopened = BlockStore::new(root.path());
+    let reopened = store.reopen_adopting_for_test();
     assert_eq!(reopened.read(&first).unwrap(), b"selected before");
     assert_eq!(reopened.read(&next).unwrap(), b"selected after");
     assert_eq!(reopened.read(&peer).unwrap(), b"peer during hold");
