@@ -10604,13 +10604,13 @@ fn read_block_frame_from_storage(
     )
 }
 
-fn finish_physical_block_read(
+fn finish_physical_block_read<T: From<Vec<u8>>>(
     block_store: &BlockStore,
     shard_id: ShardId,
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
-    result: Result<Vec<u8>, BlockStoreError>,
-) -> Option<Vec<u8>> {
+    result: Result<T, BlockStoreError>,
+) -> Option<T> {
     let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
@@ -10637,7 +10637,7 @@ fn finish_physical_block_read(
         identity.element_name(),
         address,
     ) {
-        return Some(bytes);
+        return Some(bytes.into());
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one -- whether the
@@ -11103,7 +11103,7 @@ fn read_blocks_shared(
             }
             let frame = if let Some(result) = slab_result {
                 shard_write_guard::note_block_read();
-                finish_physical_block_read(block_store, shard_id, read.address, read.identity, result)?.into()
+                finish_physical_block_read(block_store, shard_id, read.address, read.identity, result)?
             } else {
                 read_block_frame_shared_after_cache_miss(
                     cache, block_store, shard_id, read.address, read.identity, cache_key,

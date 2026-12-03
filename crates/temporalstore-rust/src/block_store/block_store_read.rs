@@ -3,7 +3,10 @@
 
 //! BlockStore read/read_range/install_slab methods, split from block_store.rs.
 use super::*;
-use super::record::sha256_bytes;
+use super::record::{sha256_bytes, DecodedBlockRecord};
+
+const BLOCK_CACHE_BATCH_WINDOW: usize = 32;
+type BatchBlockRead = Option<Result<Arc<[u8]>, BlockStoreError>>;
 
 impl BlockStore {
     pub fn read(&self, address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
@@ -49,6 +52,7 @@ impl BlockStore {
     ) -> Result<Vec<u8>, BlockStoreError> {
         let record = cache.get(&key);
         self.read_block_with_cached_record(cache, key, address, record, load)
+            .map(|decoded| decoded.payload)
     }
 
     fn read_block_with_cached_record(
@@ -58,17 +62,17 @@ impl BlockStore {
         address: &ElementEntry,
         record: Option<Arc<[u8]>>,
         load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
-    ) -> Result<Vec<u8>, BlockStoreError> {
+    ) -> Result<DecodedBlockRecord, BlockStoreError> {
         if let Some(record) = record {
-            match self.decode_read_record(&record, address) {
+            match self.decode_and_charge_block_record(&record, address) {
                 Ok(payload) => return Ok(payload),
                 Err(_) => cache.remove_corrupt(&key),
             }
         }
         let record = load()?;
-        let payload = self.decode_read_record(&record, address)?;
+        let decoded = self.decode_and_charge_block_record(&record, address)?;
         cache.put(key, record);
-        Ok(payload)
+        Ok(decoded)
     }
 
     /// Fetch physical frames in cache windows. An empty position retains the
@@ -77,7 +81,7 @@ impl BlockStore {
         &self,
         shard_id: crate::types::ShardId,
         addresses: impl Iterator<Item = Option<&'a ElementEntry>> + Clone,
-    ) -> Option<Vec<Option<Result<Vec<u8>, BlockStoreError>>>> {
+    ) -> Option<Vec<BatchBlockRead>> {
         let cache = self.block_cache().filter(|cache| cache.supports_shared_batch())?;
         if addresses.clone().flatten().take(2).count() < 2 {
             return None;
@@ -85,8 +89,8 @@ impl BlockStore {
         let addresses: Vec<_> = addresses.collect();
         let mut results = Vec::with_capacity(addresses.len());
         results.resize_with(addresses.len(), || None);
-        const WINDOW: usize = 32;
-        for (window, output) in addresses.chunks(WINDOW).zip(results.chunks_mut(WINDOW)) {
+        for (window, output) in addresses.chunks(BLOCK_CACHE_BATCH_WINDOW)
+            .zip(results.chunks_mut(BLOCK_CACHE_BATCH_WINDOW)) {
             #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
             if cache.has_durable_navy() {
                 self.read_durable_navy_batch(cache, shard_id, window, output);
@@ -95,18 +99,11 @@ impl BlockStore {
             let entries: Vec<_> = window.iter().enumerate().filter_map(|(position, address)| {
                 address.map(|address| (position, address, block_cache::BlockCache::key(
                     self.store_id(), shard_id, address.block_slab_id(), address.offset(), address.length(),
-                )))
+                ), ()))
             }).collect();
-            let keys: Vec<_> = entries.iter().map(|(_, _, key)| key.clone()).collect();
-            if keys.len() < 2 {
-                continue;
-            }
-            let Some(records) = cache.get_shared_batch(&keys) else { continue };
-            for ((position, address, key), record) in entries.into_iter().zip(records) {
-                output[position] = Some(self.read_block_with_cached_record(
-                    cache, key, address, record, || self.read_record(address),
-                ));
-            }
+            self.read_block_cache_window(cache, window, output, entries, |address, ()| {
+                self.read_record(address)
+            });
         }
         Some(results)
     }
@@ -117,7 +114,7 @@ impl BlockStore {
         cache: &block_cache::BlockCache,
         shard_id: crate::types::ShardId,
         window: &[Option<&ElementEntry>],
-        output: &mut [Option<Result<Vec<u8>, BlockStoreError>>],
+        output: &mut [BatchBlockRead],
     ) {
         let Ok(_admission) = cache.admit_durable_navy_read() else { return };
         // Capturing a slab fails when its incarnation is busy. Do not fall
@@ -127,17 +124,54 @@ impl BlockStore {
             let (key, authority) = self.capture_durable_cache_key(shard_id, address)?;
             Some((position, address, key, authority))
         }).collect();
+        self.read_block_cache_window(cache, window, output, entries, |address, authority| {
+            authority.read_durable_range(self, address.offset(), address.length())
+        });
+    }
+
+    fn read_block_cache_window<T>(
+        &self,
+        cache: &block_cache::BlockCache,
+        window: &[Option<&ElementEntry>],
+        output: &mut [BatchBlockRead],
+        entries: Vec<(usize, &ElementEntry, block_cache::BlockCacheKey, T)>,
+        load: impl Fn(&ElementEntry, T) -> Result<Vec<u8>, BlockStoreError>,
+    ) {
         let keys: Vec<_> = entries.iter().map(|(_, _, key, _)| key.clone()).collect();
         if keys.len() < 2 {
             return;
         }
         let Some(records) = cache.get_shared_batch(&keys) else { return };
-        for ((position, address, key, authority), record) in entries.into_iter().zip(records) {
+        let mut served_misses: [Option<(usize, u64, u64)>; BLOCK_CACHE_BATCH_WINDOW] =
+            [None; BLOCK_CACHE_BATCH_WINDOW];
+        for (index, ((position, address, key, source), record)) in entries.into_iter().zip(records).enumerate() {
+            let missed = record.is_none();
+            if missed {
+                // Both the cache incarnation and the address validation fields must match.
+                let previous = served_misses[..index].iter().enumerate().find_map(|(prior, entry)| {
+                    let (prior_position, logical_bytes, compressed) = (*entry)?;
+                    (window[prior_position] == Some(address) && keys[prior] == key)
+                        .then_some((prior_position, logical_bytes, compressed))
+                });
+                if let Some((prior_position, logical_bytes, compressed)) = previous {
+                    let frame = output[prior_position].as_ref().and_then(|result| result.as_ref().ok())
+                        .expect("a successful cold read has its decoded frame");
+                    output[position] = Some(Ok(Arc::clone(frame)));
+                    self.read_view.counters.add_logical(logical_bytes, compressed);
+                    continue;
+                }
+            }
             output[position] = Some(self.read_block_with_cached_record(
-                cache, key, address, record, || {
-                    authority.read_durable_range(self, address.offset(), address.length())
-                },
-            ));
+                cache, key, address, record, || load(address, source),
+            ).map(|decoded| {
+                if missed {
+                    served_misses[index] = Some((
+                        position, decoded.logical_len as u64,
+                        u64::from(decoded.compression == BlockRecordCompression::Zstd),
+                    ));
+                }
+                Arc::from(decoded.payload)
+            }));
         }
     }
 
@@ -235,6 +269,14 @@ impl BlockStore {
 
     /// A record's payload, decoded and checked against the address that named it.
     fn decode_read_record(&self, bytes: &[u8], address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
+        self.decode_and_charge_block_record(bytes, address).map(|decoded| decoded.payload)
+    }
+
+    fn decode_and_charge_block_record(
+        &self,
+        bytes: &[u8],
+        address: &ElementEntry,
+    ) -> Result<DecodedBlockRecord, BlockStoreError> {
         let decoded = decode_block_record(bytes, address)?;
         // `decode_block_record` just verified this payload against the CRC32C stored in the
         // record envelope, and cross-checked the record header's block id against this address.
@@ -244,12 +286,11 @@ impl BlockStore {
         // added nothing here: the CRC covers corruption of these bytes, and it is the block id and
         // the stored-length check, not the CRC, that stand against an entry pointing at the wrong
         // block.
-        let bytes = decoded.payload;
         self.read_view.counters.add_logical(
             decoded.logical_len as u64,
             u64::from(decoded.compression == BlockRecordCompression::Zstd),
         );
-        Ok(bytes)
+        Ok(decoded)
     }
 
     /// Exact logical size of a locally available framed block. The payload checksum
