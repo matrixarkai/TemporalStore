@@ -526,9 +526,21 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
     assert!(receipts[0].sequence > 0 && receipts[0].sequence <= manifest.index_log_sequence);
     drop(physical_root);
     drop(recovered_root);
-    let physical = frames(&path);
-    assert!(physical >= log.record_count(1).unwrap() + 3);
-    assert_eq!(physical, records.len() + 3, "all three actual whitespace frames remain in the source");
+    let mut physical = 0;
+    let mut whitespace = 0;
+    let mut input = BufReader::new(std::fs::File::open(&path).unwrap());
+    while let Some((_, payload)) = crate::log_framing::read_frame(&mut input).unwrap() {
+        physical += 1;
+        whitespace += usize::from(payload.iter().all(u8::is_ascii_whitespace));
+    }
+    drop(input);
+    assert_eq!(whitespace, 3, "all three actual whitespace frames remain in the source");
+    assert_eq!(log.active_validation_mark_for_test(1), 0,
+        "the fixture counts the whole untruncated physical source");
+    assert_eq!(physical, log.record_count(1).unwrap(),
+        "the raw scan includes whitespace, bucket dumps and anchor frames");
+    assert!(physical >= records.len() + whitespace,
+        "decoded deltas are only a subset of non-whitespace frames");
     assert!(matches!(engine.start_periodic_index_prefix(&plan, 2).unwrap().unwrap(),
         CatalogPrefixStep::Active(Step::Pending { physical_frames: 2 })));
     let (read, _) = finish(&engine, 2, 2);
