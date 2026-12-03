@@ -20,12 +20,22 @@ use std::sync::{Arc, Mutex};
 use temporalstore_snapshot::object_store::ObjectStore;
 
 /// The roots this process serves, by role and path, for the metrics.
-static ACTIVE: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+static ACTIVE: Mutex<Vec<(&'static str, PathBuf)>> = Mutex::new(Vec::new());
 
 /// The roots this process serves from the shared store: a role (`wal`, `index_log` or `slab`) and
 /// the path it is served at.
 pub fn active_roots() -> Vec<(&'static str, String)> {
-    ACTIVE.lock().expect("served roots list").clone()
+    ACTIVE.lock().expect("served roots list").iter()
+        .map(|&(role, ref path)| (role, path.display().to_string())).collect()
+}
+
+/// Snapshot each active storage root's request counters for metrics collection.
+pub fn active_root_counters() -> Vec<(&'static str, String, crate::ServedStorageCounters)> {
+    let roots = ACTIVE.lock().expect("served roots list").clone();
+    roots.into_iter().filter_map(|(role, path)| {
+        let counters = crate::served_storage::served_storage_root_counters(&path)?;
+        Some((role, path.display().to_string(), counters))
+    }).collect()
 }
 
 /// Where the engine keeps its logs and slabs on disk, which is also how it names them in the store.
@@ -110,6 +120,8 @@ pub fn serve_shared_roots(roots: &SharedRoots, store: Arc<dyn ObjectStore>, name
         if let Some(index_dir) = roots.index_log.parent() {
             if index_dir.join("indexlogs") == roots.index_log {
                 crate::engine::routing_range_stamp::import_local_checkpoints(index_dir)?;
+                crate::engine::resource_blobs::import_local_resources(index_dir)?;
+                crate::engine::import_local_bucket_dumps(index_dir)?;
                 crate::ingestion::import_local_ingestion_state(index_dir)?;
             }
         }
@@ -129,7 +141,7 @@ pub fn serve_shared_roots(roots: &SharedRoots, store: Arc<dyn ObjectStore>, name
                 _ => true,
             };
             if served {
-                active.push((role, path.display().to_string()));
+                active.push((role, path.to_path_buf()));
             }
         }
     }
@@ -138,8 +150,8 @@ pub fn serve_shared_roots(roots: &SharedRoots, store: Arc<dyn ObjectStore>, name
 
 /// Stop serving the three roots, writing whatever each still holds.
 pub fn stop_shared_roots(roots: &SharedRoots) {
-    let paths: Vec<String> = roots.named().iter().map(|(_, path)| path.display().to_string()).collect();
-    ACTIVE.lock().expect("served roots list").retain(|(_, path)| !paths.contains(path));
+    let paths = roots.named();
+    ACTIVE.lock().expect("served roots list").retain(|(_, path)| !paths.iter().any(|(_, root)| *root == path.as_path()));
     crate::wal::stop_serving_wal(&roots.wal);
     crate::index_log::stop_serving_index_log(&roots.index_log);
     crate::served_storage::stop_serving_root(&roots.slab);

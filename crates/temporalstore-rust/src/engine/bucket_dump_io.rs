@@ -3,6 +3,7 @@
 
 //! Bucket-dump manifest/install-marker file I/O helpers, split from engine.rs.
 use super::*;
+use crate::served_storage as storage;
 
 /// How much of the manifest DIRECTORY one operation read off disk, counted rather than timed.
 ///
@@ -138,9 +139,68 @@ fn checksum_should_clone() -> bool {
 }
 
 pub(super) fn bucket_dump_manifest_dir(index_dir: &std::path::Path, shard_id: ShardId) -> PathBuf {
-    index_dir
-        .join("slot-dumps")
-        .join(format!("shard-{shard_id}"))
+    bucket_dump_root(index_dir).join(format!("shard-{shard_id}"))
+}
+
+fn bucket_dump_root(index_dir: &Path) -> PathBuf {
+    let index_log_root = index_dir.join("indexlogs");
+    if storage::is_served(&index_log_root) {
+        index_log_root.join("slot-dumps")
+    } else {
+        index_dir.join("slot-dumps")
+    }
+}
+
+pub(crate) fn import_local_bucket_dumps(index_dir: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let local = index_dir.join("slot-dumps");
+    let shards = match fs::read_dir(local) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let remote = bucket_dump_root(index_dir);
+    let imported = remote.join(".local-import-complete");
+    match storage::metadata(&imported) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+
+    let mut pending = Vec::new();
+    for shard in shards {
+        let shard = shard?;
+        let name = shard.file_name();
+        if !name.to_str().and_then(|name| name.strip_prefix("shard-"))
+            .is_some_and(|id| id.parse::<ShardId>().is_ok()) || !shard.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let remote_dir = remote.join(name);
+        for entry in fs::read_dir(shard.path())? {
+            let entry = entry?;
+            let source = entry.path();
+            let order = match source.extension().and_then(|extension| extension.to_str()) {
+                Some("manifest") => 0,
+                Some("marker") => 1,
+                _ => continue,
+            };
+            if entry.file_type()?.is_file() {
+                pending.push((order, source, remote_dir.join(entry.file_name())));
+            }
+        }
+    }
+    // Publish the manifests before their install markers.
+    pending.sort_unstable();
+    for (_, source, destination) in pending {
+        match storage::metadata(&destination) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        atomic_write_bytes(&destination, &fs::read(source)?)?;
+    }
+    atomic_write_bytes(&imported, b"1")
 }
 
 pub(super) fn bucket_dump_manifest_path(
@@ -157,10 +217,10 @@ pub(super) fn bucket_dump_manifest_at(
     manifest_id: &str,
 ) -> Result<Option<BucketDumpManifest>, std::io::Error> {
     let path = bucket_dump_manifest_path(index_dir, shard_id, manifest_id);
-    if !path.exists() {
+    if !storage::exists(&path) {
         return Ok(None);
     }
-    decode_bucket_dump_manifest(&fs::read(path)?).map(Some)
+    decode_bucket_dump_manifest(&storage::read(path)?).map(Some)
 }
 
 pub(super) fn bucket_dump_install_marker_path(
@@ -190,10 +250,10 @@ pub(super) fn bucket_dump_install_marker_files_at(
 ) -> Result<Vec<(BucketDumpInstallMarker, PathBuf)>, std::io::Error> {
     let dir = bucket_dump_manifest_dir(index_dir, shard_id);
     let mut markers = Vec::new();
-    if !dir.exists() {
+    if !storage::exists(&dir) {
         return Ok(markers);
     }
-    for entry in fs::read_dir(dir)? {
+    for entry in storage::list(dir)? {
         let entry = entry?;
         if !entry
             .path()
@@ -205,7 +265,7 @@ pub(super) fn bucket_dump_install_marker_files_at(
             continue;
         }
         let path = entry.path();
-        let marker = decode_bucket_dump_install_marker(&fs::read(&path)?)?;
+        let marker = decode_bucket_dump_install_marker(&storage::read(&path)?)?;
         markers.push((marker, path));
     }
     markers.sort_by_key(|(marker, _)| {
@@ -263,7 +323,7 @@ pub(super) fn remove_obsolete_bucket_dump_install_markers(
     for (marker, path) in bucket_dump_install_marker_files_at(index_dir, shard_id)? {
         if marker.manifest_id == manifest_id
             && (marker.phase == "prepare" || marker.phase == "install")
-            && fs::remove_file(path).is_ok()
+            && storage::remove(path).is_ok()
         {
             removed = removed.saturating_add(1);
         }
@@ -358,6 +418,7 @@ where
 #[cfg(test)]
 mod recovery_anchor_retention_tests {
     use super::*;
+use crate::served_storage as storage;
 
     #[test]
     fn pruning_preserves_the_highest_wal_anchor_without_retaining_obsolete_images() {
@@ -579,18 +640,11 @@ struct ManifestFileIdentity {
     ino: u64,
 }
 
-fn manifest_file_identity(metadata: &std::fs::Metadata) -> Option<ManifestFileIdentity> {
-    #[cfg(unix)]
-    let ino = {
-        use std::os::unix::fs::MetadataExt;
-        metadata.ino()
-    };
-    #[cfg(not(unix))]
-    let ino = 0u64;
+fn manifest_file_identity(metadata: &storage::StorageMetadata) -> Option<ManifestFileIdentity> {
     Some(ManifestFileIdentity {
         len: metadata.len(),
         mtime: metadata.modified().ok()?,
-        ino,
+        ino: metadata.identity().1,
     })
 }
 
@@ -685,7 +739,8 @@ pub(super) fn remember_published_capture(
     if !manifest_parse_memo_enabled() {
         return;
     }
-    let Some(identity) = metadata.and_then(manifest_file_identity) else { return; };
+    let Some(identity) = metadata.cloned().map(storage::StorageMetadata::of_file)
+        .as_ref().and_then(manifest_file_identity) else { return; };
     let path = bucket_dump_manifest_path(index_dir, manifest.shard_id, &manifest.manifest_id);
     let Some(dir) = path.parent().map(Path::to_path_buf) else { return; };
     let coverage = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
@@ -1036,7 +1091,7 @@ thread_local! {
 pub(super) fn list_reclaim_manifests_at(
     index_dir: &std::path::Path,
 ) -> Result<Vec<std::sync::Arc<BucketDumpManifest>>, std::io::Error> {
-    let entries = match fs::read_dir(index_dir.join("slot-dumps")) {
+    let entries = match storage::list(bucket_dump_root(index_dir)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -1074,7 +1129,7 @@ fn list_bucket_dump_manifests_with_policy_at(
     }
     let dir = bucket_dump_manifest_dir(index_dir, shard_id);
     let mut manifests = Vec::new();
-    let entries = match fs::read_dir(&dir) {
+    let entries = match storage::list(&dir) {
         Ok(entries) => entries,
         Err(error) if !strict && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(manifests)
@@ -1118,7 +1173,7 @@ fn list_bucket_dump_manifests_with_policy_at(
         // listing -- previously `?` on parse turned one bad file into an empty listing,
         // which on load silently dropped all dumped state. Skip unreadable/unparseable
         // files and reject checksum mismatches, keeping every valid manifest.
-        let bytes = match fs::read(&path) {
+        let bytes = match storage::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if strict => return Err(error),
             Err(_) => continue,

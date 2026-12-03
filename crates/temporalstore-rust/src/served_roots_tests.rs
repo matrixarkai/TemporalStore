@@ -158,6 +158,58 @@ fn upgrading_in_place_imports_local_checkpoints_without_replacing_shared_state()
 }
 
 #[test]
+fn engine_resource_payloads_survive_a_new_node_directory() {
+    let (_storage, store) = file_store();
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    let namespace = namespace("resource-payload-test", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    let token = engine.resource_blob_begin(7).unwrap();
+    assert_eq!(engine.resource_blob_append(&token, b"first").unwrap(), 5);
+    assert_eq!(engine.resource_blob_append(&token, b"second").unwrap(), 11);
+    let (_, size, content_hash) = engine.resource_blob_commit(7, &token).unwrap();
+    assert_eq!(size, 11);
+    assert!(!first.indexes.join("resources").exists());
+    assert!(!roots.index_log.join("resources").exists());
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first);
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&second);
+    let (bytes, size, eof) = engine.resource_blob_fetch(7, content_hash, 3, 4).unwrap();
+    assert_eq!((bytes.as_slice(), size, eof), (b"stse".as_slice(), 11, false));
+    assert_eq!(engine.resource_blob_fetch(7, content_hash, 0, 0).unwrap().0, b"firstsecond");
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
+#[test]
+fn upgrading_in_place_imports_published_resource_payloads() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024, node.cache.clone(), node.blocks.clone(), node.indexes.clone(),
+    );
+    let (_, _, hash) = engine.resource_blob_put(7, b"existing resource").unwrap();
+    let pending = engine.resource_blob_begin(7).unwrap();
+    engine.resource_blob_append(&pending, b"unpublished").unwrap();
+    drop(engine);
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("resource-upgrade", 1, None);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&node);
+    assert_eq!(engine.resource_blob_fetch(7, hash, 0, 0).unwrap().0, b"existing resource");
+    let missing = engine.resource_blob_commit(7, &pending).unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
+#[test]
 fn a_corrupt_shared_base_checkpoint_does_not_load_an_empty_shard() {
     let (_storage, store) = file_store();
     let node = dirs();
@@ -190,6 +242,7 @@ fn a_corrupt_shared_base_checkpoint_does_not_load_an_empty_shard() {
     file.sync_all().unwrap();
     drop(file);
     assert_eq!(engine.load_shard_with(request).status.code, "shared_routing_stamp_unreadable");
+    drop(engine);
     drop(engine);
     stop_shared_roots(&roots);
 }
@@ -377,4 +430,59 @@ fn losses_in(engine: &TemporalEngine, prefix: &str, generation: u8) -> Vec<Strin
         }
     }
     lost
+}
+
+#[test]
+fn a_bucket_dump_manifest_is_listed_after_local_disk_loss() {
+    let (_storage, store) = file_store();
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    let namespace = namespace("bucket-dump-test", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    set(&engine, "dumped", 1);
+    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    // Capturing a dump returns its manifest. The stored-manifest API publishes the file.
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    assert!(engine.list_bucket_dump_manifests(1).iter()
+        .any(|item| item.manifest_id == manifest.manifest_id));
+    assert!(!first.indexes.join("slot-dumps").exists());
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first);
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&second);
+    let recovered = engine.list_bucket_dump_manifests(1).into_iter()
+        .find(|item| item.manifest_id == manifest.manifest_id).unwrap();
+    assert_eq!(recovered.checksum, manifest.checksum);
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
+#[test]
+fn shared_bucket_dump_import_does_not_restore_a_pruned_manifest() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let local = node.indexes.join("slot-dumps/shard-1");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("example.manifest"), b"legacy manifest").unwrap();
+    std::fs::write(local.join("example.prepare.1.marker"), b"legacy marker").unwrap();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("manifest-upgrade", 1, None);
+    let remote = roots.index_log.join("slot-dumps/shard-1");
+    let manifest = remote.join("example.manifest");
+    let marker = remote.join("example.prepare.1.marker");
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    assert_eq!(crate::served_storage::read(&manifest).unwrap(), b"legacy manifest");
+    assert_eq!(crate::served_storage::read(&marker).unwrap(), b"legacy marker");
+    crate::served_storage::remove(&manifest).unwrap();
+    stop_shared_roots(&roots);
+
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    assert!(!crate::served_storage::exists(&manifest));
+    assert!(local.join("example.manifest").exists());
+    stop_shared_roots(&roots);
 }

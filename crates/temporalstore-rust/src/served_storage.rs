@@ -444,7 +444,7 @@ pub(crate) struct StorageMetadata {
 pub(crate) type Times = ((i64, i64), (i64, i64));
 
 impl StorageMetadata {
-    fn of_file(metadata: fs::Metadata) -> Self {
+    pub(crate) fn of_file(metadata: fs::Metadata) -> Self {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -759,6 +759,19 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result
     }
 }
 
+/// Publish an already-synced outgoing WAL piece and its new active header in one directory swap.
+/// Returns false for local paths so their caller can use the filesystem rollover protocol.
+pub(crate) fn roll_wal_with_header(active: &Path, sealed: &Path, header: &[u8]) -> io::Result<bool> {
+    match (served(active), served(sealed)) {
+        (Some((root, active)), Some((same, sealed))) if Arc::ptr_eq(&root, &same) => {
+            root.roll_wal_with_header(&active, &sealed, header)?;
+            Ok(true)
+        }
+        (None, None) => Ok(false),
+        _ => Err(invalid("a WAL roll cannot move a file between stores")),
+    }
+}
+
 /// Give the file at `original` a second name, `link`. On an object store both names hold the
 /// same object, which goes when the last of them is removed.
 pub(crate) fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
@@ -909,7 +922,7 @@ impl FileState {
 #[derive(Clone, Default)]
 struct Directory {
     /// The record's bytes as last written (or loaded): the swap's expected value.
-    written: Option<Vec<u8>>,
+    written: Option<Bytes>,
     owner_epoch: u64,
     next_object: u64,
     names: BTreeMap<String, u64>,
@@ -952,13 +965,14 @@ impl Directory {
     }
 
     fn record(&self) -> Vec<u8> {
+        let empty = FileState::default();
         ServedDirectoryRecord {
             next_object: self.next_object,
             files: self
                 .names
                 .iter()
                 .map(|(name, file)| {
-                    let state = self.files.get(file).cloned().unwrap_or_default();
+                    let state = self.files.get(file).unwrap_or(&empty);
                     ServedFileRecord {
                         name: name.clone(),
                         file: *file,
@@ -1041,6 +1055,12 @@ pub fn served_storage_counters() -> ServedStorageCounters {
     TOTAL_REQUESTS.read()
 }
 
+/// Counters for an exact registered root.
+pub(crate) fn served_storage_root_counters(path: &Path) -> Option<ServedStorageCounters> {
+    let roots = served_roots().read().expect("served roots lock");
+    roots.iter().find(|(root, _)| root == path).map(|(_, root)| root.counters())
+}
+
 struct ServedRoot {
     counts: RequestCounts,
     store: Arc<dyn ObjectStore>,
@@ -1106,7 +1126,6 @@ impl ServedRoot {
         pick(&TOTAL_REQUESTS).fetch_add(n, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
     fn counters(&self) -> ServedStorageCounters {
         self.counts.read()
     }
@@ -1179,7 +1198,7 @@ impl ServedRoot {
         let loaded = {
             let key = key.clone();
             match served.call(move |store| async move { store.get(&key).await }) {
-                Ok(bytes) => Some(bytes.to_vec()),
+                Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
             }
@@ -1188,7 +1207,7 @@ impl ServedRoot {
         let or_loaded = |micros: u64| if micros == 0 { loaded_at } else { micros };
         let mut directory = Directory::default();
         if let Some(bytes) = loaded {
-            let record = ServedDirectoryRecord::decode(bytes.as_slice())
+            let record = ServedDirectoryRecord::decode(bytes.as_ref())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {error}")))?;
             directory.owner_epoch = record.owner_epoch;
             directory.next_object = record.next_object;
@@ -1377,10 +1396,10 @@ impl ServedRoot {
     /// The caller keeps `next` only when this succeeds.
     fn publish(&self, next: &mut Directory) -> io::Result<()> {
         self.check_fence()?;
-        let record = next.record();
-        let expected = next.written.clone().map(Bytes::from);
+        let record = Bytes::from(next.record());
+        let expected = next.written.clone();
         let key = self.directory_key();
-        let new = Bytes::from(record.clone());
+        let new = record.clone();
         match self.call_raw(move |store| async move { store.compare_and_swap(&key, expected, new).await }) {
             Ok(()) => {
                 self.count(|c| &c.directory_swaps, 1);
@@ -1594,6 +1613,33 @@ impl ServedRoot {
         *directory = next;
         drop(directory);
         self.delete_objects(orphaned)
+    }
+
+    fn roll_wal_with_header(&self, active: &str, sealed: &str, header: &[u8]) -> io::Result<()> {
+        self.check_fence()?;
+        let mut directory = self.lock();
+        Self::require_parent(&directory, sealed)?;
+        if directory.names.contains_key(sealed) || directory.is_dir(sealed) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{sealed} already exists")));
+        }
+        let mut next = directory.clone();
+        let old = next.names.remove(active).ok_or_else(|| not_found(active))?;
+        next.names.insert(sealed.to_string(), old);
+        let new = next.new_file();
+        let object = self.new_object(&mut next, Bytes::copy_from_slice(header))?;
+        next.files.get_mut(&new).expect("new active WAL file").extents.push(Extent {
+            object,
+            len: header.len() as u64,
+            sealed: false,
+        });
+        next.names.insert(active.to_string(), new);
+        if let Err(error) = self.publish(&mut next) {
+            // A lost reply can leave the new names published. Never append using the old map.
+            self.fence();
+            return Err(error);
+        }
+        *directory = next;
+        Ok(())
     }
 
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
