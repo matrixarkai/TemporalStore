@@ -105,6 +105,10 @@ pub(crate) use portable_checkpoint::{translate_portable_checkpoint_index, Portab
 pub(crate) use portable_checkpoint::skip_portable_checkpoint_drain_for_test;
 pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_block;
 mod storage_lifecycle_methods;
+mod slab_figures;
+pub(crate) use slab_figures::SlabFigures;
+#[cfg(test)]
+pub(crate) use slab_figures::PLANT_SNAPSHOT_READS_THE_FILES;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 pub(crate) use storage_lifecycle_methods::StorageSlabPressure;

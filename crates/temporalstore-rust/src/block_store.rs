@@ -45,6 +45,7 @@ mod quarantine_scan_tests;
 mod quarantine_probe_tests;
 pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
+mod catalog_rows;
 mod slab_backend;
 mod slab_live_stats;
 pub use slab_live_stats::{SlabLive, SlabLiveStats, SLAB_LIVE_RING_SLOTS};
