@@ -31,14 +31,20 @@ fn view_rebuild_log_control_state_keeps_its_slot_owned_refs() {
             value: b"live".to_vec(),
         },
     );
-    execute(
-        &source,
-        Command::ControlStateIncrement {
-            key: "counter".into(),
-            timestamp_ms: 100,
-            amount: 17,
-        },
-    );
+    // This recovery fixture needs an existing block with owned refs. Normal
+    // increments leave the series in the WAL until a dump captures it.
+    ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| {
+        let prior = flag.replace(true);
+        execute(
+            &source,
+            Command::ControlStateIncrement {
+                key: "counter".into(),
+                timestamp_ms: 100,
+                amount: 17,
+            },
+        );
+        flag.set(prior);
+    });
     let query = || Command::ControlStateQuery {
         key: "counter".into(),
         start_ms: 0,
