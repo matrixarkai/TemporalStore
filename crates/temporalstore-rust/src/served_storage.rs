@@ -1041,6 +1041,12 @@ pub fn served_storage_counters() -> ServedStorageCounters {
     TOTAL_REQUESTS.read()
 }
 
+/// Counters for an exact registered root.
+pub(crate) fn served_storage_root_counters(path: &Path) -> Option<ServedStorageCounters> {
+    let roots = served_roots().read().expect("served roots lock");
+    roots.iter().find(|(root, _)| root == path).map(|(_, root)| root.counters())
+}
+
 struct ServedRoot {
     counts: RequestCounts,
     store: Arc<dyn ObjectStore>,
@@ -1106,7 +1112,6 @@ impl ServedRoot {
         pick(&TOTAL_REQUESTS).fetch_add(n, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
     fn counters(&self) -> ServedStorageCounters {
         self.counts.read()
     }
