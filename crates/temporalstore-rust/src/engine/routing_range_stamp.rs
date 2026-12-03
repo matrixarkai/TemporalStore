@@ -183,16 +183,22 @@ pub(crate) fn import_local_checkpoints(index_dir: &std::path::Path) -> std::io::
     super::atomic_write_bytes(&imported, b"1")
 }
 
+#[cfg(test)]
 pub(crate) fn read_routing_range_stamp(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Option<RoutingRangeStamp> {
-    let bytes = crate::served_storage::read(routing_range_stamp_path(index_dir, shard_id)).ok()?;
+    read_routing_range_stamp_at(&routing_range_stamp_path(index_dir, shard_id)).ok()
+}
+
+fn read_routing_range_stamp_at(path: &std::path::Path) -> std::io::Result<RoutingRangeStamp> {
+    let bytes = crate::served_storage::read(path)?;
     // BOTH SHAPES, same as the published object, and the JSON arm is PERMANENT. The writer below
     // is binary, so JSON is now only what an older build left behind -- which is exactly why this
     // arm cannot go: a reader that understood only the new shape would answer None for every
     // existing store, and None on this path means "unstamped", which is REFUSED by name.
-    crate::shared_store::decode_routing_range_stamp(&bytes).ok()
+    crate::shared_store::decode_routing_range_stamp(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
 }
 
 pub(crate) fn write_routing_range_stamp(
@@ -267,7 +273,21 @@ pub(super) fn decide_routing_range(
     requested_start_routing_bucket: u32,
     requested_end_routing_bucket: u32,
 ) -> RoutingRangeDecision {
-    match read_routing_range_stamp(index_dir, shard_id) {
+    let path = routing_range_stamp_path(index_dir, shard_id);
+    let stamp = match read_routing_range_stamp_at(&path) {
+        Ok(stamp) => Some(stamp),
+        Err(error)
+            if error.kind() != std::io::ErrorKind::NotFound
+                && crate::served_storage::is_served(&path) =>
+        {
+            return RoutingRangeDecision::Refuse {
+                code: "shared_routing_stamp_unreadable",
+                message: format!("cannot read the routing stamp for shard {shard_id}: {error}"),
+            };
+        }
+        Err(_) => None,
+    };
+    match stamp {
         Some(stamp)
             if stamp.start_routing_bucket == requested_start_routing_bucket
                 && stamp.end_routing_bucket == requested_end_routing_bucket =>
