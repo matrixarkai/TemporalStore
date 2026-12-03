@@ -82,6 +82,11 @@ synchronous writes when full. A read can miss before its pending fill is
 drained and will read the slab as usual. Omit the setting or use `0` for
 synchronous fills.
 
+Set `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction` to admit records to Navy as
+MatrixCache evicts them from DRAM. This requires a nonzero memory budget and
+a Navy fill batch size of zero. It applies to both ephemeral and recoverable
+Navy caches. The default, `write-through`, admits fills to Navy immediately.
+
 ### Keep the Navy cache across a clean restart
 
 Build the Linux data server with `--features navy-recovery` and rebuild the
