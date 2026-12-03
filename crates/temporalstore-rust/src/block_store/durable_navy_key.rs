@@ -8,7 +8,9 @@ pub(super) fn encode(token: &str, shard: u64, slab: u64, offset: u64, length: u6
 }
 
 pub(super) fn encode_verified(
-    token: &str, size: u64, modified_ns: u128, shard: u64, slab: u64, offset: u64, length: u64,
+    token: &str, size: u64, (device, inode): (u64, u64), times: crate::served_storage::Times,
+    shard: u64, slab: u64, offset: u64, length: u64,
 ) -> String {
-    format!("slab-v2:{token}:{size}:{modified_ns}:{shard}:{slab}:{offset}:{length}")
+    let ((mtime, mtime_ns), (ctime, ctime_ns)) = times;
+    format!("slab-v3:{token}:{size}:{device}:{inode}:{mtime}:{mtime_ns}:{ctime}:{ctime_ns}:{shard}:{slab}:{offset}:{length}")
 }

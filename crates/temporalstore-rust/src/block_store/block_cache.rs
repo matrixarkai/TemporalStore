@@ -697,10 +697,11 @@ impl BlockCache {
 
     #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
     pub(super) fn verified_durable_slab_key(
-        token: &str, size: u64, modified_ns: u128, shard: ShardId, slab: u64, offset: u64, length: u64,
+        token: &str, size: u64, identity: (u64, u64), times: crate::served_storage::Times,
+        shard: ShardId, slab: u64, offset: u64, length: u64,
     ) -> BlockCacheKey {
         BlockCacheKey(Arc::from(super::durable_navy_key::encode_verified(
-            token, size, modified_ns, shard, slab, offset, length,
+            token, size, identity, times, shard, slab, offset, length,
         )))
     }
 

@@ -75,13 +75,19 @@ impl BlockStore {
             if slab.state != BlockStoreSlabState::Sealed || slab.has_corruption
                 || end > slab.readable_prefix_physical_bytes
                 || slab.owner_shard_id.is_some_and(|owner| owner != shard_id)
+                || catalog.protects_writer_slab(slab_id)
             {
                 return None;
             }
             let durable_namespace::Binding::Root { token } = catalog.namespace.current.get(&slab_id)? else {
                 return None;
             };
-            Some((token.clone(), slab.physical_bytes, slab.verified_source_mtime_unix_ms?))
+            // Shard adoption installs sealed rows from its catalog without rescanning
+            // their payloads. Their committed alias still identifies the exact file.
+            if slab.owner_shard_id.is_none() && slab.verified_source_mtime_unix_ms.is_none() {
+                return None;
+            }
+            Some((token.clone(), slab.physical_bytes, slab.verified_source_mtime_unix_ms))
         })();
         let Some((token, size, modified_ms)) = descriptor else {
             return self.read(address);
@@ -89,22 +95,18 @@ impl BlockStore {
         let Ok((authority, opened_token, metadata)) = self.capture_known_slab_read_with_metadata(slab_id) else {
             return self.read(address);
         };
-        let modified_ns = (|| {
-            if token != opened_token || metadata.len() != size {
-                return None;
-            }
-            let modified = metadata.modified().ok()?;
-            if system_time_unix_ms(modified) != Some(modified_ms) {
-                return None;
-            }
-            Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
-        })();
-        let Some(modified_ns) = modified_ns else {
+        let (device, inode) = metadata.identity();
+        if token != opened_token || !metadata.is_file() || metadata.len() != size || inode == 0
+            || modified_ms.is_some_and(|expected| {
+                metadata.modified().ok().and_then(system_time_unix_ms) != Some(expected)
+            })
+        {
             drop(authority);
             return self.read(address);
-        };
+        }
         let key = block_cache::BlockCache::verified_durable_slab_key(
-            &token, size, modified_ns, shard_id, slab_id, address.offset(), address.length(),
+            &token, size, (device, inode), metadata.times(), shard_id, slab_id,
+            address.offset(), address.length(),
         );
         #[cfg(target_os = "linux")]
         let _admission = match cache.admit_durable_navy_read() {
