@@ -532,3 +532,33 @@ amplification by about 10%. One-client p99 increased by about 7 ms.
 At eight clients its throughput and p99 fell within the spread of the
 controls, and process write amplification was higher than either
 control. The 128 KiB default serves the mixed-concurrency workload.
+
+#### Integrated recovery with forced WAL rollover
+
+The integrated TemporalStore release `f2c5fb7a7` combined the ingestion
+ledger, checkpoint and resource roots, bucket-dump storage and atomic
+WAL rollover. With 8 KiB WAL segments, the writer produced five objects
+under the shared WAL root. After it was killed, a fresh node recovered
+the exact workload, resource and attachment bytes, and the Kafka
+record and ledger. A retry of the committed offset was rejected.
+Neither node left local files outside its process log. The same
+integrated source passed all 30 selected unit regressions using the
+release profile with package optimization disabled for the test build.
+
+The same integrated binary then ran the paired 1 KiB workload against
+data-Raft with default segment sizes restored. The benchmark verified
+24 performance rounds and four allocation-instrumented rounds.
+
+| Clients | Mode | Writes/s | Write p99 | Warm read p99 | Process write bytes / payload byte | Allocator calls / write | Heap bytes requested / write |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | MatrixObject shared | 92.5 | 16.721 ms | 0.142 ms | 51.87 | 3842.56 | 853487 |
+| 1 | Data-Raft | 73.5 | 19.847 ms | 0.216 ms | 66.94 | 910.31 | 157813 |
+| 8 | MatrixObject shared | 569.7 | 59.124 ms | 0.371 ms | 8.38 | 300.81 | 85595 |
+| 8 | Data-Raft | 292.3 | 39.680 ms | 0.432 ms | 21.68 | 341.33 | 102212 |
+
+At eight clients the integrated shared path delivered 95% more write
+throughput, with 61% less process write amplification. Its write p99
+was 19.4 ms higher. The separate allocation round recorded 12% fewer
+allocator calls and 16% fewer requested heap bytes per write. At one
+client write p99 was 3.1 ms lower, while heap bytes requested were
+5.4× data-Raft.
