@@ -241,9 +241,9 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
-version = "1.12.1"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "bzip2-sys"
@@ -1035,9 +1035,10 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 [[package]]
 name = "matrixcache"
 version = "0.1.0"
-source = "git+https://github.com/matrixarkai/matrixcache.git?rev=05ef0af87f3cef5f9be5b8059cd27700b70f0dca#05ef0af87f3cef5f9be5b8059cd27700b70f0dca"
+source = "git+https://github.com/matrixarkai/matrixcache.git?rev=ca07eb8661852159292e550799c1ef4e6add605b#ca07eb8661852159292e550799c1ef4e6add605b"
 dependencies = [
  "ahash",
+ "bytes",
  "core_affinity",
  "crc32c",
  "rocksdb",
