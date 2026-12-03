@@ -28,6 +28,9 @@ pub mod snapshot_probe;
 #[cfg(test)]
 pub(crate) mod test_fs;
 
+#[cfg(test)]
+pub(crate) mod test_clock;
+
 // Tests only, and only under the `alloc-probe` feature. RSS cannot resolve a per-request
 // allocation change -- 71% of the proxy's resident memory was measured as allocator retention
 // rather than live data -- so memory claims about a request path need the allocations counted

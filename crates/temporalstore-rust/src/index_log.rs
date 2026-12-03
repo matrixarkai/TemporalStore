@@ -3811,6 +3811,8 @@ impl LocalIndexLogStore {
         meta.timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        #[cfg(test)]
+        if let Some(clock) = crate::test_clock::now_ms() { meta.timestamp_ms = clock; }
         let sequence = self.append_delta_inner(
             shard_id, Vec::new(), Vec::new(), None, Some(meta.clone()), false.into(), durable,
             Relocation::default(), None, None,
