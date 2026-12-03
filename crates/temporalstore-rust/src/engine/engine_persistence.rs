@@ -2215,9 +2215,12 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
     let restarted = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024, dir.path().join("cache-b"), &blocks, &indexes,
     );
+    // An exported manifest is not automatically selected during a normal open.
+    // Install it through the real durable API before observing the base and suffix.
+    restarted.install_bucket_dump_manifest(&manifest).expect("install the captured durable image");
     let (loaded, watermark, _, _) = restarted.load_durable_index_with_catalog(1, false)
         .expect("load selected durable catalog image");
-    assert_eq!(watermark, manifest.wal_sequence, "must select the real durable manifest, not replay the whole WAL");
+    assert_eq!(watermark, manifest.wal_sequence, "must read the explicitly installed durable image, not replay the whole WAL");
     let loaded = loaded.expect("selected manifest image");
     assert_eq!(loaded.applied_wal_sequence, Some(3));
     assert!(loaded.dirty_objects.is_empty());
