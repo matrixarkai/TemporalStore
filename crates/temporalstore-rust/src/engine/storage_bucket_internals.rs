@@ -9195,6 +9195,14 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
     block_store: &BlockStore,
     shard: &mut ShardState,
 ) {
+    reconcile_secondary_views(block_store, shard, None);
+}
+
+pub(super) fn reconcile_secondary_views(
+    block_store: &BlockStore,
+    shard: &mut ShardState,
+    checkpoint_wal: Option<(&crate::wal::LocalWriteAheadLogStore, ShardId)>,
+) {
     if shard.bucket_index.bucket_map.is_empty() {
         return;
     }
@@ -9311,6 +9319,24 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
     let mut context_compressions =
         HashMap::<std::sync::Arc<str>, super::object_record::ObjectSlot>::new();
 
+    let read_checkpoint_wal = |entry: &LiveBlockEntry| {
+        let (store, shard_id) = checkpoint_wal?;
+        if !crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
+            return None;
+        }
+        let object = expected_live_block_object_id(shard_id, entry);
+        let element = entry.element_name.as_deref();
+        let placements = &shard.wal_resident_blocks;
+        let placement = placements.get(&super::block_in_wal::wal_resident_address_key(
+            object, super::live_block_key(&entry.address),
+        )).or_else(|| placements.get(&super::block_in_wal::wal_resident_key(object, element)))
+            .or_else(|| placements.get(&super::block_in_wal::wal_resident_key(object, None)))?;
+        super::block_in_wal::read_block_from_checkpoint_record(
+            store, shard_id, placement.log_id, placement.sequence, None, object, element,
+            &entry.address,
+        )
+    };
+
     for entry in entries {
         match entry.kind.as_str() {
             "string" => {
@@ -9368,6 +9394,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_features = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut features,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9382,6 +9409,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_features = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut features,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9420,6 +9448,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_events = true;
                 insert_context_event_views(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut context_events,
                     &mut context_event_timeline,
                     entry.object_key.clone(),
@@ -9435,6 +9464,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_indexes = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut context_indexes,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9449,6 +9479,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_audits = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut context_audits,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9477,6 +9508,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_children = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut context_children,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9493,6 +9525,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_summaries = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut context_summaries,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9507,6 +9540,7 @@ pub(super) fn reconcile_secondary_views_from_bucket_index(
                 saw_context_compressions = true;
                 insert_timestamped_secondary_view(
                     block_store,
+                    read_checkpoint_wal(&entry),
                     &mut context_compressions,
                     entry.object_key.to_string(),
                     entry.address,
@@ -9840,6 +9874,7 @@ impl<K: Ord, S: Default> TimestampedSeriesTarget<K, S> for BTreeMap<K, S> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_timestamped_secondary_view<K, S>(
     block_store: &BlockStore,
+    checkpoint_bytes: Option<Vec<u8>>,
     target: &mut impl TimestampedSeriesTarget<K, S>,
     object_key: String,
     address: ElementEntry,
@@ -9863,7 +9898,7 @@ where
     // `context_events` or `context_indexes`: both are `skip_serializing` on `ShardState`
     // (`engine_storage_state.rs`), so the persisted map is EMPTY by construction and this derived view is the only
     // copy. A swallowed read there does not degrade an answer, it removes the events.
-    let bytes = read_block_for_view_rebuild(block_store, &address);
+    let bytes = checkpoint_bytes.or_else(|| read_block_for_view_rebuild(block_store, &address));
     // THREE OUTCOMES, THREE ANSWERS, where there used to be one empty vector for all of them.
     let Some(bytes) = bytes else {
         // Counted inside the read. No entry is created: a key whose block could not be read is left
@@ -9927,6 +9962,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_context_event_views<K, S>(
     block_store: &BlockStore,
+    checkpoint_bytes: Option<Vec<u8>>,
     // GENERIC OVER THE SERIES AND THE KEY, which is a change of mind from this branch's first
     // spelling and recorded as one rather than quietly reversed. That spelling named the array
     // map concretely and rested on two claims: that one caller means there is no second
@@ -9948,7 +9984,7 @@ pub(super) fn insert_context_event_views<K, S>(
     // Through the same seam, counted the same way, and for the sharper reason: `context_events`
     // and `context_event_timeline` are rebuilt here and the primary map is `skip_serializing`, so
     // there is no durable copy behind this derived one.
-    let bytes = read_block_for_view_rebuild(block_store, &address);
+    let bytes = checkpoint_bytes.or_else(|| read_block_for_view_rebuild(block_store, &address));
     let Some(bytes) = bytes else {
         return;
     };

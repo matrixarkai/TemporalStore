@@ -568,7 +568,13 @@ impl TemporalEngine {
         if warm_cache && shard.shard_id().is_none() {
             shard.set_shard_id(shard_id);
         }
-        reconcile_secondary_views_from_bucket_index(&self.block_store, &mut shard);
+        if shard.wal_resident_blocks.is_empty() {
+            reconcile_secondary_views_from_bucket_index(&self.block_store, &mut shard);
+        } else {
+            storage_bucket_internals::reconcile_secondary_views(
+                &self.block_store, &mut shard, Some((&self.wal_store, shard_id)),
+            );
+        }
         // Reloaded data is durable, hence clean: clear the transient per-block/bucket
         // dirty flags that were persisted before unload (the durable dirty_generation
         // identity is preserved). refresh_bucket_runtime_flags below then recomputes
@@ -926,6 +932,7 @@ impl TemporalEngine {
                         if let Some(address) = &item.entry {
                             storage_bucket_internals::insert_timestamped_secondary_view(
                                 &self.block_store,
+                                None,
                                 shard.features_mut(),
                                 item.object_key.to_string(),
                                 address.clone(),
