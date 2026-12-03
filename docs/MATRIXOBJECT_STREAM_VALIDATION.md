@@ -293,3 +293,17 @@ The WAL issued approximately one backend append per write at both loads.
 The index log coalesced its writes. This counter window includes any
 background work during the round and counts successful requests rather
 than measuring RPC latency.
+
+
+### Whole-node recovery after moving checkpoint and resource files
+
+TemporalStore 6a7784d09 included shared base checkpoints, routing stamps,
+bucket dump manifests, engine resources, and memory-only record caches.
+MatrixObject was 3e727d36. The writer and replacement both requested a
+16 MiB engine SSD cache, a 16 MiB engine PMEM cache, and an enabled block
+cache with a 16 MiB SSD tier. Served-root mode kept record caches in memory.
+The test walked all files in both node directories and found none beyond
+the process log. It passed exact list, feature, sequence, queued-write
+and dumped-state replay, attachment replacement, replay, deletion and
+inventory, and an exact range read of a published engine resource after
+restart. This verifies the exercised workload on fresh node directories.
