@@ -76,7 +76,8 @@ pub(crate) fn parse_proto(text: &str) -> Parsed {
             match stack.last() {
                 Some(Open::Message(name)) => {
                     if let Some(n) = body.strip_prefix("reserved ") {
-                        parsed.messages.get_mut(name).unwrap().reserved.insert(n.trim().parse().unwrap());
+                        let reserved = &mut parsed.messages.get_mut(name).unwrap().reserved;
+                        reserved.extend(n.split(',').map(|field| field.trim().parse::<u32>().unwrap()));
                         continue;
                     }
                     let (repeated, body) = match body.strip_prefix("repeated ") {
