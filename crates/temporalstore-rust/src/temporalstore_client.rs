@@ -746,7 +746,7 @@ pub struct GrpcPrimaryRoute {
 struct CachedGrpcPrimaryRoute {
     route: GrpcPrimaryRoute,
     channel: std::sync::OnceLock<tonic::transport::Channel>,
-    read_stream: tokio::sync::Mutex<Option<protobuf_transport::PointReadStream>>,
+    read_streams: [tokio::sync::Mutex<Option<protobuf_transport::PointReadStream>>; 4],
     read_stream_unsupported: std::sync::atomic::AtomicBool,
 }
 
@@ -755,7 +755,7 @@ impl CachedGrpcPrimaryRoute {
         Self {
             route,
             channel: std::sync::OnceLock::new(),
-            read_stream: Default::default(),
+            read_streams: Default::default(),
             read_stream_unsupported: Default::default(),
         }
     }
@@ -764,11 +764,21 @@ impl CachedGrpcPrimaryRoute {
 #[derive(Debug)]
 struct CachedGrpcTableRoutes {
     first_shard_id: ShardId,
+    encoded_group_base: Option<ShardId>,
     shard_count: u64,
     topology_version: u64,
     refreshed_at: Option<Instant>,
     shards: HashMap<ShardId, Arc<CachedGrpcPrimaryRoute>>,
     raft_shards: std::collections::HashSet<ShardId>,
+}
+
+impl CachedGrpcTableRoutes {
+    fn shard_for_key(&self, key: &str, fallback: ShardId) -> ShardId {
+        if let Some(base) = self.encoded_group_base {
+            return base + ((bucket_id_for_key(key) % self.shard_count) << 24);
+        }
+        shard_id_for_key(key, self.first_shard_id, self.shard_count, fallback)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1225,6 +1235,12 @@ impl TemporalStoreTable {
 
     pub fn shard_id_for_key(&self, key: &str) -> ShardId {
         let options = self.table_options();
+        if options.first_shard_id >= (1 << 40) {
+            let routes = self.client.inner.grpc_routes.read().expect("gRPC route cache lock poisoned");
+            if let Some(table) = routes.get(&self.combined_name).filter(|table| table.encoded_group_base.is_some()) {
+                return table.shard_for_key(key, self.shard_id);
+            }
+        }
         shard_id_for_key(
             key,
             options.first_shard_id,
@@ -1261,7 +1277,7 @@ impl TemporalStoreTable {
             .read()
             .expect("gRPC route cache lock poisoned");
         let table = tables.get(&self.combined_name)?;
-        let shard_id = shard_id_for_key(key, table.first_shard_id, table.shard_count, self.shard_id);
+        let shard_id = table.shard_for_key(key, self.shard_id);
         let route = table.shards.get(&shard_id);
         let route_ttl = self.client.inner.options.route_cache_ttl_ms;
         let ttl = Duration::from_millis(if route.is_some() {
@@ -1280,7 +1296,7 @@ impl TemporalStoreTable {
     fn uses_raft_grpc_route(&self, key: &str) -> bool {
         let tables = self.client.inner.grpc_routes.read().expect("gRPC route cache lock poisoned");
         tables.get(&self.combined_name).is_some_and(|table| {
-            let shard_id = shard_id_for_key(key, table.first_shard_id, table.shard_count, self.shard_id);
+            let shard_id = table.shard_for_key(key, self.shard_id);
             table.raft_shards.contains(&shard_id)
         })
     }

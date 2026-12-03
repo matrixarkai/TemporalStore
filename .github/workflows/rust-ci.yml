@@ -1451,6 +1451,15 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/direct-sdk-default.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' /tmp/direct-sdk-default.log
 
+      - name: Rust SDK routes to advertised placement groups
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p temporalstore-rust --lib \
+            client::tests::part2::grpc_primary_uses_the_advertised_encoded_group_across_refresh \
+            -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/placement-sdk-routing.log
+          grep -q '^test client::tests::part2::grpc_primary_uses_the_advertised_encoded_group_across_refresh \.\.\. ok$' /tmp/placement-sdk-routing.log
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' /tmp/placement-sdk-routing.log
+
       - name: Direct and gateway recovery assertions
         run: |
           set -euo pipefail

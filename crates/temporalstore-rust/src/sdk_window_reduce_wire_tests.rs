@@ -146,8 +146,9 @@ fn assert_historical_schema_with_exact_typed_extension(proto: &Parsed, text: &st
             // The historical table stays immutable; only this separately tested extension is new.
             assert!(historical_fields.remove(&(88, 2, false)), "the typed command must be single message field 88");
             assert_eq!(text.matches("message Command {").count(), 1);
-            let body = text.split_once("message Command {").unwrap().1.split_once("\n}\n").unwrap().0;
+            let body = text.split_once("message Command {").unwrap().1;
             let declarations: Vec<_> = body.lines()
+                .take_while(|line| *line != "}")
                 .map(|line| line.split("//").next().unwrap().trim())
                 .filter(|line| line.split_once('=').is_some_and(|(_, tag)| tag.trim() == "88;"))
                 .collect();

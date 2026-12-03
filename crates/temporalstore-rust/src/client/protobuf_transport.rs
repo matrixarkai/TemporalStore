@@ -402,7 +402,9 @@ impl TemporalStoreTable {
         if route.read_stream_unsupported.load(Ordering::Relaxed) {
             return None;
         }
-        let mut cached = route.read_stream.try_lock().ok()?;
+        // A reply belongs to the caller holding that stream's slot. If every
+        // stream is busy, the caller can still use the unary path.
+        let mut cached = route.read_streams.iter().find_map(|slot| slot.try_lock().ok())?;
         // Keep the stream out of the cache until its reply is consumed. If
         // this future is cancelled, the next read must open a fresh stream.
         let previous = cached.take();
@@ -670,8 +672,7 @@ impl TemporalStoreTable {
         }
         let mut groups = std::collections::BTreeMap::new();
         for (position, (key, read)) in keys.iter().enumerate() {
-            let shard_id =
-                shard_id_for_key(key, table.first_shard_id, table.shard_count, self.shard_id);
+            let shard_id = table.shard_for_key(key, self.shard_id);
             let route = table.shards.get(&shard_id);
             if route.is_none() {
                 if require_fresh
