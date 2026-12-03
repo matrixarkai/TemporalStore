@@ -2771,7 +2771,15 @@ impl LocalWriteAheadLogStore {
                 }
                 st.inflight = true;
             }
-            let window = group_commit_delay();
+            let window = configured_group_commit_delay().unwrap_or_else(|| {
+                if crate::served_storage::is_served(&self.inner.root) {
+                    // Give concurrent writers a short chance to join before the
+                    // blocking remote append takes the shard writer lock.
+                    std::time::Duration::from_millis(1)
+                } else {
+                    std::time::Duration::ZERO
+                }
+            });
             if !window.is_zero() {
                 std::thread::sleep(window);
             } else if self.stream_writers_are_concurrent(writer, shard_id, &coordinator) {
@@ -5695,7 +5703,7 @@ fn read_at(path: &Path, physical: u64, size: u64) -> Result<Vec<u8>, WriteAheadL
 /// Zero never rolls, which is one file. Rolling lets reclaim unlink a whole earlier piece instead
 /// of rewriting the file to keep the survivors.
 ///
-/// **Default 256 KiB**, chosen by measurement rather than by feel:
+/// Shared roots default to 128 KiB to reduce MatrixObject metadata write amplification. The local default is 256 KiB:
 ///
 /// * It matches `wal_preallocate_chunk`, so a piece is a whole number of the units the file is
 ///   already grown in and rolling costs no extra preallocation. Measured on-disk overhead against
@@ -5718,16 +5726,22 @@ fn read_at(path: &Path, physical: u64, size: u64) -> Result<Vec<u8>, WriteAheadL
 ///
 /// The exposure to weigh against that is file count: pieces accumulate while reclaim is blocked,
 /// and a log that reached a gigabyte would hold four thousand of them.
-fn wal_segment_bytes() -> u64 {
+fn wal_segment_bytes(root: &Path) -> u64 {
     if let Some(threshold) = SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
     }
-    static SEGMENT_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SEGMENT_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     crate::env_flag::startup_value(&SEGMENT_BYTES, || {
         std::env::var("TS_WAL_SEGMENT_BYTES")
             .ok()
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(DEFAULT_WAL_SEGMENT_BYTES)
+    })
+    .unwrap_or_else(|| {
+        if crate::served_storage::is_served(root) {
+            128 * 1024
+        } else {
+            DEFAULT_WAL_SEGMENT_BYTES
+        }
     })
 }
 
@@ -5970,7 +5984,7 @@ fn roll_before_append(
     inner: &mut WriteAheadLogInner,
     shard_id: ShardId,
 ) -> Result<bool, WriteAheadLogError> {
-    let threshold = wal_segment_bytes();
+    let threshold = wal_segment_bytes(&inner.root);
     if threshold == 0 || !inner.append_lock_by_shard.contains_key(&shard_id) {
         return Ok(false);
     }
@@ -6021,7 +6035,7 @@ fn roll_is_past_cap(
     if std::env::var_os("TS_PLANT_NO_ROLL_CAP").is_some() {
         return Ok(false);
     }
-    let threshold = wal_segment_bytes();
+    let threshold = wal_segment_bytes(&inner.root);
     let Some(end) = record_end.or_else(|| inner.verified_len_by_shard.get(&shard_id).copied()) else {
         return Ok(false);
     };
@@ -6037,7 +6051,7 @@ fn roll_wal_segment_if_due(
     shard_id: ShardId,
     record_end: Option<u64>,
 ) -> Result<bool, WriteAheadLogError> {
-    let threshold = wal_segment_bytes();
+    let threshold = wal_segment_bytes(&inner.root);
     if threshold == 0 {
         return Ok(false);
     }
@@ -6094,16 +6108,19 @@ fn roll_wal_segment_if_due(
     }
     let sealed = sealed_wal_path(&inner.root, shard_id, base);
     let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
-    crate::served_storage::rename(path.as_path(), &sealed)?;
-    invalidate_active_wal_piece(inner, shard_id);
-    sync_parent_dir(&sealed)?;
-    crate::fault::point("wal/roll/after_rename");
-
-    // The next piece starts where the sealed one ended. Its directory entry is
-    // covered by the next durable append or explicit flush.
     let next_base = base.saturating_add(holds);
     let header = crate::log_framing::encode_base_header(next_base);
-    publish_active_wal_header(path.as_path(), &header, false, true)?;
+    if crate::served_storage::roll_wal_with_header(path.as_path(), &sealed, &header)? {
+        invalidate_active_wal_piece(inner, shard_id);
+        crate::fault::point("wal/roll/after_rename");
+    } else {
+        crate::served_storage::rename(path.as_path(), &sealed)?;
+        invalidate_active_wal_piece(inner, shard_id);
+        sync_parent_dir(&sealed)?;
+        crate::fault::point("wal/roll/after_rename");
+        // The next piece's directory entry is covered by the next durable append or flush.
+        publish_active_wal_header(path.as_path(), &header, false, true)?;
+    }
     inner.base_by_shard.insert(shard_id, (next_base, header.len() as u64));
     inner.verified_len_by_shard.insert(shard_id, header.len() as u64);
     if let Some(sequence) = last_sequence {
@@ -6798,14 +6815,20 @@ pub fn group_commit_configured() -> bool {
 }
 
 /// `TS_WAL_COMMIT_DELAY_US` (config `[wal] commit_delay_us`): optional deliberate widening of the
-/// group-commit batch window under extreme load. Default 0 leaves timing to the adaptive policy,
+/// group-commit batch window. The local default of 0 leaves timing to the adaptive policy,
 /// which opens a window only after same-shard concurrency is observed.
 pub fn group_commit_delay() -> std::time::Duration {
-    let micros = std::env::var("TS_WAL_COMMIT_DELAY_US")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    std::time::Duration::from_micros(micros)
+    configured_group_commit_delay().unwrap_or_default()
+}
+
+fn configured_group_commit_delay() -> Option<std::time::Duration> {
+    static DELAY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&DELAY, || {
+        std::env::var("TS_WAL_COMMIT_DELAY_US")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(std::time::Duration::from_micros)
+    })
 }
 
 /// The window the group-write barrier holds a write for when other writers are in sight
