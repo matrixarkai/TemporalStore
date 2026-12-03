@@ -277,3 +277,19 @@ was 2,606 bytes on the original writer and 24,831 bytes on the replacement.
 The replacement recovered with a fresh directory, but the test does not
 establish that a running node writes only to shared storage. Base index
 publication and routing metadata still have direct filesystem paths.
+
+
+### Shared-store request counts by root
+
+A separate run with the per-root counters from #3990 recorded these
+completed append requests around 400 successful writes per client count.
+
+| Clients | WAL appends | Index-log appends | Slab appends | WAL directory swaps | WAL object creates |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 403 | 5 | 0 | 18 | 4 |
+| 8 | 403 | 4 | 0 | 15 | 3 |
+
+The WAL issued approximately one backend append per write at both loads.
+The index log coalesced its writes. This counter window includes any
+background work during the round and counts successful requests rather
+than measuring RPC latency.
