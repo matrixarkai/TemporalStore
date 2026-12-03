@@ -227,10 +227,9 @@ fn main() {
     // ONE BLOCK CACHE FOR THE PROCESS, OFF UNLESS `TS_BLOCK_CACHE_ENABLED` TURNS IT ON. It caches
     // the blocks client reads fetch from slabs and nothing else; the raft replica's store is
     // handed the same cache below.
-    let block_cache = match temporalstore_rust::block_store::block_cache::BlockCacheConfig::from_env(
+    let block_cache = match temporalstore_rust::block_store::block_cache::BlockCache::open_from_env(
         std::path::Path::new(&cache_dir).join("block-cache"),
     )
-    .and_then(|config| temporalstore_rust::block_store::block_cache::BlockCache::open(&config))
     {
         Ok(block_cache) => block_cache,
         Err(message) => {
