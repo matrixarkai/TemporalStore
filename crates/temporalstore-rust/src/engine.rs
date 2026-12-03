@@ -89,7 +89,7 @@ mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
-mod shard_table;
+pub(crate) mod shard_table;
 mod engine_cache;
 pub use engine_cache::{CacheFactory, EngineCache};
 mod relocation_dump_selection;
@@ -118,6 +118,8 @@ pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLA
 pub(crate) use storage_manager_cycle::CYCLE_MOVES_STRINGS_FOR_PLANT;
 #[cfg(test)]
 pub(crate) use persistence::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT;
+#[cfg(test)]
+pub(crate) use maintenance_log::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
@@ -411,8 +413,9 @@ pub struct TemporalEngine {
     /// round then rolls, which is correct if wasteful once.
     compaction_rounds: Arc<RwLock<HashMap<ShardId, (u64, u64)>>>,
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
-    /// holds only its own shard's lock; see `compaction_slices.rs`.
-    compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// holds only its own shard's lock. Published lookups need no directory lock; slot creation
+    /// uses the table's writer. Slots remain stable across same-ID owner replacement.
+    compaction_passes: Arc<shard_table::ShardTable<recovery_sweep_compact::PassSlot>>,
     /// The resumable dead-slab confirmation pass each purpose has in flight, if any.
     slab_confirm_passes: Arc<
         std::sync::Mutex<HashMap<recovery_sweep_compact::ConfirmPurpose, recovery_sweep_compact::SlabConfirmPass>>,
@@ -3897,15 +3900,14 @@ impl TemporalEngine {
     /// frees, so this is the number to gate on and to assert against.
     /// Dirty bucket nodes in the shard, as last published by a write. No guard, no walk.
     pub fn dirty_bucket_count(&self, shard_id: ShardId) -> u64 {
-        self.shards.gauges(shard_id).dirty_buckets.load(std::sync::atomic::Ordering::Relaxed)
+        self.shards.published_gauges(shard_id)
+            .map_or(0, |gauges| gauges.dirty_buckets.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The bucket index's resident bytes, as last published by a write. No guard, no walk.
     pub fn bucket_index_resident_bytes_gauge(&self, shard_id: ShardId) -> u64 {
-        self.shards
-            .gauges(shard_id)
-            .bucket_index_resident_bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.shards.published_gauges(shard_id)
+            .map_or(0, |gauges| gauges.bucket_index_resident_bytes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The oldest first-dirty WAL sequence any dirty bucket holds, as last published by a write;
@@ -3931,7 +3933,8 @@ impl TemporalEngine {
     }
 
     pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
-        match self.shards.gauges(shard_id).oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.shards.published_gauges(shard_id)?
+            .oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
             claim => Some(claim),
         }
@@ -8295,6 +8298,8 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(clock) = crate::test_clock::now_ms() { return clock; }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)

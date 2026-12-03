@@ -61,8 +61,8 @@ impl BackgroundFlush {
 impl Drop for BackgroundFlush {
     fn drop(&mut self) {
         let workers: Vec<_> = {
-            let streams = self.streams.handles.read().expect("index stream registry poisoned");
-            streams.values().filter_map(|handle| handle.flush.get()?.close()).collect()
+            let snapshot = self.streams.handles.read().expect("published Index stream table");
+            snapshot.values().filter_map(|handle| handle.flush.get()?.close()).collect()
         };
         if workers.iter().any(|worker| worker.thread().id() == thread::current().id()) {
             // A tracing subscriber can release the last store on a worker.

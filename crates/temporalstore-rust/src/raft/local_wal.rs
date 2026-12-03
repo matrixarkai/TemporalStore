@@ -820,6 +820,8 @@ impl LocalRaftWal {
         };
         // Keep the same node owner across recovery so old waiters cannot append through a
         // detached mutex. A staged completion from the old incarnation may report, not prune.
+        #[cfg(test)]
+        node_cursor_tests::before_recovery_owner_lock();
         let mut state = owner.lock().expect("raft wal node cursor poisoned");
         let retired = state.cursor.take();
         state.incarnation = Arc::new(());
@@ -1432,6 +1434,12 @@ mod node_cursor_tests {
     thread_local! {
         static AFTER_OWNER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         static BEFORE_BARRIER: RefCell<Option<Box<dyn FnOnce() -> io::Result<()>>>> = RefCell::new(None);
+        static BEFORE_RECOVERY_OWNER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn before_recovery_owner_lock() {
+        let hook = BEFORE_RECOVERY_OWNER_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook { hook(); }
     }
 
     pub(super) fn after_owner_lock() {
@@ -1757,7 +1765,9 @@ mod node_cursor_tests {
             let state = owner.lock().unwrap();
             let wal_ref = &wal;
             let worker = scope.spawn(move || {
-                entered_tx.send(()).unwrap();
+                BEFORE_RECOVERY_OWNER_LOCK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || entered_tx.send(()).unwrap()));
+                });
                 done_tx.send(wal_ref.recover_node_segmented(406, 1)).unwrap();
             });
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();

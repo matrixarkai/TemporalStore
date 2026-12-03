@@ -3,6 +3,167 @@
 
 use super::*;
 
+fn claim_load_request() -> LoadShardRequest {
+    LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 7,
+        readonly: false,
+        table_name: String::new(),
+    }
+}
+
+const CLAIM_VICTIM: &str = "maintenance-claim-victim";
+
+fn clean_expiry_claim_owner(engine: &TemporalEngine) -> (u32, String) {
+    assert!(engine.load_shard_with(claim_load_request()).status.ok);
+    assert!(engine.execute_durable(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSetEx {
+            key: CLAIM_VICTIM.into(), value: b"remove".to_vec(), ttl_ms: 60_000,
+        },
+    }).status.ok);
+    let bucket = engine.routing_bucket_for_key(1, CLAIM_VICTIM);
+    let live = (0..1024).map(|n| format!("claim-live-{n}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) == bucket).unwrap();
+    write(engine, &live, b"keep");
+    engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        // Existing deadline control: make the real TTL record due without sleeping or reading it.
+        set_expiry(shard, CLAIM_VICTIM.into(), now_ms().saturating_sub(1).max(1));
+        let owner = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(!owner.dirty());
+        assert_eq!(owner.first_dirty_wal_sequence, 0);
+        assert!(!shard.dirty_objects.has_bucket(bucket));
+        assert!(shard.strings().contains_key(CLAIM_VICTIM));
+    });
+    (bucket, live)
+}
+
+fn sweep_claim_victim(engine: &TemporalEngine) -> Result<ShardExpirySweepReport, Status> {
+    engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1,
+        max_hot_buckets_per_round: 8,
+        max_cold_buckets_per_round: 8,
+        load_cold_buckets: true,
+        ..Default::default()
+    })
+}
+
+fn assert_deletion_claim(engine: &TemporalEngine, bucket: u32, sequence: u64) {
+    engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        let owner = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(owner.dirty());
+        assert_eq!(owner.first_dirty_wal_sequence, sequence);
+        assert!(shard.dirty_objects.has_bucket(bucket));
+        assert!(!shard.strings().contains_key(CLAIM_VICTIM));
+        assert!(!shard.expires_at_ms().contains_key(CLAIM_VICTIM));
+    });
+}
+
+#[test]
+fn a_clean_expiry_owner_claims_its_accepted_deletion_record_and_replays_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "indexes");
+    let (bucket, live) = clean_expiry_claim_owner(&engine);
+    let before = engine.wal_store.cached_last_sequence(1);
+    let before_index_claim = engine.shards.with_state(1, |state| {
+        state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap().first_dirty_index_log_sequence
+    });
+    assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+    let (records, truncated) = engine.wal_store.scan_decoded(1, before, u64::MAX, u64::MAX).unwrap();
+    assert!(!truncated);
+    let accepted: Vec<_> = records.iter().filter(|(_, record)| record.sequence > before).collect();
+    assert_eq!(accepted.len(), 1);
+    let record = &accepted[0].1;
+    assert_eq!(record.sequence, before + 1);
+    assert!(record.command.is_none());
+    assert_eq!(record.outcomes.len(), 1);
+    let item = &record.outcomes[0];
+    assert_eq!(item.object_key, CLAIM_VICTIM);
+    assert_eq!(item.routing_bucket, bucket);
+    assert!(item.deleted && item.meta && item.address.is_none());
+    assert_deletion_claim(&engine, bucket, record.sequence);
+    engine.shards.with_state(1, |state| {
+        assert_eq!(state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap()
+            .first_dirty_index_log_sequence, before_index_claim);
+    });
+    assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+    engine.wal_store.flush(1).unwrap();
+    drop(engine);
+
+    let restored = engine_at(dir.path(), "indexes");
+    assert!(restored.load_shard_with(claim_load_request()).status.ok);
+    assert_eq!(value(&restored, CLAIM_VICTIM), None);
+    assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+    drop(restored);
+
+    // A distinct Index directory forces recovery from the actual local WAL, not the dump image.
+    let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
+    wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
+    assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+    assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
+    assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
+}
+
+#[test]
+fn maintenance_deletion_preserves_unknown_and_lower_prior_claims() {
+    for unknown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path(), "indexes");
+        let (bucket, live) = clean_expiry_claim_owner(&engine);
+        write(&engine, &live, b"newer");
+        let prior = engine.wal_store.cached_last_sequence(1);
+        assert!(prior > 0);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let mut owner = shard.bucket_index.bucket_map.get_mut(&bucket).unwrap();
+            assert!(owner.dirty());
+            assert_eq!(owner.first_dirty_wal_sequence, prior);
+            // Deliberately model legacy unknown debt; the lower positive case is an actual write.
+            if unknown { owner.first_dirty_wal_sequence = 0; }
+        });
+        assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+        assert_eq!(engine.wal_store.cached_last_sequence(1), prior + 1);
+        assert_deletion_claim(&engine, bucket, if unknown { 0 } else { prior });
+        assert_eq!(value(&engine, &live), Some(b"newer".to_vec()));
+    }
+}
+
+#[test]
+fn a_failed_maintenance_append_mints_no_claim_and_retry_uses_the_accepted_record() {
+    struct ResetAppendFailure;
+    impl Drop for ResetAppendFailure {
+        fn drop(&mut self) { FAIL_APPEND_AFTER.with(|slot| slot.set(None)); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "indexes");
+    let (bucket, live) = clean_expiry_claim_owner(&engine);
+    let before = engine.wal_store.cached_last_sequence(1);
+    let _reset = ResetAppendFailure;
+    FAIL_APPEND_AFTER.with(|slot| slot.set(Some(0)));
+    assert_eq!(sweep_claim_victim(&engine).unwrap_err().code, "maintenance_log_append_failed");
+    assert_eq!(engine.wal_store.cached_last_sequence(1), before);
+    engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        let owner = shard.bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(!owner.dirty());
+        assert_eq!(owner.first_dirty_wal_sequence, 0);
+        assert!(!shard.dirty_objects.has_bucket(bucket));
+        assert!(shard.strings().contains_key(CLAIM_VICTIM));
+        assert!(shard.expires_at_ms().contains_key(CLAIM_VICTIM));
+    });
+    assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+    assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+    assert_eq!(engine.wal_store.cached_last_sequence(1), before + 1);
+    assert_deletion_claim(&engine, bucket, before + 1);
+}
+
 fn engine_at(root: &std::path::Path, indexes: &str) -> TemporalEngine {
     TemporalEngine::with_local_dirs(
         16 << 20,
@@ -767,4 +928,321 @@ fn maintenance_log_replay_counts_overlapping_families_once() {
             assert!(!shard_state.unwrap().strings().contains_key(family.as_str()));
         });
     }
+}
+
+#[test]
+fn the_default_expiry_round_retains_its_deletion_without_an_immediate_payload_write() {
+    crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
+        assert!(wal_single_barrier(), "this control requires default recovery, not legacy delta folding");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path(), "indexes");
+        engine.wal_store.disable_background_flush_for_test();
+        let (bucket, live) = clean_expiry_claim_owner(&engine);
+        let before = engine.wal_store.raw_stats(1);
+        assert!(before.writes > 0 && before.last_sequence > 0);
+        let index_claim = engine.shards.with_state(1, |state| {
+            state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap().first_dirty_index_log_sequence
+        });
+        let groups = engine.wal_store.group_write_counts().1;
+        let report = sweep_claim_victim(&engine).unwrap();
+        assert_eq!(report.expired_records_removed, 1);
+        let admitted = engine.wal_store.raw_stats(1);
+        assert_eq!(admitted.last_sequence, before.last_sequence + 1);
+        assert_eq!(admitted.writes, before.writes, "the small warm expiry batch wrote its payload inline");
+        assert!(admitted.last_flushed_sequence < admitted.last_sequence);
+        assert_eq!(engine.wal_store.group_write_counts().1, groups + 1);
+        assert_deletion_claim(&engine, bucket, admitted.last_sequence);
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            assert_eq!(state.applied_wal_sequence, Some(admitted.last_sequence));
+            assert_eq!(state.bucket_index.bucket_map.get(&bucket).unwrap().first_dirty_index_log_sequence, index_claim);
+        });
+        engine.wal_store.commit_barrier(1, admitted.last_sequence).unwrap();
+        assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+        drop(engine);
+        let restored = engine_at(dir.path(), "indexes");
+        assert!(restored.load_shard_with(claim_load_request()).status.ok);
+        assert_eq!(value(&restored, CLAIM_VICTIM), None);
+        assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+    });
+}
+
+#[test]
+fn a_real_expiry_round_keeps_its_accepted_deletion_when_threshold_and_barrier_writes_fail() {
+    struct ResetTorn;
+    impl Drop for ResetTorn {
+        fn drop(&mut self) { crate::wal::set_torn_batch_write(-1); }
+    }
+    crate::wal::with_group_write_config_for_test(true, 1, || {
+        let _reset = ResetTorn;
+        assert!(wal_single_barrier(), "this control requires default recovery, not legacy delta folding");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path(), "indexes");
+        engine.wal_store.disable_background_flush_for_test();
+        let (bucket, live) = clean_expiry_claim_owner(&engine);
+        let before = engine.wal_store.raw_stats(1);
+        assert!(before.last_sequence > 0 && before.writes > 0);
+        let index_claim = engine.shards.with_state(1, |state| {
+            state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap().first_dirty_index_log_sequence
+        });
+        crate::wal::set_torn_batch_write(2);
+        assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+        let accepted = engine.wal_store.raw_stats(1);
+        assert_eq!(accepted.last_sequence, before.last_sequence + 1);
+        assert_eq!(accepted.writes, before.writes);
+        assert!(accepted.last_flushed_sequence < accepted.last_sequence);
+        assert_deletion_claim(&engine, bucket, accepted.last_sequence);
+        crate::wal::set_torn_batch_write(2);
+        assert!(engine.wal_store.commit_barrier(1, accepted.last_sequence).is_err());
+        assert_deletion_claim(&engine, bucket, accepted.last_sequence);
+        engine.shards.with_state(1, |state| {
+            assert_eq!(state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap().first_dirty_index_log_sequence, index_claim);
+        });
+        assert!(engine.wal_store.raw_stats(1).last_flushed_sequence < accepted.last_sequence);
+        crate::wal::set_torn_batch_write(-1);
+        engine.wal_store.commit_barrier(1, accepted.last_sequence).unwrap();
+        assert!(engine.wal_store.durable_sequence_for_test(1) >= accepted.last_sequence);
+        let (records, truncated) = engine.wal_store.scan_decoded(1, before.last_sequence, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        let deletion: Vec<_> = records.iter().filter(|(_, record)| record.sequence > before.last_sequence).collect();
+        assert_eq!(deletion.len(), 1);
+        assert_eq!(deletion[0].1.sequence, accepted.last_sequence);
+        assert!(deletion[0].1.command.is_none());
+        assert_eq!(deletion[0].1.outcomes.len(), 1);
+        assert_eq!(deletion[0].1.outcomes[0].object_key, CLAIM_VICTIM);
+        assert!(deletion[0].1.outcomes[0].deleted && deletion[0].1.outcomes[0].meta);
+        assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+        drop(engine);
+        let restored = engine_at(dir.path(), "indexes");
+        assert!(restored.load_shard_with(claim_load_request()).status.ok);
+        assert_eq!(value(&restored, CLAIM_VICTIM), None);
+        assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+        drop(restored);
+        let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
+        wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
+        assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+        assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
+        assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
+    });
+}
+
+#[test]
+fn a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barrier() {
+    struct ResetTorn;
+    impl Drop for ResetTorn {
+        fn drop(&mut self) { crate::wal::set_torn_batch_write(-1); }
+    }
+    crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
+        let _reset = ResetTorn;
+        let _placement = crate::engine::value_once_in_test(false);
+        assert!(wal_single_barrier(), "this control requires default recovery");
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path(), "indexes");
+        engine.wal_store.disable_background_flush_for_test();
+        let (bucket, live) = clean_expiry_claim_owner(&engine);
+        let base_frontier = engine.index_log_store.dumped_wal_sequence(1).unwrap()
+            .expect("the seed must have a durable Index frontier");
+        let base_index = engine.index_log_store.read_range(1, 0, u64::MAX).unwrap();
+        assert!(!base_index.is_empty());
+        assert!(crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
+            &engine.index_dir, 1,
+        ).is_none(), "a completing dump writes bucket records, not a manifest file");
+        let before = engine.wal_store.raw_stats(1);
+        assert!(before.writes > 0 && before.last_sequence > 0);
+        assert_eq!(base_frontier.0, before.last_sequence,
+            "the physical seed must be covered before the retained deletion");
+        assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
+        let admitted = engine.wal_store.raw_stats(1);
+        assert_eq!(admitted.last_sequence, before.last_sequence + 1);
+        assert_eq!(admitted.writes, before.writes);
+        assert!(admitted.last_flushed_sequence < admitted.last_sequence);
+        assert_deletion_claim(&engine, bucket, admitted.last_sequence);
+
+        crate::wal::set_torn_batch_write(2);
+        let error = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap_err();
+        assert_eq!(error.code, "slot_dump_failed");
+        assert!(error.message.contains("wal barrier failed before dump publication"), "{error:?}");
+        assert_eq!(engine.index_log_store.dumped_wal_sequence(1).unwrap(), Some(base_frontier));
+        assert_eq!(engine.index_log_store.read_range(1, 0, u64::MAX).unwrap(), base_index,
+            "a failed WAL barrier cannot append bucket records or a new frontier");
+        assert_deletion_claim(&engine, bucket, admitted.last_sequence);
+        assert!(engine.wal_store.raw_stats(1).last_flushed_sequence < admitted.last_sequence);
+
+        // Planning may retry a pending write; rearm each real durability attempt.
+        crate::wal::set_torn_batch_write(2);
+        let plan = engine.storage_wal_reclaim_plan(1, [], []);
+        assert!(plan.retain_from_wal_sequence <= admitted.last_sequence);
+        assert!(plan.durable_bucket_generation_frontier_wal_sequence < admitted.last_sequence,
+            "a failed dump cannot certify the accepted deletion");
+        crate::wal::set_torn_batch_write(2);
+        let refused = engine.apply_storage_wal_reclaim(plan);
+        assert!(!refused.applied);
+        assert_eq!(refused.wal_records_removed, 0);
+        assert_eq!(refused.wal_segments_dropped, 0);
+        assert_deletion_claim(&engine, bucket, admitted.last_sequence);
+        assert_eq!(engine.wal_store.raw_stats(1).last_sequence, admitted.last_sequence);
+        assert!(engine.wal_store.raw_stats(1).last_flushed_sequence < admitted.last_sequence);
+        assert_eq!(engine.index_log_store.dumped_wal_sequence(1).unwrap(), Some(base_frontier));
+        assert_eq!(engine.index_log_store.read_range(1, 0, u64::MAX).unwrap(), base_index);
+        assert!(crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
+            &engine.index_dir, 1,
+        ).is_none());
+
+        crate::wal::set_torn_batch_write(-1);
+        engine.wal_store.commit_barrier(1, admitted.last_sequence).unwrap();
+        assert!(engine.wal_store.durable_sequence_for_test(1) >= admitted.last_sequence);
+        assert_eq!(engine.wal_store.raw_stats(1).last_sequence, admitted.last_sequence,
+            "retry must settle the original deletion, not append another one");
+        let complete = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+        assert_eq!(complete.wal_sequence, admitted.last_sequence);
+        assert!(complete.index_bytes.is_empty(), "completion carries no whole-image copy");
+        let complete_frontier = engine.index_log_store.dumped_wal_sequence(1).unwrap().unwrap();
+        assert_eq!(complete_frontier.0, admitted.last_sequence);
+        assert!(complete_frontier.0 > base_frontier.0);
+        assert_ne!(engine.index_log_store.read_range(1, 0, u64::MAX).unwrap(), base_index,
+            "successful retry must record the deletion and its frontier in the Index");
+        let retry_plan = engine.storage_wal_reclaim_plan(1, [], []);
+        assert!(retry_plan.safe_to_reclaim, "{retry_plan:?}");
+        let retry = engine.apply_storage_wal_reclaim(retry_plan);
+        assert!(retry.applied, "{retry:?}");
+        assert_eq!(value(&engine, CLAIM_VICTIM), None);
+        assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
+        drop(complete); drop(engine);
+        let restored = engine_at(dir.path(), "indexes");
+        assert!(restored.load_shard_with(claim_load_request()).status.ok);
+        assert_eq!(value(&restored, CLAIM_VICTIM), None);
+        assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+    });
+}
+
+fn wait_for_background_deletion(predicate: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !predicate() {
+        assert!(std::time::Instant::now() < deadline, "background deletion did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn reopen_after_background_deletion(root: &std::path::Path) -> TemporalEngine {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let restored = engine_at(root, "indexes");
+        let status = restored.load_shard_with(claim_load_request()).status;
+        if status.ok { return restored; }
+        // The previous flusher may be finishing its last weak-handle visit.
+        // Only actual WAL ownership contention can be retried here.
+        assert!(status.message.contains(crate::wal::WAL_DIRECTORY_OWNED_BY_ANOTHER_PROCESS),
+            "unexpected recovery refusal: {status:?}");
+        assert!(std::time::Instant::now() < deadline, "old WAL ownership did not release: {status:?}");
+        drop(restored);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn cold_background_claim_owner(root: &std::path::Path) -> (TemporalEngine, u32, String, u64) {
+    let seed = engine_at(root, "indexes");
+    seed.wal_store.disable_background_flush_for_test();
+    let (bucket, live) = clean_expiry_claim_owner(&seed);
+    let seed_tail = seed.wal_store.stats(1).last_sequence;
+    assert!(seed_tail > 0);
+    assert_eq!(seed_tail, seed.wal_store.raw_stats(1).last_sequence);
+    assert!(!seed.wal_store.background_flush_started_for_test());
+    drop(seed);
+    let engine = engine_at(root, "indexes");
+    assert!(engine.load_shard_with(claim_load_request()).status.ok);
+    assert!(!engine.wal_store.background_flush_started_for_test(),
+        "the control requires a genuinely cold background worker");
+    engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        assert!(shard.strings().contains_key(CLAIM_VICTIM));
+        assert!(shard.strings().contains_key(live.as_str()));
+    });
+    engine.shards.with_state_mut(1, |state| {
+        set_expiry(state.unwrap(), CLAIM_VICTIM.into(), now_ms().saturating_add(600_000));
+    });
+    // Carry the observed seed tail without populating the reopened writer's cache.
+    (engine, bucket, live, seed_tail)
+}
+
+#[test]
+fn an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_client_write() {
+    crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
+        assert!(wal_single_barrier());
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, bucket, live, before) = cold_background_claim_owner(dir.path());
+        engine.shards.with_state_mut(1, |state| {
+            set_expiry(state.unwrap(), CLAIM_VICTIM.into(), now_ms().saturating_sub(1).max(1));
+        });
+        let report = engine.sweep_expired_records_with_request(ShardExpirySweepRequest {
+            shard_id: 1, max_hot_buckets_per_round: 8, max_cold_buckets_per_round: 8,
+            load_cold_buckets: true, ..Default::default()
+        }).unwrap();
+        assert_eq!(report.expired_records_removed, 1);
+        let accepted = engine.wal_store.raw_stats(1).last_sequence;
+        assert_eq!(accepted, before + 1);
+        assert_deletion_claim(&engine, bucket, accepted);
+        assert!(engine.wal_store.background_flush_started_for_test());
+        wait_for_background_deletion(|| engine.wal_store.durable_sequence_for_test(1) >= accepted);
+        assert_eq!(engine.wal_store.raw_stats(1).last_sequence, accepted);
+        drop(engine);
+        let restored = reopen_after_background_deletion(dir.path());
+        assert_eq!(value(&restored, CLAIM_VICTIM), None);
+        assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+    });
+}
+
+#[test]
+fn a_delete_drop_round_dispatches_its_retained_deletions_without_a_later_client_write() {
+    crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
+        assert!(wal_single_barrier());
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, live, before) = cold_background_claim_owner(dir.path());
+        let report = engine.apply_storage_eviction(1, 0, 0, false, true);
+        assert_eq!(report.dropped_object_count, 2, "{report:?}");
+        assert!(report.skipped_reason.is_empty(), "{report:?}");
+        let accepted = engine.wal_store.raw_stats(1).last_sequence;
+        assert_eq!(accepted, before + 1);
+        engine.shards.with_state(1, |state| {
+            assert!(!state.unwrap().strings().contains_key(CLAIM_VICTIM));
+            assert!(!state.unwrap().strings().contains_key(live.as_str()));
+        });
+        assert!(engine.wal_store.background_flush_started_for_test());
+        wait_for_background_deletion(|| engine.wal_store.durable_sequence_for_test(1) >= accepted);
+        assert_eq!(engine.wal_store.raw_stats(1).last_sequence, accepted);
+        drop(engine);
+        let restored = reopen_after_background_deletion(dir.path());
+        assert_eq!(value(&restored, CLAIM_VICTIM), None);
+        assert_eq!(value(&restored, &live), None);
+    });
+}
+
+#[test]
+fn an_empty_explicit_expiry_round_dispatches_an_already_retained_tail() {
+    crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
+        assert!(wal_single_barrier());
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, live, seed_tail) = cold_background_claim_owner(dir.path());
+        let before = engine.wal_store.raw_stats(1);
+        let record = engine.wal_store.append_batch_for_group_commit(1, vec![crate::wal::WalOutcomeItem {
+            object_id: stable_block_object_id(1, "record", "absent-background-control"),
+            routing_bucket: engine.routing_bucket_for_key(1, "absent-background-control"),
+            kind: "record".into(), object_key: "absent-background-control".into(),
+            element_name: None, address: None, value: None, ttl: None, deleted: true, meta: true,
+        }]).unwrap();
+        assert_eq!(record.sequence, seed_tail + 1);
+        assert_eq!(engine.wal_store.raw_stats(1).writes, before.writes);
+        assert!(!engine.wal_store.background_flush_started_for_test());
+        let report = engine.sweep_expired_records_with_request(ShardExpirySweepRequest {
+            shard_id: 1, max_hot_buckets_per_round: 8, max_cold_buckets_per_round: 8,
+            load_cold_buckets: true, ..Default::default()
+        }).unwrap();
+        assert_eq!(report.expired_records_removed, 0);
+        assert!(engine.wal_store.background_flush_started_for_test());
+        wait_for_background_deletion(|| engine.wal_store.durable_sequence_for_test(1) >= record.sequence);
+        assert_eq!(engine.wal_store.raw_stats(1).last_sequence, record.sequence);
+        drop(record); drop(engine);
+        let restored = reopen_after_background_deletion(dir.path());
+        assert_eq!(value(&restored, CLAIM_VICTIM), Some(b"remove".to_vec()));
+        assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
+    });
 }

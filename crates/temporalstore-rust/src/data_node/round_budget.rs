@@ -148,6 +148,8 @@ pub(crate) struct WalDumpCursor {}
 /// What the index-log collection stage keeps between ticks.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndexGcCursor {
+    /// A real base publication can change while the recorded WAL frontier stands.
+    pub(crate) publication_seen: Option<Option<(u64, u64)>>,
     /// The recorded dump frontier (WAL, index log) at the last collection attempt that removed
     /// nothing and left nothing pending. The floor a collection truncates below moves only when a
     /// dump records a new frontier, so while this one stands an attempt would build the same floor

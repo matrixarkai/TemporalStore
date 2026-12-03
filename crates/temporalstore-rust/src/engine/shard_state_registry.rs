@@ -28,6 +28,8 @@ pub(super) struct ShardStateRegistry<T> {
 struct ShardStateOwner<T> {
     value: diagnostics::StateLock<Option<T>>,
     fast_read_recency: Mutex<BTreeMap<u32, u64>>,
+    /// This owner's gauge iterator. Take before the state read; it guards only metrics scans.
+    metrics_reap_after: Mutex<Option<u32>>,
     /// Sampled-eviction resume point and candidate pool, per incarnation like the stamps above.
     /// Kept off the state so victim selection needs only a READ guard on `value`. A load or a
     /// replacement builds a new owner, so the sampler restarts from the top exactly as it did when
@@ -48,6 +50,10 @@ impl<T> Clone for ShardStateHandle<T> {
 }
 
 impl<T> ShardStateHandle<T> {
+    pub(super) fn lock_metrics_reap_after(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+        self.state.metrics_reap_after.lock().expect("metrics cursor lock poisoned")
+    }
+
     pub(super) fn note_fast_read_recency(&self, bucket: u32, stamp: u64) {
         let mut stamps = self.state.fast_read_recency.lock().expect("fast read recency lock poisoned");
         let slot = stamps.entry(bucket).or_insert(0);
@@ -177,6 +183,7 @@ impl<T> ShardStateRegistry<T> {
         let replacement = Arc::new(ShardStateOwner {
             value: diagnostics::StateLock::new(Some(state)),
             fast_read_recency: Mutex::new(BTreeMap::new()),
+            metrics_reap_after: Mutex::new(None),
             evict_sampler: Mutex::new(Default::default()),
         });
         loop {

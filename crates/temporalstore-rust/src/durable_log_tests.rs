@@ -531,7 +531,8 @@ fn hold_appends(log: &DurableLog) -> (std::sync::mpsc::Receiver<()>, std::sync::
     let release_rx = Mutex::new(release_rx);
     let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         entered_tx.lock().unwrap().send(()).ok();
-        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10))
+            .expect("storage append was not released");
     });
     *log.inner.append_gate.lock().unwrap() = Some(gate);
     (entered_rx, release_tx)
@@ -561,6 +562,7 @@ fn a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call()
         writer.join().unwrap();
         release.send(()).unwrap();
         committer.join().unwrap().unwrap();
+        *log.inner.append_gate.lock().unwrap() = None;
         // The flush made durable exactly what it wrote: the second record is still buffered.
         let stats = log.stats();
         assert!(stats.durable_length < stats.length, "{store}: the flush drained bytes it did not write");
@@ -872,5 +874,111 @@ fn an_unwinding_close_releases_its_drain_ownership() {
         assert_eq!(log.append_parts(&[b"must refuse"]), Err(LogError::Closed));
         let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
         assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, b"known durable".to_vec())]);
+    });
+}
+
+#[test]
+fn point_reads_copy_no_pending_bytes_for_durable_records_and_bound_buffered_record_copies() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "a/", options).unwrap();
+        let durable = log.append_durable(b"durable prefix").unwrap();
+        let body = vec![0x47; 32 * 1024];
+        let mut ids = Vec::new();
+        for _ in 0..64 {
+            ids.push(log.append_parts(&[&body]).unwrap());
+        }
+        let tail_bytes = log.inner.lock().buffer.len();
+        assert!(tail_bytes >= 2 * 1024 * 1024);
+        let copied = || log.inner.tail_snapshot_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let before = copied();
+        assert_eq!(log.read_record(durable).unwrap(), b"durable prefix");
+        assert_eq!(copied(), before, "{store}: durable read copied the pending tail");
+        assert_eq!(log.read_record(ids[32]).unwrap(), body);
+        let bounded = copied() - before;
+        assert!(bounded > 0 && bounded <= body.len() + 2 * BLOCK_SIZE, "{store}: copied {bounded}");
+        assert!(bounded < tail_bytes / 4);
+        let before = copied();
+        assert!(matches!(log.read_record(log.stats().length), Err(LogError::OutOfRange { .. })));
+        assert_eq!(copied(), before, "{store}: rejected offset copied a tail");
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FULL_TAIL_SNAPSHOT_FOR_PLANT.with(|flag| flag.set(self.0));
+            }
+        }
+        let reset = Reset(FULL_TAIL_SNAPSHOT_FOR_PLANT.with(|flag| flag.replace(true)));
+        assert_eq!(log.read_record(ids[32]).unwrap(), body);
+        drop(reset);
+        assert_eq!(copied() - before, tail_bytes, "{store}: full-tail plant did not restore the allocation");
+        assert!(copied() - before > body.len() + 2 * BLOCK_SIZE);
+        log.commit().unwrap();
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        for id in ids {
+            assert_eq!(reopened.read_record(id).unwrap(), body);
+        }
+    });
+}
+
+#[test]
+fn bounded_tail_snapshots_keep_block_crossings_padding_and_checksum_refusal() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "a/", options).unwrap();
+        let mut records = Vec::new();
+        for size in [0, 1, 127, 128, BLOCK_SIZE - FOOTER_SIZE - 8,
+                     BLOCK_SIZE - FOOTER_SIZE - 3, BLOCK_SIZE, 3 * BLOCK_SIZE + 17] {
+            let bytes = (0..size).map(|i| (i as u8).wrapping_mul(31)).collect::<Vec<_>>();
+            records.push((log.append_parts(&[&bytes]).unwrap(), bytes));
+        }
+        for (id, expected) in &records {
+            assert_eq!(&log.read_record(*id).unwrap(), expected, "{store}: record {id}");
+        }
+        let (id, expected) = records.last().unwrap();
+        let payload_offset = {
+            let state = log.inner.lock();
+            let offset = (*id - state.durable.length) as usize;
+            let (_, after) = read_varint32(&state.buffer, offset).unwrap();
+            let mut body = after + 4;
+            if (state.durable.length + body as u64) % BS == BS - FS {
+                body += FOOTER_SIZE;
+            }
+            assert_eq!(state.buffer[body], expected[0]);
+            body
+        };
+        log.inner.lock().buffer[payload_offset] ^= 1;
+        assert!(matches!(log.read_record(*id), Err(LogError::Corrupt { .. })), "{store}: corrupt payload passed");
+        log.inner.lock().buffer[payload_offset] ^= 1;
+        assert_eq!(&log.read_record(*id).unwrap(), expected);
+        log.commit().unwrap();
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), records);
+    });
+}
+
+#[test]
+fn a_bounded_snapshot_reads_records_on_both_sides_of_actual_header_padding() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "a/", options).unwrap();
+        let prefix = vec![0x61; BLOCK_SIZE - FOOTER_SIZE - 10];
+        assert_eq!(record_header(prefix.len(), stream_crc(0, &prefix)).len(), 7);
+        let first = log.append_parts(&[&prefix]).unwrap();
+        let padded_from = log.stats().length;
+        assert_eq!(padded_from, BS - FS - 3, "{store}: exactly three data bytes must remain");
+        let second = log.append_parts(&[b"x"]).unwrap();
+        assert_eq!(second, BS, "{store}: the five-byte header must skip padding and the footer");
+        {
+            let state = log.inner.lock();
+            assert_eq!(&state.buffer[padded_from as usize..BLOCK_SIZE - FOOTER_SIZE], &[0, 0, 0]);
+        }
+        assert_eq!(log.read_record(first).unwrap(), prefix);
+        assert_eq!(log.read_record(second).unwrap(), b"x");
+        log.commit().unwrap();
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, prefix.clone()), (second, b"x".to_vec())]);
     });
 }
