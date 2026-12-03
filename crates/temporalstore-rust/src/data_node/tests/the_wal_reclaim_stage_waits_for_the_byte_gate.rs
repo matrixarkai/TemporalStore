@@ -306,8 +306,10 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
     };
     let mut written = 200usize;
     let mut dumps = 0usize;
-    let mut records_removed = 0usize;
+    let mut reported_records_rewritten = 0usize;
+    let mut segments_dropped = 0usize;
     let mut released_buckets = 0usize;
+    let mut last_reclaim = None;
     for round in 0..60usize {
         for index in 0..20usize {
             let response = runtime.inner.engine.execute(ExecuteRequest {
@@ -335,7 +337,9 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
                    "the dump stage must not collect physical log records");
         if let Some(reclaim) = report.page_log_reclaim.as_ref() {
             assert!(collect_pages, "a disabled page stage collected the log");
-            records_removed += reclaim.wal_records_removed;
+            reported_records_rewritten += reclaim.wal_records_removed;
+            segments_dropped += reclaim.wal_segments_dropped;
+            last_reclaim = Some(reclaim.clone());
         }
         if !collect_pages {
             assert!(report.page_log_reclaim.is_none());
@@ -353,18 +357,31 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         .scan(1, 0, u64::MAX, u64::MAX)
         .map(|records| records.len())
         .unwrap_or(usize::MAX);
+    assert!(records <= written, "the physical scan found {records} records for {written} writes");
+    let records_removed = written - records;
+    assert!(reported_records_rewritten <= records_removed,
+        "reported rewritten records {reported_records_rewritten} exceed actual removed records {records_removed}");
     assert!(dumps > 0, "the fixture must actually publish a dump");
     if evict_inline {
         assert!(released_buckets > 0, "the fixture never released an inline page");
     }
     if collect_pages {
-        assert!(records_removed > 0, "the enabled page stage never collected records");
+        assert!(segments_dropped > 0,
+            "the enabled page stage dropped no sealed piece: last_reclaim={last_reclaim:?}");
+        assert!(records_removed > 0,
+            "the enabled page stage never collected records: remaining={records} written={written} \
+             last_reclaim={last_reclaim:?} dumped={:?} registered_floor={:?} sealed={:?}",
+            runtime.inner.engine.index_log_store().dumped_wal_sequence(1),
+            runtime.inner.engine.write_ahead_log_store().block_retention_floor(1),
+            runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live_values(1));
         assert!(
             records < written / 2,
             "the log holds {records} of {written} written records after 60 rounds with one hot dirty bucket"
         );
     } else {
         assert_eq!(records_removed, 0);
+        assert_eq!(reported_records_rewritten, 0);
+        assert_eq!(segments_dropped, 0);
         assert_eq!(records, written, "dump-only rounds must retain every physical record");
     }
     eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} removed={records_removed} remaining={records} written={written}");
@@ -387,11 +404,13 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         assert_eq!(runtime.inner.engine.storage_dump_wal_sequence(1), dumped,
                    "collection must use the already-published prefix");
         let reclaimed = report.page_log_reclaim.expect("the page stage must check the published log");
-        assert!(reclaimed.applied && reclaimed.wal_records_removed > 0, "{reclaimed:?}");
+        assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         let remaining = runtime.inner.engine.write_ahead_log_store()
             .scan(1, 0, u64::MAX, u64::MAX).unwrap().len();
+        assert!(remaining < records, "the page-only round removed no physical record: {reclaimed:?}");
         assert!(remaining < written / 2, "the page-only round left {remaining} of {written} records");
-        eprintln!("page_only removed={} remaining={remaining}", reclaimed.wal_records_removed);
+        eprintln!("page_only removed={} segments={} remaining={remaining}",
+            records - remaining, reclaimed.wal_segments_dropped);
     }
     drop(runtime);
     let reopened = seeded(dir.path(), 0);
