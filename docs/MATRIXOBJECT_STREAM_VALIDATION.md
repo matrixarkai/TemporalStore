@@ -307,3 +307,16 @@ the process log. It passed exact list, feature, sequence, queued-write
 and dumped-state replay, attachment replacement, replay, deletion and
 inventory, and an exact range read of a published engine resource after
 restart. This verifies the exercised workload on fresh node directories.
+
+
+### In-place upgrade and fresh-node recovery
+
+A datanode at 965727066 wrote a string record and an engine resource,
+then unloaded the shard to materialize its local base index. The legacy
+node had a local base index, routing stamp and resource payload. The
+replacement binary at 6a7784d09 started in that same directory against
+the same MatrixObject namespace and returned the exact original record
+and resource bytes. A second start in an empty directory recovered both
+again, with zero files outside the process log. The upgrade fixture
+disabled background maintenance and requested unload explicitly. The
+original local files were retained during import.
