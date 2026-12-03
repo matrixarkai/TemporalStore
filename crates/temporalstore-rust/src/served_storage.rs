@@ -965,32 +965,41 @@ impl Directory {
     }
 
     fn record(&self) -> Vec<u8> {
-        let empty = FileState::default();
-        ServedDirectoryRecord {
-            next_object: self.next_object,
-            files: self
-                .names
-                .iter()
-                .map(|(name, file)| {
-                    let state = self.files.get(file).unwrap_or(&empty);
-                    ServedFileRecord {
-                        name: name.clone(),
-                        file: *file,
-                        extents: state
-                            .extents
-                            .iter()
-                            .map(|extent| ServedExtentRecord { object: extent.object, len: extent.len, sealed: extent.sealed })
-                            .collect(),
-                        created_unix_micros: state.created,
-                        modified_unix_micros: state.modified,
-                    }
-                })
-                .collect(),
-            dirs: self.dirs.iter().cloned().collect(),
-            owner_epoch: self.owner_epoch,
-            seals: self.seals.clone(),
+        use prost::encoding::{bytes, message, string, uint64};
+
+        // The previous publication is a good size hint for a directory changed by one operation.
+        // Reuse the scratch file record instead of allocating a name and extent list per entry.
+        let mut encoded = Vec::with_capacity(self.written.as_ref().map_or(0, Bytes::len));
+        if self.next_object != 0 {
+            uint64::encode(1, &self.next_object, &mut encoded);
         }
-        .encode_to_vec()
+        let empty = FileState::default();
+        let mut entry = ServedFileRecord::default();
+        for (name, file) in &self.names {
+            let state = self.files.get(file).unwrap_or(&empty);
+            entry.name.clear();
+            entry.name.push_str(name);
+            entry.file = *file;
+            entry.extents.clear();
+            entry.extents.extend(state.extents.iter().map(|extent| ServedExtentRecord {
+                object: extent.object,
+                len: extent.len,
+                sealed: extent.sealed,
+            }));
+            entry.created_unix_micros = state.created;
+            entry.modified_unix_micros = state.modified;
+            message::encode(2, &entry, &mut encoded);
+        }
+        for dir in &self.dirs {
+            string::encode(3, dir, &mut encoded);
+        }
+        if self.owner_epoch != 0 {
+            uint64::encode(4, &self.owner_epoch, &mut encoded);
+        }
+        for seal in &self.seals {
+            bytes::encode(5, seal, &mut encoded);
+        }
+        encoded
     }
 }
 

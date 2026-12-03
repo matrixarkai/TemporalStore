@@ -393,7 +393,7 @@ fn a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix()
     let root = tempfile::tempdir().unwrap();
     let engine = seed(root.path());
     engine.flush_shard_index(1);
-    let base_anchor = engine.read_index_base(1).unwrap().0.applied_wal_sequence.unwrap();
+    let base_anchor = engine.read_index_base(1).unwrap().expect("durable base is present").0.applied_wal_sequence.unwrap();
     let write = |engine: &TemporalEngine| {
         let _placement = crate::engine::value_once_in_test(false);
         let response = engine.execute_durable(ExecuteRequest {
@@ -408,7 +408,7 @@ fn a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix()
     engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     let log = engine.index_log_store();
     log.commit_queued(1).unwrap();
-    assert_eq!(engine.read_index_base(1).unwrap().0.applied_wal_sequence, Some(base_anchor),
+    assert_eq!(engine.read_index_base(1).unwrap().expect("durable base is present").0.applied_wal_sequence, Some(base_anchor),
         "the bucket records, not a rewritten full base, must cover the new cut");
     assert_eq!(log.dumped_wal_sequence(1).unwrap().unwrap().0, covered);
     drop(log);
