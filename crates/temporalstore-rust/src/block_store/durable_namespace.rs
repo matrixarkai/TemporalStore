@@ -600,8 +600,18 @@ fn same_file_metadata(a: &StorageMetadata, b: &StorageMetadata) -> Result<bool, 
 }
 
 pub(super) fn require_open_alias(root: &Path, id: u64, token: &str, file: &StorageFile) -> Result<(), BlockStoreError> {
-    if same_file_metadata(&crate::served_storage::symlink_metadata(object(root, id, token))?, &file.metadata()?)? {
-        Ok(())
+    verified_open_alias_metadata(root, id, token, file).map(|_| ())
+}
+
+pub(super) fn verified_open_alias_metadata(
+    root: &Path,
+    id: u64,
+    token: &str,
+    file: &StorageFile,
+) -> Result<StorageMetadata, BlockStoreError> {
+    let metadata = file.metadata()?;
+    if same_file_metadata(&crate::served_storage::symlink_metadata(object(root, id, token))?, &metadata)? {
+        Ok(metadata)
     } else {
         Err(invalid("opened slab does not match its committed incarnation"))
     }

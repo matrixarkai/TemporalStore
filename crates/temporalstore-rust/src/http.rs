@@ -346,9 +346,22 @@ where
     S: Fn(&RequestHead, &mut StreamTransfer) -> StreamAction + Send + Sync + 'static,
     H: Fn(HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
 {
+    serve_connections(listener.incoming(), stream_handler, handler)
+}
+
+/// Serve accepted connections until the caller's connection iterator ends.
+pub fn serve_connections<S, H>(
+    connections: impl IntoIterator<Item = std::io::Result<TcpStream>>,
+    stream_handler: S,
+    handler: H,
+) -> Result<(), HttpError>
+where
+    S: Fn(&RequestHead, &mut StreamTransfer) -> StreamAction + Send + Sync + 'static,
+    H: Fn(HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
+{
     let stream_handler = Arc::new(stream_handler);
     let handler = Arc::new(handler);
-    for stream in listener.incoming() {
+    for stream in connections {
         let stream = stream?;
         // Disable Nagle's algorithm: request/response bodies are small and are
         // written in a couple of segments, so Nagle + delayed-ACK otherwise adds

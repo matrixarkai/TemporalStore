@@ -26,6 +26,8 @@ use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting, Owne
 mod catalog_publication;
 mod slab_operations;
 mod durable_namespace;
+#[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+mod durable_navy_key;
 pub(crate) mod slab_restore_bindings;
 #[path = "block_store/block_store_append.rs"]
 mod append;
@@ -2137,6 +2139,10 @@ impl BlockStore {
     /// Every store of a process is handed the same cache, which is why its key carries
     /// [`BlockStore::store_id`].
     pub fn attach_block_cache(&self, cache: Arc<block_cache::BlockCache>) -> bool {
+        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+        if !cache.accepts_root(&self.read_view.root) {
+            return false;
+        }
         self.read_view.block_cache.set(cache).is_ok()
     }
 

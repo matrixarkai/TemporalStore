@@ -111,7 +111,25 @@ mod lmcache_blob_inventory;
 #[path = "temporalstore_data_server/shared_blob.rs"]
 mod shared_blob;
 
+#[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+#[path = "support/navy_shutdown.rs"]
+mod navy_shutdown;
+
 fn main() {
+    let navy_recovery_requested = env_bool("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED", false);
+    // Block termination signals before spawning any workers so they inherit the mask.
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    let shutdown = if navy_recovery_requested {
+        match navy_shutdown::Termination::install() {
+            Ok(shutdown) => Some(shutdown),
+            Err(err) => {
+                eprintln!("could not install Navy shutdown handling: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     // Before telemetry and before any thread that allocates: the cap only governs arenas created
     // after it, and the server's resident memory otherwise drifts up with every write.
     let arena_cap = temporalstore_rust::memory_trim::cap_malloc_arenas();
@@ -190,6 +208,10 @@ fn main() {
         std::env::var("TS_SERVED_ROOTS").ok().as_deref(),
     );
     let disk_cache_tier = !serve_roots && storage_backend.wants_disk_cache_tier();
+    if serve_roots && navy_recovery_requested {
+        eprintln!("refusing to start: Navy recovery requires locally served slabs");
+        std::process::exit(2);
+    }
     // What SHAPE this node runs in, as opposed to where its bytes live. One box
     // and a raft member resolve the same backend and hold the same tiers, so the
     // backend line alone announces a single process as "raft-replication" and
@@ -268,6 +290,7 @@ fn main() {
     // ONE RESIDENT STORE PER LOADED SHARD: a command locks only its own shard's store. Each store is
     // memory only, with `TS_CACHE_MEMORY_BYTES` as its own ceiling (nothing is divided among the
     // shards); blocks read from slabs are cached by the block cache attached below, not here.
+    let recovery_root = navy_recovery_requested.then(|| std::path::PathBuf::from(&block_store_dir));
     let engine = match cache_tiers::engine_cache_options(
         std::path::Path::new(&cache_dir),
         cache_memory_bytes,
@@ -298,7 +321,11 @@ fn main() {
             BlockCache::open(&config)
         })
     } else {
-        BlockCache::open_from_env(block_cache_dir)
+        open_server_block_cache(
+            block_cache_dir,
+            recovery_root.as_deref(),
+            navy_recovery_requested && env_bool("TS_SERVER_RAFT", false),
+        )
     };
     let block_cache = match block_cache {
         Ok(block_cache) => block_cache,
@@ -308,9 +335,12 @@ fn main() {
         }
     };
     if let Some(block_cache) = block_cache.as_ref() {
-        engine.block_store().attach_block_cache(Arc::clone(block_cache));
+        if !engine.block_store().attach_block_cache(Arc::clone(block_cache)) && navy_recovery_requested {
+            error!("could not attach recoverable Navy to its BlockStore root");
+            std::process::exit(2);
+        }
     }
-    info!(enabled = block_cache.is_some(), "block cache");
+    info!(enabled = block_cache.is_some(), recoverable_navy = navy_recovery_requested, "block cache");
     // Join-empty mode (TS_SERVER_JOIN_EMPTY): register as a server but load and
     // self-register no shard, waiting for the metaserver to place shards here via
     // `/load`. This is the clean path for metaserver-driven placement onto a fresh
@@ -875,8 +905,10 @@ fn main() {
     } else {
         RequestController::default()
     };
-    if let Err(err) = serve_with_stream_handler(
+    if let Err(err) = serve_data_connections(
         &addr,
+        #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+        shutdown.as_ref(),
         move |head, transfer| {
             if let StreamAction::Handled = context_explicit_route::handle(&stream_context_engine, head, transfer) {
                 return StreamAction::Handled;
@@ -1486,6 +1518,75 @@ fn main() {
     ) {
         error!(%err, "server serve loop exited");
         std::process::exit(1);
+    }
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    if navy_recovery_requested {
+        if let Some(cache) = block_cache.as_ref() {
+            if let Err(err) = cache.shutdown_matrixcache_navy_recovery() {
+                error!(%err, "could not persist the Navy cache after serving stopped");
+            }
+        }
+    }
+}
+
+fn serve_data_connections<S, H>(
+    addr: &str,
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    shutdown: Option<&navy_shutdown::Termination>,
+    stream_handler: S,
+    handler: H,
+) -> Result<(), temporalstore_rust::http::HttpError>
+where
+    S: Fn(&temporalstore_rust::http::RequestHead, &mut StreamTransfer) -> StreamAction
+        + Send
+        + Sync
+        + 'static,
+    H: Fn(HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
+{
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    if let Some(shutdown) = shutdown {
+        return shutdown.serve(addr, stream_handler, handler);
+    }
+    serve_with_stream_handler(addr, stream_handler, handler)
+}
+
+fn open_server_block_cache(
+    default_dir: std::path::PathBuf,
+    recovery_root: Option<&std::path::Path>,
+    raft_enabled: bool,
+) -> Result<Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>, String> {
+    use temporalstore_rust::block_store::block_cache::BlockCache;
+    let Some(root) = recovery_root else {
+        return BlockCache::open_from_env(default_dir);
+    };
+    if raft_enabled {
+        return Err("Navy recovery requires a dedicated BlockStore cache; TS_SERVER_RAFT shares one cache between replica roots".into());
+    }
+    #[cfg(not(all(feature = "navy-recovery", target_os = "linux")))]
+    {
+        let _ = (root, default_dir);
+        Err("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED requires a Linux build with navy-recovery".into())
+    }
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    {
+        use temporalstore_rust::block_store::block_cache::BlockCacheConfig;
+        use temporalstore_rust::env_flag::env_value;
+        let config = BlockCacheConfig::from_env(default_dir)?;
+        if !config.enabled
+            || env_value("TS_BLOCK_CACHE_BACKEND").as_deref() != Some("matrixcache")
+            || env_value("TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND").as_deref() != Some("navy")
+        {
+            return Err("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED requires an enabled MatrixCache Navy block cache".into());
+        }
+        let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
+            .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
+        let batch_size = env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE")
+            .map(|value| value.trim().parse::<usize>())
+            .transpose().map_err(|_| "TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")?
+            .unwrap_or(0);
+        BlockCache::open_matrixcache_navy_recovery(
+            &config, std::path::Path::new(&library), root, batch_size,
+        )
     }
 }
 
@@ -3541,6 +3642,17 @@ fn send_heartbeat(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn navy_recovery_rejects_a_server_cache_shared_across_raft_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_directory = root.path().join("cache");
+        let result = super::open_server_block_cache(
+            cache_directory.clone(), Some(root.path()), true,
+        );
+        assert!(result.unwrap_err().contains("replica roots"));
+        assert!(!cache_directory.exists());
+    }
+
     #[test]
     fn shared_wal_replays_repeated_hash_fields_in_append_order() {
         use temporalstore_rust::shared_store::SharedStoreWalAppendMode;

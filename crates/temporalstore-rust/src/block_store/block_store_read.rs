@@ -26,6 +26,10 @@ impl BlockStore {
         let Some(cache) = self.block_cache() else {
             return self.read(address);
         };
+        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+        if cache.has_durable_navy() {
+            return self.read_block_cached_durable(cache, shard_id, address);
+        }
         let key = block_cache::BlockCache::key(
             self.store_id(),
             shard_id,
@@ -33,16 +37,86 @@ impl BlockStore {
             address.offset(),
             address.length(),
         );
+        self.read_block_with_cache_key(cache, key, address, || self.read_record(address))
+    }
+
+    fn read_block_with_cache_key(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        address: &ElementEntry,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+    ) -> Result<Vec<u8>, BlockStoreError> {
         if let Some(record) = cache.get(&key) {
             match self.decode_read_record(&record, address) {
                 Ok(payload) => return Ok(payload),
                 Err(_) => cache.remove_corrupt(&key),
             }
         }
-        let record = self.read_record(address)?;
+        let record = load()?;
         let payload = self.decode_read_record(&record, address)?;
         cache.put(key, record);
         Ok(payload)
+    }
+
+    /// Experimental read path for a cache directory dedicated to this store.
+    #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+    pub(super) fn read_block_cached_durable(
+        &self,
+        cache: &block_cache::BlockCache,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        let slab_id = address.block_slab_id();
+        let descriptor = (|| {
+            let catalog = self.catalog();
+            let slab = catalog.slabs.get(&slab_id)?;
+            let end = address.offset().checked_add(address.length())?;
+            if slab.state != BlockStoreSlabState::Sealed || slab.has_corruption
+                || end > slab.readable_prefix_physical_bytes
+                || slab.owner_shard_id.is_some_and(|owner| owner != shard_id)
+            {
+                return None;
+            }
+            let durable_namespace::Binding::Root { token } = catalog.namespace.current.get(&slab_id)? else {
+                return None;
+            };
+            Some((token.clone(), slab.physical_bytes, slab.verified_source_mtime_unix_ms?))
+        })();
+        let Some((token, size, modified_ms)) = descriptor else {
+            return self.read(address);
+        };
+        let Ok((authority, opened_token, metadata)) = self.capture_known_slab_read_with_metadata(slab_id) else {
+            return self.read(address);
+        };
+        let modified_ns = (|| {
+            if token != opened_token || metadata.len() != size {
+                return None;
+            }
+            let modified = metadata.modified().ok()?;
+            if system_time_unix_ms(modified) != Some(modified_ms) {
+                return None;
+            }
+            Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
+        })();
+        let Some(modified_ns) = modified_ns else {
+            drop(authority);
+            return self.read(address);
+        };
+        let key = block_cache::BlockCache::verified_durable_slab_key(
+            &token, size, modified_ns, shard_id, slab_id, address.offset(), address.length(),
+        );
+        #[cfg(target_os = "linux")]
+        let _admission = match cache.admit_durable_navy_read() {
+            Ok(admission) => admission,
+            Err(()) => {
+                drop(authority);
+                return self.read(address);
+            }
+        };
+        self.read_block_with_cache_key(cache, key, address, || {
+            authority.read_durable_range(self, address.offset(), address.length())
+        })
     }
 
     /// The block's record exactly as it sits in the slab: header, checksum and payload.
