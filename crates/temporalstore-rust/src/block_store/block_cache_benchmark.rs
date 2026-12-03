@@ -107,6 +107,10 @@ fn measure(
         let offered = cold_start.elapsed();
         if let Some(cache) = &cache {
             drain_navy_fills(cache);
+            #[cfg(target_os = "linux")]
+            if let Backend::CacheLib(cache) = &cache.backend {
+                cache.flush_nvm().unwrap();
+            }
             let completed = cold_start.elapsed();
             println!(
                 "{name}: {BLOCKS} initial slab reads in {:.2} ms, post-drain elapsed {:.2} ms",

@@ -52,6 +52,15 @@ Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
 
 void ts_cachelib_v1_close(Cache* cache) noexcept { delete cache; }
 
+bool ts_cachelib_v1_flush_nvm(Cache* cache) noexcept {
+  try {
+    cache->allocator.flushNvmCache();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int ts_cachelib_v1_get(Cache* cache, const char* key, size_t key_size,
                        void* context,
                        void (*copy)(void*, const void*, size_t)) noexcept {
