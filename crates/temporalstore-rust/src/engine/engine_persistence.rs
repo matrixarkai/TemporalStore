@@ -641,7 +641,7 @@ impl TemporalEngine {
         let watermark = watermark.max(recorded);
         stash_bucket_dumped_at_load(shard_id, bucket_dumped);
         let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
-        let loaded = if from_manifest {
+        let mut loaded = if from_manifest {
             clear_durable_image_dirty_flags(&mut state);
             rebuild_unserialized_model_maps_from_bucket_index(&mut state);
             rebuild_bucket_block_ownership(shard_id, &mut state, 0, u32::MAX);
@@ -652,6 +652,13 @@ impl TemporalEngine {
         } else {
             self.finish_index_load(shard_id, state, present, warm_cache)
         };
+        if let Some(state) = loaded.as_mut() {
+            // The folded durable prefix is also the starting application anchor.
+            // With no replay suffix, no replay callback advances it for the next write.
+            if watermark > state.applied_wal_sequence.unwrap_or(0) {
+                state.applied_wal_sequence = Some(watermark);
+            }
+        }
         Ok((loaded, watermark, catalog, wal_proof))
     }
 
@@ -2461,6 +2468,7 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
     }
     let completed = restarted.create_bucket_dump_manifest(1, []).unwrap();
     assert_eq!(completed.wal_sequence, 5);
+    restarted.store_bucket_dump_manifest(&completed).expect("store the exported suffix image durably");
     let persisted = bucket_dump_io::list_bucket_dump_manifests_shared_at(&indexes, 1).unwrap()
         .into_iter().find(|held| held.manifest_id == completed.manifest_id).expect("actual durable suffix publication");
     assert!(!persisted.checksum.is_empty());

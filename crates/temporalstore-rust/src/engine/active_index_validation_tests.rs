@@ -388,6 +388,68 @@ fn failed_publication_and_real_append_debt_release_pending_validation_without_a_
 }
 
 #[test]
+fn a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix() {
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    engine.flush_shard_index(1);
+    let base_anchor = engine.read_index_base(1).unwrap().0.applied_wal_sequence.unwrap();
+    let write = |engine: &TemporalEngine| {
+        let _placement = crate::engine::value_once_in_test(false);
+        let response = engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "active-0".into(), value: vec![0; 96] },
+        });
+        assert!(response.status.ok, "{response:?}");
+    };
+    write(&engine);
+    let covered = engine.write_ahead_log_store().raw_stats(1).last_sequence;
+    assert_eq!(covered, base_anchor + 1);
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    let log = engine.index_log_store();
+    log.commit_queued(1).unwrap();
+    assert_eq!(engine.read_index_base(1).unwrap().0.applied_wal_sequence, Some(base_anchor),
+        "the bucket records, not a rewritten full base, must cover the new cut");
+    assert_eq!(log.dumped_wal_sequence(1).unwrap().unwrap().0, covered);
+    drop(log);
+    drop(engine);
+
+    let engine = TemporalEngine::with_local_dirs(1 << 20, root.path().join("anchor-cache"),
+        root.path().join("blocks"), root.path().join("indexes"));
+    let (loaded, watermark, _, _) = engine.load_durable_index_with_catalog(1, false).unwrap();
+    assert_eq!(watermark, covered);
+    assert_eq!(loaded.unwrap().checkpoint_wal_sequence(), Some(covered),
+        "the exact durable cut skipped by replay must seed the application anchor");
+    let response = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: u32::MAX, readonly: false,
+        table_name: String::new(),
+    });
+    assert!(response.status.ok, "{response:?}");
+    engine.shards.with_state(1, |state| {
+        assert_eq!(state.unwrap().checkpoint_wal_sequence(), Some(covered));
+    });
+    check(&engine);
+    write(&engine);
+    assert_eq!(engine.write_ahead_log_store().raw_stats(1).last_sequence, covered + 1);
+    engine.shards.with_state(1, |state| {
+        assert_eq!(state.unwrap().checkpoint_wal_sequence(), Some(covered + 1));
+    });
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    check(&engine);
+    // An actual application discontinuity still refuses a checkpoint.
+    engine.shards.with_state_mut(1, |state| {
+        let state = state.unwrap();
+        state.note_wal_application(covered + 3, covered + 3);
+        assert!(state.checkpoint_wal_sequence().is_none());
+    });
+    let error = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap_err();
+    assert_eq!(error.code, "checkpoint_unavailable");
+    drop(engine);
+    reopen(root.path());
+}
+
+#[test]
 fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() {
     let _roll = NoRoll::new();
     let root = tempfile::tempdir().unwrap();

@@ -2462,6 +2462,42 @@ jobs:
           if-no-files-found: error
 
 
+      - name: Absent and empty Index recovery cache controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/index-empty-recovery-controls"
+          passed=0
+          for name in \
+            absent_active_recovery_does_not_publish_a_present_file_length \
+            real_empty_active_recovery_keeps_its_zero_length_and_first_append \
+            a_real_append_before_absent_recovery_adoption_keeps_the_successor_metadata
+          do
+            selector="index_log::recovery_publication::tests::$name"
+            log="$RUNNER_TEMP/index-empty-recovery-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive absent and empty Index recovery cache controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-empty-recovery-controls
+          path: ${{ runner.temp }}/index-empty-recovery-controls/
+          if-no-files-found: error
+
       - name: Active Index validation continuation controls
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
@@ -2474,6 +2510,7 @@ jobs:
           passed=0
           for selector in \
             engine::persistence::active_validation_controls::a_real_base_grant_validates_a_fixed_extent_before_any_mark \
+            engine::persistence::active_validation_controls::a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix \
             engine::persistence::active_validation_controls::compatible_dump_and_base_publications_keep_the_same_validation_progress \
             engine::persistence::active_validation_controls::a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume \
             engine::persistence::active_validation_controls::a_lower_follower_cut_and_a_real_roll_refuse_saved_active_eligibility \
@@ -2539,7 +2576,7 @@ jobs:
             test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
             passed=$((passed + 1))
           done
-          test "$passed" -eq 54
+          test "$passed" -eq 55
 
       - name: Archive active Index validation continuation controls
         if: always()

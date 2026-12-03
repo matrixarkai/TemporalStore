@@ -217,7 +217,13 @@ impl Publication {
         let assigned = self.capture.last_sequence.max(self.capture.mark.saturating_sub(1));
         inner.last_sequence_by_shard.entry(shard).and_modify(|current| *current = (*current).max(assigned))
             .or_insert(assigned);
-        inner.active_len_by_shard.insert(shard, (self.capture.active_path.clone(), self.capture.active_end));
+        // Zero bytes in an observed file and no file are different states.
+        // A missing active piece supplies no present-file length to cache.
+        if self.capture.active_identity.is_some() {
+            inner.active_len_by_shard.insert(shard, (self.capture.active_path.clone(), self.capture.active_end));
+        } else {
+            inner.active_len_by_shard.remove(&shard);
+        }
         let old_span = if let Some(first) = self.capture.active_first {
             let span = IndexSegmentSpan { start: first, end: self.capture.active_last.saturating_add(1),
                 max_applied_wal: if self.capture.unreflected { INDEX_SEGMENT_UNREFLECTED } else { self.capture.max_wal } };

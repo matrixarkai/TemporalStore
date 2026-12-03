@@ -217,3 +217,105 @@ fn incomplete_eof_and_real_rollback_debt_never_become_recovery_metadata() {
     reopened.recover_delta_records(7, |_| {}).unwrap();
     assert_eq!(take_recovery_metadata_adoptions_for_test(), 1);
 }
+
+fn empty_source_recovery(present: bool) {
+    let _reset = Reset::new();
+    let root = tempfile::tempdir().unwrap();
+    let path = index_log_path(root.path(), 7);
+    if present {
+        std::fs::write(&path, b"").unwrap();
+    }
+    let store = LocalIndexLogStore::new(root.path());
+    let mut seen = Vec::new();
+    assert!(store.recover_delta_records(7, |record| seen.push(record.sequence)).unwrap().is_none());
+    assert!(seen.is_empty());
+    assert_eq!(take_recovery_metadata_adoptions_for_test(), 1);
+    let expected = present.then_some(0);
+    {
+        let handle = store.handle(7);
+        let mut inner = handle.writer.lock().unwrap();
+        assert_eq!(inner.last_sequence_by_shard.get(&7), Some(&0));
+        assert_eq!(inner.active_len_by_shard.get(&7).map(|(_, len)| *len), expected);
+        assert_eq!(active_piece_len(&mut inner, 7, &path), expected);
+    }
+    for _ in 0..3 {
+        assert_eq!(store.last_sequence_unflushed(7), 0);
+        assert_eq!(store.log_len_bytes_unflushed(7), 0);
+        let gate = store.gate_summary_unflushed(7, 1);
+        assert_eq!((gate.records, gate.bytes), (0, 0));
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                assert!(present, "metadata queries must not create an absent active file");
+                assert_eq!(meta.len(), 0);
+            }
+            Err(error) => {
+                assert!(!present);
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+        }
+    }
+    assert_eq!(store.append_delta(7, Vec::new(), Vec::new(), Some(23), None, false, true).unwrap(), 1);
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw.is_empty());
+    assert_eq!(store.last_sequence_unflushed(7), 1);
+    assert_eq!(store.log_len_bytes_unflushed(7), raw.len() as u64);
+    drop(store);
+    let reopened = LocalIndexLogStore::new(root.path());
+    let mut recovered = Vec::new();
+    reopened.recover_delta_records(7, |record| recovered.push((record.sequence, record.applied_wal_sequence))).unwrap();
+    assert_eq!(recovered, vec![(1, Some(23))]);
+    assert_eq!(take_recovery_metadata_adoptions_for_test(), 1);
+    assert!(reopened.recovery_metadata_ready_for_test(7));
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+    assert_eq!(reopened.log_len_bytes_unflushed(7), raw.len() as u64);
+}
+
+#[test]
+fn absent_active_recovery_does_not_publish_a_present_file_length() {
+    empty_source_recovery(false);
+}
+
+#[test]
+fn real_empty_active_recovery_keeps_its_zero_length_and_first_append() {
+    empty_source_recovery(true);
+}
+
+#[test]
+fn a_real_append_before_absent_recovery_adoption_keeps_the_successor_metadata() {
+    let _reset = Reset::new();
+    let root = tempfile::tempdir().unwrap();
+    let path = index_log_path(root.path(), 7);
+    assert!(!path.exists());
+    let store = LocalIndexLogStore::new(root.path());
+    let copy = store.clone();
+    BEFORE_RECOVERY_METADATA_ADOPTION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+        assert!(copy.handle(7).writer.try_lock().is_ok());
+        assert_eq!(copy.append_delta(7, Vec::new(), Vec::new(), Some(23), None, false, true).unwrap(), 1);
+    })));
+    let mut snapshot = Vec::new();
+    store.recover_delta_records(7, |record| snapshot.push(record.sequence)).unwrap();
+    assert!(snapshot.is_empty(), "the fixed recovery snapshot preceded the real append");
+    assert!(BEFORE_RECOVERY_METADATA_ADOPTION.with(|slot| slot.borrow().is_none()));
+    assert_eq!(take_recovery_metadata_adoptions_for_test(), 0);
+    let raw = std::fs::read(&path).unwrap();
+    assert!(!raw.is_empty());
+    {
+        let handle = store.handle(7);
+        let inner = handle.writer.lock().unwrap();
+        assert_eq!(inner.last_sequence_by_shard.get(&7), Some(&1));
+        assert_eq!(inner.active_len_by_shard.get(&7).map(|(_, len)| *len), Some(raw.len() as u64));
+    }
+    assert_eq!(store.last_sequence_unflushed(7), 1);
+    assert_eq!(store.log_len_bytes_unflushed(7), raw.len() as u64);
+    let mut recovered = Vec::new();
+    store.recover_delta_records(7, |record| recovered.push((record.sequence, record.applied_wal_sequence))).unwrap();
+    assert_eq!(recovered, vec![(1, Some(23))]);
+    assert_eq!(take_recovery_metadata_adoptions_for_test(), 1);
+    assert!(store.recovery_metadata_ready_for_test(7));
+    drop(store);
+    let reopened = LocalIndexLogStore::new(root.path());
+    let mut recovered = Vec::new();
+    reopened.recover_delta_records(7, |record| recovered.push((record.sequence, record.applied_wal_sequence))).unwrap();
+    assert_eq!(recovered, vec![(1, Some(23))]);
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+}
