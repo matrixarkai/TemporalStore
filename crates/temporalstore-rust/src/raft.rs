@@ -5088,7 +5088,7 @@ impl RaftCluster {
             if !committed {
                 inner.pending_responses.remove(&entry_index);
                 let required = inner.required_majority();
-                let live = inner.live_quorum_participants();
+                let live = inner.voters_matching_proposal(entry_index);
                 // The entry stays in the log and may commit later; the caller only learns that
                 // it did not commit within the deadline, which is all a replication deadline
                 // ever meant.
@@ -5227,7 +5227,7 @@ impl RaftCluster {
         if !committed {
             inner.pending_responses.remove(&entry_index);
             let required = inner.required_majority();
-            let live = inner.live_quorum_participants();
+            let live = inner.voters_matching_proposal(entry_index);
             // The entry stays in the log and may commit later; the caller only learns that it
             // did not commit within the deadline, which is all a replication deadline ever meant.
             return Err(RaftError::NoMajority { live, required });

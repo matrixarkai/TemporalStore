@@ -229,6 +229,16 @@ fn cold_inline_eviction_does_not_collect_logs_with_the_page_stage_disabled() {
 }
 
 fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
+    struct ResetSegmentBytes;
+    impl Drop for ResetSegmentBytes {
+        fn drop(&mut self) {
+            crate::wal::set_wal_segment_bytes_for_test(None);
+        }
+    }
+    // A page round only removes sealed segments. Roll below the byte gate so
+    // this small workload produces segments the dump can cover.
+    let _reset_segments = ResetSegmentBytes;
+    crate::wal::set_wal_segment_bytes_for_test(Some(8 * 1024));
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path(), 200);
     let options = StorageManagerOptions {
@@ -247,7 +257,7 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
     };
     let mut written = 200usize;
     let mut dumps = 0usize;
-    let mut records_removed = 0usize;
+    let mut segments_dropped = 0usize;
     let mut released_buckets = 0usize;
     for round in 0..60usize {
         for index in 0..20usize {
@@ -276,7 +286,7 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
                    "the dump stage must not collect physical log records");
         if let Some(reclaim) = report.page_log_reclaim.as_ref() {
             assert!(collect_pages, "a disabled page stage collected the log");
-            records_removed += reclaim.wal_records_removed;
+            segments_dropped += reclaim.wal_segments_dropped;
         }
         if !collect_pages {
             assert!(report.page_log_reclaim.is_none());
@@ -299,16 +309,16 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         assert!(released_buckets > 0, "the fixture never released an inline page");
     }
     if collect_pages {
-        assert!(records_removed > 0, "the enabled page stage never collected records");
+        assert!(segments_dropped > 0, "the enabled page stage never removed a sealed segment");
         assert!(
             records < written / 2,
             "the log holds {records} of {written} written records after 60 rounds with one hot dirty bucket"
         );
     } else {
-        assert_eq!(records_removed, 0);
+        assert_eq!(segments_dropped, 0);
         assert_eq!(records, written, "dump-only rounds must retain every physical record");
     }
-    eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} removed={records_removed} remaining={records} written={written}");
+    eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} segments_dropped={segments_dropped} remaining={records} written={written}");
     if !collect_pages {
         let dumped = runtime.inner.engine.storage_dump_wal_sequence(1);
         let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
@@ -328,11 +338,11 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         assert_eq!(runtime.inner.engine.storage_dump_wal_sequence(1), dumped,
                    "collection must use the already-published prefix");
         let reclaimed = report.page_log_reclaim.expect("the page stage must check the published log");
-        assert!(reclaimed.applied && reclaimed.wal_records_removed > 0, "{reclaimed:?}");
+        assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         let remaining = runtime.inner.engine.write_ahead_log_store()
             .scan(1, 0, u64::MAX, u64::MAX).unwrap().len();
         assert!(remaining < written / 2, "the page-only round left {remaining} of {written} records");
-        eprintln!("page_only removed={} remaining={remaining}", reclaimed.wal_records_removed);
+        eprintln!("page_only segments_dropped={} remaining={remaining}", reclaimed.wal_segments_dropped);
     }
     drop(runtime);
     let reopened = seeded(dir.path(), 0);

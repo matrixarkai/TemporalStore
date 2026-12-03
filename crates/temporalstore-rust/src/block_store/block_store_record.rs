@@ -1092,7 +1092,8 @@ fn record_slab_inspection_error(
 #[cfg(test)]
 mod owned_slab_tests {
     use super::*;
-    use super::super::{BlockStore, slab_path};
+    use super::super::slab_path;
+    use super::super::BlockStore;
 
     fn owned_slab(slab_id: u64, owner: u64) -> Vec<u8> {
         encode_slab_owner(slab_id, owner).to_vec()
@@ -1196,8 +1197,7 @@ mod owned_slab_tests {
         let slab_id = address.block_slab_id();
         let active = store.active_block_slab_ids();
         let offset = store.active_slab_write_offset();
-        let path = slab_path(root.path(), slab_id);
-        let bytes = std::fs::read(path).unwrap();
+        let bytes = store.read_slab(slab_id).unwrap();
         let files = || {
             std::fs::read_dir(root.path())
                 .unwrap()
