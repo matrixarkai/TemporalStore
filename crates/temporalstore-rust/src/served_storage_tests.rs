@@ -62,6 +62,49 @@ fn names(dir: &Path) -> Vec<(String, bool)> {
 }
 
 #[test]
+fn directory_encoding_matches_the_persisted_protobuf_format() {
+    let first = FileState {
+        extents: vec![
+            Extent { object: 11, len: 256, sealed: true },
+            Extent { object: 12, len: 0, sealed: false },
+        ],
+        created: 250,
+        modified: 900,
+    };
+    let directory = Directory {
+        owner_epoch: 2,
+        next_object: 37,
+        names: BTreeMap::from([("alpha".into(), 1), ("alias".into(), 1), ("é".into(), 2)]),
+        dirs: BTreeSet::from(["nested".into()]),
+        files: HashMap::from([(1, first), (2, FileState::default())]),
+        seals: vec![b"owner-seal".to_vec(), Vec::new()],
+        ..Directory::default()
+    };
+    let record = |name: &str| ServedFileRecord {
+        name: name.into(),
+        file: 1,
+        extents: vec![
+            ServedExtentRecord { object: 11, len: 256, sealed: true },
+            ServedExtentRecord { object: 12, len: 0, sealed: false },
+        ],
+        created_unix_micros: 250,
+        modified_unix_micros: 900,
+    };
+    let expected = ServedDirectoryRecord {
+        next_object: 37,
+        files: vec![
+            record("alias"), record("alpha"),
+            ServedFileRecord { name: "é".into(), file: 2, ..ServedFileRecord::default() },
+        ],
+        dirs: vec!["nested".into()],
+        owner_epoch: 2,
+        seals: vec![b"owner-seal".to_vec(), Vec::new()],
+    };
+    assert_eq!(directory.record(), expected.encode_to_vec());
+    assert_eq!(Directory::default().record(), ServedDirectoryRecord::default().encode_to_vec());
+}
+
+#[test]
 fn a_wal_roll_publishes_both_pieces_in_one_swap_and_survives_reopen() {
     let store = matrixobject();
     let served = Served::new(&store);
