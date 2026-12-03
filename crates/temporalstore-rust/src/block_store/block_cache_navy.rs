@@ -6,9 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(any(test, feature = "navy-recovery"))]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::{ptr::NonNull, sync::Mutex};
+use std::{ptr::NonNull, sync::RwLock};
 #[cfg(any(test, feature = "navy-recovery"))]
-use std::{collections::BTreeMap, sync::{Arc, RwLock}};
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 #[cfg(any(test, feature = "navy-recovery"))]
 use std::sync::{atomic::{AtomicBool, Ordering}, RwLockReadGuard, RwLockWriteGuard};
 
@@ -78,7 +78,7 @@ pub(super) struct NavyStore {
     remove: unsafe extern "C" fn(Handle, Key, usize) -> c_int,
     reset: unsafe extern "C" fn(Handle) -> c_int,
     flush: unsafe extern "C" fn(Handle) -> c_int,
-    demotions: Option<Mutex<StagedDemotions>>,
+    demotions: Option<RwLock<StagedDemotions>>,
     #[cfg(test)]
     device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
     #[cfg(any(test, feature = "navy-recovery"))]
@@ -236,12 +236,16 @@ impl NavyStore {
         if self.put_batch.is_none() {
             return Err(CacheError::InvalidConfig("Navy demotion staging requires native batch writes".into()));
         }
-        self.demotions = Some(Mutex::default());
+        self.demotions = Some(RwLock::default());
         Ok(())
     }
 
-    fn staged_demotions(&self) -> Option<std::sync::MutexGuard<'_, StagedDemotions>> {
-        self.demotions.as_ref().map(|staged| staged.lock().expect("Navy demotions poisoned"))
+    fn read_demotions(&self) -> Option<std::sync::RwLockReadGuard<'_, StagedDemotions>> {
+        self.demotions.as_ref().map(|staged| staged.read().expect("Navy demotions poisoned"))
+    }
+
+    fn write_demotions(&self) -> Option<std::sync::RwLockWriteGuard<'_, StagedDemotions>> {
+        self.demotions.as_ref().map(|staged| staged.write().expect("Navy demotions poisoned"))
     }
 
     fn drain_demotions(&self, staged: &mut StagedDemotions) -> Result<(), CacheError> {
@@ -348,7 +352,7 @@ impl NavyStore {
         if (metadata.dev(), metadata.ino()) != self.device_identity {
             return Err(CacheError::InvalidConfig("Navy device was replaced before shutdown".into()));
         }
-        if let Some(mut staged) = self.staged_demotions() {
+        if let Some(mut staged) = self.write_demotions() {
             self.drain_demotions(&mut staged)?;
         }
         self.persist_before_close()?;
@@ -685,7 +689,7 @@ impl SsdBlockStore for RecoverableNavy {
     fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
         let mut keys = self.keys.lock().expect("Navy recovery keys poisoned");
         self.with_store(|store| {
-            if let Some(mut staged) = store.staged_demotions() {
+            if let Some(mut staged) = store.write_demotions() {
                 store.drain_demotions(&mut staged)?;
             }
             store.put_batch_with_progress(&entries, |window, complete| {
@@ -757,7 +761,7 @@ impl SsdBlockStore for RecoverableNavy {
 
 impl SsdBlockStore for NavyStore {
     fn probe(&self, key: &str) -> Result<(), CacheError> {
-        let staged = self.staged_demotions();
+        let staged = self.read_demotions();
         if staged.as_ref().is_some_and(|staged| staged.value(key).is_some()) {
             return Ok(());
         }
@@ -777,7 +781,7 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
-        let staged = self.staged_demotions();
+        let staged = self.read_demotions();
         if let Some(value) = staged.as_ref().and_then(|staged| staged.value(key)) {
             return Ok(value.to_vec());
         }
@@ -785,18 +789,23 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
-        let staged = self.staged_demotions();
+        let staged = self.read_demotions();
         if let Some(staged) = staged.as_ref().filter(|staged| !staged.entries.is_empty()) {
-            return keys.iter().map(|key| {
+            let mut native_keys = Vec::with_capacity(keys.len());
+            let mut values = Vec::with_capacity(keys.len());
+            for &key in keys {
                 if let Some(value) = staged.value(key) {
-                    return Ok(Some(value.to_vec()));
+                    values.push(Some(value.to_vec()));
+                } else {
+                    native_keys.push(key);
+                    values.push(None);
                 }
-                match self.get_native(key) {
-                    Ok(value) => Ok(Some(value)),
-                    Err(CacheError::NotFound) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            }).collect();
+            }
+            let native = self.get_native_batch(&native_keys)?;
+            for (slot, value) in values.iter_mut().filter(|slot| slot.is_none()).zip(native) {
+                *slot = value;
+            }
+            return Ok(values);
         }
         self.get_native_batch(keys)
     }
@@ -804,7 +813,7 @@ impl SsdBlockStore for NavyStore {
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
         const MAX_ENTRIES: usize = 32;
         const MAX_BYTES: usize = 256 << 10;
-        if let Some(mut staged) = self.staged_demotions() {
+        if let Some(mut staged) = self.write_demotions() {
             let bytes = key.len().saturating_add(value.capacity());
             if staged.entries.len() == MAX_ENTRIES || bytes > MAX_BYTES - staged.bytes {
                 self.drain_demotions(&mut staged)?;
@@ -820,7 +829,7 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn put_batch(&self, entries: Vec<(String, Vec<u8>)>) -> Result<(), CacheError> {
-        let mut staged = self.staged_demotions();
+        let mut staged = self.write_demotions();
         if let Some(staged) = staged.as_mut() {
             self.drain_demotions(staged)?;
         }
@@ -828,7 +837,7 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn delete(&self, key: &str) -> Result<(), CacheError> {
-        let mut staged = self.staged_demotions();
+        let mut staged = self.write_demotions();
         if let Some(staged) = staged.as_mut() {
             self.drain_demotions(staged)?;
         }
@@ -840,7 +849,7 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn reset(&self) -> Result<(), CacheError> {
-        let mut staged = self.staged_demotions();
+        let mut staged = self.write_demotions();
         Self::result(unsafe { (self.reset)(self.handle.as_ptr()) }, "reset")?;
         if let Some(staged) = staged.as_mut() {
             staged.clear();
@@ -849,7 +858,7 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn flush(&self) -> Result<(), CacheError> {
-        let mut staged = self.staged_demotions();
+        let mut staged = self.write_demotions();
         if let Some(staged) = staged.as_mut() {
             self.drain_demotions(staged)?;
         }
@@ -939,4 +948,24 @@ impl Drop for NavyStore {
     fn drop(&mut self) {
         unsafe { (self.close)(self.handle.as_ptr()) };
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the native Navy bridge"]
+fn staged_navy_batch_preserves_positions_and_shadows_native_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").unwrap();
+    let mut store = NavyStore::open(&dir.path().join("navy.cache"), 128 << 20, Path::new(&bridge))
+        .unwrap();
+    store.stage_demotions().unwrap();
+    store.put("shadowed", vec![1]).unwrap();
+    store.put("native", vec![2]).unwrap();
+    store.flush().unwrap();
+    store.put("shadowed", vec![3]).unwrap();
+    store.put("staged", vec![4]).unwrap();
+
+    let values = store.get_batch(&["native", "shadowed", "missing", "staged", "shadowed"])
+        .unwrap();
+    assert_eq!(values, [Some(vec![2]), Some(vec![3]), None, Some(vec![4]), Some(vec![3])]);
 }
