@@ -343,5 +343,48 @@ clients. The 1 ms arm used 62–68 and the 4 ms arm used 62–76.
 The 1 ms window reduced concurrent write amplification by about 82% and
 raised throughput by about 4.9× across the bracket. It reduced single-client
 throughput in this fixture. #3996 proposes this window for shared roots.
-This experiment used an explicit override and did not rerun the data-Raft
-arm. Implicit-default recovery and a new paired comparison remain pending.
+This experiment used an explicit override. The paired run below uses the
+implicit default.
+
+### Implicit shared WAL default against data-Raft
+
+TemporalStore `ada40d0d1` and MatrixObject `3e727d36` ran with the WAL
+delay override unset. The combined TemporalStore build included the
+shared segment sizing, checkpoint and payload storage changes. The
+paired comparison ran three 400-operation rounds per cell with
+1 KiB incompressible values. The table reports median throughput,
+median per-round p99 and kernel-accounted process write bytes per byte
+of acknowledged payload.
+
+| Clients | Mode | Writes/s | Write p99 | Warm read p99 | Process write bytes / payload byte |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | MatrixObject shared | 88.5 | 21.971 ms | 0.150 ms | 52.80 |
+| 1 | Data-Raft | 71.2 | 22.489 ms | 0.262 ms | 66.94 |
+| 8 | MatrixObject shared | 458.8 | 102.044 ms | 0.336 ms | 9.09 |
+| 8 | Data-Raft | 266.0 | 46.661 ms | 0.603 ms | 21.66 |
+
+At eight clients the shared store delivered 1.72× the write throughput
+and used 58% fewer process write bytes per payload byte. Write p99 was
+2.19× data-Raft. Each of the three one-client shared rounds issued 403
+WAL appends. The three eight-client rounds issued 66, 65 and 61.
+
+A separate allocation-instrumented round measured the participating
+processes once per cell.
+
+| Clients | Mode | Allocator calls / write | Heap bytes requested / write |
+| ---: | --- | ---: | ---: |
+| 1 | MatrixObject shared | 3891.4 | 876262 |
+| 1 | Data-Raft | 838.4 | 151637 |
+| 8 | MatrixObject shared | 406.8 | 104280 |
+| 8 | Data-Raft | 362.5 | 104091 |
+
+The eight-client shared run used 12% more allocator calls than data-Raft
+and requested within 0.2% of its heap bytes per write. The one-client
+shared run still used about 4.6× as many calls and requested about 5.8×
+as many bytes.
+
+The same release binary passed the fresh-node recovery gate with no
+override and no local files outside process logging on either node.
+After the writer was killed, the new node recovered the exact list,
+feature, sequence, queued write, dumped record, attachment bytes and
+engine resource range. This build predates the ingestion-ledger PR.
