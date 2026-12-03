@@ -1034,16 +1034,23 @@ fn a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barri
     }
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
         let _reset = ResetTorn;
+        let _placement = crate::engine::value_once_in_test(false);
         assert!(wal_single_barrier(), "this control requires default recovery");
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "indexes");
         engine.wal_store.disable_background_flush_for_test();
         let (bucket, live) = clean_expiry_claim_owner(&engine);
-        let base = crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
+        let base_frontier = engine.index_log_store.dumped_wal_sequence(1).unwrap()
+            .expect("the seed must have a durable Index frontier");
+        let base_index = engine.index_log_store.read_range(1, 0, u64::MAX).unwrap();
+        assert!(!base_index.is_empty());
+        assert!(crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
             &engine.index_dir, 1,
-        ).expect("the seed must have a real durable manifest");
+        ).is_none(), "a completing dump writes bucket records, not a manifest file");
         let before = engine.wal_store.raw_stats(1);
         assert!(before.writes > 0 && before.last_sequence > 0);
+        assert_eq!(base_frontier.0, before.last_sequence,
+            "the physical seed must be covered before the retained deletion");
         assert_eq!(sweep_claim_victim(&engine).unwrap().expired_records_removed, 1);
         let admitted = engine.wal_store.raw_stats(1);
         assert_eq!(admitted.last_sequence, before.last_sequence + 1);
@@ -1055,11 +1062,9 @@ fn a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barri
         let error = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap_err();
         assert_eq!(error.code, "slot_dump_failed");
         assert!(error.message.contains("wal barrier failed before dump publication"), "{error:?}");
-        let failed = crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
-            &engine.index_dir, 1,
-        ).unwrap();
-        assert_eq!(failed.manifest_id, base.manifest_id);
-        assert_eq!(failed.wal_sequence, base.wal_sequence);
+        assert_eq!(engine.index_log_store.dumped_wal_sequence(1).unwrap(), Some(base_frontier));
+        assert_eq!(engine.index_log_store.read_range(1, 0, u64::MAX).unwrap(), base_index,
+            "a failed WAL barrier cannot append bucket records or a new frontier");
         assert_deletion_claim(&engine, bucket, admitted.last_sequence);
         assert!(engine.wal_store.raw_stats(1).last_flushed_sequence < admitted.last_sequence);
 
@@ -1077,9 +1082,11 @@ fn a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barri
         assert_deletion_claim(&engine, bucket, admitted.last_sequence);
         assert_eq!(engine.wal_store.raw_stats(1).last_sequence, admitted.last_sequence);
         assert!(engine.wal_store.raw_stats(1).last_flushed_sequence < admitted.last_sequence);
-        assert_eq!(crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
+        assert_eq!(engine.index_log_store.dumped_wal_sequence(1).unwrap(), Some(base_frontier));
+        assert_eq!(engine.index_log_store.read_range(1, 0, u64::MAX).unwrap(), base_index);
+        assert!(crate::engine::bucket_dump_io::latest_bucket_dump_manifest_shared_at(
             &engine.index_dir, 1,
-        ).unwrap().manifest_id, base.manifest_id);
+        ).is_none());
 
         crate::wal::set_torn_batch_write(-1);
         engine.wal_store.commit_barrier(1, admitted.last_sequence).unwrap();
@@ -1087,15 +1094,20 @@ fn a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barri
         assert_eq!(engine.wal_store.raw_stats(1).last_sequence, admitted.last_sequence,
             "retry must settle the original deletion, not append another one");
         let complete = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
-        assert_ne!(complete.manifest_id, base.manifest_id);
         assert_eq!(complete.wal_sequence, admitted.last_sequence);
+        assert!(complete.index_bytes.is_empty(), "completion carries no whole-image copy");
+        let complete_frontier = engine.index_log_store.dumped_wal_sequence(1).unwrap().unwrap();
+        assert_eq!(complete_frontier.0, admitted.last_sequence);
+        assert!(complete_frontier.0 > base_frontier.0);
+        assert_ne!(engine.index_log_store.read_range(1, 0, u64::MAX).unwrap(), base_index,
+            "successful retry must record the deletion and its frontier in the Index");
         let retry_plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(retry_plan.safe_to_reclaim, "{retry_plan:?}");
         let retry = engine.apply_storage_wal_reclaim(retry_plan);
         assert!(retry.applied, "{retry:?}");
         assert_eq!(value(&engine, CLAIM_VICTIM), None);
         assert_eq!(value(&engine, &live), Some(b"keep".to_vec()));
-        drop(complete); drop(failed); drop(base); drop(engine);
+        drop(complete); drop(engine);
         let restored = engine_at(dir.path(), "indexes");
         assert!(restored.load_shard_with(claim_load_request()).status.ok);
         assert_eq!(value(&restored, CLAIM_VICTIM), None);
