@@ -72,6 +72,86 @@ fn valid_upload_token(token: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn hash_payload(
+    reader: &mut impl std::io::Read,
+    mut visit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<(u64, u64)> {
+    let mut hash = hashing::stable_object_hash_begin();
+    let mut size = 0u64;
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let bytes = &buffer[..read];
+        hashing::stable_object_hash_update(&mut hash, bytes);
+        visit(bytes)?;
+        size += read as u64;
+    }
+    // Mix in the length, including for repeating data.
+    hashing::stable_object_hash_update_u64_decimal(&mut hash, size);
+    Ok((size, hash))
+}
+
+pub(crate) fn import_local_resources(index_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let local_root = index_dir.join("resources");
+    let tenants = match std::fs::read_dir(local_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let remote_root = index_dir.join("indexlogs/resources");
+    for tenant in tenants {
+        let tenant = tenant?;
+        if !tenant.file_type()?.is_dir() {
+            continue;
+        }
+        let name = tenant.file_name();
+        let Some(tenant_name) = name.to_str() else { continue; };
+        for source in std::fs::read_dir(tenant.path())? {
+            let source = source?;
+            let name = source.file_name();
+            let Some(hash_name) = name.to_str().and_then(|name| name.strip_suffix(".bin")) else {
+                continue;
+            };
+            let uri = format!("{RESOURCE_BLOB_URI_PREFIX}{tenant_name}/{hash_name}");
+            let Some((_, expected_hash)) = parse_resource_blob_uri(&uri) else { continue; };
+            if !source.file_type()?.is_file() {
+                continue;
+            }
+            let parent = remote_root.join(tenant_name);
+            let remote = parent.join(name);
+            match storage::metadata(&remote) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
+            }
+            let staging = remote_root.join(STAGING_DIR);
+            storage::create_dir_all(&staging)?;
+            storage::create_dir_all(&parent)?;
+            let temp = staging.join(format!("{}.part", uuid::Uuid::new_v4()));
+            let result = (|| {
+                let mut source_file = std::fs::File::open(source.path())?;
+                let mut destination = storage::create_new(&temp)?;
+                let (_, actual_hash) = hash_payload(&mut source_file, |bytes| destination.write_all(bytes))?;
+                if actual_hash != expected_hash {
+                    return Err(Error::new(ErrorKind::InvalidData, format!("resource payload hash mismatch: {uri}")));
+                }
+                destination.sync_all()?;
+                storage::rename(&temp, &remote)
+            })();
+            if result.is_err() {
+                let _ = storage::remove(&temp);
+            }
+            result?;
+        }
+    }
+    Ok(())
+}
+
 impl TemporalEngine {
     fn resource_blob_root(&self) -> PathBuf {
         let index_log_root = self.index_dir.join("indexlogs");
@@ -140,22 +220,7 @@ impl TemporalEngine {
             ));
         }
         let staged = self.resource_blob_staging_path(token);
-        let mut file = storage::open_read(&staged)?;
-        let mut hash = hashing::stable_object_hash_begin();
-        let mut size = 0u64;
-        let mut buffer = vec![0u8; 256 * 1024];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hashing::stable_object_hash_update(&mut hash, &buffer[..read]);
-            size += read as u64;
-        }
-        // Mix the length in so a truncation of a repeating payload cannot collide with the
-        // original.
-        hashing::stable_object_hash_update_u64_decimal(&mut hash, size);
-        drop(file);
+        let (size, hash) = hash_payload(&mut storage::open_read(&staged)?, |_| Ok(()))?;
         let final_path = self.resource_blob_path(tenant_hash, hash);
         storage::create_dir_all(final_path.parent().expect("blob path has a parent"))?;
         let file = storage::open_read(&staged)?;

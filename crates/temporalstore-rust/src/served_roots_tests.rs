@@ -187,6 +187,28 @@ fn engine_resource_payloads_survive_a_new_node_directory() {
     stop_shared_roots(&roots);
 }
 
+#[test]
+fn upgrading_in_place_imports_published_resource_payloads() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024, node.cache.clone(), node.blocks.clone(), node.indexes.clone(),
+    );
+    let (_, _, hash) = engine.resource_blob_put(7, b"existing resource").unwrap();
+    let pending = engine.resource_blob_begin(7).unwrap();
+    engine.resource_blob_append(&pending, b"unpublished").unwrap();
+    drop(engine);
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("resource-upgrade", 1, None);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&node);
+    assert_eq!(engine.resource_blob_fetch(7, hash, 0, 0).unwrap().0, b"existing resource");
+    let missing = engine.resource_blob_commit(7, &pending).unwrap_err();
+    assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));
