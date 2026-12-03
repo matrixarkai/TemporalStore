@@ -313,6 +313,9 @@ int ts_navy_v1_remove(navy::AbstractCache* cache, const char* key,
 
 int ts_navy_v1_reset(navy::AbstractCache* cache) noexcept {
   try {
+    // Return buffers for partially filled regions before the allocator
+    // forgets which regions own them.
+    cache->flush();
     cache->reset();
     return 0;
   } catch (...) {
