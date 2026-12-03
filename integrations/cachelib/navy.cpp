@@ -4,6 +4,7 @@
 #include <cachelib/allocator/nvmcache/NavySetup.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <condition_variable>
@@ -15,7 +16,7 @@
 #include <string_view>
 #include <cstdio>
 #include <exception>
-#include <future>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -194,34 +195,101 @@ struct NavyRead {
 int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
                         size_t count, void* context,
                         void (*copy)(void*, size_t, const uint8_t*, size_t)) noexcept {
-  using ReadResult = std::pair<navy::Status, navy::Buffer>;
-  std::vector<std::future<ReadResult>> pending;
+  if (count == 0) {
+    return 0;
+  }
+  struct ReadResult {
+    navy::Status status{navy::Status::NotFound};
+    navy::Buffer bytes;
+    std::atomic_flag claimed{};
+  };
+  struct Batch {
+    std::string keys;
+    std::unique_ptr<ReadResult[]> results;
+    // The initial count keeps the batch open while submissions are in progress.
+    std::atomic<size_t> remaining{1};
+
+    void complete(size_t index, navy::Status status, navy::Buffer bytes) {
+      auto& entry = results[index];
+      if (entry.claimed.test_and_set(std::memory_order_relaxed)) {
+        return;
+      }
+      entry.status = status;
+      entry.bytes = std::move(bytes);
+      finish();
+    }
+
+    void finish() {
+      // The release chain publishes every completed slot to the waiting caller.
+      if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        remaining.notify_one();
+      }
+    }
+
+    void wait() {
+      for (auto pending = remaining.load(std::memory_order_acquire); pending != 0;
+           pending = remaining.load(std::memory_order_acquire)) {
+        remaining.wait(pending, std::memory_order_acquire);
+      }
+    }
+  };
+  std::shared_ptr<Batch> batch;
+  size_t first = 0;
   int outcome = 0;
   try {
-    pending.reserve(count);
-    for (size_t index = 0; index < count; ++index) {
-      auto key = std::make_shared<std::string>(reads[index].key, reads[index].key_size);
-      auto hashed = keyOf(key->data(), key->size());
-      auto completion = std::make_shared<std::promise<ReadResult>>();
-      auto ready = completion->get_future();
-      if (!cache->couldExist(hashed)) {
-        completion->set_value(ReadResult{navy::Status::NotFound, navy::Buffer{}});
-      } else {
-        // Navy retains hashed's view until the job is done.
-        cache->lookupAsync(hashed,
-            [key, completion](navy::Status status, facebook::cachelib::HashedKey,
-                              navy::Buffer bytes, uint32_t) mutable {
-              completion->set_value({status, std::move(bytes)});
-            });
+    while (first < count && !cache->couldExist(keyOf(reads[first].key, reads[first].key_size))) {
+      ++first;
+    }
+    if (first == count) {
+      return 0;
+    }
+    batch = std::make_shared<Batch>();
+    batch->results = std::make_unique<ReadResult[]>(count);
+    size_t total_key_bytes = 0;
+    for (size_t index = first; index < count; ++index) {
+      if (reads[index].key_size > batch->keys.max_size() - total_key_bytes) {
+        return -1;
       }
-      pending.push_back(std::move(ready));
+      total_key_bytes += reads[index].key_size;
+    }
+    batch->keys.reserve(total_key_bytes);
+    for (size_t index = first; index < count; ++index) {
+      batch->keys.append(reads[index].key, reads[index].key_size);
+    }
+    size_t offset = 0;
+    for (size_t index = first; index < count; ++index) {
+      const auto size = reads[index].key_size;
+      const auto hashed = keyOf(batch->keys.data() + offset, size);
+      offset += size;
+      if (index != first && !cache->couldExist(hashed)) {
+        continue;
+      }
+      batch->remaining.fetch_add(1, std::memory_order_relaxed);
+      try {
+        // The callback owns the batch and keeps Navy's view of the key alive.
+        cache->lookupAsync(hashed,
+            [batch, index](navy::Status status, facebook::cachelib::HashedKey,
+                           navy::Buffer bytes, uint32_t) {
+              batch->complete(index, status, std::move(bytes));
+            });
+      } catch (...) {
+        batch->complete(index, navy::Status::NotFound, navy::Buffer{});
+        throw;
+      }
     }
   } catch (...) {
     outcome = -1;
   }
-  for (size_t index = 0; index < pending.size(); ++index) {
+  if (!batch || !batch->results) {
+    return outcome;
+  }
+  batch->finish();
+  batch->wait();
+  for (size_t index = first; index < count; ++index) {
     try {
-      auto [status, bytes] = pending[index].get();
+      const auto& entry = batch->results[index];
+      const auto status = entry.status;
+      const auto& bytes = entry.bytes;
       if (status == navy::Status::Ok) {
         copy(context, index, bytes.data(), bytes.size());
       } else if (status != navy::Status::NotFound && outcome == 0) {
