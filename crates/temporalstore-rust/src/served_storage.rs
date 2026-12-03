@@ -909,7 +909,7 @@ impl FileState {
 #[derive(Clone, Default)]
 struct Directory {
     /// The record's bytes as last written (or loaded): the swap's expected value.
-    written: Option<Vec<u8>>,
+    written: Option<Bytes>,
     owner_epoch: u64,
     next_object: u64,
     names: BTreeMap<String, u64>,
@@ -952,13 +952,14 @@ impl Directory {
     }
 
     fn record(&self) -> Vec<u8> {
+        let empty = FileState::default();
         ServedDirectoryRecord {
             next_object: self.next_object,
             files: self
                 .names
                 .iter()
                 .map(|(name, file)| {
-                    let state = self.files.get(file).cloned().unwrap_or_default();
+                    let state = self.files.get(file).unwrap_or(&empty);
                     ServedFileRecord {
                         name: name.clone(),
                         file: *file,
@@ -1179,7 +1180,7 @@ impl ServedRoot {
         let loaded = {
             let key = key.clone();
             match served.call(move |store| async move { store.get(&key).await }) {
-                Ok(bytes) => Some(bytes.to_vec()),
+                Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
             }
@@ -1188,7 +1189,7 @@ impl ServedRoot {
         let or_loaded = |micros: u64| if micros == 0 { loaded_at } else { micros };
         let mut directory = Directory::default();
         if let Some(bytes) = loaded {
-            let record = ServedDirectoryRecord::decode(bytes.as_slice())
+            let record = ServedDirectoryRecord::decode(bytes.as_ref())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {error}")))?;
             directory.owner_epoch = record.owner_epoch;
             directory.next_object = record.next_object;
@@ -1377,10 +1378,10 @@ impl ServedRoot {
     /// The caller keeps `next` only when this succeeds.
     fn publish(&self, next: &mut Directory) -> io::Result<()> {
         self.check_fence()?;
-        let record = next.record();
-        let expected = next.written.clone().map(Bytes::from);
+        let record = Bytes::from(next.record());
+        let expected = next.written.clone();
         let key = self.directory_key();
-        let new = Bytes::from(record.clone());
+        let new = record.clone();
         match self.call_raw(move |store| async move { store.compare_and_swap(&key, expected, new).await }) {
             Ok(()) => {
                 self.count(|c| &c.directory_swaps, 1);
