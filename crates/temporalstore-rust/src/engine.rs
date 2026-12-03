@@ -7854,6 +7854,7 @@ fn atomic_write_bytes_synced_metadata(
             return Err(std::io::Error::other("local file identity is unavailable for a shared checkpoint"));
         }
         let result = (|| {
+            crate::served_storage::create_dir_all(parent)?;
             let mut file = crate::served_storage::create_new(&temp_path)?;
             file.write_all(bytes)?;
             file.sync_all()?;
