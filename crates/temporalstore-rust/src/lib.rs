@@ -88,6 +88,7 @@ pub mod telemetry;
 pub mod types;
 pub mod fault;
 pub mod wal;
+pub mod served_roots;
 /// What an append costs per record and what a replay costs per log -- tests only.
 #[cfg(test)]
 mod wal_batch_roll;

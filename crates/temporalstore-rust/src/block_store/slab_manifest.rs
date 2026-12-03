@@ -6,7 +6,6 @@
 use super::*;
 use super::slab_ids::*;
 use super::slab_manifest_wire::decode_slab_manifest;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -116,7 +115,7 @@ pub(super) fn load_slab_manifest_at(
     tally: &mut BlockStoreReadTally,
 ) -> Result<SlabCatalog, BlockStoreError> {
     let path = slab_manifest_path(root);
-    if !path.exists() {
+    if !crate::served_storage::try_exists(&path)? {
         return Ok(SlabCatalog::new());
     }
     let raw = read_block_store_file(&path, tally)?
@@ -322,7 +321,7 @@ fn reconcile_with_reports(
                 return true;
             };
             let path = slab_path_of(root, slab.owner_shard_id, *block_slab_id);
-            let Ok(meta) = std::fs::metadata(&path) else {
+            let Ok(meta) = crate::served_storage::metadata(&path) else {
                 return true;
             };
             if meta.len() != slab.physical_bytes {
@@ -566,7 +565,7 @@ pub(super) fn persist_slab_manifest(
     slabs: &SlabCatalog,
     stats: &mut BlockStoreStats,
 ) -> Result<(), BlockStoreError> {
-    if durable_namespace::marker(root).try_exists()? {
+    if crate::served_storage::try_exists(durable_namespace::marker(root))? {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "identity manifest cannot be replaced by a descriptor-only cache").into());
     }
     let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, slabs.values());
@@ -582,7 +581,7 @@ pub(super) fn persist_slab_manifest_with_identity(
 }
 
 fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockStoreStats, identity: bool) -> Result<(), BlockStoreError> {
-    std::fs::create_dir_all(root)?;
+    crate::served_storage::create_dir_all(root)?;
     let path = slab_manifest_path(root);
     let temp_path = path.with_extension(format!(
         "tmp.{}",
@@ -598,7 +597,7 @@ fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockSto
     #[cfg(test)]
     if identity { durable_namespace::note_publication(); }
     {
-        let mut temp = CountedFileWrites(std::fs::File::create(&temp_path)?);
+        let mut temp = CountedFileWrites(crate::served_storage::create(&temp_path)?);
         temp.write_all(&bytes)?;
         temp.flush()?;
         // `sync_all` on the `File` itself. Nothing is buffered above it, so what is made durable
@@ -609,7 +608,7 @@ fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockSto
         if identity { durable_namespace::note_metadata_sync(); }
         temp.0.sync_all()?;
     }
-    std::fs::rename(&temp_path, &path)?;
+    crate::served_storage::rename(&temp_path, &path)?;
     #[cfg(test)]
     catalog_publication::publication_error("directory_sync")?;
     if identity { durable_namespace::sync_dir(root)?; } else { sync_parent_dir(&path)?; }
