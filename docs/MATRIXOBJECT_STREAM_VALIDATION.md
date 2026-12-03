@@ -248,3 +248,21 @@ attachments. Interrupted attachment replacement preserved the old bytes.
 Deletion and inventory checks passed and both node instances had zero
 local files under the served roots. A separate 32-command batch trial
 measured 389.4 acknowledged writes/s and 27.250 ms median per request.
+
+
+### Shared WAL flush interval
+
+The combined binaries ran three 400-write rounds per cell at 1, 2 and 4 ms
+using the existing WAL group-flush interval setting. The two 2 ms runs
+bracketed the alternatives. These are per-cell medians.
+
+| Interval | Writes/s (1 client) | Write p99 (1 client) | Writes/s (8 clients) | Write p99 (8 clients) |
+| --- | ---: | ---: | ---: | ---: |
+| 2 ms (first baseline) | 83.9 | 26.384 ms | 78.9 | 177.514 ms |
+| 1 ms | 76.1 | 24.577 ms | 76.6 | 186.439 ms |
+| 4 ms | 79.9 | 42.334 ms | 82.6 | 213.861 ms |
+| 2 ms (repeated baseline) | 81.6 | 24.654 ms | 83.6 | 178.569 ms |
+
+Process write amplification ranged from 52.35 to 52.77 bytes per payload byte
+across the eight cells. Neither alternative improved eight-client p99.
+The group-flush interval remains 2 ms.
