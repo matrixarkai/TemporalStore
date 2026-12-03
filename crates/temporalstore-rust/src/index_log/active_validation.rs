@@ -840,6 +840,14 @@ impl LocalIndexLogStore {
         index_log_path(&inner.root, shard)
     }
 
+    pub(crate) fn active_validation_span_cached_for_test(&self, shard: crate::types::ShardId) -> bool {
+        self.stream(shard).lock().unwrap().active_span_by_shard.contains_key(&shard)
+    }
+
+    pub(crate) fn clear_active_validation_span_for_test(&self, shard: crate::types::ShardId) {
+        self.stream(shard).lock().unwrap().active_span_by_shard.remove(&shard);
+    }
+
     pub(crate) fn validation_source_path_for_test(&self, shard: crate::types::ShardId) -> PathBuf {
         let stream = self.stream(shard);
         let inner = stream.lock().unwrap();

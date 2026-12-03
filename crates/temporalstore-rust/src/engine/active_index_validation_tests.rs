@@ -402,13 +402,60 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
     drop(log);
     let engine = TemporalEngine::with_local_dirs(1 << 20, root.path().join("cache2"), root.path().join("blocks"), root.path().join("indexes"));
     engine.load_shard(1);
+    let log = engine.index_log_store();
+    // Recovery may seed this optimization. Exercise the uncached-span producer
+    // without changing any accepted sequence, root, file identity or queued work.
+    log.clear_active_validation_span_for_test(1);
+    assert!(!log.active_validation_span_cached_for_test(1));
     engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    assert!(engine.checkpoint_publications.current_catalog_prefix(1).is_none(),
+        "no-write setup did not produce a new retirement root");
+    assert!(!log.active_validation_span_cached_for_test(1));
+    let address = || engine.shards.with_state(1, |state| {
+        collect_live_block_entries(state.unwrap()).into_iter()
+            .find(|entry| entry.kind.as_str() == "string" && entry.object_key.as_ref() == "active-0")
+            .expect("real active-0 placement").address
+    });
+    let before_address = address();
+    let before_wal = engine.write_ahead_log_store().stats(1).last_sequence;
+    {
+        struct RestoreFull(bool);
+        impl Drop for RestoreFull {
+            fn drop(&mut self) { crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.set(self.0)); }
+        }
+        let _full = RestoreFull(crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.replace(true)));
+        let _placement = crate::engine::value_once_in_test(false);
+        let response = engine.execute_durable(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: "active-0".into(), value: vec![0; 96] },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+    let accepted_wal = engine.write_ahead_log_store().raw_stats(1).last_sequence;
+    assert_eq!(accepted_wal, before_wal + 1);
+    let physical_address = address();
+    assert_ne!(physical_address, before_address, "the same-value write must really place a new block");
+    assert!(!crate::wal_record::is_wal_resident(physical_address.block_slab_id()));
+    let accepted_index = log.stats_without_rescan(1).last_sequence;
+    assert!(accepted_index > 0);
+    assert!(!log.active_validation_span_cached_for_test(1),
+        "the acknowledged producer must not depend on a prewarmed span cache");
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    assert!(manifest.index_log_sequence >= accepted_index);
     assert!(engine.checkpoint_publications.current_catalog_prefix(1).unwrap().authority.is_periodic_root(),
         "a cold append receipt, not a warm span cache, must qualify this root");
-    let log = engine.index_log_store();
+    let plan = engine.storage_wal_reclaim_plan(1, [], []);
+    assert!(plan.safe_to_reclaim, "{plan:?}");
+    let records = log.read_delta_records(1, 0).unwrap();
+    let receipts: Vec<_> = records.iter().filter(|record| record.applied_wal_sequence == Some(accepted_wal)
+        && record.items.iter().any(|item| item.object_key.as_ref() == "active-0"
+            && item.entry.as_ref() == Some(&physical_address))).collect();
+    assert_eq!(receipts.len(), 1, "the acknowledged physical write needs its own real Index receipt");
+    assert!(receipts[0].sequence > 0 && receipts[0].sequence <= manifest.index_log_sequence);
     let physical = frames(&path);
     assert!(physical >= log.record_count(1).unwrap() + 3);
-    assert!(matches!(start(&engine, 2), CatalogPrefixStep::Active(Step::Pending { physical_frames: 2 })));
+    assert_eq!(physical, records.len() + 3, "all three actual whitespace frames remain in the source");
+    assert!(matches!(engine.start_periodic_index_prefix(&plan, 2).unwrap().unwrap(),
+        CatalogPrefixStep::Active(Step::Pending { physical_frames: 2 })));
     let (read, _) = finish(&engine, 2, 2);
     assert_eq!(read, 2 * physical);
     check(&engine);
@@ -430,6 +477,8 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
     assert_eq!(log.active_validation_files_for_test(), 32);
     drop(engine);
     assert_eq!(log.active_validation_files_for_test(), 0);
+    drop(log);
+    reopen(root.path());
 }
 
 #[test]
