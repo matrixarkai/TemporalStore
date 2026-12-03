@@ -40,6 +40,17 @@ pub(super) struct ReadGuard { owner: Arc<Owner>, store: usize, slab: u64, genera
 impl ReadGuard {
     pub(super) fn generation(&self) -> u64 { self.generation }
 
+    #[cfg(test)]
+    pub(super) fn durable_token(&self, store: &BlockStore, slab: u64) -> Option<String> {
+        let state = self.owner.state.lock().expect("slab operation state poisoned");
+        match &state.binding {
+            durable_namespace::Binding::Root { token } if self.current_root(&state, store, slab) => {
+                Some(token.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn current_root(&self, state: &State, store: &BlockStore, slab: u64) -> bool {
         self.store == store.store_id() && self.slab == slab
             && state.active == 0 && state.readers != 0
@@ -53,7 +64,11 @@ impl ReadGuard {
         self.current_root(&state, store, slab)
     }
 
-    pub(super) fn require_open_root(&self, store: &BlockStore, file: &crate::served_storage::StorageFile) -> Result<(), BlockStoreError> {
+    pub(super) fn verify_open_root(
+        &self,
+        store: &BlockStore,
+        file: &crate::served_storage::StorageFile,
+    ) -> Result<(String, crate::served_storage::StorageMetadata), BlockStoreError> {
         let token = {
             let state = self.owner.state.lock().expect("slab operation state poisoned");
             if !self.current_root(&state, store, self.slab) {
@@ -68,7 +83,10 @@ impl ReadGuard {
             };
             token.clone()
         };
-        durable_namespace::require_open_alias(&store.read_view.root, self.slab, &token, file)
+        let metadata = durable_namespace::verified_open_alias_metadata(
+            &store.read_view.root, self.slab, &token, file,
+        )?;
+        Ok((token, metadata))
     }
 }
 

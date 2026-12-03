@@ -236,4 +236,14 @@ int ts_navy_v1_flush(navy::AbstractCache* cache) noexcept {
   }
 }
 
+int ts_navy_v1_persist(navy::AbstractCache* cache) noexcept {
+  try {
+    cache->flush();
+    cache->persist();
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 }  // extern "C"

@@ -19,10 +19,25 @@ fn collected(store: &BlockStore) {
 #[test]
 fn restart_restores_exact_current_among_same_id_histories() {
     let root = tempfile::tempdir().unwrap();
+    let second_token;
+    let second_key;
     {
         let store = BlockStore::new(root.path());
         collected(&store);
+        let first_token = store.catalog().namespace.history.values()
+            .find(|entry| entry.id == 0).unwrap().token.clone();
         store.install_slab(0, b"second incarnation").unwrap();
+        second_token = store.catalog().namespace.current[&0].object().unwrap().to_owned();
+        assert_ne!(first_token, second_token);
+        let guard = store.slab_read_guard(0).unwrap();
+        assert_eq!(guard.durable_token(&store, 0), Some(second_token.clone()));
+        assert_eq!(guard.durable_token(&store, 1), None);
+        second_key = block_cache::BlockCache::durable_slab_key(&second_token, 0, 0, 0, 8);
+        assert_ne!(
+            second_key,
+            block_cache::BlockCache::durable_slab_key(&first_token, 0, 0, 0, 8),
+        );
+        drop(guard);
         store
             .gc_slabs_before_with_live_refs_delayed_destroy(1, [1])
             .unwrap();
@@ -34,6 +49,11 @@ fn restart_restores_exact_current_among_same_id_histories() {
         .unwrap();
     assert_eq!(report.restored_block_slab_ids, vec![0]);
     assert_eq!(reopened.read_slab(0).unwrap(), b"second incarnation");
+    assert_eq!(reopened.catalog().namespace.current[&0].object(), Some(second_token.as_str()));
+    let guard = reopened.slab_read_guard(0).unwrap();
+    let token = guard.durable_token(&reopened, 0).unwrap();
+    assert_eq!(second_key, block_cache::BlockCache::durable_slab_key(&token, 0, 0, 0, 8));
+    drop(guard);
     reopened.purge_delayed_destroy_slabs_older_than(0).unwrap();
     assert_eq!(reopened.read_slab(0).unwrap(), b"second incarnation");
     drop(reopened);
@@ -41,6 +61,81 @@ fn restart_restores_exact_current_among_same_id_histories() {
         BlockStore::new(root.path()).read_slab(0).unwrap(),
         b"second incarnation"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn durable_block_cache_reads_require_a_committed_sealed_source() {
+    let root = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = block_cache::BlockCache::for_test(cache_dir.path());
+    let store = BlockStore::new(root.path());
+    let first = store.append_block_of_object_for_shard(42, b"sealed", None, None, 0).unwrap();
+    assert_eq!(store.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().lookups, 0);
+    store.roll_slab_for_shard(42).unwrap();
+    let active = store.append_block_of_object_for_shard(42, b"active", None, None, 1).unwrap();
+    store.sync_durable().unwrap();
+    let reopened = store.reopen_adopting_for_test();
+    assert_eq!(reopened.read_block_cached_durable(&cache, 42, &active).unwrap(), b"active");
+    assert_eq!(cache.stats().lookups, 0);
+    assert_eq!(reopened.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().fills, 1);
+    let reopened = reopened.reopen_adopting_for_test();
+    assert_eq!(reopened.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().hits, 1);
+    let file = std::fs::OpenOptions::new().write(true)
+        .open(reopened.slab_file(first.block_slab_id())).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+    file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    assert_eq!(reopened.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().lookups, 3);
+    assert_eq!(cache.stats().hits, 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires a CacheLib Navy bridge with persistence symbols"]
+fn navy_block_cache_factory_reopens_verified_sealed_records() {
+    let root = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").unwrap();
+    let config = block_cache::BlockCacheConfig {
+        enabled: true,
+        memory_bytes: 0,
+        pmem_bytes: 0,
+        ssd_bytes: 128 << 20,
+        dir: cache_dir.path().to_path_buf(),
+    };
+    let open_cache = || block_cache::BlockCache::open_matrixcache_navy_recovery(
+        &config, Path::new(&library), root.path(), 0,
+    ).unwrap().unwrap();
+    let store = BlockStore::new(root.path());
+    let first = store.append_block_of_object_for_shard(42, b"sealed", None, None, 0).unwrap();
+    store.roll_slab_for_shard(42).unwrap();
+    let active = store.append_block_of_object_for_shard(42, b"active", None, None, 1).unwrap();
+    store.sync_durable().unwrap();
+    let store = store.reopen_adopting_for_test();
+    let cache = open_cache();
+    let unrelated = tempfile::tempdir().unwrap();
+    assert!(!BlockStore::new(unrelated.path()).attach_block_cache(cache.clone()));
+    assert!(store.attach_block_cache(cache.clone()));
+    assert_eq!(store.read_block_cached(42, &active).unwrap(), b"active");
+    assert_eq!(cache.stats().fills, 0);
+    assert_eq!(store.read_block_cached(42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().fills, 1);
+    cache.shutdown_matrixcache_navy_recovery().unwrap();
+    assert!(cache.shutdown_matrixcache_navy_recovery().is_err());
+    assert_eq!(store.read_block_cached(42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().fills, 1);
+    drop(cache);
+
+    let reopened = store.reopen_adopting_for_test();
+    let cache = open_cache();
+    assert!(reopened.attach_block_cache(cache.clone()));
+    assert_eq!(reopened.read_block_cached(42, &first).unwrap(), b"sealed");
+    assert_eq!(cache.stats().disk_hits, 1);
+    assert_eq!(cache.stats().fills, 0);
 }
 
 #[test]

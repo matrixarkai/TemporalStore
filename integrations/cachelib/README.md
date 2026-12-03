@@ -82,6 +82,21 @@ synchronous writes when full. A read can miss before its pending fill is
 drained and will read the slab as usual. Omit the setting or use `0` for
 synchronous fills.
 
+### Keep the Navy cache across a clean restart
+
+Build the Linux data server with `--features navy-recovery` and rebuild the
+native bridge with the Navy persistence entry point. Set
+`TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED=true` and give `TS_BLOCK_CACHE_DIR` a
+dedicated local directory for this BlockStore. Keep both directories across
+restarts. Recovery requires locally served slabs and a single BlockStore
+root, so it is unavailable with shared served roots or `TS_SERVER_RAFT=true`.
+
+SIGTERM and SIGINT stop new HTTP accepts and drain the cache before publishing
+its clean-stop marker. The next process reuses validated entries for sealed
+slabs. If the process is killed before publishing the marker or validation
+fails, the next process starts with a cold cache and reads from the durable
+slabs. Use the `disk_hits` and `fills` samples in
+`temporalstore_block_cache_operations_total` to verify reuse.
 
 ## Measure reads
 
