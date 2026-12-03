@@ -92,10 +92,25 @@ impl BlockStore {
     /// an unknown is never a reason to skip a round.
     pub fn reclaim_gate(&self, threshold_basis_points: u64) -> ReclaimGate {
         let inner = self.inner.lock().expect("block store lock poisoned");
+        // A SLAB ALREADY SET ASIDE OR PURGED IS NOT COLLECTABLE, and counting it (all its logical
+        // bytes, none live) held the gate due while anything sat in quarantine, so every idle call
+        // of every shard built a round.
+        #[cfg(test)]
+        let counts_set_aside = std::env::var_os("TS_PLANT_GATE_COUNTS_QUARANTINE").is_some();
+        #[cfg(not(test))]
+        let counts_set_aside = false;
+        let set_aside = |state: &BlockStoreSlabState| {
+            !counts_set_aside
+                && matches!(state, BlockStoreSlabState::DelayedDestroy | BlockStoreSlabState::Purged)
+        };
+        let counted = |id: u64| {
+            !inner.protects_writer_slab(id)
+                && inner.slabs.get(&id).is_none_or(|slab| !set_aside(&slab.state))
+        };
         let logical: u64 = inner
             .slabs
             .iter()
-            .filter(|(id, _)| !inner.protects_writer_slab(**id))
+            .filter(|(id, slab)| !inner.protects_writer_slab(**id) && !set_aside(&slab.state))
             .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.logical_bytes));
         match self.live_tally(&inner) {
             // O(slabs in the catalog), one atomic read apiece; no shard guard.
@@ -103,7 +118,7 @@ impl BlockStore {
                 let live: u64 = inner
                     .slabs
                     .keys()
-                    .filter(|id| !inner.protects_writer_slab(**id))
+                    .filter(|id| counted(**id))
                     .filter_map(|id| tally.get(*id))
                     .fold(0_u64, |sum, slab| sum.saturating_add(slab.live_bytes));
                 evaluate_reclaim_gate(live, logical, true, threshold_basis_points)
@@ -111,7 +126,7 @@ impl BlockStore {
             Some(LiveTally::Published(published)) => {
                 let live: u64 = published
                     .iter()
-                    .filter(|(id, _)| !inner.protects_writer_slab(**id))
+                    .filter(|(id, _)| counted(**id))
                     .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.live_bytes));
                 evaluate_reclaim_gate(live, logical, true, threshold_basis_points)
             }
@@ -188,6 +203,57 @@ impl BlockStore {
                 && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
         });
         has_quarantined_slab
+    }
+
+    /// Record that `shard_id`'s purge checked these slabs of its own slice against the live set.
+    /// `checked` is the slice as listed BEFORE the purge, so a slab set aside while the purge ran
+    /// is not recorded as checked; of those, only the ones still in quarantine are kept.
+    pub(crate) fn note_owned_quarantine_checked(&self, shard_id: u64, checked: &[u64]) {
+        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        let still = checked
+            .iter()
+            .copied()
+            .filter(|id| {
+                inner.slabs.get(id).is_some_and(|slab| {
+                    slab.state == BlockStoreSlabState::DelayedDestroy
+                        && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
+                })
+            })
+            .collect::<BTreeSet<_>>();
+        inner.quarantine_owner_checked.insert(shard_id, still);
+    }
+
+    /// WHETHER `shard_id`'s OWN PURGE HAS NOTHING TO DO: every slab of its slice was checked by its
+    /// last complete purge and none can have aged past `min_age_ms`. An empty slice that was
+    /// recorded answers true. A shard with no record (a fresh process), a slab of the slice that
+    /// arrived since, a slab with no known arrival time and a `min_age_ms` of zero all answer
+    /// false, so every doubt costs a purge that looks.
+    pub(crate) fn owned_quarantine_waits_for_age(&self, shard_id: u64, min_age_ms: u64) -> bool {
+        if min_age_ms == 0 {
+            return false;
+        }
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let Some(checked) = inner.quarantine_owner_checked.get(&shard_id) else {
+            return false;
+        };
+        let now = now_unix_ms();
+        let waits = inner
+            .slabs
+            .iter()
+            .filter(|(_, slab)| {
+                slab.state == BlockStoreSlabState::DelayedDestroy
+                    && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
+            })
+            .all(|(id, _)| {
+                checked.contains(id)
+                    && match inner.namespace.current.get(id) {
+                        Some(durable_namespace::Binding::Quarantine { arrived_ms, .. }) => {
+                            now.saturating_sub(*arrived_ms) < min_age_ms
+                        }
+                        _ => false,
+                    }
+            });
+        waits
     }
 
     /// How much of each slab is still live, for EVERY slab -- not just the collectable ones.

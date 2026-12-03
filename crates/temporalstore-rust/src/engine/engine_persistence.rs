@@ -5,6 +5,24 @@
 use super::*;
 use crate::index_log::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 
+/// PROCESS-WIDE, as the drain plant is: an install may run on a thread other than the test's.
+#[cfg(test)]
+static INSTALL_KEEPS_SENDER_LOG_IDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static INSTALL_STAMPS_FRONTIER_ABOVE_ANCHOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// TEST ONLY: the install leaves the sender's log ids in the placements instead of rewriting them.
+#[cfg(test)]
+pub(crate) fn install_keeps_sender_log_ids_for_test(keep: bool) {
+    INSTALL_KEEPS_SENDER_LOG_IDS.store(keep, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// TEST ONLY: the install stamps the applied frontier one above the last record shipped.
+#[cfg(test)]
+pub(crate) fn install_stamps_frontier_above_anchor_for_test(above: bool) {
+    INSTALL_STAMPS_FRONTIER_ABOVE_ANCHOR.store(above, std::sync::atomic::Ordering::SeqCst);
+}
+
 // Only an owned durable image, before it is served or its WAL suffix is replayed.
 // Locators, deletion authority, generations, model maps and deadlines remain intact.
 pub(super) fn clear_durable_image_dirty_flags(shard: &mut ShardState) {
@@ -187,6 +205,99 @@ impl TemporalEngine {
         self.install_index_bytes(shard_id, &serialize_index(&snapshot), routing_range)
     }
 
+    /// Install an index that may name log-resident values, together with the log records those values
+    /// live in. With no records this is [`Self::install_index_bytes_in_empty_wal`], which refuses an
+    /// index that depends on log frames.
+    ///
+    /// With records: each is appended to this (empty) log at the sequence the sender gave it, the log
+    /// is made durable, and the index is installed with
+    ///   * its placements REWRITTEN to this log: a placement is a log id and a sequence, and the log id
+    ///     is a position in the sender's log, which this log does not share (it starts at the first
+    ///     record shipped). The sequence is shared, so each placement takes the log id this log gave
+    ///     the record at its sequence. A placement for a sequence the tail does not hold is refused.
+    ///   * its applied frontier set to the last record shipped, which the sender guarantees is its
+    ///     anchor: records after it are replayed on load, and this log numbers its next write after it.
+    pub(crate) fn install_index_bytes_with_log_tail(
+        &self,
+        shard_id: ShardId,
+        bytes: &[u8],
+        routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
+        log_tail: &[Vec<u8>],
+    ) -> Result<(), std::io::Error> {
+        if log_tail.is_empty() {
+            return self.install_index_bytes_in_empty_wal(shard_id, bytes, routing_range);
+        }
+        let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        if self.shards.handle(shard_id).is_some()
+            || self.wal_store.stats_without_rescan(shard_id).last_sequence != 0
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "an index with a log tail requires an unloaded shard and an empty local WAL"));
+        }
+        let mut snapshot = decode_index_bytes(bytes).map_err(|err| invalid(err.to_string()))?;
+        let mut log_id_of_sequence = std::collections::BTreeMap::<u64, u64>::new();
+        let mut last_sequence = 0u64;
+        for line in log_tail {
+            let record = crate::wal::decode_wal_line(line).map_err(|err| invalid(err.to_string()))?;
+            if record.shard_id != shard_id {
+                return Err(invalid(format!(
+                    "a log tail record belongs to shard {}, not shard {shard_id}", record.shard_id
+                )));
+            }
+            if record.sequence <= last_sequence {
+                return Err(invalid(format!(
+                    "the log tail is not in increasing sequence order: {} after {last_sequence}", record.sequence
+                )));
+            }
+            let sequence = record.sequence;
+            let report = self.wal_store.append_replayed_record(record).map_err(std::io::Error::other)?;
+            if !report.appended {
+                return Err(invalid(format!("the log tail record at sequence {sequence} was not appended")));
+            }
+            last_sequence = sequence;
+        }
+        // The tail is the only copy of the log-resident values on this node: durable before it serves.
+        self.wal_store.flush(shard_id).map_err(std::io::Error::other)?;
+        // WHERE EACH RECORD LANDED, READ BACK FROM THIS LOG. The append report's offset is a position in
+        // the active FILE (header included), not a log id, and the log id of a record is what a
+        // placement names; asking the log itself for its (log id, record) pairs is the one way the
+        // placements are built from the same numbers a load will use.
+        let (landed, truncated) = self.wal_store
+            .scan_decoded(shard_id, 0, u64::MAX, u64::MAX)
+            .map_err(std::io::Error::other)?;
+        if truncated || landed.len() != log_tail.len() {
+            return Err(invalid(format!(
+                "the log tail was appended as {} records and read back as {}", log_tail.len(), landed.len()
+            )));
+        }
+        for (log_id, record) in &landed {
+            log_id_of_sequence.insert(record.sequence, *log_id);
+        }
+        #[cfg(test)]
+        let keep_sender_log_ids = INSTALL_KEEPS_SENDER_LOG_IDS.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let keep_sender_log_ids = false;
+        for placement in snapshot.wal_resident_blocks.values_mut() {
+            if keep_sender_log_ids {
+                continue;
+            }
+            let Some(log_id) = log_id_of_sequence.get(&placement.sequence) else {
+                return Err(invalid(format!(
+                    "the index places a block at sequence {}, which the log tail does not hold", placement.sequence
+                )));
+            };
+            placement.log_id = *log_id;
+        }
+        #[cfg(test)]
+        let last_sequence = if INSTALL_STAMPS_FRONTIER_ABOVE_ANCHOR.load(std::sync::atomic::Ordering::SeqCst) {
+            last_sequence + 1
+        } else {
+            last_sequence
+        };
+        snapshot.applied_wal_sequence = Some(last_sequence);
+        self.install_index_bytes(shard_id, &serialize_index(&snapshot), routing_range)
+    }
+
     // The image and watermark share one guarded view. Encode the owned snapshot only
     // after releasing the guard, so serialization and sync do not block serving reads.
     pub(super) fn capture_shard_checkpoint(
@@ -234,7 +345,7 @@ impl TemporalEngine {
     }
 
     pub(super) fn index_path(&self, shard_id: ShardId) -> PathBuf {
-        self.index_dir.join(format!("shard-{shard_id}.index.json"))
+        routing_range_stamp::base_checkpoint_path(&self.index_dir, shard_id)
     }
 
     /// Bytes of base index a dump of this shard would have to write, as the last completed dump
@@ -246,7 +357,7 @@ impl TemporalEngine {
     /// which is the quantity being bounded, and a shard that has never dumped has no file and
     /// reports 0, which leaves the configured floor deciding on its own.
     pub(super) fn base_index_bytes_on_disk(&self, shard_id: ShardId) -> u64 {
-        fs::metadata(self.index_path(shard_id))
+        crate::served_storage::metadata(self.index_path(shard_id))
             .map(|meta| meta.len())
             .unwrap_or(0)
     }
@@ -314,7 +425,7 @@ impl TemporalEngine {
                 None => {}
             }
         }
-        fs::read(self.index_path(shard_id))
+        crate::served_storage::read(self.index_path(shard_id))
     }
 
     pub(super) fn persist_bucket_dump_manifest(
@@ -343,7 +454,8 @@ impl TemporalEngine {
         // lost the records in between (the dumped index must be committed before
         // advancing the dumped-log id; both are waited on together). Atomic temp+rename
         // also prevents a torn manifest from hiding the whole listing on load.
-        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_metadata)
+        let capture_local_identity = capture_metadata && !crate::served_storage::is_served(&path);
+        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_local_identity)
     }
 
     pub(super) fn persist_bucket_dump_install_marker(
@@ -466,7 +578,7 @@ impl TemporalEngine {
         warm_cache: bool,
         fold_deltas: bool,
     ) -> Result<Option<ShardState>, Status> {
-        let Some((mut shard, base_present)) = self.read_index_base(shard_id) else {
+        let Some((mut shard, base_present)) = self.read_index_base(shard_id)? else {
             return Ok(None);
         };
         if base_present {
@@ -480,7 +592,7 @@ impl TemporalEngine {
         Ok(self.finish_index_load(shard_id, shard, base_present, warm_cache))
     }
 
-    fn read_index_base(&self, shard_id: ShardId) -> Option<(ShardState, bool)> {
+    fn read_index_base(&self, shard_id: ShardId) -> Result<Option<(ShardState, bool)>, Status> {
         self.read_index_base_with(shard_id, crate::engine::decode_index_bytes)
     }
 
@@ -488,8 +600,10 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         decode: fn(&[u8]) -> Result<ShardState, String>,
-    ) -> Option<(ShardState, bool)> {
-        let read = fs::read(self.index_path(shard_id));
+    ) -> Result<Option<(ShardState, bool)>, Status> {
+        let path = self.index_path(shard_id);
+        let shared = crate::served_storage::is_served(&path);
+        let read = crate::served_storage::read(&path);
         let base_present = read.is_ok();
         // The base snapshot is materialized only at compaction/unload, so a crash before the
         // first compaction leaves no base -- start empty and rebuild from the index-log
@@ -514,17 +628,23 @@ impl TemporalEngine {
                 // back to WAL replay, which rebuilds the maps correctly. Slower, and correct. It
                 // is COUNTED, because all three outcomes return the same `Ok(None)`-or-default and
                 // a caller cannot tell a refusal from an absence. See `index_load_path_counts`.
-                Err(_) => {
+                Err(error) => {
                     note_index_load(IndexLoadPath::Undecodable);
-                    return None;
+                    if shared {
+                        return Err(Status::error("shared_checkpoint_unreadable", error));
+                    }
+                    return Ok(None);
                 }
             },
+            Err(error) if shared && error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Status::error("shared_checkpoint_unreadable", error.to_string()));
+            }
             Err(_) => {
                 note_index_load(IndexLoadPath::Absent);
                 ShardState::default()
             }
         };
-        Some((shard, base_present))
+        Ok(Some((shard, base_present)))
     }
 
     fn finish_index_load(
@@ -559,7 +679,13 @@ impl TemporalEngine {
         if warm_cache && shard.shard_id().is_none() {
             shard.set_shard_id(shard_id);
         }
-        reconcile_secondary_views_from_bucket_index(&self.block_store, &mut shard);
+        if shard.wal_resident_blocks.is_empty() {
+            reconcile_secondary_views_from_bucket_index(&self.block_store, &mut shard);
+        } else {
+            storage_bucket_internals::reconcile_secondary_views(
+                &self.block_store, &mut shard, Some((&self.wal_store, shard_id)),
+            );
+        }
         // Reloaded data is durable, hence clean: clear the transient per-block/bucket
         // dirty flags that were persisted before unload (the durable dirty_generation
         // identity is preserved). refresh_bucket_runtime_flags below then recomputes
@@ -577,7 +703,7 @@ impl TemporalEngine {
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
                  Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
-        let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner);
+        let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner)?;
         // THE BASE IMAGE IS WHERE A LOAD STARTS, and its anchor is where the log replay starts. A dump
         // makes this image durable and records a frontier no higher than its anchor, and the log is
         // never truncated past that frontier, so whichever version of this file survives a crash
@@ -629,7 +755,7 @@ impl TemporalEngine {
         shard_id: ShardId,
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
-        let Some((mut state, present)) = self.read_index_base(shard_id) else {
+        let Some((mut state, present)) = self.read_index_base(shard_id)? else {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
             return Ok((None, catalog));
         };
@@ -917,6 +1043,7 @@ impl TemporalEngine {
                         if let Some(address) = &item.entry {
                             storage_bucket_internals::insert_timestamped_secondary_view(
                                 &self.block_store,
+                                None,
                                 shard.features_mut(),
                                 item.object_key.to_string(),
                                 address.clone(),

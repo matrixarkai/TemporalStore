@@ -290,6 +290,8 @@ mod no_door_delivers_a_sequence_map;
 mod hash_container_reload_authority;
 #[path = "tests/a_shard_load_refuses_a_slab_another_shard_owns.rs"]
 mod a_shard_load_refuses_a_slab_another_shard_owns;
+#[path = "tests/every_key_reads_back_whichever_order_the_shards_load_in.rs"]
+mod every_key_reads_back_whichever_order_the_shards_load_in;
 #[path = "tests/decoded_index_packing.rs"]
 mod decoded_index_packing;
 #[path = "tests/two_level_resident_shape.rs"]
@@ -767,5 +769,9 @@ mod a_relocation_dump_refreshes_a_slice_per_round;
 mod what_a_point_read_costs_without_a_kept_answer;
 #[path = "tests/an_unknown_retention_floor_trims_nothing.rs"]
 mod an_unknown_retention_floor_trims_nothing;
+#[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
+mod a_dump_writes_its_records_without_a_frontier;
 #[path = "tests/a_moved_value_claims_its_source_record.rs"]
 mod a_moved_value_claims_its_source_record;
+#[path = "tests/every_key_reads_back_wherever_a_slab_comes_from.rs"]
+mod every_key_reads_back_wherever_a_slab_comes_from;

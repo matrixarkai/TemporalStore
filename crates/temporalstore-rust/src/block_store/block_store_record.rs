@@ -1177,9 +1177,8 @@ mod owned_slab_tests {
         let owned = owned_slab(imported_id, 0);
         store.install_transferred_slab(imported_id, &owned, Some(0)).unwrap();
         assert_eq!(store.current_block_slab_id(), legacy.block_slab_id());
-        drop(store);
 
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.current_block_slab_id(), legacy.block_slab_id());
         let next = reopened.append(b"next legacy value").unwrap();
         assert_eq!(next.block_slab_id(), legacy.block_slab_id());
@@ -1196,20 +1195,21 @@ mod owned_slab_tests {
         let slab_id = address.block_slab_id();
         let active = store.active_block_slab_ids();
         let offset = store.active_slab_write_offset();
-        let path = slab_path(root.path(), slab_id);
-        let bytes = std::fs::read(path).unwrap();
-        let files = || {
-            std::fs::read_dir(root.path())
+        let path = super::super::paths::slab_path_of(root.path(), Some(42), slab_id);
+        let bytes = std::fs::read(&path).unwrap();
+        let files = |directory: &std::path::Path| {
+            std::fs::read_dir(directory)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<BTreeSet<_>>()
         };
-        let before = files();
+        let owner_dir = path.parent().unwrap();
+        let before = (files(root.path()), files(owner_dir));
         let mut malformed = owned_slab(slab_id, 42);
         malformed[16] ^= 1;
 
         assert!(store.install_slab(slab_id, &malformed).is_err());
-        assert_eq!(files(), before);
+        assert_eq!((files(root.path()), files(owner_dir)), before);
         assert_eq!(store.active_block_slab_ids(), active);
         assert_eq!(store.active_slab_write_offset(), offset);
         assert_eq!(store.read_slab(slab_id).unwrap(), bytes);

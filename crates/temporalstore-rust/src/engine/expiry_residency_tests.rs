@@ -492,11 +492,36 @@ fn an_expired_key_stays_gone_across_a_restart_with_no_index_record_and_no_dump()
 
 /// Keys of the form `{prefix}-{n}` that route into `bucket`, `count` of them.
 fn keys_in_bucket(engine: &TemporalEngine, prefix: &str, bucket: u32, count: usize) -> Vec<String> {
-    (0..)
+    let keys: Vec<String> = (0..2_000_000)
         .map(|index| format!("{prefix}-{index:06}"))
         .filter(|key| engine.routing_bucket_for_key(1, key) == bucket)
         .take(count)
-        .collect()
+        .collect();
+    assert_eq!(keys.len(), count, "found {} of {count} `{prefix}` keys that route into bucket {bucket}", keys.len());
+    keys
+}
+
+/// Runs `body` on its own thread and FAILS the test, naming the last step the body reached, if it does
+/// not finish within `seconds`. A test that waits on something that never happens would otherwise hang
+/// the whole library run with no failure to read.
+fn finish_within(seconds: u64, body: impl FnOnce(&dyn Fn(&'static str)) + Send + 'static) {
+    let step = std::sync::Arc::new(std::sync::Mutex::new("start"));
+    let (done, finished) = std::sync::mpsc::channel();
+    let mark = std::sync::Arc::clone(&step);
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            body(&|label| *mark.lock().unwrap() = label)
+        }));
+        let _ = done.send(result);
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(seconds)) {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!(
+            "the test did not finish within {seconds} s; the last step it reached was {:?}",
+            *step.lock().unwrap()
+        ),
+    }
 }
 
 /// The earliest deadline of every object in `bucket`, computed WITHOUT the bucket-grouped view:
@@ -576,11 +601,13 @@ fn a_buckets_earliest_deadline_stays_exact_across_write_overwrite_delete_release
 /// held; FUTURE (one key due in an hour) is not loaded. The cold limit covers all three.
 #[test]
 fn the_cold_expire_loads_a_released_bucket_only_when_its_earliest_deadline_has_passed() {
+    finish_within(180, |step| {
     let dir = tempfile::tempdir().unwrap();
+    step("engine opened");
     let engine = engine_at(dir.path(), "cold-scan");
     let buckets: Vec<u32> = {
         let mut seen = Vec::new();
-        for index in 0.. {
+        for index in 0..100_000 {
             let bucket = engine.routing_bucket_for_key(1, &format!("pick-{index}"));
             if !seen.contains(&bucket) {
                 seen.push(bucket);
@@ -589,8 +616,10 @@ fn the_cold_expire_loads_a_released_bucket_only_when_its_earliest_deadline_has_p
                 break;
             }
         }
+        assert_eq!(seen.len(), 3, "100,000 keys routed into only {} buckets", seen.len());
         seen
     };
+    step("keys picked");
     let all_due = keys_in_bucket(&engine, "all", buckets[0], 2);
     let mixed = keys_in_bucket(&engine, "mixed", buckets[1], 2);
     let future = keys_in_bucket(&engine, "future", buckets[2], 1);
@@ -603,16 +632,21 @@ fn the_cold_expire_loads_a_released_bucket_only_when_its_earliest_deadline_has_p
     run(Command::StringSetEx { key: mixed[0].clone(), value: b"d".to_vec(), ttl_ms: 1 });
     run(Command::StringSet { key: mixed[1].clone(), value: b"u".to_vec() });
     run(Command::StringSetEx { key: future[0].clone(), value: b"f".to_vec(), ttl_ms: 3_600_000 });
+    step("keys written");
     let dump = engine.create_bucket_dump_manifest(1, []).unwrap();
+    step("dump created");
     engine.clear_dumped_bucket_dirty_state(1, &dump);
+    step("dump cleared");
     engine.shards.with_state_mut(1, |shard| {
         let released = storage_bucket_internals::release_bucket_blocks(shard.unwrap(), &buckets);
         assert_eq!(released.released_buckets.len(), 3, "the fixture buckets were not released");
     });
+    step("buckets released");
     std::thread::sleep(std::time::Duration::from_millis(5));
     let bucket_count = engine.shards.with_state(1, |shard| shard.unwrap().bucket_index.bucket_map.len());
 
     let bytes_read = engine.block_store.stats().bytes_read;
+    step("cold sweep started");
     let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
         shard_id: 1, max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 100,
         load_cold_buckets: true,
@@ -629,6 +663,7 @@ fn the_cold_expire_loads_a_released_bucket_only_when_its_earliest_deadline_has_p
         assert!(shard.bucket_index.released_buckets.contains(&buckets[1]));
         assert!(shard.strings().contains_key(future[0].as_str()));
         assert!(shard.bucket_index.released_buckets.contains(&buckets[2]));
+    });
     });
 }
 

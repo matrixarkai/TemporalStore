@@ -146,3 +146,125 @@ fn with_the_bucket_walk_planted_an_idle_step_visits_owners_through_an_identity_i
     assert!(scan.examined_buckets > 0, "CONTROL: the planted walk entered no bucket");
     assert!(identity_visits > 0, "the planted bucket walk visited no owner, so the guard above proves nothing");
 }
+
+/// Fields of the hash the merge tests fold: written one command each, so each is its own block.
+const CATALOG_FIELDS: usize = 12;
+
+fn seed_catalog(engine: &TemporalEngine) {
+    for field in 0..CATALOG_FIELDS {
+        hash_set(engine, "catalog", &format!("f-{field}"), vec![field as u8; 64]);
+    }
+    engine.block_store.roll_slab_for_shard(1).unwrap();
+}
+
+/// The distinct blocks the live index names for the hash.
+fn catalog_blocks(engine: &TemporalEngine) -> usize {
+    engine.shards.with_state(1, |shard| {
+        collect_live_block_entries(shard.unwrap())
+            .into_iter()
+            .filter(|entry| &*entry.object_key == "catalog")
+            .map(|entry| (entry.address.block_slab_id(), entry.address.offset()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    })
+}
+
+/// The hash's fields that do not read back their value.
+fn wrong_catalog_fields(engine: &TemporalEngine) -> Vec<usize> {
+    (0..CATALOG_FIELDS)
+        .filter(|field| {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::HashGet { key: "catalog".into(), field: format!("f-{field}") },
+            });
+            !matches!(
+                (response.status.ok, response.response),
+                (true, CommandResponse::Bytes { value: Some(value) }) if value == vec![*field as u8; 64]
+            )
+        })
+        .collect()
+}
+
+/// What one merge of the hash did while another object holds a log registration in the shard.
+struct MergeOutcome {
+    whole_shard_finishes: u64,
+    before: usize,
+    after: usize,
+    wrong: Vec<usize>,
+    reopened_blocks: usize,
+    reopened_wrong: Vec<usize>,
+}
+
+fn merge_beside_a_registration(wait_planted: bool, records_planted_away: bool) -> MergeOutcome {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    seed_catalog(&engine);
+    // Another object's block is still held by the log: the state right after a burst of writes.
+    crate::engine::block_in_wal::register_at(&engine.block_store, 1, 4_242, None, 1, 1, &engine.wal_store);
+    assert!(
+        crate::engine::block_in_wal::has_registrations(&engine.block_store, 1),
+        "CONTROL: no log registration in the shard, so the merge would end on its records anyway"
+    );
+    let before = catalog_blocks(&engine);
+    let mut cursor = MergeScanCursor::default();
+    let candidate = loop {
+        let scan = engine.merge_scan_step(1, &mut cursor, MERGE_SCAN_OBJECTS_PER_STEP);
+        if let Some(found) = scan.candidates.into_iter().find(|candidate| &*candidate.object_key == "catalog") {
+            break found;
+        }
+        assert!(!scan.wrapped, "CONTROL: the scan did not pick the hash's small blocks");
+    };
+    super::compaction_slices::MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT.with(|plant| plant.set(wait_planted));
+    super::compaction_slices::MERGE_RECORDS_NOT_APPENDED_FOR_PLANT.with(|plant| plant.set(records_planted_away));
+    let finishes_before = super::whole_shard_finishes_on_this_thread_for_test();
+    let merged = engine.merge_object_blocks(1, &candidate);
+    let whole_shard_finishes = super::whole_shard_finishes_on_this_thread_for_test() - finishes_before;
+    super::compaction_slices::MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT.with(|plant| plant.set(false));
+    super::compaction_slices::MERGE_RECORDS_NOT_APPENDED_FOR_PLANT.with(|plant| plant.set(false));
+    assert!(merged.expect("the merge failed"), "the merge did not run");
+    let after = catalog_blocks(&engine);
+    let wrong = wrong_catalog_fields(&engine);
+    drop(engine);
+    let reopened = open(dir.path());
+    MergeOutcome {
+        whole_shard_finishes,
+        before,
+        after,
+        wrong,
+        reopened_blocks: catalog_blocks(&reopened),
+        reopened_wrong: wrong_catalog_fields(&reopened),
+    }
+}
+
+/// A MERGE ENDS ON ITS RELOCATION RECORDS WHILE ANOTHER OBJECT HOLDS A LOG REGISTRATION. It takes no
+/// whole-shard finish, folds the hash onto fewer blocks, every field reads back, and a reopen finds
+/// the hash on the merged blocks with every field intact.
+#[test]
+fn a_merge_ends_on_its_records_while_another_object_holds_a_log_registration() {
+    let outcome = merge_beside_a_registration(false, false);
+    assert_eq!(outcome.whole_shard_finishes, 0,
+        "the merge took {} whole-shard finishes for one object", outcome.whole_shard_finishes);
+    assert!(outcome.after < outcome.before, "the merge left the hash on {} blocks, from {}", outcome.after, outcome.before);
+    assert!(outcome.wrong.is_empty(), "the merge lost or changed fields {:?}", outcome.wrong);
+    assert_eq!(outcome.reopened_blocks, outcome.after,
+        "after a reopen the hash is on {} blocks, not the {} the merge left", outcome.reopened_blocks, outcome.after);
+    assert!(outcome.reopened_wrong.is_empty(), "fields {:?} are wrong after a reopen", outcome.reopened_wrong);
+}
+
+/// PLANT: the merge waits on other objects' registrations again. It must then pay a whole-shard
+/// finish, or the count above cannot see one.
+#[test]
+fn with_the_registration_wait_planted_a_merge_pays_a_whole_shard_finish() {
+    let outcome = merge_beside_a_registration(true, false);
+    assert!(outcome.whole_shard_finishes > 0, "the planted wait took no whole-shard finish, so the test above proves nothing");
+}
+
+/// PLANT: the merge's records are counted but never appended. A reopen must then find the hash on
+/// its old blocks, or the reopen check above cannot see a merge that was never made durable.
+#[test]
+fn with_the_merge_records_planted_away_a_reopen_finds_the_old_blocks() {
+    let outcome = merge_beside_a_registration(false, true);
+    assert_eq!(outcome.whole_shard_finishes, 0, "CONTROL: the planted merge took the image finish, so its records were not the only copy");
+    assert_ne!(outcome.reopened_blocks, outcome.after,
+        "with no records appended the reopen still found the merged blocks, so the reopen check proves nothing");
+}

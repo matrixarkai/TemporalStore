@@ -19,7 +19,11 @@ use crate::stream_format::{BLOCK_SIZE, FOOTER_SIZE};
 /// Logs on a MatrixObject cluster that lives in this process.
 fn matrixobject_logs() -> DurableLogs {
     let cluster = Arc::new(Mutex::new(Shared::default()));
-    let gateway = gateway_over(&cluster, DEFAULT_HTTP_BUCKET);
+    matrixobject_logs_on(&cluster)
+}
+
+fn matrixobject_logs_on(cluster: &Arc<Mutex<Shared>>) -> DurableLogs {
+    let gateway = gateway_over(cluster, DEFAULT_HTTP_BUCKET);
     let store = NetworkedMatrixObject::direct(Arc::new(InProcessDoor::new(Arc::new(gateway))), DEFAULT_HTTP_BUCKET);
     DurableLogs::new(SegmentStorage::MatrixObject(ObjectSegments::new(Arc::new(store) as Arc<dyn ObjectStore>, "logs/")))
 }
@@ -68,6 +72,29 @@ fn write(log: &DurableLog, count: usize) -> Vec<(u64, Vec<u8>)> {
     }
     log.commit().unwrap();
     written
+}
+
+#[test]
+fn a_sequential_scan_reuses_windows_when_a_block_crosses_segments() {
+    let cluster = Arc::new(Mutex::new(Shared::default()));
+    let logs = matrixobject_logs_on(&cluster);
+    let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+    let log = logs.open_log(&LogFence::default(), "scan/", options).unwrap();
+    let mut written = Vec::new();
+    for batch in 0..10 {
+        for offset in 0..32 {
+            let bytes = vec![(batch * 32 + offset) as u8; 1024];
+            written.push((log.append_parts(&[&bytes]).unwrap(), bytes));
+        }
+        log.commit().unwrap();
+    }
+    let bytes = log.stats().durable_length as usize;
+    let segments = log.export_tail().segments.len();
+    assert!(segments > 1);
+    let before_scan = cluster.lock().unwrap().range_reads;
+
+    assert_eq!(log.records(0, u64::MAX).unwrap(), written);
+    assert!(cluster.lock().unwrap().range_reads - before_scan <= bytes.div_ceil(BLOCK_SIZE) + segments - 1);
 }
 
 #[test]
@@ -520,4 +547,357 @@ fn the_slab_target_cap_keeps_the_last_record_id_in_thirty_two_bits() {
     assert!(last_id <= u64::from(u32::MAX), "ids reach {last_id} at the cap {cap}");
     assert!(cap > 4_000_000_000, "DENOMINATOR: the cap is still about 4 GiB, {cap}");
     assert!(cap < 1 << 32, "and below the 4 GiB a file-shaped slab may reach");
+}
+
+/// Hold the next storage append of `log` open, outside the state lock. Returns a receiver that
+/// gets one message per append that enters the hold, and the sender that releases it.
+fn hold_appends(log: &DurableLog) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = Mutex::new(entered_tx);
+    let release_rx = Mutex::new(release_rx);
+    let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        entered_tx.lock().unwrap().send(()).ok();
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(30));
+    });
+    *log.inner.append_gate.lock().unwrap() = Some(gate);
+    (entered_rx, release_tx)
+}
+
+#[test]
+fn a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call() {
+    on_both(|store, logs| {
+        let log = Arc::new(logs.open_log(&LogFence::default(), "a/", quiet()).unwrap());
+        let first = log.append_parts(&[b"first"]).unwrap();
+        let (entered, release) = hold_appends(&log);
+        let committer = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || log.commit())
+        };
+        entered.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{store}: no flush began"));
+        // The flush is now inside the storage call. A writer must not wait for it.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || done_tx.send(log.append_parts(&[b"second"])).ok())
+        };
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| panic!("{store}: a buffering writer waited for the flush in flight"))
+            .unwrap();
+        writer.join().unwrap();
+        release.send(()).unwrap();
+        committer.join().unwrap().unwrap();
+        // The flush made durable exactly what it wrote: the second record is still buffered.
+        let stats = log.stats();
+        assert!(stats.durable_length < stats.length, "{store}: the flush drained bytes it did not write");
+        assert_eq!(log.records(0, u64::MAX).unwrap(), vec![(first, b"first".to_vec())], "{store}");
+        log.commit().unwrap();
+        assert_eq!(
+            log.records(0, u64::MAX).unwrap(),
+            vec![(first, b"first".to_vec()), (second, b"second".to_vec())],
+            "{store}"
+        );
+    });
+}
+
+#[test]
+fn a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another() {
+    on_both(|store, logs| {
+        let log = Arc::new(logs.open_log(&LogFence::default(), "a/", quiet()).unwrap());
+        log.append_parts(&[b"one"]).unwrap();
+        let (entered, release) = hold_appends(&log);
+        let leader = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || log.commit())
+        };
+        entered.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{store}: no flush began"));
+        let rider = {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || log.commit())
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+        leader.join().unwrap().unwrap();
+        rider.join().unwrap().unwrap();
+        assert!(entered.try_recv().is_err(), "{store}: the rider started a second append");
+        assert_eq!(log.stats().durable_length, log.stats().length, "{store}");
+    });
+}
+
+#[test]
+fn a_tail_reader_sees_the_inflight_prefix_and_later_buffer_without_waiting_for_storage() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let peer = logs.open_log(&LogFence::default(), "peer/", quiet()).unwrap();
+        let bytes = vec![0x5a; 2 * BLOCK_SIZE + 17];
+        let first = log.append_parts(&[&bytes]).unwrap();
+        let (entered, release) = hold_appends(&log);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| log.commit());
+            struct ReleaseOnDrop(std::sync::mpsc::Sender<()>);
+            impl Drop for ReleaseOnDrop {
+                fn drop(&mut self) {
+                    let _ = self.0.send(());
+                }
+            }
+            let release = ReleaseOnDrop(release);
+            entered.recv_timeout(Duration::from_secs(5)).expect("flush entered storage");
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let reader_log = &log;
+            let reader_bytes = &bytes;
+            let reader_peer = &peer;
+            let reader = scope.spawn(move || {
+                assert_eq!(reader_log.read_record(first).unwrap(), reader_bytes.as_slice());
+                let second = reader_log.append_parts(&[b"later buffered record"]).unwrap();
+                assert_eq!(reader_log.read_record(second).unwrap(), b"later buffered record");
+                assert_eq!(reader_log.read_record(first).unwrap(), reader_bytes.as_slice());
+                assert_eq!(reader_log.stats().durable_length, 0);
+                assert!(reader_log.records(0, u64::MAX).unwrap().is_empty());
+                reader_peer.append_durable(b"independent stream").unwrap();
+                done_tx.send(second).unwrap();
+            });
+            let second = done_rx.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{store}: tail reads or peer append waited for storage"));
+            assert!(log.inner.lock().inflight > 0, "{store}: flush must still be parked");
+            drop(release);
+            leader.join().unwrap().unwrap();
+            reader.join().unwrap();
+            *log.inner.append_gate.lock().unwrap() = None;
+            assert!(log.stats().durable_length < log.stats().length);
+            log.commit().unwrap();
+            log.close().unwrap();
+            let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+            assert_eq!(reopened.read_record(first).unwrap(), bytes);
+            assert_eq!(reopened.read_record(second).unwrap(), b"later buffered record");
+            assert_eq!(reopened.records(0, u64::MAX).unwrap(),
+                       vec![(first, bytes.clone()), (second, b"later buffered record".to_vec())]);
+        });
+    });
+}
+
+struct ReleaseStorage(std::sync::mpsc::Sender<()>);
+
+impl Drop for ReleaseStorage {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+fn hold_roll(log: &DurableLog) -> (std::sync::mpsc::Receiver<()>, ReleaseStorage) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    *log.inner.roll_gate.lock().unwrap() = Some(Arc::new(move || {
+        entered_tx.send(()).unwrap();
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(10))
+            .expect("roll was not released");
+    }));
+    (entered_rx, ReleaseStorage(release_tx))
+}
+
+#[test]
+fn rollover_keeps_buffering_and_tail_reads_open_until_the_successor_is_published() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "a/", options).unwrap();
+        let first = log.append_durable(b"durable prefix").unwrap();
+        let cut = log.stats().durable_length;
+        let old_segment = log.export_tail().segments.last().unwrap().id;
+        let bytes = vec![0x63; 2 * BLOCK_SIZE + 17];
+        let second = log.append_parts(&[&bytes]).unwrap();
+        let (entered, release) = hold_roll(&log);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| log.commit());
+            let release = release;
+            entered.recv_timeout(Duration::from_secs(5)).expect("roll began");
+            *log.inner.roll_gate.lock().unwrap() = None;
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let reader_log = &log;
+            let reader_bytes = &bytes;
+            let reader = scope.spawn(move || {
+                assert_eq!(reader_log.read_record(first).unwrap(), b"durable prefix");
+                assert_eq!(reader_log.read_record(second).unwrap(), reader_bytes.as_slice());
+                let third = reader_log.append_parts(&[b"buffered during roll"]).unwrap();
+                assert_eq!(reader_log.read_record(third).unwrap(), b"buffered during roll");
+                assert_eq!(reader_log.stats().durable_length, cut);
+                done_tx.send(third).unwrap();
+            });
+            let third = done_rx.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{store}: roll held the state mutex"));
+            {
+                let state = log.inner.lock();
+                assert!(state.inflight > 0);
+                assert_eq!(state.header.blob_id, old_segment);
+            }
+            drop(release);
+            leader.join().unwrap().unwrap();
+            reader.join().unwrap();
+            let tail = log.export_tail();
+            assert_eq!(tail.segments.last().unwrap().id, old_segment + 1);
+            assert_eq!(tail.segments.last().unwrap().start_offset, cut);
+            assert!(log.stats().durable_length < log.stats().length);
+            assert_eq!(log.records(0, u64::MAX).unwrap(),
+                       vec![(first, b"durable prefix".to_vec()), (second, bytes.clone())]);
+            log.commit().unwrap();
+            log.close().unwrap();
+            let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+            assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![
+                (first, b"durable prefix".to_vec()), (second, bytes.clone()),
+                (third, b"buffered during roll".to_vec()),
+            ]);
+        });
+    });
+}
+
+#[test]
+fn a_fence_lost_during_roll_releases_waiters_without_publishing_the_buffer() {
+    on_both(|store, logs| {
+        logs.set_fence(&LogFence::default(), "owner", b"one").unwrap();
+        let mine = LogFence { name: "owner".into(), data: b"one".to_vec() };
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let log = logs.open_log(&mine, "a/", options).unwrap();
+        let first = log.append_durable(b"before takeover").unwrap();
+        let before = log.stats().durable_length;
+        let bytes = vec![0x37; 2 * BLOCK_SIZE + 17];
+        let pending = log.append_parts(&[&bytes]).unwrap();
+        let (entered, release) = hold_roll(&log);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| log.commit());
+            let release = release;
+            entered.recv_timeout(Duration::from_secs(5)).expect("roll began");
+            let waiter = scope.spawn(|| log.commit());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while log.inner.waiting_flushes.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                assert!(std::time::Instant::now() < deadline, "{store}: no committer reached the in-flight wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            logs.set_fence(&mine, "owner", b"two").unwrap();
+            drop(release);
+            assert!(matches!(leader.join().unwrap(), Err(LogError::Fenced { .. })), "{store}");
+            assert_eq!(waiter.join().unwrap(), Err(LogError::Stale));
+        });
+        assert_eq!(log.inner.lock().inflight, 0);
+        assert_eq!(log.inner.waiting_flushes.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(log.stats().durable_length, before);
+        assert_eq!(log.commit(), Err(LogError::Stale));
+        assert_eq!(log.append_parts(&[b"must refuse"]), Err(LogError::Stale));
+        let new_owner = LogFence { name: "owner".into(), data: b"two".to_vec() };
+        let reopened = logs.open_log(&new_owner, "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, b"before takeover".to_vec())]);
+        assert!(matches!(reopened.read_record(pending), Err(LogError::OutOfRange { .. })));
+    });
+}
+
+#[test]
+fn an_unwinding_storage_operation_makes_the_log_stale_instead_of_reusing_an_unknown_tail() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let first = log.append_durable(b"known durable").unwrap();
+        let cut = log.stats().durable_length;
+        log.append_parts(&[b"pending"]).unwrap();
+        *log.inner.append_gate.lock().unwrap() = Some(Arc::new(|| panic!("storage unwind")));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.commit()));
+        assert!(result.is_err(), "{store}: fault did not run");
+        assert_eq!(log.inner.lock().inflight, 0);
+        assert_eq!(log.stats().durable_length, cut);
+        assert_eq!(log.commit(), Err(LogError::Stale));
+        assert_eq!(log.append_parts(&[b"must refuse"]), Err(LogError::Stale));
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, b"known durable".to_vec())]);
+    });
+}
+
+#[test]
+fn close_fences_new_appends_before_it_waits_for_storage() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let first = log.append_parts(&[b"accepted before close"]).unwrap();
+        let accepted_end = log.stats().length;
+        let (entered, release) = hold_appends(&log);
+        std::thread::scope(|scope| {
+            let closer = scope.spawn(|| log.close());
+            let release = ReleaseStorage(release);
+            entered.recv_timeout(Duration::from_secs(5)).expect("close started its flush");
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let writer_log = &log;
+            let writer = scope.spawn(move || {
+                assert_eq!(writer_log.append_parts(&[b"not accepted"]), Err(LogError::Closed));
+                assert_eq!(writer_log.commit(), Err(LogError::Closed));
+                assert_eq!(writer_log.stats().length, accepted_end);
+                assert_eq!(writer_log.read_record(first).unwrap(), b"accepted before close");
+                done_tx.send(()).unwrap();
+            });
+            done_rx.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{store}: admission waited for the close flush"));
+            let other_closer = scope.spawn(|| log.close());
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while log.inner.waiting_closes.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                assert!(std::time::Instant::now() < deadline, "{store}: second close did not wait for the drain owner");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(release);
+            closer.join().unwrap().unwrap();
+            other_closer.join().unwrap().unwrap();
+            writer.join().unwrap();
+        });
+        assert_eq!(log.inner.waiting_closes.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(log.stats().durable_length, accepted_end);
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(),
+                   vec![(first, b"accepted before close".to_vec())]);
+    });
+}
+
+#[test]
+fn a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "a/", options).unwrap();
+        let first = log.append_durable(b"durable prefix").unwrap();
+        let cut = log.stats().durable_length;
+        let bytes = vec![0x29; 2 * BLOCK_SIZE + 17];
+        let second = log.append_parts(&[&bytes]).unwrap();
+        let error = LogError::Io { what: "append fault".into(), detail: "close retry".into() };
+        *log.inner.append_failure.lock().unwrap() = Some(error.clone());
+        assert_eq!(log.close(), Err(error), "{store}");
+        assert!(log.inner.lock().close_state == CloseState::Retryable);
+        assert_eq!(log.stats().durable_length, cut);
+        assert_eq!(log.inner.lock().inflight, 0);
+        assert_eq!(log.append_parts(&[b"not accepted"]), Err(LogError::Closed));
+        assert_eq!(log.commit(), Err(LogError::Closed));
+        let (failed_key, failed_id) = {
+            let state = log.inner.lock();
+            assert!(state.roll_required);
+            (state.segment_key.clone(), state.header.blob_id)
+        };
+        // A real incomplete backend append must be abandoned, never followed by the retry bytes.
+        logs.storage().append(&failed_key, &[0x05, 0x01, 0x02]).unwrap();
+        *log.inner.append_failure.lock().unwrap() = None;
+        log.close().unwrap();
+        assert!(log.export_tail().segments.last().unwrap().id > failed_id);
+        assert_eq!(log.stats().durable_length, log.stats().length);
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(),
+                   vec![(first, b"durable prefix".to_vec()), (second, bytes.clone())]);
+    });
+}
+
+#[test]
+fn an_unwinding_close_releases_its_drain_ownership() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        let first = log.append_durable(b"known durable").unwrap();
+        log.append_parts(&[b"not acknowledged durable"]).unwrap();
+        *log.inner.append_gate.lock().unwrap() = Some(Arc::new(|| panic!("close storage unwind")));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.close()));
+        assert!(result.is_err(), "{store}: fault did not run");
+        assert!(log.inner.lock().close_state == CloseState::Retryable);
+        assert_eq!(log.inner.lock().inflight, 0);
+        log.close().unwrap();
+        assert_eq!(log.append_parts(&[b"must refuse"]), Err(LogError::Closed));
+        let reopened = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, b"known durable".to_vec())]);
+    });
 }

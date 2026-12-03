@@ -59,7 +59,7 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
     assert!(disabled.is_empty(),
         "phases disabled under shipped options: {disabled:?}");
     let eviction = report.eviction.as_ref().expect("enabled eviction reports its decision");
-    assert_eq!(eviction.skipped_reason, "no_memory_limit");
+    assert_eq!(eviction.skipped_reason, "index_resident_below_bound");
     assert!(!eviction.pressure_gate_open);
     assert!(eviction.selected_victims.is_empty());
     assert_eq!(eviction.bucket_index_buckets_released, 0);
@@ -2760,6 +2760,36 @@ fn runtime_rejects_background_work_when_background_queue_is_full() {
 /// module that owns them.
 #[test]
 fn a_metrics_reap_collects_the_counters_it_says_it_did() {
+    // A hang here blocks the whole library suite, so the body runs on its own thread and this test
+    // waits for it a bounded time. A hang then fails by name and says which step it was in.
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let step = std::sync::Arc::new(AtomicU8::new(0));
+    let body_step = std::sync::Arc::clone(&step);
+    let (done, finished) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        a_metrics_reap_collects_the_counters_it_says_it_did_body(&body_step);
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(()) => body.join().expect("the reap test body panicked after it finished"),
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "the metrics reap test did not finish in 120 s; it was in step {} \
+             (0 = building the runtime, 1 = writing three keys, 2 = the round with the reap on, \
+             3 = the round with the reap off)",
+            step.load(Ordering::SeqCst)
+        ),
+        // The body panicked before it could send: hand its own assertion message on.
+        Err(RecvTimeoutError::Disconnected) => match body.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the body finished without sending"),
+        },
+    }
+}
+
+fn a_metrics_reap_collects_the_counters_it_says_it_did_body(step: &std::sync::atomic::AtomicU8) {
+    use std::sync::atomic::Ordering;
+    step.store(0, Ordering::SeqCst);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new(
@@ -2770,6 +2800,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
             max_background_queue_depth: 8,
         },
     );
+    step.store(1, Ordering::SeqCst);
     for key in ["reap-a", "reap-b", "reap-c"] {
         assert!(
             runtime
@@ -2785,6 +2816,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
         );
     }
 
+    step.store(2, Ordering::SeqCst);
     let report = runtime.run_storage_manager_once(
         1,
         StorageManagerOptions {
@@ -2814,6 +2846,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
     );
 
     // Disabled: nothing collected, and the cycle says which it was.
+    step.store(3, Ordering::SeqCst);
     let off = runtime.run_storage_manager_once(
         1,
         StorageManagerOptions {
@@ -3613,7 +3646,7 @@ fn the_periodic_loop_can_evict_when_the_operator_asks() {
     let default_report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
     assert!(default_report.status.ok, "{:?}", default_report.status);
     let default_eviction = default_report.eviction.as_ref().unwrap();
-    assert_eq!(default_eviction.skipped_reason, "no_memory_limit");
+    assert_eq!(default_eviction.skipped_reason, "index_resident_below_bound");
     assert!(!default_eviction.pressure_gate_open);
     assert!(default_eviction.selected_victims.is_empty());
     assert_eq!(default_eviction.bucket_index_buckets_released, 0);
@@ -9867,7 +9900,7 @@ fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     let defaults = StorageManagerOptions::default();
     assert!(defaults.enable_evict);
     assert_eq!(defaults.eviction_memory_pressure_threshold, 0);
-    assert_eq!(defaults.index_resident_limit_bytes, 0);
+    assert_eq!(defaults.index_resident_limit_bytes, 1_073_741_824);
     let dir = tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(16 << 20,
         dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"));
@@ -9886,7 +9919,7 @@ fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     assert!(resident > 1);
     for enabled in [false, true] {
         let round = runtime.run_storage_manager_once(1, StorageManagerOptions {
-            enable_evict: enabled, ..Default::default()
+            enable_evict: enabled, index_resident_limit_bytes: 0, ..Default::default()
         });
         assert!(round.status.ok, "{:?}", round.status);
         if enabled {

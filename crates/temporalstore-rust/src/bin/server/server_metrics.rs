@@ -51,10 +51,60 @@ fn append_storage_backend_metric(
         kind = kind,
         reason = escape_label_value(reason)
     ));
+    // What served roots have sent to the store. All zero while no root is served.
+    let counters = temporalstore_rust::served_storage_counters();
+    for (name, help, value) in [
+        ("temporalstore_served_storage_append_requests_total", "Appends sent to a served root's store.", counters.append_requests),
+        ("temporalstore_served_storage_append_bytes_total", "Bytes those appends carried.", counters.append_bytes),
+        ("temporalstore_served_storage_sync_writes_total", "Syncs of a batched root that wrote held appends; appends per sync is append_requests over this.", counters.sync_writes),
+        ("temporalstore_served_storage_directory_swaps_total", "Conditional replacements of a served root's directory record.", counters.directory_swaps),
+        ("temporalstore_served_storage_object_creates_total", "New objects put, one per extent opened.", counters.object_creates),
+        ("temporalstore_served_storage_seal_appends_total", "Seals appended to open extents when a root was loaded.", counters.seal_appends),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"));
+    }
+    let root_requests = "temporalstore_served_storage_root_requests_total";
+    out.push_str(&format!(
+        "# HELP {root_requests} Completed shared-store requests by root and operation.\n# TYPE {root_requests} counter\n"
+    ));
+    for (role, path, counters) in temporalstore_rust::served_roots::active_root_counters() {
+        let path = escape_label_value(&path);
+        for (operation, value) in [
+            ("append", counters.append_requests),
+            ("directory_swap", counters.directory_swaps),
+            ("object_create", counters.object_creates),
+            ("seal_append", counters.seal_appends),
+        ] {
+            out.push_str(&format!(
+                "{root_requests}{{role=\"{role}\",path=\"{path}\",operation=\"{operation}\"}} {value}\n"
+            ));
+        }
+    }
+    // The roots this node serves from the shared store: none on a node that keeps its own disk.
+    out.push_str("# HELP temporalstore_served_storage_root A root this node serves from the shared store (1 = served).\n");
+    out.push_str("# TYPE temporalstore_served_storage_root gauge\n");
+    for (role, path) in temporalstore_rust::served_roots::active_roots() {
+        out.push_str(&format!(
+            "temporalstore_served_storage_root{{role=\"{role}\",path=\"{}\"}} 1\n",
+            escape_label_value(&path)
+        ));
+    }
 }
 
 fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
     let stats = runtime.stats();
+    out.push_str("# HELP temporalstore_slow_requests_total Foreground requests that took at least the slow-request threshold.\n");
+    out.push_str("# TYPE temporalstore_slow_requests_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_slow_requests_total {}\n",
+        temporalstore_rust::data_node::slow_requests_total()
+    ));
+    out.push_str("# HELP temporalstore_slow_request_threshold_microseconds The latency at or above which a request counts as slow.\n");
+    out.push_str("# TYPE temporalstore_slow_request_threshold_microseconds gauge\n");
+    out.push_str(&format!(
+        "temporalstore_slow_request_threshold_microseconds {}\n",
+        temporalstore_rust::data_node::slow_request_threshold_us_in_force()
+    ));
     out.push_str("# HELP temporalstore_data_node_runtime_jobs_total Data node runtime job counters by kind.\n");
     out.push_str("# TYPE temporalstore_data_node_runtime_jobs_total counter\n");
     for (kind, value) in [

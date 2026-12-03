@@ -1144,6 +1144,15 @@ impl<K: RecordedKind> RecordedMap<K> {
             .map(|(key, row)| (key, &row.elements))
     }
 
+    /// One object's row, as [`Self::iter`] would yield it: its own key and its elements, or `None`
+    /// for an absent or vacant row.
+    pub(super) fn get_key_value(&self, object_key: &str) -> Option<(&ModelKey, &K::Elements)> {
+        self.entries
+            .get_key_value(object_key)
+            .filter(|(_, row)| !row.is_vacant())
+            .map(|(key, row)| (key, &row.elements))
+    }
+
     /// THE BLOCKS ONE OBJECT'S DATA LIVES IN, read from the row the object is already filed under.
     ///
     /// This is the door that makes `CoreIndex::object_block_lookup` unnecessary for these kinds:
