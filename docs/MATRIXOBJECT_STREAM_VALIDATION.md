@@ -1,5 +1,46 @@
 # MatrixObject shared-store validation
 
+## Seeded-corpus write measurements
+
+The single-host WSL run used TemporalStore `12cf077a8` and MatrixObject
+`3e727d36`. It started three local-only TemporalStore data-Raft replicas and a
+separate TemporalStore datanode configured for direct MatrixObject access. Each
+Raft replica reported zero shared roots. Raft remains the default TemporalStore
+backend. The MatrixObject datanode used shared storage for the WAL, index log,
+and slabs.
+
+Both arms seeded distinct 1 KiB payloads and checked 64 values byte for byte at
+each corpus size before timing. Each write trial issued 400 individual writes
+with 1 KiB incompressible payloads. The timed write keys were reused across
+trials. The table reports the MatrixObject arm. The first four rows contain
+three trials each. The last row contains one trial.
+
+| Seed records | Clients | Trials | Writes/s | Write p99 | Process write bytes / payload byte | WAL appends per 400 writes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 | 3 | 66.4 | 33.220 ms | 51.36 | 400 |
+| 1,024 | 8 | 3 | 117.6 | 240.983 ms | 11.26 | 55–102 |
+| 8,192 | 1 | 3 | 69.3 | 27.425 ms | 52.74 | 400 |
+| 8,192 | 8 | 3 | 393.4 | 81.979 ms | 8.83 | 61–63 |
+| 32,768 | 1 | 1 | 36.2 | 69.680 ms | 56.04 | 400 |
+
+Throughput, p99, and write amplification are medians for the three-trial rows.
+Write amplification sums Linux process write-byte deltas across the datanode,
+gateway, chunk processes, and metadata voters. At one client the metadata
+voters contributed medians of 35.46 and 36.60 bytes per payload byte at 1,024
+and 8,192 records. Chunk processes contributed about 16 at both sizes. At
+eight clients the metadata contribution fell to 4.84 and 3.28, respectively,
+and chunk processes accounted for the larger share. The single-client WAL
+directory was swapped three to four times per 400 writes across the sampled
+sizes. The directory payload size was unmeasured.
+
+The paired run stopped at 32,768 records after the local Raft trial returned
+a quorum error with 96 of 400 writes acknowledged. Host I/O pressure varied
+across the run. The 32,768-record MatrixObject row is a single observation,
+and there is no eight-client sample at that size. These results leave
+large-corpus latency, allocation scaling, and reference parity unverified.
+
+## Initial validation
+
 These single-host WSL measurements use release builds of TemporalStore at
 `58732291b` and MatrixObject at `4cc0b4d`. The candidate adds two local changes:
 it preserves foreground application order in the shared WAL and makes queued
