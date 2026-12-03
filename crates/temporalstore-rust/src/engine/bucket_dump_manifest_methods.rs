@@ -485,10 +485,10 @@ impl TemporalEngine {
                     "bulk dump image does not cover the current owner and WAL tail"));
             }
         }
-        let empty_owners = if completion.is_some() && !bulk_capture {
+        let (empty_owners, mut retired_keys) = if completion.is_some() && !bulk_capture {
             qualified_empty_owners::normalize_selected(&mut dump_index_state, &selected_buckets)
         } else {
-            qualified_empty_owners::Prepared::default()
+            Default::default()
         };
         if !empty_owners.ids.is_empty() {
             captured_bytes = None;
@@ -563,7 +563,9 @@ impl TemporalEngine {
                 .iter()
                 .map(|summary| summary.routing_bucket)
                 .filter_map(|routing_bucket| {
-                    let keys = dump_index_state.dirty_objects.keys_in_bucket(routing_bucket);
+                    let keys = retired_keys.remove(&routing_bucket).unwrap_or_else(|| {
+                        dump_index_state.dirty_objects.keys_in_bucket(routing_bucket)
+                    });
                     if keys.is_empty() {
                         return None;
                     }

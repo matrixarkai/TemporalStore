@@ -128,8 +128,18 @@ fn pending_writes(engine: &TemporalEngine, key: &str) -> (usize, bool) {
 #[test]
 fn a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index() {
     let _clock = crate::engine::ReplayClockGuard::enter(Some(100_000));
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let engine = TemporalEngine::with_local_dirs(
+            16 * 1024 * 1024,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        engine
+    };
+    let engine = open();
     engine.shards.with_state(1, |state| {
         let state = state.unwrap();
         assert_eq!(state.source_owner_range, Some(state.routing_range()), "fresh source must qualify actual filing");
@@ -298,22 +308,23 @@ fn a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index
         .bucket_index.bucket_map.contains_key(&collected_bucket));
 
     let completed = engine.create_bucket_dump_manifest_and_clear(1, [collected_bucket], true).unwrap();
-    engine.validate_bucket_dump_manifest(&completed).unwrap();
     assert!(completed.wal_sequence >= pending.wal && completed.wal_sequence > 0);
     assert_eq!(completed.bucket_ids, vec![collected_bucket]);
     assert_eq!(completed.bucket_summaries.len(), 1);
     assert_eq!(completed.bucket_summaries[0].object_count, 0);
     assert_eq!(completed.live_block_refs, 0);
-    let image = crate::engine::decode_index_bytes(&completed.index_bytes).unwrap();
-    assert!(!image.bucket_index.bucket_map.contains_key(&collected_bucket));
-    assert!(!image.strings().contains_key("ttl:collected"));
-    assert!(!image.expires_at_ms().contains_key("ttl:collected"));
-    assert!(image.strings().contains_key("ttl:live"));
-    assert_eq!(image.expires_at_ms().get("ttl:live"), Some(&live_deadline));
-    assert!(engine.list_bucket_dump_manifests(1).iter().any(|stored|
-        stored.manifest_id == completed.manifest_id && stored.index_bytes == completed.index_bytes
-            && stored.index_sha256 == completed.index_sha256 && stored.checksum == completed.checksum),
-        "completion must be backed by actual persisted recovery coverage");
+    assert!(completed.index_bytes.is_empty());
+    let mut persisted = Vec::new();
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+        if record.routing_bucket == collected_bucket {
+            persisted.push(record);
+        }
+    }).unwrap();
+    assert_eq!(persisted.len(), 1, "completion must persist the selected deletion");
+    let record = &persisted[0];
+    assert_eq!(record.dumped_wal_sequence, completed.wal_sequence);
+    assert!(record.items.is_empty());
+    assert_eq!(record.key_states, vec![serde_json::json!({"key": "ttl:collected"})]);
     assert_eq!(index_state(&engine, "ttl:collected"), (1, false));
     assert_eq!(ttl_owner_authority(&engine, live_bucket), live_pending);
     engine.shards.with_state(1, |state| {
@@ -326,6 +337,17 @@ fn a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index
     assert!(read.status.ok, "{:?}", read.status);
     assert_eq!(read.response, CommandResponse::Bytes { value: Some(b"v".to_vec()) });
     assert_eq!(shard_state(&engine, "ttl:collected"), (false, false));
+
+    drop(engine);
+    let reopened = open();
+    assert_eq!(shard_state(&reopened, "ttl:collected"), (false, false));
+    assert_eq!(shard_state(&reopened, "ttl:live"), (true, true));
+    reopened.shards.with_state(1, |state| {
+        assert_eq!(
+            state.unwrap().expires_at_ms().get("ttl:live"),
+            Some(&live_deadline),
+        );
+    });
 }
 
 // =====================================================================================
