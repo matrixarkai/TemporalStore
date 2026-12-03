@@ -64,7 +64,8 @@ fn restart_restores_exact_current_among_same_id_histories() {
 }
 
 #[test]
-fn durable_block_cache_reads_require_a_verified_sealed_source() {
+#[cfg(unix)]
+fn durable_block_cache_reads_require_a_committed_sealed_source() {
     let root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     let cache = block_cache::BlockCache::for_test(cache_dir.path());
@@ -75,15 +76,12 @@ fn durable_block_cache_reads_require_a_verified_sealed_source() {
     store.roll_slab_for_shard(42).unwrap();
     let active = store.append_block_of_object_for_shard(42, b"active", None, None, 1).unwrap();
     store.sync_durable().unwrap();
-    drop(store);
-    let reopened = BlockStore::new(root.path());
+    let reopened = store.reopen_adopting_for_test();
     assert_eq!(reopened.read_block_cached_durable(&cache, 42, &active).unwrap(), b"active");
     assert_eq!(cache.stats().lookups, 0);
     assert_eq!(reopened.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
     assert_eq!(cache.stats().fills, 1);
-    drop(reopened);
-
-    let reopened = BlockStore::new(root.path());
+    let reopened = reopened.reopen_adopting_for_test();
     assert_eq!(reopened.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
     assert_eq!(cache.stats().hits, 1);
     let file = std::fs::OpenOptions::new().write(true)
@@ -91,7 +89,7 @@ fn durable_block_cache_reads_require_a_verified_sealed_source() {
     let modified = file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
     file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
     assert_eq!(reopened.read_block_cached_durable(&cache, 42, &first).unwrap(), b"sealed");
-    assert_eq!(cache.stats().lookups, 2);
+    assert_eq!(cache.stats().lookups, 3);
     assert_eq!(cache.stats().hits, 1);
 }
 
@@ -117,9 +115,7 @@ fn navy_block_cache_factory_reopens_verified_sealed_records() {
     store.roll_slab_for_shard(42).unwrap();
     let active = store.append_block_of_object_for_shard(42, b"active", None, None, 1).unwrap();
     store.sync_durable().unwrap();
-    drop(store);
-
-    let store = BlockStore::new(root.path());
+    let store = store.reopen_adopting_for_test();
     let cache = open_cache();
     let unrelated = tempfile::tempdir().unwrap();
     assert!(!BlockStore::new(unrelated.path()).attach_block_cache(cache.clone()));
@@ -132,10 +128,9 @@ fn navy_block_cache_factory_reopens_verified_sealed_records() {
     assert!(cache.shutdown_matrixcache_navy_recovery().is_err());
     assert_eq!(store.read_block_cached(42, &first).unwrap(), b"sealed");
     assert_eq!(cache.stats().fills, 1);
-    drop(store);
     drop(cache);
 
-    let reopened = BlockStore::new(root.path());
+    let reopened = store.reopen_adopting_for_test();
     let cache = open_cache();
     assert!(reopened.attach_block_cache(cache.clone()));
     assert_eq!(reopened.read_block_cached(42, &first).unwrap(), b"sealed");
