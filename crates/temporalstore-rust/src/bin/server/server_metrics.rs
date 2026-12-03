@@ -63,6 +63,23 @@ fn append_storage_backend_metric(
     ] {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"));
     }
+    let root_requests = "temporalstore_served_storage_root_requests_total";
+    out.push_str(&format!(
+        "# HELP {root_requests} Completed shared-store requests by root and operation.\n# TYPE {root_requests} counter\n"
+    ));
+    for (role, path, counters) in temporalstore_rust::served_roots::active_root_counters() {
+        let path = escape_label_value(&path);
+        for (operation, value) in [
+            ("append", counters.append_requests),
+            ("directory_swap", counters.directory_swaps),
+            ("object_create", counters.object_creates),
+            ("seal_append", counters.seal_appends),
+        ] {
+            out.push_str(&format!(
+                "{root_requests}{{role=\"{role}\",path=\"{path}\",operation=\"{operation}\"}} {value}\n"
+            ));
+        }
+    }
     // The roots this node serves from the shared store: none on a node that keeps its own disk.
     out.push_str("# HELP temporalstore_served_storage_root A root this node serves from the shared store (1 = served).\n");
     out.push_str("# TYPE temporalstore_served_storage_root gauge\n");
