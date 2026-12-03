@@ -450,6 +450,27 @@ impl TemporalEngine {
             super::block_read_failure::total()
         ));
         crate::durability_metrics::append_prometheus(&mut out);
+        if let Some(cache) = self.block_store().block_cache() {
+            out.push_str("# HELP temporalstore_block_cache_operations_total Block cache operations by kind.\n");
+            out.push_str("# TYPE temporalstore_block_cache_operations_total counter\n");
+            let stats = cache.stats();
+            for (kind, value) in [
+                ("lookups", stats.lookups),
+                ("hits", stats.hits),
+                ("disk_hits", stats.disk_hits),
+                ("fills", stats.fills),
+                ("corrupt_hits", stats.corrupt_hits),
+                ("device_writes", stats.device_writes),
+                ("promotions", stats.promotions),
+            ] {
+                push_metric(
+                    &mut out,
+                    "temporalstore_block_cache_operations_total",
+                    &[("kind", kind.to_owned())],
+                    value,
+                );
+            }
+        }
         out.push_str("# HELP temporalstore_shard_records Number of records by shard and kind.\n");
         out.push_str("# TYPE temporalstore_shard_records gauge\n");
         out.push_str("# HELP temporalstore_cache_operations_total Cache operation counters by shard and kind.\n");
