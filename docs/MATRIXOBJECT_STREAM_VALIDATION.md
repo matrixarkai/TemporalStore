@@ -39,6 +39,43 @@ across the run. The 32,768-record MatrixObject row is a single observation,
 and there is no eight-client sample at that size. These results leave
 large-corpus latency, allocation scaling, and reference parity unverified.
 
+## Isolated MatrixObject corpus sweep
+
+The isolated repeat used the same release binaries and ran only the
+MatrixObject-backed TemporalStore datanode. Each tier verified 64 seeded
+values. At each client count the read probe then verified 400 values sampled
+across the corpus. Each write trial acknowledged all 400 writes. The timed
+write keys were reused across trials.
+
+| Seed records | Clients | Writes/s | Write p99 | Sampled read p99 | Process write bytes / payload byte | Allocation calls / write | Requested heap bytes / write |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 | 91.4 | 18.652 ms | 0.292 ms | 50.73 | 3,750.54 | 831,603 |
+| 1,024 | 8 | 570.5 | 53.828 ms | 6.824 ms | 8.24 | 345.81 | 94,321 |
+| 8,192 | 1 | 80.3 | 20.189 ms | 0.311 ms | 51.45 | 3,977.93 | 856,610 |
+| 8,192 | 8 | 507.2 | 59.499 ms | 5.865 ms | 8.41 | 353.33 | 95,805 |
+| 32,768 | 1 | 54.5 | 50.662 ms | 27.644 ms | 54.15 | 4,842.75 | 988,249 |
+| 32,768 | 8 | 600.7 | 49.492 ms | 7.809 ms | 8.55 | 498.69 | 121,076 |
+
+Write throughput, p99, and amplification are medians from three
+uninstrumented trials. Each sampled-read p99 comes from one 400-read probe.
+Allocation columns come from one separate instrumented write trial per
+row and count cumulative heap requests across the storage processes.
+
+From 1,024 to 32,768 records, whole-stack allocation calls per write rose
+29% at one client and 44% at eight. The datanode accounted for most of the
+increase. The first 400-write trial at each client count triggered zero
+in-memory cache evictions at 1,024 and 8,192 records and 400 at 32,768.
+These counters establish when eviction began during the measured writes.
+They do not isolate its effect on latency.
+
+The three uninstrumented single-client trials at 32,768 records had
+write p99s between 44.777 and 70.508 ms. The separate instrumented trial
+had 17.492 ms p99. The sampled reads also showed a higher single-client
+p99 at 32,768, based on one probe at each tier. These observations
+support further repeated timing with cache counters and a matched
+fresh-key reference workload. This sweep alone leaves reference parity
+unverified.
+
 ## Initial validation
 
 These single-host WSL measurements use release builds of TemporalStore at
