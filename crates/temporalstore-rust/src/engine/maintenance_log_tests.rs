@@ -1139,10 +1139,13 @@ fn reopen_after_background_deletion(root: &std::path::Path) -> TemporalEngine {
     }
 }
 
-fn cold_background_claim_owner(root: &std::path::Path) -> (TemporalEngine, u32, String) {
+fn cold_background_claim_owner(root: &std::path::Path) -> (TemporalEngine, u32, String, u64) {
     let seed = engine_at(root, "indexes");
     seed.wal_store.disable_background_flush_for_test();
     let (bucket, live) = clean_expiry_claim_owner(&seed);
+    let seed_tail = seed.wal_store.stats(1).last_sequence;
+    assert!(seed_tail > 0);
+    assert_eq!(seed_tail, seed.wal_store.raw_stats(1).last_sequence);
     assert!(!seed.wal_store.background_flush_started_for_test());
     drop(seed);
     let engine = engine_at(root, "indexes");
@@ -1157,7 +1160,8 @@ fn cold_background_claim_owner(root: &std::path::Path) -> (TemporalEngine, u32, 
     engine.shards.with_state_mut(1, |state| {
         set_expiry(state.unwrap(), CLAIM_VICTIM.into(), now_ms().saturating_add(600_000));
     });
-    (engine, bucket, live)
+    // Carry the observed seed tail without populating the reopened writer's cache.
+    (engine, bucket, live, seed_tail)
 }
 
 #[test]
@@ -1165,11 +1169,10 @@ fn an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_cli
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
         assert!(wal_single_barrier());
         let dir = tempfile::tempdir().unwrap();
-        let (engine, bucket, live) = cold_background_claim_owner(dir.path());
+        let (engine, bucket, live, before) = cold_background_claim_owner(dir.path());
         engine.shards.with_state_mut(1, |state| {
             set_expiry(state.unwrap(), CLAIM_VICTIM.into(), now_ms().saturating_sub(1).max(1));
         });
-        let before = engine.wal_store.raw_stats(1).last_sequence;
         let report = engine.sweep_expired_records_with_request(ShardExpirySweepRequest {
             shard_id: 1, max_hot_buckets_per_round: 8, max_cold_buckets_per_round: 8,
             load_cold_buckets: true, ..Default::default()
@@ -1193,8 +1196,7 @@ fn a_delete_drop_round_dispatches_its_retained_deletions_without_a_later_client_
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
         assert!(wal_single_barrier());
         let dir = tempfile::tempdir().unwrap();
-        let (engine, _, live) = cold_background_claim_owner(dir.path());
-        let before = engine.wal_store.raw_stats(1).last_sequence;
+        let (engine, _, live, before) = cold_background_claim_owner(dir.path());
         let report = engine.apply_storage_eviction(1, 0, 0, false, true);
         assert_eq!(report.dropped_object_count, 2, "{report:?}");
         assert!(report.skipped_reason.is_empty(), "{report:?}");
@@ -1219,7 +1221,7 @@ fn an_empty_explicit_expiry_round_dispatches_an_already_retained_tail() {
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
         assert!(wal_single_barrier());
         let dir = tempfile::tempdir().unwrap();
-        let (engine, _, live) = cold_background_claim_owner(dir.path());
+        let (engine, _, live, seed_tail) = cold_background_claim_owner(dir.path());
         let before = engine.wal_store.raw_stats(1);
         let record = engine.wal_store.append_batch_for_group_commit(1, vec![crate::wal::WalOutcomeItem {
             object_id: stable_block_object_id(1, "record", "absent-background-control"),
@@ -1227,7 +1229,7 @@ fn an_empty_explicit_expiry_round_dispatches_an_already_retained_tail() {
             kind: "record".into(), object_key: "absent-background-control".into(),
             element_name: None, address: None, value: None, ttl: None, deleted: true, meta: true,
         }]).unwrap();
-        assert_eq!(record.sequence, before.last_sequence + 1);
+        assert_eq!(record.sequence, seed_tail + 1);
         assert_eq!(engine.wal_store.raw_stats(1).writes, before.writes);
         assert!(!engine.wal_store.background_flush_started_for_test());
         let report = engine.sweep_expired_records_with_request(ShardExpirySweepRequest {
