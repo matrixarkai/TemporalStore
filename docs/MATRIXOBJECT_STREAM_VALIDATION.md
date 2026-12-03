@@ -562,3 +562,20 @@ was 19.4 ms higher. The separate allocation round recorded 12% fewer
 allocator calls and 16% fewer requested heap bytes per write. At one
 client write p99 was 3.1 ms lower, while heap bytes requested were
 5.4× data-Raft.
+
+The process counters from the same two shared-store allocation rounds show
+where that cost landed. Each round completed 400 writes.
+
+| Clients | Process group | Allocator calls / write | Heap bytes requested / write |
+| ---: | --- | ---: | ---: |
+| 1 | Three MatrixObject metadata nodes | 2212.87 | 595309 |
+| 1 | TemporalStore datanode | 1545.86 | 228801 |
+| 1 | Three MatrixObject chunk nodes | 83.84 | 29378 |
+| 8 | Three MatrixObject metadata nodes | 139.42 | 32105 |
+| 8 | TemporalStore datanode | 148.80 | 29532 |
+| 8 | Three MatrixObject chunk nodes | 12.59 | 23958 |
+
+The metadata nodes accounted for 70% of requested heap bytes in the
+one-client round. The TemporalStore datanode accounted for another 27%.
+These per-process counters give the allocation totals for the measured
+rounds without attributing them to individual functions.
