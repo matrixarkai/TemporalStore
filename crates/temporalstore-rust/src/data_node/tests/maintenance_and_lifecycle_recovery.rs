@@ -59,7 +59,7 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
     assert!(disabled.is_empty(),
         "phases disabled under shipped options: {disabled:?}");
     let eviction = report.eviction.as_ref().expect("enabled eviction reports its decision");
-    assert_eq!(eviction.skipped_reason, "no_memory_limit");
+    assert_eq!(eviction.skipped_reason, "index_resident_below_bound");
     assert!(!eviction.pressure_gate_open);
     assert!(eviction.selected_victims.is_empty());
     assert_eq!(eviction.bucket_index_buckets_released, 0);
@@ -3646,7 +3646,7 @@ fn the_periodic_loop_can_evict_when_the_operator_asks() {
     let default_report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
     assert!(default_report.status.ok, "{:?}", default_report.status);
     let default_eviction = default_report.eviction.as_ref().unwrap();
-    assert_eq!(default_eviction.skipped_reason, "no_memory_limit");
+    assert_eq!(default_eviction.skipped_reason, "index_resident_below_bound");
     assert!(!default_eviction.pressure_gate_open);
     assert!(default_eviction.selected_victims.is_empty());
     assert_eq!(default_eviction.bucket_index_buckets_released, 0);
@@ -9900,7 +9900,7 @@ fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     let defaults = StorageManagerOptions::default();
     assert!(defaults.enable_evict);
     assert_eq!(defaults.eviction_memory_pressure_threshold, 0);
-    assert_eq!(defaults.index_resident_limit_bytes, 0);
+    assert_eq!(defaults.index_resident_limit_bytes, 1_073_741_824);
     let dir = tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(16 << 20,
         dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"));
@@ -9919,7 +9919,7 @@ fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     assert!(resident > 1);
     for enabled in [false, true] {
         let round = runtime.run_storage_manager_once(1, StorageManagerOptions {
-            enable_evict: enabled, ..Default::default()
+            enable_evict: enabled, index_resident_limit_bytes: 0, ..Default::default()
         });
         assert!(round.status.ok, "{:?}", round.status);
         if enabled {

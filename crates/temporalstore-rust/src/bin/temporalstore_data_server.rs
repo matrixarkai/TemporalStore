@@ -448,22 +448,39 @@ fn main() {
             .ok()
             .as_deref(),
     );
+    // The evict stage is enabled by default and acts only above the resident-index bound
+    // (`DEFAULT_INDEX_RESIDENT_LIMIT_BYTES`, the shard's own bucket index bytes).
+    // MATRIXARK_STORAGE_MANAGER_DISABLE_EVICT=1 turns the stage off, and
+    // MATRIXARK_STORAGE_MANAGER_INDEX_RESIDENT_LIMIT_BYTES sets the bound (0 means no limit).
+    let storage_manager_options = temporalstore_rust::data_node::StorageManagerOptions {
+        enable_evict: !matches!(
+            std::env::var("MATRIXARK_STORAGE_MANAGER_DISABLE_EVICT").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on")
+        ),
+        index_resident_limit_bytes: std::env::var("MATRIXARK_STORAGE_MANAGER_INDEX_RESIDENT_LIMIT_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(temporalstore_rust::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES),
+        ..temporalstore_rust::data_node::StorageManagerOptions::default()
+    };
     let _storage_manager_scheduler = (storage_manager_interval_ms > 0).then(|| {
         eprintln!(
             "matrixark_storage_manager_scheduler interval_ms={storage_manager_interval_ms} \
              tick_ms={storage_manager_tick_ms} \
-             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc"
+             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc \
+             evict_enabled={} index_resident_limit_bytes={}",
+            storage_manager_options.enable_evict, storage_manager_options.index_resident_limit_bytes
         );
         if storage_manager_tick_ms == 0 {
             runtime.start_storage_manager_scheduler_for_all_shards(
                 std::time::Duration::from_millis(storage_manager_interval_ms),
-                temporalstore_rust::data_node::StorageManagerOptions::default(),
+                storage_manager_options.clone(),
             )
         } else {
             runtime.start_storage_manager_tick_scheduler_for_all_shards(
                 std::time::Duration::from_millis(storage_manager_tick_ms),
                 std::time::Duration::from_millis(storage_manager_interval_ms),
-                temporalstore_rust::data_node::StorageManagerOptions::default(),
+                storage_manager_options.clone(),
             )
         }
     });

@@ -4224,14 +4224,14 @@ mod eviction_loop_terms_tests {
     }
 
     #[test]
-    fn the_shipped_configuration_has_no_implicit_memory_limit() {
+    fn the_shipped_configuration_enables_eviction_under_the_default_bound() {
         let options = StorageManagerOptions::default();
         assert!(options.enable_evict);
         assert_eq!(options.eviction_memory_pressure_threshold, 0);
-        assert_eq!(options.index_resident_limit_bytes, 0);
+        assert_eq!(options.index_resident_limit_bytes, 1_073_741_824);
         assert_eq!(crate::engine::reports::configured_eviction_memory_limit(
             options.eviction_memory_pressure_threshold, options.index_resident_limit_bytes,
-        ), None);
+        ), Some(1_073_741_824));
     }
 
     /// The denominator: 2 of the 4 terms can stop the loop at the shipped default, 4 of 4 above
