@@ -132,6 +132,47 @@ fn checkpoint_dir(index_dir: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Seed a newly served checkpoint namespace from a node upgraded in place.
+pub(crate) fn import_local_checkpoints(index_dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match fs::read_dir(index_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut checkpoints = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str().and_then(|name| name.strip_prefix("shard-")) else {
+            continue;
+        };
+        let kind = match name.split_once('.') {
+            Some((shard, kind)) if shard.parse::<ShardId>().is_ok() => kind,
+            _ => continue,
+        };
+        let order = match kind {
+            "routing-range.json" => 0,
+            "index.json" => 1,
+            _ => continue,
+        };
+        if entry.file_type()?.is_file() {
+            checkpoints.push((order, entry.path(), checkpoint_dir(index_dir).join(file_name)));
+        }
+    }
+    // Publish the stamp before the image. A retry after a partial import leaves
+    // any existing remote file authoritative.
+    checkpoints.sort_unstable();
+    for (_, local, remote) in checkpoints {
+        match crate::served_storage::metadata(&remote) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        super::atomic_write_bytes(&remote, &fs::read(local)?)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn read_routing_range_stamp(
     index_dir: &std::path::Path,
     shard_id: ShardId,

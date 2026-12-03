@@ -107,6 +107,11 @@ pub fn serve_shared_roots(roots: &SharedRoots, store: Arc<dyn ObjectStore>, name
             crate::wal::serve_wal_from_object_store(&roots.wal, Arc::clone(&store), &format!("{namespace}wal/"))?;
         }
         crate::index_log::serve_index_log_from_object_store(&roots.index_log, Arc::clone(&store), &format!("{namespace}indexlog/"))?;
+        if let Some(index_dir) = roots.index_log.parent() {
+            if index_dir.join("indexlogs") == roots.index_log {
+                crate::engine::routing_range_stamp::import_local_checkpoints(index_dir)?;
+            }
+        }
         if !slab_local {
             crate::served_storage::serve_root_from_object_store_batched(&roots.slab, Arc::clone(&store), &format!("{namespace}slab/"))?;
         }

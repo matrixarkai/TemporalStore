@@ -135,6 +135,28 @@ fn a_shared_checkpoint_and_routing_stamp_survive_a_new_node_directory() {
     stop_shared_roots(&roots);
 }
 
+#[test]
+fn upgrading_in_place_imports_local_checkpoints_without_replacing_shared_state() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    std::fs::create_dir_all(&node.indexes).unwrap();
+    std::fs::write(node.indexes.join("shard-1.routing-range.json"), b"initial stamp").unwrap();
+    std::fs::write(node.indexes.join("shard-1.index.json"), b"initial image").unwrap();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("checkpoint-upgrade", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let image = roots.index_log.join("checkpoints/shard-1.index.json");
+    let stamp = roots.index_log.join("checkpoints/shard-1.routing-range.json");
+    assert_eq!(crate::served_storage::read(&image).unwrap(), b"initial image");
+    assert_eq!(crate::served_storage::read(&stamp).unwrap(), b"initial stamp");
+    stop_shared_roots(&roots);
+
+    std::fs::write(node.indexes.join("shard-1.index.json"), b"stale image").unwrap();
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    assert_eq!(crate::served_storage::read(&image).unwrap(), b"initial image");
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));
