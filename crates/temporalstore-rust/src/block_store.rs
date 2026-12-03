@@ -1507,20 +1507,24 @@ pub struct BlockStoreDelayedDestroySlabReport {
 /// reclaim that quarantines and purges a slab, followed by a reload of an index that still names
 /// it, dangles at a deleted slab. An age is what makes a delayed destroy delay anything.
 ///
-/// The one-hour window covers a reader holding a stale address, a replica catching up, or an
-/// index persist that failed and is retried next cycle. Quarantine holds real bytes on a box
-/// with a measured capacity wall. The window balances delayed readers and retained bytes.
-pub(crate) const DELAYED_DESTROY_MIN_AGE_MS: u64 = 60 * 60 * 1000;
+/// The window covers a reader holding a stale address, a replica catching up, or an index persist
+/// that failed and is retried next cycle. It is the same day every server path asks for, named
+/// once: [`crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS`].
+///
+/// IT IS A DEFAULT, NOT A FLOOR. A caller that passes its own grace gets exactly that grace, 0
+/// included; a test that wants an immediate purge says so rather than having its 0 raised to a
+/// day. The liveness re-check runs at every age, so a short grace can destroy only slabs the
+/// re-check calls dead.
+pub(crate) const DELAYED_DESTROY_MIN_AGE_MS: u64 =
+    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS;
 
 /// The environment variable that sets the quarantine age for a short run.
 pub(crate) const DELAYED_DESTROY_AGE_ENV: &str = "TS_BLOCK_GC_DELAYED_DESTROY_AGE_MS";
 
 /// The age a quarantined slab must reach before a purge may destroy it.
 ///
-/// Unset, this is the larger of the requested grace and the one-hour floor, which is what every
-/// caller got before the variable existed. Set to a whole number of milliseconds, that number
-/// replaces both, so a server run for minutes can destroy a compacted slab without waiting out
-/// an hour or a day. A value that does not parse is ignored.
+/// With no override, use the requested grace. A valid environment override
+/// replaces the request for the entire process.
 pub(crate) fn effective_delayed_destroy_age_ms(requested_grace_ms: u64) -> u64 {
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let from_env = *OVERRIDE.get_or_init(|| {
@@ -1532,7 +1536,7 @@ pub(crate) fn effective_delayed_destroy_age_ms(requested_grace_ms: u64) -> u64 {
 }
 
 fn delayed_destroy_age_from(requested_grace_ms: u64, from_env: Option<u64>) -> u64 {
-    from_env.unwrap_or_else(|| requested_grace_ms.max(DELAYED_DESTROY_MIN_AGE_MS))
+    from_env.unwrap_or(requested_grace_ms)
 }
 
 #[cfg(test)]
@@ -1540,13 +1544,13 @@ mod delayed_destroy_age_tests {
     use super::*;
 
     #[test]
-    fn an_unset_variable_keeps_the_floor_and_the_larger_grace() {
-        assert_eq!(delayed_destroy_age_from(0, None), DELAYED_DESTROY_MIN_AGE_MS);
+    fn an_unset_variable_keeps_the_requested_grace() {
+        assert_eq!(delayed_destroy_age_from(0, None), 0);
         assert_eq!(delayed_destroy_age_from(86_400_000, None), 86_400_000);
     }
 
     #[test]
-    fn a_set_variable_replaces_both_the_floor_and_the_grace() {
+    fn a_set_variable_replaces_the_requested_grace() {
         assert_eq!(delayed_destroy_age_from(86_400_000, Some(60_000)), 60_000);
         assert_eq!(delayed_destroy_age_from(0, Some(0)), 0);
     }
@@ -2196,8 +2200,8 @@ struct BlockStoreInner {
     stats: BlockStoreStats,
     /// The earliest moment any slab now in quarantine was set aside -- when this process KNOWS it.
     ///
-    /// WHAT IT BUYS. A quarantined slab waits `DELAYED_DESTROY_MIN_AGE_MS` -- an hour -- and for
-    /// that whole hour the purge has nothing it may act on. It found that out by opening the trash
+    /// WHAT IT BUYS. A quarantined slab waits `DELAYED_DESTROY_MIN_AGE_MS` -- a day -- and for
+    /// that whole day the purge has nothing it may act on. It found that out by opening the trash
     /// directory and stat-ing every file in it, under the store-wide lock, once per round. Knowing
     /// the earliest arrival turns the question into one comparison: if the oldest thing in there is
     /// not old enough, nothing in there is, and the round can decline without the walk.
@@ -2320,6 +2324,43 @@ fn quarantine_too_young(earliest: Option<u64>, now: u64, min_age_ms: u64) -> boo
 fn checked_arrivals_after_note(current: u64, reported: u64, arrivals: u64) -> u64 {
     current.max(reported.min(arrivals))
 }
+
+/// Test-only switch: the delayed destroy skips its liveness re-check and destroys a mature slab
+/// even while it is live. Off unless a test arms it; none exists outside tests.
+#[cfg(test)]
+pub(crate) mod destroy_plants {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        pub(crate) static PLANT_SKIP_LIVE_RECHECK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn armed(plant: &'static LocalKey<Cell<bool>>) -> bool {
+        plant.with(Cell::get)
+    }
+
+    /// Arms a plant on this thread until dropped.
+    #[must_use]
+    pub(crate) struct Armed(&'static LocalKey<Cell<bool>>);
+
+    impl Armed {
+        pub(crate) fn new(plant: &'static LocalKey<Cell<bool>>) -> Self {
+            plant.with(|on| on.set(true));
+            Self(plant)
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            self.0.with(|on| on.set(false));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "block_store/a_destroy_uses_the_grace_it_is_given_tests.rs"]
+mod a_destroy_uses_the_grace_it_is_given_tests;
 
 #[cfg(test)]
 mod quarantine_wait_guards {
@@ -3239,7 +3280,9 @@ impl BlockStore {
     pub fn purge_delayed_destroy_slabs_with_report(
         &self,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
-        self.purge_delayed_destroy_slabs_older_than(effective_delayed_destroy_age_ms(0))
+        self.purge_delayed_destroy_slabs_older_than(effective_delayed_destroy_age_ms(
+            DELAYED_DESTROY_MIN_AGE_MS,
+        ))
     }
 
     /// Purge quarantined slabs that have waited at least `min_age_ms`.
@@ -3362,8 +3405,8 @@ impl BlockStore {
     /// budget and the `break` never fires. Measured, one round, budget 1,000: eight thousand
     /// quarantined slabs cost eight thousand examined entries and eighty thousand cost eighty
     /// thousand, against a flat thousand once the same slabs are actionable -- the walk is linear
-    /// in the quarantine and the cap is not in it. `DELAYED_DESTROY_MIN_AGE_MS` is an hour, so
-    /// that was every round for an hour after any reclaim, each one holding the store-wide lock
+    /// in the quarantine and the cap is not in it. `DELAYED_DESTROY_MIN_AGE_MS` is a day, so
+    /// that was every round for a day after any reclaim, each one holding the store-wide lock
     /// for the length of the walk.
     ///
     /// `delayed_destroy_earliest_unix_ms` is what lets the round know this without looking: if the
@@ -3543,7 +3586,11 @@ impl BlockStore {
                 inner.slabs.protected(id) || (inner.block_slab_id == id && root_exists)
                     || inner.read_pins.contains_key(&id)
             };
-            if live_block_slab_ids.contains(&id) || live_now {
+            #[cfg(test)]
+            let recheck = !destroy_plants::armed(&destroy_plants::PLANT_SKIP_LIVE_RECHECK);
+            #[cfg(not(test))]
+            let recheck = true;
+            if recheck && (live_block_slab_ids.contains(&id) || live_now) {
                 if !ticket.may_restore(&entry.path()) || root_exists {
                     observe_quarantined_arrival(stamped_at, &mut earliest_seen, &mut may_publish_earliest);
                     restore_blocked.push(id);
@@ -3724,7 +3771,7 @@ impl BlockStore {
         // manifest would be rewritten with byte-identical content.
         //
         // That is the ordinary shape of a purge round, not a corner: a quarantined slab waits
-        // DELAYED_DESTROY_MIN_AGE_MS -- an hour -- and every round in that window walks the whole
+        // DELAYED_DESTROY_MIN_AGE_MS -- a day -- and every round in that window walks the whole
         // trash directory and acts on none of it. Measured on a sixteen-slab quarantine: three
         // directory fsyncs plus a full manifest rewrite per round, for no durable change.
         retained_too_young.sort_unstable();
@@ -3799,10 +3846,10 @@ impl BlockStore {
     }
 
     /// Move every quarantined slab's stamp `age_ms` into the past, so a test can reach the far
-    /// side of [`DELAYED_DESTROY_MIN_AGE_MS`] without an hour of wall clock.
+    /// side of [`DELAYED_DESTROY_MIN_AGE_MS`] without a day of wall clock.
     ///
     /// This does NOT shorten the age the purge enforces. The scheduled round still calls
-    /// `purge_delayed_destroy_slabs_with_report()` with the shipped one-hour minimum; what moves
+    /// `purge_delayed_destroy_slabs_with_report()` with the shipped one-day default; what moves
     /// is the slab's own arrival time. So a purge observed after this is the real gate firing on
     /// a slab that is genuinely old by its own clock, which is a different and stronger claim
     /// than `purge_delayed_destroy_slabs_older_than(0)` -- that one proves only that a purge with
@@ -7691,7 +7738,7 @@ const RETIRED_NAMES: &[&str] = &[
             "the slab is in quarantine to begin with"
         );
 
-        // An hour has not passed, so the purge declines and SAYS it declined.
+        // A day has not passed, so the purge declines and SAYS it declined.
         let held = store
             .purge_delayed_destroy_slabs_older_than(DELAYED_DESTROY_MIN_AGE_MS)
             .unwrap();

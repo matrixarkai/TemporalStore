@@ -2172,7 +2172,7 @@ impl TemporalEngine {
         if std::env::var_os("TS_PLANT_OWNED_QUARANTINE_NEVER_WAITS").is_some() {
             return self.quarantine_waits_for_age(grace_ms);
         }
-        let min_age_ms = grace_ms.max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS);
+        let min_age_ms = crate::block_store::effective_delayed_destroy_age_ms(grace_ms);
         self.block_store.quarantine_waits_for_age(min_age_ms)
             || self.block_store.owned_quarantine_waits_for_age(shard_id, min_age_ms)
     }
