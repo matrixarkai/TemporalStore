@@ -1658,10 +1658,20 @@ jobs:
             target/release/matrixark_rust_metaserver --secondary-zone-spare \
             --fail-spare-after-move --distinct-hosts
 
+      - name: Set up Python for multi-unit placement coverage
+        id: placement-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          update-environment: false
+
       - name: Install the SDK for multi-unit placement coverage
         timeout-minutes: 5
+        env:
+          PLACEMENT_PYTHON: ${{ steps.placement-python.outputs.python-path }}
+          PIP_ONLY_BINARY: grpcio-tools
         run: |
-          python3 -m venv "$RUNNER_TEMP/placement-sdk"
+          "$PLACEMENT_PYTHON" -m venv "$RUNNER_TEMP/placement-sdk"
           "$RUNNER_TEMP/placement-sdk/bin/python" -m pip install ./integrations/python-sdk
 
       - name: Multi-unit placement survives failover and rebalance
