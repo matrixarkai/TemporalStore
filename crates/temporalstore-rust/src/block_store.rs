@@ -2237,6 +2237,12 @@ struct BlockStoreInner {
     /// check a quarantine with nothing in it. Cleared at the one place a slab is set aside and
     /// false in a fresh process, whose directory the manifest may not know.
     quarantine_known_empty: bool,
+    /// Per shard, the quarantined slabs of that shard's own slice (the slabs it owns and the
+    /// unowned ones) that its last complete purge checked against the live set. A shard's purge
+    /// names only its own slice, so it never checks the whole quarantine and cannot advance
+    /// `quarantine_checked_arrivals`; this is the record it can keep instead. Empty in a fresh
+    /// process, so the first round after a restart purges and looks.
+    quarantine_owner_checked: BTreeMap<u64, BTreeSet<u64>>,
     // Set only by Default: the store owns its minted scratch directory, and the last
     // clone's drop removes it. Never set for a caller-supplied root.
     scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
@@ -2672,6 +2678,7 @@ impl BlockStore {
                 quarantine_arrivals: 0,
                 quarantine_checked_arrivals: 0,
                 quarantine_known_empty: false,
+                quarantine_owner_checked: BTreeMap::new(),
                 scratch: None,
             })),
         }

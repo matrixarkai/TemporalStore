@@ -2160,6 +2160,23 @@ impl TemporalEngine {
             .quarantine_waits_for_age(crate::block_store::effective_delayed_destroy_age_ms(grace_ms))
     }
 
+    /// As [`Self::quarantine_waits_for_age`], for one shard's own slice of the quarantine: true when
+    /// the store-wide answer is, or when the shard's last complete purge checked every slab of its
+    /// slice and none can have aged out. A shard's purge names only its own slice, so it never
+    /// advances the store-wide check; without this a shard read as busy whenever any slab of any
+    /// shard sat in quarantine.
+    pub(crate) fn owned_quarantine_waits_for_age(&self, shard_id: ShardId, grace_ms: u64) -> bool {
+        // Planted: a shard never answers from its own record
+        // (`an_idle_shard_with_nothing_of_its_own_set_aside_builds_no_round` must fail).
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_OWNED_QUARANTINE_NEVER_WAITS").is_some() {
+            return self.quarantine_waits_for_age(grace_ms);
+        }
+        let min_age_ms = grace_ms.max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS);
+        self.block_store.quarantine_waits_for_age(min_age_ms)
+            || self.block_store.owned_quarantine_waits_for_age(shard_id, min_age_ms)
+    }
+
     /// Undumped log bytes, measured from the OLDEST UNDUMPED WRITE rather than from the last dump.
     ///
     /// The WAL's own counter is zeroed by any dump manifest, including one capped at a few hundred
