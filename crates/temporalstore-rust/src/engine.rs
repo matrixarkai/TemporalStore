@@ -119,6 +119,8 @@ pub(crate) use storage_manager_cycle::CYCLE_MOVES_STRINGS_FOR_PLANT;
 #[cfg(test)]
 pub(crate) use persistence::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT;
 #[cfg(test)]
+pub(crate) use maintenance_log::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
 };

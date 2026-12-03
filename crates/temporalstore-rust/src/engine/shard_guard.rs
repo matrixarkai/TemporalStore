@@ -224,8 +224,10 @@ impl EntriesVisited {
 }
 
 pub use super::shard_state_registry::diagnostics::{
-    measure_shard_locks, ShardLockDiagnostics, ShardLockSite, ShardLockTimes,
+    measure_shard_locks, measure_shard_locks_if_unmeasured,
+    ShardLockDiagnostics, ShardLockSite, ShardLockTimes,
 };
+pub(crate) use super::shard_state_registry::diagnostics::{DiagnosticMutex, DiagnosticMutexGuard};
 use super::shard_state_registry::{ShardStateHandle, ShardStateRegistry};
 
 pub(super) type ShardHandle = ShardStateHandle<ShardState>;

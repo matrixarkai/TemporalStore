@@ -4528,6 +4528,9 @@ impl TemporalEngine {
                 guard_held
             });
             DELETE_DROP_GUARD_NANOS.add_since(&DELETE_DROP_GUARD_NANOS.total, guard_held);
+            // Accepted batches can still be in memory, including a prefix before
+            // a later append failed. Dispatch after releasing the owner guard.
+            self.wal_store.request_background_flush(shard_id);
             // `None` when this round's deletions did not run the countdown out -- see the
             // countdown above. The index-log anchor goes with the index and not without it: an
             // anchor record carries the digest and length of the index file it names, so there is

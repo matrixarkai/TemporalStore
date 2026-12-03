@@ -62,6 +62,7 @@ mod dirty_tracking;
 mod borrowed_hash_rows;
 mod shard_lifecycle;
 mod task_execution;
+mod stage_lock_measurements;
 mod runtime_reports;
 mod runtime_storage;
 mod stage_io_probe;

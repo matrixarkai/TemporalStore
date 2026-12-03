@@ -2793,10 +2793,12 @@ fn record_pressure_phases(
         let mut timed: Vec<(&'static str, u64)> = Vec::new();
         let prepare_started = std::time::Instant::now();
         if options.enable_prepare {
-            let prepared = self.inner.engine.block_store().prepare_next_slab_for_shard(
-                shard_id,
-                crate::storage_config::effective_block_slab_target_bytes(),
-            );
+            let prepared = super::stage_lock_measurements::measure(shard_id, "prepare.allocate", || {
+                self.inner.engine.block_store().prepare_next_slab_for_shard(
+                    shard_id,
+                    crate::storage_config::effective_block_slab_target_bytes(),
+                )
+            });
             #[cfg(test)]
             let prepared = if tick_probe::prepare_fails(shard_id) {
                 Err(std::io::Error::other("planted prepare failure").into())
@@ -2820,7 +2822,9 @@ fn record_pressure_phases(
                     .last_index_meta_refresh
                     .is_none_or(|at| at.elapsed() > INDEX_META_REFRESH_INTERVAL)
             {
-                if let Err(error) = self.inner.engine.index_log_store().refresh_meta(shard_id) {
+                if let Err(error) = super::stage_lock_measurements::measure(shard_id, "prepare.index_meta", || {
+                    self.inner.engine.index_log_store().refresh_meta(shard_id)
+                }) {
                     tracing::warn!(shard_id, %error, "the storage manager could not refresh the index meta");
                 }
                 state.last_index_meta_refresh = Some(std::time::Instant::now());
@@ -2847,7 +2851,9 @@ fn record_pressure_phases(
             .is_none_or(|at| at.elapsed() >= SLAB_TALLY_PUBLISH_INTERVAL);
         if tally_due && (options.enable_block_gc || options.enable_block_compaction) {
             let started = std::time::Instant::now();
-            let kept_table_used = self.inner.engine.refresh_block_slab_live_bytes();
+            let kept_table_used = super::stage_lock_measurements::measure(shard_id, "slab_tally_refresh", || {
+                self.inner.engine.refresh_block_slab_live_bytes()
+            });
             let took_us = started.elapsed().as_micros() as u64;
             state.last_slab_tally_publish = Some(std::time::Instant::now());
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
@@ -2874,7 +2880,7 @@ fn record_pressure_phases(
                 .then(std::time::Instant::now);
             if slot == HeavySlot::Memory && options.enable_expire {
                 let started = std::time::Instant::now();
-                let removed = self
+                let removed = super::stage_lock_measurements::measure(shard_id, "expire", || self
                     .inner
                     .engine
                     .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
@@ -2884,7 +2890,7 @@ fn record_pressure_phases(
                         load_cold_buckets: true,
                     })
                     .map(|report| report.expired_records_removed)
-                    .unwrap_or(0);
+                    .unwrap_or(0));
                 {
                     let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                     stats.storage_manager_expire_runs += 1;
@@ -2896,7 +2902,13 @@ fn record_pressure_phases(
                     return ran;
                 }
             }
-            let report = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed);
+            let report = if stage_enabled(options, slot.stage_name()) == Some(true) {
+                super::stage_lock_measurements::measure(shard_id, slot.stage_name(), || {
+                    self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed)
+                })
+            } else {
+                self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed)
+            };
             if let Some(started) = memory_started {
                 // Expire then evict, the cache budget included: the whole call is the figure.
                 let us = started.elapsed().as_micros() as u64;
@@ -2916,7 +2928,9 @@ fn record_pressure_phases(
         // still advances its cursor.
         if options.enable_metrics_reap && !stop.load(Ordering::Relaxed) {
             let started = std::time::Instant::now();
-            let reap = self.metrics_reap_step(shard_id, options);
+            let reap = super::stage_lock_measurements::measure(shard_id, "reap_metrics", || {
+                self.metrics_reap_step(shard_id, options)
+            });
             // THE REAP PUBLISHES WHAT IT READ, ON EVERY TICK. The backlog gauges a scrape exports
             // were set only by a round that ran, so on a quiet shard they stood still while the log
             // grew. Set here from the reap's own counter reads, they move on every tick, as the

@@ -641,6 +641,49 @@ jobs:
           if-no-files-found: error
 
 
+      - name: Cold buffered WAL encoding controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/cold-buffered-wal-encoding-controls"
+          passed=0
+          for name in \
+            cold_buffer_encoding_allows_same_stream_and_peer_progress_before_admission \
+            cold_buffer_encoding_revalidates_a_real_roll_and_preserves_all_records \
+            cold_buffered_append_keeps_process_ownership_through_adoption \
+            warm_buffer_encoding_allows_peer_append_and_revalidates_same_stream \
+            two_overtakes_give_the_buffered_encoder_a_turn_without_holding_the_writer \
+            every_raw_append_form_and_reclaim_plan_honor_an_existing_encoder_turn \
+            encoder_priority_cleanup_does_not_clear_a_replacement_ticket \
+            active_reclaim_rechecks_encoder_priority_after_its_detached_copy \
+            unwinding_an_encoder_turn_releases_its_request_before_poisoning_admission
+          do
+            selector="wal::selected_flush_tests::$name"
+            log="$RUNNER_TEMP/cold-buffered-wal-encoding-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 9
+
+      - name: Archive cold buffered WAL encoding controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-buffered-wal-encoding-controls
+          path: ${{ runner.temp }}/cold-buffered-wal-encoding-controls/
+          if-no-files-found: error
+
+
       - name: Retained WAL admission controls
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 15
@@ -787,6 +830,48 @@ jobs:
           path: ${{ runner.temp }}/string-relocation-claims/
           if-no-files-found: error
 
+      - name: Maintenance deletion claims and expiry round cutoff controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/maintenance-round-controls"
+          passed=0
+          for selector in \
+            engine::maintenance_log::tests::a_clean_expiry_owner_claims_its_accepted_deletion_record_and_replays_it \
+            engine::maintenance_log::tests::maintenance_deletion_preserves_unknown_and_lower_prior_claims \
+            engine::maintenance_log::tests::a_failed_maintenance_append_mints_no_claim_and_retry_uses_the_accepted_record \
+            engine::recovery_sweep_compact::expiry_round_clock_tests::one_expiry_round_keeps_its_cutoff_across_hot_holds_and_cold_loading \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_asynchronous_storage \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_synchronous_storage \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::a_moved_value_planted_to_leave_its_claim_unknown_is_seen_by_the_walk \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::an_expiry_planted_to_leave_its_buckets_unclaimed_is_seen_by_the_walk \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::an_expired_key_stays_gone_after_a_reopen_and_its_bucket_is_claimed
+          do
+            log="$RUNNER_TEMP/maintenance-round-controls/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 9
+
+      - name: Archive maintenance round controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-round-controls
+          path: ${{ runner.temp }}/maintenance-round-controls/
+          if-no-files-found: error
+
+
       - name: Node-local WAL cursor controls
         timeout-minutes: 30
         env:
@@ -841,6 +926,132 @@ jobs:
         with:
           name: wal-node-cursor-controls
           path: /tmp/wal-node-cursor-controls/
+
+      - name: Build maintenance worker lock measurement tests
+        id: stage_lock_measurements_build
+        timeout-minutes: 45
+        run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
+      - name: Buffered maintenance outcome controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          TS_WAL_LEGACY_RECOVERY: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/buffered-maintenance-outcomes"
+          passed=0
+          for selector in \
+            wal::selected_flush_tests::a_buffered_outcome_batch_keeps_the_old_wire_shape_without_an_immediate_payload_write \
+            wal::selected_flush_tests::a_buffered_outcome_batch_retains_its_exact_deletion_after_torn_threshold_failure \
+            wal::selected_flush_tests::disabling_group_writes_keeps_outcome_batches_on_the_existing_unbuffered_path \
+            engine::maintenance_log::tests::the_default_expiry_round_retains_its_deletion_without_an_immediate_payload_write \
+            engine::maintenance_log::tests::a_real_expiry_round_keeps_its_accepted_deletion_when_threshold_and_barrier_writes_fail \
+            engine::maintenance_log::tests::a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barrier \
+            engine::maintenance_log::tests::an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_client_write \
+            engine::maintenance_log::tests::a_delete_drop_round_dispatches_its_retained_deletions_without_a_later_client_write \
+            engine::maintenance_log::tests::an_empty_explicit_expiry_round_dispatches_an_already_retained_tail
+          do
+            log="$RUNNER_TEMP/buffered-maintenance-outcomes/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 9
+
+      - name: Archive buffered maintenance outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buffered-maintenance-outcomes
+          path: ${{ runner.temp }}/buffered-maintenance-outcomes/
+          if-no-files-found: error
+
+
+      - name: WAL physical lock measurement controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/wal-physical-lock-measurements"
+          passed=0
+          for selector in \
+            engine::shard_state_registry::diagnostics::tests::disabled_physical_mutex_diagnostics_allocate_no_report_and_keep_try_lock_semantics \
+            engine::shard_state_registry::diagnostics::tests::physical_mutex_diagnostics_count_success_busy_and_poisoned_guard_lifetimes \
+            wal::selected_flush_tests::actual_buffered_and_raw_appends_report_their_physical_writer_and_admission_guards \
+            wal::selected_flush_tests::a_held_physical_writer_reports_same_stream_wait_without_blocking_peer_progress \
+            data_node::stage_lock_measurements::tests::a_worker_report_attributes_a_real_wal_append_to_the_worker_not_dispatcher
+          do
+            log="$RUNNER_TEMP/wal-physical-lock-measurements/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive WAL physical lock measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-physical-lock-measurements
+          path: ${{ runner.temp }}/wal-physical-lock-measurements/
+          if-no-files-found: error
+
+
+      - name: Maintenance worker lock measurement controls
+        if: ${{ !cancelled() && steps.stage_lock_measurements_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/maintenance-worker-lock-measurements"
+          passed=0
+          for selector in \
+            data_node::stage_lock_measurements::tests::disabled_worker_measurement_returns_the_result_without_a_report \
+            data_node::stage_lock_measurements::tests::a_real_worker_reports_its_owner_lock_while_the_dispatching_thread_observes_none \
+            data_node::stage_lock_measurements::tests::an_existing_scope_is_explicitly_unavailable_at_the_inner_stage_not_zero \
+            data_node::stage_lock_measurements::tests::a_failed_worker_resets_measurement_before_the_next_stage \
+            data_node::stage_lock_measurements::tests::the_real_quiet_tick_emits_each_enabled_stage_in_execution_order \
+            engine::shard_state_registry::diagnostics::tests::optional_worker_measurement_keeps_outer_observations_without_a_false_zero
+          do
+            log="$RUNNER_TEMP/maintenance-worker-lock-measurements/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 6
+
+      - name: Archive maintenance worker lock measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-worker-lock-measurements
+          path: ${{ runner.temp }}/maintenance-worker-lock-measurements/
+          if-no-files-found: error
+
 
       - name: Atomic WAL batch cache checks
         timeout-minutes: 30
@@ -2188,7 +2399,7 @@ jobs:
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage \
-            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_dirty_bucket_trigger_still_runs_the_stage_when_an_operator_sets_it
+            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_same_shard_runs_the_stage_once_its_log_reaches_the_byte_gate
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-byte-gate.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count too.
