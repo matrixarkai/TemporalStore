@@ -726,12 +726,12 @@ impl BlockCache {
     pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<Arc<[u8]>> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if let Backend::MatrixCache { cache, .. } = &self.backend {
-            let record = cache.get_with_tier(&key.matrixcache_key()).ok()??;
+            let (record, tier) = cache.get_shared_with_tier(&key.matrixcache_key()).ok()??;
             self.hits.fetch_add(1, Ordering::Relaxed);
-            if record.tier == CacheReadTier::Ssd {
+            if tier == CacheReadTier::Ssd {
                 self.disk_hits.fetch_add(1, Ordering::Relaxed);
             }
-            return Some(Arc::from(record.value));
+            return Some(record);
         }
         #[cfg(target_os = "linux")]
         if let Backend::CacheLib(cache) = &self.backend {
