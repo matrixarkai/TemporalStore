@@ -116,19 +116,89 @@ pub(crate) struct RoutingRangeStamp {
 /// Where the stamp lives: beside the base index, named for the shard, so a store copied as a
 /// directory carries it.
 pub(crate) fn routing_range_stamp_path(index_dir: &std::path::Path, shard_id: ShardId) -> PathBuf {
-    index_dir.join(format!("shard-{shard_id}.routing-range.json"))
+    checkpoint_dir(index_dir).join(format!("shard-{shard_id}.routing-range.json"))
 }
 
+pub(super) fn base_checkpoint_path(index_dir: &std::path::Path, shard_id: ShardId) -> PathBuf {
+    checkpoint_dir(index_dir).join(format!("shard-{shard_id}.index.json"))
+}
+
+fn checkpoint_dir(index_dir: &std::path::Path) -> PathBuf {
+    let index_log_root = index_dir.join("indexlogs");
+    if crate::served_storage::is_served(&index_log_root) {
+        index_log_root.join("checkpoints")
+    } else {
+        index_dir.to_path_buf()
+    }
+}
+
+/// Seed a newly served checkpoint namespace from a node upgraded in place.
+pub(crate) fn import_local_checkpoints(index_dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match fs::read_dir(index_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let destination_dir = checkpoint_dir(index_dir);
+    let imported = destination_dir.join(".local-import-complete");
+    match crate::served_storage::metadata(&imported) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+    let mut checkpoints = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str().and_then(|name| name.strip_prefix("shard-")) else {
+            continue;
+        };
+        let kind = match name.split_once('.') {
+            Some((shard, kind)) if shard.parse::<ShardId>().is_ok() => kind,
+            _ => continue,
+        };
+        let order = match kind {
+            "routing-range.json" => 0,
+            "index.json" => 1,
+            _ => continue,
+        };
+        if entry.file_type()?.is_file() {
+            checkpoints.push((order, entry.path(), destination_dir.join(file_name)));
+        }
+    }
+    // Publish the stamp before the image. A retry after a partial import leaves
+    // any existing remote file authoritative.
+    if checkpoints.is_empty() {
+        return Ok(());
+    }
+    checkpoints.sort_unstable();
+    for (_, local, remote) in checkpoints {
+        match crate::served_storage::metadata(&remote) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        super::atomic_write_bytes(&remote, &fs::read(local)?)?;
+    }
+    super::atomic_write_bytes(&imported, b"1")
+}
+
+#[cfg(test)]
 pub(crate) fn read_routing_range_stamp(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Option<RoutingRangeStamp> {
-    let bytes = fs::read(routing_range_stamp_path(index_dir, shard_id)).ok()?;
+    read_routing_range_stamp_at(&routing_range_stamp_path(index_dir, shard_id)).ok()
+}
+
+fn read_routing_range_stamp_at(path: &std::path::Path) -> std::io::Result<RoutingRangeStamp> {
+    let bytes = crate::served_storage::read(path)?;
     // BOTH SHAPES, same as the published object, and the JSON arm is PERMANENT. The writer below
     // is binary, so JSON is now only what an older build left behind -- which is exactly why this
     // arm cannot go: a reader that understood only the new shape would answer None for every
     // existing store, and None on this path means "unstamped", which is REFUSED by name.
-    crate::shared_store::decode_routing_range_stamp(&bytes).ok()
+    crate::shared_store::decode_routing_range_stamp(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
 }
 
 pub(crate) fn write_routing_range_stamp(
@@ -136,7 +206,7 @@ pub(crate) fn write_routing_range_stamp(
     shard_id: ShardId,
     stamp: RoutingRangeStamp,
 ) -> Result<(), std::io::Error> {
-    fs::create_dir_all(index_dir)?;
+
     // BINARY, through the encoder the published copy uses, so the two cannot disagree about the
     // shape. There is NO JSON encode path left: `read_routing_range_stamp` above keeps its JSON arm
     // permanently, because every store written before this change carries a JSON stamp and a reader
@@ -147,7 +217,13 @@ pub(crate) fn write_routing_range_stamp(
     // shape is decided from the first byte, so the name is not what makes it readable.
     let bytes = crate::shared_store::encode_routing_range_stamp(&stamp)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-    fs::write(routing_range_stamp_path(index_dir, shard_id), bytes)
+    let path = routing_range_stamp_path(index_dir, shard_id);
+    if crate::served_storage::is_served(&path) {
+        super::atomic_write_bytes(&path, &bytes)
+    } else {
+        fs::create_dir_all(index_dir)?;
+        fs::write(path, bytes)
+    }
 }
 
 /// Whether this shard already has state on disk -- the question that separates a NEW store from one
@@ -158,10 +234,7 @@ pub(crate) fn write_routing_range_stamp(
 /// Asking only about the base index would call such a store new and stamp it with the requested
 /// range, which is exactly the silent re-ranging this whole file exists to prevent.
 pub(super) fn store_has_on_disk_state(index_dir: &std::path::Path, shard_id: ShardId) -> bool {
-    if index_dir
-        .join(format!("shard-{shard_id}.index.json"))
-        .exists()
-    {
+    if crate::served_storage::exists(base_checkpoint_path(index_dir, shard_id)) {
         return true;
     }
     let manifest_dir = crate::engine::bucket_dump_io::bucket_dump_manifest_dir(index_dir, shard_id);
@@ -200,7 +273,21 @@ pub(super) fn decide_routing_range(
     requested_start_routing_bucket: u32,
     requested_end_routing_bucket: u32,
 ) -> RoutingRangeDecision {
-    match read_routing_range_stamp(index_dir, shard_id) {
+    let path = routing_range_stamp_path(index_dir, shard_id);
+    let stamp = match read_routing_range_stamp_at(&path) {
+        Ok(stamp) => Some(stamp),
+        Err(error)
+            if error.kind() != std::io::ErrorKind::NotFound
+                && crate::served_storage::is_served(&path) =>
+        {
+            return RoutingRangeDecision::Refuse {
+                code: "shared_routing_stamp_unreadable",
+                message: format!("cannot read the routing stamp for shard {shard_id}: {error}"),
+            };
+        }
+        Err(_) => None,
+    };
+    match stamp {
         Some(stamp)
             if stamp.start_routing_bucket == requested_start_routing_bucket
                 && stamp.end_routing_bucket == requested_end_routing_bucket =>

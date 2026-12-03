@@ -105,6 +105,95 @@ fn after_a_wiped_disk(store: Arc<dyn ObjectStore>) -> Vec<String> {
     lost
 }
 
+#[test]
+fn a_shared_checkpoint_and_routing_stamp_survive_a_new_node_directory() {
+    let (_storage, store) = file_store();
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    let namespace = namespace("checkpoint-test", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    set(&engine, "dumped", 1);
+    set(&engine, "logged", 2);
+    engine.unload_shard(1);
+    for name in ["shard-1.index.json", "shard-1.routing-range.json"] {
+        let shared = roots.index_log.join("checkpoints").join(name);
+        assert!(!crate::served_storage::read(&shared).unwrap().is_empty());
+        assert!(!shared.exists());
+        assert!(!first.indexes.join(name).exists());
+    }
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first);
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&second);
+    assert!(losses(&engine).is_empty());
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
+#[test]
+fn upgrading_in_place_imports_local_checkpoints_without_replacing_shared_state() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    std::fs::create_dir_all(&node.indexes).unwrap();
+    std::fs::write(node.indexes.join("shard-1.routing-range.json"), b"initial stamp").unwrap();
+    std::fs::write(node.indexes.join("shard-1.index.json"), b"initial image").unwrap();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("checkpoint-upgrade", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let image = roots.index_log.join("checkpoints/shard-1.index.json");
+    let stamp = roots.index_log.join("checkpoints/shard-1.routing-range.json");
+    assert_eq!(crate::served_storage::read(&image).unwrap(), b"initial image");
+    assert_eq!(crate::served_storage::read(&stamp).unwrap(), b"initial stamp");
+    stop_shared_roots(&roots);
+
+    std::fs::write(node.indexes.join("shard-1.index.json"), b"stale image").unwrap();
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    assert_eq!(crate::served_storage::read(&image).unwrap(), b"initial image");
+    stop_shared_roots(&roots);
+}
+
+#[test]
+fn a_corrupt_shared_base_checkpoint_does_not_load_an_empty_shard() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("checkpoint-corruption", 1, None);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&node);
+    engine.unload_shard(1);
+    let path = roots.index_log.join("checkpoints/shard-1.index.json");
+    let mut file = crate::served_storage::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"invalid checkpoint").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let request = crate::control::LoadShardRequest {
+        shard_id: 1,
+        load_version: 1,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: u32::MAX,
+        readonly: false,
+        table_name: String::new(),
+    };
+    let result = engine.load_shard_with(request.clone());
+    assert_eq!(result.status.code, "shared_checkpoint_unreadable");
+
+    let stamp = roots.index_log.join("checkpoints/shard-1.routing-range.json");
+    let mut file = crate::served_storage::create(&stamp).unwrap();
+    std::io::Write::write_all(&mut file, b"invalid routing stamp").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(engine.load_shard_with(request).status.code, "shared_routing_stamp_unreadable");
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));
