@@ -243,7 +243,6 @@ fn a_corrupt_shared_base_checkpoint_does_not_load_an_empty_shard() {
     drop(file);
     assert_eq!(engine.load_shard_with(request).status.code, "shared_routing_stamp_unreadable");
     drop(engine);
-    drop(engine);
     stop_shared_roots(&roots);
 }
 
