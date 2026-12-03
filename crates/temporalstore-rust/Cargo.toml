@@ -28,7 +28,7 @@ base64 = "0.22"
 bloomfilter = { version = "3.0.2", default-features = false }
 sha2 = "0.10"
 matrixraft = { package = "matrixraft", git = "https://github.com/matrixarkai/MatrixRaft.git", rev = "58fb9573db087635877323dfbc2bb2ddf2e65702" }
-matrixcache = { git = "https://github.com/matrixarkai/matrixcache.git", rev = "09118fd0f35ec0e2222841e47965870ea4fd6ca0", features = ["rocksdb-ssd"] }
+matrixcache = { git = "https://github.com/matrixarkai/matrixcache.git", rev = "05ef0af87f3cef5f9be5b8059cd27700b70f0dca", features = ["rocksdb-ssd"] }
 # The block cache's disk tier. The same crate and features matrixcache's "rocksdb-ssd" already builds.
 rocksdb = { version = "0.25", default-features = false }
 openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }

@@ -25,6 +25,10 @@ pub(super) struct CacheLib {
     remove: unsafe extern "C" fn(Handle, Key, usize),
     memory_used: unsafe extern "C" fn(Handle) -> usize,
     device_writes: unsafe extern "C" fn(Handle) -> u64,
+    #[cfg(test)]
+    flush_nvm: Option<unsafe extern "C" fn(Handle) -> bool>,
+    #[cfg(test)]
+    device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
     _library: Library,
     _dir: tempfile::TempDir,
 }
@@ -68,6 +72,14 @@ impl CacheLib {
         let remove = symbol!("remove");
         let memory_used = symbol!("memory_used");
         let device_writes = symbol!("device_writes");
+        #[cfg(test)]
+        let flush_nvm = unsafe { library.get(b"ts_cachelib_v1_flush_nvm\0") }
+            .ok()
+            .map(|symbol| *symbol);
+        #[cfg(test)]
+        let device_bytes = unsafe { library.get(b"ts_cachelib_v1_device_bytes\0") }
+            .ok()
+            .map(|symbol| *symbol);
         let mut error = [0; 1024];
         let handle = unsafe {
             open(
@@ -92,6 +104,10 @@ impl CacheLib {
             remove,
             memory_used,
             device_writes,
+            #[cfg(test)]
+            flush_nvm,
+            #[cfg(test)]
+            device_bytes,
             _library: library,
             _dir: dir,
         })
@@ -143,6 +159,23 @@ impl CacheLib {
 
     pub(super) fn device_writes(&self) -> u64 {
         unsafe { (self.device_writes)(self.handle.as_ptr()) }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_nvm(&self) -> Result<(), &'static str> {
+        let flush = self.flush_nvm.ok_or("CacheLib bridge does not expose flush_nvm")?;
+        if unsafe { flush(self.handle.as_ptr()) } {
+            Ok(())
+        } else {
+            Err("CacheLib could not drain its pending SSD operations")
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn device_bytes(&self) -> Option<(f64, f64)> {
+        let poll = self.device_bytes?;
+        let (mut read, mut written) = (0.0, 0.0);
+        unsafe { poll(self.handle.as_ptr(), &mut read, &mut written) }.then_some((read, written))
     }
 }
 

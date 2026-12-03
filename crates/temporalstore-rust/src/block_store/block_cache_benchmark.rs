@@ -6,6 +6,23 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::block_store::BlockStore;
 
+fn drain_navy_fills(cache: &BlockCache) {
+    if let Backend::MatrixCache { cache, batch_fills: true, .. } = &cache.backend {
+        cache.flush_async_writeback().unwrap();
+    }
+}
+
+fn navy_fill_counts(cache: &BlockCache) -> Option<(u64, u64, u64)> {
+    let fills = cache.fills.load(std::sync::atomic::Ordering::Relaxed);
+    match &cache.backend {
+        Backend::MatrixCache { cache, .. } => {
+            let stats = cache.stats();
+            Some((fills, stats.async_writeback_enqueued, stats.async_writeback_drained))
+        }
+        _ => None,
+    }
+}
+
 const BLOCKS: usize = 16_384;
 const BLOCK_BYTES: usize = 4096;
 const READS: usize = 100_000;
@@ -22,6 +39,8 @@ fn measure(
     backend: impl FnOnce(&BlockCacheConfig) -> Result<Option<Arc<BlockCache>>, String>,
     memory: usize,
     disk: usize,
+    measure_cold_fills: bool,
+    navy_device_bytes: impl Fn() -> Option<(f64, f64)>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path().join("slabs"));
@@ -67,17 +86,58 @@ fn measure(
             address.length(),
         );
         cache.put(key.clone(), vec![0; address.length() as usize]);
+        drain_navy_fills(cache);
         assert!(cache.contains(&key));
         read(0);
         assert_eq!(cache.stats().corrupt_hits, 1);
+        drain_navy_fills(cache);
         read(0);
         assert_eq!(cache.stats().hits, 2);
     }
 
+    let device_bytes = || {
+        #[cfg(target_os = "linux")]
+        if let Some(Backend::CacheLib(cache)) = cache.as_deref().map(|cache| &cache.backend) {
+            return cache.device_bytes();
+        }
+        navy_device_bytes()
+    };
+    let device_before = measure_cold_fills.then(&device_bytes).flatten();
+    let cold_before = if measure_cold_fills {
+        cache.as_deref().and_then(navy_fill_counts)
+    } else {
+        None
+    };
+    let cold_start = Instant::now();
     for index in 0..BLOCKS {
         read(index);
     }
-    if disk > 0 {
+    if measure_cold_fills {
+        let offered = cold_start.elapsed();
+        if let Some(cache) = &cache {
+            drain_navy_fills(cache);
+            #[cfg(target_os = "linux")]
+            if let Backend::CacheLib(cache) = &cache.backend {
+                cache.flush_nvm().unwrap();
+            }
+            let completed = cold_start.elapsed();
+            println!(
+                "{name}: {BLOCKS} initial slab reads in {:.2} ms, post-drain elapsed {:.2} ms",
+                offered.as_secs_f64() * 1_000.0,
+                completed.as_secs_f64() * 1_000.0,
+            );
+            if let Some(((old_fills, old_queued, old_drained), (fills, queued, drained))) =
+                cold_before.zip(navy_fill_counts(cache))
+            {
+                let queued = queued - old_queued;
+                let synchronous = fills - old_fills - queued;
+                println!(
+                    "{name}: {synchronous} synchronous fills, {queued} queued fills, {} drained jobs",
+                    drained - old_drained,
+                );
+            }
+        }
+    } else if disk > 0 {
         // The built-in cache flushes queued writes once per second.
         std::thread::sleep(Duration::from_secs(2));
     }
@@ -95,6 +155,7 @@ fn measure(
             }
         })
         .collect();
+    let device_after_cold = measure_cold_fills.then(&device_bytes).flatten();
     let mut latencies = Vec::with_capacity(READS);
     let start = Instant::now();
     for key in keys {
@@ -103,6 +164,18 @@ fn measure(
         latencies.push(read_start.elapsed().as_nanos());
     }
     let elapsed = start.elapsed();
+    if let Some(((initial, cold), warm)) = device_before
+        .zip(device_after_cold)
+        .and_then(|cold_samples| device_bytes().map(|warm| (cold_samples, warm)))
+    {
+        println!(
+            "{name}: Navy bytes read/written: cold {:.0}/{:.0}, warm {:.0}/{:.0}",
+            cold.0 - initial.0,
+            cold.1 - initial.1,
+            warm.0 - cold.0,
+            warm.1 - cold.1,
+        );
+    }
     latencies.sort_unstable();
     let after = cache
         .as_ref()
@@ -129,14 +202,16 @@ fn measure(
 #[ignore = "release measurement with optional TS_BLOCK_CACHE_CACHELIB_LIBRARY"]
 fn block_cache_backend_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").map(PathBuf::from);
-    measure("off", BlockCache::open, 0, 0);
+    measure("off", BlockCache::open, 0, 0, false, || None);
     for (tier, disk) in [("DRAM", 0), ("DRAM+SSD", 128 << 20)] {
-        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk);
+        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk, false, || None);
         measure(
             &format!("matrixcache {tier}"),
             BlockCache::open_matrixcache,
             16 << 20,
             disk,
+            false,
+            || None,
         );
         if let Some(library) = &library {
             measure(
@@ -144,7 +219,41 @@ fn block_cache_backend_throughput() {
                 |config| BlockCache::open_cachelib(config, library),
                 16 << 20,
                 disk,
+                false,
+                || None,
             );
         }
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "release Navy slab-read measurement with a native batch bridge"]
+fn navy_fill_slab_read_throughput() {
+    let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
+        .map(PathBuf::from)
+        .expect("TS_BLOCK_CACHE_CACHELIB_LIBRARY points to the native batch bridge");
+    for (name, batch_size) in [("matrixcache Navy synchronous", 0), ("matrixcache Navy batch 32", 32)] {
+        let store = std::cell::OnceCell::new();
+        measure(
+            name,
+            |config| BlockCache::open_matrixcache_navy_observed(
+                config, &library, batch_size, |opened| {
+                    store.set(Arc::downgrade(opened)).unwrap();
+                },
+            ),
+            16 << 20,
+            128 << 20,
+            true,
+            || store.get()?.upgrade()?.device_bytes(),
+        );
+    }
+    measure(
+        "cachelib Navy",
+        |config| BlockCache::open_cachelib(config, &library),
+        16 << 20,
+        128 << 20,
+        true,
+        || None,
+    );
 }

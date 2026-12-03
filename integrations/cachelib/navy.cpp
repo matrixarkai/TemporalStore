@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <cstdio>
 #include <exception>
+#include <future>
+#include <vector>
 
 namespace {
 namespace navy = facebook::cachelib::navy;
@@ -55,6 +58,30 @@ navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
 
 void ts_navy_v1_close(navy::AbstractCache* cache) noexcept { delete cache; }
 
+bool ts_navy_v1_device_bytes(navy::AbstractCache* cache, double* read,
+                              double* written) noexcept {
+  try {
+    double read_bytes = -1;
+    double written_bytes = -1;
+    cache->getCounters(navy::CounterVisitor{[&](folly::StringPiece name,
+                                                 double value) {
+      if (name == "navy_device_bytes_read") {
+        read_bytes = value;
+      } else if (name == "navy_device_bytes_written") {
+        written_bytes = value;
+      }
+    }});
+    if (read_bytes < 0 || written_bytes < 0) {
+      return false;
+    }
+    *read = read_bytes;
+    *written = written_bytes;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int ts_navy_v1_put(navy::AbstractCache* cache, const char* key,
                    size_t key_size, const uint8_t* bytes, size_t size) noexcept {
   try {
@@ -62,6 +89,50 @@ int ts_navy_v1_put(navy::AbstractCache* cache, const char* key,
   } catch (...) {
     return -1;
   }
+}
+
+struct NavyWrite {
+  const char* key;
+  size_t key_size;
+  const uint8_t* value;
+  size_t size;
+};
+
+// A bounded window of distinct keys. Wait for every accepted write before
+// returning, including when another write in the window fails admission.
+int ts_navy_v1_put_batch(navy::AbstractCache* cache, const NavyWrite* writes,
+                         size_t count) noexcept {
+  std::vector<std::future<int>> pending;
+  int outcome = 0;
+  try {
+    pending.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      const auto& write = writes[index];
+      auto completion = std::make_shared<std::promise<int>>();
+      auto ready = completion->get_future();
+      const auto status = cache->insertAsync(
+          keyOf(write.key, write.key_size), navy::BufferView{write.size, write.value},
+          [completion](navy::Status completed, facebook::cachelib::HashedKey) {
+            completion->set_value(result(completed));
+          });
+      if (status != navy::Status::Ok) {
+        outcome = result(status);
+        break;
+      }
+      pending.push_back(std::move(ready));
+    }
+  } catch (...) {
+    outcome = -1;
+  }
+  for (auto& write : pending) {
+    try {
+      const auto status = write.get();
+      if (outcome == 0) outcome = status;
+    } catch (...) {
+      outcome = -1;
+    }
+  }
+  return outcome;
 }
 
 int ts_navy_v1_get(navy::AbstractCache* cache, const char* key, size_t key_size,
@@ -81,6 +152,54 @@ int ts_navy_v1_get(navy::AbstractCache* cache, const char* key, size_t key_size,
   } catch (...) {
     return -1;
   }
+}
+
+struct NavyRead {
+  const char* key;
+  size_t key_size;
+};
+
+int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
+                        size_t count, void* context,
+                        void (*copy)(void*, size_t, const uint8_t*, size_t)) noexcept {
+  using ReadResult = std::pair<navy::Status, navy::Buffer>;
+  std::vector<std::future<ReadResult>> pending;
+  int outcome = 0;
+  try {
+    pending.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      auto key = std::make_shared<std::string>(reads[index].key, reads[index].key_size);
+      auto hashed = keyOf(key->data(), key->size());
+      auto completion = std::make_shared<std::promise<ReadResult>>();
+      auto ready = completion->get_future();
+      if (!cache->couldExist(hashed)) {
+        completion->set_value(ReadResult{navy::Status::NotFound, navy::Buffer{}});
+      } else {
+        // Navy retains hashed's view until the job is done.
+        cache->lookupAsync(hashed,
+            [key, completion](navy::Status status, facebook::cachelib::HashedKey,
+                              navy::Buffer bytes, uint32_t) mutable {
+              completion->set_value({status, std::move(bytes)});
+            });
+      }
+      pending.push_back(std::move(ready));
+    }
+  } catch (...) {
+    outcome = -1;
+  }
+  for (size_t index = 0; index < pending.size(); ++index) {
+    try {
+      auto [status, bytes] = pending[index].get();
+      if (status == navy::Status::Ok) {
+        copy(context, index, bytes.data(), bytes.size());
+      } else if (status != navy::Status::NotFound && outcome == 0) {
+        outcome = result(status);
+      }
+    } catch (...) {
+      outcome = -1;
+    }
+  }
+  return outcome;
 }
 
 int ts_navy_v1_remove(navy::AbstractCache* cache, const char* key,
