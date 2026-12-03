@@ -1104,6 +1104,11 @@ mod tests {
         });
         let key = BlockCache::key(0, 1, 2, 3, 4);
         cache.put(key.clone(), b"data".to_vec());
+        let Backend::MatrixCache { cache: matrix, .. } = &cache.backend else {
+            unreachable!("the test uses MatrixCache");
+        };
+        assert_eq!(matrix.charged_dram_bytes(), 72);
+        assert_eq!(matrix.stats().memory_bytes, b"data".len() as u64);
         let Some(CachedBlockRecord::Bytes(first)) = cache.get(&key) else {
             panic!("expected an owning record from the slab-backed cache");
         };
