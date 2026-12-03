@@ -370,6 +370,8 @@ pub struct TemporalEngine {
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
     index_dir: PathBuf,
+    // Serialize ingestion read-modify-write transactions across clones of this engine.
+    pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the

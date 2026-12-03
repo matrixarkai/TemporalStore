@@ -254,6 +254,33 @@ fn an_existing_ingestion_ledger_survives_upgrade_and_fresh_node_replay() {
     assert_eq!(duplicate.accepted_count, 0);
     assert_eq!(duplicate.duplicate_count, 1);
     assert!(!replacement.indexes.join("ingestion").exists());
+
+    std::thread::scope(|threads| {
+        for (partition, suffix) in [(2, "left"), (3, "right")] {
+            let engine = engine.clone();
+            let mut request = request.clone();
+            request.stream_id = format!("upstream-{suffix}");
+            request.records[0].source = IngestionSource::Kafka {
+                topic: "events".into(),
+                partition,
+                offset: 18,
+                key: None,
+                timestamp_ms: None,
+            };
+            request.records[0].command = crate::types::Command::StringSet {
+                key: format!("ingestion-{suffix}"),
+                value: suffix.as_bytes().to_vec(),
+            };
+            threads.spawn(move || {
+                let report = engine.ingest_stream(request);
+                assert!(report.ready, "{report:?}");
+            });
+        }
+    });
+    let report = engine.ingestion_state_report();
+    assert_eq!(report.kafka_offsets.len(), 3);
+    assert_eq!(report.stream_commits.len(), 3);
+
     let path = roots.index_log.join("ingestion/state.json");
     crate::engine::atomic_write_bytes(&path, b"invalid ingestion state").unwrap();
     let rejected = engine.ingest_stream(request);

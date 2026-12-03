@@ -691,6 +691,7 @@ impl TemporalEngine {
             wal_store,
             index_log_store,
             index_dir,
+            ingestion_writer: Arc::default(),
             index_scratch: None,
             configs: Arc::default(),
             infos: Arc::default(),
