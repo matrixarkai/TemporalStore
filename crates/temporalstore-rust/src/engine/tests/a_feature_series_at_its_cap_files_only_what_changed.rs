@@ -323,6 +323,13 @@ fn log(engine: &TemporalEngine) -> Vec<crate::wal::WriteAheadLogRecord> {
 #[test]
 fn the_old_and_the_new_filing_store_the_same() {
     const BOUND: usize = 40;
+    const CLOCK: u64 = 1_700_000_000_000;
+    let _clock = crate::test_clock::pin_now_ms(CLOCK);
+    {
+        let _nested = crate::test_clock::pin_now_ms(CLOCK + 1);
+        assert_eq!(crate::test_clock::now_ms(), Some(CLOCK + 1));
+    }
+    assert_eq!(crate::test_clock::now_ms(), Some(CLOCK));
     let dir_old = tempfile::tempdir().unwrap();
     let dir_new = tempfile::tempdir().unwrap();
     let old = open(dir_old.path(), BOUND);
@@ -353,11 +360,20 @@ fn the_old_and_the_new_filing_store_the_same() {
     assert!(old_log.len() >= 150, "the log holds {} records", old_log.len());
     let mut outcome_items = 0usize;
     for (n, (a, b)) in old_log.iter().zip(&new_log).enumerate() {
+        assert_eq!(a.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(CLOCK));
+        assert_eq!(b.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(CLOCK));
         assert_eq!(a.outcomes, b.outcomes, "record {n}: the outcome items differ");
         assert_eq!(a.command, b.command, "record {n}: the command differs");
         outcome_items += a.outcomes.len();
     }
     assert!(outcome_items > 400, "only {outcome_items} outcome items were compared");
+    for engine in [&old, &new] {
+        let meta: Vec<_> = engine.index_log_store.read_delta_records(1, 0).unwrap()
+            .into_iter().filter_map(|record| record.meta).collect();
+        assert!(!meta.is_empty(), "the clock control must exercise real Index metadata");
+        assert!(meta.iter().all(|item| item.timestamp_ms == CLOCK),
+            "both engines must encode the same supplied metadata clock");
+    }
     // THE FILES: the index log the writes appended (every delta record, key-state blobs and
     // all) and the block slabs, byte for byte.
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
@@ -389,8 +405,7 @@ fn the_old_and_the_new_filing_store_the_same() {
         .map(|(_, bytes)| bytes.len())
         .sum();
     assert!(index_log_bytes > 50_000, "the index log held only {index_log_bytes} bytes");
-    // AND AFTER A FLUSH, the stored index image. (The flush stamps a time into the image, so a
-    // difference is reported with where it is rather than failing on the stamp alone.)
+    // The same input clock remains pinned through the full-image flush as well.
     old.flush_shard_index(1);
     new.flush_shard_index(1);
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));

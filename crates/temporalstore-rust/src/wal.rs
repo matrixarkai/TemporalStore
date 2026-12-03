@@ -8750,6 +8750,7 @@ fn current_time_ms() -> u64 {
         if pinned != 0 {
             return pinned;
         }
+        if let Some(clock) = crate::test_clock::now_ms() { return clock; }
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
