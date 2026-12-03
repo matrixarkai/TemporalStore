@@ -154,6 +154,7 @@ mod sequence_row_value;
 pub use self::sequence_row_value::sequence_rows_unreadable;
 pub use self::key_state_wire::{key_state_blobs_refused, reset_key_state_blobs_refused};
 mod bucket_dump_io;
+pub(crate) use bucket_dump_io::import_local_bucket_dumps;
 pub use self::bucket_dump_io::{
     bucket_dump_manifest_io_counts, bucket_dump_manifest_listing_sites,
     bucket_dump_manifest_memo_len, manifest_digest_memo_counts, reset_retained_ids_memo_counts,
@@ -372,6 +373,8 @@ pub struct TemporalEngine {
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
     index_dir: PathBuf,
+    // Serialize ingestion read-modify-write transactions across clones of this engine.
+    pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
@@ -7813,7 +7816,7 @@ impl Drop for WalReplayGuard {
     }
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     atomic_write_bytes_synced(path, bytes, true)
 }
 
@@ -7843,7 +7846,6 @@ fn atomic_write_bytes_synced_metadata(
     capture_metadata: bool,
 ) -> Result<Option<fs::Metadata>, std::io::Error> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -7853,6 +7855,23 @@ fn atomic_write_bytes_synced_metadata(
         std::process::id(),
         next_temp_counter()
     ));
+    if crate::served_storage::is_served(path) {
+        if capture_metadata {
+            return Err(std::io::Error::other("local file identity is unavailable for a shared checkpoint"));
+        }
+        let result = (|| {
+            crate::served_storage::create_dir_all(parent)?;
+            let mut file = crate::served_storage::create_new(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            crate::served_storage::rename(&temp_path, path)
+        })();
+        if result.is_err() {
+            let _ = crate::served_storage::remove(&temp_path);
+        }
+        return result.map(|()| None);
+    }
+    fs::create_dir_all(parent)?;
     let write_result = (|| {
         let mut file = File::create(&temp_path)?;
         file.write_all(bytes)?;

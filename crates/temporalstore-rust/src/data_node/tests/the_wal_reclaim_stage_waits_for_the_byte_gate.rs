@@ -384,7 +384,7 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         assert_eq!(segments_dropped, 0);
         assert_eq!(records, written, "dump-only rounds must retain every physical record");
     }
-    eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} removed={records_removed} remaining={records} written={written}");
+    eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} segments_dropped={segments_dropped} remaining={records} written={written}");
     if !collect_pages {
         let dumped = runtime.inner.engine.storage_dump_wal_sequence(1);
         let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();

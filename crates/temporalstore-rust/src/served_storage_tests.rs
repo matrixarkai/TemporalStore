@@ -62,6 +62,59 @@ fn names(dir: &Path) -> Vec<(String, bool)> {
 }
 
 #[test]
+fn a_wal_roll_publishes_both_pieces_in_one_swap_and_survives_reopen() {
+    let store = matrixobject();
+    let served = Served::new(&store);
+    let active = served.root.join("active");
+    let sealed = served.root.join("sealed");
+    let mut old = open_append(&active).unwrap();
+    old.write_all(b"old durable records").unwrap();
+    old.sync_all().unwrap();
+
+    let before = root_counters(&served.root);
+    assert!(roll_wal_with_header(&active, &sealed, b"new header").unwrap());
+    let after = root_counters(&served.root);
+    assert_eq!(after.directory_swaps - before.directory_swaps, 1);
+    assert_eq!(after.object_creates - before.object_creates, 1);
+    assert_eq!(after.append_requests, before.append_requests);
+    assert_eq!(read(&sealed).unwrap(), b"old durable records");
+    assert_eq!(read(&active).unwrap(), b"new header");
+    assert_eq!(
+        roll_wal_with_header(&active, &sealed, b"cannot replace a sealed piece")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    drop(old);
+
+    served.reopen(&store);
+    assert_eq!(read(&sealed).unwrap(), b"old durable records");
+    let mut reopened = open_append(&active).unwrap();
+    reopened.write_all(b" and records").unwrap();
+    reopened.sync_all().unwrap();
+    assert_eq!(read(&active).unwrap(), b"new header and records");
+}
+
+#[test]
+fn a_wal_roll_refused_by_the_next_owner_never_publishes_the_staged_header() {
+    let store = matrixobject();
+    let served = Served::new(&store);
+    let active = served.root.join("active");
+    let sealed = served.root.join("sealed");
+    let mut old = open_append(&active).unwrap();
+    old.write_all(b"old durable records").unwrap();
+    old.sync_all().unwrap();
+    drop(Owner::load(&store, "root/"));
+
+    assert!(roll_wal_with_header(&active, &sealed, b"staged header").is_err());
+    assert!(old.write_all(b" stale writer").is_err());
+    drop(old);
+    served.reopen(&store);
+    assert!(!exists(&sealed));
+    assert_eq!(read(&active).unwrap(), b"old durable records");
+}
+
+#[test]
 fn directories_renames_links_and_removals_on_a_served_root_survive_a_new_owner() {
     let store = matrixobject();
     let served = Served::new(&store);
@@ -702,8 +755,10 @@ fn three_small_appends_then_a_sync(batched: bool) -> Requests {
     for _ in 0..3 {
         file.write_all(b"abc").unwrap();
     }
+    assert_eq!(read(&path).unwrap(), b"abcabcabc");
     let after_small_writes = root_counters(&path);
     file.sync_data().unwrap();
+    assert_eq!(read(&path).unwrap(), b"abcabcabc");
     let after_sync = root_counters(&path);
     stop_serving_root(&root);
     Requests { after_small_writes, after_sync, opened }

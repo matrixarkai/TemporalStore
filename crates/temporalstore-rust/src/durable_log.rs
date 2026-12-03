@@ -1099,7 +1099,10 @@ impl Inner {
             }
         }
         let mut out = Vec::new();
-        let mut reader = RecordReader { log: self, segments, limit, tail: &[], tail_start: limit };
+        let mut reader = RecordReader {
+            log: self, segments, limit, tail: &[], tail_start: limit,
+            scan_windows: Some(Default::default()),
+        };
         while at < limit {
             match reader.next(at)? {
                 Some((id, payload, next)) => {
@@ -1136,7 +1139,10 @@ impl Inner {
             sequence: header.start_record_sequence,
             truncated: header.truncated_offset,
         };
-        let mut reader = RecordReader { log: self, segments: &segments, limit, tail: &[], tail_start: limit };
+        let mut reader = RecordReader {
+            log: self, segments: &segments, limit, tail: &[], tail_start: limit,
+            scan_windows: Some(Default::default()),
+        };
         loop {
             match reader.next_checked(&mut position) {
                 Ok(true) => continue,
@@ -1219,16 +1225,57 @@ struct RecordReader<'a> {
     /// `tail_start`. Empty for every read that must see only what is durable.
     tail: &'a [u8],
     tail_start: u64,
+    scan_windows: Option<[ReadWindow; 2]>,
+}
+
+#[derive(Default)]
+struct ReadWindow {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl ReadWindow {
+    fn get(&self, at: u64, len: usize) -> Option<&[u8]> {
+        let start = usize::try_from(at.checked_sub(self.start)?).ok()?;
+        self.bytes.get(start..start.checked_add(len)?)
+    }
 }
 
 impl RecordReader<'_> {
-    fn read(&self, at: u64, len: usize) -> LogResult<Vec<u8>> {
+    fn read(&mut self, at: u64, len: usize) -> LogResult<Vec<u8>> {
+        if let Some(windows) = &mut self.scan_windows {
+            if let Some(bytes) = windows[0].get(at, len) {
+                return Ok(bytes.to_vec());
+            }
+            if let Some(bytes) = windows[1].get(at, len) {
+                let result = bytes.to_vec();
+                windows.swap(0, 1);
+                return Ok(result);
+            }
+            // A forward scan reads headers, payloads and block footers from the same window.
+            // Align the read so a footer lookup also fetches the preceding data in its block.
+            // Stay in this segment so a problem in the next one appears only when reached.
+            // A footer and its record can live in different segments of the same block.
+            if let Some(segment) = self.segments.iter().rev().find(|p| p.start_offset <= at) {
+                let block_start = at / BS * BS;
+                let start = block_start.max(segment.start_offset);
+                let end = self.limit.min(segment.end_offset).min(block_start.saturating_add(BS));
+                if at.checked_add(len as u64).is_some_and(|requested| requested <= end) {
+                    let bytes = self.log.read_raw(self.segments, self.limit, start, (end - start) as usize)?;
+                    windows.swap(0, 1);
+                    windows[0] = ReadWindow { start, bytes };
+                    if let Some(bytes) = windows[0].get(at, len) {
+                        return Ok(bytes.to_vec());
+                    }
+                }
+            }
+        }
         self.log.read_raw_with_tail(self.segments, self.limit, self.tail, self.tail_start, at, len)
     }
 
     /// Where data stops in the block holding `at`: the footer's `block_end` if the block is
     /// complete, else the data area's end.
-    fn block_data_end(&self, at: u64) -> LogResult<Option<u64>> {
+    fn block_data_end(&mut self, at: u64) -> LogResult<Option<u64>> {
         let block = at / BS * BS;
         let footer_at = block + BS - FS;
         if footer_at + FS > self.limit {
@@ -1240,7 +1287,7 @@ impl RecordReader<'_> {
 
     /// Move `at` to where the next record header can start: over a footer, or over the padding
     /// a complete block leaves after its last record.
-    fn settle(&self, mut at: u64) -> LogResult<u64> {
+    fn settle(&mut self, mut at: u64) -> LogResult<u64> {
         loop {
             let in_block = at % BS;
             if in_block == BS - FS {
@@ -1263,7 +1310,7 @@ impl RecordReader<'_> {
 
     /// Read `len` payload bytes starting at `at`, skipping footers; returns the bytes and the
     /// offset after them.
-    fn read_spanning(&self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64)> {
+    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64)> {
         let mut out = Vec::with_capacity(len);
         while out.len() < len {
             if at % BS == BS - FS {
@@ -1279,7 +1326,7 @@ impl RecordReader<'_> {
         Ok((out, at))
     }
 
-    fn header_at(&self, at: u64) -> LogResult<Option<(u32, u32, u64)>> {
+    fn header_at(&mut self, at: u64) -> LogResult<Option<(u32, u32, u64)>> {
         let room = (BS - FS - at % BS).min(self.limit.saturating_sub(at)) as usize;
         if room == 0 {
             return Ok(None);
@@ -1473,7 +1520,10 @@ impl DurableLog {
             }
         };
         let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
-        let mut reader = RecordReader { log: &self.inner, segments: &segments, limit, tail: &tail, tail_start };
+        let mut reader = RecordReader {
+            log: &self.inner, segments: &segments, limit, tail: &tail, tail_start,
+            scan_windows: None,
+        };
         match reader.next(id)? {
             Some((at, payload, _)) if at == id => Ok(payload),
             Some((at, _, _)) => Err(corrupt(

@@ -52,6 +52,15 @@ Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
 
 void ts_cachelib_v1_close(Cache* cache) noexcept { delete cache; }
 
+bool ts_cachelib_v1_flush_nvm(Cache* cache) noexcept {
+  try {
+    cache->allocator.flushNvmCache();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int ts_cachelib_v1_get(Cache* cache, const char* key, size_t key_size,
                        void* context,
                        void (*copy)(void*, const void*, size_t)) noexcept {
@@ -125,6 +134,24 @@ uint64_t ts_cachelib_v1_device_writes(Cache* cache) noexcept {
     return stats.numNvmPuts - std::min(stats.numNvmPuts, stats.numNvmPutErrs);
   } catch (...) {
     return 0;
+  }
+}
+
+bool ts_cachelib_v1_device_bytes(Cache* cache, double* read,
+                                 double* written) noexcept {
+  try {
+    const auto stats = cache->allocator.getNvmCacheStatsMap();
+    const auto& rates = stats.getRates();
+    const auto reads = rates.find("navy_device_bytes_read");
+    const auto writes = rates.find("navy_device_bytes_written");
+    if (reads == rates.end() || writes == rates.end()) {
+      return false;
+    }
+    *read = reads->second;
+    *written = writes->second;
+    return true;
+  } catch (...) {
+    return false;
   }
 }
 

@@ -265,7 +265,7 @@ impl TemporalEngine {
     }
 
     pub(super) fn index_path(&self, shard_id: ShardId) -> PathBuf {
-        self.index_dir.join(format!("shard-{shard_id}.index.json"))
+        routing_range_stamp::base_checkpoint_path(&self.index_dir, shard_id)
     }
 
     /// Bytes of base index a dump of this shard would have to write, as the last completed dump
@@ -277,7 +277,7 @@ impl TemporalEngine {
     /// which is the quantity being bounded, and a shard that has never dumped has no file and
     /// reports 0, which leaves the configured floor deciding on its own.
     pub(super) fn base_index_bytes_on_disk(&self, shard_id: ShardId) -> u64 {
-        fs::metadata(self.index_path(shard_id))
+        crate::served_storage::metadata(self.index_path(shard_id))
             .map(|meta| meta.len())
             .unwrap_or(0)
     }
@@ -345,7 +345,7 @@ impl TemporalEngine {
                 None => {}
             }
         }
-        fs::read(self.index_path(shard_id))
+        crate::served_storage::read(self.index_path(shard_id))
     }
 
     pub(super) fn persist_bucket_dump_manifest(
@@ -374,7 +374,8 @@ impl TemporalEngine {
         // lost the records in between (the dumped index must be committed before
         // advancing the dumped-log id; both are waited on together). Atomic temp+rename
         // also prevents a torn manifest from hiding the whole listing on load.
-        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_metadata)
+        let capture_local_identity = capture_metadata && !crate::served_storage::is_served(&path);
+        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_local_identity)
     }
 
     pub(super) fn persist_bucket_dump_install_marker(
@@ -497,7 +498,7 @@ impl TemporalEngine {
         warm_cache: bool,
         fold_deltas: bool,
     ) -> Result<Option<ShardState>, Status> {
-        let Some((mut shard, base_present)) = self.read_index_base(shard_id) else {
+        let Some((mut shard, base_present)) = self.read_index_base(shard_id)? else {
             return Ok(None);
         };
         if base_present {
@@ -511,7 +512,7 @@ impl TemporalEngine {
         Ok(self.finish_index_load(shard_id, shard, base_present, warm_cache))
     }
 
-    fn read_index_base(&self, shard_id: ShardId) -> Option<(ShardState, bool)> {
+    fn read_index_base(&self, shard_id: ShardId) -> Result<Option<(ShardState, bool)>, Status> {
         self.read_index_base_with(shard_id, crate::engine::decode_index_bytes)
     }
 
@@ -519,8 +520,10 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         decode: fn(&[u8]) -> Result<ShardState, String>,
-    ) -> Option<(ShardState, bool)> {
-        let read = fs::read(self.index_path(shard_id));
+    ) -> Result<Option<(ShardState, bool)>, Status> {
+        let path = self.index_path(shard_id);
+        let shared = crate::served_storage::is_served(&path);
+        let read = crate::served_storage::read(&path);
         let base_present = read.is_ok();
         // The base snapshot is materialized only at compaction/unload, so a crash before the
         // first compaction leaves no base -- start empty and rebuild from the index-log
@@ -545,17 +548,23 @@ impl TemporalEngine {
                 // back to WAL replay, which rebuilds the maps correctly. Slower, and correct. It
                 // is COUNTED, because all three outcomes return the same `Ok(None)`-or-default and
                 // a caller cannot tell a refusal from an absence. See `index_load_path_counts`.
-                Err(_) => {
+                Err(error) => {
                     note_index_load(IndexLoadPath::Undecodable);
-                    return None;
+                    if shared {
+                        return Err(Status::error("shared_checkpoint_unreadable", error));
+                    }
+                    return Ok(None);
                 }
             },
+            Err(error) if shared && error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Status::error("shared_checkpoint_unreadable", error.to_string()));
+            }
             Err(_) => {
                 note_index_load(IndexLoadPath::Absent);
                 ShardState::default()
             }
         };
-        Some((shard, base_present))
+        Ok(Some((shard, base_present)))
     }
 
     fn finish_index_load(
@@ -608,7 +617,7 @@ impl TemporalEngine {
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
                  Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
-        let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner);
+        let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner)?;
         // THE BASE IMAGE IS WHERE A LOAD STARTS, and its anchor is where the log replay starts. A dump
         // makes this image durable and records a frontier no higher than its anchor, and the log is
         // never truncated past that frontier, so whichever version of this file survives a crash
@@ -667,7 +676,7 @@ impl TemporalEngine {
         shard_id: ShardId,
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
-        let Some((mut state, present)) = self.read_index_base(shard_id) else {
+        let Some((mut state, present)) = self.read_index_base(shard_id)? else {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
             return Ok((None, catalog));
         };

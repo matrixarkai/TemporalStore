@@ -1202,18 +1202,18 @@ mod owned_slab_tests {
         let owner_dir = path.parent().unwrap();
         assert_ne!(owner_dir, root.path(), "the fixture must use an owned slab directory");
         let bytes = std::fs::read(&path).unwrap();
-        let files = || {
-            [root.path(), owner_dir].into_iter()
-                .flat_map(|directory| std::fs::read_dir(directory).unwrap())
-                .map(|entry| entry.unwrap().path().strip_prefix(root.path()).unwrap().to_path_buf())
+        let files = |directory: &std::path::Path| {
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
                 .collect::<BTreeSet<_>>()
         };
-        let before = files();
+        let before = (files(root.path()), files(owner_dir));
         let mut malformed = owned_slab(slab_id, 42);
         malformed[16] ^= 1;
 
         assert!(store.install_slab(slab_id, &malformed).is_err());
-        assert_eq!(files(), before);
+        assert_eq!((files(root.path()), files(owner_dir)), before);
         assert_eq!(store.active_block_slab_ids(), active);
         assert_eq!(store.active_slab_write_offset(), offset);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);

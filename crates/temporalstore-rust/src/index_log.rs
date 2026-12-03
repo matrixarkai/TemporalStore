@@ -6865,7 +6865,7 @@ fn last_sequence_at(root: &Path, shard_id: ShardId) -> Result<u64, IndexLogError
 /// what it retains. In pieces the removal is an unlink: a stat and a `remove_file`, whatever the
 /// piece holds, and nothing is read or copied.
 ///
-/// **Default 64 KiB**, chosen against the gate that lets this log grow rather than by feel. Index
+/// Shared roots default to 32 KiB to reduce MatrixObject metadata write amplification. The local default is 64 KiB. Index
 /// GC fires at `DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD`, 768 KiB, and only when at least 40%
 /// of the records are removable -- so the log a round actually meets is about 768 KiB with a
 /// removable prefix of about 300 KiB. A round can only unlink pieces that lie WHOLLY inside that
@@ -6880,14 +6880,23 @@ fn last_sequence_at(root: &Path, shard_id: ShardId) -> Result<u64, IndexLogError
 /// 64 KiB is where the granularity stops being the limit and the file count has not yet started
 /// to be one. The write-ahead log's 256 KiB is larger because it is pinned to its preallocation
 /// chunk, which this log does not have.
-fn index_log_segment_bytes() -> u64 {
+fn index_log_segment_bytes(root: &Path) -> u64 {
     if let Some(threshold) = INDEX_SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
     }
-    std::env::var("TS_INDEX_LOG_SEGMENT_BYTES")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_INDEX_LOG_SEGMENT_BYTES)
+    static SEGMENT_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&SEGMENT_BYTES, || {
+        std::env::var("TS_INDEX_LOG_SEGMENT_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+    })
+    .unwrap_or_else(|| {
+        if crate::served_storage::is_served(root) {
+            32 * 1024
+        } else {
+            DEFAULT_INDEX_LOG_SEGMENT_BYTES
+        }
+    })
 }
 
 /// Rolling threshold when nothing sets one. See [`index_log_segment_bytes`].
@@ -7355,7 +7364,7 @@ fn roll_index_log_segment_at(
     length: u64,
     cached_span: Option<IndexSegmentSpan>,
 ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
-    let threshold = index_log_segment_bytes();
+    let threshold = index_log_segment_bytes(root);
     if threshold == 0 {
         return Ok(None);
     }

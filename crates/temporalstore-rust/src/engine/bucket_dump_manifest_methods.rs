@@ -1592,7 +1592,7 @@ impl TemporalEngine {
         let mut removed_manifest_ids = Vec::new();
         for manifest_id in &plan.prunable_manifest_ids {
             let path = bucket_dump_manifest_path(&self.index_dir, shard_id, manifest_id);
-            if fs::remove_file(path).is_ok() {
+            if crate::served_storage::remove(path).is_ok() {
                 removed_manifest_ids.push(manifest_id.clone());
             }
         }
@@ -1605,7 +1605,7 @@ impl TemporalEngine {
                 .collect::<BTreeSet<_>>();
             for (marker, path) in marker_files {
                 if prunable_marker_manifest_ids.contains(&marker.manifest_id)
-                    && fs::remove_file(path).is_ok()
+                    && crate::served_storage::remove(path).is_ok()
                 {
                     removed_marker_files = removed_marker_files.saturating_add(1);
                 }

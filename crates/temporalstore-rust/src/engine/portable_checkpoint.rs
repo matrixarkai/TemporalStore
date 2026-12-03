@@ -181,7 +181,7 @@ impl TemporalEngine {
             let shard = shard.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock,
                 "portable capture requires a loaded serving owner"))?;
             let mut snapshot = if bulk_ingest_mode() {
-                let bytes = std::fs::read(self.index_path(shard_id))?;
+                let bytes = crate::served_storage::read(self.index_path(shard_id))?;
                 decode_index_bytes(&bytes).map_err(std::io::Error::other)?
             } else {
                 let anchor = shard.checkpoint_wal_sequence().ok_or_else(|| std::io::Error::new(
