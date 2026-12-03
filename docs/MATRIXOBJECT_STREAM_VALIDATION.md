@@ -515,3 +515,20 @@ by 3.5–5.7 ms. At eight clients, the smaller WAL had lower throughput
 and higher write amplification than both controls. Halving the index
 log as well reduced throughput further at eight clients. The default
 sizes remain 128 and 32 KiB.
+
+An additional bracket tested a 96 KiB WAL with the 32 KiB index log.
+
+| WAL / index log | Clients | Writes/s | Write p99 | Process write bytes / payload byte | Heap bytes requested / write |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 / 32 KiB, first control | 1 | 85.0 | 19.005 ms | 51.66 | 861919 |
+| 96 / 32 KiB | 1 | 78.8 | 26.035 ms | 46.74 | 700590 |
+| 128 / 32 KiB, repeat control | 1 | 90.6 | 18.823 ms | 51.78 | 853560 |
+| 128 / 32 KiB, first control | 8 | 528.9 | 50.657 ms | 8.10 | 98171 |
+| 96 / 32 KiB | 8 | 509.4 | 61.489 ms | 8.85 | 81326 |
+| 128 / 32 KiB, repeat control | 8 | 415.1 | 86.600 ms | 8.70 | 93721 |
+
+The midpoint reduced one-client heap bytes by 18–19% and write
+amplification by about 10%. One-client p99 increased by about 7 ms.
+At eight clients its throughput and p99 fell within the spread of the
+controls, and process write amplification was higher than either
+control. The 128 KiB default serves the mixed-concurrency workload.
