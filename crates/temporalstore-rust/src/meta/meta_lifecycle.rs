@@ -132,7 +132,7 @@ impl SingleNodeMeta {
         }
         let mut table_info = table.info.clone();
         let last = table_info.first_shard_id.saturating_add(table_info.shard_count.saturating_sub(1));
-        if require_registered_owner
+        if require_registered_owner || table.placement_units.is_some()
             || state.data_raft_reporters.range(table_info.first_shard_id..=last).next().is_some()
             || state.data_raft_shards.range(table_info.first_shard_id..=last).next().is_some()
         {
@@ -159,7 +159,9 @@ impl SingleNodeMeta {
             }
         };
         let build = || {
-            let shards = build_shards(&state, &table.info, &key.1, require_registered_owner);
+            let shards = build_shards(
+                &state, &table.info, table.placement_units.as_ref(), &key.1, require_registered_owner,
+            );
             let under_replicated = shards
                 .iter()
                 .filter(|shard| {
@@ -283,7 +285,7 @@ impl SingleNodeMeta {
         // the entries of the block that belong to a table are a slice of it.
         let block_ids = block.iter().map(|(shard_id, _)| *shard_id).collect::<Vec<_>>();
         let mut shard_tables: BTreeMap<ShardId, (String, String)> = BTreeMap::new();
-        for table in state.tables.values() {
+        for table in state.tables.values().filter(|table| table.placement_units.is_none()) {
             let first = table.info.first_shard_id;
             let end = first.saturating_add(table.info.shard_count);
             let from = block_ids.partition_point(|shard_id| *shard_id < first);
@@ -298,6 +300,13 @@ impl SingleNodeMeta {
                         table.info.table_name.clone(),
                     )
                 });
+            }
+        }
+        if state.tables.values().any(|table| table.placement_units.is_some()) {
+            for &shard_id in &block_ids {
+                if let Some(table) = table_for_shard(&state, shard_id).filter(|table| table.placement_units.is_some()) {
+                    shard_tables.insert(shard_id, (table.info.namespace.clone(), table.info.table_name.clone()));
+                }
             }
         }
 
