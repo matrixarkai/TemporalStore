@@ -157,6 +157,32 @@ fn upgrading_in_place_imports_local_checkpoints_without_replacing_shared_state()
     stop_shared_roots(&roots);
 }
 
+#[test]
+fn a_bucket_dump_manifest_is_listed_after_local_disk_loss() {
+    let (_storage, store) = file_store();
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    let namespace = namespace("bucket-dump-test", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    set(&engine, "dumped", 1);
+    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    assert!(!first.indexes.join("slot-dumps").exists());
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first);
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&second);
+    let recovered = engine.list_bucket_dump_manifests(1).into_iter()
+        .find(|item| item.manifest_id == manifest.manifest_id).unwrap();
+    assert_eq!(recovered.checksum, manifest.checksum);
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));

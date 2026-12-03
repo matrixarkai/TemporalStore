@@ -343,7 +343,8 @@ impl TemporalEngine {
         // lost the records in between (the dumped index must be committed before
         // advancing the dumped-log id; both are waited on together). Atomic temp+rename
         // also prevents a torn manifest from hiding the whole listing on load.
-        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_metadata)
+        let capture_local_identity = capture_metadata && !crate::served_storage::is_served(&path);
+        atomic_write_bytes_synced_metadata(&path, &bytes, true, capture_local_identity)
     }
 
     pub(super) fn persist_bucket_dump_install_marker(
