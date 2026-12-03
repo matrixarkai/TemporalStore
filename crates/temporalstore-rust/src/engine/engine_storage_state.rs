@@ -998,6 +998,10 @@ pub(super) type ReleasedBlockAddress = (u64, u64, u64, Option<u64>, Option<u64>)
 /// One released container block's kept state: model id, object key, address, dirty, deleted.
 pub(super) type ReleasedBlockState = (&'static str, Arc<str>, ReleasedBlockAddress, bool, bool);
 
+/// One object a released bucket held a block of: its stored kind and its key, as the release
+/// named it. The key is the one the block was filed under (a context entity's is composed).
+pub(super) type ReleasedObject = (super::storage_bucket_internals::StoredModelKind, Arc<str>);
+
 #[derive(Debug, Clone)]
 pub(super) struct CoreIndex {
     pub(super) bucket_map: BucketMap,
@@ -1174,6 +1178,13 @@ pub(super) struct CoreIndex {
     /// deleted). Emptied for a bucket whenever its release marker goes. Memory only, like the
     /// marker it belongs to.
     pub(super) released_block_states: BTreeMap<u32, Vec<ReleasedBlockState>>,
+    /// Per released bucket, the objects whose blocks the release dropped, sorted and distinct. A
+    /// reload rebuilds the bucket from these objects' model-map rows alone, so its cost is the
+    /// bucket's own objects and not the shard. No object can join a released bucket without
+    /// reloading it first, so the list is complete for as long as the marker stands. A released
+    /// bucket with no list (none is kept across a reconstruct that drops its marker) reloads by
+    /// walking the shard. Emptied for a bucket whenever its release marker goes; memory only.
+    pub(super) released_bucket_objects: BTreeMap<u32, Vec<ReleasedObject>>,
     /// Per bucket, the objects that hold a block ref in it. See `bucket_owners`.
     ///
     /// Derived and not persisted, built when a shard is installed, kept current by the one door that
@@ -1309,6 +1320,7 @@ impl Default for CoreIndex {
             object_element_name_block_refs: Some(0),
             released_buckets: BTreeSet::default(),
             released_block_states: BTreeMap::default(),
+            released_bucket_objects: BTreeMap::default(),
             bucket_owners: super::bucket_owners::OwnersCell::default(),
         }
     }
@@ -9728,6 +9740,9 @@ impl CoreIndex {
             // is the only record of the dirty and deleted bits of released container blocks. Kept
             // below for the buckets the rebuild still has released. ----
             released_block_states: _,
+            // Kept from here likewise: the reconstruct starts it empty, and it is what lets a
+            // still-released bucket reload from its own objects.
+            released_bucket_objects: _,
             // ---- CARRIED: durable, and the reconstruct has no way to derive it. ----
             // CARRIED TOO, AND FOR THE SAME REASON `objects` IS: these four are the DURABLE
             // authority for which container objects exist and what elements they hold. A
@@ -9774,6 +9789,7 @@ impl CoreIndex {
         // bucket is still released after the reconstruct.
         let still_released = &self.released_buckets;
         self.released_block_states.retain(|bucket, _| still_released.contains(bucket));
+        self.released_bucket_objects.retain(|bucket, _| still_released.contains(bucket));
         self.bucket_owners = super::bucket_owners::OwnersCell::default();
         // THE RECONSTRUCT'S OWN FILINGS MOVE INTO THE ROWS THEY BELONG TO. Without this the fold
         // is undone by every rebuild: the rows would be back but every ref would sit in the

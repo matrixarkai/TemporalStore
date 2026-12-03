@@ -4,7 +4,9 @@
 #include <cachelib/allocator/nvmcache/NavySetup.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <cstdio>
@@ -102,35 +104,40 @@ struct NavyWrite {
 // returning, including when another write in the window fails admission.
 int ts_navy_v1_put_batch(navy::AbstractCache* cache, const NavyWrite* writes,
                          size_t count) noexcept {
-  std::vector<std::future<int>> pending;
+  std::vector<int> results;
+  std::mutex mutex;
+  std::condition_variable completed;
+  size_t accepted = 0;
+  size_t finished = 0;
   int outcome = 0;
   try {
-    pending.reserve(count);
+    results.resize(count);
     for (size_t index = 0; index < count; ++index) {
       const auto& write = writes[index];
-      auto completion = std::make_shared<std::promise<int>>();
-      auto ready = completion->get_future();
       const auto status = cache->insertAsync(
           keyOf(write.key, write.key_size), navy::BufferView{write.size, write.value},
-          [completion](navy::Status completed, facebook::cachelib::HashedKey) {
-            completion->set_value(result(completed));
+          [&mutex, &results, &finished, &completed, index](
+              navy::Status status, facebook::cachelib::HashedKey) {
+            std::lock_guard lock(mutex);
+            results[index] = result(status);
+            ++finished;
+            completed.notify_one();
           });
       if (status != navy::Status::Ok) {
         outcome = result(status);
         break;
       }
-      pending.push_back(std::move(ready));
+      ++accepted;
     }
   } catch (...) {
     outcome = -1;
   }
-  for (auto& write : pending) {
-    try {
-      const auto status = write.get();
-      if (outcome == 0) outcome = status;
-    } catch (...) {
-      outcome = -1;
-    }
+  // Only accepted writes invoke the callback. Keep their borrowed inputs alive
+  // until every callback completes, including after a submission failure.
+  std::unique_lock lock(mutex);
+  completed.wait(lock, [&] { return finished == accepted; });
+  for (size_t index = 0; index < accepted && outcome == 0; ++index) {
+    outcome = results[index];
   }
   return outcome;
 }

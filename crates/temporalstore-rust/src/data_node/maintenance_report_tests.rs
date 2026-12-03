@@ -853,3 +853,34 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
         .expect("backdate the quarantine");
     compare(&quarantined, "quarantined, past the grace");
 }
+
+/// A LOOP TICK READS ITS SLAB FIGURES FROM MEMORY. The slab half of the snapshot is the catalog
+/// joined with the shard's live tally: it lists no slab or trash directory, stats no slab and reads
+/// no slab file, so the file census (`storage_slab_pressure`) is not called. CONTROL, same shard:
+/// the plant makes the in-memory read decline, the snapshot takes the file census again, and the
+/// counter must see it. The figures themselves are held equal to the plan's by
+/// `the_loop_snapshot_reads_the_same_figures_as_the_plan`.
+#[test]
+fn a_loop_tick_reads_its_slab_figures_from_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled(dir.path());
+    let options = StorageManagerOptions::default();
+    let snapshot = |planted: bool| {
+        crate::engine::PLANT_SNAPSHOT_READS_THE_FILES.with(|plant| plant.set(planted));
+        let before = crate::engine::calling_thread_slab_pressure_builds();
+        let (pressure, plan, _, _) =
+            runtime.storage_manager_pressure_snapshot_with_phase_details(1, &options, false, false);
+        crate::engine::PLANT_SNAPSHOT_READS_THE_FILES.with(|plant| plant.set(false));
+        assert!(plan.is_none(), "the loop snapshot built a plan");
+        (crate::engine::calling_thread_slab_pressure_builds() - before, pressure)
+    };
+    let (planted, _) = snapshot(true);
+    assert!(planted >= 1, "CONTROL: the planted snapshot took no file census, so the counter cannot see one");
+    for tick in 0..3 {
+        let (census_reads, pressure) = snapshot(false);
+        assert_eq!(
+            census_reads, 0,
+            "tick {tick} took the file census (or the shard's live tally is not derived); pressure {pressure:?}"
+        );
+    }
+}

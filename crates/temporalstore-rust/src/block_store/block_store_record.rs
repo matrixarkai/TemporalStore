@@ -1177,9 +1177,8 @@ mod owned_slab_tests {
         let owned = owned_slab(imported_id, 0);
         store.install_transferred_slab(imported_id, &owned, Some(0)).unwrap();
         assert_eq!(store.current_block_slab_id(), legacy.block_slab_id());
-        drop(store);
 
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.current_block_slab_id(), legacy.block_slab_id());
         let next = reopened.append(b"next legacy value").unwrap();
         assert_eq!(next.block_slab_id(), legacy.block_slab_id());

@@ -13,6 +13,8 @@ const CACHED: &[&str] = &[
     "TS_WAL_GROUP_WRITE",
     "TS_WAL_GROUP_FLUSH_BYTES",
     "TS_WAL_SEGMENT_BYTES",
+    "TS_SLOW_REQUEST_THRESHOLD_US",
+    "TS_LOG_SAMPLE_COUNT",
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

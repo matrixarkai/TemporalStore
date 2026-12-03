@@ -268,10 +268,6 @@ pub(crate) fn options_for_slot(
 /// What the tick scheduler remembers about one shard between ticks.
 pub(crate) struct ShardRoundState {
     next_due: [Instant; HeavySlot::ALL.len()],
-    /// A counter-gated slot whose last run made no progress backs off: `(ticks left, work stamp)`.
-    /// It runs again once its work stamp moves (new work arrived) or the ticks run out, whichever is
-    /// first (see `run_storage_manager_tick`).
-    backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
     /// When this shard's tick last republished the per-slab live tally the slab gate reads.
     pub(crate) last_slab_tally_publish: Option<Instant>,
     /// When this shard's prepare step last refreshed the index meta. `None` until the first, so the
@@ -293,36 +289,10 @@ impl ShardRoundState {
         }
         Self {
             next_due,
-            backoff: [None; HeavySlot::ALL.len()],
             last_slab_tally_publish: None,
             last_index_meta_refresh: None,
             cursors: StageCursors::default(),
         }
-    }
-
-    /// Whether `slot` is still backing off this tick. Spends one tick of the backoff; ends it early
-    /// when `stamp` (the slot's work stamp now) differs from the one recorded when it began.
-    pub(crate) fn backing_off(&mut self, slot: HeavySlot, stamp: u64) -> bool {
-        let entry = &mut self.backoff[slot.ordinal()];
-        match *entry {
-            Some((left, recorded)) if left > 0 && recorded == stamp => {
-                *entry = Some((left - 1, recorded));
-                true
-            }
-            _ => {
-                *entry = None;
-                false
-            }
-        }
-    }
-
-    /// Start a backoff of `ticks` for `slot`, recording its work stamp.
-    pub(crate) fn start_backoff(&mut self, slot: HeavySlot, ticks: u32, stamp: u64) {
-        self.backoff[slot.ordinal()] = Some((ticks, stamp));
-    }
-
-    pub(crate) fn clear_backoff(&mut self, slot: HeavySlot) {
-        self.backoff[slot.ordinal()] = None;
     }
 
     /// The most overdue slot, if any is due. One per tick.
@@ -562,6 +532,36 @@ mod tests {
         let _ = next;
     }
 
+    /// A SLOT'S TURNS ARE ITS OWN, AND NOTHING ELSE HOLDS IT BACK BETWEEN TICKS. A slot that finished
+    /// waits one period; a slot with more to do is due again on the next tick; neither moves another
+    /// slot's turn. Planted fault: `finished` pushing every slot's next turn out turns this red.
+    #[test]
+    fn a_slots_turns_are_its_own_and_nothing_else_holds_it_back() {
+        let period = Duration::from_secs(600);
+        let start = Instant::now();
+        let mut state = ShardRoundState::new(start, period);
+        let later = start + period * 2;
+        for slot in HeavySlot::ALL {
+            assert!(state.is_due(slot, later), "{slot:?} is not due after two periods");
+        }
+
+        state.finished(HeavySlot::WalReclaim, later, period);
+        assert!(!state.is_due(HeavySlot::WalReclaim, later), "a finished slot is due at once");
+        assert!(
+            !state.is_due(HeavySlot::WalReclaim, later + period - Duration::from_millis(1)),
+            "a finished slot came back before its period"
+        );
+        assert!(
+            state.is_due(HeavySlot::WalReclaim, later + period),
+            "a finished slot did not come back after its period"
+        );
+        assert!(state.is_due(HeavySlot::Memory, later), "one slot's turn moved another's");
+
+        state.finished(HeavySlot::Memory, later, period);
+        state.resume_next_tick(HeavySlot::Memory, later);
+        assert!(state.is_due(HeavySlot::Memory, later), "a slot with more to do is not due again");
+    }
+
     #[test]
     fn a_budget_is_spent_by_work_and_by_time() {
         let mut budget = StageBudget::new(Duration::from_secs(60), 3);
@@ -573,24 +573,5 @@ mod tests {
         let late = StageBudget::new(Duration::ZERO, 100);
         assert!(late.exhausted(), "time is spent");
         assert_eq!(late.time_left(), Duration::ZERO);
-    }
-
-    /// A BACKOFF IS BOUNDED TWO WAYS: it ends after its ticks run out, and it ends at once when the
-    /// slot's work stamp moves (new work arrived). Neither waits for the slot's period.
-    #[test]
-    fn a_backoff_ends_after_its_ticks_or_at_new_work() {
-        let period = Duration::from_secs(600);
-        let mut state = ShardRoundState::new(Instant::now(), period);
-        state.start_backoff(HeavySlot::WalReclaim, 3, 7);
-        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
-        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
-        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
-        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "the backoff outlived its ticks");
-        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "an ended backoff came back");
-
-        state.start_backoff(HeavySlot::Memory, 3, 100);
-        assert!(state.backing_off(HeavySlot::Memory, 100));
-        assert!(!state.backing_off(HeavySlot::Memory, 101), "new work did not end the backoff");
-        assert!(!state.backing_off(HeavySlot::WalReclaim, 0), "one slot's backoff held another");
     }
 }

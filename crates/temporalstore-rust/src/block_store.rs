@@ -45,6 +45,7 @@ mod quarantine_scan_tests;
 mod quarantine_probe_tests;
 pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
+mod catalog_rows;
 mod slab_backend;
 mod slab_live_stats;
 pub use slab_live_stats::{SlabLive, SlabLiveStats, SLAB_LIVE_RING_SLOTS};
@@ -1506,10 +1507,54 @@ pub struct BlockStoreDelayedDestroySlabReport {
 /// reclaim that quarantines and purges a slab, followed by a reload of an index that still names
 /// it, dangles at a deleted slab. An age is what makes a delayed destroy delay anything.
 ///
-/// The one-hour window covers a reader holding a stale address, a replica catching up, or an
-/// index persist that failed and is retried next cycle. Quarantine holds real bytes on a box
-/// with a measured capacity wall. The window balances delayed readers and retained bytes.
-pub(crate) const DELAYED_DESTROY_MIN_AGE_MS: u64 = 60 * 60 * 1000;
+/// The window covers a reader holding a stale address, a replica catching up, or an index persist
+/// that failed and is retried next cycle. It is the same day every server path asks for, named
+/// once: [`crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS`].
+///
+/// IT IS A DEFAULT, NOT A FLOOR. A caller that passes its own grace gets exactly that grace, 0
+/// included; a test that wants an immediate purge says so rather than having its 0 raised to a
+/// day. The liveness re-check runs at every age, so a short grace can destroy only slabs the
+/// re-check calls dead.
+pub(crate) const DELAYED_DESTROY_MIN_AGE_MS: u64 =
+    crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS;
+
+/// The environment variable that sets the quarantine age for a short run.
+pub(crate) const DELAYED_DESTROY_AGE_ENV: &str = "TS_BLOCK_GC_DELAYED_DESTROY_AGE_MS";
+
+/// The age a quarantined slab must reach before a purge may destroy it.
+///
+/// With no override, use the requested grace. A valid environment override
+/// replaces the request for the entire process.
+pub(crate) fn effective_delayed_destroy_age_ms(requested_grace_ms: u64) -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let from_env = *OVERRIDE.get_or_init(|| {
+        std::env::var(DELAYED_DESTROY_AGE_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    });
+    delayed_destroy_age_from(requested_grace_ms, from_env)
+}
+
+fn delayed_destroy_age_from(requested_grace_ms: u64, from_env: Option<u64>) -> u64 {
+    from_env.unwrap_or(requested_grace_ms)
+}
+
+#[cfg(test)]
+mod delayed_destroy_age_tests {
+    use super::*;
+
+    #[test]
+    fn an_unset_variable_keeps_the_requested_grace() {
+        assert_eq!(delayed_destroy_age_from(0, None), 0);
+        assert_eq!(delayed_destroy_age_from(86_400_000, None), 86_400_000);
+    }
+
+    #[test]
+    fn a_set_variable_replaces_the_requested_grace() {
+        assert_eq!(delayed_destroy_age_from(86_400_000, Some(60_000)), 60_000);
+        assert_eq!(delayed_destroy_age_from(0, Some(0)), 0);
+    }
+}
 
 /// How many quarantined slabs one purge round may act on before it stops and leaves the rest for
 /// the next round.
@@ -2155,8 +2200,8 @@ struct BlockStoreInner {
     stats: BlockStoreStats,
     /// The earliest moment any slab now in quarantine was set aside -- when this process KNOWS it.
     ///
-    /// WHAT IT BUYS. A quarantined slab waits `DELAYED_DESTROY_MIN_AGE_MS` -- an hour -- and for
-    /// that whole hour the purge has nothing it may act on. It found that out by opening the trash
+    /// WHAT IT BUYS. A quarantined slab waits `DELAYED_DESTROY_MIN_AGE_MS` -- a day -- and for
+    /// that whole day the purge has nothing it may act on. It found that out by opening the trash
     /// directory and stat-ing every file in it, under the store-wide lock, once per round. Knowing
     /// the earliest arrival turns the question into one comparison: if the oldest thing in there is
     /// not old enough, nothing in there is, and the round can decline without the walk.
@@ -2196,6 +2241,12 @@ struct BlockStoreInner {
     /// check a quarantine with nothing in it. Cleared at the one place a slab is set aside and
     /// false in a fresh process, whose directory the manifest may not know.
     quarantine_known_empty: bool,
+    /// Per shard, the quarantined slabs of that shard's own slice (the slabs it owns and the
+    /// unowned ones) that its last complete purge checked against the live set. A shard's purge
+    /// names only its own slice, so it never checks the whole quarantine and cannot advance
+    /// `quarantine_checked_arrivals`; this is the record it can keep instead. Empty in a fresh
+    /// process, so the first round after a restart purges and looks.
+    quarantine_owner_checked: BTreeMap<u64, BTreeSet<u64>>,
     // Set only by Default: the store owns its minted scratch directory, and the last
     // clone's drop removes it. Never set for a caller-supplied root.
     scratch: Option<Arc<crate::scratch::ScratchDirGuard>>,
@@ -2273,6 +2324,43 @@ fn quarantine_too_young(earliest: Option<u64>, now: u64, min_age_ms: u64) -> boo
 fn checked_arrivals_after_note(current: u64, reported: u64, arrivals: u64) -> u64 {
     current.max(reported.min(arrivals))
 }
+
+/// Test-only switch: the delayed destroy skips its liveness re-check and destroys a mature slab
+/// even while it is live. Off unless a test arms it; none exists outside tests.
+#[cfg(test)]
+pub(crate) mod destroy_plants {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        pub(crate) static PLANT_SKIP_LIVE_RECHECK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn armed(plant: &'static LocalKey<Cell<bool>>) -> bool {
+        plant.with(Cell::get)
+    }
+
+    /// Arms a plant on this thread until dropped.
+    #[must_use]
+    pub(crate) struct Armed(&'static LocalKey<Cell<bool>>);
+
+    impl Armed {
+        pub(crate) fn new(plant: &'static LocalKey<Cell<bool>>) -> Self {
+            plant.with(|on| on.set(true));
+            Self(plant)
+        }
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            self.0.with(|on| on.set(false));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "block_store/a_destroy_uses_the_grace_it_is_given_tests.rs"]
+mod a_destroy_uses_the_grace_it_is_given_tests;
 
 #[cfg(test)]
 mod quarantine_wait_guards {
@@ -2429,15 +2517,15 @@ impl BlockStore {
             Ok(outcome) => (outcome, namespace_error),
             Err(error) => (Default::default(), Some(error.to_string())),
         };
-        let (owned_writers, mut owned_highest_id, mut owned_recovery_error, failed_owners) =
-            match if recovery_error.is_none() { owned_writer::recover_owned_writers(&root, &mut slabs, &namespace) }
+        // The open reads only the NAMES of the owned slabs' reservations and cursors: it fences
+        // allocation and notes which shards have a writer to resume. Their rows, their slab
+        // inspection and their writers come in when each shard's load adopts them.
+        let (mut owned_highest_id, mut owned_recovery_error, unadopted_owners) =
+            match if recovery_error.is_none() { owned_writer::scan_owned_names(&root) }
                 else { Err(std::io::Error::other("physical identity recovery failed").into()) } {
-                Ok(recovered) => (recovered.writers, recovered.highest, None, recovered.failed),
-                Err(error) => (BTreeMap::new(), 0, Some(error.to_string()), BTreeMap::new()),
+                Ok(names) => (names.highest, None, names.cursors),
+                Err(error) => (0, Some(error.to_string()), BTreeSet::new()),
             };
-        // A shard whose cursor did not recover leaves the catalog as the manifest had it: the
-        // open neither truncates a slab nor rewrites the manifest on its behalf.
-        let writer_damaged = !failed_owners.is_empty();
         // Reads are fenced only when physical identity could not be recovered: without it a
         // file under a slab's name cannot be trusted to be that slab. A writer cursor or restore
         // watermark that fails recovery fences writes alone, and every readable byte stays
@@ -2517,7 +2605,6 @@ impl BlockStore {
         let open_file_bytes_read = loaded_bytes.saturating_add(reconciled.file_bytes_read);
         let open_file_reads = loaded_reads.saturating_add(reconciled.file_reads);
         manifest_rebuilt |= slab_manifest_reconciled_on_open;
-        manifest_rebuilt |= !owned_writers.is_empty();
         ensure_slab_descriptor(
             &mut slabs,
             &root,
@@ -2534,7 +2621,7 @@ impl BlockStore {
             .get(&block_slab_id)
             .map(|slab| slab.readable_prefix_physical_bytes);
         if let Some(readable_prefix) =
-            active_readable_prefix.filter(|_| owned_recovery_error.is_none() && !writer_damaged)
+            active_readable_prefix.filter(|_| owned_recovery_error.is_none())
         {
             if readable_prefix < write_offset {
                 if let Ok(file) = OpenOptions::new()
@@ -2569,7 +2656,7 @@ impl BlockStore {
                 slab_operations::Operations::default()
             }
         };
-        if manifest_rebuilt && owned_recovery_error.is_none() && !writer_damaged {
+        if manifest_rebuilt && owned_recovery_error.is_none() {
             if let Err(error) = slab_manifest::persist_slab_manifest_with_identity(&root, &slabs.snapshot(), &namespace, &mut stats) {
                 owned_recovery_error = Some(error.to_string());
             }
@@ -2585,7 +2672,7 @@ impl BlockStore {
             owners: slabs.owner_index(),
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
-            owned_writers, options, owned_recovery_error, failed_owners,
+            options, owned_recovery_error, unadopted_owners,
         ));
         let write_accounting = Arc::new(AppendAccounting::default());
         write_accounting.attach_directory(&owned_directory);
@@ -2631,6 +2718,7 @@ impl BlockStore {
                 quarantine_arrivals: 0,
                 quarantine_checked_arrivals: 0,
                 quarantine_known_empty: false,
+                quarantine_owner_checked: BTreeMap::new(),
                 scratch: None,
             })),
         }
@@ -2740,7 +2828,7 @@ impl BlockStore {
         inner.check_owned_recovery()?;
         let root = inner.root.clone();
         let existing_max = inner.unlocked(|| {
-            std::fs::create_dir_all(&root)?;
+            crate::served_storage::create_dir_all(&root)?;
             Ok(slab_ids_at(&root)?.into_iter().max())
         })?;
         inner.root_created = true;
@@ -2832,7 +2920,7 @@ impl BlockStore {
         let mut plans = Vec::new();
         for ticket in &tickets {
             let id = ticket.completion().slab();
-            if id == active || self.catalog().protects_writer_slab(id) || slab_path_of(&root, None, id).try_exists()? { continue; }
+            if id == active || self.catalog().protects_writer_slab(id) || crate::served_storage::try_exists(slab_path_of(&root, None, id))? { continue; }
             if self.catalog().read_pins.contains_key(&id) {
                 return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: id,
                     reason: "a retained physical incarnation cannot be rebound as lazy" });
@@ -2849,7 +2937,7 @@ impl BlockStore {
             }
             // If the slab is materialized locally (already fetched / a real local slab), its
             // existing descriptor reflects real on-disk bytes and is authoritative — leave it.
-            if slab_path_of(&root, None, slab.block_slab_id).exists() {
+            if crate::served_storage::exists(slab_path_of(&root, None, slab.block_slab_id)) {
                 continue;
             }
             let mut inner = self.catalog();
@@ -2898,7 +2986,7 @@ impl BlockStore {
     /// on-demand fetch. A no-op when the slab already exists locally or no source is
     /// attached; in the latter case the normal read path surfaces the miss.
     pub(crate) fn has_local_slab(&self, id: u64) -> std::io::Result<bool> {
-        self.slab_file(id).try_exists()
+        crate::served_storage::try_exists(self.slab_file(id))
     }
 
     /// The file of slab `id` as this store addresses it, for callers that hold only the id.
@@ -3144,7 +3232,7 @@ impl BlockStore {
                 inner.quarantine_checked_arrivals = arrivals;
             }
         };
-        let entries = match std::fs::read_dir(delayed_destroy_dir(&root)) {
+        let entries = match crate::served_storage::list(delayed_destroy_dir(&root)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 known_empty();
@@ -3192,7 +3280,9 @@ impl BlockStore {
     pub fn purge_delayed_destroy_slabs_with_report(
         &self,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
-        self.purge_delayed_destroy_slabs_older_than(DELAYED_DESTROY_MIN_AGE_MS)
+        self.purge_delayed_destroy_slabs_older_than(effective_delayed_destroy_age_ms(
+            DELAYED_DESTROY_MIN_AGE_MS,
+        ))
     }
 
     /// Purge quarantined slabs that have waited at least `min_age_ms`.
@@ -3315,8 +3405,8 @@ impl BlockStore {
     /// budget and the `break` never fires. Measured, one round, budget 1,000: eight thousand
     /// quarantined slabs cost eight thousand examined entries and eighty thousand cost eighty
     /// thousand, against a flat thousand once the same slabs are actionable -- the walk is linear
-    /// in the quarantine and the cap is not in it. `DELAYED_DESTROY_MIN_AGE_MS` is an hour, so
-    /// that was every round for an hour after any reclaim, each one holding the store-wide lock
+    /// in the quarantine and the cap is not in it. `DELAYED_DESTROY_MIN_AGE_MS` is a day, so
+    /// that was every round for a day after any reclaim, each one holding the store-wide lock
     /// for the length of the walk.
     ///
     /// `delayed_destroy_earliest_unix_ms` is what lets the round know this without looking: if the
@@ -3385,7 +3475,7 @@ impl BlockStore {
         let mut processed = 0usize;
         let mut examined = 0usize;
         let mut budget_exhausted = false;
-        let trash_exists = inner.unlocked(|| Ok(trash_dir.try_exists()?))?;
+        let trash_exists = inner.unlocked(|| Ok(crate::served_storage::try_exists(&trash_dir)?))?;
         if !trash_exists {
             return Ok(BlockStorePurgeDelayedDestroyReport {
                 max_slabs_per_round,
@@ -3490,13 +3580,17 @@ impl BlockStore {
             // "too young to destroy", it is NOT FOR DESTROYING, and waiting longer would not
             // make it safe. It also must not be left where it is -- quarantine is a rename out
             // of the store, so the reader that needs it cannot reach it until the file is back.
-            let root_exists = self.slab_file(id).try_exists()?;
+            let root_exists = crate::served_storage::try_exists(self.slab_file(id))?;
             let live_now = {
                 let inner = self.catalog();
                 inner.slabs.protected(id) || (inner.block_slab_id == id && root_exists)
                     || inner.read_pins.contains_key(&id)
             };
-            if live_block_slab_ids.contains(&id) || live_now {
+            #[cfg(test)]
+            let recheck = !destroy_plants::armed(&destroy_plants::PLANT_SKIP_LIVE_RECHECK);
+            #[cfg(not(test))]
+            let recheck = true;
+            if recheck && (live_block_slab_ids.contains(&id) || live_now) {
                 if !ticket.may_restore(&entry.path()) || root_exists {
                     observe_quarantined_arrival(stamped_at, &mut earliest_seen, &mut may_publish_earliest);
                     restore_blocked.push(id);
@@ -3677,7 +3771,7 @@ impl BlockStore {
         // manifest would be rewritten with byte-identical content.
         //
         // That is the ordinary shape of a purge round, not a corner: a quarantined slab waits
-        // DELAYED_DESTROY_MIN_AGE_MS -- an hour -- and every round in that window walks the whole
+        // DELAYED_DESTROY_MIN_AGE_MS -- a day -- and every round in that window walks the whole
         // trash directory and acts on none of it. Measured on a sixteen-slab quarantine: three
         // directory fsyncs plus a full manifest rewrite per round, for no durable change.
         retained_too_young.sort_unstable();
@@ -3752,10 +3846,10 @@ impl BlockStore {
     }
 
     /// Move every quarantined slab's stamp `age_ms` into the past, so a test can reach the far
-    /// side of [`DELAYED_DESTROY_MIN_AGE_MS`] without an hour of wall clock.
+    /// side of [`DELAYED_DESTROY_MIN_AGE_MS`] without a day of wall clock.
     ///
     /// This does NOT shorten the age the purge enforces. The scheduled round still calls
-    /// `purge_delayed_destroy_slabs_with_report()` with the shipped one-hour minimum; what moves
+    /// `purge_delayed_destroy_slabs_with_report()` with the shipped one-day default; what moves
     /// is the slab's own arrival time. So a purge observed after this is the real gate firing on
     /// a slab that is genuinely old by its own clock, which is a different and stronger claim
     /// than `purge_delayed_destroy_slabs_older_than(0)` -- that one proves only that a purge with
@@ -3893,7 +3987,7 @@ impl BlockStore {
             let incarnation = self.slab_read_guard(block_slab_id)?;
             // Taken BEFORE the read: a file that grows in between is then recorded under the
             // shorter length, and the next call sees a mismatch and counts it again.
-            let signature = std::fs::metadata(self.slab_file(block_slab_id))
+            let signature = crate::served_storage::metadata(self.slab_file(block_slab_id))
                 .ok()
                 .and_then(|meta| meta.modified().ok().map(|modified| (self.store_id(), incarnation.generation(), meta.len(), modified)));
             if let Some(signature) = signature {
@@ -4120,7 +4214,7 @@ impl catalog_publication::CatalogGuard<'_> {
         let root = self.root.clone();
         let cursor = self.block_slab_id;
         self.unlocked(|| {
-            std::fs::create_dir_all(&root)?;
+            crate::served_storage::create_dir_all(&root)?;
             Ok(slab_restore_bindings::persist_restore_watermark(&root, end, cursor)?)
         })?;
         Ok(highest + 1..=end)
@@ -4986,6 +5080,9 @@ mod open_read_scale;
 #[cfg(test)]
 #[path = "block_store/restore_only_tests.rs"]
 mod restore_only_tests;
+#[cfg(test)]
+#[path = "block_store/a_block_store_reaches_storage_through_served_storage_tests.rs"]
+mod a_block_store_reaches_storage_through_served_storage_tests;
 #[cfg(test)]
 #[path = "block_store/an_empty_quarantine_waits_tests.rs"]
 mod an_empty_quarantine_waits_tests;
@@ -7641,7 +7738,7 @@ const RETIRED_NAMES: &[&str] = &[
             "the slab is in quarantine to begin with"
         );
 
-        // An hour has not passed, so the purge declines and SAYS it declined.
+        // A day has not passed, so the purge declines and SAYS it declined.
         let held = store
             .purge_delayed_destroy_slabs_older_than(DELAYED_DESTROY_MIN_AGE_MS)
             .unwrap();

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A SNAPSHOT IMAGE NAMES NO BLOCK THE WRITE-AHEAD LOG STILL HOLDS.
+//! A SNAPSHOT IMAGE CARRIES WHAT ITS SLABS DO NOT COVER, AND THE LEADER WRITES NOTHING TO BUILD IT.
 //!
-//! A peer installs a snapshot from the image's slabs and its index, and from nothing else: it gets
-//! no write-ahead log. So every address the image's index serves must be on a slab. A value the
-//! leader still holds only in its log has to be moved onto a slab before the index is encoded, and
-//! the portable export does that before it captures.
+//! A peer installs a snapshot from the image's slabs, its index and the write-ahead log records the
+//! slabs do not cover (`log_tail`). A value the leader still holds only in its log is named by the
+//! index with a log address; the records those addresses resolve into travel with the image and are
+//! appended to the peer's own log, so every address resolves on the peer through the same read path
+//! the leader uses. Nothing is moved onto a slab to build the image.
 //!
 //! Every kind of log-resident value is seeded on the leader, each with its own control (the leader's
 //! count of log-resident blocks rises when that kind is written):
@@ -15,13 +16,16 @@
 //!     config;
 //!   - hash, set, zset and list elements written straight into the leader's engine under the async
 //!     config (a raft apply forces sync storage, so these do not go through raft).
-//! The image is the engine's state, so the direct writes are in it.
 //!
-//! The guarantee is stated on the peer: rebuilt from the image, it names no slab for which
-//! `is_wal_resident` holds, and it reads every value back as the leader does. The plant skips the
-//! drain, and then no peer may read every value: the leader refuses to read a log-resident slab for
-//! transfer so the image never ships, or the peer refuses to rebuild, names a log-resident slab, or
-//! reads a value differently.
+//! The guarantees, each stated on the peer or on the leader:
+//!   - the leader's block store writes no byte across `create_snapshot`;
+//!   - the peer, rebuilt from the image, reads every value back as the leader does;
+//!   - and a peer that crashes right after the install and reopens reads every value again, so the
+//!     tail is durable in the peer's own log and not only in memory;
+//!   - a write the peer accepts after the install survives that crash too.
+//! The plants: an image whose tail is emptied is refused by the install; an install that keeps the
+//! sender's log ids in the placements cannot read the values it was given; and a frontier stamped
+//! above the anchor loses the first write the peer accepts after the install.
 
 use super::*;
 
@@ -187,68 +191,129 @@ fn leader_with_log_resident_values() -> (RaftCluster, Vec<(String, Vec<String>)>
     (cluster, expected)
 }
 
-#[test]
-fn a_peer_rebuilt_from_a_snapshot_image_reads_every_value_without_the_write_ahead_log() {
-    let _everywhere = ValueOnceEverywhere::on();
-    let _value_once = crate::engine::value_once_in_test(true);
-    let (cluster, expected) = leader_with_log_resident_values();
 
-    let snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
-    assert!(snapshot.state_image.is_some(), "the state-image path is the one under test");
-    let peer = crate::raft::rebuild_snapshot_engine(&snapshot).expect("the peer must rebuild");
-    assert_eq!(
-        log_resident_slabs(&peer),
-        Vec::<u64>::new(),
-        "the image names a slab only the leader's write-ahead log holds, and the peer has no log"
-    );
-    let got = served(&peer);
-    for ((kind, want), (_, have)) in expected.iter().zip(got.iter()) {
-        assert_eq!(have, want, "a peer rebuilt with no write-ahead log reads {kind} differently");
+/// The peer's engine over directories that outlive it, so a test can drop it (a crash: no unload) and
+/// reopen it.
+fn durable_peer_engine(dir: &std::path::Path) -> TemporalEngine {
+    TemporalEngine::with_local_dirs(1 << 22, dir.join("cache"), dir.join("blocks"), dir.join("indexes"))
+}
+
+fn reopen(dir: &std::path::Path) -> TemporalEngine {
+    let engine = durable_peer_engine(dir);
+    engine.load_shard(1);
+    engine
+}
+
+fn assert_serves(peer: &TemporalEngine, expected: &[(String, Vec<String>)], when: &str) {
+    for ((kind, want), (_, have)) in expected.iter().zip(served(peer).iter()) {
+        assert_eq!(have, want, "{when}: a peer reads {kind} differently from the leader");
     }
 }
 
-/// THE PLANT: the same export with the drain skipped. The leader must then refuse to ship the image,
-/// or the peer must refuse to rebuild, name a log-resident slab, or read some kind differently -- or
-/// the test above could pass for a reason other than the drain.
 #[test]
-fn without_the_drain_a_peer_rebuilt_from_the_image_cannot_read_every_value() {
+fn a_peer_rebuilt_from_a_snapshot_image_reads_every_value_from_the_shipped_log_tail() {
     let _everywhere = ValueOnceEverywhere::on();
     let _value_once = crate::engine::value_once_in_test(true);
     let (cluster, expected) = leader_with_log_resident_values();
+    let leader = cluster.node_engine_for_test(1).expect("the leader serves an engine");
 
-    crate::engine::skip_portable_checkpoint_drain_for_test(true);
-    let snapshot = cluster.create_snapshot();
-    crate::engine::skip_portable_checkpoint_drain_for_test(false);
-    let snapshot = match snapshot {
-        // The image names a log-resident slab and the leader refuses to read it for transfer: the
-        // image never ships, which is the failure the drain prevents.
-        Err(RaftError::SnapshotReadUnavailable { block_slab_id: Some(id), .. })
-            if crate::wal_record::is_wal_resident(id) =>
-        {
-            return;
-        }
-        other => other.expect("create_snapshot must succeed or refuse a log-resident slab"),
-    };
+    let written_before = leader.block_store().stats().bytes_written;
+    let snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
+    assert_eq!(
+        leader.block_store().stats().bytes_written,
+        written_before,
+        "building the snapshot wrote to the leader's block store"
+    );
+    let image = snapshot.state_image.as_ref().expect("the state-image path is the one under test");
+    assert!(!image.log_tail.is_empty(), "CONTROL: the leader holds log-resident values and the image carries no tail");
+    assert!(
+        image.slabs.iter().all(|slab| !crate::wal_record::is_wal_resident(slab.block_slab_id)),
+        "the image ships the log sentinel as a slab"
+    );
+
+    // The install, into an engine over directories that survive it.
+    let dir = tempfile::tempdir().unwrap();
+    let peer = crate::raft::rebuild_snapshot_engine_in(&snapshot, durable_peer_engine(dir.path()))
+        .expect("the peer must rebuild from the image and its tail");
+    assert_serves(&peer, &expected, "after the install");
+
+    // A write the peer accepts after the install, then a crash (no unload) and a reopen.
+    let response = peer.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "after-install".to_string(), value: b"peer-write".to_vec() },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    drop(peer);
+    let reopened = reopen(dir.path());
+    assert_serves(&reopened, &expected, "after a crash and a reopen");
+    assert_eq!(
+        read_string(&reopened, "after-install"),
+        Some(b"peer-write".to_vec()),
+        "a write the peer accepted after the install was lost by the reopen"
+    );
+}
+
+/// THE PLANT: the same image with its tail emptied. The install must refuse it (the index names log
+/// addresses nothing on the peer can resolve), or the peer must read some kind differently.
+#[test]
+fn an_image_whose_tail_is_emptied_is_refused_by_the_install() {
+    let _everywhere = ValueOnceEverywhere::on();
+    let _value_once = crate::engine::value_once_in_test(true);
+    let (cluster, expected) = leader_with_log_resident_values();
+    let mut snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
+    snapshot.state_image.as_mut().expect("a state image").log_tail.clear();
     match crate::raft::rebuild_snapshot_engine(&snapshot) {
-        // Refusing to rebuild an image that needs a log is a failure the drain prevents, too.
         Err(_) => {}
         Ok(peer) => {
-            let named = log_resident_slabs(&peer);
-            // Which kinds the skipped drain left unreadable: when only one is, that kind alone carries
-            // this plant, and the log names it so a later change to it is not mistaken for noise.
-            let differing: Vec<String> = served(&peer)
-                .into_iter()
-                .zip(expected.iter())
-                .filter(|((_, have), (_, want))| have != want)
-                .map(|((kind, _), _)| kind)
-                .collect();
-            eprintln!("plant: log-resident slabs named {named:?}; kinds read differently {differing:?}");
-            let differs = !differing.is_empty();
-            assert!(
-                !named.is_empty() || differs,
-                "with the drain skipped the peer named no log-resident slab and read every kind as \
-                 the leader does, so the test above does not depend on the drain"
-            );
+            let differs = served(&peer).iter().zip(expected.iter()).any(|((_, have), (_, want))| have != want);
+            assert!(differs, "with the tail emptied the peer read every kind as the leader does: the tail is not what carries them");
         }
     }
+}
+
+/// THE PLANT for the placement rewrite: the install keeps the sender's log ids in the placements. They
+/// are positions in a log the peer does not have, so the peer must fail to read what it was given.
+#[test]
+fn placements_that_keep_the_senders_log_ids_cannot_be_read_by_the_peer() {
+    let _everywhere = ValueOnceEverywhere::on();
+    let _value_once = crate::engine::value_once_in_test(true);
+    let (cluster, expected) = leader_with_log_resident_values();
+    let snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
+    crate::engine::install_keeps_sender_log_ids_for_test(true);
+    let rebuilt = crate::raft::rebuild_snapshot_engine(&snapshot);
+    crate::engine::install_keeps_sender_log_ids_for_test(false);
+    match rebuilt {
+        Err(_) => {}
+        Ok(peer) => {
+            let differs = served(&peer).iter().zip(expected.iter()).any(|((_, have), (_, want))| have != want);
+            assert!(differs, "the peer read every kind with the sender's log ids, so the placement rewrite is not what resolves them");
+        }
+    }
+}
+
+/// THE PLANT for the frontier: stamped one above the anchor, the peer's first write takes the sequence
+/// the frontier already covers, and a reopen skips it.
+#[test]
+fn a_frontier_stamped_above_the_anchor_loses_the_first_write_after_the_install() {
+    let _everywhere = ValueOnceEverywhere::on();
+    let _value_once = crate::engine::value_once_in_test(true);
+    let (cluster, _expected) = leader_with_log_resident_values();
+    let snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
+    let dir = tempfile::tempdir().unwrap();
+    crate::engine::install_stamps_frontier_above_anchor_for_test(true);
+    let peer = crate::raft::rebuild_snapshot_engine_in(&snapshot, durable_peer_engine(dir.path()));
+    crate::engine::install_stamps_frontier_above_anchor_for_test(false);
+    let peer = peer.expect("the plant still installs");
+    let response = peer.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "after-install".to_string(), value: b"peer-write".to_vec() },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    drop(peer);
+    let reopened = reopen(dir.path());
+    assert_ne!(
+        read_string(&reopened, "after-install"),
+        Some(b"peer-write".to_vec()),
+        "a frontier above the anchor kept the peer's first write, so the first test cannot see the frontier"
+    );
 }

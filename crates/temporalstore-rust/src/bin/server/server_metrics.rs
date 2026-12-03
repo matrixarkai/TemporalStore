@@ -93,6 +93,18 @@ fn append_storage_backend_metric(
 
 fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
     let stats = runtime.stats();
+    out.push_str("# HELP temporalstore_slow_requests_total Foreground requests that took at least the slow-request threshold.\n");
+    out.push_str("# TYPE temporalstore_slow_requests_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_slow_requests_total {}\n",
+        temporalstore_rust::data_node::slow_requests_total()
+    ));
+    out.push_str("# HELP temporalstore_slow_request_threshold_microseconds The latency at or above which a request counts as slow.\n");
+    out.push_str("# TYPE temporalstore_slow_request_threshold_microseconds gauge\n");
+    out.push_str(&format!(
+        "temporalstore_slow_request_threshold_microseconds {}\n",
+        temporalstore_rust::data_node::slow_request_threshold_us_in_force()
+    ));
     out.push_str("# HELP temporalstore_data_node_runtime_jobs_total Data node runtime job counters by kind.\n");
     out.push_str("# TYPE temporalstore_data_node_runtime_jobs_total counter\n");
     for (kind, value) in [

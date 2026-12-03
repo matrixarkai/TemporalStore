@@ -585,8 +585,8 @@ fn eviction_runs_only_under_a_configured_memory_limit() {
             options.eviction_memory_pressure_threshold,
             options.index_resident_limit_bytes,
         ),
-        None,
-        "the periodic loop ships a memory limit, so it evicts with none configured"
+        Some(1_073_741_824),
+        "the periodic loop does not ship the default resident-index bound"
     );
     let typed = StorageManagerCycleRequest::default();
     assert_eq!(
@@ -594,8 +594,8 @@ fn eviction_runs_only_under_a_configured_memory_limit() {
             typed.eviction_memory_pressure_threshold,
             typed.index_resident_limit_bytes,
         ),
-        None,
-        "the one-shot cycle ships a memory limit ({} / {}), so it evicts with none configured",
+        Some(1_073_741_824),
+        "the one-shot cycle does not ship the default resident-index bound ({} / {})",
         typed.eviction_memory_pressure_threshold,
         typed.index_resident_limit_bytes,
     );
@@ -608,13 +608,25 @@ fn eviction_runs_only_under_a_configured_memory_limit() {
     seed_range(&engine, 0, 200);
     let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
         shard_id: FIXTURE_SHARD_ID,
+        index_resident_limit_bytes: 0,
         ..StorageManagerCycleRequest::default()
     });
     let eviction = report.eviction_report.expect("the evict stage reports even when it skips");
     assert_eq!(
         (eviction.skipped_reason.as_str(), eviction.bucket_index_buckets_released),
         ("no_memory_limit", 0),
-        "a default one-shot cycle evicted with no memory limit configured: {eviction:?}"
+        "a one-shot cycle evicted with no memory limit configured: {eviction:?}"
+    );
+    // AND UNDER THE DEFAULT BOUND a store this small is below it: the stage reads, declines, releases nothing.
+    let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+        shard_id: FIXTURE_SHARD_ID,
+        ..StorageManagerCycleRequest::default()
+    });
+    let eviction = report.eviction_report.expect("the evict stage reports even when it skips");
+    assert_eq!(
+        (eviction.skipped_reason.as_str(), eviction.bucket_index_buckets_released),
+        ("index_resident_below_bound", 0),
+        "a default one-shot cycle over a small store released buckets: {eviction:?}"
     );
 }
 

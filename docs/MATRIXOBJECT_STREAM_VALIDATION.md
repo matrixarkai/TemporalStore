@@ -1,5 +1,83 @@
 # MatrixObject shared-store validation
 
+## Seeded-corpus write measurements
+
+The single-host WSL run used TemporalStore `12cf077a8` and MatrixObject
+`3e727d36`. It started three local-only TemporalStore data-Raft replicas and a
+separate TemporalStore datanode configured for direct MatrixObject access. Each
+Raft replica reported zero shared roots. Raft remains the default TemporalStore
+backend. The MatrixObject datanode used shared storage for the WAL, index log,
+and slabs.
+
+Both arms seeded distinct 1 KiB payloads and checked 64 values byte for byte at
+each corpus size before timing. Each write trial issued 400 individual writes
+with 1 KiB incompressible payloads. The timed write keys were reused across
+trials. The table reports the MatrixObject arm. The first four rows contain
+three trials each. The last row contains one trial.
+
+| Seed records | Clients | Trials | Writes/s | Write p99 | Process write bytes / payload byte | WAL appends per 400 writes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 | 3 | 66.4 | 33.220 ms | 51.36 | 400 |
+| 1,024 | 8 | 3 | 117.6 | 240.983 ms | 11.26 | 55–102 |
+| 8,192 | 1 | 3 | 69.3 | 27.425 ms | 52.74 | 400 |
+| 8,192 | 8 | 3 | 393.4 | 81.979 ms | 8.83 | 61–63 |
+| 32,768 | 1 | 1 | 36.2 | 69.680 ms | 56.04 | 400 |
+
+Throughput, p99, and write amplification are medians for the three-trial rows.
+Write amplification sums Linux process write-byte deltas across the datanode,
+gateway, chunk processes, and metadata voters. At one client the metadata
+voters contributed medians of 35.46 and 36.60 bytes per payload byte at 1,024
+and 8,192 records. Chunk processes contributed about 16 at both sizes. At
+eight clients the metadata contribution fell to 4.84 and 3.28, respectively,
+and chunk processes accounted for the larger share. The single-client WAL
+directory was swapped three to four times per 400 writes across the sampled
+sizes. The directory payload size was unmeasured.
+
+The paired run stopped at 32,768 records after the local Raft trial returned
+a quorum error with 96 of 400 writes acknowledged. Host I/O pressure varied
+across the run. The 32,768-record MatrixObject row is a single observation,
+and there is no eight-client sample at that size. These results leave
+large-corpus latency, allocation scaling, and reference parity unverified.
+
+## Isolated MatrixObject corpus sweep
+
+The isolated repeat used the same release binaries and ran only the
+MatrixObject-backed TemporalStore datanode. Each tier verified 64 seeded
+values. At each client count the read probe then verified 400 values sampled
+across the corpus. Each write trial acknowledged all 400 writes. The timed
+write keys were reused across trials.
+
+| Seed records | Clients | Writes/s | Write p99 | Sampled read p99 | Process write bytes / payload byte | Allocation calls / write | Requested heap bytes / write |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 | 91.4 | 18.652 ms | 0.292 ms | 50.73 | 3,750.54 | 831,603 |
+| 1,024 | 8 | 570.5 | 53.828 ms | 6.824 ms | 8.24 | 345.81 | 94,321 |
+| 8,192 | 1 | 80.3 | 20.189 ms | 0.311 ms | 51.45 | 3,977.93 | 856,610 |
+| 8,192 | 8 | 507.2 | 59.499 ms | 5.865 ms | 8.41 | 353.33 | 95,805 |
+| 32,768 | 1 | 54.5 | 50.662 ms | 27.644 ms | 54.15 | 4,842.75 | 988,249 |
+| 32,768 | 8 | 600.7 | 49.492 ms | 7.809 ms | 8.55 | 498.69 | 121,076 |
+
+Write throughput, p99, and amplification are medians from three
+uninstrumented trials. Each sampled-read p99 comes from one 400-read probe.
+Allocation columns come from one separate instrumented write trial per
+row and count cumulative heap requests across the storage processes.
+
+From 1,024 to 32,768 records, whole-stack allocation calls per write rose
+29% at one client and 44% at eight. The datanode accounted for most of the
+increase. The first 400-write trial at each client count triggered zero
+in-memory cache evictions at 1,024 and 8,192 records and 400 at 32,768.
+These counters establish when eviction began during the measured writes.
+They do not isolate its effect on latency.
+
+The three uninstrumented single-client trials at 32,768 records had
+write p99s between 44.777 and 70.508 ms. The separate instrumented trial
+had 17.492 ms p99. The sampled reads also showed a higher single-client
+p99 at 32,768, based on one probe at each tier. These observations
+support further repeated timing with cache counters and a matched
+fresh-key reference workload. This sweep alone leaves reference parity
+unverified.
+
+## Initial validation
+
 These single-host WSL measurements use release builds of TemporalStore at
 `58732291b` and MatrixObject at `4cc0b4d`. The candidate adds two local changes:
 it preserves foreground application order in the shared WAL and makes queued

@@ -56,10 +56,12 @@ struct OwnedWriterDirectoryState {
     writers: BTreeMap<u64, Arc<OwnedWriterEntry>>,
     options: BlockStoreOptions,
     recovery_error: Option<String>,
-    /// Shards whose writer cursor did not recover. Each one is fenced on its own: its appends
-    /// and rolls are refused, and every other shard keeps writing. Whole-store work (collection,
-    /// reports, imports, checkpoints) stays fenced while any shard is listed here.
-    failed_owners: BTreeMap<u64, String>,
+    /// Shards whose writer cursor the open saw and that have not adopted their slabs yet. Such a
+    /// shard gets no writer until its load adopts them, so nothing appends past a cursor that was
+    /// never recovered.
+    unadopted: BTreeSet<u64>,
+    /// Shards whose load adopted their slabs in this store's lifetime.
+    adopted: BTreeSet<u64>,
 }
 
 struct OwnedWriterDirectoryWrite<'a> {
@@ -97,26 +99,8 @@ impl Drop for OwnedWriterDirectoryWrite<'_> {
 }
 
 impl OwnedWriterDirectoryState {
-    /// Admission for whole-store work: refused while any writer failed recovery.
+    /// Admission for writers and whole-store work: refused only for a store-level failure.
     fn check_admission(&self) -> Result<(), BlockStoreError> {
-        self.check_store_recovery()?;
-        if let Some(error) = self.failed_owners.values().next() {
-            return Err(Error::new(ErrorKind::InvalidData, error.clone()).into());
-        }
-        Ok(())
-    }
-
-    /// Admission for one shard's writer: refused only for a store-level failure or that shard's
-    /// own failed cursor.
-    fn check_owner_admission(&self, shard_id: u64) -> Result<(), BlockStoreError> {
-        self.check_store_recovery()?;
-        if let Some(error) = self.failed_owners.get(&shard_id) {
-            return Err(Error::new(ErrorKind::InvalidData, error.clone()).into());
-        }
-        Ok(())
-    }
-
-    fn check_store_recovery(&self) -> Result<(), BlockStoreError> {
         if let Some(error) = &self.recovery_error {
             return Err(Error::new(ErrorKind::InvalidData, error.clone()).into());
         }
@@ -126,14 +110,13 @@ impl OwnedWriterDirectoryState {
 
 impl OwnedWriterDirectory {
     pub(super) fn new(
-        writers: BTreeMap<u64, Arc<OwnedWriterEntry>>,
         options: BlockStoreOptions,
         recovery_error: Option<String>,
-        failed_owners: BTreeMap<u64, String>,
+        unadopted: BTreeSet<u64>,
     ) -> Self {
         Self {
             state: arc_swap::ArcSwap::from_pointee(OwnedWriterDirectoryState {
-                writers, options, recovery_error, failed_owners,
+                writers: BTreeMap::new(), options, recovery_error, unadopted, adopted: BTreeSet::new(),
             }),
             writer: Mutex::new(()),
             #[cfg(test)]
@@ -200,7 +183,7 @@ impl OwnedWriterDirectory {
     ) -> Result<(Arc<OwnedWriterEntry>, BlockStoreOptions), BlockStoreError> {
         {
             let state = self.read();
-            state.check_owner_admission(shard_id)?;
+            state.check_admission()?;
             if let Some(writer) = state.writers.get(&shard_id) {
                 return Ok((writer.clone(), state.options));
             }
@@ -216,14 +199,49 @@ impl OwnedWriterDirectory {
         }
         // Recheck admission and insertion together after upgrading; never publish a second owner.
         let mut state = self.write();
-        state.check_owner_admission(shard_id)?;
+        state.check_admission()?;
+        if state.unadopted.contains(&shard_id) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("shard {shard_id} has a slab writer cursor it has not adopted"),
+            )
+            .into());
+        }
         let options = state.options;
         let writer = state.writers.entry(shard_id).or_default().clone();
         Ok((writer, options))
     }
 
-    /// The whole-store durability barrier reports a damaged writer: it cannot say every shard's
-    /// bytes are durable while one shard's cursor did not recover.
+    /// Whether `shard_id` already has its slabs: adopted, or writing since this store opened.
+    pub(super) fn has_adopted(&self, shard_id: u64) -> bool {
+        let state = self.read();
+        state.adopted.contains(&shard_id) || state.writers.contains_key(&shard_id)
+    }
+
+    /// Installs the writer a shard's adoption recovered, if it had one, and marks it adopted.
+    pub(super) fn install_adopted(
+        &self,
+        shard_id: u64,
+        writer: Option<OwnedWriter>,
+    ) -> Result<(), BlockStoreError> {
+        let mut state = self.write();
+        if state.writers.contains_key(&shard_id) {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("shard {shard_id} already has a slab writer"),
+            )
+            .into());
+        }
+        if let Some(writer) = writer {
+            state.writers.insert(shard_id, Arc::new(OwnedWriterEntry::recovered(writer)));
+        }
+        state.unadopted.remove(&shard_id);
+        state.adopted.insert(shard_id);
+        Ok(())
+    }
+
+    /// Every writer, for the whole-store durability barrier; refused after a store-level recovery
+    /// failure.
     pub(super) fn snapshot(&self) -> Result<Vec<Arc<OwnedWriterEntry>>, BlockStoreError> {
         let state = self.read();
         state.check_admission()?;
@@ -235,7 +253,7 @@ impl OwnedWriterDirectory {
         shard_id: u64,
     ) -> Result<Option<Arc<OwnedWriterEntry>>, BlockStoreError> {
         let state = self.read();
-        state.check_owner_admission(shard_id)?;
+        state.check_admission()?;
         Ok(state.writers.get(&shard_id).cloned())
     }
 
@@ -844,17 +862,14 @@ pub(super) struct StagedSync {
     offset: u64,
 }
 
-pub(super) fn recover_owned_writers(
-    root: &Path,
-    slabs: &mut SlabCatalog,
-    namespace: &durable_namespace::Catalog,
-) -> Result<RecoveredWriters, BlockStoreError> {
-    let mut writers = BTreeMap::new();
-    let mut failed = BTreeMap::new();
+/// What the open reads of the owned slabs: only their NAMES. Every reservation id, published or
+/// staged, fences allocation; every cursor names a shard whose writer waits for that shard's
+/// adoption. A malformed name still fails the open. No reservation, cursor or slab is read here.
+pub(super) fn scan_owned_names(root: &Path) -> Result<OwnedNames, BlockStoreError> {
     let mut cursors = BTreeSet::new();
     let mut highest = 0;
     if !crate::served_storage::metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
-        return Ok(RecoveredWriters { writers, highest, failed });
+        return Ok(OwnedNames { highest, cursors });
     }
     for entry in crate::served_storage::list(root)? {
         let entry = entry?;
@@ -867,62 +882,6 @@ pub(super) fn recover_owned_writers(
                 return Err(invalid_cursor().into());
             }
             highest = highest.max(id);
-            // A staging name fences allocation even if its contents were only
-            // partly written. Ownership still requires the published name.
-            if pending.is_some() {
-                continue;
-            }
-            // A reservation that cannot be read is damage to one shard's slab, not to the store:
-            // the shard is named by the slab's own header, and only that shard is fenced. With no
-            // readable name anywhere there is no shard to fence, so the open still fails.
-            let owner = match crate::served_storage::read(entry.path()) {
-                Ok(reservation) => slab_owner(&reservation, id)?.ok_or_else(invalid_cursor)?,
-                Err(error) => {
-                    let HeaderName::Owner(owner) = read_header_name(&super::slab_ids::locate_slab_file(root, id), id) else {
-                        return Err(error.into());
-                    };
-                    failed.entry(owner).or_insert_with(|| format!(
-                        "slab {id}: reservation of shard {owner} cannot be read: {error}"));
-                    continue;
-                }
-            };
-            if let Some(slab) = slabs.get(&id).map(|slab| slab.clone()) {
-                if slab.state == BlockStoreSlabState::DelayedDestroy {
-                    let Some(durable_namespace::Binding::Quarantine { name, .. }) = namespace.current.get(&id)
-                        else { return Err(invalid_cursor().into()); };
-                    let path = delayed_destroy_dir(root).join(name);
-                    // The reservation names the owner, so a quarantined file that cannot be opened
-                    // or read, or whose header names no shard, fences that owner alone. A header
-                    // naming ANOTHER shard or slab is an identity question and still fails the open.
-                    match read_header_name(&path, id) {
-                        HeaderName::Owner(named) if named == owner => {}
-                        HeaderName::Owner(_) | HeaderName::OtherSlab => {
-                            return Err(invalid_cursor().into());
-                        }
-                        HeaderName::Unreadable => {
-                            failed.entry(owner).or_insert_with(|| format!(
-                                "{}: quarantined slab {id} of shard {owner} cannot be read at {}",
-                                invalid_cursor(), path.display()));
-                            continue;
-                        }
-                    }
-                    slabs.get_mut(&id).expect("recovered quarantined record").owner_shard_id = Some(owner);
-                } else if slab.state != BlockStoreSlabState::Purged
-                    && slab.owner_shard_id != Some(owner)
-                {
-                    // A header naming ANOTHER shard means the file may not be this slab: that is
-                    // an identity question and still fails the open. A header naming no shard at
-                    // all (a damaged or zeroed file) is damage to this slab only, so it fences the
-                    // reserving shard's writes and nothing else.
-                    if slab.owner_shard_id.is_some() {
-                        return Err(invalid_cursor().into());
-                    }
-                    failed.entry(owner).or_insert_with(|| format!(
-                        "{}: slab {id} no longer names its reserving shard {owner}", invalid_cursor()));
-                }
-            } else if crate::served_storage::exists(slab_path_of(root, Some(owner), id)) {
-                return Err(invalid_cursor().into());
-            }
         } else if let Some(owner) = name.strip_prefix("slab_writer_") {
             if owner.ends_with(".tmp") {
                 continue;
@@ -931,22 +890,45 @@ pub(super) fn recover_owned_writers(
             if !cursors.insert(owner) {
                 return Err(invalid_cursor().into());
             }
-            // A cursor that does not recover fences its own shard only. Nothing about it is
-            // applied to the catalog, so its slab keeps the state the manifest gave it.
-            match recover_one_cursor(root, owner, &entry.path(), slabs, namespace) {
-                Ok(writer) => {
-                    writers.insert(owner, Arc::new(OwnedWriterEntry::recovered(writer)));
-                }
-                Err(error) => {
-                    failed.entry(owner).or_insert_with(|| error.to_string());
-                }
-            }
         }
     }
-    Ok(RecoveredWriters { writers, highest, failed })
+    Ok(OwnedNames { highest, cursors })
 }
 
-/// What a slab file's ownership header says about the file, read at open.
+/// The published reservations that name `shard`. A reservation that cannot be read or decoded is
+/// the shard's when the slab's own header names the shard, or when the slab's file is in the
+/// shard's directory, and then the shard cannot adopt; a damaged reservation that is not the
+/// shard's is left to the shard it belongs to.
+fn reserved_by(root: &Path, shard: u64) -> Result<Vec<u64>, BlockStoreError> {
+    let mut ids = Vec::new();
+    for id in owned_format_ids(root)? {
+        let named = crate::served_storage::read(reservation_path(root, id))
+            .ok()
+            .and_then(|bytes| slab_owner(&bytes, id).ok().flatten());
+        if let Some(owner) = named {
+            if owner == shard {
+                ids.push(id);
+            }
+            continue;
+        }
+        let mine = match read_header_name(&super::slab_ids::locate_slab_file(root, id), id) {
+            HeaderName::Owner(owner) => owner == shard,
+            HeaderName::OtherSlab | HeaderName::Unreadable => {
+                crate::served_storage::try_exists(slab_path_of(root, Some(shard), id))?
+            }
+        };
+        if mine {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("slab {id}: reservation of shard {shard} cannot be read"),
+            )
+            .into());
+        }
+    }
+    Ok(ids)
+}
+
+/// What a slab file's ownership header says about the file, read when a shard adopts its slabs.
 enum HeaderName {
     /// A valid header for this slab, naming its owning shard.
     Owner(u64),
@@ -978,42 +960,208 @@ fn read_header_name(path: &Path, id: u64) -> HeaderName {
     }
 }
 
-/// What reopen recovered: the writers that resumed, the highest id any reservation fences, and
-/// the shards whose cursor could not be trusted.
-pub(super) struct RecoveredWriters {
-    pub(super) writers: BTreeMap<u64, Arc<OwnedWriterEntry>>,
+/// What the open read of the owned slabs' names: the highest id any reservation fences, and the
+/// shards that have a writer cursor.
+pub(super) struct OwnedNames {
     pub(super) highest: u64,
-    pub(super) failed: BTreeMap<u64, String>,
+    pub(super) cursors: BTreeSet<u64>,
 }
 
-fn recover_one_cursor(
-    root: &Path,
-    owner: u64,
-    path: &Path,
-    slabs: &mut SlabCatalog,
-    namespace: &durable_namespace::Catalog,
-) -> Result<OwnedWriter, BlockStoreError> {
-    let cursor = crate::served_storage::read(path)?;
-    let id = u64::from_le_bytes(
-        cursor
-            .get(8..16)
-            .ok_or_else(invalid_cursor)?
-            .try_into()
-            .unwrap(),
-    );
-    if !matches!(namespace.current.get(&id), Some(durable_namespace::Binding::Root { .. })) {
-        return Err(invalid_cursor().into());
+fn adoption_refused(message: String) -> BlockStoreError {
+    Error::new(ErrorKind::InvalidData, message).into()
+}
+
+/// The slab a writer cursor names.
+fn cursor_slab_id(cursor: &[u8]) -> Result<u64, BlockStoreError> {
+    let id = cursor.get(8..16).ok_or_else(invalid_cursor)?;
+    Ok(u64::from_le_bytes(id.try_into().unwrap()))
+}
+
+impl BlockStore {
+    /// What a shard's first adoption checks before it changes anything: every slab reserved for
+    /// the shard that the store still binds has a file whose header still names the shard, at the
+    /// root or in quarantine. Returns those slabs, and which of them the meta the shard brings
+    /// does not list and the catalog does not hold: an older checkpoint recorded a reservation
+    /// and not a meta row, and the slab file itself is the record of such a slab, so the adoption
+    /// builds its row from the file. A slab whose header names another shard refuses the load.
+    /// A reservation whose slab is no longer bound is the allocator's mark and needs nothing.
+    pub(super) fn check_shard_reservations(
+        &self,
+        shard_id: u64,
+        rows: &[crate::index_log::SlabCatalogEntry],
+    ) -> Result<(Vec<u64>, Vec<u64>), BlockStoreError> {
+        let root = self.read_view.root.clone();
+        let reserved = reserved_by(&root, shard_id)?;
+        let mut bound = Vec::new();
+        let mut unlisted = Vec::new();
+        let mut headers = Vec::new();
+        {
+            let inner = self.catalog();
+            for id in reserved {
+                let Some(binding) = inner.namespace.current.get(&id) else { continue };
+                match binding {
+                    durable_namespace::Binding::Quarantine { name, .. } => {
+                        headers.push((id, delayed_destroy_dir(&root).join(name)));
+                    }
+                    durable_namespace::Binding::Root { .. } => {
+                        headers.push((id, slab_path_of(&root, Some(shard_id), id)));
+                    }
+                    _ => {}
+                }
+                let listed = rows.iter().any(|row| {
+                    row.block_slab_id == id && row.state != crate::index_log::SlabCatalogState::Purged
+                });
+                if !listed && !inner.slabs.contains_key(&id) {
+                    unlisted.push(id);
+                }
+                bound.push(id);
+            }
+        }
+        for (id, path) in headers {
+            match read_header_name(&path, id) {
+                HeaderName::Owner(named) if named == shard_id => {}
+                _ => {
+                    return Err(adoption_refused(format!(
+                        "{}: slab {id} reserved for shard {shard_id} does not name it at {}",
+                        invalid_cursor(),
+                        path.display()
+                    )))
+                }
+            }
+        }
+        Ok((bound, unlisted))
     }
-    if slabs.protected(id) { return Err(invalid_cursor().into()); }
-    let lease = slabs.writer_lease(id).ok_or_else(invalid_cursor)?;
-    let writer = OwnedWriter::recover_registered(root, owner, lease)?;
-    let mut slab = slabs.get_mut(&id).ok_or_else(invalid_cursor)?;
-    slab.physical_bytes = writer.offset();
-    slab.has_corruption = false;
-    slab.first_error = None;
-    slab.first_error_offset = None;
-    slab.state = BlockStoreSlabState::Active;
-    Ok(writer)
+
+    /// The rest of a shard's first adoption, once its rows are in the catalog: every reserved
+    /// slab's row names the shard; the shard's writer slab and its active rows are read and
+    /// verified, so their sizes, block ranges and damage come from the file and not the meta; and
+    /// the writer resumes at its durable cursor. Any failure refuses the adoption and installs no
+    /// writer. Returns whether a row changed.
+    pub(super) fn recover_shard_writer(
+        &self,
+        shard_id: u64,
+        reserved: &[u64],
+    ) -> Result<bool, BlockStoreError> {
+        let root = self.read_view.root.clone();
+        let cursor = match crate::served_storage::read(cursor_path(&root, shard_id)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        // After a store-level recovery failure every writer stays fenced, so none resumes, its slab
+        // is not read for it and no tail is truncated; the rows still come in, so the shard's
+        // bytes stay readable.
+        let writer_slab = match &cursor {
+            Some(bytes) if self.owned_directory.check_admission().is_ok() => Some(cursor_slab_id(bytes)?),
+            _ => None,
+        };
+        let inspect = {
+            let inner = self.catalog();
+            for id in reserved {
+                let Some(row) = inner.slabs.get(id) else { continue };
+                if row.state != BlockStoreSlabState::Purged && row.owner_shard_id != Some(shard_id) {
+                    return Err(adoption_refused(format!(
+                        "{}: slab {id} no longer names its reserving shard {shard_id}",
+                        invalid_cursor()
+                    )));
+                }
+            }
+            let mut ids = BTreeSet::new();
+            for id in inner.slabs.owned_slab_ids(shard_id) {
+                let active = inner.slabs.get(&id).is_some_and(|row| row.state == BlockStoreSlabState::Active);
+                let rooted = matches!(inner.namespace.current.get(&id), Some(durable_namespace::Binding::Root { .. }));
+                if active && rooted {
+                    ids.insert(id);
+                }
+            }
+            ids.extend(writer_slab);
+            ids
+        };
+        let inspected = self.inspect_shard_slabs(&root, &inspect)?;
+        let changed = !inspected.is_empty();
+        {
+            let mut inner = self.catalog();
+            for (id, file) in &inspected {
+                if let Some(mut row) = inner.slabs.get_mut(id) {
+                    super::slab_manifest::apply_slab_inspection(&mut row, file);
+                }
+            }
+            // Only the slab the cursor names is being written; a row the meta still lists as
+            // active from before a roll settled is sealed, as the shard's writer left it.
+            for id in inspect.iter().filter(|id| Some(**id) != writer_slab) {
+                if let Some(mut row) = inner.slabs.get_mut(id) {
+                    if row.state == BlockStoreSlabState::Active {
+                        row.state = BlockStoreSlabState::Sealed;
+                    }
+                }
+            }
+        }
+        let writer = match writer_slab {
+            Some(id) => Some(self.recover_cursor(shard_id, id)?),
+            None => None,
+        };
+        self.owned_directory.install_adopted(shard_id, writer)?;
+        if changed {
+            self.catalog().persist_slab_manifest_counted()?;
+        }
+        Ok(changed)
+    }
+
+    /// Takes out the rows a refused adoption of `shard_id` added, and forgets what was recorded
+    /// for the shard meanwhile, so no later publication writes the shard an emptied meta.
+    pub(super) fn withdraw_adopted_rows(&self, shard_id: u64, ids: &BTreeSet<u64>) {
+        let owner = self.manifest_publisher.clone();
+        let mut publisher = owner.lock().expect("slab manifest publisher poisoned");
+        publisher.forget(shard_id);
+        let mut retired = Vec::new();
+        let mut inner = self.catalog();
+        for &id in ids {
+            if !inner.slabs.protected(id) {
+                inner.slabs.remove_descriptor(id, &mut retired);
+            }
+        }
+        drop(inner);
+        drop(publisher);
+        drop(retired);
+    }
+
+    fn inspect_shard_slabs(
+        &self,
+        root: &Path,
+        ids: &BTreeSet<u64>,
+    ) -> Result<Vec<(u64, super::slab_manifest::InspectedSlabFile)>, BlockStoreError> {
+        let mut inspected = Vec::with_capacity(ids.len());
+        for &id in ids {
+            inspected.push((id, super::slab_manifest::inspect_slab_file(root, id, true)?));
+        }
+        Ok(inspected)
+    }
+
+    /// Resumes `shard_id`'s writer on slab `id`, which its cursor names: the slab must be bound at
+    /// the root and not already leased, and the file must hold at least the cursor's durable
+    /// offset. An incomplete tail past the verified prefix is truncated.
+    fn recover_cursor(&self, shard_id: u64, id: u64) -> Result<OwnedWriter, BlockStoreError> {
+        let inner = self.catalog();
+        if !matches!(inner.namespace.current.get(&id), Some(durable_namespace::Binding::Root { .. })) {
+            return Err(invalid_cursor().into());
+        }
+        if inner.slabs.protected(id) {
+            return Err(invalid_cursor().into());
+        }
+        let lease = inner.slabs.writer_lease(id).ok_or_else(invalid_cursor)?;
+        drop(inner);
+        let writer = OwnedWriter::recover_registered(&self.read_view.root, shard_id, lease)?;
+        let mut inner = self.catalog();
+        let mut slab = inner.slabs.get_mut(&id).ok_or_else(invalid_cursor)?;
+        slab.physical_bytes = writer.offset();
+        slab.has_corruption = false;
+        slab.first_error = None;
+        slab.first_error_offset = None;
+        slab.state = BlockStoreSlabState::Active;
+        drop(slab);
+        drop(inner);
+        Ok(writer)
+    }
 }
 
 impl BlockStoreInner {
@@ -1079,6 +1227,40 @@ impl BlockStore {
         }
         sync_writer_directory(&root)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl BlockStore {
+    /// Every shard's owned rows, as each shard's meta records them: what a shard's load hands
+    /// back to `adopt_shard_slabs` after a reopen.
+    pub(crate) fn shard_metas_for_test(&self) -> Vec<(u64, Vec<crate::index_log::SlabCatalogEntry>)> {
+        self.shard_slab_owners()
+            .into_keys()
+            .map(|shard| (shard, self.shard_slab_catalog(shard)))
+            .collect()
+    }
+
+    /// Adopts each captured shard meta, as each shard's load would.
+    pub(crate) fn adopted_for_test(
+        self,
+        metas: &[(u64, Vec<crate::index_log::SlabCatalogEntry>)],
+    ) -> Self {
+        for (shard, meta) in metas {
+            self.adopt_shard_slabs(*shard, meta)
+                .unwrap_or_else(|error| panic!("shard {shard} adopts its slabs: {error}"));
+        }
+        self
+    }
+
+    /// Drops this store and opens its root again with the same options, then loads every shard
+    /// that owned a slab, adopting the rows its meta recorded.
+    pub(crate) fn reopen_adopting_for_test(self) -> Self {
+        let metas = self.shard_metas_for_test();
+        let root = self.read_view.root.clone();
+        let options = self.owned_directory.options();
+        drop(self);
+        BlockStore::with_options(root, options).adopted_for_test(&metas)
     }
 }
 
@@ -1673,8 +1855,7 @@ mod tests {
         assert_eq!(store.read(&result.3).unwrap(), payload);
         assert_eq!(store.stats().writes, 3);
         store.sync_durable().unwrap();
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&peer).unwrap(), b"same owner progresses");
         assert_eq!(reopened.read(&result.3).unwrap(), payload);
     }
@@ -1977,8 +2158,7 @@ mod tests {
         assert_eq!(fenced.bytes_written_at_last_compaction, outcome.1.bytes_written);
         assert_eq!(clone.read(&cold).unwrap(), b"cold");
         drop(clone);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.stats().writes, 0, "a new store lifetime does not inherit old append totals");
         assert_eq!(reopened.read(&cold).unwrap(), b"cold");
     }
@@ -1991,6 +2171,20 @@ mod tests {
         let (entry, options) = store.owned_writer(owner).unwrap();
         let mut writer = entry.lock().unwrap();
         store.append_owned_record(owner, &mut writer, &entry.accounting, options, (bytes, None, None, 0)).unwrap()
+    }
+
+    /// A row for owned slab `id` built from its file, as a shard's adoption inspects it.
+    fn inspected_owned_row(root: &Path, owner: u64, id: u64) -> BlockStoreSlabDescriptor {
+        let file = crate::block_store::slab_manifest::inspect_slab_file(root, id, true).unwrap();
+        let mut row = BlockStoreSlabDescriptor {
+            stored_slab_id: id, block_slab_id: id, owner_shard_id: Some(owner),
+            state: BlockStoreSlabState::Active, physical_bytes: 0, logical_bytes: 0,
+            created_unix_ms: None, updated_unix_ms: None, first_block_id: None, last_block_id: None,
+            readable_prefix_physical_bytes: 0, verified_source_mtime_unix_ms: None,
+            has_corruption: false, first_error_offset: None, first_error: None,
+        };
+        crate::block_store::slab_manifest::apply_slab_inspection(&mut row, &file);
+        row
     }
 
     fn assert_warm_append_fits(store: &BlockStore, owner: u64, bytes: &[u8]) {
@@ -2064,8 +2258,7 @@ mod tests {
         assert_eq!(store.stats().writes, 4);
         store.sync_durable().unwrap();
         for address in &addresses { assert_eq!(store.read(address).unwrap(), b"accounting wait"); }
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         for address in &addresses { assert_eq!(reopened.read(address).unwrap(), b"accounting wait"); }
     }
 
@@ -2119,8 +2312,7 @@ mod tests {
         assert_eq!(outcome.4.bytes_written, before.bytes_written + second.length());
         assert_eq!(store.stats().bytes_written, outcome.4.bytes_written);
         store.sync_durable().unwrap();
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"first canonical bytes");
         assert_eq!(reopened.read(&second).unwrap(), b"second canonical bytes");
     }
@@ -2160,8 +2352,7 @@ mod tests {
         let second = outcome.5.unwrap();
         store.sync_durable().unwrap();
         drop(writer);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         for (entry, expected) in [(&first, b"leased first".as_slice()),
             (&second, b"leased second".as_slice()), (&peer, b"peer first".as_slice()),
             (&peer_next, b"peer progresses".as_slice())] {
@@ -2212,8 +2403,7 @@ mod tests {
         assert_eq!(outcome.3, 1, "one ownership check, no catalog hold for the retirement itself");
         assert_ne!(first.block_slab_id(), second.block_slab_id());
         store.sync_durable().unwrap();
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"before uncertain cursor");
         assert_eq!(reopened.read(&second).unwrap(), b"retry after cursor directory sync");
     }
@@ -2260,8 +2450,7 @@ mod tests {
         let second = append_deferred(&store, 7, b"after failed create");
         store.sync_durable().unwrap();
         drop(writer);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"original before failed create");
         assert_eq!(reopened.read(&second).unwrap(), b"after failed create");
     }
@@ -2286,8 +2475,7 @@ mod tests {
         let report = store.gc_slabs_before_with_live_refs(u64::MAX, []).unwrap();
         assert!(report.removed_block_slab_ids.contains(&old.block_slab_id()));
         assert!(!report.removed_block_slab_ids.contains(&current.block_slab_id()));
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&current).unwrap(), b"current survivor");
+        assert_eq!(store.reopen_adopting_for_test().read(&current).unwrap(), b"current survivor");
     }
 
     #[test]
@@ -2313,8 +2501,7 @@ mod tests {
         assert_eq!(after.bytes_written_at_last_compaction, stats.bytes_written);
         assert_eq!(after.bytes_written, stats.bytes_written + last.length());
         store.sync_durable().unwrap();
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         for (entry, expected) in entries.iter().zip([b"a".as_slice(), b"bb", b"ccc", b"dddd", b"eeeee", b"ffffff"]) {
             assert_eq!(reopened.read(entry).unwrap(), expected);
         }
@@ -2369,8 +2556,7 @@ mod tests {
         assert!(outcome.3, "the real catalog consumer must await explicit release");
         outcome.4.unwrap();
         assert_eq!(fs::read(cursor_path(root.path(), 7)).unwrap(), cursor);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&address).unwrap(), b"warm owner payload");
         assert!(reopened.prepare_next_slab_for_shard(7, u64::MAX).unwrap().is_none());
     }
@@ -2420,8 +2606,7 @@ mod tests {
         assert_eq!(next.block_slab_id(), rolled.new_block_slab_id);
         store.sync_durable().unwrap();
         drop(peer);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"target owner before roll");
         assert_eq!(reopened.read(&next).unwrap(), b"target owner after roll");
         assert_eq!(reopened.read(&other).unwrap(), b"peer stays pending");
@@ -2477,8 +2662,7 @@ mod tests {
         let address = append_deferred(&store, 7, b"one initial slab exact bytes");
         assert_eq!(address.block_slab_id(), initial[0].new_block_slab_id);
         store.sync_durable().unwrap();
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"one initial slab exact bytes");
+        assert_eq!(store.reopen_adopting_for_test().read(&address).unwrap(), b"one initial slab exact bytes");
     }
 
     #[test]
@@ -2546,8 +2730,7 @@ mod tests {
             }
         });
         drop(other);
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&mine).unwrap(), b"the dumping shard's bytes");
+        assert_eq!(store.reopen_adopting_for_test().read(&mine).unwrap(), b"the dumping shard's bytes");
         finished
     }
 
@@ -2585,8 +2768,7 @@ mod tests {
         crate::block_store::append::DURING_BARRIER_FSYNC.with(|slot| slot.borrow_mut().take());
         synced.unwrap();
         drop(entry);
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"bytes the barrier covers");
+        assert_eq!(store.reopen_adopting_for_test().read(&address).unwrap(), b"bytes the barrier covers");
         free.get().expect("CONTROL: the barrier fsynced nothing, so the writer was never dirty")
     }
 
@@ -2630,8 +2812,8 @@ mod tests {
             assert!(!slab.dirty, "the second barrier left the slab dirty");
         }
         drop(entry);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let store = Arc::try_unwrap(store).unwrap_or_else(|_| panic!("the barrier hook released its handle"));
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"written before the barrier");
         if !plant {
             assert_eq!(reopened.read(&second).unwrap(), b"appended during the fsync");
@@ -2692,8 +2874,7 @@ mod tests {
         assert!(results.2);
         results.3.unwrap().unwrap();
         drop(target);
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"full sync selected bytes");
+        assert_eq!(store.reopen_adopting_for_test().read(&address).unwrap(), b"full sync selected bytes");
     }
 
     #[test]
@@ -2732,10 +2913,13 @@ mod tests {
         assert!(store.append_block_of_object_for_shard(7, b"must not append", None, None, 0).is_err());
         assert!(store.sync_durable().is_err());
         assert!(Arc::ptr_eq(&cached, &store.owned_directory.read().writers[&7]));
+        let meta = store.shard_slab_catalog(7);
         let cursor = cursor_path(root.path(), 7);
         let original = fs::read(&cursor).unwrap();
         fs::write(&cursor, b"bad cursor on the same root").unwrap();
         let failed = BlockStore::with_options(root.path(), options);
+        assert!(failed.owned_writer(7).is_err(), "a shard with a cursor has no writer before it adopts");
+        assert!(failed.adopt_shard_slabs(7, &meta).is_err(), "a bad cursor refuses the adoption");
         assert!(failed.owned_writer(7).is_err());
         assert!(failed.prepare_next_slab_for_shard(7, u64::MAX).is_err());
         assert!(failed.owned_directory.read().writers.is_empty());
@@ -2744,6 +2928,7 @@ mod tests {
         fs::write(&cursor, original).unwrap();
         let new_options = BlockStoreOptions { compression_min_bytes: 999, compression_level: 11, ..options };
         let reopened = BlockStore::with_options(root.path(), new_options);
+        reopened.adopt_shard_slabs(7, &meta).unwrap();
         let (recovered, observed) = reopened.owned_writer(7).unwrap();
         assert_eq!(observed, new_options);
         assert!(!Arc::ptr_eq(&cached, &recovered));
@@ -2778,8 +2963,7 @@ mod tests {
         assert!(peer.lock().unwrap().current.as_ref().unwrap().dirty);
         assert_eq!(fs::read(cursor_path(root.path(), 42)).unwrap(), peer_cursor);
         assert_eq!(store.read(&peer_address).unwrap(), b"unacknowledged peer");
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&address).unwrap(), b"selected");
     }
 
@@ -2811,8 +2995,7 @@ mod tests {
         assert_eq!(fs::read(cursor_path(root.path(), 0)).unwrap(), before);
         fs::remove_dir(&blocked).unwrap();
         store.sync_relocation_destinations(0, [&selected]).unwrap();
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&selected).unwrap(), b"retry selected");
+        assert_eq!(store.reopen_adopting_for_test().read(&selected).unwrap(), b"retry selected");
     }
 
     #[test]
@@ -2846,8 +3029,7 @@ mod tests {
         fs::rename(&held, &legacy_path).unwrap();
         store.sync_durable().unwrap();
         assert!(!store.inner.lock().unwrap().relaxed_dirty);
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&selected).unwrap(), b"selected destination");
         assert_eq!(reopened.read(&legacy).unwrap(), b"legacy pending data");
     }
@@ -2871,8 +3053,7 @@ mod tests {
         assert!(store.sync_durable().is_err());
         fs::rename(&held, &legacy_path).unwrap();
         store.sync_durable().unwrap();
-        drop(store);
-        assert_eq!(BlockStore::new(root.path()).read(&legacy).unwrap(), b"legacy pending data");
+        assert_eq!(store.reopen_adopting_for_test().read(&legacy).unwrap(), b"legacy pending data");
     }
 
     #[test]
@@ -2885,8 +3066,14 @@ mod tests {
         second.roll(root, 42, 2).unwrap();
         first.roll(root, 0, 3).unwrap();
         let store = BlockStore::new(root);
-        let slabs = store.slab_descriptors();
-        let find = |id| slabs.iter().find(|slab| slab.block_slab_id == id).unwrap();
+        assert!(
+            store.slab_descriptors().iter().all(|slab| ![1, 2, 3].contains(&slab.block_slab_id)),
+            "the open builds no row for a slab reserved for a shard"
+        );
+        drop(store);
+        // Each shard's rows as its adoption builds them: from the files themselves.
+        let rows = [(0, 1), (42, 2), (0, 3)].map(|(owner, id)| inspected_owned_row(root, owner, id));
+        let find = |id: u64| rows.iter().find(|slab| slab.block_slab_id == id).unwrap();
 
         assert!(OwnedWriter::recover(root, 0, find(1)).is_err());
         assert_eq!(
@@ -2928,8 +3115,7 @@ mod tests {
         let rolled = store.roll_slab_for_shard(0).unwrap();
         assert_eq!(rolled.previous_block_slab_id, first.block_slab_id());
         store.sync_durable().unwrap();
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"first");
         assert_eq!(reopened.read(&second).unwrap(), b"second");
         let active = reopened.active_block_slab_ids();
@@ -2963,6 +3149,7 @@ mod tests {
                     .catalog()
                     .persist_slab_manifest_counted()
                     .unwrap();
+                let meta = store.shard_slab_catalog(7);
                 drop(store);
                 if !keep_manifest {
                     fs::remove_file(slab_manifest_path(root)).unwrap();
@@ -2974,14 +3161,18 @@ mod tests {
                     header[0] ^= 1;
                 }
                 fs::write(&path, &header).unwrap();
+                // The open reads no owned slab, so it opens; the damage refuses the shard's load.
                 let reopened = BlockStore::new(root);
-                assert!(reopened.append(b"legacy attempt").is_err());
+                assert!(reopened.adopt_shard_slabs(7, &meta).is_err());
                 assert!(reopened
                     .append_block_of_object_for_shard(7, b"owner attempt", None, None, 0,)
                     .is_err());
-                assert!(reopened
-                    .gc_slabs_before_with_live_refs(u64::MAX, [])
-                    .is_err());
+                // The legacy writer never takes the damaged slab's id, and the collector never
+                // touches a bound slab no shard has adopted.
+                if let Ok(legacy) = reopened.append(b"legacy attempt") {
+                    assert_ne!(legacy.block_slab_id(), id);
+                }
+                let _ = reopened.gc_slabs_before_with_live_refs(u64::MAX, []);
                 assert_eq!(fs::read(path).unwrap(), header);
             }
         }
@@ -3001,6 +3192,7 @@ mod tests {
         let middle = append(b"middle");
         let last = append(b"last");
         store.sync_durable().unwrap();
+        let meta = store.shard_slab_catalog(7);
         drop(store);
         assert_eq!(first.block_slab_id(), last.block_slab_id());
         let path = slab_path_of(root, Some(7), middle.block_slab_id());
@@ -3008,11 +3200,15 @@ mod tests {
         damaged[(middle.offset() + middle.length() - 1) as usize] ^= 1;
         fs::write(&path, &damaged).unwrap();
         let reopened = BlockStore::new(root);
-        assert!(reopened.sync_durable().is_err());
+        // The damaged record lies inside the durable cursor, so the shard cannot resume writing
+        // there and its load is refused; nothing truncates or rewrites the slab.
+        assert!(reopened.adopt_shard_slabs(7, &meta).is_err());
         assert!(reopened.read(&middle).is_err());
-        assert_eq!(reopened.read(&first).unwrap(), b"first");
-        assert_eq!(reopened.read(&last).unwrap(), b"last");
-        assert_eq!(fs::read(path).unwrap(), damaged);
+        assert!(reopened.append_block_of_object_for_shard(7, b"refused", None, None, 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        assert!(reopened.catalog().namespace.binds_root(middle.block_slab_id()), "the slab stays bound");
+        assert!(reopened.slab_descriptors().iter().all(|slab| slab.block_slab_id != middle.block_slab_id()),
+            "a refused adoption leaves no row the collector could act on");
     }
 
     fn zero_slab_file(root: &Path, id: u64) {
@@ -3021,11 +3217,16 @@ mod tests {
         fs::write(&path, vec![0; len]).unwrap();
     }
 
-    /// What reopen recorded: the store-level error and each fenced shard, for failure messages.
+    /// What reopen recorded: the store-level error, the shards still to adopt, and the writers.
     fn recovery_state(store: &BlockStore) -> String {
         let state = store.owned_directory.read();
-        format!("store={:?} fenced={:?} writers={:?}", state.recovery_error, state.failed_owners,
+        format!("store={:?} unadopted={:?} writers={:?}", state.recovery_error, state.unadopted,
             state.writers.keys().collect::<Vec<_>>())
+    }
+
+    /// Each shard's owned rows from `store`, by shard.
+    fn metas_by_shard(store: &BlockStore) -> BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>> {
+        store.shard_metas_for_test().into_iter().collect()
     }
 
     #[test]
@@ -3036,29 +3237,30 @@ mod tests {
         let damaged = store.append_block_of_object_for_shard(7, b"seven", None, None, 0).unwrap();
         let intact = store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
         store.sync_durable().unwrap();
+        let metas = metas_by_shard(&store);
         drop(store);
         assert_ne!(damaged.block_slab_id(), intact.block_slab_id());
         zero_slab_file(root, damaged.block_slab_id());
 
         let reopened = BlockStore::new(root);
+        // The damaged shard's load is refused; the other shard loads, reads and keeps writing.
+        assert!(reopened.adopt_shard_slabs(7, &metas[&7]).is_err(), "{}", recovery_state(&reopened));
+        reopened.adopt_shard_slabs(9, &metas[&9]).unwrap();
         let state = recovery_state(&reopened);
-        // The intact slab reads, and its shard keeps writing. The whole-store barrier still
-        // reports the damaged writer.
         assert_eq!(reopened.read(&intact).unwrap(), b"nine", "{state}");
         let later = reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1)
             .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
         assert_eq!(reopened.read(&later).unwrap(), b"nine again");
-        assert!(reopened.sync_durable().is_err(), "{state}");
         // The zeroed slab answers an error, never bytes, and its own shard is refused.
         let zeroed = reopened.read(&damaged);
         assert!(zeroed.is_err(), "zeroed slab read {zeroed:?}; {state}");
         assert!(reopened.append_block_of_object_for_shard(7, b"seven again", None, None, 1).is_err(), "{state}");
-        // Whole-store work stays fenced while a writer is damaged.
-        assert!(reopened.slab_reports().is_err(), "{state}");
+        // The whole-store barrier covers the loaded shards and does not wait on the refused one.
+        reopened.sync_durable().unwrap_or_else(|error| panic!("whole-store barrier: {error}; {state}"));
     }
 
     #[test]
-    fn a_zeroed_sealed_slab_fails_only_its_own_reads() {
+    fn a_zeroed_sealed_slab_refuses_only_its_own_shards_load() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let store = BlockStore::new(root);
@@ -3067,18 +3269,24 @@ mod tests {
         let new = store.append_block_of_object_for_shard(7, b"new", None, None, 1).unwrap();
         let other = store.append_block_of_object_for_shard(9, b"other", None, None, 0).unwrap();
         store.sync_durable().unwrap();
+        let metas = store.shard_metas_for_test();
         drop(store);
         assert_ne!(old.block_slab_id(), new.block_slab_id());
         zero_slab_file(root, old.block_slab_id());
         let on_disk = fs::read(slab_path_of(root, Some(7), old.block_slab_id())).unwrap();
         assert!(on_disk.iter().all(|byte| *byte == 0), "the slab file was not zeroed");
 
+        // The zeroed header no longer names shard 7, so shard 7's load is refused and none of its
+        // slabs is served; shard 9 loads and keeps reading and writing.
+        let metas: BTreeMap<_, _> = metas.into_iter().collect();
         let reopened = BlockStore::new(root);
+        assert!(reopened.adopt_shard_slabs(7, &metas[&7]).is_err(), "{}", recovery_state(&reopened));
+        reopened.adopt_shard_slabs(9, &metas[&9]).unwrap();
         let state = recovery_state(&reopened);
-        assert_eq!(reopened.read(&new).unwrap(), b"new", "{state}");
         assert_eq!(reopened.read(&other).unwrap(), b"other", "{state}");
         let zeroed = reopened.read(&old);
         assert!(zeroed.is_err(), "zeroed slab read {zeroed:?} at {old:?}; {state}");
+        assert!(reopened.read(&new).is_err(), "a refused shard's slabs are not served; {state}");
         // Another shard keeps writing.
         let next = reopened.append_block_of_object_for_shard(9, b"next", None, None, 1)
             .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
@@ -3091,14 +3299,20 @@ mod tests {
         fs::create_dir(path).unwrap();
     }
 
-    /// Reopen: the store itself is up, exactly `fenced` is fenced, and shard 9 still writes.
-    fn assert_only_fenced(reopened: &BlockStore, fenced: u64) {
+    /// Reopen: the store itself is up, exactly `fenced` cannot adopt its slabs, and shard 9
+    /// adopts and still writes.
+    fn assert_only_fenced(
+        reopened: &BlockStore,
+        metas: &BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>>,
+        fenced: u64,
+    ) {
+        assert!(reopened.owned_directory.read().recovery_error.is_none(),
+            "the store must open: {}", recovery_state(reopened));
+        assert!(reopened.adopt_shard_slabs(fenced, &metas[&fenced]).is_err(),
+            "shard {fenced} must not load: {}", recovery_state(reopened));
+        reopened.adopt_shard_slabs(9, &metas[&9])
+            .unwrap_or_else(|error| panic!("shard 9 adopts: {error}; {}", recovery_state(reopened)));
         let state = recovery_state(reopened);
-        {
-            let directory = reopened.owned_directory.read();
-            assert!(directory.recovery_error.is_none(), "the store must open: {state}");
-            assert_eq!(directory.failed_owners.keys().copied().collect::<Vec<_>>(), vec![fenced], "{state}");
-        }
         let next = reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1)
             .unwrap_or_else(|error| panic!("shard 9 append: {error}; {state}"));
         assert_eq!(reopened.read(&next).unwrap(), b"nine again");
@@ -3113,30 +3327,34 @@ mod tests {
         let seven = store.append_block_of_object_for_shard(7, b"seven", None, None, 0).unwrap();
         let nine = store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
         store.sync_durable().unwrap();
+        let metas = metas_by_shard(&store);
         drop(store);
         make_unreadable(&reservation_path(root, seven.block_slab_id()));
 
         let reopened = BlockStore::new(root);
+        assert_only_fenced(&reopened, &metas, 7);
         assert_eq!(reopened.read(&nine).unwrap(), b"nine", "{}", recovery_state(&reopened));
-        assert_only_fenced(&reopened, 7);
     }
 
+    /// The open reads no reservation, so it opens; a damaged reservation whose slab header names
+    /// no shard is still pinned on the shard whose directory holds the slab, and only that
+    /// shard's load is refused.
     #[test]
-    fn an_unreadable_reservation_whose_slab_names_no_shard_still_fails_the_open() {
+    fn an_unreadable_reservation_whose_slab_names_no_shard_refuses_the_shard_holding_it() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let store = BlockStore::new(root);
         let seven = store.append_block_of_object_for_shard(7, b"seven", None, None, 0).unwrap();
-        store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
+        let nine = store.append_block_of_object_for_shard(9, b"nine", None, None, 0).unwrap();
         store.sync_durable().unwrap();
+        let metas = metas_by_shard(&store);
         drop(store);
         make_unreadable(&reservation_path(root, seven.block_slab_id()));
         zero_slab_file(root, seven.block_slab_id());
 
         let reopened = BlockStore::new(root);
-        let state = recovery_state(&reopened);
-        assert!(reopened.owned_directory.read().recovery_error.is_some(), "no shard to fence: {state}");
-        assert!(reopened.append_block_of_object_for_shard(9, b"nine again", None, None, 1).is_err(), "{state}");
+        assert_only_fenced(&reopened, &metas, 7);
+        assert_eq!(reopened.read(&nine).unwrap(), b"nine", "{}", recovery_state(&reopened));
     }
 
     #[test]
@@ -3151,6 +3369,7 @@ mod tests {
         assert!(!removal.delayed_destroy_block_slab_ids.contains(&nine.block_slab_id()), "{removal:?}");
         assert!(removal.delayed_destroy_block_slab_ids.contains(&old), "{removal:?}");
         store.sync_durable().unwrap();
+        let metas = metas_by_shard(&store);
         drop(store);
         let quarantined: Vec<_> = fs::read_dir(delayed_destroy_dir(root)).unwrap()
             .map(|entry| entry.unwrap().path())
@@ -3162,8 +3381,8 @@ mod tests {
         fs::OpenOptions::new().write(true).open(&quarantined[0]).unwrap().set_len(4).unwrap();
 
         let reopened = BlockStore::new(root);
+        assert_only_fenced(&reopened, &metas, 7);
         assert_eq!(reopened.read(&nine).unwrap(), b"nine", "{}", recovery_state(&reopened));
-        assert_only_fenced(&reopened, 7);
     }
 
     #[test]
@@ -3191,6 +3410,7 @@ mod tests {
         store
             .install_transferred_slab(17, &header, Some(42))
             .unwrap();
+        let meta = store.shard_slab_catalog(42);
         drop(store);
         if slab_manifest_path(root).exists() {
             fs::remove_file(slab_manifest_path(root)).unwrap();
@@ -3198,11 +3418,13 @@ mod tests {
         let path = slab_path_of(root, Some(42), 17);
         header[0] ^= 1;
         fs::write(&path, header).unwrap();
+        // The open reads no owned slab; the owning shard's load reads the header and refuses.
         let reopened = BlockStore::new(root);
-        assert!(reopened.append(b"legacy attempt").is_err());
-        assert!(reopened
-            .gc_slabs_before_with_live_refs(u64::MAX, [])
-            .is_err());
+        assert!(reopened.adopt_shard_slabs(42, &meta).is_err());
+        if let Ok(legacy) = reopened.append(b"legacy attempt") {
+            assert_ne!(legacy.block_slab_id(), 17, "the legacy writer never takes an owned slab's id");
+        }
+        let _ = reopened.gc_slabs_before_with_live_refs(u64::MAX, []);
         assert_eq!(fs::read(path).unwrap(), header);
     }
 
@@ -3221,8 +3443,7 @@ mod tests {
         let second = store.append(b"second").unwrap();
         assert_eq!(second.block_slab_id(), active);
         store.sync_durable().unwrap();
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"first");
         assert_eq!(reopened.read(&second).unwrap(), b"second");
     }
@@ -3258,9 +3479,8 @@ mod tests {
         drop(snapshot);
         assert!(receiver.install_transferred_slab(id, &second_bytes, owner).is_err());
         receiver.install_transferred_slab(id, &first_bytes, owner).unwrap();
-        drop(receiver);
 
-        let reopened = BlockStore::new(destination.path());
+        let reopened = receiver.reopen_adopting_for_test();
         assert_eq!(reopened.read(&first).unwrap(), b"first");
         assert_eq!(reopened.read_slab(id).unwrap(), first_bytes);
     }
@@ -3304,10 +3524,15 @@ mod tests {
             .unwrap();
         assert!(removal.delayed_destroy_block_slab_ids.contains(&old));
         assert!(reservation_path(root, old).exists());
+        let meta = store.shard_slab_catalog(7);
         drop(store);
         fs::remove_file(slab_manifest_path(root)).unwrap();
 
+        // The quarantined slab's row is shard 7's: the open does not rebuild it, and shard 7's
+        // load brings it back with its owner from the shard's meta.
         let reopened = BlockStore::new(root);
+        assert!(reopened.slab_descriptors().iter().all(|slab| slab.block_slab_id != old));
+        reopened.adopt_shard_slabs(7, &meta).unwrap();
         assert!(reopened.slab_descriptors().iter().any(|slab| {
             slab.block_slab_id == old
                 && slab.owner_shard_id == Some(7)
@@ -3328,6 +3553,7 @@ mod tests {
             .append_block_of_object_for_shard(0, b"committed", None, None, 0)
             .unwrap();
         store.sync_durable().unwrap();
+        let metas = store.shard_metas_for_test();
         drop(store);
         let path = slab_path_of(root, Some(0), first.block_slab_id());
         let committed = fs::read(&path).unwrap();
@@ -3337,6 +3563,8 @@ mod tests {
         drop(file);
 
         let reopened = BlockStore::new(root);
+        assert_eq!(fs::read(&path).unwrap(), [&committed[..], &b"TB\x00"[..]].concat(), "the open repairs nothing");
+        let reopened = reopened.adopted_for_test(&metas);
         assert_eq!(fs::read(path).unwrap(), committed);
         assert_eq!(reopened.read(&first).unwrap(), b"committed");
         let next = reopened
@@ -3356,6 +3584,7 @@ mod tests {
                 .append_block_of_object_for_shard(0, b"committed", None, None, 0)
                 .unwrap();
             store.sync_durable().unwrap();
+            let meta = store.shard_slab_catalog(0);
             drop(store);
             let path = slab_path_of(root, Some(0), first.block_slab_id());
             let committed = fs::read(&path).unwrap();
@@ -3372,11 +3601,15 @@ mod tests {
             file.sync_all().unwrap();
             drop(file);
             let reopened = BlockStore::new(root);
-            assert_eq!(reopened.read(&first).unwrap(), b"committed");
             if missing_bytes == 0 {
-                assert!(reopened.sync_durable().is_err());
+                // A complete record past the cursor that fails its check is not an interrupted
+                // append: the shard's load is refused and the slab is left as it is.
+                assert!(reopened.adopt_shard_slabs(0, &meta).is_err());
+                assert!(reopened.append_block_of_object_for_shard(0, b"refused", None, None, 1).is_err());
                 assert_eq!(fs::read(path).unwrap(), [committed, incomplete].concat());
             } else {
+                reopened.adopt_shard_slabs(0, &meta).unwrap();
+                assert_eq!(reopened.read(&first).unwrap(), b"committed");
                 assert_eq!(fs::read(path).unwrap(), committed);
                 let next = reopened
                     .append_block_of_object_for_shard(0, b"after repair", None, None, 1)
@@ -3441,9 +3674,8 @@ mod tests {
             assert_eq!(fs::read(&temp).unwrap(), interrupted);
             assert!(!reservation_path(root.path(), id).exists());
             assert!(!slab_path(root.path(), id).exists());
-            drop(store);
 
-            let reopened = BlockStore::new(root.path());
+            let reopened = store.reopen_adopting_for_test();
             assert_eq!(reopened.read(&owned).unwrap(), b"owned");
             assert_eq!(reopened.read(&legacy).unwrap(), b"legacy");
         }
@@ -3519,9 +3751,8 @@ mod tests {
         assert_eq!(fs::read(cursor_path(root, 0)).unwrap(), old_cursor);
         assert_eq!(fs::read(cursor_path(root, 42)).unwrap(), peer_cursor);
         assert_eq!(store.active_block_slab_ids(), active);
-        drop(store);
 
-        let reopened = BlockStore::new(root);
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&outgoing).unwrap(), b"outgoing");
         assert_eq!(reopened.read(&peer).unwrap(), b"peer");
         let retry = reopened.roll_slab_for_shard(0).unwrap();
@@ -3543,9 +3774,8 @@ mod tests {
             .unwrap();
         assert_eq!(current.block_slab_id(), retry.new_block_slab_id);
         reopened.sync_durable().unwrap();
-        drop(reopened);
 
-        let reopened = BlockStore::new(root);
+        let reopened = reopened.reopen_adopting_for_test();
         assert_eq!(reopened.read(&outgoing).unwrap(), b"outgoing");
         assert_eq!(reopened.read(&current).unwrap(), b"current");
         assert_eq!(reopened.read(&peer).unwrap(), b"peer");
@@ -3567,13 +3797,163 @@ mod tests {
         fs::write(&path, b"existing legacy file").unwrap();
         assert!(store.roll_slab_for_shard(0).is_err());
         assert!(!reservation_path(root, collision).exists());
-        drop(store);
 
-        let reopened = BlockStore::new(root);
+        let reopened = store.reopen_adopting_for_test();
         let next = reopened
             .append_block_of_object_for_shard(0, b"new payload", None, None, 0)
             .unwrap();
         assert_eq!(next.block_slab_id(), current);
         assert_eq!(fs::read(path).unwrap(), b"existing legacy file");
+    }
+
+    /// Shards 7 and 9 each fill several slabs and leave data in the slab they are writing.
+    /// Returns every address with its bytes, by shard.
+    fn two_shards_over_several_slabs(store: &BlockStore) -> BTreeMap<u64, Vec<(ElementEntry, Vec<u8>)>> {
+        let mut written: BTreeMap<u64, Vec<(ElementEntry, Vec<u8>)>> = BTreeMap::new();
+        let mut write = |shard: u64, round: u8, ordinal: u32| {
+            let mut bytes = vec![b'x'; 4096];
+            bytes.extend_from_slice(format!("shard {shard} round {round} block {ordinal}").as_bytes());
+            let address = store.append_block_of_object_for_shard(shard, &bytes, None, None, ordinal).unwrap();
+            written.entry(shard).or_default().push((address, bytes));
+        };
+        for round in 0..3u8 {
+            for shard in [7, 9] {
+                for ordinal in 0..4 {
+                    write(shard, round, ordinal);
+                }
+                store.roll_slab_for_shard(shard).unwrap();
+            }
+        }
+        for shard in [7, 9] {
+            for ordinal in 0..2 {
+                write(shard, 3, ordinal);
+            }
+        }
+        store.sync_durable().unwrap();
+        written
+    }
+
+    #[test]
+    fn a_store_opens_with_no_shards_slabs_until_each_shard_adopts_them() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::with_options(root, BlockStoreOptions {
+            compression_enabled: false, ..BlockStoreOptions::default()
+        });
+        let written = two_shards_over_several_slabs(&store);
+        let metas = metas_by_shard(&store);
+        let positions = [7, 9].map(|shard| store.owned_slab_position_for_test(shard).expect("a writing slab"));
+        // The smallest slab that holds a record: an open that read any of them read at least this.
+        let smallest_written = store.slab_descriptors().iter()
+            .filter(|slab| slab.owner_shard_id.is_some() && slab.first_block_id.is_some())
+            .map(|slab| slab.physical_bytes)
+            .min()
+            .unwrap();
+        drop(store);
+
+        // The manifest the store wrote lists no owned row.
+        let mut tally = BlockStoreReadTally::start();
+        let manifest = crate::block_store::slab_manifest::load_slab_manifest_at(root, &mut tally).unwrap();
+        assert!(manifest.values().all(|slab| slab.owner_shard_id.is_none()), "{:?}", manifest.snapshot());
+        for (address, _) in written.values().flatten() {
+            assert!(!manifest.contains_key(&address.block_slab_id()), "owned slab {} in the manifest", address.block_slab_id());
+        }
+
+        // The open builds no owned row and reads no owned slab.
+        let reopened = BlockStore::new(root);
+        assert!(reopened.slab_descriptors().iter().all(|slab| slab.owner_shard_id.is_none()),
+            "{:?}", reopened.slab_descriptors());
+        assert!(reopened.shard_slab_owners().is_empty());
+        let (open_bytes, open_reads) = reopened.open_file_read_counts();
+        assert!(open_bytes < smallest_written,
+            "the open read {open_bytes} bytes in {open_reads} reads; an owned slab is at least {smallest_written}");
+        // Neither shard reads or writes before it adopts.
+        assert!(reopened.read(&written[&7][0].0).is_err());
+        assert!(reopened.append_block_of_object_for_shard(7, b"too early", None, None, 9).is_err());
+
+        // Shard 7 adopts: its rows and its writer are back, its blocks read, and shard 9 has none.
+        reopened.adopt_shard_slabs(7, &metas[&7]).unwrap();
+        let ids = |rows: &[crate::index_log::SlabCatalogEntry]| {
+            rows.iter().map(|row| row.block_slab_id).collect::<BTreeSet<_>>()
+        };
+        assert_eq!(reopened.shard_slab_ids(7).into_iter().collect::<BTreeSet<_>>(), ids(&metas[&7]));
+        assert!(reopened.shard_slab_ids(9).is_empty());
+        assert_eq!(reopened.owned_slab_position_for_test(7), Some(positions[0]), "the writer resumes at its cursor");
+        for (address, bytes) in &written[&7] {
+            assert_eq!(&reopened.read(address).unwrap(), bytes);
+        }
+        assert!(reopened.read(&written[&9][0].0).is_err());
+        assert!(reopened.append_block_of_object_for_shard(9, b"still too early", None, None, 9).is_err());
+
+        // Shard 9 adopts from a meta whose writer slab row lags the file. The meta carries no
+        // readable prefix, so the row's size and verified prefix must come from reading the file.
+        let (writer, offset) = positions[1];
+        let mut stale = metas[&9].clone();
+        for row in stale.iter_mut().filter(|row| row.block_slab_id == writer) {
+            row.physical_bytes = 0;
+            row.last_block_id = None;
+        }
+        reopened.adopt_shard_slabs(9, &stale).unwrap();
+        let row = reopened.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == writer).unwrap();
+        let on_disk = fs::metadata(slab_path_of(root, Some(9), writer)).unwrap().len();
+        assert_eq!(on_disk, offset);
+        assert_eq!((row.physical_bytes, row.readable_prefix_physical_bytes), (on_disk, on_disk));
+        assert_eq!(row.last_block_id, Some(1), "the block range comes from the file");
+        assert_eq!(reopened.owned_slab_position_for_test(9), Some(positions[1]));
+        for (address, bytes) in &written[&9] {
+            assert_eq!(&reopened.read(address).unwrap(), bytes);
+        }
+
+        // Both writers append where they stopped. A second adoption of shard 7 (a reload in the
+        // same process) only refines its rows: recovering its writer again would be refused.
+        let next = reopened.append_block_of_object_for_shard(9, b"nine resumes", None, None, 2).unwrap();
+        assert_eq!((next.block_slab_id(), next.offset()), (writer, offset));
+        reopened.adopt_shard_slabs(7, &metas[&7]).unwrap();
+        let seven = reopened.append_block_of_object_for_shard(7, b"seven resumes", None, None, 2).unwrap();
+        assert_eq!((seven.block_slab_id(), seven.offset()), positions[0]);
+        assert_eq!(reopened.read(&seven).unwrap(), b"seven resumes");
+    }
+
+    #[test]
+    fn a_reserved_slab_the_meta_does_not_list_is_adopted_from_its_file() {
+        // An older checkpoint recorded a reservation and no meta row. Two reopens, one with the
+        // row dropped from the meta and one with it listed as purged while the store still binds
+        // the slab: either way the file is the record, so the shard loads and every key reads.
+        for purged in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            let store = BlockStore::new(root);
+            let written = two_shards_over_several_slabs(&store);
+            let metas = metas_by_shard(&store);
+            drop(store);
+
+            let reopened = BlockStore::new(root);
+            let dropped = written[&7][0].0.block_slab_id();
+            assert!(reopened.catalog().namespace.binds_root(dropped));
+            let mut meta = metas[&7].clone();
+            if purged {
+                for row in meta.iter_mut().filter(|row| row.block_slab_id == dropped) {
+                    row.state = crate::index_log::SlabCatalogState::Purged;
+                }
+            } else {
+                meta.retain(|row| row.block_slab_id != dropped);
+                assert_eq!(meta.len() + 1, metas[&7].len());
+            }
+            reopened.adopt_shard_slabs(7, &meta).expect("an unlisted reserved slab is adopted from its file");
+            let row = reopened
+                .slab_descriptors()
+                .into_iter()
+                .find(|row| row.block_slab_id == dropped)
+                .expect("the adopted slab has a row");
+            assert_eq!(row.owner_shard_id, Some(7));
+            assert_ne!(row.state, BlockStoreSlabState::Purged);
+            assert!(row.physical_bytes > 0, "its size comes from the file");
+            reopened.adopt_shard_slabs(9, &metas[&9]).unwrap();
+            for (address, bytes) in written.values().flatten() {
+                assert_eq!(&reopened.read(address).unwrap(), bytes);
+            }
+            let next = reopened.append_block_of_object_for_shard(7, b"after adoption", None, None, 9).unwrap();
+            assert_eq!(reopened.read(&next).unwrap(), b"after adoption");
+        }
     }
 }

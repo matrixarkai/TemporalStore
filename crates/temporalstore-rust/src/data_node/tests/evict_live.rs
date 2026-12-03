@@ -1762,15 +1762,15 @@ hot, although the scan starts at bucket {lowest_hot}",
 }
 
 #[test]
-fn the_shipped_default_has_no_implicit_eviction_limit() {
+fn the_shipped_default_opens_the_bound_and_a_store_under_it_evicts_nothing() {
     let options = StorageManagerOptions::default();
     assert!(options.enable_evict);
     assert_eq!(options.eviction_memory_pressure_threshold, 0);
-    assert_eq!(options.index_resident_limit_bytes, 0);
+    assert_eq!(options.index_resident_limit_bytes, 1_073_741_824);
     let dir = tempdir().unwrap();
     let runtime = seeded_runtime(dir.path(), 1_000);
     let report = runtime.run_storage_manager_once(1, options).eviction.unwrap();
-    assert_eq!(report.skipped_reason, "no_memory_limit");
+    assert_eq!(report.skipped_reason, "index_resident_below_bound");
     assert!(!report.pressure_gate_open);
     assert_eq!(report.bucket_index_buckets_released, 0);
     assert!(report.selected_victims.is_empty());
@@ -1991,7 +1991,7 @@ buckets released, {dropped_total} records dropped, resident index {resident_befo
 #[test]
 fn configured_eviction_limits_ignore_zero_and_use_the_lower_nonzero_limit() {
     use crate::engine::reports::configured_eviction_memory_limit;
-    assert_eq!(crate::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES, 0);
+    assert_eq!(crate::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES, 1_073_741_824);
     for (pressure, index, expected) in [
         (0, 0, None), (0, 64, Some(64)), (64, 0, Some(64)),
         (64, 128, Some(64)), (128, 64, Some(64)), (64, 64, Some(64)),

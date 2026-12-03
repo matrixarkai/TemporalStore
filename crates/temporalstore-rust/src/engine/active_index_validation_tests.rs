@@ -694,7 +694,16 @@ fn a_failed_real_recipient_barrier_cannot_retire_the_source_or_leak_its_admissio
 fn survivor_rewrite_crosses_a_retained_meta_without_reordering_its_typed_records() {
     let _roll = NoRoll::new();
     let root = tempfile::tempdir().unwrap();
-    let engine = seed(root.path());
+    let engine = {
+        struct RestoreFull(bool);
+        impl Drop for RestoreFull {
+            fn drop(&mut self) {
+                crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let _full = RestoreFull(crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.replace(true)));
+        seed(root.path())
+    };
     let log = engine.index_log_store();
     let source = log.read_delta_records(1, 0).unwrap().into_iter().find(|record| {
         record.meta.is_none() && record.key_states.is_empty()
@@ -771,14 +780,23 @@ fn a_real_full_base_covers_feature_and_ttl_state_without_erasing_late_mutations(
     let _roll = NoRoll::new();
     let root = tempfile::tempdir().unwrap();
     let engine = seed(root.path());
-    for command in [
-        Command::StringSetEx { key: "full-ttl".into(), value: b"ttl-original".to_vec(), ttl_ms: 600_000 },
-        Command::FeatureAppendWithTtl { key: "full-feature".into(),
-            points: vec![crate::types::FeaturePoint { timestamp_ms: 10, value: b"point-10".to_vec() }],
-            ttl_ms: 600_000 },
-    ] {
-        let response = engine.execute(ExecuteRequest { shard_id: 1, command });
-        assert!(response.status.ok, "{response:?}");
+    {
+        struct RestoreFull(bool);
+        impl Drop for RestoreFull {
+            fn drop(&mut self) {
+                crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.set(self.0));
+            }
+        }
+        let _full = RestoreFull(crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.replace(true)));
+        for command in [
+            Command::StringSetEx { key: "full-ttl".into(), value: b"ttl-original".to_vec(), ttl_ms: 600_000 },
+            Command::FeatureAppendWithTtl { key: "full-feature".into(),
+                points: vec![crate::types::FeaturePoint { timestamp_ms: 10, value: b"point-10".to_vec() }],
+                ttl_ms: 600_000 },
+        ] {
+            let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+            assert!(response.status.ok, "{response:?}");
+        }
     }
     engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     let log = engine.index_log_store();

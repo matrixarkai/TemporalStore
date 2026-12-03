@@ -1896,6 +1896,39 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
     }
 }
 
+/// A STAGE THAT MOVED NOTHING IS CALLED AGAIN ON EVERY TICK. Every heavy stage is asked on every
+/// tick and answers from its own gate, and a run that made no progress leaves nothing behind that
+/// holds the stage back. Across a dozen ticks on a shard with nothing to do, each switched-on
+/// stage's idle call is timed once per tick. Planted fault: skipping every other call of the
+/// write-ahead-log stage leaves it with half the rounds and turns this red.
+#[test]
+fn a_stage_that_moved_nothing_is_called_again_on_every_tick() {
+    use crate::data_node::round_budget::ShardRoundState;
+    const TICKS: u64 = 12;
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 200);
+    let options = StorageManagerOptions {
+        enable_wal_reclaim: true,
+        enable_evict: true,
+        enable_block_gc: true,
+        enable_index_gc: true,
+        ..StorageManagerOptions::default()
+    };
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    for _ in 0..TICKS {
+        let _ = runtime.run_storage_manager_tick(1, &options, &mut state, period);
+    }
+    let timing = runtime.inner.stats.lock().unwrap().storage_manager_stage_timing.clone();
+    for stage in ["reclaim_wal", "evict", "reclaim_page", "reclaim_index"] {
+        let rounds = timing.get(stage).map_or(0, |row| row.rounds_executed);
+        assert!(
+            rounds >= TICKS,
+            "{stage} was called {rounds} times in {TICKS} ticks: a stage that moved nothing was held back"
+        );
+    }
+}
+
 /// Per-stage latency of the unattended loop's quiet round: `LOOP_KEYS=<n>`, `LOOP_ROUNDS=<n>`
 /// (default 200), `--ignored --nocapture --test-threads=1`, release. Counts are the claim; the
 /// microseconds are how long this box took.

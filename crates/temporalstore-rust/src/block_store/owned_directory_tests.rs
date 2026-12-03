@@ -45,7 +45,7 @@ fn warm_prepare_and_peer_append_do_not_wait_for_a_directory_publisher() {
 
 #[test]
 fn cold_creation_still_waits_and_rechecks_the_published_admission_fence() {
-    let directory = OwnedWriterDirectory::new(BTreeMap::new(), BlockStoreOptions::default(), None, BTreeMap::new());
+    let directory = OwnedWriterDirectory::new(BlockStoreOptions::default(), None, BTreeSet::new());
     let (arrived, waiting) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     *directory.after_cold_miss.lock().unwrap() = Some((arrived, resume));
@@ -79,7 +79,7 @@ fn cold_creation_still_waits_and_rechecks_the_published_admission_fence() {
 #[test]
 fn concurrent_first_creators_publish_one_writer_and_exact_options() {
     let options = BlockStoreOptions { compression_min_bytes: 999, compression_level: 11, ..Default::default() };
-    let directory = OwnedWriterDirectory::new(BTreeMap::new(), options, None, BTreeMap::new());
+    let directory = OwnedWriterDirectory::new(options, None, BTreeSet::new());
     let start = Barrier::new(8);
     let writers = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
@@ -98,7 +98,7 @@ fn concurrent_first_creators_publish_one_writer_and_exact_options() {
 
 #[test]
 fn an_unwinding_publisher_is_poisoned_and_does_not_publish_partial_membership() {
-    let directory = OwnedWriterDirectory::new(BTreeMap::new(), BlockStoreOptions::default(), None, BTreeMap::new());
+    let directory = OwnedWriterDirectory::new(BlockStoreOptions::default(), None, BTreeSet::new());
     let prior = directory.get_or_insert(7).unwrap().0;
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut write = directory.write();

@@ -68,6 +68,7 @@ mod runtime_storage;
 mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
+mod slow_requests;
 mod task_output;
 #[path = "data_node/data_node_worker.rs"]
 mod worker;
@@ -86,6 +87,10 @@ enum SharedWriteExecution {
 
 pub use lifecycle::{decode_lifecycle_snapshot_file, encode_lifecycle_snapshot_file};
 pub use round_budget::storage_manager_tick_ms;
+pub use slow_requests::{
+    slow_request_log_sample_count, slow_request_threshold_us, slow_request_threshold_us_in_force,
+    slow_requests_total, DEFAULT_SLOW_REQUEST_LOG_SAMPLE_COUNT, DEFAULT_SLOW_REQUEST_THRESHOLD_US,
+};
 use lifecycle::{
     final_loaded_lifecycle_state, lifecycle_persistence_report_for_path, lifecycle_snapshot_inner,
     lifecycle_snapshot_path_from_env, persist_lifecycle_snapshot_inner,
@@ -268,9 +273,6 @@ pub struct DataNodeRuntimeStats {
     /// Rounds that took longer than the loop interval, so the loop never idled.
     #[serde(default)]
     pub storage_manager_overrun_rounds: u64,
-    /// Counter-gated slot runs that made no progress and started a backoff.
-    #[serde(default)]
-    pub storage_manager_slot_backoffs: u64,
     /// Times the tick republished the per-slab live tally, and what that cost in total and at most.
     #[serde(default)]
     pub storage_manager_slab_tally_publishes: u64,
@@ -2544,7 +2546,6 @@ struct MutableRuntimeStats {
     storage_manager_stage_skips: u64,
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     storage_manager_overrun_rounds: u64,
-    storage_manager_slot_backoffs: u64,
     storage_manager_slab_tally_publishes: u64,
     storage_manager_slab_tally_publish_us_total: u64,
     storage_manager_slab_tally_publish_us_max: u64,
@@ -3118,6 +3119,13 @@ impl DataNodeRuntime {
     }
 
     pub fn execute(&self, request: ExecuteRequest) -> ExecuteResponse {
+        let started = std::time::Instant::now();
+        let response = self.execute_untimed(request);
+        slow_requests::observe_request(slow_requests::RequestKind::Execute, started.elapsed());
+        response
+    }
+
+    fn execute_untimed(&self, request: ExecuteRequest) -> ExecuteResponse {
         if let Err(status) = validate_foreground_write_allowed_inner(
             &self.inner,
             request.shard_id,
@@ -3144,6 +3152,16 @@ impl DataNodeRuntime {
     }
 
     pub fn execute_checked(&self, request: CheckedExecuteRequest) -> CheckedExecuteResponse {
+        let started = std::time::Instant::now();
+        let response = self.execute_checked_untimed(request);
+        slow_requests::observe_request(
+            slow_requests::RequestKind::ExecuteChecked,
+            started.elapsed(),
+        );
+        response
+    }
+
+    fn execute_checked_untimed(&self, request: CheckedExecuteRequest) -> CheckedExecuteResponse {
         let _generation = self.inner.shard_generation_lock(request.shard_id)
             .read()
             .expect("shard generation lock poisoned");
@@ -3164,7 +3182,13 @@ impl DataNodeRuntime {
     }
 
     pub fn batch_execute(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
-        self.batch_execute_inner(request)
+        let started = std::time::Instant::now();
+        let response = self.batch_execute_inner(request);
+        slow_requests::observe_request(
+            slow_requests::RequestKind::BatchExecute,
+            started.elapsed(),
+        );
+        response
     }
 
     fn batch_execute_packed_hash_rows(

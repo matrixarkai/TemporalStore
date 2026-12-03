@@ -267,8 +267,7 @@ fn productive_discovery_next_and_stat_allow_durable_commit_before_release() {
         assert_eq!(store.read(&seed).unwrap(), b"writer-seed");
         assert_eq!(store.read(&peer).unwrap(), b"peer-exact");
         assert_eq!(purged.unwrap().purged_block_slab_ids, [victim.block_slab_id()]);
-        drop(store);
-        let reopened = BlockStore::new(dir.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&address).unwrap(), b"committed-before-discovery-release");
         assert_eq!(reopened.read(&peer).unwrap(), b"peer-exact");
     }

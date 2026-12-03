@@ -1429,9 +1429,22 @@ fn read_logical_registration_at(
     address: &crate::block_store::ElementEntry,
 ) -> Option<Vec<u8>> {
     let (store, log_id, sequence, _, selected, _) = &**location;
-    let bytes = store.read_frame_at_log_id(shard_id, *log_id).ok()??;
+    read_block_from_checkpoint_record(store, shard_id, *log_id, *sequence, *selected, object_id, element_name, address)
+}
+
+pub(super) fn read_block_from_checkpoint_record(
+    store: &LocalWriteAheadLogStore,
+    shard_id: ShardId,
+    log_id: u64,
+    sequence: u64,
+    selected: Option<usize>,
+    object_id: u64,
+    element_name: Option<&str>,
+    address: &crate::block_store::ElementEntry,
+) -> Option<Vec<u8>> {
+    let bytes = store.read_frame_at_log_id(shard_id, log_id).ok()??;
     let record = decode_wal_line(&bytes).ok()?;
-    if record.sequence != *sequence { return None; }
+    if record.sequence != sequence { return None; }
     let bindings = outcome_block_bindings(&record.outcomes, &record.staged_blocks);
     let index = *bindings.get(&(object_id, super::live_block_key(address)))?;
     if selected.is_some_and(|selected| selected != index) { return None; }

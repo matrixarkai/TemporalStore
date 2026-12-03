@@ -3545,8 +3545,12 @@ pub const DEFAULT_EXPIRE_ROUND_BUDGET_MICROS: u64 = 0;
 /// Buckets evicted per round once the cache is over its memory pressure threshold.
 pub const DEFAULT_EVICTION_BATCH_LIMIT: usize = 10;
 
-/// No implicit resident-index limit. A configured nonzero limit enables pressure checks.
-pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 0;
+/// The default resident-index bound: 1 GiB of a shard's own bucket index. The evict stage is enabled by
+/// default and acts only above this; a limit of 0 means no limit and the stage declines before it reads
+/// anything. The figure is the stock `maxmemory` the Redis bridge reports, 1,073,741,824 bytes. The
+/// quantity differs: that figure counts process memory, this one counts the shard's resident bucket
+/// index bytes, which is the memory a release frees.
+pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 1_073_741_824;
 
 pub(crate) fn configured_eviction_memory_limit(pressure_limit: u64, index_limit: u64) -> Option<u64> {
     match (pressure_limit, index_limit) {
