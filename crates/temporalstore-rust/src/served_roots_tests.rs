@@ -201,6 +201,73 @@ fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
 }
 
 #[test]
+fn an_existing_ingestion_ledger_survives_upgrade_and_fresh_node_replay() {
+    use crate::ingestion::{IngestionRecord, IngestionSource, IngestionStreamRequest};
+
+    let (_storage, store) = file_store();
+    let original = dirs();
+    let original_roots = SharedRoots::under(&original.indexes, &original.blocks);
+    let namespace = namespace("ingestion-upgrade", 1, None);
+    let request = IngestionStreamRequest {
+        stream_id: "upstream".into(),
+        start_sequence: 9,
+        records: vec![IngestionRecord {
+            source: IngestionSource::Kafka {
+                topic: "events".into(),
+                partition: 1,
+                offset: 17,
+                key: None,
+                timestamp_ms: None,
+            },
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: "record".into(),
+                value: b"payload".to_vec(),
+            },
+        }],
+        stop_on_error: false,
+        max_in_flight_records: 0,
+        kafka_high_watermarks: Vec::new(),
+        flink_checkpoints: Vec::new(),
+    };
+
+    // Create the ledger at the legacy local path before enabling shared roots.
+    let engine = open(&original);
+    let first = engine.ingest_stream(request.clone());
+    assert!(first.ready, "{first:?}");
+    assert_eq!(first.committed_sequence, 9);
+    assert!(original.indexes.join("ingestion/state.json").is_file());
+    drop(engine);
+    serve_shared_roots(&original_roots, Arc::clone(&store), &namespace).unwrap();
+    stop_shared_roots(&original_roots);
+
+    let replacement = dirs();
+    let roots = SharedRoots::under(&replacement.indexes, &replacement.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&replacement);
+    let report = engine.ingestion_state_report();
+    assert!(report.status.ok, "{report:?}");
+    assert_eq!(report.kafka_offsets[0].committed_offset, 17);
+    assert_eq!(report.stream_commits[0].committed_sequence, 9);
+
+    let duplicate = engine.ingest_stream(request.clone());
+    assert_eq!(duplicate.accepted_count, 0);
+    assert_eq!(duplicate.duplicate_count, 1);
+    assert!(!replacement.indexes.join("ingestion").exists());
+    let path = roots.index_log.join("ingestion/state.json");
+    crate::engine::atomic_write_bytes(&path, b"invalid ingestion state").unwrap();
+    let rejected = engine.ingest_stream(request);
+    assert_eq!(rejected.accepted_count, 0);
+    assert!(!rejected.state_persist_status.ok);
+    assert_eq!(
+        crate::served_storage::read(&path).unwrap(),
+        b"invalid ingestion state",
+    );
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
+#[test]
 fn a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped() {
     let lost = after_a_wiped_disk(matrixobject());
     assert!(lost.is_empty(), "{} keys lost on a wiped disk: {:?}", lost.len(), &lost[..lost.len().min(6)]);

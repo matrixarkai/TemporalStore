@@ -1065,7 +1065,7 @@ impl TemporalEngine {
     }
 
     pub(crate) fn ingestion_dir(&self) -> PathBuf {
-        self.index_dir.join("ingestion")
+        crate::ingestion::ingestion_dir(&self.index_dir)
     }
 
     pub fn with_local_dirs(

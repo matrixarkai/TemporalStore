@@ -7810,7 +7810,7 @@ impl Drop for WalReplayGuard {
     }
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     atomic_write_bytes_synced(path, bytes, true)
 }
 
