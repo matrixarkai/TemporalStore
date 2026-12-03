@@ -93,12 +93,51 @@ pub(super) struct NavyStore {
 unsafe impl Send for NavyStore {}
 unsafe impl Sync for NavyStore {}
 
+fn validate_io_alignment(device: &Path) -> Result<u32, String> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+    let Some(value) = std::env::var_os("TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT") else {
+        return Ok(4096);
+    };
+    let alignment = match value.to_str() {
+        Some("512") => 512,
+        Some("1024") => 1024,
+        Some("2048") => 2048,
+        Some("4096") => return Ok(4096),
+        _ => return Err("TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT must be 512, 1024, 2048 or 4096".into()),
+    };
+    let directory = device.parent().ok_or("Navy device has no cache directory")?;
+    #[repr(align(4096))]
+    struct Aligned([u8; 4096]);
+    let probe = || -> std::io::Result<()> {
+        let scratch = tempfile::NamedTempFile::new_in(directory)?;
+        let file = std::fs::OpenOptions::new().read(true).write(true)
+            .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32)
+            .open(scratch.path())?;
+        let mut buffer = Aligned([0x5a; 4096]);
+        let size = alignment as usize;
+        if file.write_at(&buffer.0[..size], alignment.into())? != size {
+            return Err(std::io::Error::other("short direct write"));
+        }
+        buffer.0[..size].fill(0);
+        if file.read_at(&mut buffer.0[..size], alignment.into())? != size
+            || buffer.0[..size].iter().any(|&byte| byte != 0x5a)
+        {
+            return Err(std::io::Error::other("direct read did not return the probe data"));
+        }
+        Ok(())
+    };
+    probe().map_err(|error| format!("Cache directory does not support {alignment}-byte Navy direct I/O: {error}"))?;
+    Ok(alignment)
+}
+
 impl NavyStore {
     pub(super) fn open(file: &Path, capacity: usize, bridge: &Path) -> Result<Self, String> {
-        Self::open_file(file, capacity, bridge, true)
+        let alignment = validate_io_alignment(file)?;
+        Self::open_file(file, capacity, bridge, true, alignment)
     }
 
-    pub(super) fn open_file(file: &Path, capacity: usize, bridge: &Path, fresh: bool) -> Result<Self, String> {
+    fn open_file(file: &Path, capacity: usize, bridge: &Path, fresh: bool, alignment: u32) -> Result<Self, String> {
         if !bridge.is_absolute() {
             return Err("TS_BLOCK_CACHE_CACHELIB_LIBRARY must be an absolute path".into());
         }
@@ -114,8 +153,6 @@ impl NavyStore {
                     .map_err(|error| format!("Navy bridge symbol {name:?}: {error}"))?
             }};
         }
-        let open: unsafe extern "C" fn(Key, u64, bool, *mut c_char, usize) -> Handle =
-            symbol!("open");
         let close: unsafe extern "C" fn(Handle) = symbol!("close");
         let get = symbol!("get");
         let get_batch = unsafe { library.get::<ReadBatch>(b"ts_navy_v1_get_batch\0") }.ok().map(|symbol| *symbol);
@@ -133,14 +170,13 @@ impl NavyStore {
             .ok()
             .map(|symbol| *symbol);
         let mut error = [0; 1024];
-        let handle = unsafe {
-            open(
-                file.as_ptr(),
-                capacity as u64,
-                fresh,
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let handle = if alignment == 4096 {
+            let open: unsafe extern "C" fn(Key, u64, bool, *mut c_char, usize) -> Handle = symbol!("open");
+            unsafe { open(file.as_ptr(), capacity as u64, fresh, error.as_mut_ptr(), error.len()) }
+        } else {
+            let open: unsafe extern "C" fn(Key, u64, bool, u32, *mut c_char, usize) -> Handle =
+                symbol!("open_aligned");
+            unsafe { open(file.as_ptr(), capacity as u64, fresh, alignment, error.as_mut_ptr(), error.len()) }
         };
         let handle = NonNull::new(handle).ok_or_else(|| {
             let reason = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
@@ -453,14 +489,22 @@ impl RecoverableNavy {
             CacheError::InvalidConfig("Navy device has no recovery directory".into())
         })?;
         let lease = NavyRecoveryDirectory::acquire(directory)?;
+        let alignment = validate_io_alignment(device).map_err(CacheError::InvalidConfig)?;
+        let alternate_namespace;
+        let namespace = if alignment == 4096 {
+            namespace
+        } else {
+            alternate_namespace = format!("{namespace}:io{alignment}");
+            &alternate_namespace
+        };
         let keys = take_clean_key_manifest(&lease, namespace, device)?;
         let reopened = keys.and_then(|keys| {
-            NavyStore::open_file(device, capacity, bridge, false).ok().map(|store| (store, keys))
+            NavyStore::open_file(device, capacity, bridge, false, alignment).ok().map(|store| (store, keys))
         });
         let (store, keys, recovered) = match reopened {
             Some((store, keys)) => (store, keys, true),
             None => (
-                NavyStore::open(device, capacity, bridge).map_err(std::io::Error::other)?,
+                NavyStore::open_file(device, capacity, bridge, true, alignment).map_err(std::io::Error::other)?,
                 Vec::new(),
                 false,
             ),

@@ -106,6 +106,13 @@ device. Keep the setting fixed across restarts because it changes the
 native index layout. To change it, stop the service and choose a new
 dedicated cache directory.
 
+The MatrixCache Navy backend also accepts
+`TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
+The default is 4096. Smaller I/O blocks can reduce device reads for small
+cache records. They require a rebuilt bridge and a successful direct I/O
+probe in the cache directory. Use a new dedicated cache directory when
+changing this setting because it changes the persisted layout.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.

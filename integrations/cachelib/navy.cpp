@@ -40,16 +40,19 @@ int result(navy::Status status) noexcept {
 
 extern "C" {
 
-navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
-                                     bool fresh, char* error,
-                                     size_t error_size) noexcept {
+navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
+                                             bool fresh, uint32_t alignment,
+                                             char* error, size_t error_size) noexcept {
   try {
     if (bytes < (32ULL << 20)) {
       throw std::invalid_argument("Navy SSD capacity must be at least 32 MiB");
     }
     navy::NavyConfig config;
     config.setDeviceMetadataSize(std::max<uint64_t>(8ULL << 20, bytes / 20));
-    config.setBlockSize(4096);
+    if (!std::has_single_bit(alignment) || alignment < 512 || alignment > 4096) {
+      throw std::invalid_argument("Invalid Navy I/O alignment");
+    }
+    config.setBlockSize(alignment);
     config.setSimpleFile(file, bytes, fresh);
     config.blockCache().setRegionSize(4 << 20);
     if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS")) {
@@ -72,6 +75,12 @@ navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
     std::snprintf(error, error_size, "unknown Navy exception");
   }
   return nullptr;
+}
+
+navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
+                                     bool fresh, char* error,
+                                     size_t error_size) noexcept {
+  return ts_navy_v1_open_aligned(file, bytes, fresh, 4096, error, error_size);
 }
 
 void ts_navy_v1_close(navy::AbstractCache* cache) noexcept { delete cache; }
