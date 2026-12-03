@@ -320,3 +320,28 @@ and resource bytes. A second start in an empty directory recovered both
 again, with zero files outside the process log. The upgrade fixture
 disabled background maintenance and requested unload explicitly. The
 original local files were retained during import.
+
+
+### Pre-flush batching for shared WAL appends
+
+The combined metrics build ran two zero-delay controls around explicit
+1 ms and 4 ms pre-flush windows. Each cell is the median of three
+400-write rounds. Both controls used 403–404 WAL appends at eight
+clients. The 1 ms arm used 62–68 and the 4 ms arm used 62–76.
+
+| Delay | Clients | Writes/s | Write p99 | Process write bytes / payload byte |
+| --- | ---: | ---: | ---: | ---: |
+| 0 ms (first) | 1 | 84.2 | 25.266 ms | 52.59 |
+| 1 ms | 1 | 79.7 | 26.846 ms | 52.71 |
+| 4 ms | 1 | 67.8 | 25.971 ms | 52.77 |
+| 0 ms (repeat) | 1 | 87.0 | 19.419 ms | 52.71 |
+| 0 ms (first) | 8 | 86.3 | 159.717 ms | 52.56 |
+| 1 ms | 8 | 422.2 | 104.919 ms | 9.45 |
+| 4 ms | 8 | 383.1 | 104.048 ms | 9.51 |
+| 0 ms (repeat) | 8 | 87.0 | 150.450 ms | 52.58 |
+
+The 1 ms window reduced concurrent write amplification by about 82% and
+raised throughput by about 4.9× across the bracket. It reduced single-client
+throughput in this fixture. #3996 proposes this window for shared roots.
+This experiment used an explicit override and did not rerun the data-Raft
+arm. Implicit-default recovery and a new paired comparison remain pending.
