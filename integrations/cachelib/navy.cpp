@@ -4,11 +4,15 @@
 #include <cachelib/allocator/nvmcache/NavySetup.h>
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <cstdio>
 #include <exception>
 #include <future>
@@ -48,6 +52,18 @@ navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
     config.setBlockSize(4096);
     config.setSimpleFile(file, bytes, fresh);
     config.blockCache().setRegionSize(4 << 20);
+    if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS")) {
+      const std::string_view setting(value);
+      uint32_t buckets = 0;
+      const auto end = setting.data() + setting.size();
+      const auto parsed = std::from_chars(setting.data(), end, buckets);
+      if (parsed.ec != std::errc{} || parsed.ptr != end ||
+          !std::has_single_bit(buckets) || buckets < 4096 || buckets > 65536) {
+        throw std::invalid_argument(
+            "TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS must be a power of two from 4096 to 65536");
+      }
+      config.blockCache().enableSparseMapIndex(buckets, std::max(8u, buckets / 1024));
+    }
     return facebook::cachelib::createNavyCache(
         config, {}, {}, fresh, nullptr, false).release();
   } catch (const std::exception& e) {
