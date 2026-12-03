@@ -199,3 +199,23 @@ Metadata requested heap bytes fell by 10–12% in these instrumented runs.
 The candidate also passed fresh-process shared-only crash recovery, with
 exact replay, attachment checks, and zero local files under served roots.
 These figures isolate #839 and do not estimate its combined effect with #838.
+
+
+### Shared-root defaults with overrides unset
+
+TemporalStore b58b3a519 (PR #3988) selected the new segment sizes with both
+override variables unset. This standalone test used MatrixObject d26e2358 and
+excluded the separate attachment PR. The paired data-Raft arm used the same
+binary. Each row is the median of three 400-write rounds.
+
+| Clients | Mode | Writes/s | Write p99 | Process write bytes / payload byte |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Shared-only | 59.0 | 42.645 ms | 53.05 |
+| 1 | Data-Raft | 43.8 | 38.798 ms | 66.95 |
+| 8 | Shared-only | 62.9 | 253.254 ms | 52.74 |
+| 8 | Data-Raft | 181.2 | 77.971 ms | 21.44 |
+
+The shared-only amplification was close to the explicit 128 KiB / 32 KiB
+trial. Fresh-process recovery with both overrides unset passed exact list,
+feature, sequence, queued and dumped state checks, and both datanodes had
+zero files under the served roots.
