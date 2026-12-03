@@ -110,6 +110,7 @@ pub fn serve_shared_roots(roots: &SharedRoots, store: Arc<dyn ObjectStore>, name
         if let Some(index_dir) = roots.index_log.parent() {
             if index_dir.join("indexlogs") == roots.index_log {
                 crate::engine::routing_range_stamp::import_local_checkpoints(index_dir)?;
+                crate::engine::resource_blobs::import_local_resources(index_dir)?;
             }
         }
         if !slab_local {
