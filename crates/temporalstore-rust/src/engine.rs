@@ -10599,7 +10599,19 @@ fn read_block_frame_from_storage(
     }
     // THE BLOCK CACHE IS CONSULTED HERE AND NOWHERE ELSE: this is the client read of a slab block,
     // and `read_block_cached` looks in the process's block cache before the slab and fills it after.
-    let store_error = match block_store.read_block_cached(shard_id, address) {
+    finish_physical_block_read(
+        block_store, shard_id, address, identity, block_store.read_block_cached(shard_id, address),
+    )
+}
+
+fn finish_physical_block_read(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    result: Result<Vec<u8>, BlockStoreError>,
+) -> Option<Vec<u8>> {
+    let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
     };
@@ -11071,22 +11083,32 @@ fn read_blocks_shared(
     })
     .unwrap_or_else(|_| vec![None; reads.len()]);
 
+    let physical = block_store.block_cache()
+        .filter(|cache| cache.shared_batch_enabled())
+        .and_then(|_| block_store.read_block_cache_batch(
+            shard_id,
+            reads.iter().zip(&cached).map(|(read, cached)| {
+                (cached.is_none() && !refills_engine_cache(read.address)).then_some(read.address)
+            }),
+        ));
+    let mut physical = physical.map(Vec::into_iter);
     reads
         .iter()
         .zip(cache_keys)
         .zip(cached)
         .map(|((read, cache_key), bytes)| {
+            let slab_result = physical.as_mut().and_then(Iterator::next).flatten();
             if let Some(bytes) = bytes {
                 return select_shared_block_value(bytes, read.identity);
             }
-            let frame = read_block_frame_shared_after_cache_miss(
-                cache,
-                block_store,
-                shard_id,
-                read.address,
-                read.identity,
-                cache_key,
-            )?;
+            let frame = if let Some(result) = slab_result {
+                shard_write_guard::note_block_read();
+                finish_physical_block_read(block_store, shard_id, read.address, read.identity, result)?.into()
+            } else {
+                read_block_frame_shared_after_cache_miss(
+                    cache, block_store, shard_id, read.address, read.identity, cache_key,
+                )?
+            };
             select_shared_block_value(frame, read.identity)
         })
         .collect()

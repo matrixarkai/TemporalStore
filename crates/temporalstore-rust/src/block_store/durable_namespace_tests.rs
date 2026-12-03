@@ -112,8 +112,9 @@ fn navy_block_cache_factory_reopens_verified_sealed_records() {
     ).unwrap().unwrap();
     let store = BlockStore::new(root.path());
     let first = store.append_block_of_object_for_shard(42, b"sealed", None, None, 0).unwrap();
+    let second = store.append_block_of_object_for_shard(42, b"second", None, None, 1).unwrap();
     store.roll_slab_for_shard(42).unwrap();
-    let active = store.append_block_of_object_for_shard(42, b"active", None, None, 1).unwrap();
+    let active = store.append_block_of_object_for_shard(42, b"active", None, None, 2).unwrap();
     store.sync_durable().unwrap();
     let store = store.reopen_adopting_for_test();
     let cache = open_cache();
@@ -133,9 +134,16 @@ fn navy_block_cache_factory_reopens_verified_sealed_records() {
     let reopened = store.reopen_adopting_for_test();
     let cache = open_cache();
     assert!(reopened.attach_block_cache(cache.clone()));
-    assert_eq!(reopened.read_block_cached(42, &first).unwrap(), b"sealed");
-    assert_eq!(cache.stats().disk_hits, 1);
-    assert_eq!(cache.stats().fills, 0);
+    let mut batch = reopened.read_block_cache_batch(
+        42, [Some(&first), Some(&active), None, Some(&second), Some(&first)].into_iter(),
+    ).unwrap().into_iter();
+    assert_eq!(batch.next().unwrap().unwrap().unwrap(), b"sealed");
+    assert!(batch.next().unwrap().is_none(), "the active slab uses a point read");
+    assert!(batch.next().unwrap().is_none());
+    assert_eq!(batch.next().unwrap().unwrap().unwrap(), b"second");
+    assert_eq!(batch.next().unwrap().unwrap().unwrap(), b"sealed");
+    assert_eq!(cache.stats().disk_hits, 2);
+    assert_eq!(cache.stats().fills, 1);
 }
 
 #[test]
