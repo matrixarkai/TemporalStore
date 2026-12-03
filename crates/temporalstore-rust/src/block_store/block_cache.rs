@@ -767,7 +767,14 @@ impl BlockCache {
     }
 
     pub(crate) fn shared_batch_enabled(&self) -> bool {
-        self.shared_batch_enabled
+        if !self.shared_batch_enabled {
+            return false;
+        }
+        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+        if let Backend::MatrixCache { recoverable: Some(store), .. } = &self.backend {
+            return store.has_recovered_inventory();
+        }
+        true
     }
 
     pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<Arc<[u8]>>>> {
