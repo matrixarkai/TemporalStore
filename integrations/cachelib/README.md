@@ -98,6 +98,14 @@ fails, the next process starts with a cold cache and reads from the durable
 slabs. Use the `disk_hits` and `fills` samples in
 `temporalstore_block_cache_operations_total` to verify reuse.
 
+For a small Navy device, `TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS=4096` reduces
+the sparse index metadata written at shutdown and read on reopen. Choose
+a power of two from 4096 to 65536. The native default is 65536. Benchmark
+your workload before reducing the bucket count on a heavily populated
+device. Keep the setting fixed across restarts because it changes the
+native index layout. To change it, stop the service and choose a new
+dedicated cache directory.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
