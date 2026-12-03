@@ -232,8 +232,8 @@ pub(super) struct EncodedBlockRecord {
 }
 
 #[derive(Debug)]
-pub(super) struct DecodedBlockRecord {
-    pub(super) payload: Vec<u8>,
+pub(super) struct DecodedBlockRecord<P = Vec<u8>> {
+    pub(super) payload: P,
     pub(super) logical_len: usize,
     pub(super) compression: BlockRecordCompression,
 }
@@ -369,6 +369,18 @@ pub(super) fn decode_block_record(
     record: &[u8],
     address: &ElementEntry,
 ) -> Result<DecodedBlockRecord, BlockStoreError> {
+    let decoded = decode_block_record_view(record, address)?;
+    Ok(DecodedBlockRecord {
+        payload: decoded.payload.into_owned(),
+        logical_len: decoded.logical_len,
+        compression: decoded.compression,
+    })
+}
+
+pub(super) fn decode_block_record_view<'a>(
+    record: &'a [u8],
+    address: &ElementEntry,
+) -> Result<DecodedBlockRecord<Cow<'a, [u8]>>, BlockStoreError> {
     // Every writer frames its records, so an address that reaches bytes without the record magic
     // has reached damage -- a zeroed or overwritten slab -- and the read must fail. Returning
     // those bytes as an unframed payload handed a zeroed slab's contents back as a clean value.
@@ -441,7 +453,13 @@ pub(super) fn decode_block_record(
             "payload length mismatch".to_string(),
         ));
     }
-    let payload = decode_block_record_payload(&record[header.header_len..], &header, address)?;
+    let stored = &record[header.header_len..];
+    let payload = match header.compression {
+        BlockRecordCompression::None => Cow::Borrowed(stored),
+        BlockRecordCompression::Zstd => {
+            Cow::Owned(decode_block_record_payload(stored, &header, address)?)
+        }
+    };
     verify_block_record_checksum(&payload, &header.checksum, address)?;
     Ok(DecodedBlockRecord {
         payload,
@@ -1442,6 +1460,14 @@ mod block_record_format_tests {
             encode_block_record(payload, 1, None, None, BlockStoreOptions::default())
                 .expect("encode");
         let last = encoded.bytes.len() - 1;
+        let decoded = decode_block_record_view(&encoded.bytes, &address()).expect("decode");
+        let Cow::Borrowed(decoded_payload) = decoded.payload else {
+            panic!("uncompressed records should lend their payload");
+        };
+        assert!(std::ptr::eq(
+            decoded_payload,
+            &encoded.bytes[encoded.bytes.len() - payload.len()..]
+        ));
         encoded.bytes[last] ^= 0xFF;
         let err = decode_block_record(&encoded.bytes, &address()).expect_err("must be refused");
         assert!(
