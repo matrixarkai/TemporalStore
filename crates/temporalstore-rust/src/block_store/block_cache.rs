@@ -287,6 +287,7 @@ impl std::ops::Deref for CachedBlockRecord {
 enum Backend {
     Builtin(Builtin),
     MatrixCache {
+        _dram_rebalance: Mutex<Option<matrixcache::SlabRebalanceWorker>>,
         cache: MultiLayerCache,
         _dir: Option<tempfile::TempDir>,
         batch_fills: bool,
@@ -469,9 +470,9 @@ impl BlockCache {
             .map_err(|error| format!("could not create the MatrixCache working directory: {error}"))?;
         let options = Self::matrixcache_options(config, dir.path(), fill_batch_size);
         let cache = open(options, dir.path())?;
-        let dram_slab = crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB", false)
-            && Self::enable_dram_slab(&cache, config.memory_bytes)?;
+        let (dram_slab, worker) = Self::configure_dram_slab(&cache, config.memory_bytes)?;
         Ok(Some(Self::with_backend(Backend::MatrixCache {
+            _dram_rebalance: Mutex::new(worker),
             cache,
             dram_slab,
             _dir: Some(dir),
@@ -485,21 +486,46 @@ impl BlockCache {
         })))
     }
 
-    fn enable_dram_slab(cache: &MultiLayerCache, capacity: usize) -> Result<bool, String> {
+    fn configure_dram_slab(
+        cache: &MultiLayerCache,
+        capacity: usize,
+    ) -> Result<(bool, Option<matrixcache::SlabRebalanceWorker>), String> {
+        use crate::env_flag::env_bool;
+        if !env_bool("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB", false) {
+            return Ok((false, None));
+        }
+        let rebalance = env_bool("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_REBALANCE", false);
+        Self::enable_dram_slab(cache, capacity, rebalance)
+    }
+
+    fn enable_dram_slab(
+        cache: &MultiLayerCache,
+        capacity: usize,
+        rebalance: bool,
+    ) -> Result<(bool, Option<matrixcache::SlabRebalanceWorker>), String> {
         use matrixcache::{SlabArena, SlabSizeClasses};
 
         let slab_bytes = SlabSizeClasses::SLAB_BYTES;
         let capacity = capacity / slab_bytes * slab_bytes;
         if capacity == 0 {
-            return Ok(false);
+            return Ok((false, None));
         }
         let arena = Arc::new(SlabArena::new(capacity));
         let extra = crate::env_flag::env_value("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES");
         let classes = Self::dram_slab_classes(extra.as_deref())?;
         let pool = arena.add_pool("temporalstore-dram", capacity, classes)
             .map_err(|error| error.to_string())?;
+        if rebalance {
+            arena.set_pool_class_rebalancing(pool, true).map_err(|error| error.to_string())?;
+        }
         cache.set_memory_slab_pool(arena, pool).map_err(|error| error.to_string())?;
-        Ok(true)
+        let worker = if rebalance {
+            Some(cache.start_dram_slab_rebalance_worker(128, Duration::from_millis(100))
+                .map_err(|error| error.to_string())?)
+        } else {
+            None
+        };
+        Ok((true, worker))
     }
 
     fn dram_slab_classes(extra: Option<&str>) -> Result<matrixcache::SlabSizeClasses, String> {
@@ -623,9 +649,9 @@ impl BlockCache {
                 (cache, store, _) = open()?;
             }
         }
-        let dram_slab = crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB", false)
-            && Self::enable_dram_slab(&cache, config.memory_bytes)?;
+        let (dram_slab, worker) = Self::configure_dram_slab(&cache, config.memory_bytes)?;
         Ok(Some(Self::with_backend(Backend::MatrixCache {
+            _dram_rebalance: Mutex::new(worker),
             cache,
             dram_slab,
             _dir: None,
@@ -671,10 +697,12 @@ impl BlockCache {
     #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
     pub fn shutdown_matrixcache_navy_recovery(&self) -> Result<(), String> {
         let Backend::MatrixCache {
-            cache, recoverable: Some(store), recovery_gate: Some(gate), ..
+            cache, _dram_rebalance, recoverable: Some(store), recovery_gate: Some(gate), ..
         } = &self.backend else {
             return Err("block cache does not own a recoverable Navy device".into());
         };
+        let worker = _dram_rebalance.lock().expect("DRAM slab worker lock poisoned").take();
+        drop(worker);
         let _idle = gate.close().ok_or("Navy recovery shutdown has already started")?;
         if !cache.stop() {
             return Err("could not drain MatrixCache writeback before Navy shutdown".into());
@@ -1120,8 +1148,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let capacity = matrixcache::SlabSizeClasses::SLAB_BYTES;
         let cache = MultiLayerCache::new(capacity, dir.path());
-        assert!(BlockCache::enable_dram_slab(&cache, capacity).unwrap());
+        assert!(BlockCache::enable_dram_slab(&cache, capacity, false).unwrap().0);
         let cache = BlockCache::with_backend(Backend::MatrixCache {
+            _dram_rebalance: Mutex::new(None),
             cache,
             _dir: None,
             batch_fills: false,

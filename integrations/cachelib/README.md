@@ -138,6 +138,12 @@ Sizes are in bytes, must be multiples of eight, and must be between
 64 bytes and 4 MiB. An allocation uses the smallest configured slot
 that fits the full cached record, including its header.
 
+With slab-backed DRAM enabled, set
+`TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_REBALANCE=true` to try moving slabs
+between size classes under allocation pressure. The optional worker sweeps
+up to 128 entries every 100 ms. It skips pinned entries and waits for
+outstanding byte views to release detached slots. It is off by default.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
