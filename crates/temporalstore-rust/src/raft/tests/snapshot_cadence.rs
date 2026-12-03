@@ -832,6 +832,7 @@ fn snapshot_slab_transfer_keeps_legacy_bytes_and_rejects_damaged_owned_data() {
                     owner_shard_id: Some(0),
                 },
             ],
+            log_tail: Vec::new(),
         }),
     };
     let peer = crate::raft::rebuild_snapshot_engine(&snapshot).unwrap().block_store();

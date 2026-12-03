@@ -197,6 +197,14 @@ fn is_current_write_ahead_log_format_version(version: &u32) -> bool {
 pub fn encode_wal_line_for_test(
     record: &WriteAheadLogRecord,
 ) -> Result<Vec<u8>, WriteAheadLogError> {
+    encode_wal_line(record)
+}
+
+/// A record framed as the append path frames it: the bytes the log holds for it, and what a
+/// snapshot ships for a record its slabs do not cover.
+pub(crate) fn encode_wal_line(
+    record: &WriteAheadLogRecord,
+) -> Result<Vec<u8>, WriteAheadLogError> {
     Ok(crate::log_framing::encode_line(&encode_wal_payload(record)?))
 }
 

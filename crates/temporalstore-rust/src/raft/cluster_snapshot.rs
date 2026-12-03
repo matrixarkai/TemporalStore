@@ -1570,7 +1570,7 @@ pub(super) fn build_state_image(
     engine: &TemporalEngine,
     shard_id: ShardId,
 ) -> Result<RaftSnapshotStateImage, RaftError> {
-    let image = engine.export_portable_checkpoint_index(shard_id).map_err(|error| {
+    let image = engine.export_portable_checkpoint_index_shipping_log_tail(shard_id).map_err(|error| {
         let block_slab_id = error.get_ref().and_then(|source| source.downcast_ref::<crate::block_store::BlockStoreError>())
             .and_then(|error| match error {
                 crate::block_store::BlockStoreError::SlabReadUnavailable { block_slab_id, .. } => Some(*block_slab_id),
@@ -1602,6 +1602,9 @@ pub(super) fn build_state_image(
         // The range this engine serves the shard on, which is the range the index being shipped
         // was built on: the same function decides where a write is filed.
         routing_range: Some(image.routing_range),
+        // The records the slabs do not cover: what the log-resident addresses of the index resolve
+        // into. The leader wrote nothing to produce it.
+        log_tail: image.log_tail,
     })
 }
 

@@ -103,6 +103,8 @@ mod portable_checkpoint;
 pub(crate) use portable_checkpoint::{translate_portable_checkpoint_index, PortableCheckpointImage};
 #[cfg(test)]
 pub(crate) use portable_checkpoint::skip_portable_checkpoint_drain_for_test;
+#[cfg(test)]
+pub(crate) use persistence::{install_keeps_sender_log_ids_for_test, install_stamps_frontier_above_anchor_for_test};
 pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_block;
 mod storage_lifecycle_methods;
 mod slab_figures;

@@ -37,6 +37,9 @@ pub(crate) struct PortableCheckpointImage {
     pub(crate) block_slab_ids: BTreeSet<u64>,
     pub(crate) routing_range: routing_range_stamp::RoutingRangeStamp,
     pub(crate) retained_slabs: crate::block_store::BlockStoreReadSnapshot,
+    /// The framed log records the slabs do not cover, oldest first, up to the anchor. Empty unless
+    /// the export was asked to ship them (see `export_portable_checkpoint_index_shipping_log_tail`).
+    pub(crate) log_tail: Vec<Vec<u8>>,
 }
 
 struct CapturedPortableSource {
@@ -44,6 +47,8 @@ struct CapturedPortableSource {
     retained_slabs: crate::block_store::BlockStoreReadSnapshot,
     block_slab_ids: BTreeSet<u64>,
     pending: BTreeSet<(u64, u64, u64)>,
+    /// The WAL sequence this capture is consistent with, when it has one.
+    anchor: Option<u64>,
 }
 
 fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeSet<(u64, u64, u64)>), std::io::Error> {
@@ -180,6 +185,7 @@ impl TemporalEngine {
         self.shards.with_state(shard_id, |shard| {
             let shard = shard.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock,
                 "portable capture requires a loaded serving owner"))?;
+            let anchor_sequence = if bulk_ingest_mode() { None } else { shard.checkpoint_wal_sequence() };
             let mut snapshot = if bulk_ingest_mode() {
                 let bytes = crate::served_storage::read(self.index_path(shard_id))?;
                 decode_index_bytes(&bytes).map_err(std::io::Error::other)?
@@ -199,7 +205,7 @@ impl TemporalEngine {
                 retained.pin(authority)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
             }
-            Ok(CapturedPortableSource { snapshot, retained_slabs: retained, block_slab_ids, pending })
+            Ok(CapturedPortableSource { snapshot, retained_slabs: retained, block_slab_ids, pending, anchor: anchor_sequence })
         })
     }
 
@@ -207,32 +213,98 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Result<PortableCheckpointImage, std::io::Error> {
-        self.export_portable_checkpoint_index_inner(shard_id, false)
+        self.export_portable_checkpoint_index_inner(shard_id, false, false)
     }
 
     pub(crate) fn export_file_checkpoint_index(
         &self,
         shard_id: ShardId,
     ) -> Result<PortableCheckpointImage, std::io::Error> {
-        self.export_portable_checkpoint_index_inner(shard_id, true)
+        self.export_portable_checkpoint_index_inner(shard_id, true, false)
+    }
+
+    /// Export the shard's index and the log records its slabs do not cover, writing nothing: no value
+    /// is moved onto a slab. The image names every log-resident value by its log address and carries
+    /// the records those addresses resolve into (see [`PortableCheckpointImage::log_tail`]), so a peer
+    /// that gets the slabs, the index and the tail can read every value.
+    pub(crate) fn export_portable_checkpoint_index_shipping_log_tail(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<PortableCheckpointImage, std::io::Error> {
+        self.export_portable_checkpoint_index_inner(shard_id, false, true)
+    }
+
+    /// The framed records of this shard's live log, from its first retained record up to `anchor`, in
+    /// sequence order: the whole log the leader still holds, as a snapshot of a partition carries the
+    /// partition's whole log, not a range of it.
+    ///
+    /// The index names a log-resident value by a sentinel slab and a ticket, and says nothing of WHERE
+    /// in the log it is: that is the placement map (`wal_resident_blocks`, a log id and a sequence per
+    /// block). Every placement in it is at or below the anchor and inside the live log, so shipping the
+    /// whole live log covers every address without choosing a start. The records after the anchor are
+    /// not part of this image and are left out.
+    fn collect_log_tail(
+        &self,
+        shard_id: ShardId,
+        _snapshot: &ShardState,
+        anchor: Option<u64>,
+    ) -> Result<Vec<Vec<u8>>, std::io::Error> {
+        // The log is made durable before it is read for shipping, as a partition's log is committed
+        // before its files are copied. This appends no record and writes no block.
+        self.wal_store.flush(shard_id).map_err(std::io::Error::other)?;
+        let Some(anchor) = anchor else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the shard names log-resident values and has no checkpoint anchor to ship them up to",
+            ));
+        };
+        let (records, truncated) = self
+            .wal_store
+            .scan_decoded(shard_id, 0, u64::MAX, u64::MAX)
+            .map_err(std::io::Error::other)?;
+        if truncated {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the log tail could not be read in one window; retry after writes settle",
+            ));
+        }
+        let records: Vec<_> = records.into_iter().filter(|(_, record)| record.sequence <= anchor).collect();
+        // THE TAIL MUST END AT THE ANCHOR. A peer stamps its applied frontier from the last record it
+        // is given and numbers its own next write after it; a tail that stopped short of the anchor
+        // would let that write reuse a sequence the image already covers.
+        if records.last().map(|(_, record)| record.sequence) != Some(anchor) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the log tail does not end at the checkpoint anchor; retry after writes settle",
+            ));
+        }
+        records
+            .into_iter()
+            .map(|(_, record)| crate::wal::encode_wal_line(&record).map_err(std::io::Error::other))
+            .collect()
     }
 
     /// Export the shard's index for a peer that gets the slabs and this index and NO write-ahead
     /// log. Before it encodes, it moves every value the log still holds onto a slab (the
     /// materialiser for strings, the compaction drain for the rest), and loops until nothing it
     /// would export names a log-resident address.
+    ///
+    /// With `ship_log_tail` it moves nothing instead: the log-resident values stay where they are, the
+    /// sentinel slab is dropped from the slabs the image names, and the records they live in travel
+    /// with the image.
     fn export_portable_checkpoint_index_inner(
         &self,
         shard_id: ShardId,
         stamp_local_frontier: bool,
+        ship_log_tail: bool,
     ) -> Result<PortableCheckpointImage, std::io::Error> {
-        let drain = !skip_portable_checkpoint_drain();
+        let drain = !ship_log_tail && !skip_portable_checkpoint_drain();
         if drain {
             self.materialize_synthetic_blocks(shard_id);
         }
         let mut previous_pending = None;
         loop {
-            let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending } =
+            let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending, anchor } =
                 self.capture_portable_source(shard_id, stamp_local_frontier)?;
             // This cursor belongs to the receiver's previous local image and is
             // never a statement about the producer's new checkpoint stream.
@@ -240,6 +312,21 @@ impl TemporalEngine {
             let index_bytes = serialize_index(&snapshot);
             let (start_routing_bucket, end_routing_bucket) = snapshot.routing_range();
             if pending.is_empty() || !drain {
+                // THE SENTINEL SLAB HAS NO BYTES TO SHIP: the records carry what it stands for.
+                let (block_slab_ids, log_tail) = if ship_log_tail {
+                    let log_tail = if pending.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.collect_log_tail(shard_id, &snapshot, anchor)?
+                    };
+                    let slabs = block_slab_ids
+                        .into_iter()
+                        .filter(|id| !crate::wal_record::is_wal_resident(*id))
+                        .collect();
+                    (slabs, log_tail)
+                } else {
+                    (block_slab_ids, Vec::new())
+                };
                 return Ok(PortableCheckpointImage {
                     index_bytes,
                     local_wal_frontier: snapshot.applied_wal_sequence,
@@ -250,6 +337,7 @@ impl TemporalEngine {
                         end_routing_bucket,
                     },
                     retained_slabs,
+                    log_tail,
                 });
             }
             if previous_pending.is_some_and(|count| pending.len() >= count) {
