@@ -219,3 +219,32 @@ The shared-only amplification was close to the explicit 128 KiB / 32 KiB
 trial. Fresh-process recovery with both overrides unset passed exact list,
 feature, sequence, queued and dumped state checks, and both datanodes had
 zero files under the served roots.
+
+
+## Combined shared-only validation
+
+TemporalStore 965727066 combined #3964, #3986 and #3988. MatrixObject
+3e727d36 combined #837, #838 and #839. The paired data-Raft arm used the
+same TemporalStore binary. Both segment overrides were unset. Latency,
+throughput and I/O are medians of three rounds. Allocations were measured
+separately in one instrumented round per cell.
+
+| Clients | Mode | Writes/s | Write p99 | Warm read p99 | Process write bytes / payload byte | Allocator calls / write | Requested heap bytes / write |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Shared-only | 80.7 | 24.135 ms | 0.209 ms | 52.74 | 3,906 | 862,515 |
+| 1 | Data-Raft | 58.9 | 27.139 ms | 0.305 ms | 66.98 | 891 | 155,757 |
+| 8 | Shared-only | 78.4 | 185.730 ms | 0.591 ms | 52.77 | 4,004 | 898,280 |
+| 8 | Data-Raft | 241.7 | 49.410 ms | 0.888 ms | 21.52 | 390 | 106,712 |
+
+Compared with the earlier d26e2358 shared-only repeat, the combined run
+measured about 30% fewer process write bytes per payload byte and 47–51%
+fewer allocation calls per write. This is an across-run comparison.
+The paired data-Raft results show that the eight-client write throughput,
+p99, amplification and allocation gaps remain.
+
+The combined release build passed fresh-process crash recovery for lists,
+features, sequences, queued writes, dumped state and multi-chunk and batch
+attachments. Interrupted attachment replacement preserved the old bytes.
+Deletion and inventory checks passed and both node instances had zero
+local files under the served roots. A separate 32-command batch trial
+measured 389.4 acknowledged writes/s and 27.250 ms median per request.
