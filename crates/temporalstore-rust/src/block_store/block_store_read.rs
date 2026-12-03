@@ -47,7 +47,19 @@ impl BlockStore {
         address: &ElementEntry,
         load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
     ) -> Result<Vec<u8>, BlockStoreError> {
-        if let Some(record) = cache.get(&key) {
+        let record = cache.get(&key);
+        self.read_block_with_cached_record(cache, key, address, record, load)
+    }
+
+    fn read_block_with_cached_record(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        address: &ElementEntry,
+        record: Option<Arc<[u8]>>,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        if let Some(record) = record {
             match self.decode_read_record(&record, address) {
                 Ok(payload) => return Ok(payload),
                 Err(_) => cache.remove_corrupt(&key),
@@ -59,6 +71,76 @@ impl BlockStore {
         Ok(payload)
     }
 
+    /// Fetch physical frames in cache windows. An empty position retains the
+    /// original point-read path, including when a batch probe fails.
+    pub(crate) fn read_block_cache_batch<'a>(
+        &self,
+        shard_id: crate::types::ShardId,
+        addresses: impl Iterator<Item = Option<&'a ElementEntry>> + Clone,
+    ) -> Option<Vec<Option<Result<Vec<u8>, BlockStoreError>>>> {
+        let cache = self.block_cache().filter(|cache| cache.supports_shared_batch())?;
+        if addresses.clone().flatten().take(2).count() < 2 {
+            return None;
+        }
+        let addresses: Vec<_> = addresses.collect();
+        let mut results = Vec::with_capacity(addresses.len());
+        results.resize_with(addresses.len(), || None);
+        const WINDOW: usize = 32;
+        for (window, output) in addresses.chunks(WINDOW).zip(results.chunks_mut(WINDOW)) {
+            #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+            if cache.has_durable_navy() {
+                self.read_durable_navy_batch(cache, shard_id, window, output);
+                continue;
+            }
+            let entries: Vec<_> = window.iter().enumerate().filter_map(|(position, address)| {
+                address.map(|address| (position, address, block_cache::BlockCache::key(
+                    self.store_id(), shard_id, address.block_slab_id(), address.offset(), address.length(),
+                )))
+            }).collect();
+            let keys: Vec<_> = entries.iter().map(|(_, _, key)| key.clone()).collect();
+            if keys.len() < 2 {
+                continue;
+            }
+            let Some(records) = cache.get_shared_batch(&keys) else { continue };
+            for ((position, address, key), record) in entries.into_iter().zip(records) {
+                output[position] = Some(self.read_block_with_cached_record(
+                    cache, key, address, record, || self.read_record(address),
+                ));
+            }
+        }
+        Some(results)
+    }
+
+    #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+    fn read_durable_navy_batch(
+        &self,
+        cache: &block_cache::BlockCache,
+        shard_id: crate::types::ShardId,
+        window: &[Option<&ElementEntry>],
+        output: &mut [Option<Result<Vec<u8>, BlockStoreError>>],
+    ) {
+        let Ok(_admission) = cache.admit_durable_navy_read() else { return };
+        // Capturing a slab fails when its incarnation is busy. Do not fall
+        // back to a point read until all authorities in this window are gone.
+        let entries: Vec<_> = window.iter().enumerate().filter_map(|(position, address)| {
+            let address = (*address)?;
+            let (key, authority) = self.capture_durable_cache_key(shard_id, address)?;
+            Some((position, address, key, authority))
+        }).collect();
+        let keys: Vec<_> = entries.iter().map(|(_, _, key, _)| key.clone()).collect();
+        if keys.len() < 2 {
+            return;
+        }
+        let Some(records) = cache.get_shared_batch(&keys) else { return };
+        for ((position, address, key, authority), record) in entries.into_iter().zip(records) {
+            output[position] = Some(self.read_block_with_cached_record(
+                cache, key, address, record, || {
+                    authority.read_durable_range(self, address.offset(), address.length())
+                },
+            ));
+        }
+    }
+
     /// Experimental read path for a cache directory dedicated to this store.
     #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
     pub(super) fn read_block_cached_durable(
@@ -67,6 +149,28 @@ impl BlockStore {
         shard_id: crate::types::ShardId,
         address: &ElementEntry,
     ) -> Result<Vec<u8>, BlockStoreError> {
+        let Some((key, authority)) = self.capture_durable_cache_key(shard_id, address) else {
+            return self.read(address);
+        };
+        #[cfg(target_os = "linux")]
+        let _admission = match cache.admit_durable_navy_read() {
+            Ok(admission) => admission,
+            Err(()) => {
+                drop(authority);
+                return self.read(address);
+            }
+        };
+        self.read_block_with_cache_key(cache, key, address, || {
+            authority.read_durable_range(self, address.offset(), address.length())
+        })
+    }
+
+    #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+    fn capture_durable_cache_key(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Option<(block_cache::BlockCacheKey, read_retention::SlabReadAuthority)> {
         let slab_id = address.block_slab_id();
         let descriptor = (|| {
             let catalog = self.catalog();
@@ -89,36 +193,21 @@ impl BlockStore {
             }
             Some((token.clone(), slab.physical_bytes, slab.verified_source_mtime_unix_ms))
         })();
-        let Some((token, size, modified_ms)) = descriptor else {
-            return self.read(address);
-        };
-        let Ok((authority, opened_token, metadata)) = self.capture_known_slab_read_with_metadata(slab_id) else {
-            return self.read(address);
-        };
+        let (token, size, modified_ms) = descriptor?;
+        let (authority, opened_token, metadata) = self.capture_known_slab_read_with_metadata(slab_id).ok()?;
         let (device, inode) = metadata.identity();
         if token != opened_token || !metadata.is_file() || metadata.len() != size || inode == 0
             || modified_ms.is_some_and(|expected| {
                 metadata.modified().ok().and_then(system_time_unix_ms) != Some(expected)
             })
         {
-            drop(authority);
-            return self.read(address);
+            return None;
         }
         let key = block_cache::BlockCache::verified_durable_slab_key(
             &token, size, (device, inode), metadata.times(), shard_id, slab_id,
             address.offset(), address.length(),
         );
-        #[cfg(target_os = "linux")]
-        let _admission = match cache.admit_durable_navy_read() {
-            Ok(admission) => admission,
-            Err(()) => {
-                drop(authority);
-                return self.read(address);
-            }
-        };
-        self.read_block_with_cache_key(cache, key, address, || {
-            authority.read_durable_range(self, address.offset(), address.length())
-        })
+        Some((key, authority))
     }
 
     /// The block's record exactly as it sits in the slab: header, checksum and payload.
