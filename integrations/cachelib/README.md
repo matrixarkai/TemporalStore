@@ -131,6 +131,13 @@ keys restored from a clean checkpoint and uses point I/O for keys written
 since startup. Benchmark the expected workload on your storage before
 enabling the option.
 
+Set `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` to enable slab-backed
+MatrixCache DRAM. Add workload-specific slot sizes with
+`TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES=4096,8192`.
+Sizes are in bytes, must be multiples of eight, and must be between
+64 bytes and 4 MiB. An allocation uses the smallest configured slot
+that fits the full cached record, including its header.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
