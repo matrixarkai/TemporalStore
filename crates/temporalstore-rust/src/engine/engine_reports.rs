@@ -3085,6 +3085,9 @@ pub struct PeriodicIndexGcTiming {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageIndexGcReport {
+    /// Internal stage accounting, never part of the report wire format.
+    #[serde(skip)]
+    pub active_validation_frames: usize,
     pub shard_id: ShardId,
     pub enabled: bool,
     pub applied: bool,

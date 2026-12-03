@@ -12,6 +12,8 @@ use thiserror::Error;
 
 mod background_flush;
 mod catalog_prefix_gc;
+mod active_validation;
+mod recovery_publication;
 mod live_share;
 mod storage;
 #[cfg(test)]
@@ -27,6 +29,11 @@ use storage::{
 };
 pub use storage::{serve_index_log_from_object_store, stop_serving_index_log};
 pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
+pub(crate) use active_validation::{ActiveValidationStep, PreparedActiveValidation};
+#[cfg(test)]
+pub(crate) use active_validation::{BEFORE_ACTIVE_SCAN, BEFORE_ACTIVE_FD_DROP, BEFORE_SURVIVOR_BARRIER};
+#[cfg(test)]
+pub(crate) use recovery_publication::{BEFORE_RECOVERY_METADATA_ADOPTION, take_recovery_metadata_adoptions_for_test};
 #[cfg(test)]
 pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
 
@@ -2776,11 +2783,15 @@ pub struct LocalIndexLogStore {
 struct IndexStreams {
     // Handles are stable. Release the registry guard before using a writer.
     handles: crate::engine::shard_table::ShardTable<Arc<IndexStreamHandle>>,
+    active_validation_files: Arc<AtomicUsize>,
+    active_rewrite_bytes: Arc<AtomicUsize>,
+    active_rewrite_cleanup_failed: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
 struct IndexStreamHandle {
     writer: Arc<Mutex<IndexLogInner>>,
+    validation_in_flight: AtomicBool,
     counters: Arc<IndexStreamCounters>,
     flush: Arc<std::sync::OnceLock<Arc<background_flush::StreamFlush>>>,
     /// The shard's current index meta. `None` until seeded from the log's last meta record.
@@ -2795,6 +2806,12 @@ struct IndexStreamHandle {
     /// fold and extended by every append; pruned against the base's anchor when read. A leaf lock:
     /// nothing else is taken while it is held.
     bucket_dumps: Arc<Mutex<Vec<(u64, u64)>>>,
+}
+
+#[derive(Clone, Copy)]
+enum GcCaptureCut {
+    Catalog(u64),
+    BucketFrontier { wal: u64, index: u64 },
 }
 
 #[derive(Debug)]
@@ -2834,9 +2851,9 @@ struct SealedPieceFact {
 /// up to date as pieces are sealed and unlinked, so the gate reads them instead of adding them up.
 ///
 /// The totals are RUNNING, not cached: every push and pop adjusts them, the way an append-time
-/// counter is kept, and there is no walk for them to go stale against. `ends` holds the cumulative
-/// (records, bytes) through each piece, counted from when the ledger was built; `base` is the
-/// cumulative value before the front piece, so a prefix sum is a subtraction and a pop is O(1).
+/// counter is kept, and there is no walk for them to go stale against. `ends` holds cumulative
+/// record spans. Mutable byte totals use a fixed-depth ordinal sum tree: replacing an interior
+/// piece updates at most 65 nodes, never every later cumulative end. No file or payload lives there.
 ///
 /// `irregular` counts what would make that prefix arithmetic wrong: a piece whose name does not
 /// parse, and each neighbouring pair whose spans are not in order. While it is zero, every piece
@@ -2846,10 +2863,52 @@ struct SealedPieceFact {
 #[derive(Debug, Default)]
 struct SealedLedger {
     facts: VecDeque<SealedPieceFact>,
-    ends: VecDeque<(u64, u64)>,
-    base: (u64, u64),
+    ends: VecDeque<u64>,
+    base: u64,
+    first_ordinal: u64,
+    byte_totals: PieceBytes,
     named: usize,
     irregular: usize,
+}
+
+/// Owner-local metadata only. A point update and prefix query have fixed depth,
+/// and removing the front also prunes its empty branch (no retired ordinal leak).
+#[derive(Debug, Default)]
+struct PieceBytes(Option<Box<PieceByteNode>>);
+
+#[derive(Debug, Default)]
+struct PieceByteNode {
+    total: u128,
+    children: [Option<Box<PieceByteNode>>; 2],
+}
+
+impl PieceBytes {
+    fn set(&mut self, ordinal: u64, bytes: u64) {
+        fn write(slot: &mut Option<Box<PieceByteNode>>, bits: u32, key: u64, bytes: u64) {
+            if slot.is_none() && bytes == 0 { return; }
+            let node = slot.get_or_insert_with(Default::default);
+            if bits == 0 { node.total = u128::from(bytes); }
+            else {
+                let side = ((key >> (bits - 1)) & 1) as usize;
+                write(&mut node.children[side], bits - 1, key, bytes);
+                node.total = node.children.iter().flatten().map(|child| child.total).sum();
+            }
+            if node.total == 0 { *slot = None; }
+        }
+        write(&mut self.0, 64, ordinal, bytes);
+    }
+
+    fn before(&self, exclusive: u64) -> u64 {
+        let mut node = self.0.as_deref();
+        let mut total = 0u128;
+        for bit in (0..64).rev() {
+            let Some(held) = node else { break; };
+            let side = ((exclusive >> bit) & 1) as usize;
+            if side == 1 { total += held.children[0].as_ref().map_or(0, |child| child.total); }
+            node = held.children[side].as_deref();
+        }
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
 }
 
 impl SealedLedger {
@@ -2864,10 +2923,10 @@ impl SealedLedger {
 
     fn push_back(&mut self, fact: SealedPieceFact) {
         let before = self.ends.back().copied().unwrap_or(self.base);
-        self.ends.push_back((
-            before.0.saturating_add(Self::held_records(&fact)),
-            before.1.saturating_add(fact.bytes),
-        ));
+        self.ends.push_back(before.saturating_add(Self::held_records(&fact)));
+        let ordinal = self.first_ordinal.checked_add(self.facts.len() as u64).expect("sealed ordinal exhausted");
+        assert!(ordinal < u64::MAX, "sealed ordinal exhausted");
+        self.byte_totals.set(ordinal, fact.bytes);
         if fact.span.is_some() {
             self.named += 1;
         } else {
@@ -2884,6 +2943,8 @@ impl SealedLedger {
     fn pop_front(&mut self) -> Option<SealedPieceFact> {
         let fact = self.facts.pop_front()?;
         self.base = self.ends.pop_front().expect("one cumulative end per sealed piece");
+        self.byte_totals.set(self.first_ordinal, 0);
+        self.first_ordinal = self.first_ordinal.checked_add(1).expect("sealed ordinal exhausted");
         if fact.span.is_some() {
             self.named -= 1;
         } else {
@@ -2909,6 +2970,28 @@ impl SealedLedger {
         self.facts.front()
     }
 
+    fn containing(&self, sequence: u64) -> Option<&SealedPieceFact> {
+        if self.irregular != 0 { return None; }
+        let index = self.facts.partition_point(|fact| fact.span.expect("regular ledger").end <= sequence);
+        self.facts.get(index).filter(|fact| fact.span.is_some_and(|span| span.start <= sequence))
+    }
+
+    fn at_or_after(&self, sequence: u64) -> Option<&SealedPieceFact> {
+        if self.irregular != 0 { return None; }
+        let index = self.facts.partition_point(|fact| fact.span.expect("regular ledger").end <= sequence);
+        self.facts.get(index)
+    }
+
+    fn replace_piece_bytes(&mut self, sequence: u64, path: &Path, old: u64, new: u64) -> bool {
+        if self.irregular != 0 || new > old { return false; }
+        let index = self.facts.partition_point(|fact| fact.span.expect("regular ledger").end <= sequence);
+        let Some(piece) = self.facts.get_mut(index) else { return false; };
+        if piece.path != path || piece.bytes != old || !piece.span.is_some_and(|span| span.start <= sequence) { return false; }
+        self.byte_totals.set(self.first_ordinal + index as u64, new);
+        piece.bytes = new;
+        true
+    }
+
     fn iter(&self) -> std::collections::vec_deque::Iter<'_, SealedPieceFact> {
         self.facts.iter()
     }
@@ -2920,7 +3003,7 @@ impl SealedLedger {
     /// Cumulative (records, bytes) of the first `count` pieces.
     fn prefix(&self, count: usize) -> (u64, u64) {
         let end = if count == 0 { self.base } else { self.ends[count - 1] };
-        (end.0 - self.base.0, end.1 - self.base.1)
+        (end - self.base, self.byte_totals.before(self.first_ordinal + count as u64))
     }
 
     /// On-disk bytes of every sealed piece.
@@ -3008,6 +3091,12 @@ struct IndexLogInner {
     active_gate_records_by_shard: HashMap<ShardId, ActiveIndexGateRecords>,
     /// Changes whenever this writer invalidates the mutable piece, including failed renames.
     active_piece_epoch: Arc<()>,
+    recovery_epoch: Arc<()>,
+    recovery_mutations: Arc<AtomicUsize>,
+    // Weak metadata handoff only: the cursor owns its files and never owns this writer.
+    validation_source: std::sync::Weak<Mutex<active_validation::SourceLocation>>,
+    // Last physically written frame, not the sequence assigned to queued records.
+    active_written_tip: Option<(PathBuf, u64, u64)>,
     /// The piece being written: its path and on-disk length, MAINTAINED rather than asked of the
     /// filesystem. Set from one `stat` the first time it is needed after the stream opens or the
     /// piece is replaced (roll, rewrite), then advanced by every append. See `active_piece_len`.
@@ -3171,6 +3260,7 @@ impl IndexLogInner {
         inventory: &IndexGcInventory,
         result: Result<IndexGcRemovedPrefix, IndexLogError>,
     ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        self.recovery_epoch = Arc::new(());
         let shard_id = self.shard_id;
         if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
             match &result {
@@ -3293,7 +3383,15 @@ impl IndexLogInner {
     }
 
     fn invalidate_active_piece(&mut self) {
+        self.recovery_epoch = Arc::new(());
+        if let Some(source) = self.validation_source.upgrade() {
+            let mut source = source.lock().expect("Index validation location poisoned");
+            if matches!(&*source, active_validation::SourceLocation::Active { .. }) {
+                *source = active_validation::SourceLocation::Stale;
+            }
+        }
         self.active_piece_epoch = Arc::new(());
+        self.active_written_tip = None;
         self.file_durability = None;
         self.active_span_by_shard.remove(&self.shard_id);
         self.active_gate_records_by_shard.remove(&self.shard_id);
@@ -3305,6 +3403,9 @@ impl IndexLogInner {
     ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
         self.check_append_fence()?;
         let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span);
+        if let Ok(Some(sealed)) = &result {
+            self.note_validation_seal(path, length, *sealed);
+        }
         if !matches!(&result, Ok(None)) {
             // A failed parent sync can follow a successful rename. Invalidate
             // before releasing the writer, including on the error path.
@@ -3314,6 +3415,18 @@ impl IndexLogInner {
             self.sealed_ledger_by_shard.remove(&self.shard_id);
         }
         result
+    }
+
+    fn note_validation_seal(&self, path: &Path, length: u64, span: IndexSegmentSpan) {
+        if let Some(source) = self.validation_source.upgrade() {
+            let mut source = source.lock().expect("Index validation location poisoned");
+            if matches!(&*source, active_validation::SourceLocation::Active { path: held, epoch }
+                if held == path && Arc::ptr_eq(epoch, &self.active_piece_epoch)) {
+                *source = active_validation::SourceLocation::Sealed {
+                    path: sealed_index_log_path(&self.root, self.shard_id, span), span, end: length,
+                };
+            }
+        }
     }
 
     fn check_append_fence(&self) -> Result<(), IndexLogError> {
@@ -3747,6 +3860,10 @@ impl LocalIndexLogStore {
                 active_span_by_shard: HashMap::new(),
                 active_gate_records_by_shard: HashMap::new(),
                 active_piece_epoch: Arc::new(()),
+                recovery_epoch: Arc::new(()),
+                recovery_mutations: Arc::default(),
+                validation_source: Default::default(),
+                active_written_tip: None,
                 active_len_by_shard: HashMap::new(),
                 sealed_ledger_by_shard: HashMap::new(),
                 catalog_prefix_cursor: None,
@@ -3764,6 +3881,7 @@ impl LocalIndexLogStore {
             }));
             Arc::new(IndexStreamHandle {
                 writer,
+                validation_in_flight: AtomicBool::new(false),
                 counters,
                 flush,
                 meta: Arc::new(Mutex::new(None)),
@@ -3845,6 +3963,14 @@ impl LocalIndexLogStore {
         durable: bool,
         change: impl FnOnce(&mut MetaItem),
     ) -> Result<(MetaItem, u64), IndexLogError> {
+        self.on_meta_update_with_capture(shard_id, durable, change, false)
+            .map(|(meta, sequence, _)| (meta, sequence))
+    }
+
+    fn on_meta_update_with_capture(
+        &self, shard_id: ShardId, durable: bool, change: impl FnOnce(&mut MetaItem),
+        capture_frontier: bool,
+    ) -> Result<(MetaItem, u64, Option<CatalogIndexGc>), IndexLogError> {
         let slot = self.meta_slot(shard_id);
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let mut meta = match cached.as_ref() {
@@ -3856,12 +3982,24 @@ impl LocalIndexLogStore {
         meta.timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let sequence = self.append_delta_inner(
+        let mut authority = None;
+        let capture = capture_frontier.then_some((GcCaptureCut::BucketFrontier {
+            wal: meta.dumped_wal_sequence, index: meta.dumped_index_sequence,
+        }, &mut authority));
+        let appended = self.append_delta_inner(
             shard_id, Vec::new(), Vec::new(), None, Some(meta.clone()), false.into(), durable,
-            Relocation::default(), None, None,
-        )?;
+            Relocation::default(), None, capture,
+        );
+        let sequence = match appended {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                let retired = cached.take();
+                drop(cached); drop(retired);
+                return Err(error);
+            }
+        };
         *cached = Some(meta.clone());
-        Ok((meta, sequence))
+        Ok((meta, sequence, authority))
     }
 
     /// THE DUMPED LOG ID, set by the storage manager once a dump's blocks are durable:
@@ -3884,6 +4022,16 @@ impl LocalIndexLogStore {
             meta.dumped_index_sequence = index_sequence;
         })?;
         Ok(sequence)
+    }
+
+    pub(crate) fn set_dumped_frontier_for_gc(
+        &self, shard: ShardId, wal: u64, index: u64,
+    ) -> Result<(u64, Option<CatalogIndexGc>), IndexLogError> {
+        let (_, sequence, authority) = self.on_meta_update_with_capture(shard, true, |meta| {
+            meta.dumped_wal_sequence = wal;
+            meta.dumped_index_sequence = index;
+        }, true)?;
+        Ok((sequence, authority))
     }
 
     /// THE SHARD'S SLABS, recorded as one meta record: replaces the slab list, bumps
@@ -4236,18 +4384,29 @@ impl LocalIndexLogStore {
         // disabled-log return below is inside the class so a store with the log off reports a
         // measured zero rather than an absent one.
         crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::IndexLogDelta, || {
-            self.append_delta_inner(
+            // Explicit metadata appends share the same order as all other Meta
+            // producers. A recovery projection must not overwrite a newer one.
+            let upsert = upsert.into();
+            let proposed = meta.clone();
+            let slot = meta.as_ref().map(|_| self.meta_slot(shard_id));
+            let mut cached = slot.as_ref().map(|slot| slot.lock().expect("index meta lock poisoned"));
+            let result = self.append_delta_inner(
                 shard_id,
                 items,
                 key_states,
                 applied_wal_sequence,
                 meta,
-                upsert.into(),
+                upsert,
                 durable,
                 Relocation::default(),
                 None,
                 None,
-            )
+            );
+            let retired = cached.as_mut().map(|cached|
+                std::mem::replace(&mut **cached, if result.is_ok() { proposed } else { None }));
+            drop(cached);
+            drop(retired);
+            result
         })
     }
 
@@ -4273,11 +4432,19 @@ impl LocalIndexLogStore {
         let anchor = meta.start_wal_sequence;
         let appended = meta.clone();
         let mut authority = None;
-        let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((captured_through, &mut authority));
-        let sequence = self.append_delta_inner(
+        let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((GcCaptureCut::Catalog(captured_through), &mut authority));
+        let written = self.append_delta_inner(
             shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false.into(), true,
             Relocation::default(), None, capture,
-        )?;
+        );
+        let sequence = match written {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                let retired = cached.take();
+                drop(cached); drop(retired);
+                return Err(error);
+            }
+        };
         *cached = Some(appended);
         Ok((sequence, authority))
     }
@@ -4360,7 +4527,7 @@ impl LocalIndexLogStore {
         durable: bool,
         relocation: Relocation,
         expiry_wal: Option<&crate::wal::LocalWriteAheadLogStore>,
-        catalog_gc: Option<(u64, &mut Option<CatalogIndexGc>)>,
+        catalog_gc: Option<(GcCaptureCut, &mut Option<CatalogIndexGc>)>,
     ) -> Result<u64, IndexLogError> {
         if bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(0);
@@ -4510,11 +4677,21 @@ impl LocalIndexLogStore {
             let ticket = active.gate.register_write();
             (active, ticket)
         });
-        let catalog_origin = catalog_gc.as_ref().and_then(|(captured_through, _)| {
-            CatalogIndexGc::capture(
-                &self.streams, shard_id, &file, record.applied_wal_sequence?,
-                next_sequence, *captured_through,
-            )
+        let catalog_origin = catalog_gc.as_ref().and_then(|(request, _)| {
+            match *request {
+                GcCaptureCut::Catalog(through) => CatalogIndexGc::capture(
+                    &self.streams, shard_id, &file, record.applied_wal_sequence?, next_sequence, through,
+                ),
+                GcCaptureCut::BucketFrontier { wal, index } => {
+                    if !record.meta.as_ref().is_some_and(|meta|
+                        meta.dumped_wal_sequence == wal && meta.dumped_index_sequence == index) { return None; }
+                    CatalogIndexGc::recorded_frontier(
+                        &self.streams, shard_id, &file, &active, &inner.active_piece_epoch,
+                        next_sequence, wal, index,
+                        (if rolled { 0 } else { active_len }).saturating_add(written_len),
+                    )
+                }
+            }
         });
         drop(inner);
         if let Some((active, ticket)) = barrier {
@@ -4644,7 +4821,7 @@ impl LocalIndexLogStore {
         base_anchor: u64,
         take: impl FnMut(IndexDeltaRecord),
     ) -> Result<(), IndexLogError> {
-        self.walk_delta_records(shard_id, retain_after_sequence, base_anchor, IndexReadMode::Locked, take)
+        self.walk_delta_records(shard_id, retain_after_sequence, base_anchor, IndexReadMode::Locked, take, None)
             .map(|_| ())
     }
 
@@ -4658,7 +4835,7 @@ impl LocalIndexLogStore {
             if is_relocation_record(&record) {
                 take(record);
             }
-        })
+        }, None)
     }
 
     pub(crate) fn recover_delta_records(
@@ -4667,15 +4844,19 @@ impl LocalIndexLogStore {
         mut take: impl FnMut(&IndexDeltaRecord),
     ) -> Result<Option<MetaItem>, IndexLogError> {
         let mut latest = None;
+        let mut latest_meta = None;
+        let mut publication = None;
         // Catalog metadata can precede the base anchor, so read the retained prefix once.
         self.walk_delta_records(shard_id, 0, 0, IndexReadMode::CapturedPrefix, |record| {
             take(&record);
             if let Some(meta) = record.meta {
+                latest_meta = Some(meta.clone());
                 if !meta.slabs.is_empty() {
                     latest = Some(meta);
                 }
             }
-        })?;
+        }, Some(&mut publication))?;
+        if let Some(publication) = publication { publication.publish(latest_meta); }
         Ok(latest)
     }
 
@@ -4686,9 +4867,17 @@ impl LocalIndexLogStore {
         base_anchor: u64,
         mode: IndexReadMode,
         mut take: impl FnMut(IndexDeltaRecord),
+        recovery_target: Option<&mut Option<recovery_publication::Publication>>,
     ) -> Result<CapturedRelocations, IndexLogError> {
         let capture_relocations = mode != IndexReadMode::Locked;
-        let stream = self.stream(shard_id);
+        let handle = self.handle(shard_id);
+        let stream = Arc::clone(&handle.writer);
+        let mut tally = IndexLogReadTally::start();
+        let mut active_tally = IndexLogReadTally::start();
+        // Declared before the writer: retained descriptors/metadata drop after
+        // its guard on every early error, not only the success path.
+        let mut recovery = None;
+        let mut active_capture = None;
         let mut inner = if capture_relocations {
             let mut inner = stream.lock().expect("index log lock poisoned");
             flush_queued_locked(&mut inner)?;
@@ -4724,16 +4913,24 @@ impl LocalIndexLogStore {
         // below is what refuses a holed delta stream, and per-piece it would stop seeing a hole
         // that falls on a boundary -- which is the only new place a hole can appear.
         let mut last_sequence = 0_u64;
-        let paths = index_log_segment_paths(&inner.root, shard_id);
+        let paths = if mode == IndexReadMode::CapturedPrefix && recovery_target.is_some() {
+            let (capture, paths) = recovery_publication::Capture::begin(&inner, Arc::clone(&handle), truncated_before)?;
+            recovery = Some(capture);
+            paths
+        } else { index_log_segment_paths(&inner.root, shard_id) };
         // Retain the mutable piece before yielding. Sealed pieces can be opened one at a time;
         // a missing sealed piece aborts capture instead of certifying an incomplete prefix.
-        let mut tally = IndexLogReadTally::start();
-        let mut active_tally = IndexLogReadTally::start();
         let active_path = if capture_relocations { paths.last().cloned() } else { None };
-        let mut active_capture = if let Some(path) = active_path.as_ref().filter(|path| storage::exists(&path)) {
-            let file = open_index_log_read(path, &mut active_tally)?;
-            let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
-            Some((file, identity))
+        active_capture = if let Some(path) = active_path.as_ref() {
+            match open_index_log_read(path, &mut active_tally) {
+                Ok(file) => {
+                    let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
+                    if let Some(recovery) = &mut recovery { recovery.active_opened(&identity); }
+                    Some((file, identity))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
         } else { None };
         for path in paths {
             // From the NAME, before the `exists` probe and before the open, so a declined piece
@@ -4753,6 +4950,11 @@ impl LocalIndexLogStore {
                     // somehow ran backwards must not turn a load that succeeds today into one
                     // that fails.
                     last_sequence = last_sequence.max(span.end.saturating_sub(1));
+                    if let Some(recovery) = &mut recovery {
+                        drop(inner);
+                        recovery.skip(&path, span);
+                        inner = stream.lock().expect("index log lock poisoned");
+                    }
                     continue;
                 }
             }
@@ -4770,6 +4972,7 @@ impl LocalIndexLogStore {
             let prefix_bytes = identity.as_ref().map_or(u64::MAX, |identity| identity.len);
             let mut reader = BufReader::new(file.take(prefix_bytes));
             let mut reflection = PieceReflection::default();
+            let mut consumed = 0u64;
             // The open handle owns a fixed prefix. Decode and model folding need no append lock.
             let held_log = if capture_relocations { drop(inner); None } else { Some(inner) };
             // Read by FRAME, not by line. A record's payload may be binary, and a binary payload
@@ -4777,7 +4980,9 @@ impl LocalIndexLogStore {
             // and, being `lines()`, would also demand it be valid UTF-8. `read_frame` takes the
             // length the frame declares instead, and reads text-framed and legacy unframed
             // records unchanged. Streaming keeps memory bounded by the largest record.
-            while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader)? {
+            while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
+                consumed = consumed.saturating_add(frame_bytes as u64);
+                if let Some(recovery) = &mut recovery { recovery.frame(&path, frame_bytes, &payload); }
                 // Before the `continue` below, not after it: a frame this walk passes over is
                 // still a frame this walk read off the disk, and that is what the probe counts.
                 #[cfg(test)]
@@ -4800,6 +5005,7 @@ impl LocalIndexLogStore {
                     continue;
                 }
                 let mut record: IndexDeltaRecord = decode_index_payload(payload)?;
+                if let Some(recovery) = &mut recovery { recovery.delta(&path, &record); }
                 if capture_relocations {
                     if record.sequence > through_sequence {
                         return Err(IndexLogError::Corruption(
@@ -4877,10 +5083,10 @@ impl LocalIndexLogStore {
                     take(record);
                 }
             }
-            if let Some(identity) = identity {
+            if let Some(identity) = identity.as_ref() {
                 let after = CapturedPieceIdentity::of(&reader.get_ref().get_ref().metadata()?)?;
                 let span = sealed_index_log_span(&path, shard_id);
-                let unchanged = if span.is_some() { identity == after }
+                let unchanged = if span.is_some() { identity == &after }
                     else { identity.permits_append(&after) };
                 if !unchanged {
                     return Err(IndexLogError::Corruption(
@@ -4889,19 +5095,26 @@ impl LocalIndexLogStore {
                 }
                 if let Some(span) = span.filter(|_| mode == IndexReadMode::CheckpointCapture) {
                     captured.pieces.push(CapturedRelocationPiece {
-                        path,
+                        path: path.clone(),
                         span,
-                        identity,
+                        identity: identity.clone(),
                         reflection,
                     });
                 }
             }
+            let file = reader.into_inner().into_inner();
+            if let (Some(recovery), Some(identity)) = (&mut recovery, identity.as_ref()) {
+                recovery.piece_finished(&path, consumed, identity, file);
+            } else { drop(file); }
             inner = match held_log {
                 Some(inner) => inner,
                 None => stream.lock().expect("index log lock poisoned"),
             };
         }
         drop(inner);
+        if let (Some(target), Some(recovery)) = (recovery_target, recovery) {
+            *target = recovery.finish();
+        }
         Ok(captured)
     }
 
@@ -5119,9 +5332,32 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         retain_from_sequence: u64,
     ) -> IndexLogGateSummary {
+        self.gate_summary_impl(shard_id, retain_from_sequence, true)
+    }
+
+    /// Periodic preparation measures the published physical extent, not queued work.
+    /// Pending writes remain the ordinary flusher's responsibility.
+    pub(crate) fn gate_summary_unflushed(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+    ) -> IndexLogGateSummary {
+        self.gate_summary_impl(shard_id, retain_from_sequence, false)
+    }
+
+    fn gate_summary_impl(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+        flush: bool,
+    ) -> IndexLogGateSummary {
         let stream = self.stream(shard_id);
         let mut retired_cache;
-        let mut inner = lock_stream_flushed(&stream);
+        let mut inner = if flush {
+            lock_stream_flushed(&stream)
+        } else {
+            stream.lock().expect("index log lock poisoned")
+        };
         if inner.failed_append.is_some() {
             return IndexLogGateSummary { shard_id, retain_from_sequence, ..Default::default() };
         }
@@ -5185,7 +5421,10 @@ impl LocalIndexLogStore {
                     drop(inner);
                     drop(retired_cache.take());
                     #[cfg(test)]
-                    if let Some(hook) = GATE_CAPTURED.with(|cell| cell.borrow_mut().take()) { hook(); }
+                    {
+                        let hook = GATE_CAPTURED.with(|cell| cell.borrow_mut().take());
+                        if let Some(hook) = hook { hook(); }
+                    }
                     let mut reader = BufReader::new(file.take(active_len));
                     let mut gate_records = Vec::new();
                     let mut cacheable = true;
@@ -5460,6 +5699,7 @@ impl LocalIndexLogStore {
         #[cfg(test)]
         let lock_span = probe::SweepLockSpan::new();
         flush_queued_locked(&mut inner)?;
+        let _recovery_change = recovery_publication::Mutation::begin(&mut inner);
         let root = inner.root.clone();
         let path = index_log_path(&root, shard_id);
         repair_index_gc_active_tail(&inner, shard_id, &path)?;
@@ -6694,6 +6934,7 @@ enum IndexReadMode {
 
 /// Only the checkpoint that consumed this capture may use it after durable publication.
 /// The sequence is not a load cursor and is never sufficient on its own to reclaim a piece.
+#[derive(Debug)]
 pub(crate) struct CapturedRelocations {
     store: usize,
     shard_id: ShardId,
@@ -6720,6 +6961,7 @@ impl CapturedRelocations {
     }
 }
 
+#[derive(Debug)]
 struct CapturedRelocationPiece {
     path: PathBuf,
     span: IndexSegmentSpan,
@@ -6727,7 +6969,7 @@ struct CapturedRelocationPiece {
     reflection: PieceReflection,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PieceReflection {
     max_wal: u64,
     unanchored_content: bool,
@@ -6896,6 +7138,7 @@ fn note_active_append(
     applied_wal_sequence: Option<u64>,
     carries_content: bool,
 ) {
+    inner.active_written_tip = Some((path.to_path_buf(), previous_len.saturating_add(written_len), sequence));
     note_active_gate_append(inner, shard_id, path, previous_len, written_len, sequence);
     inner
         .active_len_by_shard
@@ -7102,6 +7345,14 @@ fn roll_index_log_segment_at(
         return Ok(None);
     };
 
+    seal_index_log_segment_at(root, shard_id, path, span)?;
+    Ok(Some(span))
+}
+
+fn seal_index_log_segment_at(
+    root: &Path, shard_id: ShardId, path: &Path, span: IndexSegmentSpan,
+) -> Result<(), IndexLogError> {
+
     // Make the piece durable BEFORE sealing it. Index-log appends defer their fsync under the
     // single-barrier default, so the piece can hold bytes no barrier has covered -- and the next
     // barrier opens the piece being written, which after this rename is a different file. Sealing
@@ -7118,7 +7369,7 @@ fn roll_index_log_segment_at(
     let sealed = sealed_index_log_path(root, shard_id, span);
     storage::rename(path, &sealed)?;
     sync_parent_dir(&sealed)?;
-    Ok(Some(span))
+    Ok(())
 }
 
 struct IndexGcSealedPiece {

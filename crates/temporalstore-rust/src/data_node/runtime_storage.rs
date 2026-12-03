@@ -5127,15 +5127,18 @@ impl IndexGcStage<'_> {
             &options.raft_snapshot_refs,
         ) {
             Ok(Some(step)) => {
-                let pending = matches!(step, crate::index_log::CatalogPrefixStep::Pending);
-                let removed = matches!(step, crate::index_log::CatalogPrefixStep::Removed(_));
-                budget.spend(1);
+                let pending = step.is_pending();
+                let frames = step.physical_frames();
+                let active = matches!(&step, crate::index_log::CatalogPrefixStep::Active(_));
+                let removed = matches!(step, crate::index_log::CatalogPrefixStep::Removed(_)
+                    | crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Complete { .. }));
+                budget.spend(if active { frames as u64 } else { 1 });
                 cursor.frontier_seen = None;
                 self.count_run();
                 return (
                     StageStep {
                         progress: if pending { StageProgress::More } else { StageProgress::Done },
-                        work_done: u64::from(pending || removed),
+                        work_done: if active { frames as u64 } else { u64::from(pending || removed) },
                         status: Status::ok(),
                     },
                     index_step_report(shard, Status::ok(), started, true),
@@ -5144,6 +5147,13 @@ impl IndexGcStage<'_> {
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(shard_id = shard, %error, "resuming a covered index prefix failed");
+                cursor.frontier_seen = None;
+                budget.spend(options.index_gc_max_entries_per_round as u64);
+                let status = Status::error("index_gc_failed", error.to_string());
+                return (
+                    StageStep { progress: StageProgress::Done, work_done: 0, status: status.clone() },
+                    index_step_report(shard, status, started, true),
+                );
             }
         }
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
@@ -5151,11 +5161,13 @@ impl IndexGcStage<'_> {
             return idle();
         }
         let frontier = engine.index_log_store().dumped_wal_sequence(shard).ok().flatten();
+        let publication = engine.index_gc_image_marker(shard);
         #[cfg(test)]
         let memo_forgotten = INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let memo_forgotten = false;
-        if !memo_forgotten && cursor.frontier_seen == Some(frontier) {
+        if !memo_forgotten && cursor.frontier_seen == Some(frontier)
+            && cursor.publication_seen == Some(publication) {
             return idle();
         }
         #[cfg(test)]
@@ -5169,13 +5181,18 @@ impl IndexGcStage<'_> {
         record_index_stage_phase(&self.runtime.inner, "wal_plan", timing.wal_plan);
         record_index_stage_phase(&self.runtime.inner, "collect", timing.collect);
         self.count_run();
-        let pending = gc.skipped_reason == "covered sealed prefix continuation pending";
+        let pending = matches!(gc.skipped_reason.as_str(), "covered sealed prefix continuation pending"
+            | "active Index validation pending" | "active Index validation busy");
         cursor.frontier_seen = if gc.applied || pending { None } else { Some(frontier) };
-        budget.spend(gc.records_removed as u64);
+        cursor.publication_seen = Some(engine.index_gc_image_marker(shard));
+        let work = if gc.active_validation_frames != 0 {
+            gc.active_validation_frames as u64
+        } else { gc.records_removed as u64 };
+        budget.spend(work);
         (
             StageStep {
                 progress: if pending { StageProgress::More } else { StageProgress::Done },
-                work_done: gc.records_removed as u64,
+                work_done: work,
                 status: Status::ok(),
             },
             index_step_report(shard, Status::ok(), started, true),
@@ -5701,6 +5718,134 @@ mod wal_dump_stage_tests {
 #[cfg(test)]
 mod index_gc_stage_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_piece_survivors_report_more_between_files_before_the_idle_memo() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::seed_active_validation_for_test(root.path());
+        let log = engine.index_log_store();
+        for piece in 0..3u8 {
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+            log.refresh_meta(1).unwrap();
+            log.commit_queued(1).unwrap();
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+            let _placement = crate::engine::value_once_in_test(false);
+            for item in 0..6u8 {
+                assert!(engine.execute(crate::types::ExecuteRequest { shard_id: 1,
+                    command: crate::types::Command::StringSet { key: format!("stage-piece-{piece}-{item}"),
+                        value: vec![piece * 6 + item; 128] } }).status.ok);
+            }
+        }
+        engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+        engine.flush_shard_index(1);
+        assert!(log.validation_sealed_paths_for_test(1).len() >= 3);
+        let plan = engine.storage_wal_reclaim_plan(1, [], []);
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
+            crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Pending { physical_frames: 1 })));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: 3, ..Default::default() };
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = IndexGcCursor::default();
+        cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
+        let mut boundaries = 0;
+        let mut complete = false;
+        for _ in 0..4096 {
+            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+            let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+            assert!(step.status.ok && step.work_done <= 3);
+            if step.progress == StageProgress::Done { complete = true; break; }
+            assert_eq!(step.progress, StageProgress::More);
+            assert_eq!(cursor.frontier_seen, None);
+            assert!(engine.periodic_index_prefix_pending(1));
+            if engine.index_survivor_between_for_test(1).is_some() {
+                boundaries += 1;
+                assert_eq!(log.active_validation_files_for_test(), 0);
+                assert_eq!(log.active_rewrite_bytes_for_test(), 0);
+            }
+        }
+        assert!(complete && boundaries >= 2, "the actual stage must cross real piece boundaries");
+        assert!(!engine.periodic_index_prefix_pending(1));
+        drop(runtime); drop(log); drop(engine);
+        let fresh = TemporalEngine::with_local_dirs(1 << 20,
+            root.path().join("session-stage-cache"), root.path().join("blocks"), root.path().join("indexes"));
+        fresh.load_shard(1);
+        for piece in 0..3u8 {
+            for item in 0..6u8 {
+                assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                    command: crate::types::Command::StringGet { key: format!("stage-piece-{piece}-{item}") } }).response,
+                    crate::CommandResponse::Bytes { value: Some(vec![piece * 6 + item; 128]) });
+            }
+        }
+        for i in 0..32 {
+            assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringGet { key: format!("active-{i}") } }).response,
+                crate::CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_validation_resumes_before_idle_memo_and_reports_physical_more_work() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::seed_active_validation_for_test(root.path());
+        let log = engine.index_log_store();
+        let plan = engine.storage_wal_reclaim_plan(1, [], []);
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        let mark = log.active_validation_mark_for_test(1);
+        assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
+            crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Pending { physical_frames: 1 })));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: 2, ..Default::default() };
+        let mut cursor = IndexGcCursor::default();
+        cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
+        let context = StageContext { options: &options, plan: None };
+        let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+        let first = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+        assert_eq!(first.progress, StageProgress::More);
+        assert_eq!(first.work_done, 2);
+        assert!(first.status.ok);
+        assert_eq!(cursor.frontier_seen, None);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        let mut complete = false;
+        for _ in 0..128 {
+            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+            let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+            assert!(step.status.ok && step.work_done <= 2);
+            if step.progress == StageProgress::Done { complete = true; break; }
+            assert_eq!(step.progress, StageProgress::More);
+            assert_eq!(log.active_validation_mark_for_test(1), mark);
+        }
+        assert!(complete);
+        assert!(log.active_validation_mark_for_test(1) > mark);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        drop(runtime); drop(log); drop(engine);
+        let fresh = TemporalEngine::with_local_dirs(1 << 20,
+            root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
+        fresh.load_shard(1);
+        for i in 0..32 {
+            let response = fresh.execute(crate::types::ExecuteRequest {
+                shard_id: 1, command: crate::types::Command::StringGet { key: format!("active-{i}") },
+            });
+            assert!(response.status.ok);
+            assert_eq!(response.response, crate::CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+    }
 
     const SHARD: u64 = 1;
 

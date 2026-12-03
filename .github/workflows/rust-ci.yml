@@ -1746,6 +1746,72 @@ jobs:
           if-no-files-found: error
 
 
+      - name: Active Index validation continuation controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/active-index-validation-controls"
+          export TS_WAL_LEGACY_RECOVERY=false
+          passed=0
+          for selector in \
+            engine::persistence::active_validation_controls::a_real_base_grant_validates_a_fixed_extent_before_any_mark \
+            engine::persistence::active_validation_controls::compatible_dump_and_base_publications_keep_the_same_validation_progress \
+            engine::persistence::active_validation_controls::a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume \
+            engine::persistence::active_validation_controls::a_lower_follower_cut_and_a_real_roll_refuse_saved_active_eligibility \
+            engine::persistence::active_validation_controls::closing_an_owner_drops_the_scan_off_publication_and_writer_guards \
+            engine::persistence::active_validation_controls::late_corruption_or_a_torn_header_never_turns_a_partial_scan_into_a_mark \
+            engine::persistence::active_validation_controls::failed_publication_and_real_append_debt_release_pending_validation_without_a_mark \
+            engine::persistence::active_validation_controls::physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded \
+            engine::persistence::active_validation_controls::an_export_without_a_completed_recovery_root_cannot_authorize_periodic_retirement \
+            engine::persistence::active_validation_controls::a_survivor_recipient_barrier_allows_owner_and_peer_progress_and_copies_the_late_suffix \
+            engine::persistence::active_validation_controls::a_failed_real_recipient_barrier_cannot_retire_the_source_or_leak_its_admission \
+            engine::persistence::active_validation_controls::survivor_rewrite_crosses_a_retained_meta_without_reordering_its_typed_records \
+            engine::persistence::active_validation_controls::failed_postrename_sync_keeps_the_durable_recipient_and_the_old_read_descriptor \
+            engine::persistence::active_validation_controls::a_real_full_base_covers_feature_and_ttl_state_without_erasing_late_mutations \
+            engine::persistence::active_validation_controls::actual_compaction_placements_retire_only_after_the_consuming_base_is_durable \
+            engine::persistence::active_validation_controls::a_bucket_frontier_cannot_inherit_a_full_base_model_or_placement_decision \
+            engine::persistence::active_validation_controls::a_fixed_survivor_source_finishes_while_every_round_accepts_another_owner_write \
+            engine::persistence::active_validation_controls::sealing_does_not_flush_or_rename_accepted_queued_records_into_the_old_source \
+            engine::persistence::active_validation_controls::survivor_rewrite_restates_actual_latest_metadata_without_fresh_sequence_or_wal_anchor \
+            engine::persistence::active_validation_controls::a_lower_cut_after_the_source_seal_discards_progress_without_retiring_bytes \
+            engine::persistence::active_validation_controls::unload_after_a_real_source_seal_releases_the_cursor_before_same_id_recovery \
+            engine::persistence::active_validation_controls::a_fixed_session_rewrites_later_pieces_without_crossing_an_earlier_retained_claim \
+            index_log::active_validation::session_metadata_tests::middle_piece_replacement_keeps_all_prefix_totals_exact_and_prunes_retired_nodes \
+            data_node::runtime_storage::index_gc_stage_tests::multi_piece_survivors_report_more_between_files_before_the_idle_memo \
+            data_node::runtime_storage::index_gc_stage_tests::active_validation_resumes_before_idle_memo_and_reports_physical_more_work \
+            engine::persistence::active_validation_controls::actual_cold_owner_recovery_reuses_its_index_metadata_in_the_next_preparation \
+            index_log::recovery_publication::tests::a_real_recovery_pass_seeds_the_next_metadata_queries_without_another_scan \
+            index_log::recovery_publication::tests::periodic_metadata_queries_do_not_encode_or_drain_accepted_queued_records \
+            index_log::recovery_publication::tests::a_late_real_append_refuses_the_old_recovery_metadata_but_keeps_its_snapshot \
+            index_log::recovery_publication::tests::a_roll_before_metadata_adoption_preserves_the_successor_writer_cache \
+            index_log::recovery_publication::tests::explicit_metadata_writers_and_recovery_share_the_same_cache_order \
+            index_log::recovery_publication::tests::recovery_during_an_actual_detached_sweep_cannot_publish_a_partial_inventory \
+            index_log::recovery_publication::tests::incomplete_eof_and_real_rollback_debt_never_become_recovery_metadata
+          do
+            log="$RUNNER_TEMP/active-index-validation-controls/${selector##*::}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 33
+
+      - name: Archive active Index validation continuation controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: active-index-validation-controls
+          path: ${{ runner.temp }}/active-index-validation-controls/
+          if-no-files-found: error
+
       - name: Detached Index gate snapshot controls
         timeout-minutes: 20
         env:
@@ -2119,7 +2185,7 @@ jobs:
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage \
-            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_dirty_bucket_trigger_still_runs_the_stage_when_an_operator_sets_it
+            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_same_shard_runs_the_stage_once_its_log_reaches_the_byte_gate
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-byte-gate.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count too.

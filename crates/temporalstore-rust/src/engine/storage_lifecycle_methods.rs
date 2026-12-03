@@ -3475,7 +3475,11 @@ impl TemporalEngine {
         // an unsafe WAL/index frontier: those counts are the diagnosis for why the frontier is
         // stuck. The two below are the cases where nobody is asking for a number -- the feature is
         // off, or the log is too small to be worth collecting.
-        let quick_bytes = self.index_log_store.log_len_bytes(request.shard_id);
+        let quick_bytes = if periodic {
+            self.index_log_store.log_len_bytes_unflushed(request.shard_id)
+        } else {
+            self.index_log_store.log_len_bytes(request.shard_id)
+        };
         let quick_threshold_missed = request.index_gc_index_log_bytes_threshold != 0
             && quick_bytes < request.index_gc_index_log_bytes_threshold;
         let quick_skip_reason = if !request.enable_index_gc {
@@ -3530,9 +3534,13 @@ impl TemporalEngine {
         // concatenation of the frames -- and the on-disk length is already what
         // `IndexLogGcReport::bytes_before` reports, so the two halves of a round's report now
         // measure the log the same way instead of two ways that happen to agree.
-        let gate = self
-            .index_log_store
-            .gate_summary(request.shard_id, wal_plan.retain_from_index_log_sequence);
+        let gate = if periodic {
+            self.index_log_store
+                .gate_summary_unflushed(request.shard_id, wal_plan.retain_from_index_log_sequence)
+        } else {
+            self.index_log_store
+                .gate_summary(request.shard_id, wal_plan.retain_from_index_log_sequence)
+        };
         let records_before = gate.records;
         let bytes_before = gate.bytes;
         let removable_bytes_before = gate.removable_bytes;
@@ -3605,7 +3613,27 @@ impl TemporalEngine {
             .then(|| self.start_periodic_index_prefix(wal_plan, request.index_gc_max_entries_per_round));
         let mut bounded_applied = false;
         let mut bounded_reason = None;
+        let mut active_validation_frames = 0;
         let gc = match bounded {
+            Some(Ok(Some(CatalogPrefixStep::Active(step)))) => {
+                use crate::index_log::ActiveValidationStep as Step;
+                match step {
+                    Step::Pending { physical_frames } => {
+                        active_validation_frames = physical_frames;
+                        bounded_reason = Some("active Index validation pending");
+                        None
+                    }
+                    Step::Complete { physical_frames, report } => {
+                        active_validation_frames = physical_frames;
+                        bounded_applied = true;
+                        Some(report)
+                    }
+                    Step::Busy => { bounded_reason = Some("active Index validation busy"); None }
+                    Step::Stale | Step::Blocked => {
+                        bounded_reason = Some("active Index validation has no current retirement proof"); None
+                    }
+                }
+            }
             Some(Ok(Some(CatalogPrefixStep::Removed(report)))) => {
                 bounded_applied = true;
                 Some(report)
@@ -3628,11 +3656,16 @@ impl TemporalEngine {
                 None
             }
             None | Some(Ok(None | Some(CatalogPrefixStep::Ineligible))) if should_apply => {
-                self.index_log_store.gc_before_sequence_limited(
-                    request.shard_id,
-                    wal_plan.retain_from_index_log_sequence,
-                    request.index_gc_max_entries_per_round,
-                ).ok()
+                if periodic {
+                    bounded_reason = Some("active Index validation awaits a complete base publication");
+                    None
+                } else {
+                    self.index_log_store.gc_before_sequence_limited(
+                        request.shard_id,
+                        wal_plan.retain_from_index_log_sequence,
+                        request.index_gc_max_entries_per_round,
+                    ).ok()
+                }
             }
             _ => None,
         };
@@ -3673,6 +3706,7 @@ impl TemporalEngine {
         }
         .to_string();
         StorageIndexGcReport {
+            active_validation_frames,
             shard_id: request.shard_id,
             enabled: request.enable_index_gc,
             applied: gc
