@@ -115,9 +115,10 @@ changing this setting because it changes the persisted layout.
 
 Set `TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to batch physical
 MatrixCache lookups for context vector projections in windows of up to 32.
-The default uses point reads. Warm slab data in Navy's write buffers may
-be faster with point reads. Benchmark the expected workload on your
-storage before enabling the option.
+The default uses point reads. In recoverable Navy mode, the option batches
+keys restored from a clean checkpoint and uses point I/O for keys written
+since startup. Benchmark the expected workload on your storage before
+enabling the option.
 
 ## Measure reads
 

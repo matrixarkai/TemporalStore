@@ -402,6 +402,7 @@ pub(super) fn take_clean_key_manifest(
 struct RecoveryKeys {
     capacity: usize,
     next: u64,
+    recovered_before: u64,
     by_key: BTreeMap<Arc<str>, u64>,
     by_age: BTreeMap<u64, Arc<str>>,
 }
@@ -409,7 +410,11 @@ struct RecoveryKeys {
 #[cfg(any(test, feature = "navy-recovery"))]
 impl RecoveryKeys {
     fn new(capacity: usize) -> Self {
-        Self { capacity, next: 0, by_key: BTreeMap::new(), by_age: BTreeMap::new() }
+        Self { capacity, next: 0, recovered_before: 0, by_key: BTreeMap::new(), by_age: BTreeMap::new() }
+    }
+
+    fn was_recovered(&self, key: &str) -> bool {
+        self.by_key.get(key).is_some_and(|age| *age < self.recovered_before)
     }
 
     fn remember(&mut self, key: &str) {
@@ -445,7 +450,33 @@ impl RecoveryKeys {
         self.by_key.clear();
         self.by_age.clear();
         self.next = 0;
+        self.recovered_before = 0;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_inventory_excludes_replaced_removed_and_reset_keys() {
+    let mut keys = RecoveryKeys::new(3);
+    keys.remember("preserved");
+    keys.remember("replaced");
+    keys.remember("removed");
+    keys.recovered_before = keys.next;
+    assert!(keys.was_recovered("preserved"));
+    assert!(keys.was_recovered("replaced"));
+    assert!(keys.was_recovered("removed"));
+
+    keys.remember("replaced");
+    keys.remove("removed");
+    keys.remember("new");
+    assert!(keys.was_recovered("preserved"));
+    assert!(!keys.was_recovered("replaced"));
+    assert!(!keys.was_recovered("removed"));
+    assert!(!keys.was_recovered("new"));
+
+    keys.clear();
+    keys.remember("preserved");
+    assert!(!keys.was_recovered("preserved"));
 }
 
 /// A leased device and its recovery inventory. Field order keeps the lease
@@ -461,6 +492,11 @@ pub(super) struct RecoverableNavy {
 
 #[cfg(any(test, feature = "navy-recovery"))]
 impl RecoverableNavy {
+    pub(super) fn has_recovered_inventory(&self) -> bool {
+        let keys = self.keys.lock().expect("Navy recovery keys poisoned");
+        keys.by_age.first_key_value().is_some_and(|(age, _)| *age < keys.recovered_before)
+    }
+
     pub(super) fn supports_batch_writes(&self) -> bool {
         self.with_store(|store| Ok(store.supports_batch_writes())).unwrap_or(false)
     }
@@ -516,6 +552,7 @@ impl RecoverableNavy {
         for key in keys {
             inventory.remember(&key);
         }
+        inventory.recovered_before = inventory.next;
         Ok((Self {
             store: RwLock::new(Some(store)),
             lease,
@@ -545,7 +582,45 @@ impl SsdBlockStore for RecoverableNavy {
     }
 
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
-        self.with_store(|store| store.get_batch(keys))
+        let mut results = Vec::new();
+        const WINDOW: usize = 32;
+        for window in keys.chunks(WINDOW) {
+            let mut recovered = [false; WINDOW];
+            {
+                let inventory = self.keys.lock().expect("Navy recovery keys poisoned");
+                for (flag, key) in recovered.iter_mut().zip(window) {
+                    *flag = inventory.was_recovered(key);
+                }
+            }
+            if window.len() == keys.len() && recovered[..window.len()].iter().all(|flag| *flag) {
+                return self.with_store(|store| store.get_batch(window));
+            }
+            if results.is_empty() {
+                results.reserve_exact(keys.len());
+            }
+            // This is a scheduling hint. A concurrent replacement can
+            // change the residence of a key without changing how it is read.
+            self.with_store(|store| {
+                let mut first = 0;
+                for run in recovered[..window.len()].chunk_by(|left, right| left == right) {
+                    let end = first + run.len();
+                    if run[0] && run.len() > 1 {
+                        results.extend(store.get_batch(&window[first..end])?);
+                    } else {
+                        for key in &window[first..end] {
+                            match store.get(key) {
+                                Ok(value) => results.push(Some(value)),
+                                Err(CacheError::NotFound) => results.push(None),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    first = end;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(results)
     }
 
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
