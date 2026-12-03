@@ -3756,6 +3756,9 @@ impl DataNodeRuntime {
         };
         {
             let priority = request.priority();
+            // Use the same lock order as cancellation. A worker must not be able to
+            // finish the task before its initial status becomes observable.
+            let mut jobs = self.inner.jobs.lock().expect("data node jobs lock poisoned");
             let mut queue = self
                 .inner
                 .queue
@@ -3792,6 +3795,7 @@ impl DataNodeRuntime {
                     ..status
                 };
             }
+            jobs.insert(job_id, status.clone());
             queue.push(QueuedTask {
                 job_id,
                 kind,
@@ -3801,11 +3805,7 @@ impl DataNodeRuntime {
             });
             self.inner.queue_signal.notify_one();
         }
-        self.inner
-            .jobs
-            .lock()
-            .expect("data node jobs lock poisoned")
-            .insert(job_id, status.clone());
+
         self.inner
             .stats
             .lock()
