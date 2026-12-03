@@ -45,6 +45,11 @@ impl CacheLib {
         dir: tempfile::TempDir,
     ) -> Result<Self, String> {
         let file = dir.path().join("navy.cache");
+        let alignment = if config.ssd_bytes == 0 {
+            4096
+        } else {
+            super::navy::validate_io_alignment(&file)?
+        };
         let file = CString::new(file.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
         let library = unsafe { Library::open(Some(library_path), RTLD_NOW | RTLD_LOCAL) }.map_err(
             |error| {
@@ -63,8 +68,6 @@ impl CacheLib {
                     .map_err(|error| format!("CacheLib bridge symbol {name:?}: {error}"))?
             }};
         }
-        let open: unsafe extern "C" fn(usize, usize, Key, *mut c_char, usize) -> Handle =
-            symbol!("open");
         let close = symbol!("close");
         let get = symbol!("get");
         let contains = symbol!("contains");
@@ -81,14 +84,18 @@ impl CacheLib {
             .ok()
             .map(|symbol| *symbol);
         let mut error = [0; 1024];
-        let handle = unsafe {
-            open(
-                config.memory_bytes,
-                config.ssd_bytes,
-                file.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let handle = if alignment == 4096 {
+            let open: unsafe extern "C" fn(usize, usize, Key, *mut c_char, usize) -> Handle =
+                symbol!("open");
+            unsafe {
+                open(config.memory_bytes, config.ssd_bytes, file.as_ptr(), error.as_mut_ptr(), error.len())
+            }
+        } else {
+            let open: unsafe extern "C" fn(usize, usize, Key, u32, *mut c_char, usize) -> Handle =
+                symbol!("open_aligned");
+            unsafe {
+                open(config.memory_bytes, config.ssd_bytes, file.as_ptr(), alignment, error.as_mut_ptr(), error.len())
+            }
         };
         let handle = NonNull::new(handle).ok_or_else(|| {
             // The bridge writes a NUL-terminated error message on failure.

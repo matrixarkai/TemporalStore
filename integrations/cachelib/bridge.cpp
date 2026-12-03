@@ -4,11 +4,13 @@
 #include <cachelib/allocator/CacheAllocator.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 
 namespace {
 using Allocator = facebook::cachelib::LruAllocator;
@@ -27,8 +29,9 @@ struct Cache {
 
 extern "C" {
 
-Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
-                          char* error, size_t error_size) noexcept {
+Cache* ts_cachelib_v1_open_aligned(size_t memory, size_t disk, const char* file,
+                                  uint32_t alignment, char* error,
+                                  size_t error_size) noexcept {
   try {
     Allocator::Config config;
     config.setCacheSize(memory);
@@ -36,7 +39,10 @@ Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
     config.setAccessConfig(std::max<size_t>(1024, memory / 4096));
     if (disk != 0) {
       Allocator::NvmCacheConfig nvm;
-      nvm.navyConfig.setBlockSize(4096);
+      if (!std::has_single_bit(alignment) || alignment < 512 || alignment > 4096) {
+        throw std::invalid_argument("Invalid Navy I/O alignment");
+      }
+      nvm.navyConfig.setBlockSize(alignment);
       nvm.navyConfig.setSimpleFile(file, disk, true);
       nvm.navyConfig.blockCache().setRegionSize(4 << 20);
       config.enableNvmCache(nvm);
@@ -48,6 +54,12 @@ Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
     std::snprintf(error, error_size, "unknown CacheLib exception");
   }
   return nullptr;
+}
+
+Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
+                          char* error, size_t error_size) noexcept {
+  return ts_cachelib_v1_open_aligned(memory, disk, file, 4096, error,
+                                   error_size);
 }
 
 void ts_cachelib_v1_close(Cache* cache) noexcept { delete cache; }
