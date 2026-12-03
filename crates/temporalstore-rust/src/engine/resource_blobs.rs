@@ -104,6 +104,12 @@ pub(crate) fn import_local_resources(index_dir: &std::path::Path) -> std::io::Re
         Err(error) => return Err(error),
     };
     let remote_root = index_dir.join("indexlogs/resources");
+    let imported = remote_root.join(".local-import-complete");
+    match storage::metadata(&imported) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
     for tenant in tenants {
         let tenant = tenant?;
         if !tenant.file_type()?.is_dir() {
@@ -149,7 +155,7 @@ pub(crate) fn import_local_resources(index_dir: &std::path::Path) -> std::io::Re
             result?;
         }
     }
-    Ok(())
+    super::atomic_write_bytes(&imported, b"1")
 }
 
 impl TemporalEngine {
