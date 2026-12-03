@@ -134,16 +134,23 @@ fn navy_block_cache_factory_reopens_verified_sealed_records() {
     let reopened = store.reopen_adopting_for_test();
     let cache = open_cache();
     assert!(reopened.attach_block_cache(cache.clone()));
+    let before = reopened.stats();
     let mut batch = reopened.read_block_cache_batch(
-        42, [Some(&first), Some(&active), None, Some(&second), Some(&first)].into_iter(),
+        42, [Some(&first), Some(&active), None, Some(&second), Some(&second), Some(&first)].into_iter(),
     ).unwrap().into_iter();
-    assert_eq!(batch.next().unwrap().unwrap().unwrap(), b"sealed");
+    assert_eq!(batch.next().unwrap().unwrap().unwrap().as_ref(), b"sealed");
     assert!(batch.next().unwrap().is_none(), "the active slab uses a point read");
     assert!(batch.next().unwrap().is_none());
-    assert_eq!(batch.next().unwrap().unwrap().unwrap(), b"second");
-    assert_eq!(batch.next().unwrap().unwrap().unwrap(), b"sealed");
+    let cold = batch.next().unwrap().unwrap().unwrap();
+    let duplicate = batch.next().unwrap().unwrap().unwrap();
+    assert_eq!(cold.as_ref(), b"second");
+    assert!(Arc::ptr_eq(&cold, &duplicate));
+    assert_eq!(batch.next().unwrap().unwrap().unwrap().as_ref(), b"sealed");
     assert_eq!(cache.stats().disk_hits, 2);
     assert_eq!(cache.stats().fills, 1);
+    let after = reopened.stats();
+    assert_eq!(after.bytes_read - before.bytes_read, second.length());
+    assert_eq!(after.logical_bytes_read - before.logical_bytes_read, 24);
 }
 
 #[test]
