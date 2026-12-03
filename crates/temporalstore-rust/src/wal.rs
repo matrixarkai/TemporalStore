@@ -5695,7 +5695,7 @@ fn read_at(path: &Path, physical: u64, size: u64) -> Result<Vec<u8>, WriteAheadL
 /// Zero never rolls, which is one file. Rolling lets reclaim unlink a whole earlier piece instead
 /// of rewriting the file to keep the survivors.
 ///
-/// **Default 256 KiB**, chosen by measurement rather than by feel:
+/// Shared roots default to 128 KiB to reduce MatrixObject metadata write amplification. The local default is 256 KiB:
 ///
 /// * It matches `wal_preallocate_chunk`, so a piece is a whole number of the units the file is
 ///   already grown in and rolling costs no extra preallocation. Measured on-disk overhead against
@@ -5718,16 +5718,22 @@ fn read_at(path: &Path, physical: u64, size: u64) -> Result<Vec<u8>, WriteAheadL
 ///
 /// The exposure to weigh against that is file count: pieces accumulate while reclaim is blocked,
 /// and a log that reached a gigabyte would hold four thousand of them.
-fn wal_segment_bytes() -> u64 {
+fn wal_segment_bytes(root: &Path) -> u64 {
     if let Some(threshold) = SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
     }
-    static SEGMENT_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static SEGMENT_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     crate::env_flag::startup_value(&SEGMENT_BYTES, || {
         std::env::var("TS_WAL_SEGMENT_BYTES")
             .ok()
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(DEFAULT_WAL_SEGMENT_BYTES)
+    })
+    .unwrap_or_else(|| {
+        if crate::served_storage::is_served(root) {
+            128 * 1024
+        } else {
+            DEFAULT_WAL_SEGMENT_BYTES
+        }
     })
 }
 
@@ -5970,7 +5976,7 @@ fn roll_before_append(
     inner: &mut WriteAheadLogInner,
     shard_id: ShardId,
 ) -> Result<bool, WriteAheadLogError> {
-    let threshold = wal_segment_bytes();
+    let threshold = wal_segment_bytes(&inner.root);
     if threshold == 0 || !inner.append_lock_by_shard.contains_key(&shard_id) {
         return Ok(false);
     }
@@ -6021,7 +6027,7 @@ fn roll_is_past_cap(
     if std::env::var_os("TS_PLANT_NO_ROLL_CAP").is_some() {
         return Ok(false);
     }
-    let threshold = wal_segment_bytes();
+    let threshold = wal_segment_bytes(&inner.root);
     let Some(end) = record_end.or_else(|| inner.verified_len_by_shard.get(&shard_id).copied()) else {
         return Ok(false);
     };
@@ -6037,7 +6043,7 @@ fn roll_wal_segment_if_due(
     shard_id: ShardId,
     record_end: Option<u64>,
 ) -> Result<bool, WriteAheadLogError> {
-    let threshold = wal_segment_bytes();
+    let threshold = wal_segment_bytes(&inner.root);
     if threshold == 0 {
         return Ok(false);
     }
