@@ -2760,6 +2760,36 @@ fn runtime_rejects_background_work_when_background_queue_is_full() {
 /// module that owns them.
 #[test]
 fn a_metrics_reap_collects_the_counters_it_says_it_did() {
+    // A hang here blocks the whole library suite, so the body runs on its own thread and this test
+    // waits for it a bounded time. A hang then fails by name and says which step it was in.
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let step = std::sync::Arc::new(AtomicU8::new(0));
+    let body_step = std::sync::Arc::clone(&step);
+    let (done, finished) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        a_metrics_reap_collects_the_counters_it_says_it_did_body(&body_step);
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(()) => body.join().expect("the reap test body panicked after it finished"),
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "the metrics reap test did not finish in 120 s; it was in step {} \
+             (0 = building the runtime, 1 = writing three keys, 2 = the round with the reap on, \
+             3 = the round with the reap off)",
+            step.load(Ordering::SeqCst)
+        ),
+        // The body panicked before it could send: hand its own assertion message on.
+        Err(RecvTimeoutError::Disconnected) => match body.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the body finished without sending"),
+        },
+    }
+}
+
+fn a_metrics_reap_collects_the_counters_it_says_it_did_body(step: &std::sync::atomic::AtomicU8) {
+    use std::sync::atomic::Ordering;
+    step.store(0, Ordering::SeqCst);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new(
@@ -2770,6 +2800,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
             max_background_queue_depth: 8,
         },
     );
+    step.store(1, Ordering::SeqCst);
     for key in ["reap-a", "reap-b", "reap-c"] {
         assert!(
             runtime
@@ -2785,6 +2816,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
         );
     }
 
+    step.store(2, Ordering::SeqCst);
     let report = runtime.run_storage_manager_once(
         1,
         StorageManagerOptions {
@@ -2814,6 +2846,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
     );
 
     // Disabled: nothing collected, and the cycle says which it was.
+    step.store(3, Ordering::SeqCst);
     let off = runtime.run_storage_manager_once(
         1,
         StorageManagerOptions {
