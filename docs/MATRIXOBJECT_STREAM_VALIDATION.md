@@ -444,3 +444,29 @@ Single-client allocator calls fell within the control range. The
 eight-client candidate had 5–6% more allocator calls across all processes
 and requested 4% more heap bytes. This bracket did not demonstrate an
 end-to-end allocation improvement from the append-client follow-up.
+
+#### Atomic shared WAL rollover
+
+TemporalStore `5d8d386bb` published the sealed piece and the next active
+header in one directory swap. This shared-only bracket used
+MatrixObject `3e727d36` on both sides and compared against
+TemporalStore `ada40d0d1` with the same implicit 1 ms batching window
+and 128 KiB WAL segments. Each cell is the median of three 400-write
+rounds.
+
+| Clients | Arm | Writes/s | Write p99 | Process write bytes / payload byte | WAL directory swaps per round |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1 | First control | 91.2 | 16.854 ms | 52.77 | 18, 15, 15 |
+| 1 | Atomic rollover | 94.5 | 20.327 ms | 51.81 | 6, 3, 3 |
+| 1 | Repeat control | 91.9 | 17.108 ms | 52.65 | 18, 15, 15 |
+| 8 | First control | 490.4 | 91.587 ms | 9.40 | 20, 15, 15 |
+| 8 | Atomic rollover | 598.4 | 44.005 ms | 8.31 | 4, 3, 3 |
+| 8 | Repeat control | 471.6 | 100.583 ms | 9.27 | 20, 15, 15 |
+
+The eight-client candidate reduced p99 by 52–56%, raised throughput by
+22–27%, and reduced process write bytes per payload byte by 10–12%
+across the bracket. One-client p99 increased by 3.2–3.5 ms. A separate
+whole-node crash-recovery run forced 8 KiB WAL segments, observed five
+objects under the WAL root, recovered the exact exercised records and
+resources, and found zero files outside process logging on either node.
+This bracket did not rerun data-Raft or measure allocation changes.
