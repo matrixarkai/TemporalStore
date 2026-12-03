@@ -6094,16 +6094,19 @@ fn roll_wal_segment_if_due(
     }
     let sealed = sealed_wal_path(&inner.root, shard_id, base);
     let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
-    crate::served_storage::rename(path.as_path(), &sealed)?;
-    invalidate_active_wal_piece(inner, shard_id);
-    sync_parent_dir(&sealed)?;
-    crate::fault::point("wal/roll/after_rename");
-
-    // The next piece starts where the sealed one ended. Its directory entry is
-    // covered by the next durable append or explicit flush.
     let next_base = base.saturating_add(holds);
     let header = crate::log_framing::encode_base_header(next_base);
-    publish_active_wal_header(path.as_path(), &header, false, true)?;
+    if crate::served_storage::roll_wal_with_header(path.as_path(), &sealed, &header)? {
+        invalidate_active_wal_piece(inner, shard_id);
+        crate::fault::point("wal/roll/after_rename");
+    } else {
+        crate::served_storage::rename(path.as_path(), &sealed)?;
+        invalidate_active_wal_piece(inner, shard_id);
+        sync_parent_dir(&sealed)?;
+        crate::fault::point("wal/roll/after_rename");
+        // The next piece's directory entry is covered by the next durable append or flush.
+        publish_active_wal_header(path.as_path(), &header, false, true)?;
+    }
     inner.base_by_shard.insert(shard_id, (next_base, header.len() as u64));
     inner.verified_len_by_shard.insert(shard_id, header.len() as u64);
     if let Some(sequence) = last_sequence {
