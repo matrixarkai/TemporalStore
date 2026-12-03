@@ -46,6 +46,8 @@
 //! 10 GiB of disk under `TS_BLOCK_CACHE_DIR`; `TS_BLOCK_CACHE_MEMORY_BYTES`, `TS_BLOCK_CACHE_PMEM_BYTES`
 //! and `TS_BLOCK_CACHE_SSD_BYTES` change the sizes.
 //! `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` enables slab-backed DRAM and owning reads.
+//! `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES` adds comma-separated slot sizes in bytes
+//! to the generated table, for example `4096,8192`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -492,12 +494,28 @@ impl BlockCache {
             return Ok(false);
         }
         let arena = Arc::new(SlabArena::new(capacity));
-        let classes = SlabSizeClasses::generate(72, slab_bytes, 1.25, false)
-            .map_err(|error| error.to_string())?;
+        let extra = crate::env_flag::env_value("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES");
+        let classes = Self::dram_slab_classes(extra.as_deref())?;
         let pool = arena.add_pool("temporalstore-dram", capacity, classes)
             .map_err(|error| error.to_string())?;
         cache.set_memory_slab_pool(arena, pool).map_err(|error| error.to_string())?;
         Ok(true)
+    }
+
+    fn dram_slab_classes(extra: Option<&str>) -> Result<matrixcache::SlabSizeClasses, String> {
+        use matrixcache::SlabSizeClasses;
+
+        let defaults = SlabSizeClasses::generate(72, SlabSizeClasses::SLAB_BYTES, 1.25, false)
+            .map_err(|error| error.to_string())?;
+        let Some(extra) = extra else {
+            return Ok(defaults);
+        };
+        let sizes = extra.split(',')
+            .map(|value| value.trim().parse::<usize>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES must be comma-separated byte counts".to_string())?;
+        SlabSizeClasses::from_sizes(defaults.sizes().iter().copied().chain(sizes))
+            .map_err(|error| format!("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES: {error}"))
     }
 
     fn matrixcache_options(config: &BlockCacheConfig, dir: &Path, fill_batch_size: usize) -> CacheOptions {
@@ -1083,6 +1101,19 @@ mod benchmark;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrixcache_extra_dram_classes_preserve_generated_slots() {
+        let defaults = BlockCache::dram_slab_classes(None).unwrap();
+        let configured = BlockCache::dram_slab_classes(Some("8192, 4096, 4096")).unwrap();
+        assert_eq!(defaults.slot_size(4096), Some(4544));
+        assert_eq!(configured.slot_size(4096), Some(4096));
+        assert_eq!(configured.slot_size(4097), Some(4544));
+        assert_eq!(configured.slot_size(8192), Some(8192));
+        assert!(defaults.sizes().iter().all(|size| configured.sizes().contains(size)));
+        assert!(BlockCache::dram_slab_classes(Some("4097")).is_err());
+        assert!(BlockCache::dram_slab_classes(Some("4096,")).is_err());
+    }
 
     #[test]
     fn matrixcache_slab_point_and_batch_reads_reuse_the_resident_record() {
