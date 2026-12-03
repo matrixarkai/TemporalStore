@@ -5095,8 +5095,9 @@ mod eviction_round_scale {
     /// WHAT IS ASSERTED AND WHAT IS ONLY PRINTED. The nanosecond rows are PRINTED. They are a
     /// ratio of two clocks taken on one thread, which is the only form in which a timing on this
     /// box means anything, and an assertion on them would be an assertion about the box's load.
-    /// What is ASSERTED is counts -- the WAL's own `writes`, `bytes_written`, `syncs`,
-    /// `append_full_scans` and `stats_full_scans`, read either side of the WHOLE call.
+    /// What is ASSERTED is accepted sequence/encoded-byte growth plus the WAL's own `syncs`,
+    /// `append_full_scans` and `stats_full_scans`, read either side of the WHOLE call. Physical
+    /// writes and bytes are printed separately: a retained buffer need not drain during a round.
     ///
     /// IS THE PATH REACHED? Measured, not read. The note beside the probe above argues from two
     /// `#[serde(default)]` fields that `delete_drop` is configurable; that is an argument about
@@ -5104,9 +5105,9 @@ mod eviction_round_scale {
     /// whole `--lib` suite single-threaded, says what DOES: 88 eviction rounds, 7 of them with
     /// `delete_drop` true. Not zero, so the cost below is paid by something that runs.
     ///
-    /// THE RESIDUAL IS INDEPENDENT. `wal_writes` is maintained inside `append_record_locked` --
-    /// the primitive that writes the bytes -- and is read here from OUTSIDE
-    /// `apply_storage_eviction`, so `wal_writes - appends` is records this round put in the log
+    /// THE RESIDUAL IS INDEPENDENT. `wal_writes` is the accepted sequence delta, read from the
+    /// real writer from OUTSIDE `apply_storage_eviction`, so `wal_writes - appends` is records
+    /// this round accepted in the log
     /// through some path the tombstone counter does not see. It is asserted EQUAL ACROSS THE TWO
     /// CORPUS SIZES rather than against a constant: equal means fixed per-round overhead, and a
     /// residual that grew with the corpus would be a per-key path in no row, which is exactly the
@@ -5122,6 +5123,8 @@ mod eviction_round_scale {
             appends: u64,
             wal_writes: u64,
             wal_bytes: u64,
+            physical_writes: u64,
+            physical_bytes: u64,
             wal_syncs: u64,
             append_scans: u64,
             stats_scans: u64,
@@ -5138,7 +5141,8 @@ mod eviction_round_scale {
         impl Round {
             /// Records this round appended that the tombstone counter did not see.
             fn wal_residual(&self) -> u64 {
-                self.wal_writes.saturating_sub(self.appends)
+                self.wal_writes.checked_sub(self.appends)
+                    .expect("accepted sequence growth must cover the counted append receipts")
             }
             fn pct(&self, part: u64) -> f64 {
                 if self.hold_ns == 0 {
@@ -5161,7 +5165,10 @@ mod eviction_round_scale {
             // `stats_full_scans` -- a probe whose apparatus perturbed the quantity it reads would
             // be measuring itself.
             let before = engine.wal_store.raw_stats(1);
+            let accepted_before = engine.wal_store.accepted_append_totals_for_test(1).unwrap();
+            assert!(accepted_before.0 > 0 && accepted_before.1 > 0);
             let report = engine.apply_storage_eviction(1, 0, 0, false, true);
+            let accepted_after = engine.wal_store.accepted_append_totals_for_test(1).unwrap();
             let after = engine.wal_store.raw_stats(1);
             assert!(
                 report.pressure_gate_open,
@@ -5172,8 +5179,10 @@ mod eviction_round_scale {
             Round {
                 dropped: report.dropped_object_count,
                 appends: APPENDS.load(Ordering::Relaxed),
-                wal_writes: after.writes.saturating_sub(before.writes),
-                wal_bytes: after.bytes_written.saturating_sub(before.bytes_written),
+                wal_writes: accepted_after.0.checked_sub(accepted_before.0).unwrap(),
+                wal_bytes: accepted_after.1.checked_sub(accepted_before.1).unwrap(),
+                physical_writes: after.writes.checked_sub(before.writes).unwrap(),
+                physical_bytes: after.bytes_written.checked_sub(before.bytes_written).unwrap(),
                 wal_syncs: after.syncs.saturating_sub(before.syncs),
                 append_scans: after
                     .append_full_scans
@@ -5209,10 +5218,12 @@ mod eviction_round_scale {
              \n                                    {SMALL:>10} objects {LARGE:>10} objects      ratio\n\
                keys the round dropped          {:>10} {:>18}   {:>8.2}x\n\
                WAL appends UNDER the guard     {:>10} {:>18}   {:>8.2}x\n\
-               WAL records written (OUTER)     {:>10} {:>18}   {:>8.2}x\n\
+               WAL records accepted (OUTER)    {:>10} {:>18}   {:>8.2}x\n\
                .. residual, outer minus rows   {:>10} {:>18}\n\
-               WAL bytes written               {:>10} {:>18}   {:>8.2}x\n\
+               WAL encoded bytes accepted      {:>10} {:>18}   {:>8.2}x\n\
                .. bytes per dropped key        {:>10.1} {:>18.1}\n\
+               physical writes drained         {:>10} {:>18}\n\
+               physical bytes drained          {:>10} {:>18}\n\
                fsync / fdatasync barriers      {:>10} {:>18}\n\
                append-path full log rescans    {:>10} {:>18}\n\
                stats() full log rescans        {:>10} {:>18}\n\
@@ -5242,6 +5253,10 @@ mod eviction_round_scale {
             ratio(small.wal_bytes, large.wal_bytes),
             per_key(small.wal_bytes, small.dropped),
             per_key(large.wal_bytes, large.dropped),
+            small.physical_writes,
+            large.physical_writes,
+            small.physical_bytes,
+            large.physical_bytes,
             small.wal_syncs,
             large.wal_syncs,
             small.append_scans,
@@ -5329,6 +5344,8 @@ mod eviction_round_scale {
         // nothing that tracks the store, so the per-key figure is the whole of what the WAL grows
         // by -- and a per-key figure that moved between the sizes would say the record carries
         // something it should not.
+        assert!(small.wal_bytes > 0 && large.wal_bytes > 0,
+            "both actual rounds must accept nonempty encoded records");
         let small_bytes_per_key = per_key(small.wal_bytes, small.dropped);
         let large_bytes_per_key = per_key(large.wal_bytes, large.dropped);
         assert!(

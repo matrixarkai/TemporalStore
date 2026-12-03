@@ -5275,6 +5275,14 @@ impl LocalWriteAheadLogStore {
         wal_all_segment_bytes(&inner.root, shard_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn accepted_append_totals_for_test(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        let writer = self.existing_shard_writer(shard_id)?;
+        let inner = writer.lock_inner_raw();
+        Some((*inner.last_sequence_by_shard.get(&shard_id)?,
+            inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0)))
+    }
+
     pub fn raw_stats(&self, shard_id: ShardId) -> WriteAheadLogStats {
         let Some(writer) = self.existing_shard_writer(shard_id) else {
             return WriteAheadLogStats::default();
@@ -8961,6 +8969,7 @@ fn current_time_ms() -> u64 {
         if pinned != 0 {
             return pinned;
         }
+        if let Some(clock) = crate::test_clock::now_ms() { return clock; }
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
