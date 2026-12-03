@@ -58,6 +58,30 @@ navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
 
 void ts_navy_v1_close(navy::AbstractCache* cache) noexcept { delete cache; }
 
+bool ts_navy_v1_device_bytes(navy::AbstractCache* cache, double* read,
+                              double* written) noexcept {
+  try {
+    double read_bytes = -1;
+    double written_bytes = -1;
+    cache->getCounters(navy::CounterVisitor{[&](folly::StringPiece name,
+                                                 double value) {
+      if (name == "navy_device_bytes_read") {
+        read_bytes = value;
+      } else if (name == "navy_device_bytes_written") {
+        written_bytes = value;
+      }
+    }});
+    if (read_bytes < 0 || written_bytes < 0) {
+      return false;
+    }
+    *read = read_bytes;
+    *written = written_bytes;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int ts_navy_v1_put(navy::AbstractCache* cache, const char* key,
                    size_t key_size, const uint8_t* bytes, size_t size) noexcept {
   try {

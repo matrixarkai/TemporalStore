@@ -137,4 +137,22 @@ uint64_t ts_cachelib_v1_device_writes(Cache* cache) noexcept {
   }
 }
 
+bool ts_cachelib_v1_device_bytes(Cache* cache, double* read,
+                                 double* written) noexcept {
+  try {
+    const auto stats = cache->allocator.getNvmCacheStatsMap();
+    const auto& rates = stats.getRates();
+    const auto reads = rates.find("navy_device_bytes_read");
+    const auto writes = rates.find("navy_device_bytes_written");
+    if (reads == rates.end() || writes == rates.end()) {
+      return false;
+    }
+    *read = reads->second;
+    *written = writes->second;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 }  // extern "C"
