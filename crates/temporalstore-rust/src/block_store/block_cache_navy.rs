@@ -581,6 +581,10 @@ impl SsdBlockStore for RecoverableNavy {
         self.with_store(|store| store.get(key))
     }
 
+    fn probe(&self, key: &str) -> Result<(), CacheError> {
+        self.with_store(|store| store.probe(key))
+    }
+
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
         let mut results = Vec::new();
         const WINDOW: usize = 32;
@@ -700,6 +704,22 @@ impl SsdBlockStore for RecoverableNavy {
 }
 
 impl SsdBlockStore for NavyStore {
+    fn probe(&self, key: &str) -> Result<(), CacheError> {
+        unsafe extern "C" fn discard(_: *mut c_void, _: *const u8, _: usize) {}
+
+        // Use the full Navy lookup so a hash alias cannot certify a retained copy.
+        let status = unsafe {
+            (self.get)(
+                self.handle.as_ptr(),
+                key.as_ptr().cast(),
+                key.len(),
+                std::ptr::null_mut(),
+                discard,
+            )
+        };
+        Self::result(status, "probe")
+    }
+
     fn get(&self, key: &str) -> Result<Vec<u8>, CacheError> {
         unsafe extern "C" fn copy(context: *mut c_void, bytes: *const u8, len: usize) {
             let output = unsafe { &mut *context.cast::<Vec<u8>>() };
