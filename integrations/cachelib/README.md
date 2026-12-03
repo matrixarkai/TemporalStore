@@ -111,12 +111,12 @@ device. Keep the setting fixed across restarts because it changes the
 native index layout. To change it, stop the service and choose a new
 dedicated cache directory.
 
-The MatrixCache Navy backend also accepts
+Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
 The default is 4096. Smaller I/O blocks can reduce device reads for small
 cache records. They require a rebuilt bridge and a successful direct I/O
-probe in the cache directory. Use a new dedicated cache directory when
-changing this setting because it changes the persisted layout.
+probe in the cache directory. For recoverable MatrixCache Navy, use a new
+dedicated cache directory when changing the persisted layout.
 
 Set `TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to batch physical
 MatrixCache lookups for context vector projections in windows of up to 32.

@@ -93,7 +93,7 @@ pub(super) struct NavyStore {
 unsafe impl Send for NavyStore {}
 unsafe impl Sync for NavyStore {}
 
-fn validate_io_alignment(device: &Path) -> Result<u32, String> {
+pub(super) fn validate_io_alignment(device: &Path) -> Result<u32, String> {
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
     let Some(value) = std::env::var_os("TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT") else {
