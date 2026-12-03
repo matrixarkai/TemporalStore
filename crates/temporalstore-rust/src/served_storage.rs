@@ -444,7 +444,7 @@ pub(crate) struct StorageMetadata {
 pub(crate) type Times = ((i64, i64), (i64, i64));
 
 impl StorageMetadata {
-    fn of_file(metadata: fs::Metadata) -> Self {
+    pub(crate) fn of_file(metadata: fs::Metadata) -> Self {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;

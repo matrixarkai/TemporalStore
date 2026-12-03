@@ -337,3 +337,58 @@ fn losses_in(engine: &TemporalEngine, prefix: &str, generation: u8) -> Vec<Strin
     }
     lost
 }
+
+#[test]
+fn a_bucket_dump_manifest_is_listed_after_local_disk_loss() {
+    let (_storage, store) = file_store();
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    let namespace = namespace("bucket-dump-test", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    set(&engine, "dumped", 1);
+    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    // Capturing a dump returns its manifest. The stored-manifest API publishes the file.
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    assert!(engine.list_bucket_dump_manifests(1).iter()
+        .any(|item| item.manifest_id == manifest.manifest_id));
+    assert!(!first.indexes.join("slot-dumps").exists());
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first);
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&second);
+    let recovered = engine.list_bucket_dump_manifests(1).into_iter()
+        .find(|item| item.manifest_id == manifest.manifest_id).unwrap();
+    assert_eq!(recovered.checksum, manifest.checksum);
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
+#[test]
+fn shared_bucket_dump_import_does_not_restore_a_pruned_manifest() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let local = node.indexes.join("slot-dumps/shard-1");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("example.manifest"), b"legacy manifest").unwrap();
+    std::fs::write(local.join("example.prepare.1.marker"), b"legacy marker").unwrap();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("manifest-upgrade", 1, None);
+    let remote = roots.index_log.join("slot-dumps/shard-1");
+    let manifest = remote.join("example.manifest");
+    let marker = remote.join("example.prepare.1.marker");
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    assert_eq!(crate::served_storage::read(&manifest).unwrap(), b"legacy manifest");
+    assert_eq!(crate::served_storage::read(&marker).unwrap(), b"legacy marker");
+    crate::served_storage::remove(&manifest).unwrap();
+    stop_shared_roots(&roots);
+
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    assert!(!crate::served_storage::exists(&manifest));
+    assert!(local.join("example.manifest").exists());
+    stop_shared_roots(&roots);
+}

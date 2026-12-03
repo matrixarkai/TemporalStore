@@ -238,7 +238,7 @@ pub(super) fn store_has_on_disk_state(index_dir: &std::path::Path, shard_id: Sha
         return true;
     }
     let manifest_dir = crate::engine::bucket_dump_io::bucket_dump_manifest_dir(index_dir, shard_id);
-    fs::read_dir(manifest_dir)
+    crate::served_storage::list(manifest_dir)
         .map(|mut entries| entries.any(|entry| entry.is_ok()))
         .unwrap_or(false)
 }
