@@ -469,9 +469,14 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
     // without changing any accepted sequence, root, file identity or queued work.
     log.clear_active_validation_span_for_test(1);
     assert!(!log.active_validation_span_cached_for_test(1));
-    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
-    assert!(engine.checkpoint_publications.current_catalog_prefix(1).is_none(),
-        "no-write setup did not produce a new retirement root");
+    let recovered_manifest = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    let recovered_root = engine.checkpoint_publications.current_catalog_prefix(1)
+        .expect("the recovered durable cut supports a completed no-write publication");
+    assert!(recovered_root.authority.is_periodic_root());
+    assert_eq!(recovered_root.authority.wal_anchor(), recovered_manifest.wal_sequence);
+    // The real no-write publisher may seed the span optimization. Keep its
+    // authority intact, but start the subsequent physical producer uncached.
+    log.clear_active_validation_span_for_test(1);
     assert!(!log.active_validation_span_cached_for_test(1));
     let address = || engine.shards.with_state(1, |state| {
         collect_live_block_entries(state.unwrap()).into_iter()
@@ -480,6 +485,7 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
     });
     let before_address = address();
     let before_wal = engine.write_ahead_log_store().stats(1).last_sequence;
+    assert_eq!(recovered_root.authority.wal_anchor(), before_wal);
     {
         struct RestoreFull(bool);
         impl Drop for RestoreFull {
@@ -498,13 +504,18 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
     assert_ne!(physical_address, before_address, "the same-value write must really place a new block");
     assert!(!crate::wal_record::is_wal_resident(physical_address.block_slab_id()));
     let accepted_index = log.stats_without_rescan(1).last_sequence;
-    assert!(accepted_index > 0);
+    assert!(accepted_index > recovered_manifest.index_log_sequence,
+        "the physical write needs a new receipt beyond the recovered publication");
     assert!(!log.active_validation_span_cached_for_test(1),
         "the acknowledged producer must not depend on a prewarmed span cache");
     let manifest = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     assert!(manifest.index_log_sequence >= accepted_index);
-    assert!(engine.checkpoint_publications.current_catalog_prefix(1).unwrap().authority.is_periodic_root(),
+    let physical_root = engine.checkpoint_publications.current_catalog_prefix(1).unwrap();
+    assert!(physical_root.authority.is_periodic_root(),
         "a cold append receipt, not a warm span cache, must qualify this root");
+    assert!(!std::sync::Arc::ptr_eq(&recovered_root.authority, &physical_root.authority),
+        "the older completed root cannot stand in for the physical write's publication");
+    assert_eq!(physical_root.authority.wal_anchor(), accepted_wal);
     let plan = engine.storage_wal_reclaim_plan(1, [], []);
     assert!(plan.safe_to_reclaim, "{plan:?}");
     let records = log.read_delta_records(1, 0).unwrap();
@@ -513,6 +524,8 @@ fn physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded() 
             && item.entry.as_ref() == Some(&physical_address))).collect();
     assert_eq!(receipts.len(), 1, "the acknowledged physical write needs its own real Index receipt");
     assert!(receipts[0].sequence > 0 && receipts[0].sequence <= manifest.index_log_sequence);
+    drop(physical_root);
+    drop(recovered_root);
     let physical = frames(&path);
     assert!(physical >= log.record_count(1).unwrap() + 3);
     assert_eq!(physical, records.len() + 3, "all three actual whitespace frames remain in the source");
