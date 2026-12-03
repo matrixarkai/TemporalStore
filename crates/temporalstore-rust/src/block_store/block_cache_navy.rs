@@ -633,6 +633,12 @@ impl SsdBlockStore for RecoverableNavy {
         self.with_store(|store| store.get(key))
     }
 
+    fn visit_value(
+        &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        self.with_store(|store| store.visit_value(key, visit))
+    }
+
     fn probe(&self, key: &str) -> Result<(), CacheError> {
         self.with_store(|store| store.probe(key))
     }
@@ -760,6 +766,36 @@ impl SsdBlockStore for RecoverableNavy {
 }
 
 impl SsdBlockStore for NavyStore {
+    fn visit_value(
+        &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        let staged = self.read_demotions();
+        if let Some(value) = staged.as_ref().and_then(|staged| staged.value(key)) {
+            return visit(value);
+        }
+        struct Context<'a> {
+            visit: &'a mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
+            result: Option<Result<(), CacheError>>,
+        }
+        unsafe extern "C" fn lend(context: *mut c_void, value: *const u8, len: usize) {
+            // The native bridge calls inline while it owns the Navy buffer.
+            let context = unsafe { &mut *context.cast::<Context<'_>>() };
+            let bytes = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(value, len) } };
+            context.result = Some((context.visit)(bytes));
+        }
+        let mut context = Context { visit, result: None };
+        let status = unsafe {
+            (self.get)(
+                self.handle.as_ptr(), key.as_ptr().cast(), key.len(),
+                (&mut context as *mut Context<'_>).cast(), lend,
+            )
+        };
+        Self::result(status, "read")?;
+        context.result.unwrap_or_else(|| {
+            Err(CacheError::InvalidConfig("Navy bridge did not visit its value".into()))
+        })
+    }
+
     fn probe(&self, key: &str) -> Result<(), CacheError> {
         let staged = self.read_demotions();
         if staged.as_ref().is_some_and(|staged| staged.value(key).is_some()) {
