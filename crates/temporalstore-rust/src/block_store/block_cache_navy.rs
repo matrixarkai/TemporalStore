@@ -544,6 +544,10 @@ impl SsdBlockStore for RecoverableNavy {
         self.with_store(|store| store.get(key))
     }
 
+    fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        self.with_store(|store| store.get_batch(keys))
+    }
+
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
         let mut keys = self.keys.lock().expect("Navy recovery keys poisoned");
         self.with_store(|store| store.put(key, value))?;
@@ -586,15 +590,34 @@ impl SsdBlockStore for RecoverableNavy {
     fn visit(&self, visitor: &mut dyn FnMut(&str, StringViewBuffer) -> bool) -> Result<(), CacheError> {
         let keys: Vec<_> = self.keys.lock().expect("Navy recovery keys poisoned")
             .by_age.values().cloned().collect();
-        for key in keys {
-            match self.get(key.as_ref()) {
-                Ok(block) => {
-                    if !visitor(key.as_ref(), StringViewBuffer::from_cache_block(key.as_ref(), &block)?) {
-                        break;
+        const WINDOW: usize = 32;
+        for window in keys.chunks(WINDOW) {
+            let mut names = [""; WINDOW];
+            for (name, key) in names.iter_mut().zip(window) {
+                *name = key.as_ref();
+            }
+            let mut prefetched = self.with_store(|store| {
+                if window.len() > 1 && store.get_batch.is_some() {
+                    return store.get_batch(&names[..window.len()]).map(Some);
+                }
+                Ok(None)
+            }).ok().flatten().map(Vec::into_iter);
+            for &key in &names[..window.len()] {
+                let block = match prefetched.as_mut() {
+                    Some(values) => values.next().expect("a result for every Navy key"),
+                    // Replay a failed batch in order so a later error cannot hide an
+                    // earlier visitor stop. Older native bridges also use this path.
+                    None => match self.get(key) {
+                        Ok(block) => Some(block),
+                        Err(CacheError::NotFound) => None,
+                        Err(error) => return Err(error),
+                    },
+                };
+                if let Some(block) = block {
+                    if !visitor(key, StringViewBuffer::from_cache_block(key, &block)?) {
+                        return Ok(());
                     }
                 }
-                Err(CacheError::NotFound) => {}
-                Err(error) => return Err(error),
             }
         }
         Ok(())
