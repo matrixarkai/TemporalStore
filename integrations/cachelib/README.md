@@ -87,6 +87,12 @@ MatrixCache evicts them from DRAM. This requires a nonzero memory budget and
 a Navy fill batch size of zero. It applies to both ephemeral and recoverable
 Navy caches. The default, `write-through`, admits fills to Navy immediately.
 
+Use `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction-batched` to stage evictions
+before submitting native writes. The staging buffer holds up to 32
+records and 256 KiB of keys and payload storage. Reads can use staged
+records immediately. Recoverable caches drain the buffer before publishing
+their clean-shutdown marker. This mode requires native batch writes.
+
 ### Keep the Navy cache across a clean restart
 
 Build the Linux data server with `--features navy-recovery` and rebuild the

@@ -233,16 +233,16 @@ fn navy_fill_slab_read_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
         .map(PathBuf::from)
         .expect("TS_BLOCK_CACHE_CACHELIB_LIBRARY points to the native batch bridge");
-    for (name, batch_size, write_through) in [
-        ("matrixcache Navy synchronous", 0, true),
-        ("matrixcache Navy batch 32", 32, true),
-        ("matrixcache Navy eviction admission", 0, false),
+    for (name, batch_size, admission) in [
+        ("matrixcache Navy synchronous", 0, NavyAdmission::WriteThrough),
+        ("matrixcache Navy batch 32", 32, NavyAdmission::WriteThrough),
+        ("matrixcache Navy eviction admission", 0, NavyAdmission::Eviction),
     ] {
         let store = std::cell::OnceCell::new();
         measure(
             name,
             |config| BlockCache::open_matrixcache_navy_observed(
-                config, &library, batch_size, write_through, |opened| {
+                config, &library, batch_size, admission, |opened| {
                     store.set(Arc::downgrade(opened)).unwrap();
                 },
             ),
