@@ -43,6 +43,8 @@ pub(super) struct NavyStore {
     remove: unsafe extern "C" fn(Handle, Key, usize) -> c_int,
     reset: unsafe extern "C" fn(Handle) -> c_int,
     flush: unsafe extern "C" fn(Handle) -> c_int,
+    #[cfg(test)]
+    device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
     _library: Library,
 }
 
@@ -75,6 +77,10 @@ impl NavyStore {
         let remove = symbol!("remove");
         let reset = symbol!("reset");
         let flush = symbol!("flush");
+        #[cfg(test)]
+        let device_bytes = unsafe { library.get(b"ts_navy_v1_device_bytes\0") }
+            .ok()
+            .map(|symbol| *symbol);
         let mut error = [0; 1024];
         let handle = unsafe {
             open(
@@ -99,6 +105,8 @@ impl NavyStore {
             remove,
             reset,
             flush,
+            #[cfg(test)]
+            device_bytes,
             _library: library,
         })
     }
@@ -115,6 +123,13 @@ impl NavyStore {
 
     pub(super) fn supports_batch_writes(&self) -> bool {
         self.put_batch.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn device_bytes(&self) -> Option<(f64, f64)> {
+        let poll = self.device_bytes?;
+        let (mut read, mut written) = (0.0, 0.0);
+        unsafe { poll(self.handle.as_ptr(), &mut read, &mut written) }.then_some((read, written))
     }
 }
 

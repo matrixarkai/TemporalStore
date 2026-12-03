@@ -40,6 +40,7 @@ fn measure(
     memory: usize,
     disk: usize,
     measure_cold_fills: bool,
+    navy_device_bytes: impl Fn() -> Option<(f64, f64)>,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path().join("slabs"));
@@ -94,6 +95,14 @@ fn measure(
         assert_eq!(cache.stats().hits, 2);
     }
 
+    let device_bytes = || {
+        #[cfg(target_os = "linux")]
+        if let Some(Backend::CacheLib(cache)) = cache.as_deref().map(|cache| &cache.backend) {
+            return cache.device_bytes();
+        }
+        navy_device_bytes()
+    };
+    let device_before = measure_cold_fills.then(&device_bytes).flatten();
     let cold_before = if measure_cold_fills {
         cache.as_deref().and_then(navy_fill_counts)
     } else {
@@ -146,6 +155,7 @@ fn measure(
             }
         })
         .collect();
+    let device_after_cold = measure_cold_fills.then(&device_bytes).flatten();
     let mut latencies = Vec::with_capacity(READS);
     let start = Instant::now();
     for key in keys {
@@ -154,6 +164,18 @@ fn measure(
         latencies.push(read_start.elapsed().as_nanos());
     }
     let elapsed = start.elapsed();
+    if let Some(((initial, cold), warm)) = device_before
+        .zip(device_after_cold)
+        .and_then(|cold_samples| device_bytes().map(|warm| (cold_samples, warm)))
+    {
+        println!(
+            "{name}: Navy bytes read/written: cold {:.0}/{:.0}, warm {:.0}/{:.0}",
+            cold.0 - initial.0,
+            cold.1 - initial.1,
+            warm.0 - cold.0,
+            warm.1 - cold.1,
+        );
+    }
     latencies.sort_unstable();
     let after = cache
         .as_ref()
@@ -180,15 +202,16 @@ fn measure(
 #[ignore = "release measurement with optional TS_BLOCK_CACHE_CACHELIB_LIBRARY"]
 fn block_cache_backend_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").map(PathBuf::from);
-    measure("off", BlockCache::open, 0, 0, false);
+    measure("off", BlockCache::open, 0, 0, false, || None);
     for (tier, disk) in [("DRAM", 0), ("DRAM+SSD", 128 << 20)] {
-        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk, false);
+        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk, false, || None);
         measure(
             &format!("matrixcache {tier}"),
             BlockCache::open_matrixcache,
             16 << 20,
             disk,
             false,
+            || None,
         );
         if let Some(library) = &library {
             measure(
@@ -197,21 +220,33 @@ fn block_cache_backend_throughput() {
                 16 << 20,
                 disk,
                 false,
+                || None,
             );
         }
     }
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "release Navy slab-read measurement with a native batch bridge"]
 fn navy_fill_slab_read_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
         .map(PathBuf::from)
         .expect("TS_BLOCK_CACHE_CACHELIB_LIBRARY points to the native batch bridge");
     for (name, batch_size) in [("matrixcache Navy synchronous", 0), ("matrixcache Navy batch 32", 32)] {
-        measure(name, |config| BlockCache::open_matrixcache_navy_with_batch(
-            config, &library, batch_size,
-        ), 16 << 20, 128 << 20, true);
+        let store = std::cell::OnceCell::new();
+        measure(
+            name,
+            |config| BlockCache::open_matrixcache_navy_observed(
+                config, &library, batch_size, |opened| {
+                    store.set(Arc::downgrade(opened)).unwrap();
+                },
+            ),
+            16 << 20,
+            128 << 20,
+            true,
+            || store.get()?.upgrade()?.device_bytes(),
+        );
     }
     measure(
         "cachelib Navy",
@@ -219,5 +254,6 @@ fn navy_fill_slab_read_throughput() {
         16 << 20,
         128 << 20,
         true,
+        || None,
     );
 }
