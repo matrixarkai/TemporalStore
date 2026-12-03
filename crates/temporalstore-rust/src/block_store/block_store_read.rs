@@ -82,7 +82,7 @@ impl BlockStore {
         cache: &block_cache::BlockCache,
         key: block_cache::BlockCacheKey,
         address: &ElementEntry,
-        record: Option<Arc<[u8]>>,
+        record: Option<block_cache::CachedBlockRecord>,
         load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
     ) -> Result<DecodedBlockRecord<Bytes>, BlockStoreError> {
         if let Some(record) = record {
@@ -90,8 +90,11 @@ impl BlockStore {
                 Ok(decoded) => {
                     self.charge_decoded_record(&decoded);
                     let payload = match decoded.payload {
-                        Cow::Borrowed(payload) => {
-                            Bytes::from_owner(Arc::clone(&record)).slice_ref(payload)
+                        Cow::Borrowed(payload) => match &record {
+                            block_cache::CachedBlockRecord::Shared(record) => {
+                                Bytes::from_owner(Arc::clone(record)).slice_ref(payload)
+                            }
+                            block_cache::CachedBlockRecord::Bytes(record) => record.slice_ref(payload),
                         }
                         Cow::Owned(payload) => Bytes::from(payload),
                     };

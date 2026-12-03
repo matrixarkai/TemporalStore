@@ -45,7 +45,7 @@
 //! OFF BY DEFAULT. `TS_BLOCK_CACHE_ENABLED=true` turns it on, with 1 GiB of memory, no PMEM and
 //! 10 GiB of disk under `TS_BLOCK_CACHE_DIR`; `TS_BLOCK_CACHE_MEMORY_BYTES`, `TS_BLOCK_CACHE_PMEM_BYTES`
 //! and `TS_BLOCK_CACHE_SSD_BYTES` change the sizes.
-//! `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` enables slab-backed DRAM and owning point reads.
+//! `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` enables slab-backed DRAM and owning reads.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -893,21 +893,27 @@ impl BlockCache {
         true
     }
 
-    pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<Arc<[u8]>>>> {
-        let Backend::MatrixCache { cache, .. } = &self.backend else {
+    pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<CachedBlockRecord>>> {
+        let Backend::MatrixCache { cache, dram_slab, .. } = &self.backend else {
             return None;
         };
         let matrix_keys: Vec<_> = keys.iter().map(BlockCacheKey::matrixcache_key).collect();
         let mut hits = 0;
         let mut disk_hits = 0;
-        let values = cache.get_shared_batch_with_tier(&matrix_keys).ok()?;
-        let records = values.into_iter().map(|hit| {
-            hit.map(|(record, tier)| {
-                hits += 1;
-                disk_hits += u64::from(tier == CacheReadTier::Ssd);
-                record
-            })
-        }).collect();
+        let mut record_hit = |(record, tier)| {
+            hits += 1;
+            disk_hits += u64::from(tier == CacheReadTier::Ssd);
+            record
+        };
+        let records = if *dram_slab {
+            cache.get_bytes_batch_with_tier(&matrix_keys).ok()?.into_iter()
+                .map(|hit| hit.map(|(value, tier)| record_hit((CachedBlockRecord::Bytes(value), tier))))
+                .collect()
+        } else {
+            cache.get_shared_batch_with_tier(&matrix_keys).ok()?.into_iter()
+                .map(|hit| hit.map(|(value, tier)| record_hit((CachedBlockRecord::Shared(value), tier))))
+                .collect()
+        };
         self.lookups.fetch_add(keys.len() as u64, Ordering::Relaxed);
         self.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk_hits.fetch_add(disk_hits, Ordering::Relaxed);
@@ -1079,7 +1085,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matrixcache_slab_point_reads_reuse_the_resident_record() {
+    fn matrixcache_slab_point_and_batch_reads_reuse_the_resident_record() {
         let dir = tempfile::tempdir().unwrap();
         let capacity = matrixcache::SlabSizeClasses::SLAB_BYTES;
         let cache = MultiLayerCache::new(capacity, dir.path());
@@ -1106,6 +1112,18 @@ mod tests {
         assert_eq!(first.as_ptr(), second.as_ptr());
         assert_eq!(cache.stats().hits, 2);
         assert_eq!(cache.stats().disk_hits, 0);
+
+        let missing = BlockCache::key(0, 1, 2, 9, 4);
+        let mut batch = cache.get_shared_batch(&[key.clone(), missing, key.clone()]).unwrap();
+        let Some(CachedBlockRecord::Bytes(duplicate)) = batch.pop().unwrap() else {
+            panic!("expected an owning record for the duplicate");
+        };
+        assert!(batch[1].is_none());
+        assert_eq!(batch[0].as_ref().unwrap().as_ptr(), first.as_ptr());
+        assert_eq!(duplicate.as_ptr(), first.as_ptr());
+        cache.remove_corrupt(&key);
+        assert_eq!(duplicate.as_ref(), b"data");
+        assert_eq!(cache.stats().hits, 4);
     }
 
     fn config(dir: &Path, memory_bytes: usize, ssd_bytes: usize) -> BlockCacheConfig {
