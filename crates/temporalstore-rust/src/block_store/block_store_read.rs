@@ -3,10 +3,12 @@
 
 //! BlockStore read/read_range/install_slab methods, split from block_store.rs.
 use super::*;
-use super::record::{sha256_bytes, DecodedBlockRecord};
+use super::record::{decode_block_record_view, sha256_bytes, DecodedBlockRecord};
+use bytes::Bytes;
+use std::borrow::Cow;
 
 const BLOCK_CACHE_BATCH_WINDOW: usize = 32;
-type BatchBlockRead = Option<Result<Arc<[u8]>, BlockStoreError>>;
+type BatchBlockRead = Option<Result<Bytes, BlockStoreError>>;
 
 impl BlockStore {
     pub fn read(&self, address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
@@ -73,6 +75,41 @@ impl BlockStore {
         let decoded = self.decode_and_charge_block_record(&record, address)?;
         cache.put(key, record);
         Ok(decoded)
+    }
+
+    fn read_block_with_cached_bytes(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        address: &ElementEntry,
+        record: Option<Arc<[u8]>>,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+    ) -> Result<DecodedBlockRecord<Bytes>, BlockStoreError> {
+        if let Some(record) = record {
+            match decode_block_record_view(&record, address) {
+                Ok(decoded) => {
+                    self.charge_decoded_record(&decoded);
+                    let payload = match decoded.payload {
+                        Cow::Borrowed(payload) => {
+                            Bytes::from_owner(Arc::clone(&record)).slice_ref(payload)
+                        }
+                        Cow::Owned(payload) => Bytes::from(payload),
+                    };
+                    return Ok(DecodedBlockRecord {
+                        payload,
+                        logical_len: decoded.logical_len,
+                        compression: decoded.compression,
+                    });
+                }
+                Err(_) => cache.remove_corrupt(&key),
+            }
+        }
+        let decoded = self.read_block_with_cached_record(cache, key, address, None, load)?;
+        Ok(DecodedBlockRecord {
+            payload: Bytes::from(decoded.payload),
+            logical_len: decoded.logical_len,
+            compression: decoded.compression,
+        })
     }
 
     /// Fetch physical frames in cache windows. An empty position retains the
@@ -156,12 +193,12 @@ impl BlockStore {
                 if let Some((prior_position, logical_bytes, compressed)) = previous {
                     let frame = output[prior_position].as_ref().and_then(|result| result.as_ref().ok())
                         .expect("a successful cold read has its decoded frame");
-                    output[position] = Some(Ok(Arc::clone(frame)));
+                    output[position] = Some(Ok(frame.clone()));
                     self.read_view.counters.add_logical(logical_bytes, compressed);
                     continue;
                 }
             }
-            output[position] = Some(self.read_block_with_cached_record(
+            output[position] = Some(self.read_block_with_cached_bytes(
                 cache, key, address, record, || load(address, source),
             ).map(|decoded| {
                 if missed {
@@ -170,7 +207,7 @@ impl BlockStore {
                         u64::from(decoded.compression == BlockRecordCompression::Zstd),
                     ));
                 }
-                Arc::from(decoded.payload)
+                decoded.payload
             }));
         }
     }
@@ -278,6 +315,11 @@ impl BlockStore {
         address: &ElementEntry,
     ) -> Result<DecodedBlockRecord, BlockStoreError> {
         let decoded = decode_block_record(bytes, address)?;
+        self.charge_decoded_record(&decoded);
+        Ok(decoded)
+    }
+
+    fn charge_decoded_record<P>(&self, decoded: &DecodedBlockRecord<P>) {
         // `decode_block_record` just verified this payload against the CRC32C stored in the
         // record envelope, and cross-checked the record header's block id against this address.
         // It cross-checks NOTHING ELSE: the header carries no object id and no routing bucket, so
@@ -290,7 +332,6 @@ impl BlockStore {
             decoded.logical_len as u64,
             u64::from(decoded.compression == BlockRecordCompression::Zstd),
         );
-        Ok(decoded)
     }
 
     /// Exact logical size of a locally available framed block. The payload checksum

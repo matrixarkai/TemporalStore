@@ -11057,12 +11057,13 @@ struct SharedBlockRead<'a> {
 /// The cache returns frames, so each hit still passes through the same element selector as the
 /// single-value path. Misses retain the ordinary storage funnel, including log reads, spill
 /// redirects and cache promotion.
-fn read_blocks_shared(
+fn read_blocks_shared<T>(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     reads: &[SharedBlockRead<'_>],
-) -> Vec<Option<std::sync::Arc<[u8]>>> {
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Vec<Option<T>> {
     let mut block_prefixes = HashMap::with_capacity(reads.len().min(64));
     let cache_keys = reads
         .iter()
@@ -11099,17 +11100,19 @@ fn read_blocks_shared(
         .map(|((read, cache_key), bytes)| {
             let slab_result = physical.as_mut().and_then(Iterator::next).flatten();
             if let Some(bytes) = bytes {
-                return select_shared_block_value(bytes, read.identity);
+                return decode(select_block_value_slice(&bytes, read.identity)?);
             }
-            let frame = if let Some(result) = slab_result {
+            if let Some(result) = slab_result {
                 shard_write_guard::note_block_read();
-                finish_physical_block_read(block_store, shard_id, read.address, read.identity, result)?
-            } else {
-                read_block_frame_shared_after_cache_miss(
-                    cache, block_store, shard_id, read.address, read.identity, cache_key,
-                )?
-            };
-            select_shared_block_value(frame, read.identity)
+                let frame = finish_physical_block_read(
+                    block_store, shard_id, read.address, read.identity, result,
+                )?;
+                return decode(select_block_value_slice(&frame, read.identity)?);
+            }
+            let frame = read_block_frame_shared_after_cache_miss(
+                cache, block_store, shard_id, read.address, read.identity, cache_key,
+            )?;
+            decode(select_block_value_slice(&frame, read.identity)?)
         })
         .collect()
 }
@@ -11118,15 +11121,24 @@ fn select_shared_block_value(
     bytes: std::sync::Arc<[u8]>,
     identity: BlockIdentity<'_>,
 ) -> Option<std::sync::Arc<[u8]>> {
+    let selected = select_block_value_slice(&bytes, identity)?;
+    if std::ptr::eq(selected, bytes.as_ref()) {
+        Some(bytes)
+    } else {
+        Some(std::sync::Arc::from(selected))
+    }
+}
+
+fn select_block_value_slice<'a>(bytes: &'a [u8], identity: BlockIdentity<'_>) -> Option<&'a [u8]> {
     // THE CACHE HOLDS THE FRAME, NOT THE ELEMENT. It is keyed by address, and since
     // `container_blocks` one address can name a block holding several elements, a hit must select
     // the requested element exactly as the owning read path does.
     let Some(element_name) = identity.element_name() else {
         return Some(bytes);
     };
-    match container_blocks::select_container_element(&bytes, element_name) {
+    match container_blocks::select_container_element(bytes, element_name) {
         container_blocks::ContainerElementRead::NotFramed => Some(bytes),
-        container_blocks::ContainerElementRead::Found(value) => Some(std::sync::Arc::from(value)),
+        container_blocks::ContainerElementRead::Found(value) => Some(value),
         container_blocks::ContainerElementRead::Absent
         | container_blocks::ContainerElementRead::Removed => None,
         container_blocks::ContainerElementRead::Corrupt(_) => {

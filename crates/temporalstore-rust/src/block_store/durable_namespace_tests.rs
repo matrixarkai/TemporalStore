@@ -144,7 +144,7 @@ fn navy_block_cache_factory_reopens_verified_sealed_records() {
     let cold = batch.next().unwrap().unwrap().unwrap();
     let duplicate = batch.next().unwrap().unwrap().unwrap();
     assert_eq!(cold.as_ref(), b"second");
-    assert!(Arc::ptr_eq(&cold, &duplicate));
+    assert!(std::ptr::eq(cold.as_ref(), duplicate.as_ref()));
     assert_eq!(batch.next().unwrap().unwrap().unwrap().as_ref(), b"sealed");
     assert_eq!(cache.stats().disk_hits, 2);
     assert_eq!(cache.stats().fills, 1);
