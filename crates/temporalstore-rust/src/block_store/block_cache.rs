@@ -381,7 +381,7 @@ impl BlockCache {
             Err("the Navy SSD backend requires Linux".into())
         }
         #[cfg(target_os = "linux")]
-        Self::open_matrixcache_navy_observed(config, library, fill_batch_size, |_| {})
+        Self::open_matrixcache_navy_observed(config, library, fill_batch_size, true, |_| {})
     }
 
     #[cfg(target_os = "linux")]
@@ -389,6 +389,7 @@ impl BlockCache {
         config: &BlockCacheConfig,
         library: &Path,
         fill_batch_size: usize,
+        write_through: bool,
         observe: impl FnOnce(&Arc<navy::NavyStore>),
     ) -> Result<Option<Arc<Self>>, String> {
         Self::open_matrixcache_with(config, fill_batch_size, |mut options, dir| {
@@ -396,6 +397,9 @@ impl BlockCache {
                 return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
             }
             options.ssd_block_durability = false;
+            if !write_through {
+                options = options.with_ssd_write_through(false).with_eviction_handler_enabled(true);
+            }
             let store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
