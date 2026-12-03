@@ -1035,7 +1035,7 @@ checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
 [[package]]
 name = "matrixcache"
 version = "0.1.0"
-source = "git+https://github.com/matrixarkai/matrixcache.git?rev=f6de28eb3c480919e7ea3844a01746eeebacafb3#f6de28eb3c480919e7ea3844a01746eeebacafb3"
+source = "git+https://github.com/matrixarkai/matrixcache.git?rev=73bc45c4af0629a4709894dd97108d3e46304854#73bc45c4af0629a4709894dd97108d3e46304854"
 dependencies = [
  "ahash",
  "bytes",

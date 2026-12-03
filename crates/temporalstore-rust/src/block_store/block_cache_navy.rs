@@ -151,6 +151,32 @@ pub(super) fn validate_io_alignment(device: &Path) -> Result<u32, String> {
 }
 
 impl NavyStore {
+    fn visit_native_value(
+        &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        struct Context<'a> {
+            visit: &'a mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
+            result: Option<Result<(), CacheError>>,
+        }
+        unsafe extern "C" fn lend(context: *mut c_void, value: *const u8, len: usize) {
+            // The native bridge calls inline while it owns the Navy buffer.
+            let context = unsafe { &mut *context.cast::<Context<'_>>() };
+            let bytes = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(value, len) } };
+            context.result = Some((context.visit)(bytes));
+        }
+        let mut context = Context { visit, result: None };
+        let status = unsafe {
+            (self.get)(
+                self.handle.as_ptr(), key.as_ptr().cast(), key.len(),
+                (&mut context as *mut Context<'_>).cast(), lend,
+            )
+        };
+        Self::result(status, "read")?;
+        context.result.unwrap_or_else(|| {
+            Err(CacheError::InvalidConfig("Navy bridge did not visit its value".into()))
+        })
+    }
+
     pub(super) fn open(file: &Path, capacity: usize, bridge: &Path) -> Result<Self, String> {
         let alignment = validate_io_alignment(file)?;
         Self::open_file(file, capacity, bridge, true, alignment)
@@ -644,9 +670,25 @@ impl SsdBlockStore for RecoverableNavy {
     }
 
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
-        let mut results = Vec::new();
+        let mut results = vec![None; keys.len()];
+        self.visit_values(keys, &mut |position, bytes| {
+            results[position] = Some(bytes.to_vec());
+            Ok(())
+        })?;
+        Ok(results)
+    }
+
+    fn supports_borrowed_batches(&self) -> bool {
+        true
+    }
+
+    fn visit_values(
+        &self, keys: &[&str],
+        visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
         const WINDOW: usize = 32;
-        for window in keys.chunks(WINDOW) {
+        for (window_number, window) in keys.chunks(WINDOW).enumerate() {
+            let base = window_number * WINDOW;
             let mut recovered = [false; WINDOW];
             {
                 let inventory = self.keys.lock().expect("Navy recovery keys poisoned");
@@ -654,35 +696,26 @@ impl SsdBlockStore for RecoverableNavy {
                     *flag = inventory.was_recovered(key);
                 }
             }
-            if window.len() == keys.len() && recovered[..window.len()].iter().all(|flag| *flag) {
-                return self.with_store(|store| store.get_batch(window));
-            }
-            if results.is_empty() {
-                results.reserve_exact(keys.len());
-            }
             // This is a scheduling hint. A concurrent replacement can
             // change the residence of a key without changing how it is read.
             self.with_store(|store| {
                 let mut first = 0;
                 for run in recovered[..window.len()].chunk_by(|left, right| left == right) {
                     let end = first + run.len();
-                    if run[0] && run.len() > 1 {
-                        results.extend(store.get_batch(&window[first..end])?);
+                    let offset = base + first;
+                    let mut visit_run = |position, bytes: &[u8]| visit(offset + position, bytes);
+                    if run[0] && (run.len() > 1 || keys.len() == 1) {
+                        store.visit_values(&window[first..end], &mut visit_run)?;
                     } else {
-                        for key in &window[first..end] {
-                            match store.get(key) {
-                                Ok(value) => results.push(Some(value)),
-                                Err(CacheError::NotFound) => results.push(None),
-                                Err(error) => return Err(error),
-                            }
-                        }
+                        NavyStore::visit_point_reads(&window[first..end], &mut visit_run,
+                            |key, visit| store.visit_value(key, visit))?;
                     }
                     first = end;
                 }
                 Ok(())
             })?;
         }
-        Ok(results)
+        Ok(())
     }
 
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
@@ -773,27 +806,7 @@ impl SsdBlockStore for NavyStore {
         if let Some(value) = staged.as_ref().and_then(|staged| staged.value(key)) {
             return visit(value);
         }
-        struct Context<'a> {
-            visit: &'a mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
-            result: Option<Result<(), CacheError>>,
-        }
-        unsafe extern "C" fn lend(context: *mut c_void, value: *const u8, len: usize) {
-            // The native bridge calls inline while it owns the Navy buffer.
-            let context = unsafe { &mut *context.cast::<Context<'_>>() };
-            let bytes = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(value, len) } };
-            context.result = Some((context.visit)(bytes));
-        }
-        let mut context = Context { visit, result: None };
-        let status = unsafe {
-            (self.get)(
-                self.handle.as_ptr(), key.as_ptr().cast(), key.len(),
-                (&mut context as *mut Context<'_>).cast(), lend,
-            )
-        };
-        Self::result(status, "read")?;
-        context.result.unwrap_or_else(|| {
-            Err(CacheError::InvalidConfig("Navy bridge did not visit its value".into()))
-        })
+        self.visit_native_value(key, visit)
     }
 
     fn probe(&self, key: &str) -> Result<(), CacheError> {
@@ -825,25 +838,43 @@ impl SsdBlockStore for NavyStore {
     }
 
     fn get_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+        let mut values = vec![None; keys.len()];
+        self.visit_values(keys, &mut |position, bytes| {
+            values[position] = Some(bytes.to_vec());
+            Ok(())
+        })?;
+        Ok(values)
+    }
+
+    fn supports_borrowed_batches(&self) -> bool {
+        true
+    }
+
+    fn visit_values(
+        &self, keys: &[&str],
+        visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
         let staged = self.read_demotions();
-        if let Some(staged) = staged.as_ref().filter(|staged| !staged.entries.is_empty()) {
-            let mut native_keys = Vec::with_capacity(keys.len());
-            let mut values = Vec::with_capacity(keys.len());
-            for &key in keys {
-                if let Some(value) = staged.value(key) {
-                    values.push(Some(value.to_vec()));
+        const WINDOW: usize = 32;
+        for (window_number, window) in keys.chunks(WINDOW).enumerate() {
+            let base = window_number * WINDOW;
+            let mut native_keys = [""; WINDOW];
+            let mut positions = [0; WINDOW];
+            let mut count = 0;
+            for (position, &key) in window.iter().enumerate() {
+                if let Some(value) = staged.as_ref().and_then(|staged| staged.value(key)) {
+                    visit(base + position, value)?;
                 } else {
-                    native_keys.push(key);
-                    values.push(None);
+                    native_keys[count] = key;
+                    positions[count] = base + position;
+                    count += 1;
                 }
             }
-            let native = self.get_native_batch(&native_keys)?;
-            for (slot, value) in values.iter_mut().filter(|slot| slot.is_none()).zip(native) {
-                *slot = value;
-            }
-            return Ok(values);
+            self.visit_native_window(&native_keys[..count], &mut |position, bytes| {
+                visit(positions[position], bytes)
+            })?;
         }
-        self.get_native_batch(keys)
+        Ok(())
     }
 
     fn put(&self, key: &str, value: Vec<u8>) -> Result<(), CacheError> {
@@ -930,52 +961,72 @@ impl NavyStore {
         Ok(value)
     }
 
-    fn get_native_batch(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, CacheError> {
+    fn visit_point_reads(
+        keys: &[&str],
+        visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+        mut read: impl FnMut(&str, &mut dyn FnMut(&[u8]) -> Result<(), CacheError>) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        for (position, key) in keys.iter().enumerate() {
+            let mut visited = false;
+            match read(key, &mut |bytes| {
+                visited = true;
+                visit(position, bytes)
+            }) {
+                Err(CacheError::NotFound) if !visited => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_native_window(
+        &self, keys: &[&str],
+        visit: &mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let Some(read_batch) = self.get_batch else {
-            return keys.iter().map(|key| match self.get_native(key) {
-                Ok(value) => Ok(Some(value)),
-                Err(CacheError::NotFound) => Ok(None),
-                Err(error) => Err(error),
-            }).collect();
+            return Self::visit_point_reads(keys, visit, |key, visit| self.visit_native_value(key, visit));
         };
-        const WINDOW: usize = 32;
-        unsafe extern "C" fn copy(
+        struct Context<'a> {
+            visit: &'a mut dyn FnMut(usize, &[u8]) -> Result<(), CacheError>,
+            error: Option<CacheError>,
+            positions: usize,
+        }
+        unsafe extern "C" fn lend(
             context: *mut c_void,
             index: usize,
             bytes: *const u8,
             len: usize,
         ) {
-            let output = unsafe { &mut *context.cast::<Vec<Option<Vec<u8>>>>() };
-            let value = if len == 0 {
-                Vec::new()
-            } else {
-                unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec()
-            };
-            output[index] = Some(value);
+            // The bridge borrows each completed native buffer until this returns.
+            let context = unsafe { &mut *context.cast::<Context<'_>>() };
+            if context.error.is_none() {
+                let result = if index < context.positions {
+                    let value = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(bytes, len) } };
+                    (context.visit)(index, value)
+                } else {
+                    Err(CacheError::InvalidConfig("Navy bridge visited an out-of-range batch position".into()))
+                };
+                context.error = result.err();
+            }
         }
-        let mut result = Vec::with_capacity(keys.len());
-        let mut reads = Vec::with_capacity(WINDOW);
-        for window in keys.chunks(WINDOW) {
-            reads.extend(window.iter().map(|key| NavyRead {
-                key: key.as_ptr().cast(),
-                key_size: key.len(),
-            }));
-            let mut output: Vec<Option<Vec<u8>>> = vec![None; window.len()];
-            // Native jobs are drained before copying results back into this window.
-            let status = unsafe {
-                read_batch(
-                    self.handle.as_ptr(),
-                    reads.as_ptr(),
-                    reads.len(),
-                    (&mut output as *mut Vec<Option<Vec<u8>>>).cast(),
-                    copy,
-                )
-            };
-            Self::result(status, "batch read")?;
-            result.extend(output);
-            reads.clear();
+        let mut requests: [NavyRead; 32] = std::array::from_fn(|_| NavyRead {
+            key: std::ptr::null(), key_size: 0,
+        });
+        for (request, key) in requests.iter_mut().zip(keys) {
+            *request = NavyRead { key: key.as_ptr().cast(), key_size: key.len() };
         }
-        Ok(result)
+        let mut context = Context { visit, error: None, positions: keys.len() };
+        let status = unsafe {
+            read_batch(
+                self.handle.as_ptr(), requests.as_ptr(), keys.len(),
+                (&mut context as *mut Context<'_>).cast(), lend,
+            )
+        };
+        Self::result(status, "batch read")?;
+        context.error.map_or(Ok(()), Err)
     }
 
 }
@@ -1004,4 +1055,6 @@ fn staged_navy_batch_preserves_positions_and_shadows_native_values() {
     let values = store.get_batch(&["native", "shadowed", "missing", "staged", "shadowed"])
         .unwrap();
     assert_eq!(values, [Some(vec![2]), Some(vec![3]), None, Some(vec![4]), Some(vec![3])]);
+    let error = store.visit_values(&["native"], &mut |_, _| Err(CacheError::NotFound));
+    assert!(matches!(error, Err(CacheError::NotFound)));
 }
