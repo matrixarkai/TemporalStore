@@ -1458,6 +1458,14 @@ jobs:
           python3 -I -m unittest discover -s scripts -p test_direct_data_server_e2e_assertions.py 2>&1 | tee /tmp/direct-e2e-assertions.log
           grep -q '^Ran 9 tests in ' /tmp/direct-e2e-assertions.log
 
+      - name: Proxy point-read stream controls
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p temporalstore-rust --lib +            'client::protobuf_transport::tests::point_read_stream_' +            -- --test-threads=1 --color never 2>&1 | tee /tmp/proxy-point-read-stream.log
+          grep -q '^test client::protobuf_transport::tests::point_read_stream_frames_match_the_service_wire_format \.\.\. ok$' /tmp/proxy-point-read-stream.log
+          grep -q '^test client::protobuf_transport::tests::point_read_stream_reuses_connection_and_preserves_trace_ids \.\.\. ok$' /tmp/proxy-point-read-stream.log
+          grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' /tmp/proxy-point-read-stream.log
+
       - name: Recovery dirty bucket selection checks
         timeout-minutes: 30
         run: |
