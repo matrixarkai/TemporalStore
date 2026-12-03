@@ -386,10 +386,11 @@ fn an_unbound_file_at_a_slab_name_is_never_read_moved_or_reallocated() {
     let first = store.append_block_of_object_for_shard(7, b"owned", None, None, 0).unwrap();
     store.sync_durable().unwrap();
     let planted = highest_slab_id(&store) + 1;
+    let metas = store.shard_metas_for_test();
     drop(store);
     fs::write(slab_path(root.path(), planted), b"planted bytes").unwrap();
 
-    let reopened = BlockStore::new(root.path());
+    let reopened = BlockStore::new(root.path()).adopted_for_test(&metas);
     assert_eq!(reopened.read(&first).unwrap(), b"owned");
     assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
     assert!(!reopened.slab_ids().unwrap().contains(&planted));
@@ -401,8 +402,7 @@ fn an_unbound_file_at_a_slab_name_is_never_read_moved_or_reallocated() {
     let legacy = reopened.append(b"legacy write").unwrap();
     assert_ne!(legacy.block_slab_id(), planted);
     assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
-    drop(reopened);
-    assert_eq!(BlockStore::new(root.path()).read(&first).unwrap(), b"owned");
+    assert_eq!(reopened.reopen_adopting_for_test().read(&first).unwrap(), b"owned");
     assert_eq!(fs::read(slab_path(root.path(), planted)).unwrap(), b"planted bytes");
 }
 

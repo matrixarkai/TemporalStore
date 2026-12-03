@@ -65,6 +65,7 @@ pub mod ingestion;
 pub mod llm_context;
 pub mod durable_log;
 pub(crate) mod served_storage;
+pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;
 pub mod matrixobject_direct;
 #[cfg(test)]
@@ -87,6 +88,7 @@ pub mod telemetry;
 pub mod types;
 pub mod fault;
 pub mod wal;
+pub mod served_roots;
 /// What an append costs per record and what a replay costs per log -- tests only.
 #[cfg(test)]
 mod wal_batch_roll;

@@ -458,8 +458,7 @@ mod tests {
         assert!(!matches!(old_called.try_recv(), Ok(())));
         assert_eq!(store.read(&b).unwrap(), b"new");
         assert_eq!(store.exported_slab_owner(id).unwrap(), Some(42));
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&b).unwrap(), b"new");
         assert_eq!(reopened.exported_slab_owner(id).unwrap(), Some(42));
     }
@@ -504,8 +503,7 @@ mod tests {
         assert_eq!(store.read(&address).unwrap(), b"admitted old");
         assert_eq!(store.exported_slab_owner(id).unwrap(), Some(41));
         assert_eq!(store.read_slab(8).unwrap(), b"new default");
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&address).unwrap(), b"admitted old");
         assert_eq!(reopened.exported_slab_owner(id).unwrap(), Some(41));
         assert_eq!(reopened.read_slab(8).unwrap(), b"new default");
@@ -814,13 +812,13 @@ mod tests {
             let (before_manifest, before_namespace) = before.unwrap();
             let (after_manifest, after_namespace) = read_manifest();
             let id = address.block_slab_id();
-            let before_row = before_manifest.slabs.iter().find(|row| row.block_slab_id == id)
-                .expect("peer roll must publish its descriptor before purge resumes");
-            let after_row = after_manifest.slabs.iter().find(|row| row.block_slab_id == id)
-                .expect("purge manifest must retain the peer descriptor");
-            assert_eq!(before_row.owner_shard_id, Some(42));
-            assert_eq!(after_row.owner_shard_id, before_row.owner_shard_id);
-            assert_eq!(after_row.state, before_row.state);
+            // The peer's row is shard 42's: it is in the shard's meta and never in the store's
+            // manifest, which keeps only the peer's binding.
+            assert!(before_manifest.slabs.iter().all(|row| row.block_slab_id != id));
+            assert!(after_manifest.slabs.iter().all(|row| row.block_slab_id != id));
+            let meta_row = store.shard_slab_catalog(42).into_iter().find(|row| row.block_slab_id == id)
+                .expect("the peer roll's row is in its shard's meta");
+            assert_eq!(meta_row.owner_shard_id, Some(42));
             let binding = after_namespace.current.get(&id).expect("peer root binding");
             assert_eq!(Some(binding), before_namespace.current.get(&id));
             let durable_namespace::Binding::Root { token } = binding else {
@@ -838,8 +836,7 @@ mod tests {
                 && row.state == BlockStoreSlabState::Purged));
             assert_eq!(store.read(&address).unwrap(), b"after roll");
             assert_eq!(store.read_slab(1).unwrap(), b"survivor exact bytes");
-            drop(store);
-            let reopened = BlockStore::new(root.path());
+            let reopened = store.reopen_adopting_for_test();
             assert_eq!(reopened.read(&address).unwrap(), b"after roll");
             assert_eq!(reopened.exported_slab_owner(address.block_slab_id()).unwrap(), Some(42));
             assert_eq!(reopened.read_slab(1).unwrap(), b"survivor exact bytes");

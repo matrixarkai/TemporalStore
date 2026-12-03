@@ -67,6 +67,7 @@ mod runtime_storage;
 mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
+mod slow_requests;
 mod task_output;
 #[path = "data_node/data_node_worker.rs"]
 mod worker;
@@ -85,6 +86,10 @@ enum SharedWriteExecution {
 
 pub use lifecycle::{decode_lifecycle_snapshot_file, encode_lifecycle_snapshot_file};
 pub use round_budget::storage_manager_tick_ms;
+pub use slow_requests::{
+    slow_request_log_sample_count, slow_request_threshold_us, slow_request_threshold_us_in_force,
+    slow_requests_total, DEFAULT_SLOW_REQUEST_LOG_SAMPLE_COUNT, DEFAULT_SLOW_REQUEST_THRESHOLD_US,
+};
 use lifecycle::{
     final_loaded_lifecycle_state, lifecycle_persistence_report_for_path, lifecycle_snapshot_inner,
     lifecycle_snapshot_path_from_env, persist_lifecycle_snapshot_inner,
@@ -267,9 +272,6 @@ pub struct DataNodeRuntimeStats {
     /// Rounds that took longer than the loop interval, so the loop never idled.
     #[serde(default)]
     pub storage_manager_overrun_rounds: u64,
-    /// Counter-gated slot runs that made no progress and started a backoff.
-    #[serde(default)]
-    pub storage_manager_slot_backoffs: u64,
     /// Times the tick republished the per-slab live tally, and what that cost in total and at most.
     #[serde(default)]
     pub storage_manager_slab_tally_publishes: u64,
@@ -2354,6 +2356,61 @@ pub trait ShardLeadershipSource: std::fmt::Debug + Send + Sync {
 
 const SHARD_GENERATION_LOCKS: usize = 64;
 
+fn lock_shared_wal_order<'a>(
+    inner: &'a DataNodeRuntimeInner,
+    shard_id: ShardId,
+    commands: &[Command],
+) -> Option<std::sync::MutexGuard<'a, ()>> {
+    if commands.iter().any(is_write_command) {
+        // Keep local application and publication in the same order. The shared writer's
+        // publication lock alone can order requests differently after they apply locally.
+        let shard = shard_id as usize % SHARD_GENERATION_LOCKS;
+        return Some(inner.shared_wal_order[shard].lock().expect("shared WAL order lock poisoned"));
+    }
+    None
+}
+
+fn execute_mirrored(
+    inner: &DataNodeRuntimeInner,
+    request: ExecuteRequest,
+    sink: Option<&Arc<dyn SharedWalSink>>,
+) -> ExecuteResponse {
+    let Some(sink) = sink else {
+        return inner.engine.execute(request);
+    };
+    let Some(_order) = lock_shared_wal_order(inner, request.shard_id, std::slice::from_ref(&request.command)) else {
+        return inner.engine.execute(request);
+    };
+    let mut response = inner.engine.execute(request.clone());
+    if command_was_applied(&request.command, &response)
+        && !sink.publish_owned_write(request.shard_id, request.command)
+    {
+        mark_shared_write_unconfirmed(&mut response);
+    }
+    response
+}
+
+fn execute_checked_mirrored(
+    inner: &DataNodeRuntimeInner,
+    request: CheckedExecuteRequest,
+) -> CheckedExecuteResponse {
+    let Some(sink) = inner.shared_wal_sink.get() else {
+        return inner.engine.execute_checked(request);
+    };
+    let Some(_order) = lock_shared_wal_order(inner, request.shard_id, std::slice::from_ref(&request.command)) else {
+        return inner.engine.execute_checked(request);
+    };
+    let mut response = inner.engine.execute_checked(request.clone());
+    if response.status.ok
+        && command_was_applied(&request.command, &response.response)
+        && !sink.publish_owned_write(request.shard_id, request.command)
+    {
+        mark_shared_write_unconfirmed(&mut response.response);
+        response.status = response.response.status.clone();
+    }
+    response
+}
+
 #[derive(Debug)]
 struct DataNodeRuntimeInner {
     engine: TemporalEngine,
@@ -2371,6 +2428,7 @@ struct DataNodeRuntimeInner {
     /// shard is in such a state and the write goes ahead without taking the `lifecycle` lock.
     lifecycle_blocking_writes: AtomicUsize,
     shard_generation_locks: [RwLock<()>; SHARD_GENERATION_LOCKS],
+    shared_wal_order: [Mutex<()>; SHARD_GENERATION_LOCKS],
     /// What the loop's WAL-reclaim stage saw the last time it found nothing to reclaim, per shard.
     ///
     /// A quiet shard asks the same question every round and gets the same answer; this is how the
@@ -2490,7 +2548,6 @@ struct MutableRuntimeStats {
     storage_manager_stage_skips: u64,
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
     storage_manager_overrun_rounds: u64,
-    storage_manager_slot_backoffs: u64,
     storage_manager_slab_tally_publishes: u64,
     storage_manager_slab_tally_publish_us_total: u64,
     storage_manager_slab_tally_publish_us_max: u64,
@@ -2767,6 +2824,7 @@ impl DataNodeRuntime {
             lifecycle: Mutex::default(),
             lifecycle_blocking_writes: AtomicUsize::new(0),
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
+            shared_wal_order: std::array::from_fn(|_| Mutex::new(())),
             quiet_wal_reclaim: Mutex::default(),
             reap_cursors: Mutex::default(),
             merge_scan_cursors: Mutex::default(),
@@ -2925,6 +2983,7 @@ impl DataNodeRuntime {
             lifecycle: Mutex::default(),
             lifecycle_blocking_writes: AtomicUsize::new(0),
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
+            shared_wal_order: std::array::from_fn(|_| Mutex::new(())),
             quiet_wal_reclaim: Mutex::default(),
             reap_cursors: Mutex::default(),
             merge_scan_cursors: Mutex::default(),
@@ -3064,6 +3123,13 @@ impl DataNodeRuntime {
     }
 
     pub fn execute(&self, request: ExecuteRequest) -> ExecuteResponse {
+        let started = std::time::Instant::now();
+        let response = self.execute_untimed(request);
+        slow_requests::observe_request(slow_requests::RequestKind::Execute, started.elapsed());
+        response
+    }
+
+    fn execute_untimed(&self, request: ExecuteRequest) -> ExecuteResponse {
         if let Err(status) = validate_foreground_write_allowed_inner(
             &self.inner,
             request.shard_id,
@@ -3086,18 +3152,20 @@ impl DataNodeRuntime {
             note_planted_dirty_mark(response.status.ok && planted_write);
             return response;
         }
-        let mut response = self.inner.engine.execute(request.clone());
-        if command_was_applied(&request.command, &response) {
-            if let Some(sink) = shared_wal_sink {
-                if !sink.publish_owned_write(request.shard_id, request.command) {
-                    mark_shared_write_unconfirmed(&mut response);
-                }
-            }
-        }
-        response
+        execute_mirrored(&self.inner, request, shared_wal_sink)
     }
 
     pub fn execute_checked(&self, request: CheckedExecuteRequest) -> CheckedExecuteResponse {
+        let started = std::time::Instant::now();
+        let response = self.execute_checked_untimed(request);
+        slow_requests::observe_request(
+            slow_requests::RequestKind::ExecuteChecked,
+            started.elapsed(),
+        );
+        response
+    }
+
+    fn execute_checked_untimed(&self, request: CheckedExecuteRequest) -> CheckedExecuteResponse {
         let _generation = self.inner.shard_generation_lock(request.shard_id)
             .read()
             .expect("shard generation lock poisoned");
@@ -3114,24 +3182,17 @@ impl DataNodeRuntime {
                 },
             };
         }
-        let shared_wal_sink = self.inner.shared_wal_sink.get();
-        if shared_wal_sink.is_none() {
-            return self.inner.engine.execute_checked(request);
-        }
-        let mut response = self.inner.engine.execute_checked(request.clone());
-        if response.status.ok && command_was_applied(&request.command, &response.response) {
-            if let Some(sink) = shared_wal_sink {
-                if !sink.publish_owned_write(request.shard_id, request.command) {
-                    mark_shared_write_unconfirmed(&mut response.response);
-                    response.status = response.response.status.clone();
-                }
-            }
-        }
-        response
+        execute_checked_mirrored(&self.inner, request)
     }
 
     pub fn batch_execute(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
-        self.batch_execute_inner(request)
+        let started = std::time::Instant::now();
+        let response = self.batch_execute_inner(request);
+        slow_requests::observe_request(
+            slow_requests::RequestKind::BatchExecute,
+            started.elapsed(),
+        );
+        response
     }
 
     fn batch_execute_packed_hash_rows(
@@ -3277,6 +3338,7 @@ impl DataNodeRuntime {
         if shared_wal_sink.is_none() {
             return self.inner.engine.batch_execute(request);
         }
+        let _order = lock_shared_wal_order(&self.inner, request.shard_id, &request.commands);
         let mut response = self.inner.engine.batch_execute(request.clone());
         self.mirror_writes(request.shard_id, request.commands, &mut response.responses);
         response
@@ -3538,6 +3600,7 @@ impl DataNodeRuntime {
         if shared_wal_sink.is_none() {
             return self.inner.engine.batch_execute_checked(request);
         }
+        let _order = lock_shared_wal_order(&self.inner, request.shard_id, &request.commands);
         let mut response = self.inner.engine.batch_execute_checked(request.clone());
         if response.status.ok {
             self.mirror_writes(
@@ -3756,6 +3819,9 @@ impl DataNodeRuntime {
         };
         {
             let priority = request.priority();
+            // Use the same lock order as cancellation. A worker must not be able to
+            // finish the task before its initial status becomes observable.
+            let mut jobs = self.inner.jobs.lock().expect("data node jobs lock poisoned");
             let mut queue = self
                 .inner
                 .queue
@@ -3792,6 +3858,7 @@ impl DataNodeRuntime {
                     ..status
                 };
             }
+            jobs.insert(job_id, status.clone());
             queue.push(QueuedTask {
                 job_id,
                 kind,
@@ -3801,11 +3868,7 @@ impl DataNodeRuntime {
             });
             self.inner.queue_signal.notify_one();
         }
-        self.inner
-            .jobs
-            .lock()
-            .expect("data node jobs lock poisoned")
-            .insert(job_id, status.clone());
+
         self.inner
             .stats
             .lock()

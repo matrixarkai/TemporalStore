@@ -440,6 +440,7 @@ fn installed_snapshot_to_proto(snapshot: &RaftSnapshot) -> io::Result<v1::WalIns
                 .routing_range
                 .as_ref()
                 .map(|range| range.end_routing_bucket),
+            log_tail: image.log_tail.clone(),
         }),
     })
 }
@@ -474,6 +475,7 @@ fn installed_snapshot_from_proto(snapshot: v1::WalInstalledSnapshot) -> io::Resu
                 owner_shard_id: slab.owner_shard_id,
             })
             .collect(),
+        log_tail: image.log_tail,
     });
     Ok(RaftSnapshot {
         shard_id: snapshot.shard_id,
@@ -1887,6 +1889,7 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
                     start_routing_bucket: 10,
                     end_routing_bucket: 20,
                 }),
+                log_tail: vec![vec![1, 2, 3], vec![4]],
             }),
             state_image_externalized: true,
         }

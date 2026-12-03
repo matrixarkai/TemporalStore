@@ -883,6 +883,11 @@ message WalStateImage {
   // the old one.
   optional uint32 start_routing_bucket = 4;
   optional uint32 end_routing_bucket = 5;
+  // The records of the sender's write-ahead log that the slabs do not cover: every value the index
+  // still names by a log address lives in one of these. Each element is one framed record exactly
+  // as the log holds it, in sequence order, up to the image's anchor. Required in practice: an
+  // image whose index names a log address and carries none is refused by the install.
+  repeated bytes log_tail = 6;
 }
 
 // An installed snapshot. The image's bytes stay bytes, and every other field of the snapshot is a

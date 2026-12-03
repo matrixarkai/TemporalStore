@@ -2033,10 +2033,41 @@ fn storage_manager_cycle_runs_prepare_reclaim_evict_expire_compact_and_index_gc(
         .stages
         .iter()
         .any(|stage| stage.stage == "reclaim_wal" && stage.dumped_bucket_count > 0));
-    assert!(report
-        .expiry_report
-        .as_ref()
-        .is_some_and(|expiry| expiry.expired_records_removed >= 1));
+    // THE DUE KEY GOES WITHIN TWO ROUNDS, NOT NECESSARILY THIS ONE. The in-memory expire scan
+    // resumes after the bucket the last round stopped at, and a walk that finds nothing after its
+    // cursor starts over on the NEXT round, not this one. The first cycle above left the cursor at
+    // the last bucket it walked, so when `manager-expire` routes to a bucket before it, this
+    // round's walk is empty and the key is removed by the round after.
+    let expiry = report.expiry_report.as_ref().expect("the expire stage ran and reported");
+    let next_round = if expiry.expired_records_removed == 0 {
+        engine
+            .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
+                shard_id: 1,
+                max_hot_buckets_per_round: crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
+                max_cold_buckets_per_round: crate::engine::reports::DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
+                load_cold_buckets: true,
+            })
+            .expect("the next expire round")
+            .expired_records_removed
+    } else {
+        0
+    };
+    assert_eq!(
+        expiry.expired_records_removed + next_round,
+        1,
+        "the due key was removed {} time(s) by the cycle and {next_round} by the round after: {expiry:?}",
+        expiry.expired_records_removed
+    );
+    assert_eq!(
+        engine
+            .execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: "manager-expire".to_string() },
+            })
+            .response,
+        CommandResponse::Bytes { value: None },
+        "the expired key still reads"
+    );
     assert!(report
         .compaction_report
         .as_ref()

@@ -19,6 +19,8 @@ struct Session {
     spans: Vec<Span>,
     active: Option<StorageFile>,
     requests: Vec<(u64, u64)>,
+    /// The truncation floor when the session was prepared: a request below it answers as removed.
+    floor: super::floor::WalFloor,
     // Drop handles before their retention/ownership and release admission last.
     _lease: WriteAheadLogReadLease,
     _writer: Arc<ShardWriter>,
@@ -51,8 +53,10 @@ fn prepare(
     };
     let mut spans = Vec::new();
     let mut active = None;
+    let floor;
     {
         let mut inner = writer.lock_inner_raw();
+        floor = inner.floor;
         // Do not borrow an observer's cached sequence as ownership. Cold reconciliation
         // remains one serialized, fallible repair under the lifetime append flock.
         WalAppendLock::acquire(&mut inner, shard)?;
@@ -81,7 +85,7 @@ fn prepare(
     }
     Ok(Some(Session {
         _writer: writer, _permit: permit, _lease: lease, counts, spans, active,
-        requests: requests.to_vec(),
+        requests: requests.to_vec(), floor,
     }))
 }
 
@@ -90,6 +94,7 @@ impl Session {
         let mut open: Option<(usize, StorageFile)> = None;
         let mut frames = Vec::with_capacity(self.requests.len());
         for &(log_id, sequence) in &self.requests {
+            if self.floor.hides_log_id(log_id) { frames.push(None); continue; }
             let after = self.spans.partition_point(|span| span.base <= log_id);
             let hit = after.checked_sub(1).filter(|&i| log_id - self.spans[i].base < self.spans[i].end - self.spans[i].header);
             let Some(index) = hit else { frames.push(None); continue; };
