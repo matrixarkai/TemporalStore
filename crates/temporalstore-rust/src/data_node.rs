@@ -67,6 +67,7 @@ mod runtime_storage;
 mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
+mod slow_requests;
 mod task_output;
 #[path = "data_node/data_node_worker.rs"]
 mod worker;
@@ -85,6 +86,10 @@ enum SharedWriteExecution {
 
 pub use lifecycle::{decode_lifecycle_snapshot_file, encode_lifecycle_snapshot_file};
 pub use round_budget::storage_manager_tick_ms;
+pub use slow_requests::{
+    slow_request_log_sample_count, slow_request_threshold_us, slow_request_threshold_us_in_force,
+    slow_requests_total, DEFAULT_SLOW_REQUEST_LOG_SAMPLE_COUNT, DEFAULT_SLOW_REQUEST_THRESHOLD_US,
+};
 use lifecycle::{
     final_loaded_lifecycle_state, lifecycle_persistence_report_for_path, lifecycle_snapshot_inner,
     lifecycle_snapshot_path_from_env, persist_lifecycle_snapshot_inner,
@@ -3118,6 +3123,13 @@ impl DataNodeRuntime {
     }
 
     pub fn execute(&self, request: ExecuteRequest) -> ExecuteResponse {
+        let started = std::time::Instant::now();
+        let response = self.execute_untimed(request);
+        slow_requests::observe_request(slow_requests::RequestKind::Execute, started.elapsed());
+        response
+    }
+
+    fn execute_untimed(&self, request: ExecuteRequest) -> ExecuteResponse {
         if let Err(status) = validate_foreground_write_allowed_inner(
             &self.inner,
             request.shard_id,
@@ -3144,6 +3156,16 @@ impl DataNodeRuntime {
     }
 
     pub fn execute_checked(&self, request: CheckedExecuteRequest) -> CheckedExecuteResponse {
+        let started = std::time::Instant::now();
+        let response = self.execute_checked_untimed(request);
+        slow_requests::observe_request(
+            slow_requests::RequestKind::ExecuteChecked,
+            started.elapsed(),
+        );
+        response
+    }
+
+    fn execute_checked_untimed(&self, request: CheckedExecuteRequest) -> CheckedExecuteResponse {
         let _generation = self.inner.shard_generation_lock(request.shard_id)
             .read()
             .expect("shard generation lock poisoned");
@@ -3164,7 +3186,13 @@ impl DataNodeRuntime {
     }
 
     pub fn batch_execute(&self, request: BatchExecuteRequest) -> BatchExecuteResponse {
-        self.batch_execute_inner(request)
+        let started = std::time::Instant::now();
+        let response = self.batch_execute_inner(request);
+        slow_requests::observe_request(
+            slow_requests::RequestKind::BatchExecute,
+            started.elapsed(),
+        );
+        response
     }
 
     fn batch_execute_packed_hash_rows(
