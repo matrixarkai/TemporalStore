@@ -19,7 +19,11 @@ use crate::stream_format::{BLOCK_SIZE, FOOTER_SIZE};
 /// Logs on a MatrixObject cluster that lives in this process.
 fn matrixobject_logs() -> DurableLogs {
     let cluster = Arc::new(Mutex::new(Shared::default()));
-    let gateway = gateway_over(&cluster, DEFAULT_HTTP_BUCKET);
+    matrixobject_logs_on(&cluster)
+}
+
+fn matrixobject_logs_on(cluster: &Arc<Mutex<Shared>>) -> DurableLogs {
+    let gateway = gateway_over(cluster, DEFAULT_HTTP_BUCKET);
     let store = NetworkedMatrixObject::direct(Arc::new(InProcessDoor::new(Arc::new(gateway))), DEFAULT_HTTP_BUCKET);
     DurableLogs::new(SegmentStorage::MatrixObject(ObjectSegments::new(Arc::new(store) as Arc<dyn ObjectStore>, "logs/")))
 }
@@ -68,6 +72,29 @@ fn write(log: &DurableLog, count: usize) -> Vec<(u64, Vec<u8>)> {
     }
     log.commit().unwrap();
     written
+}
+
+#[test]
+fn a_sequential_scan_reuses_windows_when_a_block_crosses_segments() {
+    let cluster = Arc::new(Mutex::new(Shared::default()));
+    let logs = matrixobject_logs_on(&cluster);
+    let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+    let log = logs.open_log(&LogFence::default(), "scan/", options).unwrap();
+    let mut written = Vec::new();
+    for batch in 0..10 {
+        for offset in 0..32 {
+            let bytes = vec![(batch * 32 + offset) as u8; 1024];
+            written.push((log.append_parts(&[&bytes]).unwrap(), bytes));
+        }
+        log.commit().unwrap();
+    }
+    let bytes = log.stats().durable_length as usize;
+    let segments = log.export_tail().segments.len();
+    assert!(segments > 1);
+    let before_scan = cluster.lock().unwrap().range_reads;
+
+    assert_eq!(log.records(0, u64::MAX).unwrap(), written);
+    assert!(cluster.lock().unwrap().range_reads - before_scan <= bytes.div_ceil(BLOCK_SIZE) + segments - 1);
 }
 
 #[test]
