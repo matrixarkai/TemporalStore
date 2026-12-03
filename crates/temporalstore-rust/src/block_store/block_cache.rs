@@ -313,6 +313,13 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<std::thread
         .map_err(|error| format!("could not start {name}: {error}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavyAdmission {
+    WriteThrough,
+    Eviction,
+    StagedEviction,
+}
+
 impl BlockCache {
     /// The cache `config` describes, or `None` when it is off. The disk tier's directory is
     /// emptied first: nothing in it survives a restart.
@@ -335,9 +342,9 @@ impl BlockCache {
                 Some("navy") => {
                     let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
                         .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
-                    let (fill_batch_size, write_through) = Self::navy_admission_from_env(&config)?;
+                    let (fill_batch_size, admission) = Self::navy_admission_from_env(&config)?;
                     Self::open_matrixcache_navy_with_policy(
-                        &config, Path::new(&library), fill_batch_size, write_through,
+                        &config, Path::new(&library), fill_batch_size, admission,
                     )
                 }
                 Some(backend) => Err(format!("unknown TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND {backend:?}; expected rocksdb or navy")),
@@ -360,10 +367,10 @@ impl BlockCache {
 
     /// Opens the MatrixCache block cache with Navy as its SSD store.
     pub fn open_matrixcache_navy(config: &BlockCacheConfig, library: &Path) -> Result<Option<Arc<Self>>, String> {
-        Self::open_matrixcache_navy_with_policy(config, library, 0, true)
+        Self::open_matrixcache_navy_with_policy(config, library, 0, NavyAdmission::WriteThrough)
     }
 
-    fn navy_admission_from_env(config: &BlockCacheConfig) -> Result<(usize, bool), String> {
+    fn navy_admission_from_env(config: &BlockCacheConfig) -> Result<(usize, NavyAdmission), String> {
         use crate::env_flag::env_value;
 
         let fill_batch_size = env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE")
@@ -371,32 +378,33 @@ impl BlockCache {
                 value.trim().parse::<usize>().ok().filter(|size| *size <= 32)
                     .ok_or("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")
             })?;
-        let write_through = match env_value("TS_BLOCK_CACHE_NAVY_ADMISSION").as_deref() {
-            None | Some("write-through") => true,
-            Some("eviction") if config.memory_bytes > 0 && fill_batch_size == 0 => false,
-            Some("eviction") => return Err(
+        let admission = match env_value("TS_BLOCK_CACHE_NAVY_ADMISSION").as_deref() {
+            None | Some("write-through") => NavyAdmission::WriteThrough,
+            Some("eviction") if config.memory_bytes > 0 && fill_batch_size == 0 => NavyAdmission::Eviction,
+            Some("eviction-batched") if config.memory_bytes > 0 && fill_batch_size == 0 => NavyAdmission::StagedEviction,
+            Some("eviction" | "eviction-batched") => return Err(
                 "Navy eviction admission requires nonzero memory and a fill batch size of zero".into(),
             ),
             Some(value) => return Err(format!(
-                "unknown TS_BLOCK_CACHE_NAVY_ADMISSION {value:?}; expected write-through or eviction"
+                "unknown TS_BLOCK_CACHE_NAVY_ADMISSION {value:?}; expected write-through, eviction, or eviction-batched"
             )),
         };
-        Ok((fill_batch_size, write_through))
+        Ok((fill_batch_size, admission))
     }
 
     fn open_matrixcache_navy_with_policy(
         config: &BlockCacheConfig,
         library: &Path,
         fill_batch_size: usize,
-        write_through: bool,
+        admission: NavyAdmission,
     ) -> Result<Option<Arc<Self>>, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (config, library, fill_batch_size, write_through);
+            let _ = (config, library, fill_batch_size, admission);
             Err("the Navy SSD backend requires Linux".into())
         }
         #[cfg(target_os = "linux")]
-        Self::open_matrixcache_navy_observed(config, library, fill_batch_size, write_through, |_| {})
+        Self::open_matrixcache_navy_observed(config, library, fill_batch_size, admission, |_| {})
     }
 
     #[cfg(target_os = "linux")]
@@ -404,7 +412,7 @@ impl BlockCache {
         config: &BlockCacheConfig,
         library: &Path,
         fill_batch_size: usize,
-        write_through: bool,
+        admission: NavyAdmission,
         observe: impl FnOnce(&Arc<navy::NavyStore>),
     ) -> Result<Option<Arc<Self>>, String> {
         Self::open_matrixcache_with(config, fill_batch_size, |mut options, dir| {
@@ -412,10 +420,13 @@ impl BlockCache {
                 return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
             }
             options.ssd_block_durability = false;
-            options = Self::apply_navy_admission(options, write_through);
-            let store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
+            options = Self::apply_navy_admission(options, admission);
+            let mut store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
+            }
+            if admission == NavyAdmission::StagedEviction {
+                store.stage_demotions().map_err(|error| error.to_string())?;
             }
             let store = Arc::new(store);
             observe(&store);
@@ -471,8 +482,8 @@ impl BlockCache {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_navy_admission(options: CacheOptions, write_through: bool) -> CacheOptions {
-        if write_through {
+    fn apply_navy_admission(options: CacheOptions, admission: NavyAdmission) -> CacheOptions {
+        if admission == NavyAdmission::WriteThrough {
             options
         } else {
             options.with_ssd_write_through(false).with_eviction_handler_enabled(true)
@@ -486,9 +497,9 @@ impl BlockCache {
         library: &Path,
         root: &Path,
     ) -> Result<Option<Arc<Self>>, String> {
-        let (fill_batch_size, write_through) = Self::navy_admission_from_env(config)?;
+        let (fill_batch_size, admission) = Self::navy_admission_from_env(config)?;
         Self::open_matrixcache_navy_recovery_with_policy(
-            config, library, root, fill_batch_size, write_through,
+            config, library, root, fill_batch_size, admission,
         )
     }
 
@@ -502,7 +513,7 @@ impl BlockCache {
         fill_batch_size: usize,
     ) -> Result<Option<Arc<Self>>, String> {
         Self::open_matrixcache_navy_recovery_with_policy(
-            config, library, root, fill_batch_size, true,
+            config, library, root, fill_batch_size, NavyAdmission::WriteThrough,
         )
     }
 
@@ -512,7 +523,7 @@ impl BlockCache {
         library: &Path,
         root: &Path,
         fill_batch_size: usize,
-        write_through: bool,
+        admission: NavyAdmission,
     ) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled {
             return Ok(None);
@@ -524,15 +535,18 @@ impl BlockCache {
         let namespace = format!("slab-store-v1:{}:{}", identity.0, identity.1);
         std::fs::create_dir_all(&config.dir).map_err(|error| error.to_string())?;
         let open = || {
-            let (store, reopened) = navy::RecoverableNavy::open(
+            let (mut store, reopened) = navy::RecoverableNavy::open(
                 &config.dir.join("navy.cache"), config.ssd_bytes, library, &namespace,
             ).map_err(|error| error.to_string())?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
             }
+            if admission == NavyAdmission::StagedEviction {
+                store.stage_demotions().map_err(|error| error.to_string())?;
+            }
             let store = Arc::new(store);
             let options = Self::apply_navy_admission(
-                Self::matrixcache_options(config, &config.dir, fill_batch_size), write_through,
+                Self::matrixcache_options(config, &config.dir, fill_batch_size), admission,
             );
             let cache = MultiLayerCache::try_with_ssd_store(options, store.clone())
                 .map_err(|error| error.to_string())?;
