@@ -122,6 +122,7 @@ pub fn serve_shared_roots(roots: &SharedRoots, store: Arc<dyn ObjectStore>, name
                 crate::engine::routing_range_stamp::import_local_checkpoints(index_dir)?;
                 crate::engine::resource_blobs::import_local_resources(index_dir)?;
                 crate::engine::import_local_bucket_dumps(index_dir)?;
+                crate::ingestion::import_local_ingestion_state(index_dir)?;
             }
         }
         if !slab_local {
