@@ -1071,12 +1071,19 @@ fn survivor_rewrite_restates_actual_latest_metadata_without_fresh_sequence_or_wa
     assert_eq!(after.last().unwrap().sequence, tail, "GC must not allocate a new logical sequence");
     check(&engine);
     let expected_catalog = log.latest_slab_catalog(1).unwrap();
+    let expected_frontier = log.dumped_wal_sequence(1).unwrap();
     drop(log); drop(engine);
+    {
+        // Check the rewrite before shard adoption can publish a new slab inventory.
+        let durable = LocalIndexLogStore::new(root.path().join("indexes").join("indexlogs"));
+        assert_eq!(durable.read_delta_records(1, 0).unwrap(), after);
+        assert_eq!(durable.latest_slab_catalog(1).unwrap(), expected_catalog);
+    }
     let fresh = TemporalEngine::with_local_dirs(1 << 20, root.path().join("metadata-cache"),
         root.path().join("blocks"), root.path().join("indexes"));
     fresh.load_shard(1);
     check(&fresh);
-    assert_eq!(fresh.index_log_store().latest_slab_catalog(1).unwrap(), expected_catalog);
+    assert_eq!(fresh.index_log_store().dumped_wal_sequence(1).unwrap(), expected_frontier);
     assert_eq!(fresh.execute(ExecuteRequest { shard_id: 1,
         command: Command::StringGet { key: "metadata-owner".into() } }).response,
         CommandResponse::Bytes { value: Some(b"real-dump-progress".to_vec()) });

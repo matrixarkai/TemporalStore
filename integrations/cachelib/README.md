@@ -82,6 +82,17 @@ synchronous writes when full. A read can miss before its pending fill is
 drained and will read the slab as usual. Omit the setting or use `0` for
 synchronous fills.
 
+Set `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction` to admit records to Navy as
+MatrixCache evicts them from DRAM. This requires a nonzero memory budget and
+a Navy fill batch size of zero. It applies to both ephemeral and recoverable
+Navy caches. The default, `write-through`, admits fills to Navy immediately.
+
+Use `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction-batched` to stage evictions
+before submitting native writes. The staging buffer holds up to 32
+records and 256 KiB of keys and payload storage. Reads can use staged
+records immediately. Recoverable caches drain the buffer before publishing
+their clean-shutdown marker. This mode requires native batch writes.
+
 ### Keep the Navy cache across a clean restart
 
 Build the Linux data server with `--features navy-recovery` and rebuild the
@@ -106,12 +117,12 @@ device. Keep the setting fixed across restarts because it changes the
 native index layout. To change it, stop the service and choose a new
 dedicated cache directory.
 
-The MatrixCache Navy backend also accepts
+Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
 The default is 4096. Smaller I/O blocks can reduce device reads for small
 cache records. They require a rebuilt bridge and a successful direct I/O
-probe in the cache directory. Use a new dedicated cache directory when
-changing this setting because it changes the persisted layout.
+probe in the cache directory. For recoverable MatrixCache Navy, use a new
+dedicated cache directory when changing the persisted layout.
 
 Set `TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to batch physical
 MatrixCache lookups for context vector projections in windows of up to 32.

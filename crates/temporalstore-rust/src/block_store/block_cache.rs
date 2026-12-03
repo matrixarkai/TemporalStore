@@ -45,6 +45,7 @@
 //! OFF BY DEFAULT. `TS_BLOCK_CACHE_ENABLED=true` turns it on, with 1 GiB of memory, no PMEM and
 //! 10 GiB of disk under `TS_BLOCK_CACHE_DIR`; `TS_BLOCK_CACHE_MEMORY_BYTES`, `TS_BLOCK_CACHE_PMEM_BYTES`
 //! and `TS_BLOCK_CACHE_SSD_BYTES` change the sizes.
+//! `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` enables slab-backed DRAM and owning reads.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -264,6 +265,22 @@ impl Tiers {
     }
 }
 
+pub(crate) enum CachedBlockRecord {
+    Shared(Arc<[u8]>),
+    Bytes(bytes::Bytes),
+}
+
+impl std::ops::Deref for CachedBlockRecord {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Shared(value) => value,
+            Self::Bytes(value) => value,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Backend {
     Builtin(Builtin),
@@ -271,6 +288,7 @@ enum Backend {
         cache: MultiLayerCache,
         _dir: Option<tempfile::TempDir>,
         batch_fills: bool,
+        dram_slab: bool,
         #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
         recoverable: Option<Arc<navy::RecoverableNavy>>,
         #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -313,6 +331,13 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<std::thread
         .map_err(|error| format!("could not start {name}: {error}"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavyAdmission {
+    WriteThrough,
+    Eviction,
+    StagedEviction,
+}
+
 impl BlockCache {
     /// The cache `config` describes, or `None` when it is off. The disk tier's directory is
     /// emptied first: nothing in it survives a restart.
@@ -335,17 +360,10 @@ impl BlockCache {
                 Some("navy") => {
                     let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
                         .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
-                    match env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE") {
-                        None => Self::open_matrixcache_navy(&config, Path::new(&library)),
-                        Some(value) => {
-                            let fill_batch_size = value.trim().parse::<usize>().ok()
-                                .filter(|size| *size <= 32)
-                                .ok_or("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")?;
-                            Self::open_matrixcache_navy_with_batch(
-                                &config, Path::new(&library), fill_batch_size,
-                            )
-                        }
-                    }
+                    let (fill_batch_size, admission) = Self::navy_admission_from_env(&config)?;
+                    Self::open_matrixcache_navy_with_policy(
+                        &config, Path::new(&library), fill_batch_size, admission,
+                    )
                 }
                 Some(backend) => Err(format!("unknown TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND {backend:?}; expected rocksdb or navy")),
             },
@@ -367,21 +385,44 @@ impl BlockCache {
 
     /// Opens the MatrixCache block cache with Navy as its SSD store.
     pub fn open_matrixcache_navy(config: &BlockCacheConfig, library: &Path) -> Result<Option<Arc<Self>>, String> {
-        Self::open_matrixcache_navy_with_batch(config, library, 0)
+        Self::open_matrixcache_navy_with_policy(config, library, 0, NavyAdmission::WriteThrough)
     }
 
-    fn open_matrixcache_navy_with_batch(
+    fn navy_admission_from_env(config: &BlockCacheConfig) -> Result<(usize, NavyAdmission), String> {
+        use crate::env_flag::env_value;
+
+        let fill_batch_size = env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE")
+            .map_or(Ok(0), |value| {
+                value.trim().parse::<usize>().ok().filter(|size| *size <= 32)
+                    .ok_or("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")
+            })?;
+        let admission = match env_value("TS_BLOCK_CACHE_NAVY_ADMISSION").as_deref() {
+            None | Some("write-through") => NavyAdmission::WriteThrough,
+            Some("eviction") if config.memory_bytes > 0 && fill_batch_size == 0 => NavyAdmission::Eviction,
+            Some("eviction-batched") if config.memory_bytes > 0 && fill_batch_size == 0 => NavyAdmission::StagedEviction,
+            Some("eviction" | "eviction-batched") => return Err(
+                "Navy eviction admission requires nonzero memory and a fill batch size of zero".into(),
+            ),
+            Some(value) => return Err(format!(
+                "unknown TS_BLOCK_CACHE_NAVY_ADMISSION {value:?}; expected write-through, eviction, or eviction-batched"
+            )),
+        };
+        Ok((fill_batch_size, admission))
+    }
+
+    fn open_matrixcache_navy_with_policy(
         config: &BlockCacheConfig,
         library: &Path,
         fill_batch_size: usize,
+        admission: NavyAdmission,
     ) -> Result<Option<Arc<Self>>, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (config, library, fill_batch_size);
+            let _ = (config, library, fill_batch_size, admission);
             Err("the Navy SSD backend requires Linux".into())
         }
         #[cfg(target_os = "linux")]
-        Self::open_matrixcache_navy_observed(config, library, fill_batch_size, true, |_| {})
+        Self::open_matrixcache_navy_observed(config, library, fill_batch_size, admission, |_| {})
     }
 
     #[cfg(target_os = "linux")]
@@ -389,7 +430,7 @@ impl BlockCache {
         config: &BlockCacheConfig,
         library: &Path,
         fill_batch_size: usize,
-        write_through: bool,
+        admission: NavyAdmission,
         observe: impl FnOnce(&Arc<navy::NavyStore>),
     ) -> Result<Option<Arc<Self>>, String> {
         Self::open_matrixcache_with(config, fill_batch_size, |mut options, dir| {
@@ -397,12 +438,13 @@ impl BlockCache {
                 return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
             }
             options.ssd_block_durability = false;
-            if !write_through {
-                options = options.with_ssd_write_through(false).with_eviction_handler_enabled(true);
-            }
-            let store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
+            options = Self::apply_navy_admission(options, admission);
+            let mut store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
+            }
+            if admission == NavyAdmission::StagedEviction {
+                store.stage_demotions().map_err(|error| error.to_string())?;
             }
             let store = Arc::new(store);
             observe(&store);
@@ -425,8 +467,11 @@ impl BlockCache {
             .map_err(|error| format!("could not create the MatrixCache working directory: {error}"))?;
         let options = Self::matrixcache_options(config, dir.path(), fill_batch_size);
         let cache = open(options, dir.path())?;
+        let dram_slab = crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB", false)
+            && Self::enable_dram_slab(&cache, config.memory_bytes)?;
         Ok(Some(Self::with_backend(Backend::MatrixCache {
             cache,
+            dram_slab,
             _dir: Some(dir),
             batch_fills: fill_batch_size != 0,
             #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -436,6 +481,23 @@ impl BlockCache {
             #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
             recovery_gate: None,
         })))
+    }
+
+    fn enable_dram_slab(cache: &MultiLayerCache, capacity: usize) -> Result<bool, String> {
+        use matrixcache::{SlabArena, SlabSizeClasses};
+
+        let slab_bytes = SlabSizeClasses::SLAB_BYTES;
+        let capacity = capacity / slab_bytes * slab_bytes;
+        if capacity == 0 {
+            return Ok(false);
+        }
+        let arena = Arc::new(SlabArena::new(capacity));
+        let classes = SlabSizeClasses::generate(72, slab_bytes, 1.25, false)
+            .map_err(|error| error.to_string())?;
+        let pool = arena.add_pool("temporalstore-dram", capacity, classes)
+            .map_err(|error| error.to_string())?;
+        cache.set_memory_slab_pool(arena, pool).map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     fn matrixcache_options(config: &BlockCacheConfig, dir: &Path, fill_batch_size: usize) -> CacheOptions {
@@ -457,6 +519,28 @@ impl BlockCache {
         options
     }
 
+    #[cfg(target_os = "linux")]
+    fn apply_navy_admission(options: CacheOptions, admission: NavyAdmission) -> CacheOptions {
+        if admission == NavyAdmission::WriteThrough {
+            options
+        } else {
+            options.with_ssd_write_through(false).with_eviction_handler_enabled(true)
+        }
+    }
+
+    /// Opens a recoverable Navy cache using the process Navy admission settings.
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    pub fn open_matrixcache_navy_recovery_from_env(
+        config: &BlockCacheConfig,
+        library: &Path,
+        root: &Path,
+    ) -> Result<Option<Arc<Self>>, String> {
+        let (fill_batch_size, admission) = Self::navy_admission_from_env(config)?;
+        Self::open_matrixcache_navy_recovery_with_policy(
+            config, library, root, fill_batch_size, admission,
+        )
+    }
+
     /// Open a recoverable cache in a directory dedicated to one BlockStore root.
     /// The owner must call `shutdown_matrixcache_navy_recovery` on clean shutdown.
     #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -465,6 +549,19 @@ impl BlockCache {
         library: &Path,
         root: &Path,
         fill_batch_size: usize,
+    ) -> Result<Option<Arc<Self>>, String> {
+        Self::open_matrixcache_navy_recovery_with_policy(
+            config, library, root, fill_batch_size, NavyAdmission::WriteThrough,
+        )
+    }
+
+    #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+    fn open_matrixcache_navy_recovery_with_policy(
+        config: &BlockCacheConfig,
+        library: &Path,
+        root: &Path,
+        fill_batch_size: usize,
+        admission: NavyAdmission,
     ) -> Result<Option<Arc<Self>>, String> {
         if !config.enabled {
             return Ok(None);
@@ -476,14 +573,19 @@ impl BlockCache {
         let namespace = format!("slab-store-v1:{}:{}", identity.0, identity.1);
         std::fs::create_dir_all(&config.dir).map_err(|error| error.to_string())?;
         let open = || {
-            let (store, reopened) = navy::RecoverableNavy::open(
+            let (mut store, reopened) = navy::RecoverableNavy::open(
                 &config.dir.join("navy.cache"), config.ssd_bytes, library, &namespace,
             ).map_err(|error| error.to_string())?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
             }
+            if admission == NavyAdmission::StagedEviction {
+                store.stage_demotions().map_err(|error| error.to_string())?;
+            }
             let store = Arc::new(store);
-            let options = Self::matrixcache_options(config, &config.dir, fill_batch_size);
+            let options = Self::apply_navy_admission(
+                Self::matrixcache_options(config, &config.dir, fill_batch_size), admission,
+            );
             let cache = MultiLayerCache::try_with_ssd_store(options, store.clone())
                 .map_err(|error| error.to_string())?;
             Ok::<_, String>((cache, store, reopened))
@@ -503,8 +605,11 @@ impl BlockCache {
                 (cache, store, _) = open()?;
             }
         }
+        let dram_slab = crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB", false)
+            && Self::enable_dram_slab(&cache, config.memory_bytes)?;
         Ok(Some(Self::with_backend(Backend::MatrixCache {
             cache,
+            dram_slab,
             _dir: None,
             batch_fills: fill_batch_size != 0,
             recoverable: Some(store),
@@ -731,10 +836,17 @@ impl BlockCache {
     /// The raw record cached under `key`, counted as a lookup. Memory first, then disk; a block
     /// read from the device is put back into memory on the reader's own thread, policy step and
     /// spill included, before it is answered.
-    pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<Arc<[u8]>> {
+    pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<CachedBlockRecord> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        if let Backend::MatrixCache { cache, .. } = &self.backend {
-            let (record, tier) = cache.get_shared_with_tier(&key.matrixcache_key()).ok()??;
+        if let Backend::MatrixCache { cache, dram_slab, .. } = &self.backend {
+            let key = key.matrixcache_key();
+            let (record, tier) = if *dram_slab {
+                let (record, tier) = cache.get_bytes_with_tier(&key).ok()??;
+                (CachedBlockRecord::Bytes(record), tier)
+            } else {
+                let (record, tier) = cache.get_shared_with_tier(&key).ok()??;
+                (CachedBlockRecord::Shared(record), tier)
+            };
             self.hits.fetch_add(1, Ordering::Relaxed);
             if tier == CacheReadTier::Ssd {
                 self.disk_hits.fetch_add(1, Ordering::Relaxed);
@@ -748,13 +860,13 @@ impl BlockCache {
             if from_disk {
                 self.disk_hits.fetch_add(1, Ordering::Relaxed);
             }
-            return Some(record);
+            return Some(CachedBlockRecord::Shared(record));
         }
         self.record(Access::Get(Arc::clone(&key.0)));
         let tiers = &self.builtin().tiers;
         if let Some(record) = tiers.memory.get(key.as_str()) {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(record);
+            return Some(CachedBlockRecord::Shared(record));
         }
         let (record, hit) = tiers.disk.as_ref()?.get(key.as_str())?;
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -763,7 +875,7 @@ impl BlockCache {
             tiers.put_in_memory(Arc::clone(&key.0), Arc::clone(&record));
             tiers.promotions.fetch_add(1, Ordering::Release);
         }
-        Some(record)
+        Some(CachedBlockRecord::Shared(record))
     }
 
     pub(super) fn supports_shared_batch(&self) -> bool {
@@ -781,21 +893,27 @@ impl BlockCache {
         true
     }
 
-    pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<Arc<[u8]>>>> {
-        let Backend::MatrixCache { cache, .. } = &self.backend else {
+    pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<CachedBlockRecord>>> {
+        let Backend::MatrixCache { cache, dram_slab, .. } = &self.backend else {
             return None;
         };
         let matrix_keys: Vec<_> = keys.iter().map(BlockCacheKey::matrixcache_key).collect();
         let mut hits = 0;
         let mut disk_hits = 0;
-        let values = cache.get_shared_batch_with_tier(&matrix_keys).ok()?;
-        let records = values.into_iter().map(|hit| {
-            hit.map(|(record, tier)| {
-                hits += 1;
-                disk_hits += u64::from(tier == CacheReadTier::Ssd);
-                record
-            })
-        }).collect();
+        let mut record_hit = |(record, tier)| {
+            hits += 1;
+            disk_hits += u64::from(tier == CacheReadTier::Ssd);
+            record
+        };
+        let records = if *dram_slab {
+            cache.get_bytes_batch_with_tier(&matrix_keys).ok()?.into_iter()
+                .map(|hit| hit.map(|(value, tier)| record_hit((CachedBlockRecord::Bytes(value), tier))))
+                .collect()
+        } else {
+            cache.get_shared_batch_with_tier(&matrix_keys).ok()?.into_iter()
+                .map(|hit| hit.map(|(value, tier)| record_hit((CachedBlockRecord::Shared(value), tier))))
+                .collect()
+        };
         self.lookups.fetch_add(keys.len() as u64, Ordering::Relaxed);
         self.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk_hits.fetch_add(disk_hits, Ordering::Relaxed);
@@ -965,6 +1083,48 @@ mod benchmark;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrixcache_slab_point_and_batch_reads_reuse_the_resident_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = matrixcache::SlabSizeClasses::SLAB_BYTES;
+        let cache = MultiLayerCache::new(capacity, dir.path());
+        assert!(BlockCache::enable_dram_slab(&cache, capacity).unwrap());
+        let cache = BlockCache::with_backend(Backend::MatrixCache {
+            cache,
+            _dir: None,
+            batch_fills: false,
+            dram_slab: true,
+            #[cfg(target_os = "linux")]
+            recoverable: None,
+            #[cfg(target_os = "linux")]
+            recovery_root: None,
+            #[cfg(target_os = "linux")]
+            recovery_gate: None,
+        });
+        let key = BlockCache::key(0, 1, 2, 3, 4);
+        cache.put(key.clone(), b"data".to_vec());
+        let Some(CachedBlockRecord::Bytes(first)) = cache.get(&key) else {
+            panic!("expected an owning record from the slab-backed cache");
+        };
+        let second = cache.get(&key).unwrap();
+        assert_eq!(first.as_ref(), b"data");
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(cache.stats().disk_hits, 0);
+
+        let missing = BlockCache::key(0, 1, 2, 9, 4);
+        let mut batch = cache.get_shared_batch(&[key.clone(), missing, key.clone()]).unwrap();
+        let Some(CachedBlockRecord::Bytes(duplicate)) = batch.pop().unwrap() else {
+            panic!("expected an owning record for the duplicate");
+        };
+        assert!(batch[1].is_none());
+        assert_eq!(batch[0].as_ref().unwrap().as_ptr(), first.as_ptr());
+        assert_eq!(duplicate.as_ptr(), first.as_ptr());
+        cache.remove_corrupt(&key);
+        assert_eq!(duplicate.as_ref(), b"data");
+        assert_eq!(cache.stats().hits, 4);
+    }
 
     fn config(dir: &Path, memory_bytes: usize, ssd_bytes: usize) -> BlockCacheConfig {
         BlockCacheConfig { enabled: true, memory_bytes, pmem_bytes: 0, ssd_bytes, dir: dir.to_path_buf() }

@@ -40,6 +40,7 @@ fn measure(
     memory: usize,
     disk: usize,
     measure_cold_fills: bool,
+    drain_navy: impl Fn(),
     navy_device_bytes: impl Fn() -> Option<(f64, f64)>,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -102,6 +103,19 @@ fn measure(
         }
         navy_device_bytes()
     };
+    let drain = || {
+        if let Some(cache) = &cache {
+            drain_navy_fills(cache);
+            #[cfg(target_os = "linux")]
+            if let Backend::CacheLib(cache) = &cache.backend {
+                cache.flush_nvm().unwrap();
+            }
+        }
+        drain_navy();
+    };
+    if measure_cold_fills {
+        drain();
+    }
     let device_before = measure_cold_fills.then(&device_bytes).flatten();
     let cold_before = if measure_cold_fills {
         cache.as_deref().and_then(navy_fill_counts)
@@ -115,11 +129,7 @@ fn measure(
     if measure_cold_fills {
         let offered = cold_start.elapsed();
         if let Some(cache) = &cache {
-            drain_navy_fills(cache);
-            #[cfg(target_os = "linux")]
-            if let Backend::CacheLib(cache) = &cache.backend {
-                cache.flush_nvm().unwrap();
-            }
+            drain();
             let completed = cold_start.elapsed();
             println!(
                 "{name}: {BLOCKS} initial slab reads in {:.2} ms, post-drain elapsed {:.2} ms",
@@ -164,6 +174,9 @@ fn measure(
         latencies.push(read_start.elapsed().as_nanos());
     }
     let elapsed = start.elapsed();
+    if measure_cold_fills {
+        drain();
+    }
     if let Some(((initial, cold), warm)) = device_before
         .zip(device_after_cold)
         .and_then(|cold_samples| device_bytes().map(|warm| (cold_samples, warm)))
@@ -202,15 +215,16 @@ fn measure(
 #[ignore = "release measurement with optional TS_BLOCK_CACHE_CACHELIB_LIBRARY"]
 fn block_cache_backend_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").map(PathBuf::from);
-    measure("off", BlockCache::open, 0, 0, false, || None);
+    measure("off", BlockCache::open, 0, 0, false, || {}, || None);
     for (tier, disk) in [("DRAM", 0), ("DRAM+SSD", 128 << 20)] {
-        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk, false, || None);
+        measure(&format!("builtin {tier}"), BlockCache::open, 16 << 20, disk, false, || {}, || None);
         measure(
             &format!("matrixcache {tier}"),
             BlockCache::open_matrixcache,
             16 << 20,
             disk,
             false,
+            || {},
             || None,
         );
         if let Some(library) = &library {
@@ -220,6 +234,7 @@ fn block_cache_backend_throughput() {
                 16 << 20,
                 disk,
                 false,
+                || {},
                 || None,
             );
         }
@@ -233,22 +248,24 @@ fn navy_fill_slab_read_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
         .map(PathBuf::from)
         .expect("TS_BLOCK_CACHE_CACHELIB_LIBRARY points to the native batch bridge");
-    for (name, batch_size, write_through) in [
-        ("matrixcache Navy synchronous", 0, true),
-        ("matrixcache Navy batch 32", 32, true),
-        ("matrixcache Navy eviction admission", 0, false),
+    for (name, batch_size, admission) in [
+        ("matrixcache Navy synchronous", 0, NavyAdmission::WriteThrough),
+        ("matrixcache Navy batch 32", 32, NavyAdmission::WriteThrough),
+        ("matrixcache Navy eviction admission", 0, NavyAdmission::Eviction),
+        ("matrixcache Navy staged eviction", 0, NavyAdmission::StagedEviction),
     ] {
         let store = std::cell::OnceCell::new();
         measure(
             name,
             |config| BlockCache::open_matrixcache_navy_observed(
-                config, &library, batch_size, write_through, |opened| {
+                config, &library, batch_size, admission, |opened| {
                     store.set(Arc::downgrade(opened)).unwrap();
                 },
             ),
             16 << 20,
             128 << 20,
             true,
+            || matrixcache::SsdBlockStore::flush(&*store.get().unwrap().upgrade().unwrap()).unwrap(),
             || store.get()?.upgrade()?.device_bytes(),
         );
     }
@@ -258,6 +275,7 @@ fn navy_fill_slab_read_throughput() {
         16 << 20,
         128 << 20,
         true,
+        || {},
         || None,
     );
 }

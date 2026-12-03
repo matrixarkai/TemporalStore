@@ -1580,12 +1580,8 @@ fn open_server_block_cache(
         }
         let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
             .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
-        let batch_size = env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE")
-            .map(|value| value.trim().parse::<usize>())
-            .transpose().map_err(|_| "TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")?
-            .unwrap_or(0);
-        BlockCache::open_matrixcache_navy_recovery(
-            &config, std::path::Path::new(&library), root, batch_size,
+        BlockCache::open_matrixcache_navy_recovery_from_env(
+            &config, std::path::Path::new(&library), root,
         )
     }
 }
