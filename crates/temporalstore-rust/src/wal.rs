@@ -1406,6 +1406,17 @@ fn retained_block_floor(
         .chain(lease_floor).min()
 }
 
+#[path = "wal/floor.rs"]
+pub(crate) mod floor;
+
+#[cfg(test)]
+#[path = "wal/floor_tests.rs"]
+mod floor_tests;
+
+#[cfg(test)]
+#[path = "wal/floor_reader_tests.rs"]
+mod floor_reader_tests;
+
 #[cfg(test)]
 #[path = "wal/read_retention_tests.rs"]
 mod read_retention_tests;
@@ -1605,6 +1616,11 @@ impl ShardWriter {
                 stats: WriteAheadLogStats::default(),
                 last_sequence_by_shard: HashMap::new(),
                 undumped_bytes_by_shard: HashMap::new(),
+                floor: {
+                    // Store open is the one place a stale temp from a crash is dropped.
+                    floor::remove_stale_temp(root, shard_id);
+                    floor::read_floor(root, shard_id)
+                },
                 sealed_bytes_by_shard: HashMap::new(),
                 appended_bytes_by_shard: HashMap::new(),
                 byte_marks_by_shard: HashMap::new(),
@@ -1713,6 +1729,10 @@ struct WriteAheadLogInner {
     /// saturates to zero, so the threshold never fires again. Counting growth is immune to that,
     /// and growth is what the threshold is about.
     undumped_bytes_by_shard: HashMap<ShardId, u64>,
+    /// The truncation floor of this shard, read from beside the log when the writer is made and
+    /// kept here. [`floor::WalFloor::NONE`] unless something has raised it, and nothing does yet:
+    /// every reader clamps by it, so a log with no floor reads exactly as it always did.
+    floor: floor::WalFloor,
     /// The sealed pieces' total bytes, and the log directory's modification time it was summed
     /// under. See `sealed_wal_bytes_cached`.
     sealed_bytes_by_shard: HashMap<ShardId, (SystemTime, u64)>,
@@ -3407,6 +3427,10 @@ impl LocalWriteAheadLogStore {
             // `offset` is a log id: a position in the log's whole history, not in whichever file
             // happens to hold it. That is the only position that means anything once the log is
             // in pieces, and unlike a file offset it survives reclaim.
+            // A log id below the truncation floor answers as a removed record does.
+            if inner.floor.hides_log_id(offset) {
+                return Ok(Vec::new());
+            }
             let Some((path, physical)) = locate_log_id(&inner.root, shard_id, offset)? else {
                 return Ok(Vec::new());
             };
@@ -3498,6 +3522,9 @@ impl LocalWriteAheadLogStore {
     ) -> Result<Option<ReplayPosition>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let inner = writer.lock_inner();
+        if inner.floor.hides_log_id(carrier_id) {
+            return Ok(None);
+        }
         let Some((path, _)) = locate_log_id(&inner.root, shard_id, carrier_id)? else {
             return Ok(None);
         };
@@ -3607,6 +3634,10 @@ impl LocalWriteAheadLogStore {
     ) -> Result<(Vec<T>, bool, u64), WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_inner();
+        // Records below the truncation floor are gone for every reader. The floor is the first
+        // byte of a record, so a window starting at it is still record-aligned, and every scan,
+        // decoded scan, windowed replay and count goes through here.
+        let start_offset = inner.floor.clamp_log_id(start_offset);
         let segments = wal_segment_pieces(&inner.root, shard_id);
         // No file at all is "nothing to scan", not an error. Distinguishing it here lets recovery
         // treat a missing log as "nothing to replay" while still surfacing a genuine decode failure
@@ -3837,14 +3868,14 @@ impl LocalWriteAheadLogStore {
             let (last, record_end) = last_wal_sequence_in(&path)?;
             // An empty piece holds nothing either way; keep looking past it.
             if last > 0 && last > sequence {
-                return Ok(start);
+                return Ok(inner.floor.clamp_log_id(start));
             }
             let (base, header_len) = read_wal_base(&path)?;
             // Where the RECORDS end, not where the file does: under preallocation the active
             // piece's file length includes the zeros reservation, which holds no log ids.
             start = base.saturating_add(record_end.saturating_sub(header_len));
         }
-        Ok(start)
+        Ok(inner.floor.clamp_log_id(start))
     }
 
     #[cfg(not(unix))]
@@ -4170,6 +4201,9 @@ impl LocalWriteAheadLogStore {
     ) -> Result<Option<u64>, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let inner = writer.lock_inner();
+        if inner.floor.hides_log_id(log_id) {
+            return Ok(None);
+        }
         Ok(locate_log_id(&inner.root, shard_id, log_id)?.map(|(_, physical)| physical))
     }
 
@@ -4202,6 +4236,9 @@ impl LocalWriteAheadLogStore {
         // `open_log_frames_locked` for why an open descriptor stays correct.
         let (mut file, physical, size) = {
             let inner = writer.lock_inner();
+            if inner.floor.hides_log_id(log_id) {
+                return Ok(None);
+            }
             let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
                 return Ok(None);
             };
@@ -4234,6 +4271,9 @@ impl LocalWriteAheadLogStore {
         // `open_log_frames_locked` for why an open descriptor stays correct.
         let (mut file, physical) = {
             let inner = writer.lock_inner();
+            if inner.floor.hides_log_id(log_id) {
+                return Ok(None);
+            }
             let Some((path, physical)) = locate_log_id(&inner.root, shard_id, log_id)? else {
                 return Ok(None);
             };
@@ -4298,14 +4338,20 @@ impl LocalWriteAheadLogStore {
         let mut out = Vec::with_capacity(log_ids.len());
         let mut rest = log_ids;
         while !rest.is_empty() {
-            let (mut spans, hits) = {
+            let (mut spans, hits, floor) = {
                 let inner = writer.lock_inner();
-                open_log_frames_locked(&inner.root, shard_id, rest)?
+                let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, rest)?;
+                (spans, hits, inner.floor)
             };
             #[cfg(test)]
             after_log_frames_opened();
             let covered = hits.len();
             for (&log_id, hit) in rest[..covered].iter().zip(hits) {
+                // A hidden id answers as a removed one, exactly as the single reader does.
+                if floor.hides_log_id(log_id) {
+                    out.push(None);
+                    continue;
+                }
                 let Some(index) = hit else {
                     out.push(None);
                     continue;
@@ -5353,6 +5399,12 @@ impl LocalWriteAheadLogStore {
                 continue;
             }
             let record = decode_wal_line(&line)?;
+            // A record below the truncation floor is gone for every reader: it is neither the
+            // start of the log nor one of its records. (The byte figures below still count the
+            // hidden prefix until the piece holding it is unlinked; see the floor module.)
+            if inner.floor.hides_sequence(record.sequence) {
+                continue;
+            }
             if start_sequence == 0 {
                 start_sequence = record.sequence;
             }
@@ -5362,6 +5414,14 @@ impl LocalWriteAheadLogStore {
         // The whole log, not just its newest piece.
         let length_bytes = wal_all_segment_bytes(&inner.root, shard_id);
         let sealed_bytes = length_bytes.saturating_sub(crate::served_storage::metadata(&path)?.len());
+        // A sealed piece the floor covers still sits on disk until a later pass unlinks it: its
+        // hidden bytes are not part of the log any reader sees.
+        // `length_bytes` and `persistent_length_bytes` are LOGICAL (hidden prefix subtracted, in
+        // the sealed pieces and the active one); the on-disk size is `wal_all_segment_bytes`.
+        let hidden_sealed = wal_hidden_sealed_bytes(&inner.root, shard_id, inner.floor);
+        let hidden_active = wal_hidden_active_bytes(&path, inner.floor);
+        let length_bytes = length_bytes.saturating_sub(hidden_sealed.saturating_add(hidden_active));
+        let sealed_bytes = sealed_bytes.saturating_sub(hidden_sealed);
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -6308,6 +6368,34 @@ fn wal_all_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
 /// The log directory's modification time, or `None` when it cannot be read (nothing is then kept).
 fn log_directory_modified(root: &Path) -> Option<SystemTime> {
     crate::served_storage::metadata(root).and_then(|metadata| metadata.modified()).ok()
+}
+
+/// Bytes of this shard's sealed pieces that the truncation floor hides. Zero with no floor. The
+/// piece being written is not counted here: its base is not in its name.
+fn wal_hidden_sealed_bytes(root: &Path, shard_id: ShardId, floor: floor::WalFloor) -> u64 {
+    if floor.is_none() {
+        return 0;
+    }
+    wal_segment_pieces(root, shard_id)
+        .into_iter()
+        .filter_map(|piece| {
+            let base = piece.starts_at?;
+            let len = crate::served_storage::metadata(&piece.path).ok()?.len();
+            Some(floor.hidden_prefix_bytes(base, len))
+        })
+        .sum()
+}
+
+/// Bytes at the start of the piece being written that the floor hides. Its base is not in its
+/// name, so it is read from the header (one small read). Stage C moves the floor inside this
+/// piece, so every logical length figure subtracts it.
+fn wal_hidden_active_bytes(path: &Path, floor: floor::WalFloor) -> u64 {
+    if floor.is_none() {
+        return 0;
+    }
+    let Ok((base, header_len)) = read_wal_base(path) else { return 0 };
+    let len = crate::served_storage::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+    floor.hidden_prefix_bytes(base, len.saturating_sub(header_len))
 }
 
 /// Bytes of this shard's sealed pieces only: every piece but the one being written.
@@ -9468,7 +9556,7 @@ mod tests {
                 .flatten()
                 .filter(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    name.contains("wal.") && name != "shard-1.wal.bin"
+                    name.contains("wal.") && name != "shard-1.wal.bin" && !name.contains(".floor")
                 })
                 .count()
         };
@@ -14471,7 +14559,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_str()
-                    .is_some_and(|name| name.starts_with("shard-1.wal."))
+                    .is_some_and(|name| name.starts_with("shard-1.wal.") && !name.contains(".floor"))
             })
             .count();
         assert!(pieces > 1, "the log should be in more than one piece, saw {pieces}");
