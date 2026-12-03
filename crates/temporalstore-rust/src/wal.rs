@@ -2771,7 +2771,15 @@ impl LocalWriteAheadLogStore {
                 }
                 st.inflight = true;
             }
-            let window = group_commit_delay();
+            let window = configured_group_commit_delay().unwrap_or_else(|| {
+                if crate::served_storage::is_served(&self.inner.root) {
+                    // Give concurrent writers a short chance to join before the
+                    // blocking remote append takes the shard writer lock.
+                    std::time::Duration::from_millis(1)
+                } else {
+                    std::time::Duration::ZERO
+                }
+            });
             if !window.is_zero() {
                 std::thread::sleep(window);
             } else if self.stream_writers_are_concurrent(writer, shard_id, &coordinator) {
@@ -6804,14 +6812,20 @@ pub fn group_commit_configured() -> bool {
 }
 
 /// `TS_WAL_COMMIT_DELAY_US` (config `[wal] commit_delay_us`): optional deliberate widening of the
-/// group-commit batch window under extreme load. Default 0 leaves timing to the adaptive policy,
+/// group-commit batch window. The local default of 0 leaves timing to the adaptive policy,
 /// which opens a window only after same-shard concurrency is observed.
 pub fn group_commit_delay() -> std::time::Duration {
-    let micros = std::env::var("TS_WAL_COMMIT_DELAY_US")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    std::time::Duration::from_micros(micros)
+    configured_group_commit_delay().unwrap_or_default()
+}
+
+fn configured_group_commit_delay() -> Option<std::time::Duration> {
+    static DELAY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&DELAY, || {
+        std::env::var("TS_WAL_COMMIT_DELAY_US")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(std::time::Duration::from_micros)
+    })
 }
 
 /// The window the group-write barrier holds a write for when other writers are in sight
