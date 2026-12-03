@@ -19,6 +19,7 @@ pub(crate) struct Shared {
     /// The next append is lost before it commits and reports its publication unconfirmed.
     pub(crate) lose_then_unconfirmed: bool,
     pub(crate) appends: usize,
+    pub(crate) range_reads: usize,
     /// How many unchanged publications (fences) the plane has been asked for.
     pub(crate) fences: usize,
     /// Pages are allocated per attempt: the next chunk id the plane hands out.
@@ -151,7 +152,8 @@ impl ObjectPlane for MemoryPlane {
         offset: u64,
         length: u64,
     ) -> Result<(ObjectManifest, Vec<u8>), ObjectError> {
-        let shared = self.0.lock().unwrap();
+        let mut shared = self.0.lock().unwrap();
+        shared.range_reads += 1;
         match shared.objects.get(&(bucket.to_string(), key.to_string())) {
             Some((m, bytes)) if !m.deleted => {
                 if offset + length > m.length {
