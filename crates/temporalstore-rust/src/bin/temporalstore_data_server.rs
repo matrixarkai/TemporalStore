@@ -108,6 +108,8 @@ struct BlobReceipt {
 mod blob_staging;
 #[path = "temporalstore_data_server/lmcache_blob_inventory.rs"]
 mod lmcache_blob_inventory;
+#[path = "temporalstore_data_server/shared_blob.rs"]
+mod shared_blob;
 
 fn main() {
     // Before telemetry and before any thread that allocates: the cap only governs arenas created
@@ -218,6 +220,7 @@ fn main() {
         eprintln!("refusing to start: TS_SERVED_ROOTS=1 on a shared backend requires TS_SERVER_RAFT=false");
         std::process::exit(2);
     }
+    let mut shared_blob_store = None;
     if serve_roots {
         let roots = temporalstore_rust::served_roots::SharedRoots::under(
             std::path::Path::new(&index_dir),
@@ -254,10 +257,11 @@ fn main() {
             node_id,
             std::env::var("TS_SERVED_NAMESPACE").ok().as_deref(),
         );
-        if let Err(err) = temporalstore_rust::served_roots::serve_shared_roots(&roots, store, &namespace) {
+        if let Err(err) = temporalstore_rust::served_roots::serve_shared_roots(&roots, Arc::clone(&store), &namespace) {
             eprintln!("refusing to start: cannot serve the node's roots from the shared store: {err}");
             std::process::exit(2);
         }
+        shared_blob_store = Some(Arc::new(shared_blob::SharedBlobStore::new(store, namespace.clone())));
         info!(%namespace, "the node's write-ahead log, index log and slabs are served from the shared store");
     }
     // ONE RESIDENT STORE PER LOADED SHARD: a command locks only its own shard's store. Each store is
@@ -828,6 +832,7 @@ fn main() {
     // the socket and the object store (no full-body buffering). Everything else
     // is Declined and falls through to the buffered handler below.
     let stream_blob_store = Arc::clone(&blob_store);
+    let stream_shared_blob_store = shared_blob_store.clone();
     let stream_blob_runtime = Arc::clone(&blob_runtime);
     let stream_blob_peer_addrs = blob_peer_addrs.clone();
     let stream_blob_peer_timeout_ms = blob_peer_timeout_ms;
@@ -855,6 +860,7 @@ fn main() {
                 head,
                 transfer,
                 &stream_blob_store,
+                stream_shared_blob_store.as_deref(),
                 &stream_blob_runtime,
                 stream_chunk_bytes,
                 stream_blob_peer_addrs.as_deref().map(Vec::as_slice),
@@ -877,13 +883,17 @@ fn main() {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health") => json_response(200, &Status::ok()),
             ("POST", "/lmcache_blob_inventory") => {
-                lmcache_blob_inventory::handle(&request.body, &blob_store)
+                if let Some(store) = shared_blob_store.as_deref() {
+                    handler_block_runtime.block_on(lmcache_blob_inventory::handle_shared(&request.body, &blob_store, store))
+                } else {
+                    lmcache_blob_inventory::handle(&request.body, &blob_store)
+                }
             }
             ("POST", "/batch_probe_blobs") => {
-                handle_blob_batch_probe(&request.body, &blob_store)
+                handle_blob_batch_probe(&request.body, &blob_store, shared_blob_store.as_deref(), &handler_block_runtime)
             }
             ("POST", "/batch_delete_blobs") => {
-                handle_blob_batch_delete(&request.body, &blob_store, &handler_block_runtime)
+                handle_blob_batch_delete(&request.body, &blob_store, shared_blob_store.as_deref(), &handler_block_runtime)
             }
 
             ("GET", "/metrics") => {
@@ -1483,6 +1493,7 @@ struct BlobDeleteBatchRequest {
 fn handle_blob_batch_delete(
     body: &[u8],
     blob_store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
     runtime: &tokio::runtime::Runtime,
 ) -> (u16, Vec<u8>) {
     if body.len() > MAX_BLOB_DELETE_BATCH_BODY {
@@ -1509,7 +1520,14 @@ fn handle_blob_batch_delete(
     let deleted = runtime.block_on(async {
         let mut deleted = Vec::with_capacity(request.keys.len());
         for key in request.keys {
-            deleted.push(!key.is_empty() && blob_store.delete(&key).await.is_ok());
+            let removed = if key.is_empty() || blob_store.object_path(&key).is_err() {
+                false
+            } else if let Some(shared) = shared {
+                shared.delete(&key).await.is_ok()
+            } else {
+                blob_store.delete(&key).await.is_ok()
+            };
+            deleted.push(removed);
         }
         deleted
     });
@@ -1531,7 +1549,12 @@ const MAX_BLOB_BATCH_BODY: usize = MAX_BLOB_READ_BATCH_BODY;
 const MAX_BLOB_BATCH_PAYLOAD: usize = MAX_BLOB_READ_BATCH_PAYLOAD;
 type BlobBatchItem = BlobBatchReadItem;
 
-fn handle_blob_batch_probe(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8>) {
+fn handle_blob_batch_probe(
+    body: &[u8],
+    store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
+    runtime: &tokio::runtime::Runtime,
+) -> (u16, Vec<u8>) {
     if body.len() > MAX_BLOB_BATCH_BODY {
         return json_response(
             413,
@@ -1555,6 +1578,13 @@ fn handle_blob_batch_probe(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8
                 return json_response(400, &Status::error("bad_request", "invalid blob probe key"))
             }
         };
+        if let Some(shared) = shared {
+            match runtime.block_on(shared.open(&item.key)) {
+                Ok(manifest) => found.push(manifest.is_some_and(|manifest| manifest.length == item.length as u64)),
+                Err(_) => return json_response(500, &Status::error("blob_probe_failed", "unable to inspect shared blob")),
+            }
+            continue;
+        }
         match fs::symlink_metadata(path) {
             Ok(meta) => found.push(meta.is_file() && meta.len() == item.length as u64),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => found.push(false),
@@ -1586,6 +1616,8 @@ fn read_blob_body_exact(
 fn stream_blob_batch_write(
     transfer: &mut StreamTransfer,
     store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
+    runtime: &tokio::runtime::Runtime,
     chunk_bytes: usize,
 ) -> std::io::Result<()> {
     let mut encoded_length = [0u8; 4];
@@ -1619,7 +1651,7 @@ fn stream_blob_batch_write(
                 if item.key.is_empty() || !names.insert(item.key.as_str()) {
                     return None;
                 }
-                Some((store.object_path(&item.key).ok()?, item.length))
+                Some((store.object_path(&item.key).ok()?, item.key.clone(), item.length))
             })
             .collect::<Option<Vec<_>>>()
     });
@@ -1633,16 +1665,21 @@ fn stream_blob_batch_write(
         return Ok(());
     };
 
-    let largest = paths.iter().map(|(_, length)| *length).max().unwrap_or(0);
+    let largest = paths.iter().map(|(_, _, length)| *length).max().unwrap_or(0);
     let mut buffer = vec![0; largest.min(chunk_bytes.max(1))];
     let mut statuses = Vec::with_capacity(paths.len());
-    for (path, length) in paths {
+    for (path, key, length) in paths {
         let mut remaining = length;
-        let result = replace_blob_with_buffer(&path, length, &mut buffer, |out| {
+        let read = |out: &mut [u8]| {
             let count = transfer.read_body(out)?;
             remaining -= count;
-            Ok(count)
-        });
+            Ok::<_, std::io::Error>(count)
+        };
+        let saved = if let Some(shared) = shared {
+            runtime.block_on(shared.put(&key, length, chunk_bytes, read)).is_ok()
+        } else {
+            replace_blob_with_buffer(&path, length, &mut buffer, read).is_ok()
+        };
         // A filesystem error can occur before all bytes for this entry arrive.
         // Consume the rest of that entry before beginning the next file.
         while remaining > 0 {
@@ -1650,7 +1687,7 @@ fn stream_blob_batch_write(
             read_blob_body_exact(transfer, &mut buffer[..count])?;
             remaining -= count;
         }
-        statuses.push(u8::from(result.is_ok()));
+        statuses.push(u8::from(saved));
     }
 
     transfer.send_head(200, "application/octet-stream", statuses.len())?;
@@ -1661,6 +1698,8 @@ fn stream_blob_batch_write(
 fn stream_blob_batch_read(
     transfer: &mut StreamTransfer,
     store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
+    runtime: &tokio::runtime::Runtime,
     chunk_bytes: usize,
 ) -> std::io::Result<()> {
     if transfer.body_len() > MAX_BLOB_READ_BATCH_BODY {
@@ -1711,6 +1750,33 @@ fn stream_blob_batch_read(
             ),
         );
         return Ok(());
+    }
+
+    if let Some(shared) = shared {
+        let mut statuses = Vec::with_capacity(items.len());
+        let mut manifests = Vec::with_capacity(items.len());
+        for item in items {
+            let status = if item.key.is_empty() || store.object_path(&item.key).is_err() {
+                2
+            } else {
+                match runtime.block_on(shared.open(&item.key)) {
+                    Ok(Some(manifest)) if manifest.length == item.length as u64 => {
+                        manifests.push(manifest);
+                        1
+                    }
+                    Ok(None) => 0,
+                    _ => 2,
+                }
+            };
+            statuses.push(status);
+        }
+        let length = statuses.len() + manifests.iter().map(|manifest| manifest.length as usize).sum::<usize>();
+        transfer.send_head(200, "application/octet-stream", length)?;
+        transfer.write_chunk(&statuses)?;
+        for manifest in manifests {
+            write_shared_blob(transfer, shared, runtime, &manifest)?;
+        }
+        return transfer.flush();
     }
 
     // Status table followed by the successful payloads in input order.
@@ -1800,6 +1866,7 @@ fn handle_blob_stream(
     head: &temporalstore_rust::http::RequestHead,
     transfer: &mut StreamTransfer,
     blob_store: &Arc<FileObjectStore>,
+    shared_blob_store: Option<&shared_blob::SharedBlobStore>,
     runtime: &Arc<tokio::runtime::Runtime>,
     chunk_bytes: usize,
     peer_addrs: Option<&[String]>,
@@ -1822,7 +1889,7 @@ fn handle_blob_stream(
                 transfer.send_head(200, "application/octet-stream", 0)?;
                 transfer.flush()
             }),
-            "POST" => stream_blob_batch_write(transfer, blob_store, chunk_bytes),
+            "POST" => stream_blob_batch_write(transfer, blob_store, shared_blob_store, runtime, chunk_bytes),
             _ => return StreamAction::Declined,
         };
         if let Err(error) = result {
@@ -1832,7 +1899,7 @@ fn handle_blob_stream(
         return StreamAction::Handled;
     }
     if head.method == "POST" && head.path == "/batch_read_blobs" {
-        if let Err(error) = stream_blob_batch_read(transfer, blob_store, chunk_bytes) {
+        if let Err(error) = stream_blob_batch_read(transfer, blob_store, shared_blob_store, runtime, chunk_bytes) {
             debug!(%error, "blob batch read ended early");
             transfer.abort_response();
         }
@@ -1853,7 +1920,16 @@ fn handle_blob_stream(
                 return StreamAction::Handled;
             }
             let key = key.to_string();
-            match stream_blob_upload(transfer, blob_store, chunk_bytes, &key) {
+            let uploaded = if let Some(store) = shared_blob_store {
+                let length = transfer.body_len();
+                blob_store.object_path(&key).map_err(std::io::Error::other).and_then(|_| {
+                    runtime.block_on(store.put(&key, length, chunk_bytes, |out| transfer.read_body(out)))
+                        .map(|chunks| (length as u64, length as u64, chunks))
+                })
+            } else {
+                stream_blob_upload(transfer, blob_store, chunk_bytes, &key)
+            };
+            match uploaded {
                 Ok((bytes_written, object_length, chunks)) => write_stream_json(
                     transfer,
                     200,
@@ -1885,7 +1961,16 @@ fn handle_blob_stream(
                 );
                 return StreamAction::Handled;
             }
-            match stream_blob_download(transfer, blob_store, chunk_bytes, key) {
+            let downloaded = if let Some(store) = shared_blob_store {
+                if blob_store.object_path(key).is_ok() {
+                    stream_shared_blob_download(transfer, store, runtime, key)
+                } else {
+                    Ok(false)
+                }
+            } else {
+                stream_blob_download(transfer, blob_store, chunk_bytes, key)
+            };
+            match downloaded {
                 Ok(true) => {}
                 Ok(false) => {
                     // Local miss. Try cross-peer fetch unless this request is
@@ -1935,7 +2020,13 @@ fn handle_blob_stream(
                 );
                 return StreamAction::Handled;
             }
-            match runtime.block_on(blob_store.delete(key)) {
+            let removed = if let Some(store) = shared_blob_store {
+                blob_store.object_path(key).map_err(std::io::Error::other)
+                    .and_then(|_| runtime.block_on(store.delete(key)))
+            } else {
+                runtime.block_on(blob_store.delete(key)).map_err(std::io::Error::other)
+            };
+            match removed {
                 Ok(()) => write_stream_json(transfer, 200, &Status::ok()),
                 Err(err) => write_stream_json(
                     transfer,
@@ -2326,6 +2417,35 @@ fn stream_blob_download(
     transfer.write_file(file, length as u64)?;
     transfer.flush()?;
     Ok(true)
+}
+
+fn stream_shared_blob_download(
+    transfer: &mut StreamTransfer,
+    store: &shared_blob::SharedBlobStore,
+    runtime: &tokio::runtime::Runtime,
+    key: &str,
+) -> std::io::Result<bool> {
+    let Some(manifest) = runtime.block_on(store.open(key))? else {
+        return Ok(false);
+    };
+    let length = usize::try_from(manifest.length).map_err(std::io::Error::other)?;
+    transfer.send_head(200, "application/octet-stream", length)?;
+    write_shared_blob(transfer, store, runtime, &manifest)?;
+    transfer.flush()?;
+    Ok(true)
+}
+
+fn write_shared_blob(
+    transfer: &mut StreamTransfer,
+    store: &shared_blob::SharedBlobStore,
+    runtime: &tokio::runtime::Runtime,
+    manifest: &shared_blob::BlobManifest,
+) -> std::io::Result<()> {
+    for index in 0..manifest.chunk_count() {
+        let bytes = runtime.block_on(store.read_chunk(manifest, index))?;
+        transfer.write_chunk(&bytes)?;
+    }
+    Ok(())
 }
 
 /// Cross-peer blob availability read-through. On a local `GET /blob/<key>` MISS,
@@ -3685,11 +3805,11 @@ mod tests {
             &serde_json::json!({"keys": vec!["valid"; MAX_BLOB_DELETE_BATCH_KEYS + 1]}),
         )
         .unwrap();
-        assert_eq!(400, handle_blob_batch_delete(&oversized, &store, &runtime).0);
+        assert_eq!(400, handle_blob_batch_delete(&oversized, &store, None, &runtime).0);
         assert!(root.join("valid").is_file());
 
         let request = br#"{"keys":["valid","missing","../outside","","valid"]}"#;
-        let (status, reply) = handle_blob_batch_delete(request, &store, &runtime);
+        let (status, reply) = handle_blob_batch_delete(request, &store, None, &runtime);
         assert_eq!(200, status);
         let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(
