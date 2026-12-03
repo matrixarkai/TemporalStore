@@ -490,3 +490,28 @@ and used 63% fewer process write bytes per payload byte. Its write p99
 was 7.6 ms higher. The instrumented round measured allocator calls
 within 1% and requested 6% fewer heap bytes. At one client, the shared
 path still requested 5.6× as many heap bytes per write.
+
+#### Smaller segments after atomic rollover
+
+The same release binary ran a shared-only bracket with 64 KiB WAL
+segments, then with both the WAL and index-log segments halved.
+Throughput, p99 and write amplification are medians of three 400-write
+rounds. Heap bytes come from a separate single instrumented round.
+
+| WAL / index log | Clients | Writes/s | Write p99 | Process write bytes / payload byte | Heap bytes requested / write |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 128 / 32 KiB, first control | 1 | 92.9 | 19.871 ms | 51.75 | 860628 |
+| 64 / 32 KiB | 1 | 93.6 | 25.562 ms | 41.04 | 520992 |
+| 64 / 16 KiB | 1 | 83.5 | 29.929 ms | 41.19 | 522698 |
+| 128 / 32 KiB, repeat control | 1 | 86.2 | 22.068 ms | 51.75 | 854461 |
+| 128 / 32 KiB, first control | 8 | 617.0 | 49.345 ms | 8.07 | 96284 |
+| 64 / 32 KiB | 8 | 509.5 | 60.470 ms | 8.88 | 85369 |
+| 64 / 16 KiB | 8 | 436.8 | 62.541 ms | 9.42 | 82871 |
+| 128 / 32 KiB, repeat control | 8 | 521.4 | 69.742 ms | 8.31 | 97552 |
+
+Halving only the WAL segment reduced one-client write amplification by
+21% and heap bytes requested by 39%. One-client write p99 increased
+by 3.5–5.7 ms. At eight clients, the smaller WAL had lower throughput
+and higher write amplification than both controls. Halving the index
+log as well reduced throughput further at eight clients. The default
+sizes remain 128 and 32 KiB.
