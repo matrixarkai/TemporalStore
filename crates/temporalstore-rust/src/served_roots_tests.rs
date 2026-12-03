@@ -167,6 +167,10 @@ fn a_bucket_dump_manifest_is_listed_after_local_disk_loss() {
     let engine = open(&first);
     set(&engine, "dumped", 1);
     let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    // Capturing a dump returns its manifest. The stored-manifest API publishes the file.
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    assert!(engine.list_bucket_dump_manifests(1).iter()
+        .any(|item| item.manifest_id == manifest.manifest_id));
     assert!(!first.indexes.join("slot-dumps").exists());
     drop(engine);
     stop_shared_roots(&roots);
