@@ -4746,7 +4746,7 @@ mod index_dump_selection_controls {
                     assert!(physical_frames <= 8);
                     return report;
                 }
-                other => panic!("actual prefix must remain resumable: {other:?}"),
+                other => panic!("actual prefix must remain resumable: {:?}", std::mem::discriminant(&other)),
             }
         }
         panic!("real captured prefix did not finish");

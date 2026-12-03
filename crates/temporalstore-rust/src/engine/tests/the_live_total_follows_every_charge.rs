@@ -226,7 +226,9 @@ fn actual_released_hash_and_other_model_references_remain_in_periodic_pressure()
 #[test]
 fn an_unknown_pressure_tally_keeps_the_resident_fallback_and_never_changes_index_bytes() {
     use crate::types::{Command, ExecuteRequest};
-    let engine = crate::TemporalEngine::new(1 << 20);
+    let root = tempfile::tempdir().unwrap();
+    let engine = crate::TemporalEngine::with_local_dirs(1 << 20, root.path().join("cache"),
+        root.path().join("blocks"), root.path().join("indexes"));
     engine.load_shard(1);
     {
         let _placement = crate::engine::value_once_in_test(false);

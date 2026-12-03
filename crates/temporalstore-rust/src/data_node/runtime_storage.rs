@@ -5774,7 +5774,7 @@ mod index_gc_stage_tests {
             }
             let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
             let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
-            assert!(step.status.ok, "{step:?}");
+            assert!(step.status.ok, "{:?}", step.status);
             assert!(step.work_done <= 3);
             if engine.periodic_index_pressure_pending(1) {
                 assert_eq!(step.progress, StageProgress::More);
