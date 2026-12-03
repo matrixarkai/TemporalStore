@@ -389,6 +389,15 @@ After the writer was killed, the new node recovered the exact list,
 feature, sequence, queued write, dumped record, attachment bytes and
 engine resource range. This build predates the ingestion-ledger PR.
 
+A separate release build, TemporalStore `91ff29f09`, included ingestion
+ledger publication and the checkpoint corruption guards. It accepted
+a Kafka-sourced write through `/ingest/batch`, then the writer was
+killed. A fresh node using the same MatrixObject namespace read the
+exact record and the original committed offset from `/ingest/state`.
+Retrying that offset was rejected as a duplicate. Both node directories
+had zero files outside process logging. This check covers fresh-node
+replay of the HTTP batch route.
+
 #### WAL rollover and write tail latency
 
 The same binary ran a shared-only bracket with the 1 ms batching
