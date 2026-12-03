@@ -1512,6 +1512,46 @@ pub struct BlockStoreDelayedDestroySlabReport {
 /// with a measured capacity wall. The window balances delayed readers and retained bytes.
 pub(crate) const DELAYED_DESTROY_MIN_AGE_MS: u64 = 60 * 60 * 1000;
 
+/// The environment variable that sets the quarantine age for a short run.
+pub(crate) const DELAYED_DESTROY_AGE_ENV: &str = "TS_BLOCK_GC_DELAYED_DESTROY_AGE_MS";
+
+/// The age a quarantined slab must reach before a purge may destroy it.
+///
+/// Unset, this is the larger of the requested grace and the one-hour floor, which is what every
+/// caller got before the variable existed. Set to a whole number of milliseconds, that number
+/// replaces both, so a server run for minutes can destroy a compacted slab without waiting out
+/// an hour or a day. A value that does not parse is ignored.
+pub(crate) fn effective_delayed_destroy_age_ms(requested_grace_ms: u64) -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let from_env = *OVERRIDE.get_or_init(|| {
+        std::env::var(DELAYED_DESTROY_AGE_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    });
+    delayed_destroy_age_from(requested_grace_ms, from_env)
+}
+
+fn delayed_destroy_age_from(requested_grace_ms: u64, from_env: Option<u64>) -> u64 {
+    from_env.unwrap_or_else(|| requested_grace_ms.max(DELAYED_DESTROY_MIN_AGE_MS))
+}
+
+#[cfg(test)]
+mod delayed_destroy_age_tests {
+    use super::*;
+
+    #[test]
+    fn an_unset_variable_keeps_the_floor_and_the_larger_grace() {
+        assert_eq!(delayed_destroy_age_from(0, None), DELAYED_DESTROY_MIN_AGE_MS);
+        assert_eq!(delayed_destroy_age_from(86_400_000, None), 86_400_000);
+    }
+
+    #[test]
+    fn a_set_variable_replaces_both_the_floor_and_the_grace() {
+        assert_eq!(delayed_destroy_age_from(86_400_000, Some(60_000)), 60_000);
+        assert_eq!(delayed_destroy_age_from(0, Some(0)), 0);
+    }
+}
+
 /// How many quarantined slabs one purge round may act on before it stops and leaves the rest for
 /// the next round.
 ///
@@ -3193,7 +3233,7 @@ impl BlockStore {
     pub fn purge_delayed_destroy_slabs_with_report(
         &self,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
-        self.purge_delayed_destroy_slabs_older_than(DELAYED_DESTROY_MIN_AGE_MS)
+        self.purge_delayed_destroy_slabs_older_than(effective_delayed_destroy_age_ms(0))
     }
 
     /// Purge quarantined slabs that have waited at least `min_age_ms`.
