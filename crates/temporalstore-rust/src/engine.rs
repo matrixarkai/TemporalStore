@@ -152,6 +152,7 @@ mod sequence_row_value;
 pub use self::sequence_row_value::sequence_rows_unreadable;
 pub use self::key_state_wire::{key_state_blobs_refused, reset_key_state_blobs_refused};
 mod bucket_dump_io;
+pub(crate) use bucket_dump_io::import_local_bucket_dumps;
 pub use self::bucket_dump_io::{
     bucket_dump_manifest_io_counts, bucket_dump_manifest_listing_sites,
     bucket_dump_manifest_memo_len, manifest_digest_memo_counts, reset_retained_ids_memo_counts,

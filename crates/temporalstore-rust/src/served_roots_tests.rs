@@ -183,6 +183,31 @@ fn a_bucket_dump_manifest_is_listed_after_local_disk_loss() {
     stop_shared_roots(&roots);
 }
 
+#[test]
+fn shared_bucket_dump_import_does_not_restore_a_pruned_manifest() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let local = node.indexes.join("slot-dumps/shard-1");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("example.manifest"), b"legacy manifest").unwrap();
+    std::fs::write(local.join("example.prepare.1.marker"), b"legacy marker").unwrap();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("manifest-upgrade", 1, None);
+    let remote = roots.index_log.join("slot-dumps/shard-1");
+    let manifest = remote.join("example.manifest");
+    let marker = remote.join("example.prepare.1.marker");
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    assert_eq!(crate::served_storage::read(&manifest).unwrap(), b"legacy manifest");
+    assert_eq!(crate::served_storage::read(&marker).unwrap(), b"legacy marker");
+    crate::served_storage::remove(&manifest).unwrap();
+    stop_shared_roots(&roots);
+
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    assert!(!crate::served_storage::exists(&manifest));
+    assert!(local.join("example.manifest").exists());
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));

@@ -151,6 +151,58 @@ fn bucket_dump_root(index_dir: &Path) -> PathBuf {
     }
 }
 
+pub(crate) fn import_local_bucket_dumps(index_dir: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let local = index_dir.join("slot-dumps");
+    let shards = match fs::read_dir(local) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let remote = bucket_dump_root(index_dir);
+    let imported = remote.join(".local-import-complete");
+    match storage::metadata(&imported) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+
+    let mut pending = Vec::new();
+    for shard in shards {
+        let shard = shard?;
+        let name = shard.file_name();
+        if !name.to_str().and_then(|name| name.strip_prefix("shard-"))
+            .is_some_and(|id| id.parse::<ShardId>().is_ok()) || !shard.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let remote_dir = remote.join(name);
+        for entry in fs::read_dir(shard.path())? {
+            let entry = entry?;
+            let source = entry.path();
+            let order = match source.extension().and_then(|extension| extension.to_str()) {
+                Some("manifest") => 0,
+                Some("marker") => 1,
+                _ => continue,
+            };
+            if entry.file_type()?.is_file() {
+                pending.push((order, source, remote_dir.join(entry.file_name())));
+            }
+        }
+    }
+    // Publish the manifests before their install markers.
+    pending.sort_unstable();
+    for (_, source, destination) in pending {
+        match storage::metadata(&destination) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Err(error) => return Err(error),
+        }
+        atomic_write_bytes(&destination, &fs::read(source)?)?;
+    }
+    atomic_write_bytes(&imported, b"1")
+}
+
 pub(super) fn bucket_dump_manifest_path(
     index_dir: &std::path::Path,
     shard_id: ShardId,
