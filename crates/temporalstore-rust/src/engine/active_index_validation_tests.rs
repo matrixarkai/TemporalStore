@@ -128,9 +128,16 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
     let engine = seed(root.path());
     engine.load_shard(2);
     let log = engine.index_log_store();
+    // Planning can write accepted queued records before the fixed source is captured.
+    let plan = engine.storage_wal_reclaim_plan(1, [], []);
+    assert!(plan.safe_to_reclaim, "{plan:?}");
     let captured_frames = frames(&log.active_validation_path_for_test(1));
+    assert!(captured_frames > 0);
     let mark = log.active_validation_mark_for_test(1);
-    assert!(matches!(start(&engine, 1), CatalogPrefixStep::Active(Step::Pending { .. })));
+    assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
+        CatalogPrefixStep::Active(Step::Pending { .. })));
+    assert_eq!(frames(&log.active_validation_path_for_test(1)), captured_frames,
+        "admission must keep the prepared physical source extent");
     std::thread::scope(|scope| {
         let (arrive, entered) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
@@ -1064,4 +1071,243 @@ fn actual_cold_owner_recovery_reuses_its_index_metadata_in_the_next_preparation(
     assert_eq!(crate::index_log::probe::DIR_LISTINGS.load(Ordering::Relaxed), listings);
     assert_eq!(crate::index_log::probe::FOLD_FRAMES_READ.load(Ordering::Relaxed), frames);
     check(&cold);
+}
+
+fn pressure_authority(engine: &TemporalEngine) -> Arc<crate::index_log::CatalogIndexGc> {
+    engine.checkpoint_publications.current_catalog_prefix(1).expect("real published root").authority
+}
+
+fn pressure(engine: &TemporalEngine, floor: u64, budget: usize) -> crate::index_log::PressureStep {
+    engine.index_log_store().periodic_pressure_step(pressure_authority(engine), floor, budget).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn oversized_active_pressure_finishes_its_fixed_extent_during_real_late_appends() {
+    use crate::index_log::PressureStep as P;
+    let _roll = NoRoll::new();
+    let _group = crate::index_log::group_write_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    engine.flush_shard_index(1);
+    let log = engine.index_log_store();
+    // Real accepted Index records exceed the existing bounded boundary cache.
+    // Empty deltas carry no model effect or invented WAL/retirement authority.
+    for _ in 0..4100 {
+        log.append_delta(1, Vec::new(), Vec::new(), None, None, false, false).unwrap();
+    }
+    log.commit_queued(1).unwrap();
+    assert!(!log.forget_pressure_cache_for_test(1), "oversized cache must already be absent");
+    let path = log.active_validation_path_for_test(1);
+    let physical = frames(&path);
+    assert!(physical > 4096);
+    let floor = log.last_sequence_unflushed(1) + 1;
+    let mark = log.active_validation_mark_for_test(1);
+    let mut read = 0;
+    let mut result = None;
+    let mut late_value = Vec::new();
+    for round in 0..physical + 2 {
+        match pressure(&engine, floor, 37) {
+            P::Pending { physical_frames } => {
+                assert!(physical_frames > 0 && physical_frames <= 37);
+                read += physical_frames;
+                assert!(engine.periodic_index_pressure_pending(1));
+                assert_eq!(log.active_validation_files_for_test(), 1);
+                late_value = vec![round as u8; 128];
+                assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                    command: Command::StringSet { key: "pressure-late".into(), value: late_value.clone() } }).status.ok);
+                log.commit_queued(1).unwrap();
+            }
+            P::Ready(summary) => { result = Some(summary); break; }
+            other => panic!("fixed pressure extent must finish: {other:?}"),
+        }
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+    }
+    let summary = result.expect("continuous appends cannot move the captured pressure end");
+    assert_eq!(read, physical);
+    assert_eq!(summary.records, physical);
+    assert!(summary.bytes < std::fs::metadata(&path).unwrap().len());
+    assert_eq!(log.active_validation_mark_for_test(1), mark);
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    let wal = engine.write_ahead_log_store();
+    wal.commit_barrier(1, wal.stats(1).last_sequence).unwrap();
+    drop(wal); drop(log); drop(engine);
+    reopen(root.path());
+    let fresh = TemporalEngine::with_local_dirs(1 << 20, root.path().join("pressure-tail-cache"),
+        root.path().join("blocks"), root.path().join("indexes"));
+    fresh.load_shard(1);
+    assert_eq!(fresh.execute(ExecuteRequest { shard_id: 1,
+        command: Command::StringGet { key: "pressure-late".into() } }).response,
+        CommandResponse::Bytes { value: Some(late_value) });
+}
+
+#[cfg(unix)]
+#[test]
+fn parked_pressure_releases_the_selected_writer_and_reserves_only_one_reader() {
+    use crate::index_log::{PressureStep as P, BEFORE_PRESSURE_READ};
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    engine.load_shard(2);
+    let log = engine.index_log_store();
+    log.forget_pressure_cache_for_test(1);
+    let floor = log.last_sequence_unflushed(1) + 1;
+    let mark = log.active_validation_mark_for_test(1);
+    std::thread::scope(|scope| {
+        let (arrive, entered) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let release = Release(Some(release));
+        let copy = &engine;
+        let worker = scope.spawn(move || {
+            BEFORE_PRESSURE_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+                arrive.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10)).expect("explicit pressure release");
+            })));
+            pressure(copy, floor, 1)
+        });
+        entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(log.active_validation_writer_available_for_test(1));
+        assert!(matches!(pressure(&engine, floor, 1), P::Busy));
+        assert!(engine.execute(ExecuteRequest { shard_id: 2,
+            command: Command::StringSet { key: "pressure-peer".into(), value: b"peer".to_vec() } }).status.ok);
+        let wal = engine.write_ahead_log_store();
+        wal.commit_barrier(2, wal.stats(2).last_sequence).unwrap();
+        drop(release);
+        assert!(matches!(worker.join().unwrap(), P::Pending { physical_frames: 1 }));
+    });
+    assert_eq!(log.active_validation_mark_for_test(1), mark);
+    assert_eq!(log.active_validation_files_for_test(), 1);
+    assert!(engine.unload_shard_with(crate::control::UnloadShardRequest { shard_id: 1 }).status.ok);
+    assert_eq!(log.active_validation_files_for_test(), 0, "unload needs no future tick to close the pressure FD");
+    drop(log); drop(engine);
+    reopen(root.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lower_pressure_floor_and_a_real_roll_discard_old_observations_without_marking() {
+    use crate::index_log::PressureStep as P;
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    let log = engine.index_log_store();
+    log.forget_pressure_cache_for_test(1);
+    let floor = log.last_sequence_unflushed(1) + 1;
+    let mark = log.active_validation_mark_for_test(1);
+    assert!(matches!(pressure(&engine, floor, 1), P::Pending { physical_frames: 1 }));
+    assert!(matches!(pressure(&engine, floor - 1, 1), P::Stale { physical_frames: 0 }));
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    assert!(matches!(pressure(&engine, floor, 1), P::Pending { .. }));
+    crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+    log.refresh_meta(1).unwrap();
+    log.commit_queued(1).unwrap();
+    assert!(!log.validation_sealed_paths_for_test(1).is_empty());
+    assert!(matches!(pressure(&engine, floor, 1), P::Stale { physical_frames: 0 }));
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    assert_eq!(log.active_validation_mark_for_test(1), mark);
+    drop(log); drop(engine);
+    reopen(root.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn late_pressure_corruption_and_partial_headers_never_publish_a_partial_summary() {
+    use crate::index_log::PressureStep as P;
+    let _roll = NoRoll::new();
+    for partial in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        let path = log.active_validation_path_for_test(1);
+        let raw = std::fs::read(&path).unwrap();
+        let mut damaged = raw.clone();
+        if partial {
+            let mut reader = BufReader::new(raw.as_slice());
+            let mut begin = 0;
+            let mut end = 0;
+            while let Some((bytes, _)) = crate::log_framing::read_frame(&mut reader).unwrap() {
+                begin = end;
+                end += bytes;
+            }
+            damaged[begin..].fill(b'\n');
+            *damaged.last_mut().unwrap() = crate::log_framing::encode_record(b"tail")[0];
+        } else { *damaged.last_mut().unwrap() ^= 1; }
+        std::fs::write(&path, &damaged).unwrap();
+        log.forget_pressure_cache_for_test(1);
+        // Exercise the real cold length producer as well as an absent boundary
+        // cache. The torn final header occupies the intact file's exact length.
+        log.forget_pressure_length_for_test(1);
+        let floor = log.last_sequence_unflushed(1) + 1;
+        let mark = log.active_validation_mark_for_test(1);
+        let mut failed = false;
+        for _ in 0..raw.len() + 2 {
+            match pressure(&engine, floor, 2) {
+                P::Pending { physical_frames } => assert!(physical_frames <= 2),
+                P::Failed { physical_frames, .. } => { assert!((1..=2).contains(&physical_frames)); failed = true; break; }
+                other => panic!("damaged extent cannot become a pressure summary: {other:?}"),
+            }
+        }
+        assert!(failed);
+        assert!(!engine.periodic_index_pressure_pending(1));
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        std::fs::write(&path, raw).unwrap();
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_pressure_uses_existing_boundaries_and_pending_pressure_cancellation_drops_its_fd() {
+    use crate::index_log::PressureStep as P;
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    let log = engine.index_log_store();
+    let floor = log.last_sequence_unflushed(1) + 1;
+    let reads = crate::index_log::index_log_piece_read_counts_on_this_thread();
+    assert!(matches!(pressure(&engine, floor, 1), P::Ready(_)));
+    assert_eq!(reads, crate::index_log::index_log_piece_read_counts_on_this_thread());
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    assert!(log.forget_pressure_cache_for_test(1));
+    let authority = pressure_authority(&engine);
+    assert!(matches!(pressure(&engine, floor, 1), P::Pending { physical_frames: 1 }));
+    authority.cancel_active_validation();
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    assert!(matches!(log.periodic_pressure_step(authority, floor, 1).unwrap(), P::Blocked));
+}
+
+#[cfg(unix)]
+#[test]
+fn pressure_and_survivors_share_the_actual_descriptor_cap_and_unload_releases_capacity() {
+    use crate::index_log::PressureStep as P;
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    let log = engine.index_log_store();
+    for shard in 1..=17 {
+        if shard != 1 { engine.seed_active_validation_shard_for_test(shard); }
+        if shard <= 16 {
+            let plan = engine.storage_wal_reclaim_plan(shard, [], []);
+            assert!(plan.safe_to_reclaim, "{plan:?}");
+            assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
+                CatalogPrefixStep::Active(Step::Pending { physical_frames: 1 })));
+        }
+    }
+    assert_eq!(log.active_validation_files_for_test(), 32);
+    let root17 = engine.checkpoint_publications.current_catalog_prefix(17).unwrap().authority;
+    log.forget_pressure_cache_for_test(17);
+    let floor = log.last_sequence_unflushed(17) + 1;
+    assert!(matches!(log.periodic_pressure_step(Arc::clone(&root17), floor, 1).unwrap(), P::Busy));
+    assert_eq!(log.active_validation_files_for_test(), 32);
+    assert!(engine.unload_shard_with(crate::control::UnloadShardRequest { shard_id: 1 }).status.ok);
+    assert_eq!(log.active_validation_files_for_test(), 30);
+    assert!(matches!(log.periodic_pressure_step(Arc::clone(&root17), floor, 1).unwrap(),
+        P::Pending { physical_frames: 1 }));
+    assert_eq!(log.active_validation_files_for_test(), 31);
+    root17.cancel_active_validation();
+    assert_eq!(log.active_validation_files_for_test(), 30);
+    drop(root17); drop(engine);
+    assert_eq!(log.active_validation_files_for_test(), 0);
 }

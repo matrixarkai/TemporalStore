@@ -5156,8 +5156,9 @@ impl IndexGcStage<'_> {
                 );
             }
         }
+        let pressure_pending = engine.periodic_index_pressure_pending(shard);
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        if floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
+        if !pressure_pending && floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
             return idle();
         }
         let frontier = engine.index_log_store().dumped_wal_sequence(shard).ok().flatten();
@@ -5166,7 +5167,8 @@ impl IndexGcStage<'_> {
         let memo_forgotten = INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let memo_forgotten = false;
-        if !memo_forgotten && cursor.frontier_seen == Some(frontier)
+        if !memo_forgotten && !pressure_pending
+            && cursor.frontier_seen == Some(frontier)
             && cursor.publication_seen == Some(publication) {
             return idle();
         }
@@ -5182,20 +5184,28 @@ impl IndexGcStage<'_> {
         record_index_stage_phase(&self.runtime.inner, "collect", timing.collect);
         self.count_run();
         let pending = matches!(gc.skipped_reason.as_str(), "covered sealed prefix continuation pending"
-            | "active Index validation pending" | "active Index validation busy");
-        cursor.frontier_seen = if gc.applied || pending { None } else { Some(frontier) };
+            | "active Index validation pending" | "active Index validation busy"
+            | "Index pressure preparation pending" | "Index pressure preparation busy"
+            | "Index pressure preparation stale");
+        let pressure_failed = matches!(gc.skipped_reason.as_str(),
+            "Index pressure preparation failed" | "Index pressure preparation blocked");
+        cursor.frontier_seen = if gc.applied || pending || pressure_failed { None } else { Some(frontier) };
         cursor.publication_seen = Some(engine.index_gc_image_marker(shard));
-        let work = if gc.active_validation_frames != 0 {
+        let work = if gc.index_preparation_frames != 0 {
+            gc.index_preparation_frames as u64
+        } else if gc.active_validation_frames != 0 {
             gc.active_validation_frames as u64
         } else { gc.records_removed as u64 };
         budget.spend(work);
+        let status = if pressure_failed { Status::error("index_pressure_failed", gc.skipped_reason) }
+            else { Status::ok() };
         (
             StageStep {
                 progress: if pending { StageProgress::More } else { StageProgress::Done },
                 work_done: work,
-                status: Status::ok(),
+                status: status.clone(),
             },
-            index_step_report(shard, Status::ok(), started, true),
+            index_step_report(shard, status, started, true),
         )
     }
 
@@ -5718,6 +5728,85 @@ mod wal_dump_stage_tests {
 #[cfg(test)]
 mod index_gc_stage_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_periodic_pressure_resumes_before_a_planted_idle_memo_with_physical_work() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let _group = crate::index_log::group_write_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::seed_active_validation_for_test(root.path());
+        engine.flush_shard_index(1);
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for i in 0..1100 {
+                let key = format!("pressure-stage-{i}-{}", "x".repeat(1024));
+                let response = engine.execute(crate::types::ExecuteRequest { shard_id: 1,
+                    command: crate::types::Command::StringSet { key, value: vec![7; 128] } });
+                assert!(response.status.ok, "{response:?}");
+            }
+        }
+        let log = engine.index_log_store();
+        log.commit_queued(1).unwrap();
+        assert!(!engine.periodic_index_prefix_pending(1), "this control must enter pressure, not resume retirement");
+        assert!(log.log_len_bytes_unflushed(1)
+            >= StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold,
+            "the actual runtime byte gate must be reached without a threshold override");
+        log.forget_pressure_cache_for_test(1);
+        let mark = log.active_validation_mark_for_test(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: 3, ..Default::default() };
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = IndexGcCursor::default();
+        let mut total = 0;
+        let mut completed = false;
+        for round in 0..4096 {
+            if round != 0 {
+                // An incorrect memo must not hide a saved physical pressure cursor.
+                cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
+                cursor.publication_seen = Some(engine.index_gc_image_marker(1));
+            }
+            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+            let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+            assert!(step.status.ok, "{step:?}");
+            assert!(step.work_done <= 3);
+            if engine.periodic_index_pressure_pending(1) {
+                assert_eq!(step.progress, StageProgress::More);
+                assert!(step.work_done > 0);
+                assert_eq!(cursor.frontier_seen, None);
+                assert_eq!(log.active_validation_mark_for_test(1), mark);
+                total += step.work_done;
+            } else {
+                assert!(round > 0 && total > 3, "the fixture must actually cross tick boundaries");
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        let wal = engine.write_ahead_log_store();
+        wal.commit_barrier(1, wal.stats(1).last_sequence).unwrap();
+        drop(wal); drop(runtime); drop(log); drop(engine);
+        let fresh = TemporalEngine::with_local_dirs(1 << 20, root.path().join("pressure-cache"),
+            root.path().join("blocks"), root.path().join("indexes"));
+        fresh.load_shard(1);
+        for i in 0..32 {
+            assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringGet { key: format!("active-{i}") } }).response,
+                crate::CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+        for i in 0..1100 {
+            let key = format!("pressure-stage-{i}-{}", "x".repeat(1024));
+            assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringGet { key } }).response,
+                crate::CommandResponse::Bytes { value: Some(vec![7; 128]) });
+        }
+    }
 
     #[cfg(unix)]
     #[test]

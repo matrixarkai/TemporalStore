@@ -23,8 +23,9 @@ thread_local! {
 
 #[derive(Debug, Default)]
 pub(super) struct ActiveValidation {
-    cancelled: AtomicBool,
+    pub(super) cancelled: AtomicBool,
     state: Mutex<ScanState>,
+    pub(super) pressure: Mutex<super::pressure_continuation::PressureState>,
 }
 
 #[derive(Debug, Default)]
@@ -305,6 +306,13 @@ impl CatalogIndexGc {
             }
         };
         drop(retired);
+        // Pressure owns no retirement authority. Its captured FD nevertheless
+        // belongs to this publication lifetime, including on unload with no next tick.
+        let pressure = {
+            let mut state = self.active_validation.pressure.lock().expect("Index pressure poisoned");
+            std::mem::take(&mut *state)
+        };
+        drop(pressure);
     }
 }
 

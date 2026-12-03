@@ -1789,7 +1789,21 @@ jobs:
             index_log::recovery_publication::tests::a_roll_before_metadata_adoption_preserves_the_successor_writer_cache \
             index_log::recovery_publication::tests::explicit_metadata_writers_and_recovery_share_the_same_cache_order \
             index_log::recovery_publication::tests::recovery_during_an_actual_detached_sweep_cannot_publish_a_partial_inventory \
-            index_log::recovery_publication::tests::incomplete_eof_and_real_rollback_debt_never_become_recovery_metadata
+            index_log::recovery_publication::tests::incomplete_eof_and_real_rollback_debt_never_become_recovery_metadata \
+            engine::persistence::active_validation_controls::oversized_active_pressure_finishes_its_fixed_extent_during_real_late_appends \
+            engine::persistence::active_validation_controls::parked_pressure_releases_the_selected_writer_and_reserves_only_one_reader \
+            engine::persistence::active_validation_controls::a_lower_pressure_floor_and_a_real_roll_discard_old_observations_without_marking \
+            engine::persistence::active_validation_controls::late_pressure_corruption_and_partial_headers_never_publish_a_partial_summary \
+            engine::persistence::active_validation_controls::warm_pressure_uses_existing_boundaries_and_pending_pressure_cancellation_drops_its_fd \
+            engine::persistence::active_validation_controls::pressure_and_survivors_share_the_actual_descriptor_cap_and_unload_releases_capacity \
+            data_node::runtime_storage::index_gc_stage_tests::actual_periodic_pressure_resumes_before_a_planted_idle_memo_with_physical_work \
+            engine::tests::the_live_total_follows_every_charge::the_reference_total_matches_every_charge_discharge_clone_reset_and_clear \
+            engine::tests::the_live_total_follows_every_charge::a_reference_total_keeps_saturation_debt_until_the_actual_tallies_fit \
+            engine::tests::the_live_total_follows_every_charge::actual_released_hash_and_other_model_references_remain_in_periodic_pressure \
+            engine::tests::the_live_total_follows_every_charge::an_unknown_pressure_tally_keeps_the_resident_fallback_and_never_changes_index_bytes \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::index_selection_keeps_dirty_ttl_model_and_cap_decisions_without_cleanup_reports \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::actual_periodic_index_retires_a_real_prefix_without_building_cleanup_reports \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::skipping_install_reporting_cannot_bypass_the_real_prefix_adoption_fence
           do
             log="$RUNNER_TEMP/active-index-validation-controls/${selector##*::}.log"
             cargo test --locked --release -p temporalstore-rust --lib "$selector" \
@@ -1802,7 +1816,7 @@ jobs:
             test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
             passed=$((passed + 1))
           done
-          test "$passed" -eq 33
+          test "$passed" -eq 47
 
       - name: Archive active Index validation continuation controls
         if: always()

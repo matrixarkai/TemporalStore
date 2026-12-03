@@ -13,6 +13,11 @@ use thiserror::Error;
 mod background_flush;
 mod catalog_prefix_gc;
 mod active_validation;
+#[path = "index_log/pressure_continuation.rs"]
+mod pressure_continuation;
+pub(crate) use pressure_continuation::PressureStep;
+#[cfg(test)]
+pub(crate) use pressure_continuation::BEFORE_PRESSURE_READ;
 mod recovery_publication;
 mod live_share;
 mod storage;
@@ -3982,6 +3987,8 @@ impl LocalIndexLogStore {
         meta.timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        #[cfg(test)]
+        if let Some(clock) = crate::test_clock::now_ms() { meta.timestamp_ms = clock; }
         let mut authority = None;
         let capture = capture_frontier.then_some((GcCaptureCut::BucketFrontier {
             wal: meta.dumped_wal_sequence, index: meta.dumped_index_sequence,
