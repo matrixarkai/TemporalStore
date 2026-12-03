@@ -266,3 +266,14 @@ bracketed the alternatives. These are per-cell medians.
 Process write amplification ranged from 52.35 to 52.77 bytes per payload byte
 across the eight cells. Neither alternative improved eight-client p99.
 The group-flush interval remains 2 ms.
+
+
+### Local files outside the served roots
+
+A whole-node filesystem audit of the combined recovery run found
+`indexes/shard-1.index.json` and `indexes/shard-1.routing-range.json`
+outside the served WAL, index-log and slab roots. The base index image
+was 2,606 bytes on the original writer and 24,831 bytes on the replacement.
+The replacement recovered with a fresh directory, but the test does not
+establish that a running node writes only to shared storage. Base index
+publication and routing metadata still have direct filesystem paths.
