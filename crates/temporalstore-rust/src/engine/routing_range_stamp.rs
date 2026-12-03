@@ -139,6 +139,13 @@ pub(crate) fn import_local_checkpoints(index_dir: &std::path::Path) -> std::io::
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    let destination_dir = checkpoint_dir(index_dir);
+    let imported = destination_dir.join(".local-import-complete");
+    match crate::served_storage::metadata(&imported) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
     let mut checkpoints = Vec::new();
     for entry in entries {
         let entry = entry?;
@@ -156,11 +163,14 @@ pub(crate) fn import_local_checkpoints(index_dir: &std::path::Path) -> std::io::
             _ => continue,
         };
         if entry.file_type()?.is_file() {
-            checkpoints.push((order, entry.path(), checkpoint_dir(index_dir).join(file_name)));
+            checkpoints.push((order, entry.path(), destination_dir.join(file_name)));
         }
     }
     // Publish the stamp before the image. A retry after a partial import leaves
     // any existing remote file authoritative.
+    if checkpoints.is_empty() {
+        return Ok(());
+    }
     checkpoints.sort_unstable();
     for (_, local, remote) in checkpoints {
         match crate::served_storage::metadata(&remote) {
@@ -170,7 +180,7 @@ pub(crate) fn import_local_checkpoints(index_dir: &std::path::Path) -> std::io::
         }
         super::atomic_write_bytes(&remote, &fs::read(local)?)?;
     }
-    Ok(())
+    super::atomic_write_bytes(&imported, b"1")
 }
 
 pub(crate) fn read_routing_range_stamp(
