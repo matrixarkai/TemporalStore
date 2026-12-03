@@ -62,7 +62,7 @@ impl BlockStore {
         cache: &block_cache::BlockCache,
         key: block_cache::BlockCacheKey,
         address: &ElementEntry,
-        record: Option<Arc<[u8]>>,
+        record: Option<block_cache::CachedBlockRecord>,
         load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
     ) -> Result<DecodedBlockRecord, BlockStoreError> {
         if let Some(record) = record {
