@@ -672,8 +672,7 @@ impl TemporalStoreTable {
         }
         let mut groups = std::collections::BTreeMap::new();
         for (position, (key, read)) in keys.iter().enumerate() {
-            let shard_id =
-                shard_id_for_key(key, table.first_shard_id, table.shard_count, self.shard_id);
+            let shard_id = table.shard_for_key(key, self.shard_id);
             let route = table.shards.get(&shard_id);
             if route.is_none() {
                 if require_fresh

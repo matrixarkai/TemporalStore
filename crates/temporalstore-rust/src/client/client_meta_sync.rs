@@ -124,6 +124,13 @@ impl TemporalStoreClient {
                 .unwrap_or(table.topology_version)
                 .max(table.topology_version)
         };
+        let table_key = table_combine_name(&namespace, &table_name);
+        let group_base = if topology.unchanged {
+            self.inner.grpc_routes.read().expect("gRPC route cache lock poisoned")
+                .get(&table_key).and_then(|routes| routes.encoded_group_base)
+        } else {
+            encoded_group_base(&table, &topology.shards)
+        };
         let serving_options = table.serving_options.clone();
         // Whether the table speaks for a field, or leaves it to this client's own
         // option. Asking the table settles it; the alternative -- inferring it from
@@ -149,7 +156,7 @@ impl TemporalStoreClient {
             } else {
                 TableOptions::default().continuous_failed_time_ms
             },
-            first_shard_id: table.first_shard_id,
+            first_shard_id: group_base.unwrap_or(table.first_shard_id),
             shard_count: table.shard_count,
             partition_version: table.partition_version,
             pin_primary: serving_options.pin_primary,
@@ -185,7 +192,6 @@ impl TemporalStoreClient {
             },
             ..TableOptions::default()
         };
-        let table_key = table_combine_name(&namespace, &table_name);
         // Shards the topology names but cannot route, because it gives them no primary. This
         // happens while a primary is being elected. Their previous routes are deliberately
         // NOT discarded below: a snapshot taken mid-election should not destroy a route that
@@ -332,6 +338,7 @@ impl TemporalStoreClient {
             table_key.to_string(),
             CachedGrpcTableRoutes {
                 first_shard_id: table.first_shard_id,
+                encoded_group_base: encoded_group_base(table, shards),
                 shard_count: table.shard_count,
                 topology_version: table.topology_version,
                 refreshed_at: Some(now),
@@ -1098,4 +1105,16 @@ impl TemporalStoreClient {
         ));
         state.last_error = error.to_string();
     }
+}
+
+fn encoded_group_base(table: &crate::meta::TableMetaInfo, shards: &[crate::meta::TableShard]) -> Option<ShardId> {
+    let first = crate::partition_id::PartitionId::from_raw(shards.first()?.shard_id);
+    (table.table_id != 0
+        && u64::from(first.table_id()) == table.table_id
+        && first.partition_set_index() == 0
+        && shards.len() as u64 == table.shard_count
+        && shards.iter().enumerate().all(|(index, shard)| {
+            shard.shard_id == first.id() + ((index as u64) << 24)
+        }))
+        .then(|| first.id())
 }
