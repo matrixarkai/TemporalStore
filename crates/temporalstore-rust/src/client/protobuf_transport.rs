@@ -15,8 +15,8 @@ const MESSAGE_LIMIT: usize = 40 * 1024 * 1024;
 const MAX_CONCURRENT_SHARD_BATCHES: usize = 8;
 
 pub(super) struct PointReadStream {
-    requests: tokio::sync::mpsc::Sender<v1::DataNodeStreamRequest>,
-    replies: tonic::Streaming<v1::DataNodeStreamEvent>,
+    requests: tokio::sync::mpsc::Sender<EncodedPointReadFrame>,
+    replies: tonic::Streaming<EncodedPointReadEvent>,
 }
 
 impl std::fmt::Debug for PointReadStream {
@@ -37,6 +37,18 @@ struct EncodedExecuteRequest {
     command: Bytes,
     #[prost(uint64, optional, tag = "4")]
     load_version: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct EncodedPointReadFrame {
+    #[prost(message, optional, tag = "1")]
+    execute: Option<EncodedExecuteRequest>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct EncodedPointReadEvent {
+    #[prost(message, optional, tag = "3")]
+    execute: Option<ProtobufExecuteReply>,
 }
 
 /// The datanode's gRPC reply with its command response still serialized.
@@ -335,6 +347,14 @@ impl TemporalStoreTable {
         &self, command: &Bytes, (key, read): (&str, bool), trace_id: u64,
     ) -> Result<ProtobufExecuteReply, (ClientError, bool)> {
         let route = self.resolve_protobuf_route(key, read).await?;
+        // Field 2 is StringGet. Keep other commands on the existing path.
+        if read && command.first() == Some(&0x12) {
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(self.client.inner.options.io_timeout_ms);
+            if let Some(reply) = self.try_point_read_stream(&route, command, trace_id, deadline).await {
+                return reply;
+            }
+        }
         self.send_unary_execute(&route, command.clone(), trace_id, read).await
     }
 
@@ -368,12 +388,13 @@ impl TemporalStoreTable {
     ) -> Result<v1::ExecuteResponse, ClientError> {
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(self.client.inner.options.io_timeout_ms);
+        let command = Bytes::from(command.encode_to_vec());
         let execute = || async {
             let route = self.resolve_protobuf_route(key, true).await?;
-            if let Some(reply) = self.try_point_read_stream(&route, command, deadline).await {
-                return reply;
-            }
-            let reply = self.send_unary_execute(&route, Bytes::from(command.encode_to_vec()), 0, true).await?;
+            let reply = match self.try_point_read_stream(&route, &command, 0, deadline).await {
+                Some(reply) => reply?,
+                None => self.send_unary_execute(&route, command.clone(), 0, true).await?,
+            };
             Self::decode_typed_reply(reply).map_err(|error| (error, false))
         };
         let mut reply = execute().await;
@@ -396,9 +417,10 @@ impl TemporalStoreTable {
     async fn try_point_read_stream(
         &self,
         route: &CachedGrpcPrimaryRoute,
-        command: &v1::Command,
+        command: &Bytes,
+        trace_id: u64,
         deadline: tokio::time::Instant,
-    ) -> Option<Result<v1::ExecuteResponse, (ClientError, bool)>> {
+    ) -> Option<Result<ProtobufExecuteReply, (ClientError, bool)>> {
         if route.read_stream_unsupported.load(Ordering::Relaxed) {
             return None;
         }
@@ -414,24 +436,32 @@ impl TemporalStoreTable {
                 None => {
                     let channel = self.client.grpc_channel(&route.route.address)
                         .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
-                    let mut remote = v1::data_node_service_client::DataNodeServiceClient::new(channel)
+                    let mut remote = tonic::client::Grpc::new(channel)
                         .max_decoding_message_size(MESSAGE_LIMIT)
                         .max_encoding_message_size(MESSAGE_LIMIT);
+                    remote.ready().await
+                        .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
                     let (requests, receiver) = tokio::sync::mpsc::channel(1);
                     let input = stream::unfold(receiver, |mut receiver| async {
                         receiver.recv().await.map(|request| (request, receiver))
                     });
-                    let replies = remote.execute_stream(input).await?.into_inner();
+                    let replies = remote.streaming(
+                        tonic::Request::new(input),
+                        tonic::codegen::http::uri::PathAndQuery::from_static(
+                            "/temporalstore.v1.DataNodeService/ExecuteStream",
+                        ),
+                        tonic::codec::ProstCodec::<EncodedPointReadFrame, EncodedPointReadEvent>::default(),
+                    ).await?.into_inner();
                     PointReadStream { requests, replies }
                 }
             };
-            stream.requests.send(v1::DataNodeStreamRequest {
-                kind: Some(v1::data_node_stream_request::Kind::Execute(v1::ExecuteRequest {
+            stream.requests.send(EncodedPointReadFrame {
+                execute: Some(EncodedExecuteRequest {
                     shard_id: route.route.shard_id,
-                    trace_id: 0,
-                    command: Some(command.clone()),
+                    trace_id,
+                    command: command.clone(),
                     load_version: (route.route.load_version != 0).then_some(route.route.load_version),
-                })),
+                }),
             }).await.map_err(|_| tonic::Status::unavailable("point read stream closed"))?;
             let reply = stream.replies.message().await?.and_then(|event| event.execute)
                 .ok_or_else(|| tonic::Status::unavailable("point read stream ended without a reply"))?;
@@ -802,6 +832,145 @@ mod tests {
     use crate::sdk::{v1, TemporalStoreSdkExecutor, TemporalStoreTonicAdapter};
     use prost::Message;
     use tonic::transport::{server::TcpIncoming, Server};
+
+    #[test]
+    fn point_read_stream_frames_match_the_service_wire_format() {
+        let command = v1::Command {
+            kind: Some(v1::command::Kind::StringGet(v1::StringGet {
+                key: "point".to_owned(),
+            })),
+        };
+        let request = EncodedPointReadFrame {
+            execute: Some(EncodedExecuteRequest {
+                shard_id: 75,
+                trace_id: 91,
+                command: Bytes::from(command.encode_to_vec()),
+                load_version: Some(17),
+            }),
+        };
+        let frame = v1::DataNodeStreamRequest::decode(request.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            frame.kind,
+            Some(v1::data_node_stream_request::Kind::Execute(v1::ExecuteRequest {
+                shard_id: 75,
+                trace_id: 91,
+                command: Some(command),
+                load_version: Some(17),
+            })),
+        );
+
+        let response = v1::CommandResponse { value: b"matched".to_vec(), ..Default::default() };
+        let event = v1::DataNodeStreamEvent {
+            execute: Some(v1::ExecuteResponse {
+                status: Some(protobuf_status("ok", "")),
+                response: Some(response.clone()),
+                topology_version: 24,
+            }),
+            ..Default::default()
+        };
+        let encoded = EncodedPointReadEvent::decode(event.encode_to_vec().as_slice()).unwrap();
+        let reply = encoded.execute.unwrap();
+        assert!(reply.status.unwrap().ok);
+        assert_eq!(reply.topology_version, 24);
+        assert_eq!(reply.response.unwrap(), Bytes::from(response.encode_to_vec()));
+
+        // A newer datanode can add fields the proxy's generated messages do not know.
+        let mut response_with_extension = response.encode_to_vec();
+        response_with_extension.extend_from_slice(&[0xa0, 0x06, 0x01]); // Field 100, varint 1.
+        let response_with_extension = Bytes::from(response_with_extension);
+        let event = EncodedPointReadEvent {
+            execute: Some(ProtobufExecuteReply {
+                status: Some(protobuf_status("ok", "")),
+                response: Some(response_with_extension.clone()),
+                topology_version: 24,
+            }),
+        };
+        let frame = event.encode_to_vec();
+        let typed = v1::DataNodeStreamEvent::decode(frame.as_slice()).unwrap();
+        assert_eq!(typed.execute.unwrap().response.unwrap(), response);
+        let relayed = EncodedPointReadEvent::decode(frame.as_slice()).unwrap();
+        assert_eq!(relayed.execute.unwrap().response, Some(response_with_extension));
+    }
+
+    type TestReplies<T> = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<T, tonic::Status>> + Send>>;
+
+    struct PointReadEcho(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[tonic::async_trait]
+    impl v1::data_node_service_server::DataNodeService for PointReadEcho {
+        type ExecuteStreamStream = TestReplies<v1::DataNodeStreamEvent>;
+        type LifecycleCallbacksStream = TestReplies<v1::DataNodeLifecycleAck>;
+        type WatchJobStatusStream = TestReplies<v1::DataNodeJobStatusEvent>;
+
+        async fn execute_stream(
+            &self,
+            request: tonic::Request<tonic::Streaming<v1::DataNodeStreamRequest>>,
+        ) -> Result<tonic::Response<Self::ExecuteStreamStream>, tonic::Status> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let replies = request.into_inner().map(|frame| {
+                let Some(v1::data_node_stream_request::Kind::Execute(execute)) = frame?.kind else {
+                    return Err(tonic::Status::invalid_argument("expected an execute frame"));
+                };
+                assert_eq!((execute.shard_id, execute.load_version), (75, Some(17)));
+                assert!(matches!(execute.command.unwrap().kind, Some(v1::command::Kind::StringGet(_))));
+                Ok(v1::DataNodeStreamEvent {
+                    execute: Some(v1::ExecuteResponse {
+                        status: Some(protobuf_status("ok", "")),
+                        response: Some(v1::CommandResponse {
+                            value: execute.trace_id.to_le_bytes().to_vec(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            });
+            Ok(tonic::Response::new(Box::pin(replies)))
+        }
+
+        async fn lifecycle_callbacks(
+            &self,
+            _: tonic::Request<tonic::Streaming<v1::DataNodeLifecycleCallback>>,
+        ) -> Result<tonic::Response<Self::LifecycleCallbacksStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test service"))
+        }
+
+        async fn watch_job_status(
+            &self,
+            _: tonic::Request<v1::DataNodeJobStatusRequest>,
+        ) -> Result<tonic::Response<Self::WatchJobStatusStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test service"))
+        }
+    }
+
+    #[tokio::test]
+    async fn point_read_stream_reuses_connection_and_preserves_trace_ids() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = tokio::spawn(Server::builder()
+            .add_service(v1::data_node_service_server::DataNodeServiceServer::new(
+                PointReadEcho(opened.clone()),
+            ))
+            .serve_with_incoming(TcpIncoming::from_listener(listener, true, None).unwrap()));
+        let client = TemporalStoreClient::with_options(ClientOptions::proxy("127.0.0.1:17003"));
+        let table = client.open_table("test", "points", TableOptions::default());
+        let route = CachedGrpcPrimaryRoute::new(GrpcPrimaryRoute { shard_id: 75, address, load_version: 17 });
+        let command = Bytes::from(v1::Command {
+            kind: Some(v1::command::Kind::StringGet(v1::StringGet { key: "point".to_owned() })),
+        }.encode_to_vec());
+
+        for trace_id in [91_u64, 92] {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let reply = table.try_point_read_stream(&route, &command, trace_id, deadline)
+                .await.expect("the stream path must be used").unwrap();
+            assert!(reply.status.unwrap().ok);
+            let response = v1::CommandResponse::decode(reply.response.unwrap()).unwrap();
+            assert_eq!(response.value, trace_id.to_le_bytes());
+        }
+        assert_eq!(opened.load(Ordering::Relaxed), 1);
+        worker.abort();
+    }
 
     struct CheckedEcho {
         batches: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64, usize)>>>,
