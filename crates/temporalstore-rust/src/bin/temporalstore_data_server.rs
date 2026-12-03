@@ -185,7 +185,11 @@ fn main() {
     // Kept alongside the backend so /metrics can publish why this node chose it. The log
     // line below is not reachable from a portal, an operator's browser, or a dashboard.
     let storage_reason = storage_decision.reason.clone();
-    let disk_cache_tier = storage_backend.wants_disk_cache_tier();
+    let serve_roots = temporalstore_rust::served_roots::serving_enabled(
+        matches!(storage_backend, StorageBackend::MatrixObject { .. } | StorageBackend::SharedPath { .. }),
+        std::env::var("TS_SERVED_ROOTS").ok().as_deref(),
+    );
+    let disk_cache_tier = !serve_roots && storage_backend.wants_disk_cache_tier();
     // What SHAPE this node runs in, as opposed to where its bytes live. One box
     // and a raft member resolve the same backend and hold the same tiers, so the
     // backend line alone announces a single process as "raft-replication" and
@@ -199,7 +203,7 @@ fn main() {
     );
     info!(
         profile = deployment_profile.describe(),
-        tiers = deployment_profile.durable_tiers(),
+        tiers = if serve_roots { "memory + shared store" } else { deployment_profile.durable_tiers() },
         scaled = deployment_profile.is_scaled(),
         backend = %storage_backend.describe(),
         disk_cache_tier,
@@ -212,10 +216,7 @@ fn main() {
     // a restore that replayed it) is off, because a node that restored a checkpoint and then
     // loaded the served log would apply the log's tail twice. Without the setting nothing changes.
     let networked_target = matrixobject_networked_target();
-    let serve_roots = temporalstore_rust::served_roots::serving_enabled(
-        matches!(storage_backend, StorageBackend::MatrixObject { .. } | StorageBackend::SharedPath { .. }),
-        std::env::var("TS_SERVED_ROOTS").ok().as_deref(),
-    );
+
     if serve_roots && env_bool("TS_SERVER_RAFT", false) {
         eprintln!("refusing to start: TS_SERVED_ROOTS=1 on a shared backend requires TS_SERVER_RAFT=false");
         std::process::exit(2);
@@ -288,10 +289,18 @@ fn main() {
     // ONE BLOCK CACHE FOR THE PROCESS, OFF UNLESS `TS_BLOCK_CACHE_ENABLED` TURNS IT ON. It caches
     // the blocks client reads fetch from slabs and nothing else; the raft replica's store is
     // handed the same cache below.
-    let block_cache = match temporalstore_rust::block_store::block_cache::BlockCache::open_from_env(
-        std::path::Path::new(&cache_dir).join("block-cache"),
-    )
-    {
+    use temporalstore_rust::block_store::block_cache::{BlockCache, BlockCacheConfig};
+    let block_cache_dir = std::path::Path::new(&cache_dir).join("block-cache");
+    let block_cache = if serve_roots {
+        BlockCacheConfig::from_env(block_cache_dir).and_then(|mut config| {
+            config.pmem_bytes = 0;
+            config.ssd_bytes = 0;
+            BlockCache::open(&config)
+        })
+    } else {
+        BlockCache::open_from_env(block_cache_dir)
+    };
+    let block_cache = match block_cache {
         Ok(block_cache) => block_cache,
         Err(message) => {
             error!(%message, "could not open the block cache");
