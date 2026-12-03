@@ -157,6 +157,36 @@ fn upgrading_in_place_imports_local_checkpoints_without_replacing_shared_state()
     stop_shared_roots(&roots);
 }
 
+#[test]
+fn engine_resource_payloads_survive_a_new_node_directory() {
+    let (_storage, store) = file_store();
+    let first = dirs();
+    let roots = SharedRoots::under(&first.indexes, &first.blocks);
+    let namespace = namespace("resource-payload-test", 1, None);
+    serve_shared_roots(&roots, Arc::clone(&store), &namespace).unwrap();
+    let engine = open(&first);
+    let token = engine.resource_blob_begin(7).unwrap();
+    assert_eq!(engine.resource_blob_append(&token, b"first").unwrap(), 5);
+    assert_eq!(engine.resource_blob_append(&token, b"second").unwrap(), 11);
+    let (_, size, content_hash) = engine.resource_blob_commit(7, &token).unwrap();
+    assert_eq!(size, 11);
+    assert!(!first.indexes.join("resources").exists());
+    assert!(!roots.index_log.join("resources").exists());
+    drop(engine);
+    stop_shared_roots(&roots);
+    drop(first);
+
+    let second = dirs();
+    let roots = SharedRoots::under(&second.indexes, &second.blocks);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&second);
+    let (bytes, size, eof) = engine.resource_blob_fetch(7, content_hash, 3, 4).unwrap();
+    assert_eq!((bytes.as_slice(), size, eof), (b"stse".as_slice(), 11, false));
+    assert_eq!(engine.resource_blob_fetch(7, content_hash, 0, 0).unwrap().0, b"firstsecond");
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));

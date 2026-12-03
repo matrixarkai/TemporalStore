@@ -24,6 +24,7 @@
 //! against one node (the proxy already pins a client to a node for a session).
 
 use super::*;
+use crate::served_storage as storage;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use std::io::{Read as _, Seek as _};
@@ -73,7 +74,12 @@ fn valid_upload_token(token: &str) -> bool {
 
 impl TemporalEngine {
     fn resource_blob_root(&self) -> PathBuf {
-        self.index_dir.join("resources")
+        let index_log_root = self.index_dir.join("indexlogs");
+        if storage::is_served(&index_log_root) {
+            index_log_root.join("resources")
+        } else {
+            self.index_dir.join("resources")
+        }
     }
 
     fn resource_blob_path(&self, tenant_hash: u64, content_hash: u64) -> PathBuf {
@@ -98,8 +104,8 @@ impl TemporalEngine {
             now_ms(),
         );
         let path = self.resource_blob_staging_path(&token);
-        std::fs::create_dir_all(path.parent().expect("staging path has a parent"))?;
-        std::fs::File::create(&path)?;
+        storage::create_dir_all(path.parent().expect("staging path has a parent"))?;
+        storage::create_new(&path)?;
         Ok(token)
     }
 
@@ -113,7 +119,7 @@ impl TemporalEngine {
             ));
         }
         let path = self.resource_blob_staging_path(token);
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        let mut file = storage::open_append_existing(&path)?;
         file.write_all(bytes)?;
         Ok(file.metadata()?.len())
     }
@@ -134,7 +140,7 @@ impl TemporalEngine {
             ));
         }
         let staged = self.resource_blob_staging_path(token);
-        let mut file = std::fs::File::open(&staged)?;
+        let mut file = storage::open_read(&staged)?;
         let mut hash = hashing::stable_object_hash_begin();
         let mut size = 0u64;
         let mut buffer = vec![0u8; 256 * 1024];
@@ -151,14 +157,12 @@ impl TemporalEngine {
         hashing::stable_object_hash_update_u64_decimal(&mut hash, size);
         drop(file);
         let final_path = self.resource_blob_path(tenant_hash, hash);
-        std::fs::create_dir_all(final_path.parent().expect("blob path has a parent"))?;
-        let file = std::fs::File::open(&staged)?;
+        storage::create_dir_all(final_path.parent().expect("blob path has a parent"))?;
+        let file = storage::open_read(&staged)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&staged, &final_path)?;
-        if let Ok(dir) = std::fs::File::open(final_path.parent().expect("blob path has a parent")) {
-            let _ = dir.sync_all();
-        }
+        storage::rename(&staged, &final_path)?;
+        let _ = storage::sync_dir(final_path.parent().expect("blob path has a parent"));
         Ok((format_resource_blob_uri(tenant_hash, hash), size, hash))
     }
 
@@ -183,7 +187,7 @@ impl TemporalEngine {
         length: u64,
     ) -> std::io::Result<(Vec<u8>, u64, bool)> {
         let path = self.resource_blob_path(tenant_hash, content_hash);
-        let mut file = std::fs::File::open(&path)?;
+        let mut file = storage::open_read(&path)?;
         let total = file.metadata()?.len();
         if offset >= total {
             return Ok((Vec::new(), total, true));
@@ -212,7 +216,7 @@ impl TemporalEngine {
     ) -> std::io::Result<(u64, u64)> {
         let now = now_ms();
         let old_enough = |path: &std::path::Path| -> bool {
-            std::fs::metadata(path)
+            storage::metadata(path)
                 .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
@@ -222,7 +226,7 @@ impl TemporalEngine {
         let mut scanned = 0u64;
         let mut deleted = 0u64;
         let tenant_dir = self.resource_blob_root().join(format!("{tenant_hash:016x}"));
-        if let Ok(entries) = std::fs::read_dir(&tenant_dir) {
+        if let Ok(entries) = storage::list(&tenant_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -236,18 +240,18 @@ impl TemporalEngine {
                 };
                 scanned += 1;
                 if !referenced.contains(&content_hash) && old_enough(&path) {
-                    if std::fs::remove_file(&path).is_ok() {
+                    if storage::remove(&path).is_ok() {
                         deleted += 1;
                     }
                 }
             }
         }
         let staging_dir = self.resource_blob_root().join(STAGING_DIR);
-        if let Ok(entries) = std::fs::read_dir(&staging_dir) {
+        if let Ok(entries) = storage::list(&staging_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 scanned += 1;
-                if old_enough(&path) && std::fs::remove_file(&path).is_ok() {
+                if old_enough(&path) && storage::remove(&path).is_ok() {
                     deleted += 1;
                 }
             }
