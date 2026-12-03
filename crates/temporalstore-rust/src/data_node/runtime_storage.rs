@@ -5743,12 +5743,12 @@ mod index_gc_stage_tests {
                         value: vec![piece * 6 + item; 128] } }).status.ok);
             }
         }
-        engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+        engine.publish_active_validation_base_for_test(1).unwrap();
         engine.flush_shard_index(1);
         assert!(log.validation_sealed_paths_for_test(1).len() >= 3);
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
-        assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
+        assert!(matches!(engine.start_periodic_index_prefix_for_test(&plan, 1).unwrap().unwrap(),
             crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Pending { physical_frames: 1 })));
         let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
             DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
@@ -5807,7 +5807,7 @@ mod index_gc_stage_tests {
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
         let mark = log.active_validation_mark_for_test(1);
-        assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
+        assert!(matches!(engine.start_periodic_index_prefix_for_test(&plan, 1).unwrap().unwrap(),
             crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Pending { physical_frames: 1 })));
         let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
             DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });

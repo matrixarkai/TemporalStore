@@ -921,13 +921,13 @@ mod session_metadata_tests {
             assert!(ledger.replace_piece_bytes(sequence, &path, bytes[index], 3));
             bytes[index] = 3;
             for count in 0..=bytes.len() {
-                assert_eq!(ledger.prefix(count), (count as u64 * 100, bytes[..count].iter().sum()));
+                assert_eq!(ledger.prefix(count), (count as u64 * 100, bytes[..count].iter().sum::<u64>()));
             }
         }
         for remaining in 0..1024 {
             let popped = ledger.pop_front().unwrap();
             assert_eq!(popped.bytes, bytes[remaining]);
-            assert_eq!(ledger.bytes(), bytes[remaining + 1..].iter().sum());
+            assert_eq!(ledger.bytes(), bytes[remaining + 1..].iter().sum::<u64>());
         }
         assert!(ledger.byte_totals.0.is_none(), "no retired ordinal branches may accumulate");
         // Reusing the same ledger after a long retired prefix must not retain a

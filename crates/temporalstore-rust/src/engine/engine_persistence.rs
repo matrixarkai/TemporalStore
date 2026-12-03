@@ -1564,6 +1564,20 @@ impl TemporalEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn publish_active_validation_base_for_test(&self, shard: ShardId) -> Result<(), Status> {
+        self.create_bucket_dump_manifest_and_clear(shard, [], true).map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_periodic_index_prefix_for_test(
+        &self,
+        plan: &super::reports::StorageWalReclaimPlan,
+        max_entries: usize,
+    ) -> Result<Option<CatalogPrefixStep>, crate::index_log::IndexLogError> {
+        self.start_periodic_index_prefix(plan, max_entries)
+    }
+
+    #[cfg(test)]
     pub(crate) fn index_survivor_between_for_test(&self, shard: ShardId) -> Option<(u64, usize)> {
         self.checkpoint_publications.current_catalog_prefix(shard)
             .and_then(|pending| pending.authority.survivor_between_pieces_for_test())
