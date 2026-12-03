@@ -388,3 +388,28 @@ override and no local files outside process logging on either node.
 After the writer was killed, the new node recovered the exact list,
 feature, sequence, queued write, dumped record, attachment bytes and
 engine resource range. This build predates the ingestion-ledger PR.
+
+#### WAL rollover and write tail latency
+
+The same binary ran a shared-only bracket with the 1 ms batching
+default. Each arm ran three rounds at one and eight clients. The
+control uses 128 KiB WAL and 32 KiB index-log segments.
+
+| WAL / index log | Clients | Writes/s | Write p99 | Process write bytes / payload byte |
+| --- | ---: | ---: | ---: | ---: |
+| 128 / 32 KiB, first control | 1 | 85.8 | 17.692 ms | 52.55 |
+| 512 / 32 KiB | 1 | 77.0 | 18.571 ms | 109.68 |
+| 128 / 128 KiB | 1 | 69.0 | 26.285 ms | 52.59 |
+| 128 / 32 KiB, repeat control | 1 | 88.1 | 21.052 ms | 52.65 |
+| 128 / 32 KiB, first control | 8 | 433.5 | 106.937 ms | 9.27 |
+| 512 / 32 KiB | 8 | 509.1 | 74.869 ms | 9.96 |
+| 128 / 128 KiB | 8 | 417.6 | 109.560 ms | 8.97 |
+| 128 / 32 KiB, repeat control | 8 | 481.5 | 90.460 ms | 9.18 |
+
+The 512 KiB WAL reduced concurrent write p99 by 17–30% across the
+bracket. Its three eight-client rounds recorded 5, 5 and 0 WAL directory
+swaps, versus 20, 15 and 15 in each control. Increasing only the index-log
+segment size kept the WAL swap counts and did not improve write p99.
+The larger WAL more than doubled one-client write amplification. This
+experiment retains the current defaults and motivates reducing work per
+rollover.
