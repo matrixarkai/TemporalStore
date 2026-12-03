@@ -92,14 +92,17 @@ bool ts_cachelib_v1_contains(Cache* cache, const char* key,
                             size_t key_size) noexcept {
   try {
     const Key cache_key{key, key_size};
-    if (cache->allocator.peek(cache_key)) {
-      return true;
+    switch (cache->allocator.existFast(cache_key)) {
+      case facebook::cachelib::StorageMedium::DRAM:
+        return true;
+      case facebook::cachelib::StorageMedium::NONE:
+        return false;
+      case facebook::cachelib::StorageMedium::NVM: {
+        auto entries = cache->allocator.inspectCache(cache_key);
+        return bool(entries.first) || bool(entries.second);
+      }
     }
-    if (!cache->allocator.couldExistFast(cache_key)) {
-      return false;
-    }
-    auto entries = cache->allocator.inspectCache(cache_key);
-    return bool(entries.first) || bool(entries.second);
+    return false;
   } catch (...) {
     return false;
   }
