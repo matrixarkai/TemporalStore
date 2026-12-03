@@ -23,6 +23,8 @@ mod live_share;
 mod storage;
 #[cfg(test)]
 mod published_handles_tests;
+#[cfg(test)]
+mod cold_meta_tests;
 pub(crate) use live_share::{live_share, AppendedItemTotals, LiveShare};
 pub(crate) use storage::truncation_mark_path;
 use storage::{read_truncation_mark, write_truncation_mark};
@@ -3931,13 +3933,18 @@ impl LocalIndexLogStore {
     }
 
     /// The last meta record in the shard's log, whatever it carries.
-    fn latest_meta_in_log(&self, shard_id: ShardId) -> Result<Option<MetaItem>, IndexLogError> {
+    fn latest_meta_in_log(
+        &self, shard_id: ShardId,
+        _serialized: &std::sync::MutexGuard<'_, Option<MetaItem>>,
+    ) -> Result<Option<MetaItem>, IndexLogError> {
         let mut latest = None;
-        self.for_each_delta_record(shard_id, 0, |record| {
+        // All Meta producers retain this shard's metadata serialization guard.
+        // Content appends may proceed while the fixed descriptor is decoded.
+        self.walk_delta_records(shard_id, 0, 0, IndexReadMode::MetadataSnapshot, |record| {
             if let Some(meta) = record.meta {
                 latest = Some(meta);
             }
-        })?;
+        }, None)?;
         Ok(latest)
     }
 
@@ -3980,7 +3987,7 @@ impl LocalIndexLogStore {
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let mut meta = match cached.as_ref() {
             Some(meta) => meta.clone(),
-            None => self.latest_meta_in_log(shard_id)?.unwrap_or_default(),
+            None => self.latest_meta_in_log(shard_id, &cached)?.unwrap_or_default(),
         };
         change(&mut meta);
         meta.version += 1;
@@ -4077,7 +4084,7 @@ impl LocalIndexLogStore {
         let slot = self.meta_slot(shard_id);
         let mut cached = slot.lock().expect("index meta lock poisoned");
         if cached.is_none() {
-            *cached = Some(self.latest_meta_in_log(shard_id)?.unwrap_or_default());
+            *cached = Some(self.latest_meta_in_log(shard_id, &cached)?.unwrap_or_default());
         }
         Ok(cached.as_ref()
             .filter(|meta| meta.dumped_wal_sequence > 0)
@@ -4431,7 +4438,7 @@ impl LocalIndexLogStore {
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let current = match cached.as_ref() {
             Some(current) => current.clone(),
-            None => self.latest_meta_in_log(shard_id)?.unwrap_or_default(),
+            None => self.latest_meta_in_log(shard_id, &cached)?.unwrap_or_default(),
         };
         let mut meta = meta;
         meta.dumped_wal_sequence = current.dumped_wal_sequence;
@@ -4899,7 +4906,7 @@ impl LocalIndexLogStore {
                 Some(sequence) => *sequence,
                 None => last_sequence_at(&inner.root, shard_id)?,
             }
-        } else if mode == IndexReadMode::CapturedPrefix {
+        } else if matches!(mode, IndexReadMode::CapturedPrefix | IndexReadMode::MetadataSnapshot) {
             // Restore owns the byte prefix, not a GC certificate. Discovering the last
             // sequence here would read a cold active piece twice before replay can begin.
             u64::MAX
@@ -4982,6 +4989,11 @@ impl LocalIndexLogStore {
             let mut consumed = 0u64;
             // The open handle owns a fixed prefix. Decode and model folding need no append lock.
             let held_log = if capture_relocations { drop(inner); None } else { Some(inner) };
+            #[cfg(test)]
+            if mode == IndexReadMode::MetadataSnapshot {
+                let hook = BEFORE_COLD_META_READ.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook { hook(); }
+            }
             // Read by FRAME, not by line. A record's payload may be binary, and a binary payload
             // may contain 0x0A -- a reader splitting on newlines would cut such a record in half
             // and, being `lines()`, would also demand it be valid UTF-8. `read_frame` takes the
@@ -5089,6 +5101,9 @@ impl LocalIndexLogStore {
                 if record.sequence > retain_after_sequence && record.sequence >= truncated_before {
                     take(record);
                 }
+            }
+            if mode == IndexReadMode::MetadataSnapshot && consumed != prefix_bytes {
+                return Err(IndexLogError::Corruption("incomplete captured Index metadata frame".into()));
             }
             if let Some(identity) = identity.as_ref() {
                 let after = CapturedPieceIdentity::of(&reader.get_ref().get_ref().metadata()?)?;
@@ -6378,6 +6393,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_PENDING_INDEX_ENCODE: std::cell::RefCell<Option<IndexTestPause>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_COLD_META_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -6936,6 +6953,7 @@ pub fn set_index_log_segment_bytes_for_test(threshold: Option<u64>) {
 enum IndexReadMode {
     Locked,
     CapturedPrefix,
+    MetadataSnapshot,
     CheckpointCapture,
 }
 

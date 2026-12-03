@@ -133,6 +133,36 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
     assert!(plan.safe_to_reclaim, "{plan:?}");
     let captured_frames = frames(&log.active_validation_path_for_test(1));
     assert!(captured_frames > 0);
+    let path = log.active_validation_path_for_test(1);
+    let captured_bytes = std::fs::read(&path).unwrap();
+    let mut input = captured_bytes.as_slice();
+    let mut captured_last = 0;
+    let mut captured_meta = None;
+    let mut captured_count = 0;
+    while let Some((_, payload)) = crate::log_framing::read_frame(&mut input).unwrap() {
+        let head: crate::index_log::IndexRecordHead = crate::index_log::decode_index_payload(&payload).unwrap();
+        assert_eq!(head.shard_id, 1);
+        assert!(head.sequence > captured_last);
+        captured_last = head.sequence;
+        captured_count += 1;
+        if crate::index_log::index_payload_shape(&payload) == Some(crate::index_log::INDEX_LOG_SHAPE_DELTA) {
+            let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(&payload).unwrap();
+            if let Some(meta) = record.meta { captured_meta = Some(meta); }
+        }
+    }
+    assert_eq!(captured_count, captured_frames);
+    let captured_meta = captured_meta.expect("the real seed recorded its dumped frontier");
+    let owned = |meta: &crate::index_log::MetaItem| {
+        meta.slabs.iter().filter(|slab| slab.owner_shard_id == Some(1)).cloned()
+            .map(|mut slab| { slab.version = 0; slab }).collect::<Vec<_>>()
+    };
+    let current_owned = engine.block_store.shard_meta_slab_catalog(1, 0).into_iter()
+        .filter(|slab| slab.owner_shard_id == Some(1)).collect::<Vec<_>>();
+    assert!(!current_owned.is_empty());
+    assert!(current_owned.iter().map(|slab| slab.physical_bytes).sum::<u64>()
+        > owned(&captured_meta).iter().map(|slab| slab.physical_bytes).sum::<u64>(),
+        "the seed appended real slab bytes after its last catalog recording");
+    let mut finite_frames = captured_frames;
     let mark = log.active_validation_mark_for_test(1);
     assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(),
         CatalogPrefixStep::Active(Step::Pending { .. })));
@@ -159,6 +189,32 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
         assert!(peer.status.ok, "{peer:?}");
         let wal = engine.write_ahead_log_store();
         wal.commit_barrier(2, wal.stats(2).last_sequence).unwrap();
+        // Peer slab publication records changed catalogs for every owner, including
+        // shard 1's earlier payload appends. This is one real Meta, not a client write.
+        let after_peer = std::fs::read(&path).unwrap();
+        assert!(after_peer.starts_with(&captured_bytes), "the captured prefix must remain byte-exact");
+        let mut suffix = &after_peer[captured_bytes.len()..];
+        let (_, payload) = crate::log_framing::read_frame(&mut suffix).unwrap()
+            .expect("peer publication must record the changed shard-1 catalog");
+        assert_eq!(crate::index_log::index_payload_shape(&payload), Some(crate::index_log::INDEX_LOG_SHAPE_DELTA));
+        let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(&payload).unwrap();
+        assert_eq!(record.shard_id, 1);
+        assert_eq!(record.sequence, captured_last + 1);
+        assert!(record.items.is_empty() && record.key_states.is_empty()
+            && record.relocated_from.is_empty() && record.relocated_elements.is_empty());
+        assert_eq!(record.applied_wal_sequence, None);
+        let meta = record.meta.expect("the late frame must be the actual catalog publication");
+        assert_eq!(meta.version, captured_meta.version + 1);
+        assert_eq!(meta.slab_version, captured_meta.slab_version + 1);
+        assert_eq!(meta.start_wal_sequence, captured_meta.start_wal_sequence);
+        assert_eq!(meta.dumped_wal_sequence, captured_meta.dumped_wal_sequence);
+        assert_eq!(meta.dumped_index_sequence, captured_meta.dumped_index_sequence);
+        assert_eq!(owned(&meta), current_owned);
+        assert!(meta.slabs.iter().all(|slab| slab.owner_shard_id != Some(2)));
+        assert!(crate::log_framing::read_frame(&mut suffix).unwrap().is_none());
+        assert!(suffix.is_empty(), "no partial or extra physical suffix is permitted");
+        finite_frames = captured_frames + 1;
+        assert_eq!(frames(&path), finite_frames);
         let slot = engine.pass_slot(1);
         let install = slot.lock().unwrap();
         drop(release);
@@ -166,8 +222,10 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
         assert_eq!(log.active_validation_mark_for_test(1), mark);
         drop(install);
     });
-    let (read, _) = finish(&engine, 8, 2);
-    assert_eq!(read, 2 * captured_frames);
+    let (read, report) = finish(&engine, 8, 2);
+    assert_eq!(read, 2 * finite_frames, "validate and rewrite exactly the finite source sealed after peer publication");
+    assert_eq!(report.records_before, finite_frames);
+    assert!(report.records_removed > 0);
     assert_eq!(engine.execute(ExecuteRequest { shard_id: 2, command: Command::StringGet { key: "peer".into() } }).response,
         CommandResponse::Bytes { value: Some(b"peer-visible".to_vec()) });
     drop(log); drop(engine);

@@ -1783,6 +1783,19 @@ impl TemporalEngine {
         follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
         raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
     ) -> Option<StorageWalReclaimPlan> {
+        self.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            shard_id, follower_replay_cursors, raft_snapshot_refs,
+            || self.index_log_store.stats_without_rescan(shard_id).last_sequence,
+        )
+    }
+
+    fn storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+        current_index_sequence: impl FnOnce() -> u64,
+    ) -> Option<StorageWalReclaimPlan> {
         let recorded = self
             .shards
             .with_state(shard_id, |shard| shard.and_then(|shard| shard.dumped_log_frontier))?;
@@ -1792,10 +1805,7 @@ impl TemporalEngine {
             .write_ahead_log_store()
             .stats_without_rescan(shard_id)
             .last_sequence;
-        let current_index_log_sequence = self
-            .index_log_store
-            .stats_without_rescan(shard_id)
-            .last_sequence;
+        let current_index_log_sequence = current_index_sequence();
         let manifests =
             list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
         Some(self.finish_wal_reclaim_plan(
@@ -3397,10 +3407,14 @@ impl TemporalEngine {
                 // and recorded values. The next dump records a frontier and the round after it runs.
                 // Explicit collection and the cycle endpoint still build the whole plan.
                 let wal_plan = self
-                    .storage_wal_reclaim_plan_from_dumped_frontier(
+                    .storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
                         shard_id,
                         &follower_replay_cursors,
                         &raft_snapshot_refs,
+                        // Observation only: both retirement frontiers still come from
+                        // the captured dump record. Do not write queued Index payloads
+                        // merely to report their already assigned tail.
+                        || self.index_log_store.last_sequence_unflushed(shard_id),
                     )
                     .or_else(|| {
                         self.storage_wal_reclaim_plan_from_claims(
@@ -4766,6 +4780,125 @@ mod index_dump_selection_controls {
         let engine = TemporalEngine::with_local_dirs(1 << 22, root.join("fresh-cache"), root.join("blocks"), root.join("indexes"));
         engine.load_shard(1);
         check_seed(&engine);
+    }
+
+    #[test]
+    fn periodic_recorded_planning_keeps_queued_bytes_and_the_real_flush_failure_for_retry() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        let before = engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &[], &[]).unwrap();
+        assert!(before.safe_to_reclaim, "{before:?}");
+        let path = log.active_validation_path_for_test(1);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        let mark = log.active_validation_mark_for_test(1);
+        let _group = crate::index_log::group_write_in_test(true);
+        let accepted = log.refresh_meta(1).unwrap();
+        assert!(accepted > before.current_index_log_sequence);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        crate::index_log::fail_next_pending_index_write_for_test();
+
+        let report = periodic(&engine);
+        assert_eq!(report.skipped_reason, "active Index validation pending", "{report:?}");
+        assert_eq!(report.active_validation_frames, 1);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert!(log.commit_queued(1).is_err(), "the actual write fault must remain unconsumed by planning");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        log.commit_queued(1).unwrap();
+        assert_eq!(log.queued_records_for_test(1), 0);
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64);
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0, "{complete:?}");
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn a_recorded_plan_keeps_dirty_models_and_reader_limits_without_flushing_the_index_tail() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for command in [
+                Command::HashSet { key: "plan-hash".into(), field: "field".into(), value: vec![7; 128] },
+                Command::StringSetEx { key: "plan-ttl".into(), value: vec![8; 128], ttl_ms: 600_000 },
+                Command::FeatureAppend { key: "plan-feature".into(),
+                    points: vec![crate::types::FeaturePoint { timestamp_ms: 1000, value: vec![9; 128] }] },
+            ] {
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1, command }).status.ok);
+            }
+        }
+        assert!(engine.shards.with_state(1, |shard|
+            !crate::engine::storage_reporting::dirty_bucket_claims(shard.unwrap()).is_empty()));
+        let recorded = engine.shards.with_state(1, |shard| shard.unwrap().dumped_log_frontier).unwrap();
+        let followers = [BucketDumpFollowerReplayCursor {
+            shard_id: 1, wal_sequence: recorded.wal_sequence.saturating_sub(1),
+            index_log_sequence: recorded.index_log_sequence.saturating_sub(1), ..Default::default()
+        }];
+        let snapshots = [BucketDumpRaftSnapshotRef {
+            shard_id: 1, wal_sequence: recorded.wal_sequence,
+            index_log_sequence: recorded.index_log_sequence, ..Default::default()
+        }];
+        let log = engine.index_log_store();
+        let path = log.active_validation_path_for_test(1);
+        let bytes = std::fs::read(&path).unwrap();
+        let _group = crate::index_log::group_write_in_test(true);
+        let accepted = log.refresh_meta(1).unwrap();
+        assert_eq!(log.queued_records_for_test(1), 1);
+        let projected = engine.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            1, &followers, &snapshots, || log.last_sequence_unflushed(1),
+        ).unwrap();
+        assert_eq!(projected.current_index_log_sequence, accepted);
+        assert_eq!(projected.durable_bucket_generation_frontier_index_log_sequence, recorded.index_log_sequence);
+        assert!(projected.durable_bucket_generation_frontier_index_log_sequence < accepted);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let legacy = engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &followers, &snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&projected).unwrap(), serde_json::to_value(&legacy).unwrap());
+        assert_eq!(log.queued_records_for_test(1), 0, "the explicit API must retain its real flush");
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64);
+        assert!(projected.retain_from_index_log_sequence <= followers[0].index_log_sequence.saturating_add(1));
+        assert!(projected.follower_cursor_block_count > 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn a_missing_recorded_frontier_never_turns_a_queued_tail_into_dump_authority() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(true);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(1 << 22,
+            root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+        engine.wal_store.disable_background_flush_for_test();
+        engine.load_shard(1);
+        assert!(engine.shards.with_state(1, |shard| shard.unwrap().dumped_log_frontier).is_none());
+        let log = engine.index_log_store();
+        let accepted = log.refresh_meta(1).unwrap();
+        assert!(accepted > 0);
+        assert!(log.queued_records_for_test(1) > 0);
+        let queued = log.queued_records_for_test(1);
+        assert!(engine.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            1, &[], &[], || panic!("a missing dump must decline before observing any assigned tail"),
+        ).is_none());
+        assert_eq!(log.queued_records_for_test(1), queued);
+        assert!(!engine.periodic_index_prefix_pending(1));
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        log.commit_queued(1).unwrap();
     }
 
     #[test]
