@@ -7840,7 +7840,6 @@ fn atomic_write_bytes_synced_metadata(
     capture_metadata: bool,
 ) -> Result<Option<fs::Metadata>, std::io::Error> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -7850,6 +7849,22 @@ fn atomic_write_bytes_synced_metadata(
         std::process::id(),
         next_temp_counter()
     ));
+    if crate::served_storage::is_served(path) {
+        if capture_metadata {
+            return Err(std::io::Error::other("local file identity is unavailable for a shared checkpoint"));
+        }
+        let result = (|| {
+            let mut file = crate::served_storage::create_new(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            crate::served_storage::rename(&temp_path, path)
+        })();
+        if result.is_err() {
+            let _ = crate::served_storage::remove(&temp_path);
+        }
+        return result.map(|()| None);
+    }
+    fs::create_dir_all(parent)?;
     let write_result = (|| {
         let mut file = File::create(&temp_path)?;
         file.write_all(bytes)?;

@@ -1081,11 +1081,7 @@ impl TemporalEngine {
         // crash-recovered shard has no base file yet -- the durable served index is the base
         // folded with the index-log deltas, whose reconstructed size we report (via the
         // served-index funnel) so recovery diagnostics reflect real durable state.
-        let base_index_bytes = self
-            .index_path(shard_id)
-            .metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
+        let base_index_bytes = self.base_index_bytes_on_disk(shard_id);
         let index_bytes = if base_index_bytes == 0 {
             self.load_served_index_bytes(shard_id)
                 .map(|bytes| bytes.len() as u64)

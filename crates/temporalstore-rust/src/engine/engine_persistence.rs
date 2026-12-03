@@ -234,7 +234,7 @@ impl TemporalEngine {
     }
 
     pub(super) fn index_path(&self, shard_id: ShardId) -> PathBuf {
-        self.index_dir.join(format!("shard-{shard_id}.index.json"))
+        routing_range_stamp::base_checkpoint_path(&self.index_dir, shard_id)
     }
 
     /// Bytes of base index a dump of this shard would have to write, as the last completed dump
@@ -246,7 +246,7 @@ impl TemporalEngine {
     /// which is the quantity being bounded, and a shard that has never dumped has no file and
     /// reports 0, which leaves the configured floor deciding on its own.
     pub(super) fn base_index_bytes_on_disk(&self, shard_id: ShardId) -> u64 {
-        fs::metadata(self.index_path(shard_id))
+        crate::served_storage::metadata(self.index_path(shard_id))
             .map(|meta| meta.len())
             .unwrap_or(0)
     }
@@ -314,7 +314,7 @@ impl TemporalEngine {
                 None => {}
             }
         }
-        fs::read(self.index_path(shard_id))
+        crate::served_storage::read(self.index_path(shard_id))
     }
 
     pub(super) fn persist_bucket_dump_manifest(
@@ -489,7 +489,7 @@ impl TemporalEngine {
         shard_id: ShardId,
         decode: fn(&[u8]) -> Result<ShardState, String>,
     ) -> Option<(ShardState, bool)> {
-        let read = fs::read(self.index_path(shard_id));
+        let read = crate::served_storage::read(self.index_path(shard_id));
         let base_present = read.is_ok();
         // The base snapshot is materialized only at compaction/unload, so a crash before the
         // first compaction leaves no base -- start empty and rebuild from the index-log

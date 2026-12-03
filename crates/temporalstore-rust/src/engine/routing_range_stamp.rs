@@ -116,14 +116,27 @@ pub(crate) struct RoutingRangeStamp {
 /// Where the stamp lives: beside the base index, named for the shard, so a store copied as a
 /// directory carries it.
 pub(crate) fn routing_range_stamp_path(index_dir: &std::path::Path, shard_id: ShardId) -> PathBuf {
-    index_dir.join(format!("shard-{shard_id}.routing-range.json"))
+    checkpoint_dir(index_dir).join(format!("shard-{shard_id}.routing-range.json"))
+}
+
+pub(super) fn base_checkpoint_path(index_dir: &std::path::Path, shard_id: ShardId) -> PathBuf {
+    checkpoint_dir(index_dir).join(format!("shard-{shard_id}.index.json"))
+}
+
+fn checkpoint_dir(index_dir: &std::path::Path) -> PathBuf {
+    let index_log_root = index_dir.join("indexlogs");
+    if crate::served_storage::is_served(&index_log_root) {
+        index_log_root.join("checkpoints")
+    } else {
+        index_dir.to_path_buf()
+    }
 }
 
 pub(crate) fn read_routing_range_stamp(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Option<RoutingRangeStamp> {
-    let bytes = fs::read(routing_range_stamp_path(index_dir, shard_id)).ok()?;
+    let bytes = crate::served_storage::read(routing_range_stamp_path(index_dir, shard_id)).ok()?;
     // BOTH SHAPES, same as the published object, and the JSON arm is PERMANENT. The writer below
     // is binary, so JSON is now only what an older build left behind -- which is exactly why this
     // arm cannot go: a reader that understood only the new shape would answer None for every
@@ -136,7 +149,7 @@ pub(crate) fn write_routing_range_stamp(
     shard_id: ShardId,
     stamp: RoutingRangeStamp,
 ) -> Result<(), std::io::Error> {
-    fs::create_dir_all(index_dir)?;
+
     // BINARY, through the encoder the published copy uses, so the two cannot disagree about the
     // shape. There is NO JSON encode path left: `read_routing_range_stamp` above keeps its JSON arm
     // permanently, because every store written before this change carries a JSON stamp and a reader
@@ -147,7 +160,13 @@ pub(crate) fn write_routing_range_stamp(
     // shape is decided from the first byte, so the name is not what makes it readable.
     let bytes = crate::shared_store::encode_routing_range_stamp(&stamp)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
-    fs::write(routing_range_stamp_path(index_dir, shard_id), bytes)
+    let path = routing_range_stamp_path(index_dir, shard_id);
+    if crate::served_storage::is_served(&path) {
+        super::atomic_write_bytes(&path, &bytes)
+    } else {
+        fs::create_dir_all(index_dir)?;
+        fs::write(path, bytes)
+    }
 }
 
 /// Whether this shard already has state on disk -- the question that separates a NEW store from one
@@ -158,10 +177,7 @@ pub(crate) fn write_routing_range_stamp(
 /// Asking only about the base index would call such a store new and stamp it with the requested
 /// range, which is exactly the silent re-ranging this whole file exists to prevent.
 pub(super) fn store_has_on_disk_state(index_dir: &std::path::Path, shard_id: ShardId) -> bool {
-    if index_dir
-        .join(format!("shard-{shard_id}.index.json"))
-        .exists()
-    {
+    if crate::served_storage::exists(base_checkpoint_path(index_dir, shard_id)) {
         return true;
     }
     let manifest_dir = crate::engine::bucket_dump_io::bucket_dump_manifest_dir(index_dir, shard_id);

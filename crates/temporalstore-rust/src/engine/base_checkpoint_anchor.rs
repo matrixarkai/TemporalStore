@@ -21,7 +21,7 @@ thread_local! {
 /// image that cannot be read (any other IO error) or will not decode is `Err`, because a caller
 /// truncating the log on the strength of "names nothing" would drop records it still names.
 fn checked_facts(path: &Path) -> Result<Facts, ()> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match crate::served_storage::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Facts::default()),
         Err(_) => return Err(()),
