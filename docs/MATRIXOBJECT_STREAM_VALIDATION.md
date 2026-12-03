@@ -470,3 +470,23 @@ whole-node crash-recovery run forced 8 KiB WAL segments, observed five
 objects under the WAL root, recovered the exact exercised records and
 resources, and found zero files outside process logging on either node.
 This bracket did not rerun data-Raft or measure allocation changes.
+
+#### Atomic rollover against data-Raft
+
+A fresh paired run used `5d8d386bb` and `3e727d36`, with the same
+shared defaults and payload as the preceding tests. The throughput,
+latency and process write-byte metrics are medians of three rounds.
+Heap metrics come from a separate single instrumented round per cell.
+
+| Clients | Mode | Writes/s | Write p99 | Warm read p99 | Process write bytes / payload byte | Allocator calls / write | Heap bytes requested / write |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | MatrixObject shared | 92.4 | 18.300 ms | 0.139 ms | 51.75 | 3860.84 | 857178 |
+| 1 | Data-Raft | 73.0 | 21.241 ms | 0.228 ms | 66.96 | 858.39 | 152790 |
+| 8 | MatrixObject shared | 557.9 | 50.688 ms | 0.503 ms | 7.95 | 347.29 | 96475 |
+| 8 | Data-Raft | 288.9 | 43.089 ms | 0.666 ms | 21.56 | 344.75 | 102493 |
+
+At eight clients, the shared path sustained 93% more writes per second
+and used 63% fewer process write bytes per payload byte. Its write p99
+was 7.6 ms higher. The instrumented round measured allocator calls
+within 1% and requested 6% fewer heap bytes. At one client, the shared
+path still requested 5.6× as many heap bytes per write.
