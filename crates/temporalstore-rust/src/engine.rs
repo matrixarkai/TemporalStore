@@ -11136,7 +11136,7 @@ fn select_block_value_slice<'a>(bytes: &'a [u8], identity: BlockIdentity<'_>) ->
     let Some(element_name) = identity.element_name() else {
         return Some(bytes);
     };
-    match container_blocks::select_container_element(bytes, element_name) {
+    match container_blocks::select_container_element_view(bytes, element_name) {
         container_blocks::ContainerElementRead::NotFramed => Some(bytes),
         container_blocks::ContainerElementRead::Found(value) => Some(value),
         container_blocks::ContainerElementRead::Absent
