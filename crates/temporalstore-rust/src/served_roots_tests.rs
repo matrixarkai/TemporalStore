@@ -208,6 +208,43 @@ fn shared_bucket_dump_import_does_not_restore_a_pruned_manifest() {
     stop_shared_roots(&roots);
 }
 
+#[test]
+fn a_corrupt_shared_base_checkpoint_does_not_load_an_empty_shard() {
+    let (_storage, store) = file_store();
+    let node = dirs();
+    let roots = SharedRoots::under(&node.indexes, &node.blocks);
+    let namespace = namespace("checkpoint-corruption", 1, None);
+    serve_shared_roots(&roots, store, &namespace).unwrap();
+    let engine = open(&node);
+    engine.unload_shard(1);
+    let path = roots.index_log.join("checkpoints/shard-1.index.json");
+    let mut file = crate::served_storage::create(&path).unwrap();
+    std::io::Write::write_all(&mut file, b"invalid checkpoint").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let request = crate::control::LoadShardRequest {
+        shard_id: 1,
+        load_version: 1,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: u32::MAX,
+        readonly: false,
+        table_name: String::new(),
+    };
+    let result = engine.load_shard_with(request.clone());
+    assert_eq!(result.status.code, "shared_checkpoint_unreadable");
+
+    let stamp = roots.index_log.join("checkpoints/shard-1.routing-range.json");
+    let mut file = crate::served_storage::create(&stamp).unwrap();
+    std::io::Write::write_all(&mut file, b"invalid routing stamp").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(engine.load_shard_with(request).status.code, "shared_routing_stamp_unreadable");
+    drop(engine);
+    stop_shared_roots(&roots);
+}
+
 fn file_store() -> (tempfile::TempDir, Arc<dyn ObjectStore>) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(FileObjectStore::new(dir.path().to_path_buf()));
