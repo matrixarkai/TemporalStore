@@ -1737,7 +1737,20 @@ fn admit_raft_rebalance_move(
         return false;
     };
     match runtime.persist_shard_rebalance_scheduler_state(expected_generation, next) {
-        Ok(status) => status.ok,
+        Ok(status) if status.ok => {
+            // Dispatch the first due task from the committed generation. If
+            // leadership changed, the successor will resume it on its next tick.
+            if runtime.leader_endpoint().map(|(leader, _)| leader) == Some(runtime.local_node_id()) {
+                let candidates = [topology.shard_id].into_iter().collect();
+                if let Ok(committed) = runtime.shard_rebalance_scheduler_states(&candidates) {
+                    if let Some(state) = committed.get(&topology.shard_id) {
+                        dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
+                    }
+                }
+            }
+            true
+        }
+        Ok(_) => false,
         Err(error) => {
             debug!(%error, shard_id = topology.shard_id, "rebalance move admission interrupted");
             false
