@@ -298,6 +298,7 @@ struct Builtin {
 #[derive(Debug)]
 pub struct BlockCache {
     backend: Backend,
+    shared_batch_enabled: bool,
     lookups: AtomicU64,
     hits: AtomicU64,
     disk_hits: AtomicU64,
@@ -587,8 +588,11 @@ impl BlockCache {
     }
 
     fn with_backend(backend: Backend) -> Arc<Self> {
+        let shared_batch_enabled = matches!(backend, Backend::MatrixCache { .. })
+            && crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS", false);
         Arc::new(Self {
             backend,
+            shared_batch_enabled,
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -760,6 +764,10 @@ impl BlockCache {
 
     pub(super) fn supports_shared_batch(&self) -> bool {
         matches!(self.backend, Backend::MatrixCache { .. })
+    }
+
+    pub(crate) fn shared_batch_enabled(&self) -> bool {
+        self.shared_batch_enabled
     }
 
     pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<Arc<[u8]>>>> {

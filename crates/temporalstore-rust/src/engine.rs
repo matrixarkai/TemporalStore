@@ -11083,12 +11083,14 @@ fn read_blocks_shared(
     })
     .unwrap_or_else(|_| vec![None; reads.len()]);
 
-    let physical = block_store.read_block_cache_batch(
-        shard_id,
-        reads.iter().zip(&cached).map(|(read, cached)| {
-            (cached.is_none() && !refills_engine_cache(read.address)).then_some(read.address)
-        }),
-    );
+    let physical = block_store.block_cache()
+        .filter(|cache| cache.shared_batch_enabled())
+        .and_then(|_| block_store.read_block_cache_batch(
+            shard_id,
+            reads.iter().zip(&cached).map(|(read, cached)| {
+                (cached.is_none() && !refills_engine_cache(read.address)).then_some(read.address)
+            }),
+        ));
     let mut physical = physical.map(Vec::into_iter);
     reads
         .iter()

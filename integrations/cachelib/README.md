@@ -113,6 +113,12 @@ cache records. They require a rebuilt bridge and a successful direct I/O
 probe in the cache directory. Use a new dedicated cache directory when
 changing this setting because it changes the persisted layout.
 
+Set `TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to batch physical
+MatrixCache lookups for context vector projections in windows of up to 32.
+The default uses point reads. Warm slab data in Navy's write buffers may
+be faster with point reads. Benchmark the expected workload on your
+storage before enabling the option.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
