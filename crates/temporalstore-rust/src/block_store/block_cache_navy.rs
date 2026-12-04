@@ -516,12 +516,13 @@ impl NavyStore {
             self.drain_demotions(&mut staged)?;
         }
         self.persist_before_close()?;
+        let marker_version = if self.compact_keys { 3_u32 } else { 2_u32 };
         // The marker can only outlive a handle that has stopped accepting writes.
         drop(self);
         device.sync_all()?;
         let stamp = device_stamp(&device.metadata()?);
         let mut staging = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut staging, &(2_u32, namespace, stamp, keys))
+        serde_json::to_writer(&mut staging, &(marker_version, namespace, stamp, keys))
             .map_err(std::io::Error::other)?;
         staging.flush()?;
         staging.as_file().sync_all()?;
@@ -564,13 +565,19 @@ impl NavyRecoveryDirectory {
     }
 }
 
+#[cfg(any(test, feature = "navy-recovery"))]
+struct CleanNavyManifest {
+    keys: Vec<String>,
+    compact_keys: bool,
+}
+
 /// Consume the prior clean-shutdown record before opening the cache for writes.
 #[cfg(any(test, feature = "navy-recovery"))]
-pub(super) fn take_clean_key_manifest(
+fn take_clean_key_manifest(
     lease: &NavyRecoveryDirectory,
     namespace: &str,
     device_path: &Path,
-) -> Result<Option<Vec<String>>, CacheError> {
+) -> Result<Option<CleanNavyManifest>, CacheError> {
     use std::io::Read;
     let directory = &lease.path;
     let path = directory.join("navy.clean-keys");
@@ -590,7 +597,7 @@ pub(super) fn take_clean_key_manifest(
     if input.len() as u64 > MAX_MARKER_BYTES {
         return Ok(None);
     }
-    let Ok((2, stored_namespace, stamp, keys)) =
+    let Ok((version @ (2 | 3), stored_namespace, stamp, keys)) =
         serde_json::from_slice::<(u32, String, NavyDeviceStamp, Vec<String>)>(&input)
     else {
         return Ok(None);
@@ -601,7 +608,10 @@ pub(super) fn take_clean_key_manifest(
     let Ok(metadata) = std::fs::symlink_metadata(device_path) else {
         return Ok(None);
     };
-    Ok((metadata.is_file() && device_stamp(&metadata) == stamp).then_some(keys))
+    Ok((metadata.is_file() && device_stamp(&metadata) == stamp).then_some(CleanNavyManifest {
+        keys,
+        compact_keys: version == 3,
+    }))
 }
 
 #[cfg(any(test, feature = "navy-recovery"))]
@@ -745,17 +755,20 @@ impl RecoverableNavy {
             alternate_namespace = format!("{namespace}:io{alignment}");
             &alternate_namespace
         };
-        let keys = take_clean_key_manifest(&lease, namespace, device)?;
-        let reopened = keys.and_then(|keys| {
-            NavyStore::open_file(device, capacity, bridge, false, alignment).ok().map(|store| (store, keys))
+        let manifest = take_clean_key_manifest(&lease, namespace, device)?;
+        let reopened = manifest.and_then(|manifest| {
+            let mut store = NavyStore::open_file(device, capacity, bridge, false, alignment).ok()?;
+            store.compact_keys = manifest.compact_keys;
+            Some((store, manifest.keys))
         });
         let (store, keys, recovered) = match reopened {
             Some((store, keys)) => (store, keys, true),
-            None => (
-                NavyStore::open_file(device, capacity, bridge, true, alignment).map_err(std::io::Error::other)?,
-                Vec::new(),
-                false,
-            ),
+            None => {
+                let mut store = NavyStore::open_file(device, capacity, bridge, true, alignment)
+                    .map_err(std::io::Error::other)?;
+                store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
+                (store, Vec::new(), false)
+            }
         };
         if store.persist.is_none() {
             return Err(CacheError::InvalidConfig("Navy recovery needs a bridge with persistence support".into()));
