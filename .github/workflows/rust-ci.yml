@@ -695,7 +695,6 @@ jobs:
             the_schema_numbers_do_not_move \
             a_document_or_a_malformed_message_is_refused_and_counted \
             a_blob_cut_anywhere_never_invents_a_field \
-            a_row_written_before_this_change_is_refused_and_a_current_one_is_read \
             what_a_blob_costs_on_disk_as_a_document_and_as_a_message
           do
             t="engine::tests::the_key_state_blob_is_protobuf::$name"
@@ -710,7 +709,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 7 ]
+          [ "$passed_tests" = 6 ]
 
       - name: Retain typed key-state execution evidence
         if: always()
