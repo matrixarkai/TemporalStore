@@ -8031,9 +8031,14 @@ pub(super) fn command_index_record_is_foldable() -> bool {
 ///
 /// The record is already durable before the ack (the coalesced barrier), and it already carries
 /// the value. Writing the same bytes into a block segment as well costs a second write per set
-/// and nothing a recovery or a read uses: the block is served from the record through the
-/// WAL-resident registry until the storage manager's dump moves it into the block store, after
-/// which the log may be reclaimed. Default ON; `TS_SYNC_VALUE_ONCE=0` turns it off.
+/// and nothing a recovery or a read uses: the value is served from the record through the
+/// WAL-resident registry. A hash value leaves the log when the storage manager's dump moves it
+/// into the block store, after which the log may be reclaimed. A STRING IS NOT MOVED BY THE DUMP:
+/// it stays in the log, and its registration holds the log's retention floor until the log-piece
+/// relocation moves it. Only a write that keeps this off (async storage, bulk ingest, WAL replay,
+/// a replicated apply without `wal_data_only`, or `TS_SYNC_VALUE_ONCE=0`) gives a string a block,
+/// and only then has slab compaction a string to relocate. Default ON; `TS_SYNC_VALUE_ONCE=0`
+/// turns it off.
 ///
 /// The known cost, accepted by the project owner when the default was turned on: every such write
 /// holds a log-resident registration, the lowest registration pins the log's retention floor, and
