@@ -2404,6 +2404,7 @@ jobs:
               engine::recovery_sweep_compact::merge_scan_tests::a_merge_ends_on_its_records_while_another_object_holds_a_log_registration \
               engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_reopen_finds_the_old_blocks \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_string_relocated_by_compaction_is_served_at_its_new_address_by_a_load_with_no_base \
+              engine::tests::the_index_log_collector_keeps_a_relocation_record::the_index_log_collector_keeps_a_relocation_record_while_a_bucket_record_it_repoints_survives \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_load_planted_to_skip_a_string_relocation_without_a_row_leaves_the_strings_at_their_old_address \
               engine::recovery_sweep_compact::merge_scan_tests::every_field_of_a_merged_hash_reads_back_after_a_dump_without_a_base_and_a_reopen \
               engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_dumped_hash_reopens_on_its_old_blocks \
