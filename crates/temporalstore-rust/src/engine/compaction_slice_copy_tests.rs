@@ -1105,6 +1105,8 @@ struct CountedOutDrain {
     left: usize,
     wrong: Vec<String>,
     wrong_after_restart: Vec<String>,
+    /// Store-wide durability barriers the stepping ran.
+    store_wide_barriers: u64,
 }
 
 /// Seed the slab, keep the two keys filed in its two lowest buckets on it, overwrite every other
@@ -1154,6 +1156,7 @@ fn drain_with_two_survivors(plant: u64) -> CountedOutDrain {
     super::compaction_slices::COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(|allowed| allowed.set(plant));
     let mut cursor = RelocateCursor::default();
     let mut examined = 0;
+    let barriers_before = crate::snapshot_probe::store_wide_barriers();
     loop {
         let step = engine.relocate_slab_step(1, slab, &mut cursor, 500, 1 << 20);
         let step = step.inspect_err(|_| super::compaction_slices::COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(|allowed| allowed.set(0))).expect("a mover step");
@@ -1163,6 +1166,7 @@ fn drain_with_two_survivors(plant: u64) -> CountedOutDrain {
         }
         assert!(examined < 100_000, "the mover never completed");
     }
+    let store_wide_barriers = crate::snapshot_probe::store_wide_barriers() - barriers_before;
     super::compaction_slices::COUNTED_OUT_WITH_BLOCKS_LEFT_FOR_PLANT.with(|allowed| allowed.set(0));
     let left = engine.shards.with_state(1, |owner_state| {
         collect_live_block_entries(owner_state.unwrap())
@@ -1174,7 +1178,7 @@ fn drain_with_two_survivors(plant: u64) -> CountedOutDrain {
     drop(engine);
     let restarted = open(dir.path());
     let wrong_after_restart = wrong_keys(&restarted, &expected);
-    CountedOutDrain { examined, buckets, left, wrong, wrong_after_restart }
+    CountedOutDrain { examined, buckets, left, wrong, wrong_after_restart, store_wide_barriers }
 }
 
 /// A DRAIN ENDS ON ITS SLAB'S LIVE COUNT, NOT AFTER WALKING EVERY BUCKET. With the slab's only two
@@ -1202,6 +1206,38 @@ fn a_drain_ends_when_its_slab_counts_zero_live_blocks() {
 fn with_the_planted_early_count_the_drain_leaves_a_block_behind() {
     let drain = drain_with_two_survivors(1);
     assert!(drain.left > 0, "with the planted early count the slab was still emptied, so the test above proves nothing");
+}
+
+/// A SLAB ROUND'S FINISH SYNCS ITS OWN SHARD, NOT EVERY SHARD. A round that moves a slab's last
+/// live blocks off it ends with a durability barrier, and the blocks it names are the ones its own
+/// shard's writer appended, so the barrier is that shard's (plus the shared writer's). A store-wide
+/// barrier takes every other shard's writer lock to stage and to finish its sync, which stalls their
+/// appends while this shard collects. The round must run no store-wide barrier, and the slab still
+/// empties with every key reading back, before and after a restart.
+#[test]
+fn a_finishing_slab_round_runs_no_store_wide_barrier() {
+    let drain = drain_with_two_survivors(0);
+    assert_eq!(drain.left, 0, "CONTROL: the drain left {} live block(s) on the slab", drain.left);
+    assert!(drain.wrong.is_empty(), "keys wrong after the drain: {:?}", drain.wrong);
+    assert!(drain.wrong_after_restart.is_empty(), "keys wrong after a restart: {:?}", drain.wrong_after_restart);
+    assert_eq!(
+        drain.store_wide_barriers, 0,
+        "the round ran {} store-wide barrier(s): every shard's writer lock was taken",
+        drain.store_wide_barriers
+    );
+}
+
+/// THE PLANT: the round's barrier is store-wide again. The same drain must then count one, so the
+/// test above is able to see the barrier it asserts away.
+#[test]
+fn with_the_planted_store_wide_barrier_a_finishing_round_counts_one() {
+    super::ROUND_BARRIER_IS_STORE_WIDE_FOR_PLANT.with(|plant| plant.set(true));
+    let drain = drain_with_two_survivors(0);
+    super::ROUND_BARRIER_IS_STORE_WIDE_FOR_PLANT.with(|plant| plant.set(false));
+    assert!(
+        drain.store_wide_barriers > 0,
+        "with the planted store-wide barrier the round still ran none, so the test above proves nothing"
+    );
 }
 
 /// What a direct compaction called between two slices of a pass in flight answered: `Ok` or the

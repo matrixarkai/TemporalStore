@@ -1886,7 +1886,7 @@ impl TemporalEngine {
         end_routing_bucket: u32,
     ) -> (SlicedPass, Result<(), Status>) {
         let barrier_started = std::time::Instant::now();
-        if let Err(barrier) = self.compaction_barrier() {
+        if let Err(barrier) = self.compaction_barrier_for_shard(shard_id) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
             return (pass, Err(Status::error(
                 "block_compaction_failed",
@@ -2052,7 +2052,7 @@ impl TemporalEngine {
             hook(self, &pass);
         }
         let barrier_started = std::time::Instant::now();
-        if let Err(barrier) = self.compaction_barrier() {
+        if let Err(barrier) = self.compaction_barrier_for_shard(shard_id) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
             return (pass, Err(Status::error(
                 "block_compaction_failed",
@@ -2505,7 +2505,7 @@ impl TemporalEngine {
         pass: &mut SlicedPass,
         err: Status,
     ) -> Status {
-        if let Err(barrier) = self.compaction_barrier() {
+        if let Err(barrier) = self.compaction_barrier_for_shard(shard_id) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
             return Status::error(
                 "block_compaction_failed",
