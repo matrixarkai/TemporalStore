@@ -2331,6 +2331,18 @@ impl TemporalEngine {
         self.index_log_store.first_bucket_dump_above(shard_id, base_anchor)
     }
 
+    /// The oldest dump record of each bucket the current base does not hold, as (routing bucket,
+    /// index-log sequence), oldest first, at most `limit`: the records pinning the log's prefix and
+    /// the buckets a re-record would release it by.
+    pub(super) fn oldest_pinning_bucket_records(&self, shard_id: ShardId, limit: usize) -> Vec<(u32, u64)> {
+        if limit == 0 || !self.index_log_store.has_bucket_dumps_noted(shard_id) {
+            return Vec::new();
+        }
+        let base_anchor = base_checkpoint_anchor::read(&self.index_path(shard_id));
+        self.index_log_store.oldest_noted_bucket_records(shard_id, limit, base_anchor)
+    }
+
+
     pub(super) fn wal_truncation_bound(&self, shard_id: ShardId) -> u64 {
         #[cfg(test)]
         if TRUNCATE_BY_THE_CURRENT_BASE.with(std::cell::Cell::get) {
@@ -3389,6 +3401,15 @@ impl TemporalEngine {
         // A plan that was not built reads zero, and its time is not charged to the collection.
         let lifecycle_plan = plan_time.get();
         let wal_plan = wal_plan_time.get();
+        // A ROUND THAT PASSED THE GATE AND REMOVED NOTHING RE-RECORDS WHAT PINS THE LOG. A clean
+        // bucket keeps its oldest dump record at the front of the log however much newer log was
+        // written past it, so the floor cannot pass it. Writing the record again from the bucket's
+        // current state makes the old one dead; the next round's floor passes it. Bounded per round
+        // (`REDUMP_BUCKETS_PER_ROUND`), oldest record first, and it does nothing while a compaction
+        // pass holds the slot. See `index_redump_round`.
+        if report.threshold_triggered && report.usage_ratio_triggered && !report.applied {
+            let _ = self.redump_pinning_buckets_if_due(shard_id);
+        }
         let timing = PeriodicIndexGcTiming {
             lifecycle_plan,
             wal_plan,
