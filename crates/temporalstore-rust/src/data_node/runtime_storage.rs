@@ -443,12 +443,8 @@ impl DataNodeRuntime {
             stats.dump_runs += 1;
             stats.storage_manager_reclaim_wal_runs += 1;
             if !gate_pressure {
-                // The gate stayed shut: the index log asked, or else an unclaimed bucket did.
-                if index_log_over_floor {
-                    stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
-                } else {
-                    stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty += 1;
-                }
+                // The gate stayed shut, so the index log asked.
+                stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
             }
             let unclaimed = response.report.plan.selected_unclaimed_dump_buckets as u64;
             stats.storage_manager_dump_unclaimed_buckets =
@@ -1564,20 +1560,11 @@ fn record_pressure_phases(
         // must fail.
         #[cfg(test)]
         let gate_pressure = gate_pressure || std::env::var_os("TS_PLANT_CLEAN_SHARD_OPENS_THE_WAL_STAGE").is_some();
-        // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE DUMP TOO. The periodic value move re-files a
-        // bucket dirty without writing a log record, so its claim is 0 and it adds nothing to the
-        // undumped bytes or records above. Left alone it never reaches the gate, and a dirty bucket
-        // holds the reclaim frontier at its manifest's sequence, so the log stops being trimmed.
-        // Replay is the other source: a replayed owner whose claim is unknown stays dirty at claim
-        // 0, and only a dump clears it. The gate's thresholds are zeroed so the plan cannot delay
-        // the dump, and the capped dump takes a cap's worth of dirty buckets each round (claimed
-        // buckets rank ahead of unclaimed ones) until none is left without a claim.
-        // Asked of the bucket nodes, not of the round's dirty count: a bucket re-filed by the move
-        // holds no dirty object, and the count is read from the plan.
-        let unclaimed_dirty = self.inner.engine.has_dirty_bucket_without_wal_claim(shard_id);
-        #[cfg(test)]
-        let unclaimed_dirty = unclaimed_dirty && std::env::var_os("TS_PLANT_NO_UNCLAIMED_TRIGGER").is_none();
-                // THE INDEX LOG'S FORCED DUMP IS THIS STAGE'S TOO, under the same per-round cap. The index
+        // THE DUMP OPENS FOR BYTES OF UNDUMPED LOG, OR FOR THE INDEX LOG, AND FOR NOTHING ELSE. Every
+        // dirty bucket carries the claim of the log record that dirtied it (writes, deletes, expiry,
+        // a value moved out of the log and a replay all give one), so the undumped bytes above are
+        // the whole of what a dump waits for and no bucket needs a gate of its own.
+        // THE INDEX LOG'S FORCED DUMP IS THIS STAGE'S TOO, under the same per-round cap. The index
         // log is truncated only up to the dump frontier, so once it reaches max(1 MiB, the last
         // image) a dump has to be taken whatever the write-ahead log's gate says, or that log grows
         // without bound. It is re-read every round, so while the log stays over its floor every
@@ -1597,7 +1584,7 @@ fn record_pressure_phases(
         self.inner.stats.lock().expect("runtime stats lock poisoned")
             .storage_manager_index_log_bytes_over_floor =
             if index_log_over_floor { index_log_bytes.saturating_sub(index_log_floor) } else { 0 };
-        let dump_pressure = gate_pressure || unclaimed_dirty || index_log_over_floor;
+        let dump_pressure = gate_pressure || index_log_over_floor;
         self.inner
             .stats
             .lock()
@@ -2616,6 +2603,7 @@ fn record_pressure_phases(
             stats.storage_manager_round_us_total =
                 stats.storage_manager_round_us_total.saturating_add(round_us);
             stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
+            stats.storage_manager_round_runs += 1;
             Self::record_pressure_phases(&mut stats, &pressure_phases);
             for row in spans.rows.iter().filter(|row| row.executed) {
                 let timing = stats
@@ -2852,6 +2840,7 @@ fn record_pressure_phases(
         // memory (expire, then evict), slabs, index, compaction, the metrics reap. Each call is
         // timed under its stage name, an idle one included, and written under one stats lock at
         // the end of the tick.
+        let tick_started = std::time::Instant::now();
         let mut timed: Vec<(&'static str, u64)> = Vec::new();
         let prepare_started = std::time::Instant::now();
         if options.enable_prepare {
@@ -2894,7 +2883,7 @@ fn record_pressure_phases(
             }
             timed.push(("prepare", prepare_started.elapsed().as_micros() as u64));
             if failed {
-                self.record_tick_timings(timed);
+                self.record_tick_timings(tick_started, timed);
                 return Vec::new();
             }
         }
@@ -2923,7 +2912,7 @@ fn record_pressure_phases(
         for slot in HeavySlot::ALL {
             // A STOPPING LOOP STARTS NO FURTHER STAGE: the check sits at every stage boundary.
             if stop.load(Ordering::Relaxed) {
-                self.record_tick_timings(timed);
+                self.record_tick_timings(tick_started, timed);
                 return ran;
             }
             // MEMORY RECLAIM IS EXPIRE, THEN EVICT, AFTER THE WRITE-AHEAD LOG: expiry is the first
@@ -2954,7 +2943,7 @@ fn record_pressure_phases(
                 }
                 timed.push(("expire", started.elapsed().as_micros() as u64));
                 if stop.load(Ordering::Relaxed) {
-                    self.record_tick_timings(timed);
+                    self.record_tick_timings(tick_started, timed);
                     return ran;
                 }
             }
@@ -2996,16 +2985,20 @@ fn record_pressure_phases(
                 report.metrics_reap = Some(reap);
             }
         }
-        self.record_tick_timings(timed);
+        self.record_tick_timings(tick_started, timed);
         ran
     }
 
     /// Write one tick's stage timings, one round per entry, under a single stats lock.
-    fn record_tick_timings(&self, timed: Vec<(&'static str, u64)>) {
-        if timed.is_empty() {
-            return;
-        }
+    fn record_tick_timings(&self, tick_started: std::time::Instant, timed: Vec<(&'static str, u64)>) {
+        // THE WHOLE TICK IS ONE FIGURE OF ITS OWN, on every tick, an idle one included: from the
+        // start of the tick to here, the same clock the stage rows below tile. It is the loop's
+        // round time (`storage_manager_round_us_*`), so a tick and a whole round are one series.
+        let tick_us = tick_started.elapsed().as_micros() as u64;
         let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        stats.storage_manager_round_runs += 1;
+        stats.storage_manager_round_us_total = stats.storage_manager_round_us_total.saturating_add(tick_us);
+        stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(tick_us);
         for (stage, us) in timed {
             let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
             timing.rounds_executed += 1;
@@ -3227,15 +3220,6 @@ fn record_pressure_phases(
     pub(crate) fn wal_slot_gate(&self, shard_id: ShardId, options: &StorageManagerOptions) -> SlotGate {
         if !options.enable_wal_reclaim {
             return SlotGate::Counter(false);
-        }
-        let engine = &self.inner.engine;
-        let dirty = engine.dirty_bucket_count(shard_id);
-        // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE SLOT, as it opens the stage: it adds nothing to
-        // the undumped bytes or records below, and left alone it holds the log's reclaim frontier.
-        // The dirty set is ordered by claim, so its published front reads 0 exactly when some dirty
-        // bucket has claim 0: two atomics, no guard.
-        if dirty > 0 && engine.oldest_dirty_claim(shard_id).is_none() {
-            return SlotGate::Counter(true);
         }
         let Some((records, bytes)) = self.undumped_wal_from_counters(shard_id) else {
             return SlotGate::Period;
@@ -5312,21 +5296,14 @@ impl WalDumpStage<'_> {
             let _ = runtime.storage_manager_pressure_snapshot_with_report_details(shard, options, false);
         }
         let engine = &runtime.inner.engine;
-        let (gate_pressure, unclaimed_dirty) = if engine.dirty_bucket_count(shard) == 0 {
-            (false, false)
-        } else if engine.oldest_dirty_claim(shard).is_none() {
-            // A dirty bucket with no log claim: the published front of the claim-ordered dirty set
-            // reads nothing exactly then. It adds nothing to the undumped figures, and only a dump
-            // clears it.
-            (false, true)
+        let gate_pressure = if engine.dirty_bucket_count(shard) == 0 {
+            false
         } else {
             let bytes = engine.undumped_wal_bytes(shard);
             let records = engine.undumped_wal_records(shard);
             let byte_gate = options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
-            (records >= options.min_undumped_wal_records.max(1) || byte_gate, false)
+            records >= options.min_undumped_wal_records.max(1) || byte_gate
         };
-        #[cfg(test)]
-        let unclaimed_dirty = unclaimed_dirty && std::env::var_os("TS_PLANT_NO_UNCLAIMED_TRIGGER").is_none();
         // The index log over its forced-dump floor, a fixed threshold. Its length is the ledger's
         // (no IO).
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
@@ -5334,7 +5311,7 @@ impl WalDumpStage<'_> {
         let index_log_over_floor = floor != 0 && index_log_forces_dump(index_log_bytes, floor);
         #[cfg(test)]
         let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
-        if !(gate_pressure || unclaimed_dirty || index_log_over_floor) {
+        if !(gate_pressure || index_log_over_floor) {
             return idle();
         }
         let (round, report) =
