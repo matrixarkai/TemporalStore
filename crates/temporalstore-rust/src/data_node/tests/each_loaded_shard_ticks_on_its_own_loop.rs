@@ -250,3 +250,37 @@ fn a_quiet_tick_publishes_the_backlog_gauges() {
     assert_eq!(stats.storage_manager_loop_wal_bytes, bytes);
     assert!(stats.storage_manager_loop_dirty_buckets > 0, "the dirty-bucket gauge was not published");
 }
+
+/// A SHARD LOADED AFTER THE SCHEDULER STARTED GETS ITS OWN LOOP. A server does not know its shards
+/// up front, so the supervisor asks the engine on every tick. Shard 2 is loaded only once shard 1
+/// has ticked, so nothing could have been told about it. Planted fault: a supervisor that snapshots
+/// the loaded shards when it starts never ticks shard 2 and turns this red.
+#[test]
+fn a_shard_loaded_after_the_scheduler_started_gets_its_own_loop() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    tick_probe::start(None);
+    let scheduler = runtime.start_storage_manager_tick_scheduler_for_all_shards(
+        Duration::from_millis(20),
+        Duration::from_secs(600),
+        StorageManagerOptions::default(),
+    );
+    let wait_for = |shard: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while tick_probe::ticks(shard) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for(1);
+    let first = tick_probe::ticks(1);
+    let before_load = tick_probe::ticks(2);
+    engine.load_shard(2);
+    wait_for(2);
+    let late = tick_probe::ticks(2);
+    scheduler.stop();
+    tick_probe::stop();
+    assert!(first >= 3, "CONTROL: the shard loaded at the start must tick: {first}");
+    assert_eq!(before_load, 0, "CONTROL: a shard that is not loaded must not tick");
+    assert!(late >= 3, "the shard loaded after the start ticked {late} times: no loop reached it");
+}

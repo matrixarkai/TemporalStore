@@ -2659,6 +2659,11 @@ fn record_pressure_phases(
     /// report the cycle returns and in the runtime's stats; stopping the loop over one bad round
     /// would turn a transient error into a store that never reclaims again, which is the state
     /// this exists to end.
+    ///
+    /// THE DATA SERVER NO LONGER STARTS THIS LOOP. It starts
+    /// [`Self::start_storage_manager_tick_scheduler_for_all_shards`], which calls every stage on
+    /// every tick. This one runs a whole round per interval and stays as the harness that tests and
+    /// the scheduler probe use to run whole rounds on a timer.
     pub fn start_storage_manager_scheduler_for_all_shards(
         &self,
         interval: Duration,
@@ -3488,6 +3493,9 @@ fn record_pressure_phases(
         }
     }
 
+    /// Run a whole round for ONE shard on an interval. Like
+    /// [`Self::start_storage_manager_scheduler_for_all_shards`], the data server does not start it;
+    /// it is a harness for tests.
     pub fn start_storage_manager_scheduler(
         &self,
         interval: Duration,
