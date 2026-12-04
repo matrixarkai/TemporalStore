@@ -790,6 +790,30 @@ impl DataNodeRuntime {
         Option<StorageManagerPressureSignal>,
     ) {
         let mut eviction = self.evict_step(shard_id, options);
+        // WHAT THE STAGE DID, counted where both the whole round and the tick reach it, so the loop's
+        // /metrics can say how many buckets were released and what the resident index was after.
+        if let Some(report) = eviction.as_ref() {
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_evict_buckets_released = stats
+                .storage_manager_evict_buckets_released
+                .saturating_add(report.bucket_index_buckets_released as u64);
+            stats.storage_manager_evict_blocks_released = stats
+                .storage_manager_evict_blocks_released
+                .saturating_add(report.bucket_index_blocks_released as u64);
+            stats.storage_manager_evict_release_refused = stats
+                .storage_manager_evict_release_refused
+                .saturating_add(report.bucket_index_release_refused as u64);
+            stats.storage_manager_evict_objects = stats
+                .storage_manager_evict_objects
+                .saturating_add(report.selected_victims.len() as u64);
+            stats.storage_manager_evict_limit_bytes_last = report.memory_pressure_threshold;
+            stats.storage_manager_evict_dropped_objects = stats
+                .storage_manager_evict_dropped_objects
+                .saturating_add(report.dropped_object_count as u64);
+            if report.pressure_gate_open || report.bucket_index_bytes_after > 0 {
+                stats.storage_manager_evict_resident_bytes_last = report.bucket_index_bytes_after;
+            }
+        }
         #[cfg(test)]
         if CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST.with(|planted| planted.get()) {
             return (eviction, None);
@@ -1535,6 +1559,11 @@ fn record_pressure_phases(
             && undumped_wal_bytes >= options.min_undumped_wal_bytes;
         let gate_pressure = undumped_wal_records >= options.min_undumped_wal_records.max(1)
             || wal_bytes_pressure;
+        // PLANT: the gate opens on any shard, clean or not, as a gate that read the log length
+        // instead of the log above the recorded frontier would. `a_fully_dumped_shard_does_not_reopen_the_wal_reclaim_stage`
+        // must fail.
+        #[cfg(test)]
+        let gate_pressure = gate_pressure || std::env::var_os("TS_PLANT_CLEAN_SHARD_OPENS_THE_WAL_STAGE").is_some();
         // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE DUMP TOO. The periodic value move re-files a
         // bucket dirty without writing a log record, so its claim is 0 and it adds nothing to the
         // undumped bytes or records above. Left alone it never reaches the gate, and a dirty bucket
@@ -3435,10 +3464,11 @@ fn record_pressure_phases(
         } else {
             Default::default()
         };
-        let durability_barriers: std::collections::BTreeMap<String, u64> =
+        // The site names are `&'static str`, so the report borrows them: a tick copies no string.
+        let durability_barriers: std::collections::BTreeMap<std::borrow::Cow<'static, str>, u64> =
             crate::durability_metrics::snapshot()
                 .into_iter()
-                .map(|(site, count)| (site.to_string(), count))
+                .map(|(site, count)| (std::borrow::Cow::Borrowed(site), count))
                 .collect();
         let wal_store = engine.write_ahead_log_store();
         let undumped = self.undumped_wal_from_counters(shard_id).unwrap_or((0, 0));
@@ -6548,6 +6578,38 @@ mod page_gate_is_timed {
         read_all(&reopened, "after the move, a dump and a second reopen");
     }
 
+    /// A SLAB-COLLECTION CALL COUNTS NO RELOCATION SKIP FOR A MASKED ROUND. The stage decides
+    /// relocation from its own options and moves slabs in its own steps; the round it also calls
+    /// runs with compaction switched off for this slot, and the skip that round reports for its
+    /// relocation arm is a masking, not a skip. With defaults on, no `reclaim_page_relocate_disabled`
+    /// reason may be counted. CONTROL: the first call builds a round (the snapshot row counts it).
+    /// Planted fault `TS_PLANT_RELOCATE_SKIP_COUNTED`: the masked skip is counted again.
+    #[test]
+    fn a_slab_collection_call_counts_no_relocation_skip_for_a_masked_round() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = BlockGcCursor::default();
+        let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+        let (_, report) = BlockGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context);
+        assert!(report.status.ok, "{report:?}");
+        let stats = runtime.stats();
+        assert!(
+            stats.storage_manager_stage_timing.get("pressure_snapshot").map_or(0, |row| row.rounds_executed) >= 1,
+            "CONTROL: the call built no round, so no masked round ran and this proves nothing"
+        );
+        assert!(
+            !stats.storage_manager_stage_skip_reasons.contains_key("reclaim_page_relocate_disabled"),
+            "a masked round's relocation skip was counted: {:?}",
+            stats.storage_manager_stage_skip_reasons
+        );
+    }
+
     /// AN IDLE SLAB-COLLECTION CALL TAKES NO PRESSURE SNAPSHOT. The stage is called on every tick,
     /// so a call with nothing to do must answer from counters. The first call on a fresh cursor
     /// builds one round (CONTROL: the snapshot row counts it); the calls after it, with the gate
@@ -6998,6 +7060,16 @@ fn stage_enabled(options: &StorageManagerOptions, stage: &str) -> Option<bool> {
         "reclaim_page" => options.enable_block_gc,
         "reclaim_index" => options.enable_index_gc,
         "compact_pages" => options.enable_block_compaction,
+        // Relocation of slabs runs inside slab collection and needs both of its switches.
+        "reclaim_page_relocate" => {
+            // Planted: the stage name is unknown again, so the masked round's relocate skip is
+            // counted (`a_slab_collection_call_counts_no_relocation_skip_for_a_masked_round` must fail).
+            #[cfg(test)]
+            if std::env::var_os("TS_PLANT_RELOCATE_SKIP_COUNTED").is_some() {
+                return None;
+            }
+            options.enable_block_gc && options.enable_block_compaction
+        }
         "reap_metrics" => options.enable_metrics_reap,
         _ => return None,
     })
