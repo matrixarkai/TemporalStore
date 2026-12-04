@@ -10031,6 +10031,93 @@ mod tests {
         assert_eq!(result.response, CommandResponse::Bytes { value: Some(b"kept value".to_vec()) });
     }
 
+    /// A WIPED DISK: cache, block, index and WAL directories all new, so no index log. The restore
+    /// through the rebase arm (the entry `/load` uses) must succeed and every key must read back.
+    #[tokio::test]
+    async fn a_wiped_disk_restores_through_the_rebase_arm_and_every_key_reads_back() {
+        let root = tempfile::tempdir().unwrap();
+        let source = test_engine(root.path(), "source");
+        source.load_shard(1);
+        for i in 0..24u8 {
+            assert!(source.execute_durable(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("wiped-{i:02}"), value: vec![b'a' + i; 300] },
+            }).status.ok);
+        }
+        let (_store, replicator) = test_shared_store(root.path());
+        replicator.publish_file_checkpoint(1, &source, &source.block_store(), |_| Ok(Vec::new())).await.unwrap();
+
+        let wiped = test_engine(root.path(), "wiped");
+        assert_eq!(wiped.index_log_store().stats(1).last_sequence, 0, "CONTROL: the wiped disk holds an index log");
+        assert_eq!(wiped.write_ahead_log_store().stats_without_rescan(1).last_sequence, 0, "CONTROL: it holds a WAL");
+        replicator.restore_file_index_into_empty_local_wal(1, &wiped, &wiped.block_store()).await.unwrap();
+        wiped.load_shard(1);
+        for i in 0..24u8 {
+            let result = wiped.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: format!("wiped-{i:02}") },
+            });
+            assert_eq!(result.response, CommandResponse::Bytes { value: Some(vec![b'a' + i; 300]) }, "wiped-{i:02}");
+        }
+    }
+
+    /// A PARTIAL LOSS: the WAL is gone and the index directory is kept. The restore is refused with
+    /// a message that names the directory and the files to clear, and after they are cleared the same
+    /// restore succeeds.
+    #[tokio::test]
+    async fn a_restore_over_a_kept_index_log_is_refused_naming_the_files_and_succeeds_once_they_are_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let source = test_engine(root.path(), "source");
+        source.load_shard(1);
+        assert!(source.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "restored".into(), value: b"from the checkpoint".to_vec() },
+        }).status.ok);
+        let (_store, replicator) = test_shared_store(root.path());
+        replicator.publish_file_checkpoint(1, &source, &source.block_store(), |_| Ok(Vec::new())).await.unwrap();
+
+        {
+            let kept = test_engine(root.path(), "kept");
+            kept.load_shard(1);
+            for i in 0..8 {
+                assert!(kept.execute_durable(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: format!("kept-{i}"), value: vec![b'k'; 64] },
+                }).status.ok);
+            }
+            kept.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
+        }
+        let index_dir = root.path().join("kept-index");
+        std::fs::remove_dir_all(index_dir.join("wals")).unwrap();
+
+        let kept = test_engine(root.path(), "kept");
+        assert!(kept.index_log_store().stats(1).last_sequence > 0, "CONTROL: the kept index holds no log");
+        assert_eq!(kept.write_ahead_log_store().stats_without_rescan(1).last_sequence, 0, "CONTROL: the WAL is not gone");
+        let error = replicator
+            .restore_file_index_into_empty_local_wal(1, &kept, &kept.block_store())
+            .await
+            .expect_err("a checkpoint was installed over a kept index log");
+        let message = error.to_string();
+        let logs = index_dir.join("indexlogs");
+        assert!(message.contains(&logs.display().to_string()), "the message does not name the directory: {message}");
+        assert!(message.contains("shard-1.indexlog.*") && message.contains("shard-1.indexmark"), "{message}");
+        drop(kept);
+
+        for entry in std::fs::read_dir(&logs).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with("shard-1.indexlog.") || name == "shard-1.indexmark" {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let cleared = test_engine(root.path(), "kept");
+        replicator.restore_file_index_into_empty_local_wal(1, &cleared, &cleared.block_store()).await.unwrap();
+        cleared.load_shard(1);
+        let result = cleared.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "restored".into() },
+        });
+        assert_eq!(result.response, CommandResponse::Bytes { value: Some(b"from the checkpoint".to_vec()) });
+    }
+
     #[tokio::test]
     async fn s4_publish_checkpoint_covers_every_index_referenced_slab() {
         // S4 completeness barrier: every slab the served index references must be uploaded and

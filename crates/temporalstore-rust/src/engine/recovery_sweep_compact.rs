@@ -732,9 +732,12 @@ impl TemporalEngine {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
-                    "shard {shard_id} still holds an index log (its last record is number {last_record}); \
-                     a base can only be installed on a shard with no index log, so install it on an engine \
-                     whose index directory has never held this shard"
+                    "shard {shard_id} still holds an index log (its last record is number {last_record}) in {logs}; \
+                     a load folds every record of a leftover log over an installed base, so a log left by an \
+                     earlier life of the shard would overwrite what is installed. Stop the node, remove the \
+                     files named shard-{shard_id}.indexlog.* and shard-{shard_id}.indexmark from {logs}, \
+                     and install again",
+                    logs = self.index_dir.join("indexlogs").display(),
                 ),
             ));
         }

@@ -2391,6 +2391,8 @@ jobs:
             engine::block_in_wal::read_snapshot::tests::fast_wal_reads_keep_complete_snapshots_after_concurrent_overwrite \
             raft::tests::part5::only_the_majority_check_refuses_a_read_on_a_node_that_lost_its_peers \
             raft::tests::part5::the_sender_of_an_append_is_attributed_in_both_encodings \
+            shared_store::tests::a_wiped_disk_restores_through_the_rebase_arm_and_every_key_reads_back \
+            shared_store::tests::a_restore_over_a_kept_index_log_is_refused_naming_the_files_and_succeeds_once_they_are_cleared \
             shared_store::tests::outcome_only_binary_frames_recover_in_every_supported_format \
             shared_store::tests::default_shared_wal_records_multiple_binary_outcomes_and_does_not_read_a_per_key_object \
             shared_store::tests::a_default_replicator_publishes_a_batch_as_one_container_and_replays_it \
