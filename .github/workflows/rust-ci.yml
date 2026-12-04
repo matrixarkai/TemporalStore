@@ -2331,6 +2331,8 @@ jobs:
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_a_bucket_already_dirty_at_claim_zero_unknown \
               engine::tests::a_moved_value_claims_its_source_record::a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from \
               engine::tests::a_moved_value_claims_its_source_record::a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source \
+              engine::recovery_sweep_compact::merge_scan_tests::a_merge_ends_on_its_records_while_another_object_holds_a_log_registration \
+              engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_reopen_finds_the_old_blocks \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_string_relocated_by_compaction_is_served_at_its_new_address_by_a_load_with_no_base \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_load_planted_to_skip_a_string_relocation_without_a_row_leaves_the_strings_at_their_old_address \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
