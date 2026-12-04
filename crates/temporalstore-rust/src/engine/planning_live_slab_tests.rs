@@ -148,7 +148,8 @@ fn the_in_memory_slab_figures_never_call_a_slab_stale_that_the_tally_omits() {
     let engine = open(dir.path());
     let ids = physical(&engine);
     engine.block_store.roll_slab().unwrap();
-    engine.block_store.append(&[9; 64]).unwrap();
+    let pending = engine.block_store.append(&[9; 64]).unwrap().block_slab_id();
+    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]));
     let sealed = ids[0];
     let named = engine.storage_slab_figures_in_memory(1);
     assert!(
