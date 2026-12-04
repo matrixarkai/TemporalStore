@@ -162,8 +162,8 @@ MatrixCache can copy directly from the verified Navy buffer into the slab.
 ## Measure reads
 
 Set `TS_BLOCK_CACHE_NAVY_COMPACT_KEYS=true` to use compact native slab keys
-for a temporary MatrixCache Navy device. Recoverable Navy devices continue to
-use the manifest key encoding so existing cache files can reopen.
+on new MatrixCache Navy devices. When a recoverable device reopens after a
+clean shutdown, it uses the key format recorded in its shutdown marker.
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
 
