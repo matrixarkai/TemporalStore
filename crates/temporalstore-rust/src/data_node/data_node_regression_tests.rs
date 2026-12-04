@@ -34,6 +34,8 @@ mod one_maintenance_actor_per_shard;
 mod evict_dump_drop;
 #[path = "tests/the_wal_reclaim_stage_waits_for_the_byte_gate.rs"]
 mod the_wal_reclaim_stage_waits_for_the_byte_gate;
+#[path = "tests/a_clean_shards_idle_ticks_walk_and_grow_the_same_each_time.rs"]
+mod a_clean_shards_idle_ticks_walk_and_grow_the_same_each_time;
 #[path = "tests/a_restart_after_loop_rounds_finds_every_value.rs"]
 mod a_restart_after_loop_rounds_finds_every_value;
 #[path = "tests/a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element.rs"]

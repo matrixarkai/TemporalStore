@@ -1535,6 +1535,11 @@ fn record_pressure_phases(
             && undumped_wal_bytes >= options.min_undumped_wal_bytes;
         let gate_pressure = undumped_wal_records >= options.min_undumped_wal_records.max(1)
             || wal_bytes_pressure;
+        // PLANT: the gate opens on any shard, clean or not, as a gate that read the log length
+        // instead of the log above the recorded frontier would. `a_fully_dumped_shard_does_not_reopen_the_wal_reclaim_stage`
+        // must fail.
+        #[cfg(test)]
+        let gate_pressure = gate_pressure || std::env::var_os("TS_PLANT_CLEAN_SHARD_OPENS_THE_WAL_STAGE").is_some();
         // A DIRTY BUCKET WITH NO LOG CLAIM OPENS THE DUMP TOO. The periodic value move re-files a
         // bucket dirty without writing a log record, so its claim is 0 and it adds nothing to the
         // undumped bytes or records above. Left alone it never reaches the gate, and a dirty bucket
