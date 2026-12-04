@@ -284,3 +284,61 @@ fn a_shard_loaded_after_the_scheduler_started_gets_its_own_loop() {
     assert_eq!(before_load, 0, "CONTROL: a shard that is not loaded must not tick");
     assert!(late >= 3, "the shard loaded after the start ticked {late} times: no loop reached it");
 }
+
+/// A SHARD WHOSE LOG IS FENCED STOPS TICKING AND ITS PEER DOES NOT. Shard 1 is planted as fenced; its
+/// first tick ends its loop, shard 2 keeps ticking. Planted fault: no fenced check leaves shard 1
+/// ticking and turns this red.
+#[test]
+fn a_fenced_shard_stops_ticking_and_a_peer_does_not() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.load_shard(2);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    tick_probe::start(None);
+    tick_probe::fence(Some(1));
+    let scheduler = runtime.start_storage_manager_tick_scheduler_for_all_shards(
+        Duration::from_millis(20),
+        Duration::from_secs(600),
+        StorageManagerOptions::default(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tick_probe::ticks(2) < 10 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (fenced, peer) = (tick_probe::ticks(1), tick_probe::ticks(2));
+    scheduler.stop();
+    tick_probe::stop();
+    assert!(peer >= 10, "CONTROL: the peer shard must keep ticking: {peer}");
+    assert!(fenced <= 2, "the fenced shard ticked {fenced} times while its peer ticked {peer}");
+}
+
+/// A FENCED SHARD TICKS AGAIN ONCE IT IS RELOADED: the fence is gone with the old writer, and the
+/// supervisor starts a loop for a shard it sees loaded after it was unloaded.
+#[test]
+fn a_reloaded_shard_ticks_again_after_a_fence() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    tick_probe::start(None);
+    tick_probe::fence(Some(1));
+    let scheduler = runtime.start_storage_manager_tick_scheduler_for_all_shards(
+        Duration::from_millis(20),
+        Duration::from_secs(600),
+        StorageManagerOptions::default(),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    let while_fenced = tick_probe::ticks(1);
+    tick_probe::fence(None);
+    engine.unload_shard(1);
+    std::thread::sleep(Duration::from_millis(300));
+    engine.load_shard(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tick_probe::ticks(1) < while_fenced + 5 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after = tick_probe::ticks(1);
+    scheduler.stop();
+    tick_probe::stop();
+    assert!(while_fenced <= 2, "CONTROL: the fenced shard must have stopped: {while_fenced}");
+    assert!(after >= while_fenced + 5, "the reloaded shard ticked {after} times: its loop was not started again");
+}

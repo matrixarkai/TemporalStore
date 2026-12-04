@@ -2818,6 +2818,25 @@ fn record_pressure_phases(
         if self.inner.engine.shard_is_recovering(shard_id) {
             return Vec::new();
         }
+        // A SHARD WHOSE LOG HAS BEEN TAKEN FROM IT RUNS NO STAGE AND ITS LOOP ENDS, as a stream abort
+        // ends a partition's loop: the writer was displaced, every append and commit from here is
+        // refused, and a fence never clears in place, so only a reload (a new writer, a new fence)
+        // brings the shard back. One read of the shard's log fenced state per tick, before any stage,
+        // behind the recovering check. Setting `stop` ends this shard's loop thread; the supervisor
+        // keeps the entry until the shard is unloaded, so the loop is not started again meanwhile.
+        // Logged once, when the flag is first set.
+        let fenced = self.inner.engine.block_store().shard_log_is_fenced(shard_id);
+        #[cfg(test)]
+        let fenced = fenced || tick_probe::is_fenced(shard_id);
+        if fenced {
+            if !stop.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    shard_id,
+                    "the shard's log is fenced by another writer; its storage loop stops until the shard is reloaded"
+                );
+            }
+            return Vec::new();
+        }
         // EVERY STAGE IS CALLED ON EVERY TICK, IN THE ROUND'S ORDER: prepare, the write-ahead log,
         // memory (expire, then evict), slabs, index, compaction, the metrics reap. Each call is
         // timed under its stage name, an idle one included, and written under one stats lock at
@@ -7505,9 +7524,21 @@ pub(crate) mod tick_probe {
         TICKS.lock().unwrap().as_ref().and_then(|ticks| ticks.get(&shard_id).copied()).unwrap_or(0)
     }
 
+    /// The shard a test plants as fenced, if any: its tick behaves as if its log were fenced.
+    static FENCED: Mutex<Option<ShardId>> = Mutex::new(None);
+
+    pub(crate) fn fence(shard_id: Option<ShardId>) {
+        *FENCED.lock().unwrap() = shard_id;
+    }
+
+    pub(crate) fn is_fenced(shard_id: ShardId) -> bool {
+        *FENCED.lock().unwrap() == Some(shard_id)
+    }
+
     pub(crate) fn stop() {
         *TICKS.lock().unwrap() = None;
         *SLOW.lock().unwrap() = None;
+        *FENCED.lock().unwrap() = None;
     }
 
     /// The shard whose prepare a test makes fail, if any. Keyed by shard, so a test that sets it
