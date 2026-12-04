@@ -1176,6 +1176,11 @@ mod owned_slab_tests {
             std::fs::write(slab_path(root.path(), id), owned_slab(id, owner)).unwrap();
         }
         let store = BlockStore::new(root.path());
+        // The open builds no row for a shard's slabs. Each owning shard's load adopts the slabs
+        // it reserved, reading the owner and the sizes from the files.
+        for owner in [0, 42] {
+            store.adopt_shard_slabs(owner, &[]).unwrap();
+        }
         let descriptors = store.slab_descriptors();
         for (id, owner) in [(17, 0), (18, 42)] {
             assert!(
