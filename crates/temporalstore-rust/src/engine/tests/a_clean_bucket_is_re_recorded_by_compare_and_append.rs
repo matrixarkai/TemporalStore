@@ -14,12 +14,13 @@
 //!
 //! PLANTS: `REDUMP_STAMPS_ABOVE_THE_STATE_FOR_PLANT` (a write after the re-dump is lost on reopen),
 //! `REDUMP_APPENDS_WITHOUT_COMPARE_FOR_PLANT` (an older capture lands after a newer record and wins),
-//! and `DROP_CARRIED_CONTAINER_ELEMENTS` (the shared record body carries no element row).
+//! and `DROP_CARRIED_CONTAINER_ELEMENTS` (the shared record body carries no element row), and
+//! `REDUMP_KEYS_FROM_BLOCKS_ONLY_FOR_PLANT` (the record names only the keys that hold a block entry).
 #![allow(clippy::all)]
 use super::*;
 use crate::engine::bucket_redump_methods::{
     RedumpOutcome, BEFORE_REDUMP_APPEND, REDUMP_APPENDS_WITHOUT_COMPARE_FOR_PLANT,
-    REDUMP_STAMPS_ABOVE_THE_STATE_FOR_PLANT,
+    REDUMP_KEYS_FROM_BLOCKS_ONLY_FOR_PLANT, REDUMP_STAMPS_ABOVE_THE_STATE_FOR_PLANT,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +29,10 @@ const KEYS: usize = 16;
 const ELEMENTS: usize = 5;
 
 fn open(dir: &std::path::Path) -> TemporalEngine {
+    open_range(dir, 0, 63)
+}
+
+fn open_range(dir: &std::path::Path, start_routing_bucket: u32, end_routing_bucket: u32) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         dir.join("cache"),
@@ -38,8 +43,8 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         shard_id: SHARD,
         table_name: "a-clean-bucket-is-re-recorded".to_string(),
         shard_uri: "local://a-clean-bucket-is-re-recorded/1".to_string(),
-        start_routing_bucket: 0,
-        end_routing_bucket: 63,
+        start_routing_bucket,
+        end_routing_bucket,
         readonly: false,
         load_version: 1,
         local_node_id: Some(1),
@@ -664,4 +669,410 @@ fn a_bucket_with_no_resident_blocks_and_an_unloaded_shard_are_skipped() {
     // CONTROL: a bucket that holds keys is re-dumped by the same call.
     let held = *written.iter().next().unwrap();
     redumped(engine.redump_clean_bucket(SHARD, held).unwrap(), held);
+}
+
+// ---------------------------------------------------------------------------------------------
+// EVERY KIND OF KEY STATE. A record's keys must be every key that holds state in the bucket, not
+// only the keys the bucket holds a block of: an expiry, a control-state series, a distinct set or a
+// log-resident value can ride beside a block or with none, and a key left out of the fresh record is
+// gone on reload once the older records are collected.
+// ---------------------------------------------------------------------------------------------
+
+type Probe = Box<dyn Fn(&TemporalEngine) -> bool>;
+
+/// What `write_every_kind` wrote: a read-back check per key, the keys that must be named by the
+/// record of their bucket, and the keys deleted before the last dump.
+struct EveryKind {
+    probes: Vec<(String, Probe)>,
+    live_keys: Vec<String>,
+}
+
+const TTL_MS: u64 = 3_600_000;
+const SERIES_AT_MS: u64 = 1_700_000_000_000;
+const SERIES_UNTIL_MS: u64 = 2_000_000_000_000;
+
+fn deadline_of(engine: &TemporalEngine, key: &str) -> Option<u64> {
+    engine
+        .shards
+        .with_state(SHARD, |state| state.and_then(|shard| shard.expires_at_ms().get(key).copied()))
+}
+
+fn string_bytes(engine: &TemporalEngine, key: &str) -> Option<Vec<u8>> {
+    match try_run(engine, Command::StringGet { key: key.to_string() }) {
+        Some(CommandResponse::Bytes { value }) => value,
+        _ => None,
+    }
+}
+
+fn integer(engine: &TemporalEngine, command: Command) -> Option<i64> {
+    match try_run(engine, command) {
+        Some(CommandResponse::Integer { value }) => Some(value),
+        _ => None,
+    }
+}
+
+/// Writes one or more keys of each kind, dumps, deletes some, dumps again. The strings that stay
+/// in the write log are written LAST so the log before them can be reclaimed.
+fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
+    let mut probes: Vec<(String, Probe)> = Vec::new();
+    let mut live_keys: Vec<String> = Vec::new();
+    // Plain models.
+    for model in [Model::Str, Model::Hash, Model::Set, Model::ZSet, Model::List] {
+        for item in 0..KEYS {
+            write(engine, model, item);
+            live_keys.push(key(model, item));
+            probes.push((key(model, item), Box::new(move |engine: &TemporalEngine| exact(engine, model, item))));
+        }
+    }
+    // Counters: a string counter and a control-state counter.
+    for item in 0..KEYS {
+        let counter = format!("redump-ctr-{item:03}");
+        run(engine, Command::StringIncrBy { key: counter.clone(), increment: 5 });
+        run(engine, Command::StringIncrBy { key: counter.clone(), increment: 2 });
+        live_keys.push(counter.clone());
+        probes.push((
+            counter.clone(),
+            Box::new(move |engine: &TemporalEngine| string_bytes(engine, &counter) == Some(b"7".to_vec())),
+        ));
+        let series = format!("redump-ctl-{item:03}");
+        run(engine, Command::ControlStateIncrement { key: series.clone(), timestamp_ms: SERIES_AT_MS, amount: 3 });
+        live_keys.push(series.clone());
+        probes.push((
+            series.clone(),
+            Box::new(move |engine: &TemporalEngine| {
+                integer(
+                    engine,
+                    Command::ControlStateCount { key: series.clone(), start_ms: 0, end_ms: SERIES_UNTIL_MS },
+                ) == Some(3)
+            }),
+        ));
+    }
+    // Distinct sets (control-state change series): two distinct members out of three adds.
+    for item in 0..KEYS {
+        let distinct = format!("redump-chg-{item:03}");
+        for member in ["device-a", "device-b", "device-a"] {
+            run(
+                engine,
+                Command::ControlStateChangeAdd {
+                    key: distinct.clone(),
+                    timestamp_ms: SERIES_AT_MS,
+                    value: member.as_bytes().to_vec(),
+                    precision_ms: None,
+                    ttl_ms: None,
+                },
+            );
+        }
+        live_keys.push(distinct.clone());
+        probes.push((
+            distinct.clone(),
+            Box::new(move |engine: &TemporalEngine| {
+                integer(
+                    engine,
+                    Command::ControlStateQuery {
+                        key: distinct.clone(),
+                        start_ms: 0,
+                        end_ms: SERIES_UNTIL_MS,
+                        aggregator: "change".to_string(),
+                        precision_ms: None,
+                    },
+                ) == Some(2)
+            }),
+        ));
+    }
+    // Keys with a deadline an hour away: a string and a hash. The deadline the engine reports must
+    // be the same after the reopen.
+    for item in 0..KEYS / 2 {
+        let text = format!("redump-ttls-{item:03}");
+        let value = string_value(item);
+        run(engine, Command::StringSetEx { key: text.clone(), value: value.clone(), ttl_ms: TTL_MS });
+        let deadline = deadline_of(engine, &text).expect("CONTROL: a string with a TTL has no deadline");
+        live_keys.push(text.clone());
+        probes.push((
+            text.clone(),
+            Box::new(move |engine: &TemporalEngine| {
+                string_bytes(engine, &text) == Some(value.clone()) && deadline_of(engine, &text) == Some(deadline)
+            }),
+        ));
+        let hash = format!("redump-ttlh-{item:03}");
+        let entries: Vec<(String, Vec<u8>)> = (0..2).map(|e| (field_name(e), field_value(item, e))).collect();
+        run(engine, Command::HashMultiSetWithTtl { key: hash.clone(), entries: entries.clone(), ttl_ms: TTL_MS });
+        let deadline = deadline_of(engine, &hash).expect("CONTROL: a hash with a TTL has no deadline");
+        live_keys.push(hash.clone());
+        probes.push((
+            hash.clone(),
+            Box::new(move |engine: &TemporalEngine| {
+                let mut expected = entries.clone();
+                expected.sort();
+                let matches = match try_run(engine, Command::HashGetAll { key: hash.clone() }) {
+                    Some(CommandResponse::HashEntries { mut entries }) => {
+                        entries.sort();
+                        entries == expected
+                    }
+                    _ => false,
+                };
+                matches && deadline_of(engine, &hash) == Some(deadline)
+            }),
+        ));
+    }
+    // Keys that are deleted after the first dump.
+    let gone: Vec<String> = (0..KEYS / 2).map(|item| format!("redump-gone-{item:03}")).collect();
+    for name in &gone {
+        run(engine, Command::StringSet { key: name.clone(), value: b"to-be-deleted".to_vec() });
+        let name = name.clone();
+        probes.push((name.clone(), Box::new(move |engine: &TemporalEngine| string_bytes(engine, &name).is_none())));
+    }
+    // Strings that stay in the write log, written last.
+    let log_resident: Vec<String> = {
+        let _placement = crate::engine::value_once_in_test(true);
+        (0..KEYS)
+            .map(|item| {
+                let name = format!("redump-vo-{item:03}");
+                run(engine, Command::StringSet { key: name.clone(), value: string_value(item) });
+                let value = string_value(item);
+                live_keys.push(name.clone());
+                let at = name.clone();
+                probes.push((
+                    name.clone(),
+                    Box::new(move |engine: &TemporalEngine| string_bytes(engine, &at) == Some(value.clone())),
+                ));
+                name
+            })
+            .collect()
+    };
+    dump_all(engine);
+    for name in &gone {
+        run(engine, Command::StringDelete { key: name.clone() });
+    }
+    dump_all(engine);
+    let resident = engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("the shard is loaded");
+        log_resident
+            .iter()
+            .filter(|name| {
+                shard
+                    .string_address(name.as_str())
+                    .is_some_and(|address| crate::wal_record::is_wal_resident(address.block_slab_id()))
+            })
+            .count()
+    });
+    println!("EVERY KIND: {resident} of {} value-once strings are resident in the write log", log_resident.len());
+    EveryKind { probes, live_keys }
+}
+
+struct EveryKindOutcome {
+    /// Keys that did not read back exactly after the reopen.
+    wrong: Vec<String>,
+    /// Keys the fresh record of their bucket does not name.
+    missing_from_records: BTreeSet<String>,
+    /// Written keys that the bucket holds no live block entry of.
+    keys_without_a_block: BTreeSet<String>,
+    wal_removed: usize,
+    index_removed: u64,
+}
+
+fn every_kind_through_a_re_record(plant: bool) -> EveryKindOutcome {
+    let dir = tempfile::tempdir().unwrap();
+    let probes;
+    let (missing_from_records, keys_without_a_block, wal_removed, index_removed);
+    {
+        let engine = open(dir.path());
+        let fixture = write_every_kind(&engine);
+        for (name, probe) in &fixture.probes {
+            assert!(probe(&engine), "CONTROL: {name} is wrong before any re-record");
+        }
+        let before = noted(&engine);
+        assert!(!before.is_empty(), "CONTROL: the dumps left no bucket record noted");
+        let buckets: Vec<u32> = before.iter().map(|(bucket, _)| *bucket).collect();
+        let distinct_buckets: BTreeSet<u32> = fixture
+            .live_keys
+            .iter()
+            .map(|name| engine.routing_bucket_for_key(SHARD, name))
+            .collect();
+        assert!(
+            distinct_buckets.len() * 2 <= fixture.live_keys.len(),
+            "CONTROL: {} keys in {} buckets, so few buckets share keys",
+            fixture.live_keys.len(),
+            distinct_buckets.len()
+        );
+        // The keys each bucket holds a live block entry of, read the way the re-dump's block source reads.
+        let block_keys: BTreeMap<u32, BTreeSet<String>> = engine.shards.with_state(SHARD, |state| {
+            let shard = state.expect("the shard is loaded");
+            let mut out = BTreeMap::new();
+            for bucket in &buckets {
+                let mut keys = BTreeSet::new();
+                if let Some(node) = shard.bucket_index.bucket_map.get(bucket) {
+                    crate::engine::storage_bucket_internals::visit_owned_bucket_live_block_entries(
+                        shard,
+                        bucket,
+                        node,
+                        |entry| {
+                            keys.insert(entry.object_key.to_string());
+                        },
+                    );
+                }
+                out.insert(*bucket, keys);
+            }
+            out
+        });
+        keys_without_a_block = fixture
+            .live_keys
+            .iter()
+            .filter(|name| {
+                let bucket = engine.routing_bucket_for_key(SHARD, name);
+                !block_keys.get(&bucket).is_some_and(|keys| keys.contains(name.as_str()))
+            })
+            .cloned()
+            .collect::<BTreeSet<String>>();
+        println!(
+            "EVERY KIND: {} keys in {} buckets; {} hold no live block entry in their bucket: {:?}",
+            fixture.live_keys.len(),
+            distinct_buckets.len(),
+            keys_without_a_block.len(),
+            keys_without_a_block.iter().take(6).collect::<Vec<_>>()
+        );
+        // ONE capture walk for every bucket.
+        REDUMP_KEYS_FROM_BLOCKS_ONLY_FOR_PLANT.with(|cell| cell.set(plant));
+        let outcomes = engine.redump_clean_buckets(SHARD, &buckets).unwrap();
+        REDUMP_KEYS_FROM_BLOCKS_ONLY_FOR_PLANT.with(|cell| cell.set(false));
+        assert_eq!(outcomes.len(), buckets.len(), "one outcome per bucket asked");
+        let mut done = Vec::new();
+        for ((bucket, outcome), (asked, old_sequence)) in outcomes.into_iter().zip(before.iter()) {
+            assert_eq!(bucket, *asked);
+            let (new_sequence, _) = redumped(outcome, bucket);
+            assert!(new_sequence > *old_sequence);
+            done.push((bucket, *old_sequence, new_sequence));
+        }
+        // THE FRESH RECORD OF EACH BUCKET NAMES EVERY KEY THAT ROUTES TO IT AND HOLDS STATE.
+        let records = on_disk(&engine);
+        missing_from_records = fixture
+            .live_keys
+            .iter()
+            .filter(|name| {
+                let bucket = engine.routing_bucket_for_key(SHARD, name);
+                let newest = records.iter().filter(|record| record.bucket == bucket).max_by_key(|r| r.sequence);
+                !newest.is_some_and(|record| record.keys.contains(name.as_str()))
+            })
+            .cloned()
+            .collect::<BTreeSet<String>>();
+        // THE COLLECTOR TRUNCATES THE OLD RECORDS, and the log is reclaimed so replay cannot rescue a
+        // key the record left out.
+        engine.index_log_store.refresh_meta(SHARD).unwrap();
+        let wal_plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
+        wal_removed = engine.apply_storage_wal_reclaim(wal_plan).wal_records_removed as usize;
+        let mut removed = 0u64;
+        for _ in 0..32 {
+            let plan = engine.storage_wal_reclaim_plan(SHARD, Vec::new(), Vec::new());
+            let report = engine
+                .index_log_store
+                .gc_before_sequence_limited(SHARD, plan.retain_from_index_log_sequence, usize::MAX)
+                .expect("the index log collection failed");
+            removed += report.records_removed as u64;
+            if report.records_removed == 0 {
+                break;
+            }
+        }
+        index_removed = removed;
+        let left = on_disk(&engine);
+        for (bucket, _, new_sequence) in &done {
+            assert!(
+                !left.iter().any(|record| record.bucket == *bucket && record.sequence < *new_sequence),
+                "CONTROL: an older record of bucket {bucket} is still in the log, so the reopen does not need the new one"
+            );
+        }
+        probes = fixture.probes;
+    }
+    let reopened = open(dir.path());
+    let wrong = probes
+        .iter()
+        .filter(|(_, probe)| !probe(&reopened))
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    EveryKindOutcome { wrong, missing_from_records, keys_without_a_block, wal_removed, index_removed }
+}
+
+#[test]
+fn a_bucket_holding_every_kind_of_key_state_survives_a_re_record_and_the_truncation_of_its_old_record() {
+    let outcome = every_kind_through_a_re_record(false);
+    println!(
+        "EVERY KIND: wal records removed {}, index records removed {}, {} keys wrong after the reopen",
+        outcome.wal_removed,
+        outcome.index_removed,
+        outcome.wrong.len()
+    );
+    assert!(outcome.wal_removed > 0, "the reclaim removed no WAL record, so a clean reopen proves nothing");
+    assert!(outcome.index_removed > 0, "the collector removed no index record, so a clean reopen proves nothing");
+    assert!(
+        outcome.missing_from_records.is_empty(),
+        "the fresh records leave out keys that hold state: {:?}",
+        outcome.missing_from_records
+    );
+    assert!(outcome.wrong.is_empty(), "keys that read back wrong after the reopen: {:?}", outcome.wrong);
+}
+
+/// The plant takes the record's keys from the block entries only, the source this replaced. It can
+/// show a loss only for a key that holds state and no block entry in its bucket, and the fixture
+/// measures how many of those it has; with none, it asserts only that the plant names exactly the
+/// block keys.
+#[test]
+fn a_re_record_planted_to_use_block_keys_only_leaves_out_the_keys_no_block_names() {
+    let outcome = every_kind_through_a_re_record(true);
+    println!(
+        "EVERY KIND, PLANT: {} keys without a block entry, {} missing from the records, {} wrong after the reopen: {:?}",
+        outcome.keys_without_a_block.len(),
+        outcome.missing_from_records.len(),
+        outcome.wrong.len(),
+        outcome.wrong.iter().take(6).collect::<Vec<_>>()
+    );
+    // What the plant does, exactly: the record names the block keys and no others.
+    assert_eq!(
+        outcome.missing_from_records, outcome.keys_without_a_block,
+        "PLANT: the records name other keys than the block entries do"
+    );
+    if outcome.keys_without_a_block.is_empty() {
+        println!("PLANT SHOWS NO LOSS: every key of this fixture holds a block entry in its bucket");
+    } else {
+        assert!(
+            !outcome.wrong.is_empty(),
+            "PLANT: {} keys had no block entry and were left out of the records, yet every key read back",
+            outcome.keys_without_a_block.len()
+        );
+    }
+}
+
+/// How long a re-record holds the shard's read guard with ONE bucket holding 100,000 strings and
+/// some hashes. Run by hand: `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn the_read_guard_hold_of_a_re_record_at_100k_keys() {
+    const STRINGS: usize = 100_000;
+    const HASHES: usize = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_range(dir.path(), 0, 0);
+    for item in 0..STRINGS {
+        run(&engine, Command::StringSet { key: format!("hold-str-{item:06}"), value: vec![(item % 251) as u8; 32] });
+    }
+    for item in 0..HASHES {
+        run(
+            &engine,
+            Command::HashMultiSet {
+                key: format!("hold-hash-{item:04}"),
+                entries: (0..4).map(|e| (field_name(e), field_value(item, e))).collect(),
+            },
+        );
+    }
+    dump_all(&engine);
+    let bucket = engine.routing_bucket_for_key(SHARD, "hold-str-000000");
+    // The hook runs right after the capture's guard is dropped, so the time to it is the hold.
+    let released_at = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+    let hook_at = std::rc::Rc::clone(&released_at);
+    BEFORE_REDUMP_APPEND.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || hook_at.set(Some(std::time::Instant::now()))));
+    });
+    let started = std::time::Instant::now();
+    let outcome = engine.redump_clean_bucket(SHARD, bucket).unwrap();
+    let total = started.elapsed();
+    let hold = released_at.get().expect("the hook did not run").duration_since(started);
+    redumped(outcome, bucket);
+    println!("REDUMP HOLD ms={} keys={}", hold.as_millis(), STRINGS + HASHES);
+    println!("REDUMP TOTAL ms={} (capture, append and fsync)", total.as_millis());
 }
