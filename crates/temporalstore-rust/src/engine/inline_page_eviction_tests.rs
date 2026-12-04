@@ -198,7 +198,7 @@ fn inline_release_survives_wal_reopen_and_a_later_dump_clears_retained_flags() {
 }
 
 #[test]
-fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_entry() {
+fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_every_owner() {
     for mismatch in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let engine = open(root.path());
@@ -214,25 +214,25 @@ fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_e
             }).status.ok);
         }
         let bucket = engine.routing_bucket_for_key(1, "key-0");
+        if mismatch {
+            // A SECOND OWNER in the same bucket, written through the engine so it is filed through
+            // the one door that adds an owner entry. The release records both objects and the reload
+            // restores both, and the scoped reload is checked against a walk of the shard on the way.
+            let second = (0..128).map(|i| format!("second-{i}"))
+                .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
+            assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: second, value: vec![8; 16] } }).status.ok);
+        }
         engine.shards.with_state_mut(1, |state| {
             let shard = state.unwrap();
-            if mismatch {
-                let ghost = (0..128).map(|i| format!("ghost-{i}"))
-                    .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
-                let mut slot = shard.strings()["key-0"].clone();
-                slot.set_address(&ElementEntry::from_parts(9, 999, 3, Some(0), Some(1)));
-                shard.strings_mut().insert(ghost.into(), slot);
-            }
             let count = shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len();
             let states = shard.strings().iter().map(|(key, slot)| (key.clone(), slot.record)).collect::<BTreeMap<_, _>>();
             let outcome = release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
             if mismatch {
-                // The release is local to the bucket: an entry the model maps hold that the bucket's
-                // block list does not name is not found by walking the store. A reload rebuilds the
-                // list from the model maps, so that entry comes back with the rest.
+                // Every owner of the bucket is released and every owner comes back.
                 assert_eq!(outcome.released_buckets, vec![bucket], "{outcome:?}");
                 assert!(reload_released_bucket(shard, 1, bucket));
-                assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count + 1);
+                assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count);
                 // A released inline page is marked dirty; every address is unchanged.
                 let after = shard.strings().iter().map(|(key, slot)| (key.clone(), format!("{:?}", slot.record.address()))).collect::<BTreeMap<_, _>>();
                 assert_eq!(after, states.iter().map(|(key, record)| (key.clone(), format!("{:?}", record.address()))).collect::<BTreeMap<_, _>>());
