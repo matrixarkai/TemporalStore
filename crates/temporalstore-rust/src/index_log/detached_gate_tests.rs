@@ -97,11 +97,11 @@ fn a_cold_gate_allows_same_shard_and_peer_appends_before_decoding_its_fixed_exte
     let current = store.gate_summary(SHARD, 9);
     assert_eq!(current.records, 17);
     same_counts(current, store.gate_summary_walked(SHARD, 9));
-    let expected = serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap();
+    let expected = format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes();
     assert_eq!(store.read_delta_records(8, 0).unwrap().len(), 1);
     drop(store);
     let reopened = LocalIndexLogStore::new(dir.path());
-    assert_eq!(serde_json::to_vec(&reopened.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+    assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
     assert_eq!(reopened.read_delta_records(8, 0).unwrap().len(), 1);
 }
 
@@ -175,10 +175,10 @@ fn a_roll_during_gate_decode_keeps_the_successor_cache_and_all_records() {
     let current = store.gate_summary(SHARD, 9);
     assert_eq!(current.records, 17);
     same_counts(current, store.gate_summary_walked(SHARD, 9));
-    let expected = serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap();
+    let expected = format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes();
     drop(store);
     let reopened = LocalIndexLogStore::new(dir.path());
-    assert_eq!(serde_json::to_vec(&reopened.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+    assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
 }
 
 #[test]
@@ -239,11 +239,11 @@ fn a_changed_truncation_mark_refuses_old_gate_cache_adoption() {
     let current = store.gate_summary(SHARD, 9);
     assert_eq!((current.records, current.removable_records), (13, 5));
     same_counts(current, store.gate_summary_walked(SHARD, 9));
-    let expected = serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap();
+    let expected = format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes();
     assert_eq!(store.read_delta_records(SHARD, 0).unwrap().len(), 13);
     drop(store);
     let reopened = LocalIndexLogStore::new(dir.path());
-    assert_eq!(serde_json::to_vec(&reopened.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+    assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn a_pending_append_fence_prevents_gate_cache_adoption_without_repairing_its_deb
     let path = index_log_path(dir.path(), SHARD);
     let raw = std::fs::read(&path).unwrap();
     #[cfg(not(unix))]
-    let expected_before = serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap();
+    let expected_before = format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes();
     let captured = store.clone();
     let reached = Arc::new(AtomicBool::new(false));
     let done = Arc::clone(&reached);
@@ -296,7 +296,7 @@ fn a_pending_append_fence_prevents_gate_cache_adoption_without_repairing_its_deb
     let expected = {
         assert_eq!(append(&store, SHARD, "after-repair"), 17);
         assert!(store.stream(SHARD).lock().unwrap().failed_append.is_none());
-        serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap()
+        format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes()
     };
     #[cfg(not(unix))]
     let expected = {
@@ -308,7 +308,7 @@ fn a_pending_append_fence_prevents_gate_cache_adoption_without_repairing_its_deb
     };
     drop(store);
     let reopened = LocalIndexLogStore::new(dir.path());
-    assert_eq!(serde_json::to_vec(&reopened.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+    assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
 }
 
 #[test]

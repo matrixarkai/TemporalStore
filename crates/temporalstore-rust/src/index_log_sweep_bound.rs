@@ -1082,11 +1082,11 @@ fn a_mark_only_sweep_keeps_counts_not_all_retained_payloads() {
                 assert!(peak > 0 && peak < raw.len() / 8,
                     "the collector held {peak} payload bytes over {} active file bytes", raw.len());
             }
-            let expected = serde_json::to_vec(&before[removed..]).unwrap();
-            assert_eq!(serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+            let expected = format!("{:?}", &before[removed..]).into_bytes();
+            assert_eq!(format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
             drop(store);
             let reopened = LocalIndexLogStore::new(dir.path());
-            assert_eq!(serde_json::to_vec(&reopened.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+            assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
         }
     }
 }
@@ -1096,7 +1096,7 @@ fn a_mark_only_sweep_refuses_a_bad_retained_frame_after_its_removal_budget() {
     let _rolling = roll_at(64 * 1024 * 1024);
     let dir = tempfile::tempdir().unwrap();
     let store = seed(dir.path(), 32);
-    let expected = serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap();
+    let expected = format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes();
     let path = index_log_path(dir.path(), SHARD);
     let raw = std::fs::read(&path).unwrap();
     let mut at = 0;
@@ -1121,10 +1121,10 @@ fn a_mark_only_sweep_refuses_a_bad_retained_frame_after_its_removal_budget() {
         assert_eq!(inner.truncated_before(SHARD), 0, "failed validation must not publish a mark");
     }
     std::fs::write(&path, &raw).unwrap();
-    assert_eq!(serde_json::to_vec(&store.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+    assert_eq!(format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
     drop(store);
     let reopened = LocalIndexLogStore::new(dir.path());
-    assert_eq!(serde_json::to_vec(&reopened.read_delta_records(SHARD, 0).unwrap()).unwrap(), expected);
+    assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
     let report = reopened.gc_before_sequence_limited(SHARD, 33, 7).unwrap();
     assert_eq!((report.records_before, report.records_removed, report.records_after), (32, 7, 25));
 }
