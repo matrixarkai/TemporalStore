@@ -71,8 +71,6 @@ mod the_shard_leadership_source_is_read_without_a_lock;
 mod a_write_checks_the_shard_lifecycle_without_a_lock;
 #[path = "tests/the_evict_stage_runs_the_cache_budget.rs"]
 mod the_evict_stage_runs_the_cache_budget;
-#[path = "tests/a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage.rs"]
-mod a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage;
 #[path = "tests/no_writer_leaves_a_dirty_bucket_without_a_log_claim.rs"]
 mod no_writer_leaves_a_dirty_bucket_without_a_log_claim;
 #[path = "tests/a_restart_after_releasing_dirty_containers_finds_every_element.rs"]

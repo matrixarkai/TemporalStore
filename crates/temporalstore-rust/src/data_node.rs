@@ -216,11 +216,6 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_compact_runs: u64,
     #[serde(default)]
     pub storage_manager_index_gc_runs: u64,
-    /// Dumps the reclaim_wal stage took only because a dirty bucket named no write-ahead log
-    /// claim: a bucket re-filed by the periodic value move, which writes no log record and so
-    /// never reaches the byte or record gate on its own.
-    #[serde(default)]
-    pub storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
     /// Dumps the reclaim_wal stage wrote because the index log outgrew max(1 MiB, the last
     /// image) while the write-ahead log's byte gate was still closed. Capped like every dump
     /// that stage writes.
@@ -547,10 +542,6 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
     metrics.insert(
         "storage_manager_index_gc_count".to_string(),
         stats.storage_manager_index_gc_runs,
-    );
-    metrics.insert(
-        "storage_manager_wal_stage_dump_forced_unclaimed_dirty_count".to_string(),
-        stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty,
     );
     metrics.insert(
         "storage_manager_wal_stage_dump_forced_index_log_count".to_string(),
@@ -2556,7 +2547,6 @@ struct MutableRuntimeStats {
     storage_manager_reclaim_block_runs: u64,
     storage_manager_compact_runs: u64,
     storage_manager_index_gc_runs: u64,
-    storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
     storage_manager_wal_stage_dumps_forced_by_index_log: u64,
     storage_manager_wal_stage_manifests_pruned: u64,
     storage_manager_wal_stage_installs_rolled_forward: u64,

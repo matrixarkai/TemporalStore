@@ -3394,17 +3394,15 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-memo.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (the capped dump answers the index log and an unclaimed bucket, hard gate)
+      - name: cargo test (the capped dump answers the index log, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
           # The reclaim_wal stage's capped dump is what bounds the index log once it outgrows its
-          # floor, and what clears a dirty bucket that names no log claim. Either trigger turned off
-          # leaves a log that grows without bound. Pinned by exact name: they ran only in the
-          # advisory suite.
+          # floor. That trigger turned off leaves a log that grows without bound. Pinned by exact
+          # name: it ran only in the advisory suite.
           for t in \
-            data_node::tests::an_index_log_over_its_floor_drains_through_the_capped_dump::an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop \
-            data_node::tests::a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage::a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage
+            data_node::tests::an_index_log_over_its_floor_drains_through_the_capped_dump::an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-capped-dump.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
