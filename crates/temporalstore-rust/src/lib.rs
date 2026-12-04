@@ -271,7 +271,7 @@ pub const START_ROUTING_BUCKET_ENV_NAMES: &[&str] =
 pub const END_ROUTING_BUCKET_ENV_NAMES: &[&str] =
     &["TS_SHARD_END_ROUTING_BUCKET", "TS_SHARD_END_ROUTING_SLOT"];
 
-pub use index_log::{IndexLogRecord, IndexLogStats, LocalIndexLogStore};
+pub use index_log::{IndexLogStats, LocalIndexLogStore};
 pub use ingestion::{
     dead_letter_export_report, flink_production_checkpoint_handshake_report,
     ingestion_readiness_report, kafka_consumer_group_runtime_report,
