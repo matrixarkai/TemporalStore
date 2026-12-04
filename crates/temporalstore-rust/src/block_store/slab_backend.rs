@@ -208,7 +208,7 @@ pub(crate) struct CountedSlabRead<'a> {
 }
 
 impl<'a> CountedSlabRead<'a> {
-    fn of(bytes: Vec<u8>, tally: &'a mut BlockStoreReadTally) -> Self {
+    pub(super) fn of(bytes: Vec<u8>, tally: &'a mut BlockStoreReadTally) -> Self {
         let physical_bytes = bytes.len() as u64;
         tally.bytes = tally.bytes.saturating_add(physical_bytes);
         tally.reads = tally.reads.saturating_add(1);
