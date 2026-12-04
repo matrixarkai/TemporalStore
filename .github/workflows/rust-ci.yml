@@ -2326,6 +2326,21 @@ jobs:
               engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_write_its_records_only_with_a_frontier_loses_the_hash \
               engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_whose_record_append_fails_leaves_its_buckets_dirty \
               engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_append_after_the_clear_leaves_its_buckets_clean_with_no_record \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dumped_string_bucket_reads_back_after_its_older_records_are_collected \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dumped_hash_bucket_reads_back_after_its_older_records_are_collected \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dumped_set_bucket_reads_back_after_its_older_records_are_collected \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dumped_zset_bucket_reads_back_after_its_older_records_are_collected \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dumped_list_bucket_reads_back_after_its_older_records_are_collected \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dumped_hash_carries_every_field_row_and_loses_none_on_reopen \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dump_planted_to_carry_no_element_row_loses_the_fields \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dump_after_a_compaction_relocation_keeps_the_strings_at_the_address_compaction_gave \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_write_after_a_re_dump_replays_exactly_once_after_a_reopen \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dump_planted_to_stamp_above_its_state_loses_the_write_after_it \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_compare_and_append_with_a_stale_expectation_appends_nothing \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dump_that_loses_the_compare_appends_nothing_and_the_newer_record_stands \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_dump_planted_to_append_without_the_compare_lets_the_older_capture_win \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_dirty_bucket_is_skipped_and_nothing_is_appended \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_bucket_with_no_resident_blocks_and_an_unloaded_shard_are_skipped \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_no_dirty_bucket_with_an_unknown_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_planted_to_claim_nothing_leaves_a_dirty_bucket_with_no_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_a_bucket_already_dirty_at_claim_zero_unknown \

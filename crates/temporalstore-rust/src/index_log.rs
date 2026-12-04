@@ -2759,11 +2759,12 @@ struct IndexStreamHandle {
     /// record from anything but this cache would drop the fields the other writers own. Taken
     /// BEFORE the stream lock and never while holding it.
     meta: Arc<Mutex<Option<MetaItem>>>,
-    /// `(index-log sequence, dumped WAL sequence)` of the bucket dump records not yet known to be
-    /// under the base, oldest first: what the index-log collector must keep. Seeded by the load's
-    /// fold and extended by every append; pruned against the base's anchor when read. A leaf lock:
-    /// nothing else is taken while it is held.
-    bucket_dumps: Arc<Mutex<Vec<(u64, u64)>>>,
+    /// `(routing bucket, index-log sequence, dumped WAL sequence)` of the bucket dump records not
+    /// yet known to be under the base, oldest first: what the index-log collector must keep. Seeded
+    /// by the load's fold and extended by every append; pruned against the base's anchor when read.
+    /// A leaf lock: nothing else is taken while it is held. It may be taken while the stream lock is
+    /// held (the compare-and-append does), never the other way round.
+    bucket_dumps: Arc<Mutex<Vec<(u32, u64, u64)>>>,
 }
 
 #[derive(Debug)]
@@ -3734,15 +3735,16 @@ impl LocalIndexLogStore {
             .get(&shard_id).expect("stream registered above").meta)
     }
 
-    fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u64, u64)>>> {
+    fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u32, u64, u64)>>> {
         let _ = self.stream(shard_id);
         Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
             .get(&shard_id).expect("stream registered above").bucket_dumps)
     }
 
     /// Replace what the store knows of the shard's bucket dump records above its base: the load's
-    /// fold calls this with every record it folded.
-    pub fn note_bucket_dumps_above_base(&self, shard_id: ShardId, records: Vec<(u64, u64)>) {
+    /// fold calls this with every record it folded, as (routing bucket, index-log sequence, dumped
+    /// WAL sequence).
+    pub fn note_bucket_dumps_above_base(&self, shard_id: ShardId, records: Vec<(u32, u64, u64)>) {
         *self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned") = records;
     }
 
@@ -3752,14 +3754,72 @@ impl LocalIndexLogStore {
         !self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").is_empty()
     }
 
+    /// The shard's truncation mark: every record below it is gone from the log. Read under the
+    /// stream lock and released BEFORE the ledger lock is taken, the order an append takes them in
+    /// reversed would deadlock.
+    fn truncation_mark_for_ledger(&self, shard_id: ShardId) -> u64 {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        inner.truncated_before(shard_id)
+    }
+
     /// The index-log sequence of the oldest bucket dump record above a base at `base_anchor`: the
     /// load needs it and every record after it, so the collector must keep them. Records at or
     /// below the anchor are in the base and are forgotten here.
     pub fn first_bucket_dump_above(&self, shard_id: ShardId, base_anchor: u64) -> Option<u64> {
+        let mark = self.truncation_mark_for_ledger(shard_id);
         let slot = self.bucket_dump_slot(shard_id);
         let mut noted = slot.lock().expect("bucket dump list poisoned");
-        noted.retain(|(_, dumped_wal_sequence)| *dumped_wal_sequence > base_anchor);
-        noted.iter().map(|(sequence, _)| *sequence).min()
+        // A record below the collector's truncation mark is gone from the log: forget it.
+        noted.retain(|(_, sequence, dumped_wal_sequence)| *dumped_wal_sequence > base_anchor && *sequence >= mark);
+        noted.iter().map(|(_, sequence, _)| *sequence).min()
+    }
+
+    /// For each bucket with a noted record above the base, that bucket's OLDEST such record, as
+    /// (routing bucket, index-log sequence); oldest first, at most `limit`. These are the records
+    /// pinning the log prefix, and the buckets a re-dump would release it by.
+    pub fn oldest_noted_bucket_records(
+        &self,
+        shard_id: ShardId,
+        limit: usize,
+        base_anchor: u64,
+    ) -> Vec<(u32, u64)> {
+        let mark = self.truncation_mark_for_ledger(shard_id);
+        let slot = self.bucket_dump_slot(shard_id);
+        let mut noted = slot.lock().expect("bucket dump list poisoned");
+        noted.retain(|(_, sequence, _)| *sequence >= mark);
+        let mut oldest: BTreeMap<u32, u64> = BTreeMap::new();
+        for (routing_bucket, sequence, dumped_wal_sequence) in noted.iter() {
+            if *dumped_wal_sequence <= base_anchor {
+                continue;
+            }
+            let entry = oldest.entry(*routing_bucket).or_insert(*sequence);
+            *entry = (*entry).min(*sequence);
+        }
+        let mut rows: Vec<(u32, u64)> = oldest.into_iter().collect();
+        rows.sort_by_key(|(routing_bucket, sequence)| (*sequence, *routing_bucket));
+        rows.truncate(limit);
+        rows
+    }
+
+    /// The highest noted record sequence of one bucket, or `None` when none is noted.
+    pub fn latest_noted_bucket_record(&self, shard_id: ShardId, routing_bucket: u32) -> Option<u64> {
+        let slot = self.bucket_dump_slot(shard_id);
+        let noted = slot.lock().expect("bucket dump list poisoned");
+        noted
+            .iter()
+            .filter(|(bucket, _, _)| *bucket == routing_bucket)
+            .map(|(_, sequence, _)| *sequence)
+            .max()
+    }
+
+    /// Forget one bucket's noted records at or below `sequence`: a newer record of the bucket
+    /// supersedes them, so the collector no longer has to keep what they pinned.
+    pub fn forget_bucket_records_through(&self, shard_id: ShardId, routing_bucket: u32, sequence: u64) {
+        let slot = self.bucket_dump_slot(shard_id);
+        slot.lock()
+            .expect("bucket dump list poisoned")
+            .retain(|(bucket, noted_sequence, _)| *bucket != routing_bucket || *noted_sequence > sequence);
     }
 
     /// The last meta record in the shard's log, whatever it carries.
@@ -4020,7 +4080,44 @@ impl LocalIndexLogStore {
         }
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        // The ledger is extended while the stream lock is still held, so the compare-and-append
+        // below never sees a record that is in the log and not yet in the ledger.
+        self.append_bucket_dumps_locked(shard_id, &mut inner, dumps)
+    }
+
+    /// The same append for ONE bucket's record, only if no newer record of that bucket is noted
+    /// than the one the caller built it against: `expected_latest` is
+    /// [`Self::latest_noted_bucket_record`] as it stood when the caller captured the state. The
+    /// compare, the append and the ledger extension happen under the stream lock, which every
+    /// appender of bucket records takes, so no record of the bucket can land between them.
+    /// Returns the new record's sequence, or `None` when a newer record exists (nothing is
+    /// written) or when the log is not recording (bulk ingest).
+    pub fn append_bucket_dump_if_latest(
+        &self,
+        shard_id: ShardId,
+        dump: BucketDump,
+        expected_latest: Option<u64>,
+    ) -> Result<Option<u64>, IndexLogError> {
+        if bulk_ingest_mode() || !indexlog_enabled() {
+            return Ok(None);
+        }
+        let routing_bucket = dump.routing_bucket;
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        if self.latest_noted_bucket_record(shard_id, routing_bucket) != expected_latest {
+            return Ok(None);
+        }
+        let sequences = self.append_bucket_dumps_locked(shard_id, &mut inner, vec![dump])?;
+        Ok(sequences.last().copied())
+    }
+
+    fn append_bucket_dumps_locked(
+        &self,
+        shard_id: ShardId,
+        inner: &mut IndexLogInner,
+        dumps: Vec<BucketDump>,
+    ) -> Result<Vec<u64>, IndexLogError> {
+        flush_queued_locked(inner)?;
         inner.ensure_root()?;
         let mut last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -4035,7 +4132,7 @@ impl LocalIndexLogStore {
         let mut noted = Vec::with_capacity(count);
         for (position, dump) in dumps.into_iter().enumerate() {
             let (mut active, active_len) = active_index_log(&inner.root, shard_id);
-            let cached_span = active_span_at(&inner, shard_id, &active, active_len);
+            let cached_span = active_span_at(&*inner, shard_id, &active, active_len);
             let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
             let rolled = sealed.is_some();
             if let Some(span) = sealed {
@@ -4044,6 +4141,7 @@ impl LocalIndexLogStore {
             }
             let next_sequence = last_sequence.saturating_add(1);
             let record_dumped_wal_sequence = dump.dumped_wal_sequence;
+            let record_routing_bucket = dump.routing_bucket;
             let record = BucketDumpRecord {
                 shard_id,
                 sequence: next_sequence,
@@ -4072,7 +4170,7 @@ impl LocalIndexLogStore {
                 .note(bytes.len() as u64, record.items.len() as u64);
             inner.last_sequence_by_shard.insert(shard_id, next_sequence);
             note_active_append(
-                &mut inner,
+                &mut *inner,
                 shard_id,
                 &active,
                 if rolled { 0 } else { active_len },
@@ -4083,9 +4181,8 @@ impl LocalIndexLogStore {
             );
             last_sequence = next_sequence;
             sequences.push(next_sequence);
-            noted.push((next_sequence, record_dumped_wal_sequence));
+            noted.push((record_routing_bucket, next_sequence, record_dumped_wal_sequence));
         }
-        drop(inner);
         self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").extend(noted);
         Ok(sequences)
     }
@@ -7154,8 +7251,8 @@ mod tests {
     /// then returns Some(11) rather than Some(12).
     #[test]
     fn a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept() {
-        // (index-log sequence, dumped WAL sequence)
-        const NOTED: [(u64, u64); 3] = [(10, 99), (11, 100), (12, 101)];
+        // (routing bucket, index-log sequence, dumped WAL sequence)
+        const NOTED: [(u32, u64, u64); 3] = [(0, 10, 99), (0, 11, 100), (0, 12, 101)];
         // (base anchor, the oldest record the collector must keep)
         let cases = [
             (98, Some(10)),  // all three are above a base this old

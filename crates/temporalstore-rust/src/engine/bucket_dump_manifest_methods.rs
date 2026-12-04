@@ -126,6 +126,46 @@ pub(crate) fn stop_bucket_dump_prune_after_first_phase_for_test(stop: bool) {
     STOP_PRUNE_AFTER_FIRST_PHASE.with(|cell| cell.set(stop));
 }
 
+/// ONE BUCKET'S DUMP RECORD, built from a captured state: the blocks and the per-key state of
+/// `keys`, stamped with the WAL sequence the state reflects. The dump and the single-bucket re-dump
+/// both build their records here, so the two cannot drift.
+pub(super) fn build_bucket_dump(
+    state: &ShardState,
+    routing_bucket: u32,
+    dumped_wal_sequence: u64,
+    keys: &[String],
+    start: u32,
+    end: u32,
+) -> crate::index_log::BucketDump {
+    crate::index_log::BucketDump {
+        routing_bucket,
+        dumped_wal_sequence,
+        items: super::collect_command_index_items(state, keys, start, end),
+        key_states: {
+            // AND EVERY ELEMENT ROW OF EACH CONTAINER KEY. The fold restores a
+            // hash's fields and a set's, sorted set's or list's members from the
+            // carried rows (`fold_carried_container_elements`); the blocks alone
+            // do not rebuild them. A base image carried these rows, and a dump
+            // writes no base, so without them a reload after the log is trimmed
+            // finds the container empty.
+            let mut key_states = super::capture_key_states(state, keys);
+            #[cfg(test)]
+            let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let carry = true;
+            if carry {
+                let elements = super::every_container_element_of(state, keys);
+                key_states.extend(
+                    super::capture_container_element_states(state, &elements)
+                        .into_iter()
+                        .map(crate::index_log::KeyState::from),
+                );
+            }
+            key_states
+        },
+    }
+}
+
 /// Most fallback retirements a dump applies under one write hold of the shard.
 pub(super) const RETIREMENTS_PER_HOLD: usize = 1024;
 
@@ -569,33 +609,9 @@ impl TemporalEngine {
                     if keys.is_empty() {
                         return None;
                     }
-                    Some(crate::index_log::BucketDump {
-                        routing_bucket,
-                        dumped_wal_sequence,
-                        items: super::collect_command_index_items(&dump_index_state, &keys, start, end),
-                        key_states: {
-                            // AND EVERY ELEMENT ROW OF EACH CONTAINER KEY. The fold restores a
-                            // hash's fields and a set's, sorted set's or list's members from the
-                            // carried rows (`fold_carried_container_elements`); the blocks alone
-                            // do not rebuild them. A base image carried these rows, and a dump
-                            // writes no base, so without them a reload after the log is trimmed
-                            // finds the container empty.
-                            let mut key_states = super::capture_key_states(&dump_index_state, &keys);
-                            #[cfg(test)]
-                            let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
-                            #[cfg(not(test))]
-                            let carry = true;
-                            if carry {
-                                let elements = super::every_container_element_of(&dump_index_state, &keys);
-                                key_states.extend(
-                                    super::capture_container_element_states(&dump_index_state, &elements)
-                                        .into_iter()
-                                        .map(crate::index_log::KeyState::from),
-                                );
-                            }
-                            key_states
-                        },
-                    })
+                    Some(build_bucket_dump(
+                        &dump_index_state, routing_bucket, dumped_wal_sequence, &keys, start, end,
+                    ))
                 })
                 .collect()
         } else {

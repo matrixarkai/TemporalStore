@@ -786,7 +786,7 @@ impl TemporalEngine {
         let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
         let mut dumped = FoldedBucketDumps::default();
         let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
-        let mut above_base: Vec<(u64, u64)> = Vec::new();
+        let mut above_base: Vec<(u32, u64, u64)> = Vec::new();
         #[cfg(test)]
         let ignore = IGNORE_BUCKET_RECORDS_AT_LOAD.with(std::cell::Cell::get);
         #[cfg(not(test))]
@@ -805,7 +805,7 @@ impl TemporalEngine {
             if ignore || record.dumped_wal_sequence <= base_anchor {
                 return;
             }
-            above_base.push((record.sequence, record.dumped_wal_sequence));
+            above_base.push((record.routing_bucket, record.sequence, record.dumped_wal_sequence));
             let mut covered: std::collections::BTreeSet<String> = record
                 .key_states
                 .iter()
