@@ -306,7 +306,8 @@ fn uncovered_dirty_log_pins_agree_with_full_reclaim_refusal() {
             });
             crate::engine::reset_live_block_scan_entries();
             let pinned = engine.periodic_wal_reclaim_is_pinned(1);
-            assert_eq!(pinned, wal <= 1 || index == 0, "wal={wal} index={index}");
+            // An index claim of 0 is no longer "unknown": only a log claim at or below 1 pins.
+            assert_eq!(pinned, wal <= 1, "wal={wal} index={index}");
             assert_eq!(crate::engine::live_block_scan_entries(), 0);
             if pinned {
                 let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
@@ -352,10 +353,14 @@ fn covered_clean_and_stale_dirty_membership_do_not_supply_a_log_pin() {
         state.unwrap().bucket_index.bucket_map
             .get_mut(&pin).unwrap().set_dirty(true);
     });
-    let manifest = engine.create_bucket_dump_manifest(1, vec![pin]).unwrap();
+    // A bare manifest writer records no frontier and covers nothing; a dump that completes does.
+    let bare = engine.create_bucket_dump_manifest(1, vec![pin]).unwrap();
+    assert!(bare.bucket_summaries.iter().any(|summary| summary.routing_bucket == pin));
+    assert!(engine.periodic_wal_reclaim_is_pinned(1), "a bare manifest does not release a pin");
+    assert!(engine.storage_dump_wal_sequence(1).is_none());
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, vec![pin], true).unwrap();
     assert!(manifest.bucket_summaries.iter().any(|summary| summary.routing_bucket == pin));
-    assert!(!engine.periodic_wal_reclaim_is_pinned(1));
-    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+    assert!(engine.storage_dump_wal_sequence(1).is_some_and(|frontier| frontier > 0));
     assert!(!engine.periodic_wal_reclaim_is_pinned(1));
     assert!(!engine.periodic_wal_reclaim_is_pinned(999));
 }
@@ -383,9 +388,10 @@ fn periodic_page_log_declines_a_proven_pin_and_retries_after_dump() {
             let other = *nodes.keys().find(|bucket| **bucket != pin).unwrap();
             (pin, other)
         });
-        let manifest = engine.create_bucket_dump_manifest(1, vec![other]).unwrap();
-        engine.clear_dumped_bucket_dirty_state(1, &manifest);
-        assert!(engine.storage_dump_wal_sequence(1).unwrap() > 0);
+        // No dump has recorded a frontier, so the first bucket's claim is a proven pin. Once a
+        // dump records one it bounds every unknown claim and the attempt is no longer declined.
+        let _ = other;
+        assert!(engine.storage_dump_wal_sequence(1).is_none());
         assert!(engine.periodic_wal_reclaim_is_pinned(1));
         assert!(!engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new()).safe_to_reclaim);
         let runtime = crate::data_node::DataNodeRuntime::new_without_workers_with_options(
@@ -403,15 +409,14 @@ fn periodic_page_log_declines_a_proven_pin_and_retries_after_dump() {
         let report = runtime.run_storage_manager_once(1, options.clone());
         assert!(report.status.ok, "{report:?}");
         assert_eq!(storage_plan_build_counts().1, before, "blocked page check built a full plan");
-        let manifest = engine.create_bucket_dump_manifest(1, vec![pin]).unwrap();
-        engine.clear_dumped_bucket_dirty_state(1, &manifest);
+        engine.create_bucket_dump_manifest_and_clear(1, vec![pin], true).unwrap();
         // Fully publish the rest so no other unknown claim can stand in for the first pin.
         let buckets = engine.shards.with_state(1, |state| {
             state.unwrap().bucket_index.bucket_map.dirty_buckets().iter().copied().collect::<Vec<_>>()
         });
         assert!(!buckets.is_empty());
-        let manifest = engine.create_bucket_dump_manifest(1, buckets).unwrap();
-        engine.clear_dumped_bucket_dirty_state(1, &manifest);
+        engine.create_bucket_dump_manifest_and_clear(1, buckets, true).unwrap();
+        assert!(engine.storage_dump_wal_sequence(1).is_some_and(|frontier| frontier > 0));
         assert!(!engine.periodic_wal_reclaim_is_pinned(1));
         let before = storage_plan_build_counts().1;
         let report = runtime.run_storage_manager_once(1, options);
@@ -500,6 +505,7 @@ fn wal_reclaim_refuses_a_plan_from_before_a_durable_base_replacement() {
         assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![value; 4096]) });
     }
 }
+
 thread_local! {
     static BEFORE_WAL_RECLAIM_TRUNCATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>>
         = const { std::cell::RefCell::new(None) };

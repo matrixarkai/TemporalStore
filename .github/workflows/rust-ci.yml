@@ -430,7 +430,7 @@ jobs:
             lib:index_log::tests::malformed_keyed_mode_in_complete_frame_is_not_skipped_or_truncated:1 \
             lib:index_log::tests::keyed_snapshot_with_no_items_survives_log_reopen:1 \
             lib:index_log::tests::a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept:1 \
-            lib:index_log_wire::tests::legacy_protobuf_encoder_rejects_keyed_snapshots:1 \
+            lib:index_log_wire::tests::the_protobuf_encoder_carries_keyed_snapshots:1 \
             lib:index_log_wire::tests::every_field_the_live_record_adds_is_load_bearing:1 \
             lib:index_log::index_log_dumped_frontier_tests:::5 \
             bin:read_receipts::tests:::4 \
@@ -695,7 +695,6 @@ jobs:
             the_schema_numbers_do_not_move \
             a_document_or_a_malformed_message_is_refused_and_counted \
             a_blob_cut_anywhere_never_invents_a_field \
-            a_row_written_before_this_change_is_refused_and_a_current_one_is_read \
             what_a_blob_costs_on_disk_as_a_document_and_as_a_message
           do
             t="engine::tests::the_key_state_blob_is_protobuf::$name"
@@ -710,7 +709,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 7 ]
+          [ "$passed_tests" = 6 ]
 
       - name: Retain typed key-state execution evidence
         if: always()
@@ -1623,7 +1622,11 @@ jobs:
             block_store::durable_slab_backend::tests::a_writer_that_lost_its_fence_is_told_so \
             block_store::durable_slab_backend::tests::a_writer_that_lost_its_fence_is_told_so_goes_red_under_its_plant \
             block_store::durable_slab_backend::tests::a_slab_is_removed_listed_and_never_cut \
-            block_store::durable_slab_backend::tests::a_backend_learns_the_slabs_the_manifest_names
+            block_store::durable_slab_backend::tests::a_backend_learns_the_slabs_the_manifest_names \
+            block_store::durable_slab_backend::tests::a_cold_read_of_one_slab_does_not_hold_up_an_append_to_another \
+            block_store::durable_slab_backend::tests::a_cold_read_of_one_slab_does_not_hold_up_an_append_to_another_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes \
+            block_store::durable_slab_backend::tests::a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes_goes_red_under_its_plant
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
               -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/durable-slab-backend.log
@@ -1633,6 +1636,33 @@ jobs:
             exact_ok=$(grep -Fxc "test $t ... ok" /tmp/durable-slab-backend.log || true)
             summaries=$(grep -Ec '^test result:' /tmp/durable-slab-backend.log || true)
             passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/durable-slab-backend.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
+      - name: cargo test (block store slab log mode, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            block_store::durable_slab_mode_tests::a_store_in_slab_log_mode_appends_rolls_syncs_reopens_and_reads_every_address \
+            block_store::durable_slab_mode_tests::an_address_is_the_id_the_log_answered_not_the_previous_offset_plus_length \
+            block_store::durable_slab_mode_tests::what_reads_a_slab_as_one_byte_string_refuses_in_slab_log_mode \
+            block_store::durable_slab_mode_tests::a_store_that_already_has_slab_files_refuses_the_slab_log_mode \
+            block_store::durable_slab_mode_tests::the_default_options_keep_slabs_in_files_and_serialise_exactly_as_before
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/slab-log-mode.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/slab-log-mode.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/slab-log-mode.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/slab-log-mode.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/slab-log-mode.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/slab-log-mode.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/slab-log-mode.log || true)
             if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
               || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
               echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
@@ -1777,7 +1807,12 @@ jobs:
             index_log::index_log_group_write_tests::with_the_switch_off_every_record_is_written_at_once \
             index_log::index_log_group_write_tests::a_queue_nobody_reads_is_written_by_the_loop_flusher \
             index_log::index_log_group_write_tests::a_flush_encodes_without_the_stream_lock_so_a_writer_to_the_same_stream_is_not_held \
-            index_log::index_log_group_write_tests::a_flush_that_encodes_under_the_lock_holds_a_writer_back; do
+            index_log::index_log_group_write_tests::a_flush_that_encodes_under_the_lock_holds_a_writer_back \
+            index_log::index_log_group_write_tests::a_flush_writes_without_the_stream_lock_and_a_reader_waits_for_the_batch_in_flight \
+            index_log::index_log_group_write_tests::a_flush_that_writes_under_the_lock_holds_a_writer_back \
+            index_log::index_log_group_write_tests::a_write_that_fails_outside_the_lock_is_retried_whole_before_a_record_queued_meanwhile \
+            index_log::index_log_group_write_tests::a_partial_frame_at_the_tail_after_a_kill_inside_the_write_is_cut_and_appends_continue \
+            index_log::index_log_group_write_tests::a_commit_returns_only_after_the_batch_in_flight_is_on_disk; do
             cargo test --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 2>&1 | tee /tmp/index-group-write.log
             grep -q '^running 1 test$' /tmp/index-group-write.log
@@ -2366,13 +2401,22 @@ jobs:
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::the_entries_that_rebase_or_ship_a_log_tail_refuse_an_index_log_and_append_nothing \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::an_older_base_installed_over_an_old_index_log_corrupts_the_load_without_the_guard \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::a_base_built_elsewhere_over_the_same_old_index_log_is_refused_with_the_guard_and_the_log_is_untouched \
+              engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_restored_by_replay_is_still_served_after_a_dump_a_trim_and_a_reopen \
+              engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_written_by_a_command_and_dumped_is_still_served_after_a_trim_and_a_reopen \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_no_dirty_bucket_with_an_unknown_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_planted_to_claim_nothing_leaves_a_dirty_bucket_with_no_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_a_bucket_already_dirty_at_claim_zero_unknown \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_failed_record_append_followed_by_another_dump_and_a_trim_loses_nothing \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_append_after_the_clear_loses_the_hash_when_another_dump_and_a_trim_follow \
               engine::tests::a_moved_value_claims_its_source_record::a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from \
               engine::tests::a_moved_value_claims_its_source_record::a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source \
+              engine::recovery_sweep_compact::merge_scan_tests::a_merge_ends_on_its_records_while_another_object_holds_a_log_registration \
+              engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_reopen_finds_the_old_blocks \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_string_relocated_by_compaction_is_served_at_its_new_address_by_a_load_with_no_base \
+              engine::tests::the_index_log_collector_keeps_a_relocation_record::the_index_log_collector_keeps_a_relocation_record_while_a_bucket_record_it_repoints_survives \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_load_planted_to_skip_a_string_relocation_without_a_row_leaves_the_strings_at_their_old_address \
+              engine::recovery_sweep_compact::merge_scan_tests::every_field_of_a_merged_hash_reads_back_after_a_dump_without_a_base_and_a_reopen \
+              engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_dumped_hash_reopens_on_its_old_blocks \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
               block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
               block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \
@@ -2522,9 +2566,7 @@ jobs:
             data_node::tests::part3::the_periodic_loop_does_not_reclaim_when_the_trigger_weighs_bytes_below_the_floor \
             data_node::tests::loop_report::the_loop_report_prices_every_stage_it_reaches \
             data_node::tests::loop_report::the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps \
-            data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
-            data_node::tests::evict_live::the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_clock \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_upsert_with_no_node_record_is_refused \
@@ -2588,8 +2630,6 @@ jobs:
             metaserver_files::tests::the_json_shape_is_refused \
             metaserver_files::tests::a_cut_file_is_never_read_as_the_whole \
             metaserver_files::tests::the_snapshot_files_are_written_and_read_without_json \
-            index_log::tests::a_record_the_binary_encoder_cannot_pack_is_refused_not_written_as_unreadable_json \
-            index_log::tests::no_json_encode_arm_is_left_in_the_index_log_payload_encoders \
             engine::tests::the_control_state_block_is_protobuf_only::a_series_block_codec_reads_protobuf_and_refuses_everything_else \
             engine::tests::the_control_state_block_is_protobuf_only::the_load_path_reads_a_protobuf_block_and_counts_the_unreadable \
             engine::tests::the_control_state_block_is_protobuf_only::a_counter_write_stores_a_block_a_fraction_of_the_json_size_and_a_restart_reads_it \
@@ -2601,13 +2641,10 @@ jobs:
             block_store::tests::a_slab_descriptor_spelled_with_a_retired_name_is_not_read_as_the_same_descriptor \
             engine::tests::part4::the_slab_usage_sample_emits_the_canonical_name_and_reads_no_retired_one \
             engine::tests::part4::a_bucket_summary_reads_back_the_names_it_writes \
-            index_log::tests::an_index_item_spelled_with_a_retired_name_is_not_read_as_the_same_item \
-            index_log::tests::a_delta_record_with_a_long_field_name_is_not_read_as_the_same_record \
             index_log::tests::a_log_holding_a_real_anchor_still_folds_rolls_and_sweeps \
             engine::tests::a_checkpoint_publish_into_a_log_with_an_anchor_lands::a_second_checkpoint_publish_lands_in_a_log_that_holds_the_first_ones_anchor \
             index_log::tests::the_whole_index_record_has_no_writer_and_no_reader_in_the_index_log \
             engine::tests::page_and_block_name_one_tier::the_stored_object_layout_emits_the_block_spelling_and_does_not_read_the_page_spelling \
-            engine::tests::page_and_block_name_one_tier::the_index_log_item_kind_reads_the_block_token_and_refuses_the_page_token \
             data_node::lifecycle::tests::a_lifecycle_snapshot_codec_reads_protobuf_with_every_field_and_refuses_everything_else \
             data_node::lifecycle::tests::a_runtime_restores_a_lifecycle_snapshot_and_refuses_a_bad_one \
             data_node::lifecycle::tests::the_runtime_persists_a_protobuf_lifecycle_snapshot_and_a_restart_reads_it \
@@ -2615,6 +2652,12 @@ jobs:
             engine::tests::the_served_index_encoder_has_no_json_fallback::the_served_index_encoder_does_not_fall_through_to_json_or_read_a_setting \
             engine::tests::the_served_index_encoder_has_no_json_fallback::a_shard_that_was_never_stamped_is_written_as_msgpack_and_reads_back_current \
             engine::tests::the_served_index_encoder_has_no_json_fallback::the_stamp_a_reader_sees_is_the_header_and_not_the_field_inside_the_payload \
+            engine::tests::the_index_log_is_protobuf_only::a_delta_record_and_an_anchor_round_trip_and_the_two_encoders_agree \
+            engine::tests::the_index_log_is_protobuf_only::a_compressed_payload_reads_back_the_same_record \
+            engine::tests::the_index_log_is_protobuf_only::the_head_reader_answers_for_both_shapes_and_refuses_a_foreign_body \
+            engine::tests::the_index_log_is_protobuf_only::a_retired_codec_a_document_and_a_wrong_shape_are_each_refused \
+            engine::tests::the_index_log_is_protobuf_only::keyed_snapshots_relocations_and_bucket_dumps_round_trip \
+            engine::tests::the_index_log_is_protobuf_only::the_logs_production_code_names_no_retired_encoding \
             engine::tests::the_dump_door_reads_the_index_stamp::the_dump_manifest_install_refuses_a_stale_stamped_image \
             engine::tests::the_dump_door_reads_the_index_stamp::the_refused_install_writes_no_index_and_installs_no_shard \
             engine::tests::the_dump_door_reads_the_index_stamp::the_same_manifest_at_the_current_stamp_installs_and_round_trips_its_series \

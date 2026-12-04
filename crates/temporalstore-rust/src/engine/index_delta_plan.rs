@@ -64,14 +64,6 @@ impl BatchIndexDeltaPlan {
                 true.into(),
             );
         }
-        // The legacy protobuf schema cannot name replacement keys. Preserve its existing
-        // whole-batch semantics rather than fail a write or discard replacement information.
-        if crate::index_log::index_log_protobuf_enabled() {
-            return (
-                collect_command_index_items(shard, all_keys, start, end),
-                false.into(),
-            );
-        }
         // A mixed record retains snapshot treatment for trims and deadline changes.
         self.snapshot_keys.extend(self.changed_state_keys);
         self.upserts

@@ -159,11 +159,19 @@ impl BlockStore {
             let mut inner = self.catalog();
             let dirty = inner.relaxed_dirty;
             if dirty {
-                let path = slab_path_of(&inner.root, None, inner.block_slab_id);
-                inner.unlocked(|| {
-                    crate::served_storage::open_append_existing(&path)?.sync_data()?;
-                    Ok(())
-                })?;
+                if let Some(backend) = self.read_view.slab_log.clone() {
+                    let slab = inner.block_slab_id;
+                    inner.unlocked(|| {
+                        backend.sync(slab)?;
+                        Ok(())
+                    })?;
+                } else {
+                    let path = slab_path_of(&inner.root, None, inner.block_slab_id);
+                    inner.unlocked(|| {
+                        crate::served_storage::open_append_existing(&path)?.sync_data()?;
+                        Ok(())
+                    })?;
+                }
             }
             if dirty || inner.manifest_requested > inner.manifest_committed {
                 inner.persist_slab_manifest_counted()?;
@@ -185,6 +193,17 @@ impl BlockStore {
             }
         }
         Ok(())
+    }
+
+    /// The slab target for a roll decision. On a slab log it is capped so the last record id of a
+    /// slab still fits in the address word's low half.
+    fn slab_target_bytes(&self) -> u64 {
+        let target = effective_block_slab_target_bytes();
+        if self.read_view.slab_log.is_some() {
+            target.min(crate::durable_log::max_slab_log_target_bytes())
+        } else {
+            target
+        }
     }
 
     pub fn append(&self, bytes: &[u8]) -> Result<ElementEntry, BlockStoreError> {
@@ -230,7 +249,7 @@ impl BlockStore {
             inner.unlocked(|| Ok(crate::served_storage::create_dir_all(&root)?))?;
             inner.root_created = true;
         }
-        let slab_target_bytes = effective_block_slab_target_bytes();
+        let slab_target_bytes = self.slab_target_bytes();
         let block_id = u64::from(block_ordinal);
         // ENCODED ONCE, INCLUDING ACROSS A ROLL. This used to re-encode the whole record after
         // rolling, to restamp the slab id it was landing in -- a slab id `encode_block_record`
@@ -242,12 +261,46 @@ impl BlockStore {
         // it re-encoded for a field nothing keeps, not because it cost anything.
         let options = inner.owned_directory.options();
         let record = inner.unlocked(|| encode_block_record(bytes, block_id, object_id, routing_bucket, options))?;
+        // A slab log reopened after a restart starts the write position at the log's own length.
+        if let Some(backend) = self.read_view.slab_log.clone() {
+            if inner.write_offset == 0 {
+                let slab = inner.block_slab_id;
+                inner.write_offset = inner.unlocked(|| Ok(backend.len(slab).unwrap_or(0)))?;
+            }
+        }
         if should_roll_before_append(
             inner.write_offset,
             record.bytes.len() as u64,
             slab_target_bytes,
         ) {
             roll_slab_inner(&mut inner, &mut retired)?;
+        }
+        if let Some(backend) = self.read_view.slab_log.clone() {
+            // SLAB LOG MODE. One record is one log record, and the address's offset is the id the
+            // log answers, which is not the previous offset plus the previous length: footers and
+            // framing count. So the address is built AFTER the append, from what it answered.
+            let slab = inner.block_slab_id;
+            let record_len = record.bytes.len() as u64;
+            let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
+            let (id, length) = inner.unlocked(|| {
+                let id = backend.append(slab, &record.bytes)?;
+                if !defer_data_sync {
+                    backend.sync(slab)?;
+                }
+                Ok((id, backend.len(slab)?))
+            })?;
+            let address = ElementEntry::try_from_parts(slab, id, record_len, Some(block_id), object_id)?;
+            inner.write_offset = length;
+            upsert_slab_after_append(&mut inner.slabs, slab, length, record.logical_len as u64, block_id);
+            if defer_data_sync {
+                inner.relaxed_dirty = true;
+            } else {
+                inner.persist_slab_manifest_counted()?;
+            }
+            let compressed = record.compression == BlockRecordCompression::Zstd;
+            self.write_accounting.add(1, address.length(), record.logical_len as u64,
+                u64::from(compressed), if compressed { record.logical_len.saturating_sub(record.stored_len) as u64 } else { 0 });
+            return Ok(address);
         }
         if inner.active_append_file.is_none() {
             let id = inner.block_slab_id;
@@ -314,6 +367,14 @@ impl BlockStore {
             return self.append_block_of_object(bytes, object_id, routing_bucket, ordinal)
                 .map(|address| vec![address]);
         }
+        if self.read_view.slab_log.is_some() {
+            // A slab log: only a record's own id reads it back, so a batch is one append each.
+            let mut addresses = Vec::with_capacity(records.len());
+            for (bytes, object_id, routing_bucket, ordinal) in records {
+                addresses.push(self.append_block_of_object(bytes, object_id, routing_bucket, ordinal)?);
+            }
+            return Ok(addresses);
+        }
         let mut retired = Vec::new();
         let _legacy = self.lock_legacy_writer()?;
         let mut file = None::<crate::served_storage::StorageFile>;
@@ -327,7 +388,7 @@ impl BlockStore {
             inner.unlocked(|| Ok(crate::served_storage::create_dir_all(&root)?))?;
             inner.root_created = true;
         }
-        let slab_target_bytes = effective_block_slab_target_bytes();
+        let slab_target_bytes = self.slab_target_bytes();
         let mut addresses = Vec::with_capacity(records.len());
         let mut writes = 0u64;
         let mut bytes_written = 0u64;
