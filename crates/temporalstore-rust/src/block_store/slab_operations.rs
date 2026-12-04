@@ -1151,15 +1151,9 @@ mod tests {
         assert!(!store.has_shared_slab_source());
         assert_eq!(store.catalog().slabs.get(&id).unwrap().state, BlockStoreSlabState::Sealed);
         let owner = store.slab_operations.owner(id);
-        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = reached.clone();
-        HOOK.with(|slot| *slot.borrow_mut() = Some(("before_owner_wait", Box::new(move |captured| {
-            assert_eq!(captured, id);
-            observed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }))));
+        // A capture is a read guard and never waits for the slab's owner, so it is refused at
+        // once: the slab has no published root incarnation to read.
         let result = store.capture_slab_read(id);
-        HOOK.with(|slot| { slot.borrow_mut().take(); });
-        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(result, Err(BlockStoreError::SlabReadUnavailable { .. })));
         assert!(Arc::ptr_eq(&owner, &store.slab_operations.owner(id)));
         assert!(store.catalog().read_pins.is_empty());
@@ -1177,28 +1171,13 @@ mod tests {
         assert_ne!(store.current_block_slab_id(), id);
         assert!(matches!(store.catalog().namespace.current.get(&id),
             Some(durable_namespace::Binding::Root { .. })));
-        let observer = store.clone();
-        let (entered, ready) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        let capture = std::thread::spawn(move || {
-            HOOK.with(|slot| *slot.borrow_mut() = Some(("before_owner_wait", Box::new(move |captured| {
-                assert_eq!(captured, id);
-                entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(15)).unwrap();
-            }))));
-            observer.capture_slab_read(id)
-        });
-        if let Err(error) = ready.recv_timeout(Duration::from_secs(5)) {
-            let _ = release.send(());
-            let _ = capture.join();
-            panic!("capture did not reach ticket admission: {error}");
-        }
+        // A capture never waits for the slab's owner, so the failed replacement runs first and the
+        // capture that follows meets its uncertain outcome and must be refused, not certified.
         ERROR.with(|slot| slot.set(Some("install_directory_sync")));
         let replacement = store.install_slab(id, b"replacement root bytes");
         ERROR.with(|slot| slot.set(None));
         let bytes = std::fs::read(slab_path(root.path(), id));
-        release.send(()).unwrap();
-        let result = capture.join().unwrap();
+        let result = store.capture_slab_read(id);
         assert!(replacement.is_err());
         assert_eq!(bytes.unwrap(), b"replacement root bytes");
         assert!(matches!(result, Err(BlockStoreError::SlabReadUnavailable { .. })));
