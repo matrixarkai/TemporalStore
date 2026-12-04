@@ -2373,6 +2373,7 @@ jobs:
               engine::tests::the_index_collection_floor_comes_from_the_claims::a_write_between_a_dumps_capture_and_its_clear_keeps_the_floor_below_that_dump \
               engine::tests::the_index_collection_floor_comes_from_the_claims::past_the_byte_gate_a_round_with_known_claims_lists_no_block \
               engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::a_write_after_the_capture_keeps_the_recorded_frontier_below_it \
+              engine::tests::a_collection_round_lists_no_dump_manifests::a_collection_round_lists_no_dump_manifests \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_completed_dump_makes_the_frontier_it_computed_durable \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::the_recorded_frontier_survives_a_reopen \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::an_unknown_claim_is_bounded_by_the_recorded_frontier \
