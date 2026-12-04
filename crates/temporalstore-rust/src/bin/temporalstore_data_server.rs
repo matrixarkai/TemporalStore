@@ -456,23 +456,11 @@ fn main() {
     // avoided this by spawning a reclaim thread of its own, which is why it had not been felt
     // here.
     //
-    // MATRIXARK_STORAGE_MANAGER_INTERVAL_MS is the on/off switch for this maintenance: zero
-    // disables it and any other value enables it. Its value (30000 unless set) is only the period
-    // handed to the loop, and with the tick loop below no stage reads that period: every heavy
-    // stage is called on every tick and decides from its own counters whether it has work. How
-    // often the loop runs is the TICK, not this interval.
-    //
-    // Zero disables it, for a deployment whose control plane drives maintenance itself.
-    let storage_manager_interval_ms = std::env::var("MATRIXARK_STORAGE_MANAGER_INTERVAL_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(30_000);
-    //
-    // MATRIXARK_STORAGE_MANAGER_TICK_MS sets the short TICK (30 ms unless set) that does the
-    // cheap work and then every heavy stage that has work, in stage order, sleeping a full tick
-    // after each tick. Every stage is called on every tick and answers from its own gate, read
-    // from counters. 0 runs the whole-round loop once per interval instead, which is a far slower
-    // cadence, so the effective tick is printed in the startup line below.
+    // MATRIXARK_STORAGE_MANAGER_TICK_MS is the one switch for this maintenance: the length of the
+    // short TICK, 30 ms unless set. Every tick does the cheap work and then calls every stage in
+    // the round's order, sleeping a full tick after it, and each stage answers from its own
+    // counters whether it has work. How often the loop runs is the tick. Zero turns the
+    // maintenance off, for a deployment whose control plane drives it itself.
     let storage_manager_tick_ms = temporalstore_rust::data_node::storage_manager_tick_ms(
         std::env::var("MATRIXARK_STORAGE_MANAGER_TICK_MS")
             .ok()
@@ -493,26 +481,18 @@ fn main() {
             .unwrap_or(temporalstore_rust::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES),
         ..temporalstore_rust::data_node::StorageManagerOptions::default()
     };
-    let _storage_manager_scheduler = (storage_manager_interval_ms > 0).then(|| {
+    let _storage_manager_scheduler = (storage_manager_tick_ms > 0).then(|| {
         eprintln!(
-            "matrixark_storage_manager_scheduler interval_ms={storage_manager_interval_ms} \
-             tick_ms={storage_manager_tick_ms} \
+            "matrixark_storage_manager_scheduler tick_ms={storage_manager_tick_ms} \
              phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc \
              evict_enabled={} index_resident_limit_bytes={}",
             storage_manager_options.enable_evict, storage_manager_options.index_resident_limit_bytes
         );
-        if storage_manager_tick_ms == 0 {
-            runtime.start_storage_manager_scheduler_for_all_shards(
-                std::time::Duration::from_millis(storage_manager_interval_ms),
-                storage_manager_options.clone(),
-            )
-        } else {
-            runtime.start_storage_manager_tick_scheduler_for_all_shards(
-                std::time::Duration::from_millis(storage_manager_tick_ms),
-                std::time::Duration::from_millis(storage_manager_interval_ms),
-                storage_manager_options.clone(),
-            )
-        }
+        runtime.start_storage_manager_tick_scheduler_for_all_shards(
+            std::time::Duration::from_millis(storage_manager_tick_ms),
+            std::time::Duration::from_secs(30),
+            storage_manager_options.clone(),
+        )
     });
 
     // Async embedding drainer (gated by MATRIXARK_EMBED_DRAINER, default off).
