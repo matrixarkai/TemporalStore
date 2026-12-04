@@ -7680,17 +7680,19 @@ const RETIRED_NAMES: &[&str] = &[
     }
 
     #[test]
-    fn block_address_without_checksum_keeps_legacy_read_compatibility() {
+    fn bytes_without_a_block_record_header_are_refused_so_a_zeroed_slab_cannot_read_back_clean() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let legacy_address = ElementEntry::from_parts(0, 0, b"alteredblock".len() as u64, None, None);
-        fs::write(
-            slab_path(dir.path(), legacy_address.block_slab_id()),
-            b"alteredblock",
-        )
-        .unwrap();
+        let address = ElementEntry::from_parts(0, 0, b"alteredblock".len() as u64, None, None);
+        // The bytes are installed through the store, so the slab's incarnation is published and
+        // the only thing standing between them and a clean read is the record header.
+        store.install_slab(address.block_slab_id(), b"alteredblock").unwrap();
 
-        assert_eq!(store.read(&legacy_address).unwrap(), b"alteredblock");
+        let err = store.read(&address).unwrap_err();
+        assert!(
+            matches!(err, BlockStoreError::CorruptBlockEnvelope { .. }),
+            "bytes that do not start with the block record magic must be refused, got {err:?}"
+        );
     }
 
     #[test]
