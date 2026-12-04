@@ -1808,7 +1808,12 @@ jobs:
             index_log::index_log_group_write_tests::with_the_switch_off_every_record_is_written_at_once \
             index_log::index_log_group_write_tests::a_queue_nobody_reads_is_written_by_the_loop_flusher \
             index_log::index_log_group_write_tests::a_flush_encodes_without_the_stream_lock_so_a_writer_to_the_same_stream_is_not_held \
-            index_log::index_log_group_write_tests::a_flush_that_encodes_under_the_lock_holds_a_writer_back; do
+            index_log::index_log_group_write_tests::a_flush_that_encodes_under_the_lock_holds_a_writer_back \
+            index_log::index_log_group_write_tests::a_flush_writes_without_the_stream_lock_and_a_reader_waits_for_the_batch_in_flight \
+            index_log::index_log_group_write_tests::a_flush_that_writes_under_the_lock_holds_a_writer_back \
+            index_log::index_log_group_write_tests::a_write_that_fails_outside_the_lock_is_retried_whole_before_a_record_queued_meanwhile \
+            index_log::index_log_group_write_tests::a_partial_frame_at_the_tail_after_a_kill_inside_the_write_is_cut_and_appends_continue \
+            index_log::index_log_group_write_tests::a_commit_returns_only_after_the_batch_in_flight_is_on_disk; do
             cargo test --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 2>&1 | tee /tmp/index-group-write.log
             grep -q '^running 1 test$' /tmp/index-group-write.log
