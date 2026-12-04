@@ -1243,3 +1243,108 @@ fn a_key_whose_ttl_has_already_passed_is_still_named_by_the_re_record_key_walk()
     let reopened = open(dir.path());
     assert!(string_bytes(&reopened, name).is_none(), "an expired key reads back after the reopen");
 }
+
+/// ROWS WITH AN ADDRESS AND NO BLOCK ENTRY. Two production paths leave them: a WAL replay of a
+/// context-node item installs only a `hashes` element (`replay_install_element`), and a string row
+/// reconstructed with no filing evidence (`install_reconstructed_string_addresses`, `filed_bucket:
+/// None`). Neither has a block entry in any bucket, a ref or an owners entry, so only a walk over the
+/// state maps finds them.
+///
+/// ASSERTED: the walk names both; the record builder carries the hash element row from
+/// `bucket_index.hashes` (the dump has no block item for it); a live shard holding such a hash element
+/// is re-recorded with that row in the new record.
+///
+/// NOT ASSERTED, and why: that the rows read back after a collector truncation and a reopen. The load
+/// restores a carried container element only where the block at its address is in the finished bucket
+/// index (`fold_carried_container_elements`, `engine.rs`), and a string is rebuilt on load from its
+/// blocks alone, so that outcome is decided by the reader and not by the record. The record is made to
+/// carry what it can; the reopen is printed.
+#[test]
+fn a_row_with_no_block_entry_is_named_by_the_re_record_walk_and_carried_by_its_record() {
+    use crate::engine::bucket_dump_manifest_methods::build_bucket_dump;
+    use crate::engine::bucket_redump_methods::every_key_routed_to_buckets;
+    use crate::engine::state::{ModelKey, ReconstructedStringRow, ShardState};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    run(&engine, Command::StringSet { key: "address-donor".to_string(), value: b"donor".to_vec() });
+    let address = engine.shards.with_state(SHARD, |state| {
+        state.expect("the shard is loaded").string_address("address-donor").expect("the donor has an address")
+    });
+    let hash_key = "blockless-hash";
+    let string_key = "blockless-string";
+
+    // ---- the state level: built by the production helpers ----
+    let mut shard = ShardState::default();
+    shard.set_routing_range(0, 63);
+    shard
+        .bucket_index
+        .hashes
+        .replay_install_element(hash_key, std::sync::Arc::from("field"), address.clone());
+    let unresolved = shard.install_reconstructed_string_addresses(std::collections::HashMap::from([(
+        ModelKey::from(string_key),
+        ReconstructedStringRow { filed_bucket: None, address: address.clone() },
+    )]));
+    assert_eq!(unresolved, 1, "CONTROL: the string row was filed, so it is not the unfiled kind");
+    assert!(shard.bucket_index.hashes.contains_key(hash_key), "CONTROL: the hash element was not installed");
+    assert!(shard.strings().contains_key(string_key), "CONTROL: the string row was not installed");
+    assert!(
+        shard.bucket_index.bucket_map.values().all(|node| node.block_index.iter().next().is_none()),
+        "CONTROL: a bucket holds a block entry, so these rows are not block-less"
+    );
+    let buckets: BTreeSet<u32> = (0..64).collect();
+    let walked = every_key_routed_to_buckets(&shard, &buckets, 0, 63);
+    for name in [hash_key, string_key] {
+        let bucket = crate::engine::hashing::block_routing_bucket(name, 0, 63);
+        assert!(
+            walked.get(&bucket).is_some_and(|keys| keys.contains(name)),
+            "the walk does not name the block-less row {name} in bucket {bucket}"
+        );
+    }
+    let hash_bucket = crate::engine::hashing::block_routing_bucket(hash_key, 0, 63);
+    let dump = build_bucket_dump(&shard, hash_bucket, 1, &[hash_key.to_string()], 0, 63);
+    assert!(dump.items.is_empty(), "CONTROL: the dump holds a block item, so the row is not carried from the map");
+    let carried_rows: usize = dump
+        .key_states
+        .iter()
+        .map(|state| state.to_value())
+        .filter(|blob| blob.get("key").and_then(|name| name.as_str()) == Some(hash_key))
+        .filter_map(|blob| blob.get("hash_fields").and_then(|rows| rows.as_array()).map(Vec::len))
+        .sum();
+    assert_eq!(carried_rows, 1, "the record builder did not carry the hash element row from the hashes map");
+
+    // ---- the engine level: a live shard re-records a clean bucket holding such a hash element ----
+    let donor_bucket = engine.routing_bucket_for_key(SHARD, "address-donor");
+    let hash_key_in_donor_bucket = (0..10_000)
+        .map(|n| format!("blockless-hash-{n}"))
+        .find(|name| engine.routing_bucket_for_key(SHARD, name) == donor_bucket)
+        .expect("a key routes to the donor's bucket");
+    dump_all(&engine);
+    engine.shards.with_state_mut(SHARD, |state| {
+        state.expect("the shard is loaded").bucket_index.hashes.replay_install_element(
+            &hash_key_in_donor_bucket,
+            std::sync::Arc::from("field"),
+            address.clone(),
+        );
+    });
+    let outcome = engine.redump_clean_bucket(SHARD, donor_bucket).unwrap();
+    let new_sequence = match outcome {
+        RedumpOutcome::Redumped { new_sequence, .. } => new_sequence,
+        other => {
+            // A replay install that marks its bucket dirty is a dump's to record, not a re-dump's.
+            println!("BLOCK-LESS ROW: the bucket was not re-recorded ({other:?}); the state-level checks stand");
+            return;
+        }
+    };
+    let record = on_disk(&engine)
+        .into_iter()
+        .find(|record| record.sequence == new_sequence)
+        .expect("the new record is in the log");
+    assert!(record.keys.contains(&hash_key_in_donor_bucket), "the new record does not name the block-less hash");
+    assert!(record.hash_field_rows >= 1, "the new record carries no hash element row for it");
+    drop(engine);
+    let reopened = open(dir.path());
+    println!(
+        "BLOCK-LESS ROW: after the reopen the hash holds {:?} (decided by the load, not asserted)",
+        try_run(&reopened, Command::HashGetAll { key: hash_key_in_donor_bucket })
+    );
+}

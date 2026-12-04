@@ -185,7 +185,12 @@ impl TemporalEngine {
         shard_id: ShardId,
         buckets: &[u32],
     ) -> Result<Vec<(u32, RedumpOutcome)>, Status> {
-        let (start, end) = self
+        // THE INFO ROW'S RANGE is only the fallback. A served shard is stamped with the range its
+        // info row held when it was installed (`install_shard_state`, `engine.rs`), and that stamped
+        // range is what filed its blocks and its string rows; the key routing below must be the
+        // routing those were filed under. The two agree unless the info row was re-published after
+        // the install, and then the shard's own range is the one that describes its contents.
+        let (info_start, info_end) = self
             .infos
             .read()
             .expect("info lock poisoned")
@@ -249,6 +254,11 @@ impl TemporalEngine {
                     .into_iter()
                     .map(|(bucket, outcome, _)| (bucket, outcome.expect("no shard, every bucket decided")))
                     .collect();
+            };
+            let (start, end) = if shard.routing_range_known {
+                shard.routing_range()
+            } else {
+                (info_start, info_end)
             };
             // The position the state reflects: what the dump records as its image anchor.
             let position = shard.checkpoint_wal_sequence();
