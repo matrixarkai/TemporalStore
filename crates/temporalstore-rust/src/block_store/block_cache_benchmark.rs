@@ -70,11 +70,14 @@ fn measure(
                 .unwrap()
         })
         .collect();
-    let read = |index: usize| {
-        let result = store.read_block_cached(1, &blocks[index]).unwrap();
+    let verify = |index: usize, result: &[u8]| {
         assert_eq!(result.len(), BLOCK_BYTES);
         assert_eq!(&result[..8], &(index as u64).to_le_bytes());
+        assert_eq!(&result[8..], &payload[8..]);
         std::hint::black_box(result);
+    };
+    let read = |index: usize| {
+        verify(index, &store.read_block_cached(1, &blocks[index]).unwrap());
     };
 
     if let Some(cache) = &cache {
@@ -167,11 +170,31 @@ fn measure(
         .collect();
     let device_after_cold = measure_cold_fills.then(&device_bytes).flatten();
     let mut latencies = Vec::with_capacity(READS);
+    let group_size = std::env::var("TS_BLOCK_CACHE_BENCHMARK_GROUP_SIZE")
+        .ok().map(|value| value.parse::<usize>().expect("invalid benchmark group size"))
+        .unwrap_or(1);
+    assert!((1..=32).contains(&group_size), "benchmark group size must be in 1..=32");
+    let use_projection = group_size > 1 && cache.as_ref().is_some_and(|cache| cache.shared_batch_enabled());
     let start = Instant::now();
-    for key in keys {
+    for group in keys.chunks(group_size) {
         let read_start = Instant::now();
-        read(key);
-        latencies.push(read_start.elapsed().as_nanos());
+        let projected = use_projection.then(|| {
+            store.read_block_cache_batch(1, group.iter().map(|&key| Some(&blocks[key])))
+        }).flatten();
+        if let Some(projected) = projected {
+            assert_eq!(projected.len(), group.len());
+            for (&key, value) in group.iter().zip(projected) {
+                match value {
+                    Some(bytes) => verify(key, &bytes.unwrap()),
+                    None => read(key),
+                }
+            }
+        } else {
+            for &key in group {
+                read(key);
+            }
+        }
+        latencies.extend(std::iter::repeat_n(read_start.elapsed().as_nanos(), group.len()));
     }
     let elapsed = start.elapsed();
     if measure_cold_fills {
@@ -194,7 +217,7 @@ fn measure(
         .as_ref()
         .map_or_else(BlockCacheStats::default, |cache| cache.stats());
     println!(
-        "{name}: {:.0} reads/s, p50 {:.2} us, p99 {:.2} us, slab reads {}, cache hits {}, SSD-tier hits {}, device writes {}",
+        "{name}: {:.0} reads/s, group of {group_size}, projection {use_projection}, p50 {:.2} us, p99 {:.2} us, slab reads {}, cache hits {}, SSD-tier hits {}, device writes {}",
         READS as f64 / elapsed.as_secs_f64(),
         latencies[READS / 2] as f64 / 1000.0,
         latencies[READS * 99 / 100] as f64 / 1000.0,

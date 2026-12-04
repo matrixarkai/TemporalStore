@@ -191,3 +191,8 @@ cargo test --release -p temporalstore-rust --lib block_cache_backend_throughput 
 ```
 
 The benchmark uses the same 100,000 reads and verifies payloads through TemporalStore's slab read path in every arm. It reports throughput, p50 and p99 latency, slab reads, cache hits, disk-tier hits, and writes. The built-in disk tier can serve queued blocks from memory, so its disk-tier hits include those hits. With `TS_BLOCK_CACHE_CACHELIB_LIBRARY` unset, the benchmark runs the baseline arms.
+
+Set `TS_BLOCK_CACHE_BENCHMARK_GROUP_SIZE=8` with
+`TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to measure grouped reads
+through the MatrixCache projection path. Group sizes from 1 to 32 are
+supported. The benchmark reports group completion latency for each backend.
