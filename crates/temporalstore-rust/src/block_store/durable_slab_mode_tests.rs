@@ -135,3 +135,27 @@ fn a_healthy_store_reports_no_fenced_shard_log_in_either_mode() {
     assert!(!logs.shard_log_is_fenced(0), "a log store with an open writer that still holds its fence");
     assert!(!logs.shard_log_is_fenced(7), "the shard argument does not make a healthy store fenced");
 }
+
+#[test]
+fn a_reopened_log_store_resumes_the_slab_it_was_writing() {
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let mut written = Vec::new();
+    {
+        let store = BlockStore::with_options(&root, log_options());
+        written.extend(append_range(&store, 0..40));
+        store.sync_durable().unwrap();
+    }
+    let last = written.iter().map(|(address, _)| address.block_slab_id()).max().unwrap();
+    assert!(last >= 2, "DENOMINATOR: the target rolled several slabs, so slab 0 is not where the writer stopped: {last}");
+    let reopened = BlockStore::with_options(&root, log_options());
+    let more = append_range(&reopened, 40..50);
+    reopened.sync_durable().unwrap();
+    for (address, _) in &more {
+        assert!(address.block_slab_id() >= last, "a write after the reopen went back to an older slab: {address:?}");
+    }
+    for (address, bytes) in written.iter().chain(more.iter()) {
+        assert_eq!(&reopened.read(address).unwrap(), bytes, "{address:?}");
+    }
+}

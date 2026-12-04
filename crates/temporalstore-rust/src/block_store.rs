@@ -2466,6 +2466,19 @@ fn live_set_names_a_quarantined_slab(
     })
 }
 
+/// Where a store with its slabs in logs resumes writing: the last slab that was being written, else one
+/// past the highest slab it has. `None` for a store with no slab rows yet.
+fn slab_log_cursor(slabs: &SlabCatalog) -> Option<u64> {
+    let rows: Vec<(u64, Option<u64>, BlockStoreSlabState)> =
+        slabs.values().map(|slab| (slab.block_slab_id, slab.owner_shard_id, slab.state)).collect();
+    let shared = || rows.iter().filter(|(_, owner, _)| owner.is_none());
+    shared()
+        .filter(|(_, _, state)| *state == BlockStoreSlabState::Active)
+        .map(|(id, _, _)| *id)
+        .max()
+        .or_else(|| shared().map(|(id, _, _)| *id).max().map(|id| id.saturating_add(1)))
+}
+
 fn latest_sealed_legacy_slab_with(
     slabs: &SlabCatalog,
     mut is_file: impl FnMut(u64) -> bool,
@@ -2616,6 +2629,9 @@ impl BlockStore {
                 }
             }
         }
+        // A store that keeps its slabs in logs has no slab files to say where the writer stopped, so the
+        // cursor above is a guess from files and lands on slab 0. The catalog rows say where it was.
+        let block_slab_id = if options.slab_log { slab_log_cursor(&slabs).unwrap_or(block_slab_id) } else { block_slab_id };
         let mut write_offset = slab_path_of(&root, None, block_slab_id)
             .metadata()
             .map(|metadata| metadata.len())
