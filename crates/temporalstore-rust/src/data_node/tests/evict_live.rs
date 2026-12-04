@@ -122,6 +122,21 @@ fn warm_cache_by_reading(engine: &TemporalEngine, shard_id: ShardId, prefix: &st
             response.status
         );
     }
+    // A SHARD'S ENGINE STORE HOLDS ONLY RESIDENT VALUES, so a read of a value that sits in a slab
+    // block fills the block cache and leaves the term these tests measure at zero. Put one
+    // resident entry per key into the shard's store itself, as a read of a value carried in the
+    // log makes one, so the term is warm and has an owner.
+    for index in 0..keys {
+        engine.cache().put_memory_only(
+            matrixcache::CacheKey {
+                shard_id,
+                namespace: "evictlive-warm".into(),
+                record_key: format!("{prefix}{index:06}").into(),
+                selector: "".into(),
+            },
+            vec![7u8; VALUE_LEN],
+        );
+    }
 }
 
 /// The configuration a default-on change would ship, so the gates below run that rather than a
