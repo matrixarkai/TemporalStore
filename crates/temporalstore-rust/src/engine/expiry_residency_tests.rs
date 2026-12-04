@@ -16,7 +16,20 @@ fn engine_with_cache(root: &std::path::Path, cache: &str, cache_bytes: usize) ->
         crate::block_store::BlockStoreOptions::default(),
         false,
     );
-    engine.load_shard(1);
+    // EIGHT ROUTING BUCKETS, as these tests are written for: they pick keys that land in a chosen
+    // bucket and sweep eight buckets a round. `load_shard` spreads a shard over the whole u32 range,
+    // where a key lands in a chosen bucket about once in four billion tries.
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 7,
+        readonly: false,
+        table_name: String::new(),
+    });
+    assert!(loaded.status.ok, "load shard 1: {:?}", loaded.status);
     assert!(
         engine
             .set_config(SetConfigRequest {
