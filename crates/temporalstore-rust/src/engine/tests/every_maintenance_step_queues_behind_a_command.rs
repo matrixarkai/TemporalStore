@@ -98,7 +98,7 @@ fn steps() -> Vec<(&'static str, Step)> {
         (
             "evict round",
             Box::new(|e| {
-                let _ = e.apply_storage_eviction(1, 1, 10, true, false);
+                let _ = e.apply_storage_eviction(1, 1, 10, true);
             }),
         ),
         (

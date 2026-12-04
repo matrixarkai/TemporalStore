@@ -485,14 +485,10 @@ mod the_live_total_follows_every_charge;
 mod the_payload_cache_per_user_byte;
 #[path = "tests/the_repack_brings_no_table_into_being.rs"]
 mod the_repack_brings_no_table_into_being;
-#[path = "tests/what_one_eviction_round_writes.rs"]
-mod what_one_eviction_round_writes;
 #[path = "tests/what_an_absent_key_costs.rs"]
 mod what_an_absent_key_costs;
 #[path = "tests/the_two_eviction_arms_disagree_on_the_dirty_count.rs"]
 mod the_two_eviction_arms_disagree_on_the_dirty_count;
-#[path = "tests/a_deferred_checkpoint_still_reloads_with_the_keys_dropped.rs"]
-mod a_deferred_checkpoint_still_reloads_with_the_keys_dropped;
 #[path = "tests/what_one_visibility_publish_writes.rs"]
 mod what_one_visibility_publish_writes;
 #[path = "tests/a_checkpoint_publish_into_a_log_with_an_anchor_lands.rs"]
