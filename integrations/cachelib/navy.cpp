@@ -226,9 +226,10 @@ struct NavyRead {
   size_t key_size;
 };
 
-int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
-                        size_t count, void* context,
-                        void (*copy)(void*, size_t, const uint8_t*, size_t)) noexcept {
+static int readNavyBatch(navy::AbstractCache* cache, const NavyRead* reads,
+                         size_t count, void* context,
+                         void (*copy)(void*, size_t, const uint8_t*, size_t),
+                         NavyOwnedValue* owned) noexcept {
   if (count == 0) {
     return 0;
   }
@@ -321,11 +322,17 @@ int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
   batch->wait();
   for (size_t index = first; index < count; ++index) {
     try {
-      const auto& entry = batch->results[index];
+      auto& entry = batch->results[index];
       const auto status = entry.status;
       const auto& bytes = entry.bytes;
       if (status == navy::Status::Ok) {
-        copy(context, index, bytes.data(), bytes.size());
+        if (owned) {
+          auto buffer = std::make_unique<navy::Buffer>(std::move(entry.bytes));
+          owned[index] = {buffer.get(), buffer->data(), buffer->size()};
+          buffer.release();
+        } else {
+          copy(context, index, bytes.data(), bytes.size());
+        }
       } else if (status != navy::Status::NotFound && outcome == 0) {
         outcome = result(status);
       }
@@ -334,6 +341,20 @@ int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
     }
   }
   return outcome;
+}
+
+int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
+                        size_t count, void* context,
+                        void (*copy)(void*, size_t, const uint8_t*, size_t)) noexcept {
+  return readNavyBatch(cache, reads, count, context, copy, nullptr);
+}
+
+// Every populated output transfers ownership to the caller, including
+// successful entries returned alongside a nonzero batch status.
+int ts_navy_v1_get_batch_owned(navy::AbstractCache* cache, const NavyRead* reads,
+                              size_t count, NavyOwnedValue* output) noexcept {
+  std::fill_n(output, count, NavyOwnedValue{});
+  return readNavyBatch(cache, reads, count, nullptr, nullptr, output);
 }
 
 int ts_navy_v1_remove(navy::AbstractCache* cache, const char* key,
