@@ -192,6 +192,7 @@ impl TemporalEngine {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
                 "a rebased index requires an unloaded shard and an empty local WAL"));
         }
+        self.refuse_an_install_over_an_index_log(shard_id)?;
         let mut snapshot = decode_index_bytes(bytes)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         if snapshot.bucket_index.bucket_map.values().any(|bucket| {
@@ -234,6 +235,8 @@ impl TemporalEngine {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
                 "an index with a log tail requires an unloaded shard and an empty local WAL"));
         }
+        // Before the tail is appended: a refusal after the append would leave the records behind.
+        self.refuse_an_install_over_an_index_log(shard_id)?;
         let mut snapshot = decode_index_bytes(bytes).map_err(|err| invalid(err.to_string()))?;
         let mut log_id_of_sequence = std::collections::BTreeMap::<u64, u64>::new();
         let mut last_sequence = 0u64;

@@ -4818,9 +4818,12 @@ impl BlockGcStage<'_> {
             // what asking cost; its absence next to a `reclaim_page` row says nothing was collected.
             let gate_started = std::time::Instant::now();
             engine.refresh_block_slab_live_bytes();
-            let gate = engine
-                .block_store()
-                .reclaim_gate(crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS);
+            // THIS SHARD'S SLABS DECIDE (and the unowned ones, which no shard owns): another
+            // shard's dead space is that shard's to collect, on its own tick.
+            let gate = engine.block_store().shard_reclaim_gate(
+                shard,
+                crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS,
+            );
             // A slab this call just emptied is collected now, as the move's last act.
             // Nothing sealed is nothing to collect, whether or not the tally is ready yet: an
             // unready tally reads as due, and on a store with no sealed slab that made every
@@ -6677,6 +6680,99 @@ mod page_gate_is_timed {
         assert!(report.status.ok, "{report:?}");
         assert_eq!(step.progress, StageProgress::Idle);
         assert!(!runtime.stats().storage_manager_stage_timing.contains_key("pressure_snapshot"));
+    }
+
+    /// ONE SHARD'S DEAD SPACE DOES NOT MAKE ANOTHER SHARD'S TICK BUILD A ROUND. Each shard gates
+    /// slab collection on its own sealed slabs. Shard 1 leaves a sealed slab that is all dead space
+    /// (CONTROL: its own gate is due, and so is the store-wide one); shard 2 owns no slab. After its
+    /// warm-up, shard 2's calls must take no pressure snapshot. Planted fault
+    /// `TS_PLANT_SLAB_GATE_IS_STORE_WIDE`: the store-wide gate answers for shard 2, and its calls
+    /// build rounds.
+    #[test]
+    fn one_shards_dead_space_does_not_make_another_shards_tick_build_a_round() {
+        use crate::types::{Command, ExecuteRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        for shard in [1, 2] {
+            engine.load_shard(shard);
+            assert!(engine
+                .set_config(crate::control::SetConfigRequest {
+                    shard_id: shard,
+                    config: crate::control::Config { version: 2, async_storage: false, ..Default::default() },
+                })
+                .ok);
+        }
+        let write = |engine: &TemporalEngine, generation: u8| {
+            for item in 0..32usize {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("dead-{item:03}"),
+                        value: vec![(item as u8).wrapping_add(generation); 96],
+                    },
+                });
+                assert!(response.status.ok, "write {item}: {:?}", response.status);
+            }
+        };
+        // Three generations over three sealed slabs: the first two are dead, the last is live, so
+        // the shard's sealed slabs are a third live. Two generations sat exactly at the 0.5 gate,
+        // which is not due.
+        write(&engine, 0);
+        let dead = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
+        write(&engine, 1);
+        engine.block_store().roll_slab_for_shard(1).unwrap();
+        write(&engine, 2);
+        engine.block_store().roll_slab_for_shard(1).unwrap();
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let engine = runtime.engine();
+        engine.refresh_block_slab_live_bytes();
+        let threshold = crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS;
+        let shard_1 = engine.block_store().pick_reclaim_victim(1, threshold);
+        assert!(
+            shard_1.gate.due && shard_1.gate.logical_bytes > 0,
+            "CONTROL: shard 1 has no dead space of its own (dead slab {dead}): {shard_1:?}"
+        );
+        assert!(
+            engine.block_store().reclaim_gate(threshold).due,
+            "CONTROL: the store-wide gate is not due, so this proves nothing"
+        );
+        let snapshots = |runtime: &DataNodeRuntime| {
+            runtime
+                .stats()
+                .storage_manager_stage_timing
+                .get("pressure_snapshot")
+                .map_or(0, |row| row.rounds_executed)
+        };
+        let options = StorageManagerOptions { enable_block_gc: true, ..StorageManagerOptions::default() };
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = BlockGcCursor::default();
+        let call = |cursor: &mut BlockGcCursor| {
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            BlockGcStage { runtime: &runtime }.run(2, cursor, &mut budget, &context)
+        };
+        for _ in 0..2 {
+            let (_, report) = call(&mut cursor);
+            assert!(report.status.ok, "{report:?}");
+        }
+        let warm = snapshots(&runtime);
+        for round in 0..5 {
+            let gate = engine.block_store().shard_reclaim_gate(2, threshold);
+            let (_, report) = call(&mut cursor);
+            assert!(report.status.ok, "{report:?}");
+            assert_eq!(
+                snapshots(&runtime),
+                warm,
+                "shard 2's call {round} built a round over shard 1's dead space; shard 2's gate: {gate:?}"
+            );
+        }
     }
 
     /// AN IDLE SHARD WITH NOTHING OF ITS OWN SET ASIDE BUILDS NO ROUND. Each shard purges only its
