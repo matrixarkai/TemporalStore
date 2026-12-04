@@ -3799,6 +3799,10 @@ impl BlockStore {
         if !purged.is_empty() || !restored.is_empty() {
             let batch = self.prepare_namespace(plans, &mut tickets)?;
             own_changes = (batch.plans.len() as u64).checked_mul(2).expect("namespace epoch count overflow");
+            #[cfg(test)]
+            if !purged.is_empty() {
+                crate::snapshot_probe::note_first_slab_destroy();
+            }
             for ticket in &tickets { batch.execute(self, ticket)?; }
             #[cfg(test)]
             quarantine_scan::notify(quarantine_scan::ScanPoint::BeforeSync);

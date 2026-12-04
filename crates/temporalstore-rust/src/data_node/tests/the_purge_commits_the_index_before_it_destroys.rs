@@ -10,9 +10,9 @@
 //! The test leaves index records queued, sets a dead slab aside and ages it, then purges. It
 //! requires that the purge wrote the queue (the index log's written length grew across the purge
 //! while nothing else wrote it), that the slab is gone, and that every key reads its latest value
-//! after a reopen. It also requires the purge's own commit loop to have run (a count only that loop moves).
-//! The planted switch skips the commit: the count stays at zero and the test fails; the second test
-//! sets the plant in-process and asserts that zero.
+//! after a reopen. It also requires that, at the moment the purge destroys its first slab, its own commit loop has
+//! already run (a count only that loop moves). The planted switch skips the commit: that count is zero
+//! at the destroy and the test fails; the second test sets the plant in-process and asserts the zero.
 #![allow(clippy::all)]
 use super::*;
 
@@ -69,10 +69,18 @@ fn wrong_keys(engine: &TemporalEngine, generation: u8) -> Vec<usize> {
         .collect()
 }
 
-/// Runs the scenario and returns (commits the purge made, written length before, after).
-fn scenario() -> (u64, u64, u64) {
+/// What the scenario saw: the purge's commits, the written length before and after, and how many
+/// commits it had made when it destroyed its first slab (`None`: nothing was destroyed).
+struct Seen {
+    commits: u64,
+    written_before: u64,
+    written_after: u64,
+    commits_at_first_destroy: Option<u64>,
+}
+
+fn scenario() -> Seen {
     let dir = tempfile::tempdir().unwrap();
-    let written;
+    let seen;
     {
         let engine = open(dir.path());
         // Every key on slab A, which is sealed; every key rewritten, so A is dead.
@@ -108,6 +116,7 @@ fn scenario() -> (u64, u64, u64) {
         let written_before = engine.index_log_store().log_len_bytes_unflushed(1);
 
         let commits_before = crate::snapshot_probe::purge_index_commits();
+        let _ = crate::snapshot_probe::take_commits_at_first_destroy();
         let purge = engine.purge_storage_delayed_destroy(&StorageLifecycleRequest {
             shard_id: 1,
             purge_delayed_destroy: true,
@@ -120,35 +129,48 @@ fn scenario() -> (u64, u64, u64) {
             purge.purged_block_slab_ids.contains(&dead) || !engine.block_store().slab_ids().unwrap().contains(&dead),
             "CONTROL: the aged dead slab {dead} was not purged: {purge:?}"
         );
-        written = (commits, written_before, written_after);
+        seen = Seen {
+            commits,
+            written_before,
+            written_after,
+            commits_at_first_destroy: crate::snapshot_probe::take_commits_at_first_destroy(),
+        };
         assert!(wrong_keys(&engine, 2).is_empty(), "a key changed across the purge");
     }
     let reopened = open(dir.path());
     let wrong = wrong_keys(&reopened, 2);
     assert!(wrong.is_empty(), "{} keys wrong after the purge and a reopen, first {:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
-    written
+    seen
 }
 
 #[test]
 fn the_purge_commits_the_index_before_it_destroys() {
-    let (commits, written_before, written_after) = scenario();
+    let seen = scenario();
+    // THE ORDER, NOT THE TOTAL: how many commits the purge had made at the moment it destroyed its
+    // first slab. A commit made after the destroy would leave the total at one and this at zero.
     assert!(
-        commits >= 1,
-        "the purge destroyed a slab without committing a shard's index log first (commits {commits})"
+        matches!(seen.commits_at_first_destroy, Some(at) if at >= 1),
+        "the purge destroyed a slab before committing a shard's index log \
+         (commits at the first destroy {:?}, commits in all {})",
+        seen.commits_at_first_destroy,
+        seen.commits
     );
     assert!(
-        written_after > written_before,
+        seen.written_after > seen.written_before,
         "the purge destroyed a slab without writing the queued index records \
-         (written length {written_before} -> {written_after})"
+         (written length {} -> {})",
+        seen.written_before,
+        seen.written_afte
     );
 }
 
-/// The plant, in-process: with the commit skipped the purge makes no commit, so the count the test
-/// above requires stays at zero. The count is incremented only by the purge's own commit loop.
+/// The plant, in-process: with the commit skipped the purge still destroys its slab, having made no
+/// commit by then, so the count the test above requires at the first destroy is zero, not one or more.
 #[test]
 fn with_the_planted_skip_the_purge_makes_no_index_commit() {
     crate::snapshot_probe::plant_purge_skips_index_commit(true);
-    let (commits, _, _) = scenario();
+    let seen = scenario();
     crate::snapshot_probe::plant_purge_skips_index_commit(false);
-    assert_eq!(commits, 0, "the planted skip still committed");
+    assert_eq!(seen.commits, 0, "the planted skip still committed");
+    assert_eq!(seen.commits_at_first_destroy, Some(0), "the planted skip did not reach a destroy with no commit");
 }

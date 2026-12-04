@@ -282,6 +282,22 @@ thread_local! {
 thread_local! {
     static PURGE_INDEX_COMMITS: Cell<u64> = const { Cell::new(0) };
     static PURGE_SKIPS_INDEX_COMMIT: Cell<bool> = const { Cell::new(false) };
+    static COMMITS_AT_FIRST_DESTROY: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A purge is about to destroy its first slab: remember how many index commits it had made by now.
+/// Later destroys in the same round do not overwrite it; the test takes it after each purge.
+pub fn note_first_slab_destroy() {
+    COMMITS_AT_FIRST_DESTROY.with(|seen| {
+        if seen.get().is_none() {
+            seen.set(Some(purge_index_commits()));
+        }
+    });
+}
+
+/// The commit count at the first destroy since the last call, or `None` if nothing was destroyed.
+pub fn take_commits_at_first_destroy() -> Option<u64> {
+    COMMITS_AT_FIRST_DESTROY.with(|seen| seen.replace(None))
 }
 
 /// One index-log commit made by the purge, before it destroys anything. Only that loop calls it,
