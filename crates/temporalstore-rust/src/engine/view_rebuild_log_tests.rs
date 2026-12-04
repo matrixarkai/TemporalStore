@@ -571,8 +571,11 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         };
         target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
             panic!(
-                "explicit install, loaded={loaded}: {status:?}; refs the source could not read \
-                 before the install (count of total: [kind:key slab wal_resident]): {source_refs}"
+                "explicit install, loaded={loaded}: {status:?}; the manifest carries {} wal frames, \
+                 version {}; refs the source could not read before the install (count of total: \
+                 [kind:key slab wal_resident]): {source_refs}",
+                manifest.wal_frames.len(),
+                manifest.version
             )
         });
         if !loaded {
