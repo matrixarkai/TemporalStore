@@ -199,6 +199,10 @@ fn merge_beside_a_registration(wait_planted: bool, records_planted_away: bool) -
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     seed_catalog(&engine);
+    // THE HASH IS DUMPED FIRST. Merged straight after its writes, every block it holds still has a log
+    // registration, and retiring those needs the whole-shard image finish: the case this fixture is not
+    // about. With the dump, the only registration in the shard is another object's.
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     // Another object's block is still held by the log: the state right after a burst of writes.
     crate::engine::block_in_wal::register_at(&engine.block_store, 1, 4_242, None, 1, 1, &engine.wal_store);
     assert!(
