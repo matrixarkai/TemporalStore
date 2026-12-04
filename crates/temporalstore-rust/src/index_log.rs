@@ -475,6 +475,26 @@ pub struct BucketDumpRecord<K = serde_json::Value> {
     pub key_states: Vec<K>,
 }
 
+/// THE PLANT for the meta floor rise: a run of meta records is never reported, so no collection
+/// may truncate an older meta record and an idle log grows by one record a refresh.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static META_RUN_NEVER_SUPERSEDES_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The index log's payload bytes by kind, and how much of the bucket-dump part is current.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct IndexLogByteSplit {
+    pub other_bytes: u64,
+    pub other_records: u64,
+    pub bucket_record_bytes: u64,
+    pub bucket_records: u64,
+    pub bucket_bytes_current_by_record: u64,
+    pub bucket_bytes_current_by_item: u64,
+}
+
 /// What a dump hands [`LocalIndexLogStore::append_bucket_dumps`] for one bucket.
 #[derive(Debug, Clone)]
 pub struct BucketDump {
@@ -2309,6 +2329,17 @@ struct IndexLogInner {
     /// a record is truncated only once a dump reflects it, so reading it again after a crash
     /// reads a record the load already passes over. Never moves down.
     truncated_before_by_shard: HashMap<ShardId, u64>,
+    /// THE RUN OF META-ONLY RECORDS AT THE TAIL, per shard: `(first, last)` sequences of consecutive
+    /// records that carry a meta item and nothing else (the periodic refresh, a dump's frontier, a
+    /// slab record). Only the newest of them matters to a reader, so everything in the run below its
+    /// last record is dead weight a collection may truncate.
+    ///
+    /// DERIVED FROM SEQUENCE CONTIGUITY, NOT FROM A HOOK AT EVERY APPEND SITE: a meta-only record
+    /// extends the run only when it numbers directly after the run's last record, and starts a new
+    /// run otherwise. Any other record (it takes a sequence of its own) therefore breaks the run
+    /// without being seen, and the accessor treats a run whose last record is not the tail as no
+    /// run. Not persisted: a reopened store has no run until its next meta-only append.
+    meta_only_run_by_shard: HashMap<ShardId, (u64, u64)>,
     /// The buffer a delta append encodes its payload into, kept between appends.
     ///
     /// The encode used to start from an empty vector every time and grow it by doubling to the
@@ -2361,6 +2392,16 @@ impl IndexLogInner {
                 self.verified_sealed_bytes = self.verified_sealed_bytes.saturating_add(bytes);
             }
         }
+    }
+
+    /// A meta-only record was numbered `sequence`: extend the tail run if it follows it directly,
+    /// else start a new one. See `meta_only_run_by_shard`.
+    fn note_meta_only_record(&mut self, shard_id: ShardId, sequence: u64) {
+        let first = match self.meta_only_run_by_shard.get(&shard_id) {
+            Some(&(first, last)) if last.saturating_add(1) == sequence => first,
+            _ => sequence,
+        };
+        self.meta_only_run_by_shard.insert(shard_id, (first, sequence));
     }
 
     /// The shard's truncation mark: records below this sequence are truncated. 0 = none.
@@ -3047,6 +3088,7 @@ impl LocalIndexLogStore {
                 appended_item_totals_by_shard: HashMap::new(),
                 last_dumped_at_by_shard: HashMap::new(),
                 truncated_before_by_shard: HashMap::new(),
+                meta_only_run_by_shard: HashMap::new(),
                 encode_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
                 queued: Vec::new(),
@@ -3194,6 +3236,21 @@ impl LocalIndexLogStore {
     pub fn refresh_meta(&self, shard_id: ShardId) -> Result<u64, IndexLogError> {
         let (_, sequence) = self.on_meta_update_with(shard_id, false, |_| {})?;
         Ok(sequence)
+    }
+
+    /// The run of meta-only records that ends at the log's tail, as `(first, last)` sequences, or
+    /// `None` when the tail is any other record or the run is not known (a reopened store knows
+    /// none until its next meta-only append). Every record of the run but the last is superseded
+    /// by a later one, so a collection may truncate up to `last`, never past it.
+    pub fn meta_only_tail_run(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        #[cfg(test)]
+        if META_RUN_NEVER_SUPERSEDES_FOR_PLANT.with(std::cell::Cell::get) {
+            return None;
+        }
+        let stream = self.stream(shard_id);
+        let inner = stream.lock().expect("index log lock poisoned");
+        let run = inner.meta_only_run_by_shard.get(&shard_id).copied()?;
+        (inner.last_sequence_by_shard.get(&shard_id).copied() == Some(run.1)).then_some(run)
     }
 
     /// [`Self::on_meta_update`], with the append durable or queued as `durable` says.
@@ -3614,6 +3671,70 @@ impl LocalIndexLogStore {
         Ok(())
     }
 
+    /// WHERE THE LOG'S BYTES ARE, for a probe: bucket-dump records against every other record,
+    /// and how much of the bucket-dump part is still current. Payload bytes, not file bytes.
+    ///
+    /// Two measures of "current", because the record shape does not say which keys a record
+    /// names: a record is current if it is the newest for its bucket (an upper bound on what a
+    /// re-dump of the bucket would keep as whole records), and an item is current if no newer
+    /// record names its object (a record's bytes are charged in proportion to its current items).
+    #[cfg(test)]
+    pub(crate) fn byte_split(&self, shard_id: ShardId) -> Result<IndexLogByteSplit, IndexLogError> {
+        let stream = self.stream(shard_id);
+        let mut inner = lock_stream_flushed(&stream);
+        let truncated_before = inner.truncated_before(shard_id);
+        let mut tally = IndexLogReadTally::start();
+        let mut split = IndexLogByteSplit::default();
+        // (bucket, payload bytes, the object identities the record names)
+        let mut records: Vec<(u32, u64, Vec<String>)> = Vec::new();
+        for path in index_log_segment_paths(&inner.root, shard_id) {
+            if sealed_index_log_span(&path, shard_id).is_some_and(|span| span.end <= truncated_before) {
+                continue;
+            }
+            if !storage::exists(&path) {
+                continue;
+            }
+            let file = open_index_log_read(&path, &mut tally)?;
+            let mut reader = BufReader::new(file);
+            while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader)? {
+                let bytes = payload.len() as u64;
+                if index_payload_shape(&payload) != Some(INDEX_LOG_SHAPE_BUCKET_DUMP) {
+                    split.other_bytes += bytes;
+                    split.other_records += 1;
+                    continue;
+                }
+                let record: BucketDumpRecord = decode_index_payload(&payload)?;
+                if record.sequence < truncated_before {
+                    continue;
+                }
+                let names = record
+                    .items
+                    .iter()
+                    .map(|item| format!("{}\u{0}{}\u{0}{}", item.model_id, item.object_key, item.object_id))
+                    .collect();
+                records.push((record.routing_bucket, bytes, names));
+            }
+        }
+        let mut newest_for_bucket = std::collections::HashMap::<u32, usize>::new();
+        let mut last_namer = std::collections::HashMap::<&str, usize>::new();
+        for (index, (bucket, _, names)) in records.iter().enumerate() {
+            newest_for_bucket.insert(*bucket, index);
+            for name in names {
+                last_namer.insert(name.as_str(), index);
+            }
+        }
+        for (index, (bucket, bytes, names)) in records.iter().enumerate() {
+            split.bucket_record_bytes += bytes;
+            split.bucket_records += 1;
+            if newest_for_bucket.get(bucket) == Some(&index) {
+                split.bucket_bytes_current_by_record += bytes;
+            }
+            let current = names.iter().filter(|name| last_namer.get(name.as_str()) == Some(&index)).count() as u64;
+            split.bucket_bytes_current_by_item += bytes * current / (names.len() as u64).max(1);
+        }
+        Ok(split)
+    }
+
     /// Append one O(delta) served-index record: the block/object items a single write
     /// touched, optionally carrying a compaction anchor. Unlike an anchor, this
     /// does not name the whole index -- the appended bytes are proportional to the change,
@@ -3895,6 +4016,13 @@ impl LocalIndexLogStore {
             active = active_index_log(&inner.root, shard_id).0;
         }
         let next_sequence = last_sequence.saturating_add(1);
+        let meta_only = meta.is_some()
+            && items.is_empty()
+            && key_states.is_empty()
+            && applied_wal_sequence.is_none()
+            && upsert.replacement_keys().is_none()
+            && relocation.from.is_empty()
+            && relocation.elements.is_empty();
         let mut record = prepare_delta_record(
             shard_id,
             next_sequence,
@@ -3950,6 +4078,9 @@ impl LocalIndexLogStore {
             .or_default()
             .note(written_len, record.items.len() as u64);
         inner.last_sequence_by_shard.insert(shard_id, next_sequence);
+        if meta_only {
+            inner.note_meta_only_record(shard_id, next_sequence);
+        }
         note_active_append(
             &mut inner,
             shard_id,
@@ -5784,6 +5915,13 @@ impl LocalIndexLogStore {
                 return Err(IndexLogError::Io(std::io::Error::other("the index log queue is full")));
             }
         }
+        // No relocation reaches this path (a relocation is appended durably), so the record is
+        // meta-only when it carries a meta item and no content or anchor.
+        let meta_only = meta.is_some()
+            && items.is_empty()
+            && key_states.is_empty()
+            && applied_wal_sequence.is_none()
+            && upsert.replacement_keys().is_none();
         let queued = QueuedDelta {
             shard_id,
             sequence: next_sequence,
@@ -5806,6 +5944,9 @@ impl LocalIndexLogStore {
         };
         inner.queued.push(pending);
         inner.last_sequence_by_shard.insert(shard_id, next_sequence);
+        if meta_only {
+            inner.note_meta_only_record(shard_id, next_sequence);
+        }
         self.ensure_flusher(shard_id, stream, inner);
         Ok(next_sequence)
     }

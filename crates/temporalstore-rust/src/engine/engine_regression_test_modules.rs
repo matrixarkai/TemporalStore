@@ -591,6 +591,10 @@ mod the_index_collection_floor_comes_from_the_claims;
 mod the_index_collector_reads_the_frontier_the_dump_recorded;
 #[path = "tests/a_collection_round_lists_no_dump_manifests.rs"]
 mod a_collection_round_lists_no_dump_manifests;
+#[path = "tests/idle_meta_refreshes_leave_a_bounded_index_log.rs"]
+mod idle_meta_refreshes_leave_a_bounded_index_log;
+#[path = "tests/the_index_log_byte_split_at_rest.rs"]
+mod the_index_log_byte_split_at_rest;
 #[path = "tests/a_dump_records_its_frontier_in_the_index_log.rs"]
 mod a_dump_records_its_frontier_in_the_index_log;
 
