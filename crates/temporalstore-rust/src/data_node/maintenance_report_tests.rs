@@ -880,7 +880,9 @@ fn a_loop_tick_reads_its_slab_figures_from_memory() {
         let (census_reads, pressure) = snapshot(false);
         assert_eq!(
             census_reads, 0,
-            "tick {tick} took the file census (or the shard's live tally is not derived); pressure {pressure:?}"
+            "tick {tick} took the file census (or the shard's live tally is not derived); pressure {pressure:?}; catalog {:?}; tally {:?}",
+            runtime.engine().block_store().catalog_slab_rows(1),
+            runtime.engine().block_slab_live_tallies(1)
         );
     }
 }

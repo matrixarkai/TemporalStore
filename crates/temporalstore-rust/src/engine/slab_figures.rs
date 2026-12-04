@@ -88,6 +88,8 @@ impl TemporalEngine {
                         .bucket_index
                         .block_slab_live
                         .iter()
+                        // Named means holding a live block, as the plan's own live set reads it.
+                        .filter(|(_, tally)| tally.block_refs > 0)
                         .map(|(id, tally)| (id, (tally.block_refs, tally.bytes)))
                         .collect::<BTreeMap<u64, (u64, u64)>>()
                 })
@@ -104,7 +106,9 @@ impl TemporalEngine {
             // A positive tally may postpone collection, never authorize deletion. A slab the
             // tally does not name could be stale, and only the authoritative address walk may say
             // so: the caller takes the file census, exactly as the plan does for such a slab.
+            // A slab with no bytes has no file yet, so the directory listing never named it either.
             if row.state != BlockStoreSlabState::DelayedDestroy
+                && row.physical_bytes > 0
                 && !live.contains_key(&row.block_slab_id)
                 && !pinned.contains(&row.block_slab_id)
                 && !tally_alone_authorizes_stale()
