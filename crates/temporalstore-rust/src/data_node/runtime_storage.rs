@@ -800,6 +800,26 @@ impl DataNodeRuntime {
         Option<StorageManagerPressureSignal>,
     ) {
         let mut eviction = self.evict_step(shard_id, options);
+        // WHAT THE STAGE DID, counted where both the whole round and the tick reach it, so the loop's
+        // /metrics can say how many buckets were released and what the resident index was after.
+        if let Some(report) = eviction.as_ref() {
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_evict_buckets_released = stats
+                .storage_manager_evict_buckets_released
+                .saturating_add(report.bucket_index_buckets_released as u64);
+            stats.storage_manager_evict_blocks_released = stats
+                .storage_manager_evict_blocks_released
+                .saturating_add(report.bucket_index_blocks_released as u64);
+            stats.storage_manager_evict_release_refused = stats
+                .storage_manager_evict_release_refused
+                .saturating_add(report.bucket_index_release_refused as u64);
+            stats.storage_manager_evict_dropped_objects = stats
+                .storage_manager_evict_dropped_objects
+                .saturating_add(report.dropped_object_count as u64);
+            if report.pressure_gate_open || report.bucket_index_bytes_after > 0 {
+                stats.storage_manager_evict_resident_bytes_last = report.bucket_index_bytes_after;
+            }
+        }
         #[cfg(test)]
         if CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST.with(|planted| planted.get()) {
             return (eviction, None);

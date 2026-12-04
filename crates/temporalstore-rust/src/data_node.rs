@@ -248,6 +248,21 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_dump_unclaimed_buckets_last_round: u64,
     #[serde(default)]
     pub storage_manager_evict_runs: u64,
+    /// Buckets the evict stage released, summed over every round that ran it.
+    #[serde(default)]
+    pub storage_manager_evict_buckets_released: u64,
+    /// Blocks those releases dropped from memory.
+    #[serde(default)]
+    pub storage_manager_evict_blocks_released: u64,
+    /// Victim buckets a release refused (dirty, mixed owners and so on).
+    #[serde(default)]
+    pub storage_manager_evict_release_refused: u64,
+    /// Records the evict stage deleted. Relieving memory releases blocks and deletes nothing, so this stays 0.
+    #[serde(default)]
+    pub storage_manager_evict_dropped_objects: u64,
+    /// Gauge: the shard's resident bucket index bytes after the last round that ran the evict stage.
+    #[serde(default)]
+    pub storage_manager_evict_resident_bytes_last: u64,
     /// Dumps that failed and were left for a later round. `dump_runs` counts the ones that
     /// completed, so a node whose dump keeps failing showed no dumps and no error.
     #[serde(default)]
@@ -2544,6 +2559,11 @@ struct MutableRuntimeStats {
     storage_manager_dump_unclaimed_buckets: u64,
     storage_manager_dump_unclaimed_buckets_last_round: u64,
     storage_manager_evict_runs: u64,
+    storage_manager_evict_buckets_released: u64,
+    storage_manager_evict_blocks_released: u64,
+    storage_manager_evict_release_refused: u64,
+    storage_manager_evict_dropped_objects: u64,
+    storage_manager_evict_resident_bytes_last: u64,
     storage_manager_failed_rounds: u64,
     storage_manager_stage_skips: u64,
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
