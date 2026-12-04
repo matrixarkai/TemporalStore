@@ -767,6 +767,8 @@ mod what_a_point_read_costs_without_a_kept_answer;
 mod an_unknown_retention_floor_trims_nothing;
 #[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
 mod a_dump_writes_its_records_without_a_frontier;
+#[path = "tests/a_base_install_refuses_a_shard_that_has_an_index_log.rs"]
+mod a_base_install_refuses_a_shard_that_has_an_index_log;
 #[path = "tests/a_string_relocated_by_compaction_is_served_at_its_new_address.rs"]
 mod a_string_relocated_by_compaction_is_served_at_its_new_address;
 #[path = "tests/a_container_move_claims_the_records_it_moved_from.rs"]

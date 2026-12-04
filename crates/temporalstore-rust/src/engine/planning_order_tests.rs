@@ -473,11 +473,15 @@ fn wal_reclaim_refuses_a_plan_from_before_a_durable_base_replacement() {
     assert_eq!(stale.current_wal_sequence, newer_anchor);
     assert_eq!(stale.durable_bucket_generation_frontier_wal_sequence, newer_anchor);
     assert_eq!(stale.retain_from_wal_sequence, newer_anchor + 1);
-    engine.install_index_bytes(1, &old_bytes,
+    // This fixture replaces the durable base of a shard that already holds an index log, which an
+    // install refuses by design; it writes the stamp and the base the way an install does.
+    crate::engine::routing_range_stamp::write_routing_range_stamp(
+        &engine.index_dir, 1,
         crate::engine::routing_range_stamp::RoutingRangeStamp {
             start_routing_bucket: 0, end_routing_bucket: u32::MAX,
         },
     ).unwrap();
+    std::fs::write(&index_path, &old_bytes).unwrap();
     assert_eq!(std::fs::read(&index_path).unwrap(), old_bytes);
     assert_eq!(base_checkpoint_anchor::read(&index_path), old_anchor);
 
