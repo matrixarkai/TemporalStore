@@ -293,6 +293,7 @@ enum Backend {
         batch_fills: bool,
         dram_slab: bool,
         owning_point_reads: bool,
+        owning_batch_reads: bool,
         #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
         recoverable: Option<Arc<navy::RecoverableNavy>>,
         #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -477,6 +478,7 @@ impl BlockCache {
             cache,
             dram_slab,
             owning_point_reads: crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_OWNED_POINT_READS", false),
+            owning_batch_reads: crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_OWNED_BATCH_READS", false),
             _dir: Some(dir),
             batch_fills: fill_batch_size != 0,
             #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -658,6 +660,7 @@ impl BlockCache {
             cache,
             dram_slab,
             owning_point_reads: crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_OWNED_POINT_READS", false),
+            owning_batch_reads: crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_OWNED_BATCH_READS", false),
             _dir: None,
             batch_fills: fill_batch_size != 0,
             recoverable: Some(store),
@@ -944,7 +947,7 @@ impl BlockCache {
     }
 
     pub(super) fn get_shared_batch(&self, keys: &[BlockCacheKey]) -> Option<Vec<Option<CachedBlockRecord>>> {
-        let Backend::MatrixCache { cache, dram_slab, .. } = &self.backend else {
+        let Backend::MatrixCache { cache, dram_slab, owning_batch_reads, .. } = &self.backend else {
             return None;
         };
         let matrix_keys: Vec<_> = keys.iter().map(BlockCacheKey::matrixcache_key).collect();
@@ -955,7 +958,7 @@ impl BlockCache {
             disk_hits += u64::from(tier == CacheReadTier::Ssd);
             record
         };
-        let records = if *dram_slab {
+        let records = if *dram_slab || *owning_batch_reads {
             cache.get_bytes_batch_with_tier(&matrix_keys).ok()?.into_iter()
                 .map(|hit| hit.map(|(value, tier)| record_hit((CachedBlockRecord::Bytes(value), tier))))
                 .collect()
@@ -1160,6 +1163,7 @@ mod tests {
             batch_fills: false,
             dram_slab: true,
             owning_point_reads: false,
+            owning_batch_reads: false,
             #[cfg(target_os = "linux")]
             recoverable: None,
             #[cfg(target_os = "linux")]

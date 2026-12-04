@@ -47,6 +47,7 @@ impl NavyRecoveryGate {
 type Handle = *mut c_void;
 type Key = *const c_char;
 type GetOwned = unsafe extern "C" fn(Handle, Key, usize, *mut NavyOwnedValue) -> c_int;
+type GetOwnedBatch = unsafe extern "C" fn(Handle, *const NavyRead, usize, *mut NavyOwnedValue) -> c_int;
 type ReleaseOwned = unsafe extern "C" fn(Handle);
 
 #[repr(C)]
@@ -54,6 +55,12 @@ struct NavyOwnedValue {
     owner: Handle,
     data: *const u8,
     size: usize,
+}
+
+impl Default for NavyOwnedValue {
+    fn default() -> Self {
+        Self { owner: std::ptr::null_mut(), data: std::ptr::null(), size: 0 }
+    }
 }
 
 struct OwnedNavyBuffer {
@@ -108,6 +115,7 @@ pub(super) struct NavyStore {
     get: unsafe extern "C" fn(Handle, Key, usize, *mut c_void, CopyValue) -> c_int,
     get_batch: Option<ReadBatch>,
     get_owned: Option<(GetOwned, ReleaseOwned)>,
+    get_owned_batch: Option<(GetOwnedBatch, ReleaseOwned)>,
     put: unsafe extern "C" fn(Handle, Key, usize, *const u8, usize) -> c_int,
     put_batch: Option<WriteBatch>,
     remove: unsafe extern "C" fn(Handle, Key, usize) -> c_int,
@@ -186,6 +194,27 @@ pub(super) fn validate_io_alignment(device: &Path) -> Result<u32, String> {
 }
 
 impl NavyStore {
+    fn wrap_owned_value(
+        &self,
+        output: NavyOwnedValue,
+        release: ReleaseOwned,
+    ) -> Result<Option<bytes::Bytes>, CacheError> {
+        let Some(owner) = NonNull::new(output.owner) else {
+            return Ok(None);
+        };
+        let buffer = OwnedNavyBuffer {
+            owner,
+            data: NonNull::new(output.data.cast_mut()).unwrap_or_else(NonNull::dangling),
+            size: output.size,
+            release,
+            _library: Arc::clone(&self._library),
+        };
+        if output.size > isize::MAX as usize || (output.size != 0 && output.data.is_null()) {
+            return Err(CacheError::InvalidConfig("invalid Navy read buffer".into()));
+        }
+        Ok(Some(bytes::Bytes::from_owner(buffer)))
+    }
+
     fn visit_native_value(
         &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
     ) -> Result<(), CacheError> {
@@ -238,6 +267,9 @@ impl NavyStore {
         let get_owned = unsafe { library.get::<GetOwned>(b"ts_navy_v1_get_owned\0") }.ok()
             .zip(unsafe { library.get::<ReleaseOwned>(b"ts_navy_v1_release_owned\0") }.ok())
             .map(|(get, release)| (*get, *release));
+        let get_owned_batch = unsafe { library.get::<GetOwnedBatch>(b"ts_navy_v1_get_batch_owned\0") }.ok()
+            .zip(unsafe { library.get::<ReleaseOwned>(b"ts_navy_v1_release_owned\0") }.ok())
+            .map(|(get, release)| (*get, *release));
         let get_batch = unsafe { library.get::<ReadBatch>(b"ts_navy_v1_get_batch\0") }.ok().map(|symbol| *symbol);
         let put = symbol!("put");
         let put_batch = unsafe { library.get::<WriteBatch>(b"ts_navy_v1_put_batch\0") }.ok().map(|symbol| *symbol);
@@ -279,6 +311,7 @@ impl NavyStore {
             get,
             get_batch,
             get_owned,
+            get_owned_batch,
             put,
             put_batch,
             remove,
@@ -702,6 +735,17 @@ impl SsdBlockStore for RecoverableNavy {
         self.with_store(|store| store.try_get_bytes(key))
     }
 
+    fn try_get_bytes_batch(&self, keys: &[&str]) -> Result<Option<Vec<Option<bytes::Bytes>>>, CacheError> {
+        let all_recovered = {
+            let inventory = self.keys.lock().expect("Navy recovery keys poisoned");
+            keys.iter().all(|key| inventory.was_recovered(key))
+        };
+        if !all_recovered {
+            return Ok(None);
+        }
+        self.with_store(|store| store.try_get_bytes_batch(keys))
+    }
+
     fn visit_value(
         &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
     ) -> Result<(), CacheError> {
@@ -851,27 +895,51 @@ impl SsdBlockStore for NavyStore {
             return Ok(None);
         }
 
-        let mut output = NavyOwnedValue {
-            owner: std::ptr::null_mut(),
-            data: std::ptr::null(),
-            size: 0,
-        };
+        let mut output = NavyOwnedValue::default();
         let status = unsafe {
             get(self.handle.as_ptr(), key.as_ptr().cast(), key.len(), &mut output)
         };
-        let owner = NonNull::new(output.owner).map(|owner| OwnedNavyBuffer {
-            owner,
-            data: NonNull::new(output.data.cast_mut()).unwrap_or_else(NonNull::dangling),
-            size: output.size,
-            release,
-            _library: Arc::clone(&self._library),
-        });
+        let value = self.wrap_owned_value(output, release);
         Self::result(status, "get_owned")?;
-        let owner = owner.ok_or_else(|| CacheError::InvalidConfig("missing Navy read buffer".into()))?;
-        if output.size > isize::MAX as usize || (output.size != 0 && output.data.is_null()) {
-            return Err(CacheError::InvalidConfig("invalid Navy read buffer".into()));
+        Ok(Some(value?.ok_or_else(|| CacheError::InvalidConfig("missing Navy read buffer".into()))?))
+    }
+
+    fn try_get_bytes_batch(&self, keys: &[&str]) -> Result<Option<Vec<Option<bytes::Bytes>>>, CacheError> {
+        let Some((get, release)) = self.get_owned_batch else {
+            return Ok(None);
+        };
+        let staged = self.read_demotions();
+        if staged.as_ref().is_some_and(|staged| keys.iter().any(|key| staged.value(key).is_some())) {
+            return Ok(None);
         }
-        Ok(Some(bytes::Bytes::from_owner(owner)))
+
+        const WINDOW: usize = 32;
+        let mut values = Vec::with_capacity(keys.len());
+        for keys in keys.chunks(WINDOW) {
+            let requests: [NavyRead; WINDOW] = std::array::from_fn(|index| {
+                keys.get(index).map_or(
+                    NavyRead { key: std::ptr::null(), key_size: 0 },
+                    |key| NavyRead { key: key.as_ptr().cast(), key_size: key.len() },
+                )
+            });
+            let mut outputs: [NavyOwnedValue; WINDOW] = std::array::from_fn(|_| NavyOwnedValue::default());
+            let status = unsafe {
+                get(self.handle.as_ptr(), requests.as_ptr(), keys.len(), outputs.as_mut_ptr())
+            };
+            let mut invalid = None;
+            for output in outputs.into_iter().take(keys.len()) {
+                match self.wrap_owned_value(output, release) {
+                    Ok(value) => values.push(value),
+                    Err(error) => { invalid = Some(error); }
+                }
+            }
+            // Consume every transferred buffer before reporting a partial failure.
+            Self::result(status, "get_batch_owned")?;
+            if let Some(error) = invalid {
+                return Err(error);
+            }
+        }
+        Ok(Some(values))
     }
 
     fn visit_value(

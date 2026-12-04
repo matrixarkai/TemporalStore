@@ -152,6 +152,11 @@ nonpromoting SSD hits can return a slice of the verified native buffer.
 Slab-backed DRAM already selects owning point reads. Older bridges use the
 existing shared read path.
 
+With batch reads enabled, set
+`TS_BLOCK_CACHE_MATRIXCACHE_OWNED_BATCH_READS=true` to use owning batch
+views. An updated Navy bridge can transfer verified buffers for
+nonpromoting SSD hits. Slab-backed DRAM already selects owning batch reads.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
