@@ -961,8 +961,6 @@ fn a_read_only_log_is_never_fenced() {
         assert!(!writer.is_fenced(), "{store}");
     });
 }
-||||||| ce6fb0ec38
-
 
 #[test]
 fn point_reads_copy_no_pending_bytes_for_durable_records_and_bound_buffered_record_copies() {
