@@ -140,9 +140,11 @@ that fits the full cached record, including its header.
 
 With slab-backed DRAM enabled, set
 `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_REBALANCE=true` to try moving slabs
-between size classes under allocation pressure. The optional worker sweeps
-up to 128 entries every 100 ms. It skips pinned entries and waits for
-outstanding byte views to release detached slots. It is off by default.
+between size classes under allocation pressure. A donor class must have a
+slab's worth of free slots and retain at least one slab after the move.
+The optional worker sweeps up to 128 entries every 100 ms. It skips pinned
+entries and waits for outstanding byte views to release detached slots.
+It is off by default.
 
 ## Measure reads
 
