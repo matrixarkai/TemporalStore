@@ -25,20 +25,21 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         dir.join("indexes"),
     );
     engine.load_shard(1);
-    set_async_storage(&engine, 2, false);
+    set_async_storage(&engine, false);
     engine
 }
 
 /// The slab is filled and set aside with synchronous storage, so the values land in slabs and
 /// collection has a dead slab to set aside; only the last write, whose index records must stay
 /// queued for the purge to commit, runs with asynchronous storage.
-fn set_async_storage(engine: &TemporalEngine, version: u64, async_storage: bool) {
-    assert!(engine
-        .set_config(crate::control::SetConfigRequest {
-            shard_id: 1,
-            config: crate::control::Config { version, async_storage, ..Default::default() },
-        })
-        .ok);
+fn set_async_storage(engine: &TemporalEngine, async_storage: bool) {
+    // One past whatever the loaded shard already carries: a config is refused as legacy below it.
+    let version = engine.get_config(1).config.version + 1;
+    let status = engine.set_config(crate::control::SetConfigRequest {
+        shard_id: 1,
+        config: crate::control::Config { version, async_storage, ..Default::default() },
+    });
+    assert!(status.ok, "set_config version {version}: {status:?}");
 }
 
 fn value(item: usize, generation: u8) -> Vec<u8> {
@@ -100,7 +101,7 @@ fn the_purge_commits_the_index_before_it_destroys() {
 
         // Index records left queued: the same keys once more, under asynchronous storage, nothing
         // flushed.
-        set_async_storage(&engine, 3, true);
+        set_async_storage(&engine, true);
         write(&engine, 2);
         let written_before = engine.index_log_store().log_len_bytes_unflushed(1);
 
