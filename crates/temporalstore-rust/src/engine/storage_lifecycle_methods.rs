@@ -259,6 +259,29 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// THE PLANT for `a_collection_round_lists_no_dump_manifests`: the two gate plans list the shard's
+// manifest directory again, as they did while `finish_wal_reclaim_plan` took the listing.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLANT_THE_GATE_PLANS_LIST_THE_MANIFESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// THE MANIFESTS A GATE PLAN HANDS `finish_wal_reclaim_plan`: none. That function never reads
+/// them (it binds and drops the argument), so a round that listed the directory paid a listing
+/// that grows with the number of manifest files for an answer nothing used.
+fn manifests_for_a_gate_plan(
+    index_dir: &std::path::Path,
+    shard_id: ShardId,
+) -> Vec<std::sync::Arc<BucketDumpManifest>> {
+    #[cfg(test)]
+    if PLANT_THE_GATE_PLANS_LIST_THE_MANIFESTS.with(std::cell::Cell::get) {
+        return list_bucket_dump_manifests_shared_at(index_dir, shard_id).unwrap_or_default();
+    }
+    let _ = (index_dir, shard_id);
+    Vec::new()
+}
+
 // PLANT for the live-item trigger: weigh the share as the bytes below the retain floor again, the
 // way the gate did before it counted live items. Process-wide rather than per thread, because the
 // periodic loop that must go red under it may run the round on a thread the test does not own.
@@ -1620,8 +1643,7 @@ impl TemporalEngine {
             .index_log_store
             .stats_without_rescan(shard_id)
             .last_sequence;
-        let manifests =
-            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
+        let manifests = manifests_for_a_gate_plan(&self.index_dir, shard_id);
         Some(self.finish_wal_reclaim_plan(
             shard_id,
             current_wal_sequence,
@@ -2875,8 +2897,7 @@ impl TemporalEngine {
             let (_, index_log) = self.index_log_store.dumped_wal_sequence(shard_id).ok().flatten()?;
             durable_index_log_frontier = durable_index_log_frontier.min(index_log);
         }
-        let manifests =
-            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
+        let manifests = manifests_for_a_gate_plan(&self.index_dir, shard_id);
         let dirty = claims.len();
         Some(self.finish_wal_reclaim_plan(
             shard_id,
