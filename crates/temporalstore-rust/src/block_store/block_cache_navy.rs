@@ -108,9 +108,26 @@ struct NavyWrite {
     size: usize,
 }
 
+enum NativeKey<'a> {
+    Original(&'a [u8]),
+    Compact([u8; 64], usize),
+    Escaped(Vec<u8>),
+}
+
+impl NativeKey<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Original(bytes) => bytes,
+            Self::Compact(bytes, len) => &bytes[..*len],
+            Self::Escaped(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct NavyStore {
     handle: NonNull<c_void>,
+    compact_keys: bool,
     close: unsafe extern "C" fn(Handle),
     get: unsafe extern "C" fn(Handle, Key, usize, *mut c_void, CopyValue) -> c_int,
     get_batch: Option<ReadBatch>,
@@ -229,6 +246,8 @@ impl NavyStore {
             context.result = Some((context.visit)(bytes));
         }
         let mut context = Context { visit, result: None };
+        let native_key = self.native_key(key);
+        let key = native_key.bytes();
         let status = unsafe {
             (self.get)(
                 self.handle.as_ptr(), key.as_ptr().cast(), key.len(),
@@ -243,7 +262,9 @@ impl NavyStore {
 
     pub(super) fn open(file: &Path, capacity: usize, bridge: &Path) -> Result<Self, String> {
         let alignment = validate_io_alignment(file)?;
-        Self::open_file(file, capacity, bridge, true, alignment)
+        let mut store = Self::open_file(file, capacity, bridge, true, alignment)?;
+        store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
+        Ok(store)
     }
 
     fn open_file(file: &Path, capacity: usize, bridge: &Path, fresh: bool, alignment: u32) -> Result<Self, String> {
@@ -307,6 +328,7 @@ impl NavyStore {
         };
         Ok(Self {
             handle,
+            compact_keys: false,
             close,
             get,
             get_batch,
@@ -364,7 +386,44 @@ impl NavyStore {
         }
     }
 
+    fn native_key<'a>(&self, key: &'a str) -> NativeKey<'a> {
+        if !self.compact_keys {
+            return NativeKey::Original(key.as_bytes());
+        }
+        // Escape native keys starting with NUL. Compact slab keys start with NUL, 1.
+        if key.starts_with('\0') {
+            let mut escaped = Vec::with_capacity(key.len() + 1);
+            escaped.push(0);
+            escaped.extend_from_slice(key.as_bytes());
+            return NativeKey::Escaped(escaped);
+        }
+        let Some(hex) = key.strip_prefix("v1\t0\t")
+            .and_then(|key| key.strip_suffix("\t736c61622d626c6f636b\t\t0"))
+            .filter(|hex| !hex.is_empty() && hex.len() % 2 == 0 && hex.len() <= 124)
+        else {
+            return NativeKey::Original(key.as_bytes());
+        };
+        fn nibble(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                _ => None,
+            }
+        }
+        let mut bytes = [0; 64];
+        bytes[1] = 1;
+        for (slot, pair) in bytes[2..].iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else {
+                return NativeKey::Original(key.as_bytes());
+            };
+            *slot = high << 4 | low;
+        }
+        NativeKey::Compact(bytes, 2 + hex.len() / 2)
+    }
+
     fn put_value(&self, key: &str, value: &[u8]) -> Result<(), CacheError> {
+        let native_key = self.native_key(key);
+        let key = native_key.bytes();
         Self::result(
             unsafe {
                 (self.put)(
@@ -389,9 +448,12 @@ impl NavyStore {
             if let Some(write_batch) = self.put_batch.filter(|_| {
                 window.iter().all(|(key, _)| seen.insert(key.as_str()))
             }) {
-                writes.extend(window.iter().map(|(key, value)| NavyWrite {
-                    key: key.as_ptr().cast(),
-                    key_size: key.len(),
+                let native_keys: [NativeKey<'_>; WINDOW] = std::array::from_fn(|index| {
+                    self.native_key(window.get(index).map_or("", |(key, _)| key.as_str()))
+                });
+                writes.extend(window.iter().zip(&native_keys).map(|((_, value), key)| NavyWrite {
+                    key: key.bytes().as_ptr().cast(),
+                    key_size: key.bytes().len(),
                     value: value.as_ptr(),
                     size: value.len(),
                 }));
@@ -895,6 +957,8 @@ impl SsdBlockStore for NavyStore {
             return Ok(None);
         }
 
+        let native_key = self.native_key(key);
+        let key = native_key.bytes();
         let mut output = NavyOwnedValue::default();
         let status = unsafe {
             get(self.handle.as_ptr(), key.as_ptr().cast(), key.len(), &mut output)
@@ -916,11 +980,12 @@ impl SsdBlockStore for NavyStore {
         const WINDOW: usize = 32;
         let mut values = Vec::with_capacity(keys.len());
         for keys in keys.chunks(WINDOW) {
+            let native_keys: [NativeKey<'_>; WINDOW] = std::array::from_fn(|index| {
+                self.native_key(keys.get(index).copied().unwrap_or(""))
+            });
             let requests: [NavyRead; WINDOW] = std::array::from_fn(|index| {
-                keys.get(index).map_or(
-                    NavyRead { key: std::ptr::null(), key_size: 0 },
-                    |key| NavyRead { key: key.as_ptr().cast(), key_size: key.len() },
-                )
+                let key = native_keys[index].bytes();
+                NavyRead { key: key.as_ptr().cast(), key_size: key.len() }
             });
             let mut outputs: [NavyOwnedValue; WINDOW] = std::array::from_fn(|_| NavyOwnedValue::default());
             let status = unsafe {
@@ -957,6 +1022,8 @@ impl SsdBlockStore for NavyStore {
         if staged.as_ref().is_some_and(|staged| staged.value(key).is_some()) {
             return Ok(());
         }
+        let native_key = self.native_key(key);
+        let key = native_key.bytes();
         unsafe extern "C" fn discard(_: *mut c_void, _: *const u8, _: usize) {}
 
         // Use the full Navy lookup so a hash alias cannot certify a retained copy.
@@ -1051,6 +1118,8 @@ impl SsdBlockStore for NavyStore {
         if let Some(staged) = staged.as_mut() {
             self.drain_demotions(staged)?;
         }
+        let native_key = self.native_key(key);
+        let key = native_key.bytes();
         let status = unsafe { (self.remove)(self.handle.as_ptr(), key.as_ptr().cast(), key.len()) };
         match Self::result(status, "delete") {
             Err(CacheError::NotFound) => Ok(()),
@@ -1090,6 +1159,8 @@ impl NavyStore {
                 output.extend_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) });
             }
         }
+        let native_key = self.native_key(key);
+        let key = native_key.bytes();
         let mut value = Vec::new();
         let status = unsafe {
             (self.get)(
@@ -1158,7 +1229,11 @@ impl NavyStore {
         let mut requests: [NavyRead; 32] = std::array::from_fn(|_| NavyRead {
             key: std::ptr::null(), key_size: 0,
         });
-        for (request, key) in requests.iter_mut().zip(keys) {
+        let native_keys: [NativeKey<'_>; 32] = std::array::from_fn(|index| {
+            self.native_key(keys.get(index).copied().unwrap_or(""))
+        });
+        for (request, key) in requests.iter_mut().zip(&native_keys).take(keys.len()) {
+            let key = key.bytes();
             *request = NavyRead { key: key.as_ptr().cast(), key_size: key.len() };
         }
         let mut context = Context { visit, error: None, positions: keys.len() };
