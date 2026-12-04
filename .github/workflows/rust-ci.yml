@@ -3502,6 +3502,25 @@ jobs:
           path: /tmp/shared-slab-read-capture/tests.log
           if-no-files-found: error
 
+      - name: cargo test (every key reads back and every slab is owned, thirty-three tests, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          log=/tmp/every-key-slab-ownership.log
+          # Eight data models, four ways each: a reopen and a lazy checkpoint restore, each read back
+          # and each checked for slab ownership, plus the test that the model table and the guard list
+          # agree. A renamed or dropped test changes the count.
+          cargo test --locked --release -p temporalstore-rust --lib engine::tests::every_key_reads_back_wherever_a_slab_comes_from:: \
+            -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 33 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test engine::tests::every_key_reads_back_wherever_a_slab_comes_from::[a-z]+::[a-z_]+ \.\.\. ok$' "$log" || true)" = 32 ]
+          for m in set zset; do
+            [ "$(grep -Fxc "test engine::tests::every_key_reads_back_wherever_a_slab_comes_from::$m::a_lazy_checkpoint_restore_attaches_slabs_and_every_slab_is_owned_by_the_shard ... ok" "$log" || true)" = 1 ]
+          done
+          [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+
       - name: cargo test (WAL frame metadata, three tests, hard gate)
         timeout-minutes: 45
         run: |

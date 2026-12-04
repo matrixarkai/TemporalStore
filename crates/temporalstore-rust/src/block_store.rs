@@ -1709,6 +1709,8 @@ pub struct LazyCheckpointSlab {
     pub last_block_id: Option<u64>,
     pub created_unix_ms: Option<u64>,
     pub updated_unix_ms: Option<u64>,
+    /// The shard the restore imports the slab for. `None` leaves it unowned until a fetch names one.
+    pub owner_shard_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3051,7 +3053,7 @@ impl BlockStore {
             let descriptor = BlockStoreSlabDescriptor {
                 stored_slab_id: slab.block_slab_id,
                 block_slab_id: slab.block_slab_id,
-                owner_shard_id: None,
+                owner_shard_id: slab.owner_shard_id,
                 state: BlockStoreSlabState::Sealed,
                 physical_bytes: slab.physical_bytes,
                 logical_bytes: slab.logical_bytes,
