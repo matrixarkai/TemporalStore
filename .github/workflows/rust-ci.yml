@@ -3310,7 +3310,7 @@ jobs:
           # leaves a log that grows without bound. Pinned by exact name: they ran only in the
           # advisory suite.
           for t in \
-            data_node::tests::an_index_log_over_its_floor_drains_through_the_capped_dump::an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop \
+            data_node::tests::an_index_log_over_its_floor_drains_through_the_capped_dump::an_index_log_with_a_floors_worth_of_garbage_drains_through_the_capped_dump_once_writes_stop \
             data_node::tests::a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage::a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-capped-dump.log
