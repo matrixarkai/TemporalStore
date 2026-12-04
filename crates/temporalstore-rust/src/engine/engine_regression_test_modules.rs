@@ -773,6 +773,8 @@ mod an_unknown_retention_floor_trims_nothing;
 mod a_dump_writes_its_records_without_a_frontier;
 #[path = "tests/a_string_relocated_by_compaction_is_served_at_its_new_address.rs"]
 mod a_string_relocated_by_compaction_is_served_at_its_new_address;
+#[path = "tests/a_container_move_claims_the_records_it_moved_from.rs"]
+mod a_container_move_claims_the_records_it_moved_from;
 #[path = "tests/a_moved_value_claims_its_source_record.rs"]
 mod a_moved_value_claims_its_source_record;
 #[path = "tests/every_key_reads_back_wherever_a_slab_comes_from.rs"]
