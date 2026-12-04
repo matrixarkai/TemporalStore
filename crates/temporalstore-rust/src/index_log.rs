@@ -6074,10 +6074,10 @@ fn lock_stream_flushed(stream: &Mutex<IndexLogInner>) -> std::sync::MutexGuard<'
 impl LocalIndexLogStore {
     /// Number a record and queue it. Returns the sequence it will be written under.
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_delta(
+    fn enqueue_delta<'a>(
         &self,
-        stream: &Arc<Mutex<IndexLogInner>>,
-        mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
+        stream: &'a Arc<Mutex<IndexLogInner>>,
+        mut inner: std::sync::MutexGuard<'a, IndexLogInner>,
         shard_id: ShardId,
         next_sequence: u64,
         items: Vec<IndexItem>,
