@@ -365,7 +365,6 @@ impl DataNodeRuntime {
         shard_id: ShardId,
         options: &StorageManagerOptions,
         gate_pressure: bool,
-        index_log_over_floor: bool,
         detailed_report: bool,
     ) -> (StorageManagerWalReclaimRound, StorageLifecycleReport) {
         #[cfg(test)]
@@ -399,11 +398,11 @@ impl DataNodeRuntime {
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: dump_cap,
-            // Opened only by an unclaimed bucket or by an index log over its floor:
-            // thresholds of zero, which the plan's own gate (`dump_gate_delays`) reads
+            // Thresholds of zero when the gate was shut, which the plan's own gate
+            // (`dump_gate_delays`) reads
             // as "never wait".
-            min_undumped_wal_records: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_records } else { 0 },
-            min_undumped_wal_bytes: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_bytes } else { 0 },
+            min_undumped_wal_records: if gate_pressure { options.min_undumped_wal_records } else { 0 },
+            min_undumped_wal_bytes: if gate_pressure { options.min_undumped_wal_bytes } else { 0 },
             purge_delayed_destroy: false,
             purge_delayed_destroy_slab_ids: None,
             prune_bucket_dump_manifests: false,
@@ -442,10 +441,6 @@ impl DataNodeRuntime {
                 .expect("runtime stats lock poisoned");
             stats.dump_runs += 1;
             stats.storage_manager_reclaim_wal_runs += 1;
-            if !gate_pressure {
-                // The gate stayed shut, so the index log asked.
-                stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
-            }
             let unclaimed = response.report.plan.selected_unclaimed_dump_buckets as u64;
             stats.storage_manager_dump_unclaimed_buckets =
                 stats.storage_manager_dump_unclaimed_buckets.saturating_add(unclaimed);
@@ -1560,31 +1555,13 @@ fn record_pressure_phases(
         // must fail.
         #[cfg(test)]
         let gate_pressure = gate_pressure || std::env::var_os("TS_PLANT_CLEAN_SHARD_OPENS_THE_WAL_STAGE").is_some();
-        // THE DUMP OPENS FOR BYTES OF UNDUMPED LOG, OR FOR THE INDEX LOG, AND FOR NOTHING ELSE. Every
-        // dirty bucket carries the claim of the log record that dirtied it (writes, deletes, expiry,
-        // a value moved out of the log and a replay all give one), so the undumped bytes above are
-        // the whole of what a dump waits for and no bucket needs a gate of its own.
-        // THE INDEX LOG'S FORCED DUMP IS THIS STAGE'S TOO, under the same per-round cap. The index
-        // log is truncated only up to the dump frontier, so once it reaches max(1 MiB, the last
-        // image) a dump has to be taken whatever the write-ahead log's gate says, or that log grows
-        // without bound. It is re-read every round, so while the log stays over its floor every
-        // round with dirty buckets dumps another capped slice, and the log drains in
-        // ceil(dirty / cap) rounds once writes stop.
-        let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        // UNFLUSHED: this only decides whether the stage dumps, and the flushed read encodes and
-        // writes every writer's queued index-log record under the stream lock to answer. The queue
-        // the read leaves out is at most one batch, and the dump this gate opens takes the flushed
-        // read it needs.
-        let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id);
-        // THE TRIGGER IS THE CONFIGURED FLOOR ALONE, a fixed threshold, no IO: the length above is
-        // the ledger's.
-        let index_log_over_floor = index_log_floor != 0 && index_log_forces_dump(index_log_bytes, index_log_floor);
-        #[cfg(test)]
-        let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
-        self.inner.stats.lock().expect("runtime stats lock poisoned")
-            .storage_manager_index_log_bytes_over_floor =
-            if index_log_over_floor { index_log_bytes.saturating_sub(index_log_floor) } else { 0 };
-        let dump_pressure = gate_pressure || index_log_over_floor;
+        // THE DUMP OPENS FOR BYTES OF UNDUMPED LOG AND FOR NOTHING ELSE. Every dirty bucket carries
+        // the claim of the log record that dirtied it (writes, deletes, expiry, a value moved out of
+        // the log and a replay all give one), so the undumped bytes above are the whole of what a
+        // dump waits for and no bucket needs a gate of its own. The index log's size does not open
+        // it: how large that log is says nothing about how much of it is garbage, and the index
+        // stage collects by what the log holds that is live.
+        let dump_pressure = gate_pressure;
         self.inner
             .stats
             .lock()
@@ -1598,7 +1575,7 @@ fn record_pressure_phases(
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
             let (round, report) =
-                self.wal_stage_dump(shard_id, &options, gate_pressure, index_log_over_floor, detailed_report);
+                self.wal_stage_dump(shard_id, &options, gate_pressure, detailed_report);
             wal_reclaim_round = round;
             lifecycle_report = Some(report);
             executed_stages.push("reclaim_wal".to_string());
@@ -3930,11 +3907,6 @@ fn undumped_gate_reads_the_plan() -> bool {
     false
 }
 
-/// The index log forces a dump once it reaches the configured floor: a fixed threshold.
-fn index_log_forces_dump(index_log_bytes: u64, floor: u64) -> bool {
-    index_log_bytes >= floor
-}
-
 /// Charge one phase of the reclaim_index stage to the round timing table as
 /// `reclaim_index.<phase>`, the same table and shape `reclaim_page.<phase>` uses: rounds the phase
 /// ran in, total time, and the longest single run.
@@ -3952,25 +3924,6 @@ fn record_index_stage_phase(
     timing.rounds_executed += 1;
     timing.total_us = timing.total_us.saturating_add(us);
     timing.max_us = timing.max_us.max(us);
-}
-
-#[cfg(test)]
-mod index_log_forces_dump_guards {
-    use super::index_log_forces_dump;
-
-    const FLOOR: u64 = 1 << 20;
-
-    /// The floor decides: a log below it never forces a dump, one at or past it always does.
-    ///
-    /// Planted fault: a strict `>` makes the third assertion fail; dropping the comparison makes
-    /// the first fail.
-    #[test]
-    fn the_floor_bounds_the_decision_from_below() {
-        assert!(!index_log_forces_dump(0, FLOOR));
-        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR));
-        assert!(index_log_forces_dump(FLOOR, FLOOR));
-        assert!(index_log_forces_dump(8 * FLOOR, FLOOR));
-    }
 }
 
 #[cfg(test)]
@@ -5312,18 +5265,11 @@ impl WalDumpStage<'_> {
             let byte_gate = options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
             records >= options.min_undumped_wal_records.max(1) || byte_gate
         };
-        // The index log over its forced-dump floor, a fixed threshold. Its length is the ledger's
-        // (no IO).
-        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        let index_log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
-        let index_log_over_floor = floor != 0 && index_log_forces_dump(index_log_bytes, floor);
-        #[cfg(test)]
-        let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
-        if !(gate_pressure || index_log_over_floor) {
+        if !gate_pressure {
             return idle();
         }
         let (round, report) =
-            runtime.wal_stage_dump(shard, options, gate_pressure, index_log_over_floor, false);
+            runtime.wal_stage_dump(shard, options, gate_pressure, false);
         let buckets = report.dump_manifest.as_ref().map_or(0, |manifest| manifest.bucket_ids.len() as u64);
         budget.spend(buckets);
         (

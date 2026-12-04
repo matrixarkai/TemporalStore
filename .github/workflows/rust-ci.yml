@@ -3351,8 +3351,7 @@ jobs:
           for t in \
             data_node::tests::part3::the_index_stage_below_the_gate_and_the_floor_writes_no_manifest \
             data_node::tests::part3::the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image \
-            data_node::tests::part3::a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing \
-            data_node::runtime_storage::index_log_forces_dump_guards::the_floor_bounds_the_decision_from_below
+            data_node::tests::part3::a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-index.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -3403,26 +3402,6 @@ jobs:
               exit 1
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-memo.log \
-              || { echo "::error::$t did not pass"; exit 1; }
-          done
-      - name: cargo test (the capped dump answers the index log, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # The reclaim_wal stage's capped dump is what bounds the index log once it outgrows its
-          # floor. That trigger turned off leaves a log that grows without bound. Pinned by exact
-          # name: it ran only in the advisory suite.
-          for t in \
-            data_node::tests::an_index_log_over_its_floor_drains_through_the_capped_dump::an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop
-          do
-            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-capped-dump.log
-            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-capped-dump.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
-            fi
-            grep -q 'test result: ok. 1 passed' /tmp/pin-capped-dump.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a dump moves the container kinds and leaves strings in the log, hard gate)
