@@ -155,6 +155,24 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
             timing.max_us as f64 / 1e6
         ));
     }
+    out.push_str("# HELP temporalstore_storage_manager_round_seconds_total Wall time of storage manager rounds, summed; one round per tick on the tick loop.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_round_seconds_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_round_seconds_total {}\n",
+        stats.storage_manager_round_us_total as f64 / 1e6
+    ));
+    out.push_str("# HELP temporalstore_storage_manager_rounds_total Storage manager rounds run, an idle tick included.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_rounds_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_rounds_total {}\n",
+        stats.storage_manager_round_runs
+    ));
+    out.push_str("# HELP temporalstore_storage_manager_round_max_seconds Longest single storage manager round.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_round_max_seconds gauge\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_round_max_seconds {}\n",
+        stats.storage_manager_round_us_max as f64 / 1e6
+    ));
     out.push_str("# HELP temporalstore_storage_manager_stage_skips_total Stages a round declined to run, by the reason it gave.
 ");
     out.push_str("# TYPE temporalstore_storage_manager_stage_skips_total counter

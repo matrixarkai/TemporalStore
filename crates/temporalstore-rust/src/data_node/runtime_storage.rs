@@ -2592,6 +2592,7 @@ fn record_pressure_phases(
             stats.storage_manager_round_us_total =
                 stats.storage_manager_round_us_total.saturating_add(round_us);
             stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
+            stats.storage_manager_round_runs += 1;
             Self::record_pressure_phases(&mut stats, &pressure_phases);
             for row in spans.rows.iter().filter(|row| row.executed) {
                 let timing = stats
@@ -2828,6 +2829,7 @@ fn record_pressure_phases(
         // memory (expire, then evict), slabs, index, compaction, the metrics reap. Each call is
         // timed under its stage name, an idle one included, and written under one stats lock at
         // the end of the tick.
+        let tick_started = std::time::Instant::now();
         let mut timed: Vec<(&'static str, u64)> = Vec::new();
         let prepare_started = std::time::Instant::now();
         if options.enable_prepare {
@@ -2870,7 +2872,7 @@ fn record_pressure_phases(
             }
             timed.push(("prepare", prepare_started.elapsed().as_micros() as u64));
             if failed {
-                self.record_tick_timings(timed);
+                self.record_tick_timings(tick_started, timed);
                 return Vec::new();
             }
         }
@@ -2899,7 +2901,7 @@ fn record_pressure_phases(
         for slot in HeavySlot::ALL {
             // A STOPPING LOOP STARTS NO FURTHER STAGE: the check sits at every stage boundary.
             if stop.load(Ordering::Relaxed) {
-                self.record_tick_timings(timed);
+                self.record_tick_timings(tick_started, timed);
                 return ran;
             }
             // MEMORY RECLAIM IS EXPIRE, THEN EVICT, AFTER THE WRITE-AHEAD LOG: expiry is the first
@@ -2930,7 +2932,7 @@ fn record_pressure_phases(
                 }
                 timed.push(("expire", started.elapsed().as_micros() as u64));
                 if stop.load(Ordering::Relaxed) {
-                    self.record_tick_timings(timed);
+                    self.record_tick_timings(tick_started, timed);
                     return ran;
                 }
             }
@@ -2972,16 +2974,20 @@ fn record_pressure_phases(
                 report.metrics_reap = Some(reap);
             }
         }
-        self.record_tick_timings(timed);
+        self.record_tick_timings(tick_started, timed);
         ran
     }
 
     /// Write one tick's stage timings, one round per entry, under a single stats lock.
-    fn record_tick_timings(&self, timed: Vec<(&'static str, u64)>) {
-        if timed.is_empty() {
-            return;
-        }
+    fn record_tick_timings(&self, tick_started: std::time::Instant, timed: Vec<(&'static str, u64)>) {
+        // THE WHOLE TICK IS ONE FIGURE OF ITS OWN, on every tick, an idle one included: from the
+        // start of the tick to here, the same clock the stage rows below tile. It is the loop's
+        // round time (`storage_manager_round_us_*`), so a tick and a whole round are one series.
+        let tick_us = tick_started.elapsed().as_micros() as u64;
         let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        stats.storage_manager_round_runs += 1;
+        stats.storage_manager_round_us_total = stats.storage_manager_round_us_total.saturating_add(tick_us);
+        stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(tick_us);
         for (stage, us) in timed {
             let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
             timing.rounds_executed += 1;
