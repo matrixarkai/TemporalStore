@@ -4476,6 +4476,28 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-roll.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (a finishing slab round syncs only its own shard, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A round that moves a slab's last live blocks off it ends with a durability barrier. It is
+          # the shard's own (plus the shared writer's), so no other shard's writer lock is taken while
+          # the shard collects; the control puts the store-wide barrier back and must count one.
+          # Pinned by exact name.
+          for t in \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_finishing_slab_round_runs_no_store_wide_barrier \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::with_the_planted_store_wide_barrier_a_finishing_round_counts_one
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-round-barrier.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-round-barrier.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-round-barrier.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |

@@ -152,6 +152,9 @@ fn note_compaction_flush_publish() {
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PLANT: a slab-collection round's barrier syncs every shard's writer again, the store-wide
+    /// shape it replaced. `a_finishing_slab_round_runs_no_store_wide_barrier` must fail with it on.
+    pub(crate) static ROUND_BARRIER_IS_STORE_WIDE_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make the next compaction durability barrier on this thread fail once.
@@ -2590,6 +2593,24 @@ fn expiry_scan_budget(limit: usize) -> usize {
             return Err(std::io::Error::other("injected barrier failure").into());
         }
         self.block_store.sync_durable()
+    }
+
+    /// The barrier one shard's slab-collection round needs: that shard's writer and the shared
+    /// legacy writer, and no other shard's. The round's records and image name blocks the shard's
+    /// own writer appended, so the store-wide barrier made a finishing round take every other
+    /// shard's writer lock (to stage and to finish the sync) and fsync their slabs, stalling
+    /// appends on shards that were not collecting. Same injected-failure seam as
+    /// [`Self::compaction_barrier`].
+    fn compaction_barrier_for_shard(&self, shard_id: ShardId) -> Result<(), crate::block_store::BlockStoreError> {
+        #[cfg(test)]
+        if FAIL_NEXT_BARRIER.with(|cell| cell.replace(false)) {
+            return Err(std::io::Error::other("injected barrier failure").into());
+        }
+        #[cfg(test)]
+        if ROUND_BARRIER_IS_STORE_WIDE_FOR_PLANT.with(std::cell::Cell::get) {
+            return self.block_store.sync_durable();
+        }
+        self.block_store.sync_durable_shard(shard_id)
     }
 
     fn clear_unpublished_compaction(&self, shard_id: ShardId) {
