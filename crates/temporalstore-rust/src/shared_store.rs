@@ -11156,7 +11156,7 @@ mod tests {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
         let before = engine.wal_store().cached_last_sequence(1);
-        let removed = engine.sweep_expired_records_with_request(crate::engine::ShardExpirySweepRequest {
+        let removed = engine.sweep_expired_records_with_request(crate::engine::reports::ShardExpirySweepRequest {
             shard_id: 1, load_cold_buckets: true,
             max_hot_buckets_per_round: 100, max_cold_buckets_per_round: 100,
             ..Default::default()
