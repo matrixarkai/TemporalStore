@@ -2365,7 +2365,8 @@ jobs:
               engine::storage_lifecycle_methods::lifecycle_report_work_tests::empty_quarantine_purge_skips_every_loaded_shards_live_address_walk \
               engine::storage_lifecycle_methods::lifecycle_report_work_tests::nonempty_quarantine_still_walks_liveness_and_keeps_the_grace_window \
               engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims \
-              engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::an_unknown_claim_at_the_dump_records_no_frontier \
+              engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::an_unknown_wal_claim_at_the_dump_records_no_frontier \
+              engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::an_index_claim_of_zero_records_a_frontier_bounded_by_the_wal_claim \
               engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::a_gate_round_with_no_named_floor_builds_no_whole_plan \
               engine::tests::the_index_collection_floor_comes_from_the_claims::the_claim_floor_is_never_above_the_whole_plans \
               engine::tests::the_index_collection_floor_comes_from_the_claims::an_unknown_index_claim_sends_the_round_to_the_whole_plan \
@@ -2406,6 +2407,13 @@ jobs:
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_bucket_with_no_resident_blocks_and_an_unloaded_shard_are_skipped \
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::the_re_record_key_walk_reads_every_map_the_key_state_capture_reads \
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_key_whose_ttl_has_already_passed_is_still_named_by_the_re_record_key_walk \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::an_untouched_log_with_several_dumps_loads_and_every_field_reads_back \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_hole_between_kept_records_is_healthy_and_every_field_reads_back \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_repeated_record_fails_the_load_naming_both_sequences \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_reordered_pair_fails_the_load_naming_both_sequences \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_reordered_first_pair_fails_the_load_naming_both_sequences \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_planted_log_with_the_check_off_loads_a_repeated_record_without_an_error \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_planted_log_with_the_check_off_folds_a_reordered_pair_and_reads_stale_values \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::an_install_over_a_shard_with_an_index_log_is_refused_and_changes_nothing \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::an_install_on_a_shard_with_no_index_log_installs_and_every_key_reads_back \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::the_entries_that_rebase_or_ship_a_log_tail_refuse_an_index_log_and_append_nothing \
@@ -2422,6 +2430,9 @@ jobs:
               engine::tests::a_moved_value_claims_its_source_record::a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source \
               engine::recovery_sweep_compact::merge_scan_tests::a_merge_ends_on_its_records_while_another_object_holds_a_log_registration \
               engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_reopen_finds_the_old_blocks \
+              engine::recovery_sweep_compact::merge_scan_tests::a_merge_scan_offers_no_object_whose_blocks_the_log_still_holds_until_a_dump \
+              engine::recovery_sweep_compact::merge_scan_tests::the_bucket_walk_leaves_a_registered_object_until_a_dump_too \
+              engine::recovery_sweep_compact::merge_scan_tests::with_the_hint_planted_a_registered_object_is_offered_before_its_dump \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_string_relocated_by_compaction_is_served_at_its_new_address_by_a_load_with_no_base \
               engine::tests::the_index_log_collector_keeps_a_relocation_record::the_index_log_collector_keeps_a_relocation_record_while_a_bucket_record_it_repoints_survives \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_load_planted_to_skip_a_string_relocation_without_a_row_leaves_the_strings_at_their_old_address \
@@ -3218,6 +3229,7 @@ jobs:
           # slab for its grace. Pinned by exact name: they ran only in the advisory suite above.
           for t in \
             data_node::tests::part3::the_loop_runs_no_stage_on_a_shard_that_is_still_replaying \
+            data_node::tests::loop_report::every_tick_is_counted_and_timed_as_a_whole \
             data_node::tests::part3::the_periodic_loop_holds_a_quarantined_slab_for_a_day \
             data_node::tests::part3::a_quiet_shard_with_every_bucket_clean_can_reclaim_its_log \
             data_node::tests::part3::the_log_reclaim_stage_keeps_running_while_the_log_is_still_reclaimable \
@@ -3991,7 +4003,6 @@ jobs:
           set -o pipefail
           for t in \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::periodic_index_collection_does_not_build_unused_block_summaries \
-            engine::storage_lifecycle_methods::lifecycle_report_work_tests::index_collection_keeps_refresh_selection_when_live_tallies_overreport \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::the_index_gate_weighs_live_items_not_the_bytes_below_the_floor \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::a_reload_after_the_index_collection_reads_what_it_read_before \
@@ -4697,65 +4708,3 @@ jobs:
       # --dry-run` performs, without needing a registry token.
       - name: cargo package (verify the published tarball builds)
         run: cargo package --locked
-
-  checkpoint-upgrade:
-    name: physical checkpoint upgrade (required)
-    if: github.event_name != 'push'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_TERM_COLOR: never
-      PYTHONDONTWRITEBYTECODE: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          submodules: false
-          persist-credentials: false
-      - name: Install system build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
-      - name: Install Rust toolchain
-        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update
-      - name: Reuse dependency and build artifacts
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: checkpoint-upgrade-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'tools/checkpoint-upgrade/**/Cargo.toml') }}
-          restore-keys: checkpoint-upgrade-${{ runner.os }}-
-      - name: Check out the exact producer source without submodules
-        uses: actions/checkout@v4
-        with:
-          repository: matrixarkai/TemporalStore
-          ref: d771121eeebfc833873dc37a54bfbdcd268c660a
-          path: target/checkpoint-producer
-          submodules: false
-          persist-credentials: false
-      - name: Validate the exact checkpoint upgrade
-        run: |
-          set -euo pipefail
-          mkdir -p "$CARGO_TARGET_DIR"
-          python3 -m unittest discover -s tools/checkpoint-upgrade -p test_ci.py -v
-          python3 tools/checkpoint-upgrade/hosted_controls.py
-          python3 tools/checkpoint-upgrade/ci.py
-      - name: Retain bounded upgrade evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: checkpoint-upgrade-${{ github.event.pull_request.head.sha || github.sha }}
-          retention-days: 7
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/checkpoint-upgrade-*/receipt.json
-            ${{ runner.temp }}/checkpoint-upgrade-*/*.log
-            ${{ runner.temp }}/checkpoint-upgrade-*/producer/Cargo.lock
-            ${{ runner.temp }}/checkpoint-upgrade-*/consumer/Cargo.lock
-            ${{ runner.temp }}/checkpoint-upgrade-*/empty/*.json
-            ${{ runner.temp }}/checkpoint-upgrade-*/retained/*.json

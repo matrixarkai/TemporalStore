@@ -771,6 +771,8 @@ mod a_dump_writes_its_records_without_a_frontier;
 mod a_clean_bucket_is_re_recorded_by_compare_and_append;
 #[path = "tests/a_write_already_in_a_dump_record_is_not_replayed_twice.rs"]
 mod a_write_already_in_a_dump_record_is_not_replayed_twice;
+#[path = "tests/the_index_log_reader_refuses_a_sequence_jump.rs"]
+mod the_index_log_reader_refuses_a_sequence_jump;
 #[path = "tests/a_base_install_refuses_a_shard_that_has_an_index_log.rs"]
 mod a_base_install_refuses_a_shard_that_has_an_index_log;
 #[path = "tests/a_context_node_restored_by_replay_survives_a_dump_and_a_trim.rs"]
