@@ -179,6 +179,11 @@ impl TemporalEngine {
             .unwrap_or_default();
         let mut figures = SlabFigures::default();
         let rows = self.block_store.catalog_slab_rows(shard_id);
+        // The quarantine's bytes are the trash files' sizes. A row that records none cannot be
+        // summed here, so the file census answers while one is in quarantine.
+        if crate::block_store::delayed_destroy_bytes_unknown(&rows) {
+            return None;
+        }
         (figures.delayed_destroy_slab_count, figures.delayed_destroy_bytes) =
             crate::block_store::delayed_destroy_totals(&rows);
         for row in rows {
