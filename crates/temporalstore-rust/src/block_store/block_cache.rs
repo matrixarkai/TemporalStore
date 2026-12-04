@@ -76,6 +76,7 @@ pub const DEFAULT_MEMORY_BYTES: usize = 1 << 30;
 pub const DEFAULT_PMEM_BYTES: usize = 0;
 /// The disk tier: 10 GiB.
 pub const DEFAULT_SSD_BYTES: usize = 10 << 30;
+pub(super) const MAX_READ_BATCH_SIZE: usize = 32;
 
 /// Keys the access record holds.
 pub(crate) const ARC_ITEMS: usize = 100_000;
@@ -322,6 +323,7 @@ struct Builtin {
 pub struct BlockCache {
     backend: Backend,
     shared_batch_enabled: bool,
+    read_batch_size: usize,
     lookups: AtomicU64,
     hits: AtomicU64,
     disk_hits: AtomicU64,
@@ -752,9 +754,14 @@ impl BlockCache {
     fn with_backend(backend: Backend) -> Arc<Self> {
         let shared_batch_enabled = matches!(backend, Backend::MatrixCache { .. })
             && crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS", false);
+        let read_batch_size = crate::env_flag::env_value("TS_BLOCK_CACHE_MATRIXCACHE_READ_BATCH_SIZE")
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|size| (2..=MAX_READ_BATCH_SIZE).contains(size))
+            .unwrap_or(MAX_READ_BATCH_SIZE);
         Arc::new(Self {
             backend,
             shared_batch_enabled,
+            read_batch_size,
             lookups: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -933,6 +940,10 @@ impl BlockCache {
 
     pub(super) fn supports_shared_batch(&self) -> bool {
         matches!(self.backend, Backend::MatrixCache { .. })
+    }
+
+    pub(super) fn read_batch_size(&self) -> usize {
+        self.read_batch_size
     }
 
     pub(crate) fn shared_batch_enabled(&self) -> bool {
