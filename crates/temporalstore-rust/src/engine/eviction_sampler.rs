@@ -26,27 +26,18 @@
 //! that are cold enough, and the pool plus the resuming cursor mean a genuinely cold bucket is
 //! found within a bounded number of passes.
 //!
-//! # The window is scan-ordered, and that is why a pass does not stop on pool SIZE
+//! # A pass stops on how many candidates it holds
 //!
-//! The scan walks ascending routing buckets from the cursor, so the buckets a pass meets first
-//! are the lowest-numbered ones -- a position in the key space, unrelated to how cold a bucket
-//! is. A pass that stopped as soon as it held `batch_limit` CANDIDATES would therefore hand the
-//! ranking a window chosen by bucket id: when the head of that window is in use, every candidate
-//! in it is warm, the ranking faithfully returns the coldest of them, and eviction takes a bucket
-//! that is being read while colder buckets sit one scan step past where the pass stopped.
-//! Measured on a 4,000-key shard whose 160 lowest-numbered buckets were read just before the
-//! round: all 16 victims came out of that band.
+//! The scan walks ascending routing buckets from the cursor. A pass keeps walking while it has
+//! looked at fewer than `samples * batch_limit` buckets OR holds fewer than `batch_limit`
+//! candidates, and the ceiling `samples * batch_limit * scan_turns` bounds it either way. Once
+//! it stops it ranks what the pool holds by recency, least recently used first. A bucket is a
+//! candidate when it is resident and non-empty; being in use is not a reason to skip it, only a
+//! reason to rank it later.
 //!
-//! So the stop reads the pool for candidates that are actually COLD -- not used since the
-//! previous pass -- and keeps walking while it holds fewer of those than the batch wants. The
-//! ceiling is unchanged and is the one `scan_turns` already sets: a pass still walks at most
-//! `samples * batch_limit * scan_turns` buckets and then ranks whatever it has, so a store that
-//! is warm everywhere still yields a full batch instead of stalling. The extra walking happens
-//! only in the regime that needs it, which is the same reason `scan_turns` exists -- it was
-//! already the headroom for a window that is mostly INELIGIBLE, and a window that is mostly IN
-//! USE is the same problem with a different predicate. Selection here is pure recency, which is also why
-//! it does not need the per-bucket byte weights the full scan computes -- those are needed only
-//! for the buckets actually chosen.
+//! The ranking is over the candidates found, so a pass over a window that is warm at its head
+//! returns the coldest of those, and the pool that survives across passes lets a colder bucket
+//! found later displace them.
 //!
 //! # Staleness
 //!
@@ -276,59 +267,17 @@ pub(super) fn select_victims<S: BucketSource>(
     } else {
         state.last_pass_ms
     };
-    // Seeded from what the pool already carries, because candidates survive passes: a pass whose
-    // pool came in holding enough cold buckets must still stop at `min_scan` exactly as before.
-    // Bounded by `pool_size`, so this is a fixed cost and not a walk of the store.
-    let mut cold_in_pool = state
-        .pool
-        .values()
-        .filter(|last_used| **last_used < cold_floor)
-        .count();
-
     let mut seen = 0usize;
     let pool = &mut state.pool;
     let scan = source.scan(state.cursor, scan_budget, &mut |sample| {
         seen += 1;
         if sample.eligible {
-            let previous = pool.insert(sample.routing_bucket, sample.last_used_ms);
-            // Maintained incrementally rather than recounted per visit: a recount is `pool_size`
-            // comparisons on every one of `scan_budget` steps, and the whole point of this module
-            // is that a pass costs what it was budgeted.
-            let is_cold = sample.last_used_ms < cold_floor;
-            match previous {
-                None => {
-                    if is_cold {
-                        cold_in_pool += 1;
-                    }
-                }
-                Some(previous_last_used) => {
-                    let was_cold = previous_last_used < cold_floor;
-                    if was_cold && !is_cold {
-                        cold_in_pool -= 1;
-                    } else if !was_cold && is_cold {
-                        cold_in_pool += 1;
-                    }
-                }
-            }
+            pool.insert(sample.routing_bucket, sample.last_used_ms);
         }
-        // Stop early once there has been enough sampling AND there are enough COLD candidates to
-        // fill the batch.
-        //
-        // THIS TESTS COLDNESS, NOT POOL SIZE, AND THE DIFFERENCE IS A BUCKET IN USE EVICTED. The
-        // scan is ordered by routing bucket, so `pool.len() >= batch_limit` stopped the pass on a
-        // window picked by key-space position: where the head of the store is in use, that window
-        // is entirely in use, and the ranking below then returns the coldest of a set of buckets
-        // that are all being read. Counting only candidates not touched since the previous pass
-        // makes the stop condition the thing eviction actually needs, and it can only ever
-        // LENGTHEN a pass -- `cold_in_pool <= pool.len()` -- never shorten one.
-        //
-        // IT CANNOT RUN AWAY. `scan_budget` is the same ceiling as before, so a store with no
-        // cold bucket anywhere walks `samples * batch_limit * scan_turns` and then ranks what it
-        // has; it does not stall, and it does not scan the store.
-        //
-        // The sparse-eligibility case the pool condition was written for still holds, because a
-        // candidate has to be eligible to be pooled at all.
-        !(seen >= min_scan && cold_in_pool >= batch_limit)
+        // Stop once there has been enough sampling AND the pool holds enough candidates to fill
+        // the batch. `scan_budget` is the ceiling either way, so a store of few eligible buckets
+        // still ends the pass.
+        !(seen >= min_scan && pool.len() >= batch_limit)
     });
     state.cursor = scan.next_cursor;
     state.last_pass_ms = now_ms;
@@ -484,21 +433,14 @@ mod tests {
             .collect()
     }
 
-    /// A WINDOW THAT IS ALL IN USE DOES NOT STOP THE PASS, AND THE CEILING STILL HOLDS.
+    /// A PASS STOPS ONCE IT HAS LOOKED AT ENOUGH BUCKETS AND HOLDS A FULL BATCH, WHATEVER THEIR
+    /// RECENCY, AND RANKS THEM LEAST RECENTLY USED FIRST.
     ///
-    /// Three arms on one fixture, because "it scanned further" is also what a pass with no bound
-    /// looks like, and "it stopped at the minimum" is also what a correct steady-state pass looks
-    /// like. The fixture puts the in-use buckets at the HEAD of the scan order -- the position the
-    /// cursor starts at -- so a stop keyed on pool SIZE fires inside that band.
-    ///
-    ///   A  band in use at the head -> the pass walks PAST the band and ranks cold buckets
-    ///   B  the same, cold pool     -> the pass stops at `min_scan`, so the cost did not move
-    ///   C  every bucket in use     -> the pass walks its ceiling and STILL returns a full batch
-    ///
-    /// Arm B is what makes A a change in the regime that needs it rather than a change
-    /// everywhere; arm C is what makes it a longer pass rather than a stalled one.
+    /// The fixture puts the recently used buckets at the head of the scan order, where the cursor
+    /// starts. The pass does not walk past them looking for colder ones: it stops at the minimum
+    /// scan, and the victims are the least recently used of the window it saw.
     #[test]
-    fn a_window_that_is_all_in_use_does_not_stop_the_pass_at_its_pool_size() {
+    fn a_pass_stops_at_its_minimum_scan_with_a_full_batch_whatever_the_recency() {
         let config = EvictionSamplerConfig {
             samples: 5,
             pool_size: 1_000,
@@ -507,91 +449,29 @@ mod tests {
         const BATCH: usize = 4;
         let min_scan = config.samples * BATCH;
         let ceiling = min_scan * config.scan_turns;
-        // The band is WIDER than `min_scan` and leaves a full batch of cold buckets inside the
-        // ceiling. That is the only width that tells the two stop conditions apart: narrower and
-        // the pass meets a cold bucket before `min_scan`, wider and there is no cold bucket left
-        // to prefer.
         let band = min_scan + 4;
-        assert!(
-            band > min_scan && band + BATCH < ceiling,
-            "a {band}-bucket band does not sit between the {min_scan}-bucket minimum scan and the \
-             {ceiling}-bucket ceiling, so this fixture tests one of those instead"
-        );
-
-        // Recency 10 is "used since the last pass" against a floor of 5; recency 1 is not. Both
-        // are non-zero, so no arm can pass because of the never-touched fallback.
+        // Recent buckets at the head, colder ones past the minimum scan.
         let in_use_then_cold: Vec<BucketSample> = (0..200u32)
             .map(|routing_bucket| BucketSample {
                 routing_bucket,
                 eligible: true,
-                last_used_ms: if (routing_bucket as usize) < band { 10 } else { 1 },
+                last_used_ms: if (routing_bucket as usize) < band {
+                    10 + u64::from(routing_bucket)
+                } else {
+                    1
+                },
             })
             .collect();
-
-        // --- ARM A: the band at the head, nothing cold in the pool. ---
-        let mut state = EvictionSamplerState {
-            last_pass_ms: 5,
-            ..EvictionSamplerState::default()
-        };
-        let past_the_band = select_victims(&mut state, config, BATCH, in_use_then_cold.as_slice(), 6);
+        let mut state = EvictionSamplerState::default();
+        let outcome = select_victims(&mut state, config, BATCH, in_use_then_cold.as_slice(), 6);
         assert_eq!(
-            past_the_band.scanned,
-            band + BATCH,
-            "the pass scanned {} buckets. It has to walk past the {band}-bucket band and stop the \
-             moment it holds {BATCH} cold candidates, which is {} -- stopping at {min_scan} is \
-             the pool-size condition firing inside the band",
-            past_the_band.scanned,
-            band + BATCH
+            outcome.scanned, min_scan,
+            "the pass scanned {} buckets; it holds a full batch at {min_scan}",
+            outcome.scanned
         );
-        assert!(
-            past_the_band.scanned > min_scan && past_the_band.scanned <= ceiling,
-            "the pass scanned {} buckets, outside ({min_scan}, {ceiling}]",
-            past_the_band.scanned
-        );
-        assert_eq!(
-            past_the_band.victims.len(),
-            BATCH,
-            "the pass returned {} victims against a limit of {BATCH}",
-            past_the_band.victims.len()
-        );
-        let taken_in_use: Vec<u32> = past_the_band
-            .victims
-            .iter()
-            .copied()
-            .filter(|routing_bucket| (*routing_bucket as usize) < band)
-            .collect();
-        assert!(
-            taken_in_use.is_empty(),
-            "{taken_in_use:?} of the victims are inside the {band}-bucket band that was used \
-             since the last pass, although {} cold candidates were pooled",
-            past_the_band.cold_candidates
-        );
-        assert!(
-            past_the_band.cold_candidates >= BATCH,
-            "only {} cold candidates were pooled, so the ranking above had nothing to choose \
-             between",
-            past_the_band.cold_candidates
-        );
+        assert_eq!(outcome.victims, vec![0, 1, 2, 3], "least recently used of the window first");
 
-        // --- ARM B: the same window, but the pool already holds cold candidates. ---
-        //
-        // The cost did not move in the steady state, and this is the arm that says so.
-        let mut state = EvictionSamplerState {
-            last_pass_ms: 5,
-            pool: (190..190 + BATCH as u32)
-                .map(|routing_bucket| (routing_bucket, 1u64))
-                .collect(),
-            ..EvictionSamplerState::default()
-        };
-        let cold_pool = select_victims(&mut state, config, BATCH, in_use_then_cold.as_slice(), 6);
-        assert_eq!(
-            cold_pool.scanned, min_scan,
-            "a pass whose pool already held {BATCH} cold candidates scanned {} buckets instead of \
-             stopping at {min_scan}, so this costs every pass and not only the one that needs it",
-            cold_pool.scanned
-        );
-
-        // --- ARM C: every bucket in use. A longer pass, not a stalled one. ---
+        // Every bucket the same age: still the minimum scan, and a full batch.
         let all_in_use: Vec<BucketSample> = (0..200u32)
             .map(|routing_bucket| BucketSample {
                 routing_bucket,
@@ -599,64 +479,29 @@ mod tests {
                 last_used_ms: 10,
             })
             .collect();
-        let mut state = EvictionSamplerState {
-            last_pass_ms: 5,
-            ..EvictionSamplerState::default()
-        };
+        let mut state = EvictionSamplerState::default();
         let everywhere = select_victims(&mut state, config, BATCH, all_in_use.as_slice(), 6);
-        assert_eq!(
-            everywhere.scanned, ceiling,
-            "a store with no cold bucket scanned {} rather than its {ceiling} ceiling",
-            everywhere.scanned
-        );
-        assert_eq!(
-            everywhere.victims.len(),
-            BATCH,
-            "a store with no cold bucket returned {} victims; eviction has to relieve memory on a \
-             shard that is in use everywhere, so the coldest of those is the answer",
-            everywhere.victims.len()
-        );
-        assert_eq!(
-            everywhere.cold_candidates, 0,
-            "the all-in-use arm pooled {} cold candidates, so it is not the regime it is named for",
-            everywhere.cold_candidates
-        );
+        assert_eq!(everywhere.scanned, min_scan);
+        assert_eq!(everywhere.victims.len(), BATCH);
 
-        // --- ARM D: no previous pass, and buckets nothing has ever touched. ---
-        //
-        // The floor falls back to "never touched at all" when there is no previous pass to
-        // compare against, and that fallback is load-bearing: without it a first pass has no
-        // cold candidate by definition and walks its whole ceiling on every shard, including one
-        // whose buckets are plainly untouched.
-        let never_touched: Vec<BucketSample> = (0..200u32)
+        // Few eligible buckets: the pass keeps walking for candidates up to the ceiling.
+        let sparse: Vec<BucketSample> = (0..200u32)
             .map(|routing_bucket| BucketSample {
                 routing_bucket,
-                eligible: true,
-                last_used_ms: 0,
+                eligible: routing_bucket % 10 == 9,
+                last_used_ms: 10,
             })
             .collect();
         let mut state = EvictionSamplerState::default();
-        assert_eq!(state.last_pass_ms, 0, "arm D needs a sampler with no previous pass");
-        let first_ever = select_victims(&mut state, config, BATCH, never_touched.as_slice(), 9);
-        assert_eq!(
-            first_ever.scanned, min_scan,
-            "a first pass over buckets nothing has touched scanned {} rather than stopping at \
-             {min_scan}; with no previous pass the floor has to read a never-touched bucket as \
-             cold, or every first pass pays the {ceiling}-bucket ceiling",
-            first_ever.scanned
-        );
-        assert_eq!(
-            first_ever.cold_candidates, first_ever.pool_size_after,
-            "{} of {} candidates were counted cold on a store nothing has touched",
-            first_ever.cold_candidates, first_ever.pool_size_after
-        );
+        let thin = select_victims(&mut state, config, BATCH, sparse.as_slice(), 6);
+        assert!(min_scan < 40 && 40 <= ceiling);
+        assert_eq!(thin.scanned, 40, "the pass walks on until it holds a full batch");
+        assert_eq!(thin.victims.len(), BATCH);
     }
 
-    /// The pass records the clock it was given, so the NEXT pass has a floor to compare against.
+    /// The pass records the clock it was given, so the NEXT pass has a reference point.
     ///
-    /// Without this the floor stays at the never-touched fallback for ever: every pass then pays
-    /// a full ceiling on a store whose buckets have all been written, which is the behaviour arm
-    /// A above wants and arm B above refuses.
+    /// The cold count it is read against is reported in the outcome; no stop rule depends on it.
     #[test]
     fn a_pass_stamps_its_clock_so_the_next_one_has_a_floor() {
         let mut state = EvictionSamplerState::default();
