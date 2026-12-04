@@ -19,6 +19,33 @@
 //! harmless, but a COUNTER (StringIncrBy / HashIncrBy / ControlStateIncrement), an APPEND or a LIST
 //! PUSH would be applied over a record that already contains it.
 //!
+//! WHY THE FOUR COMMANDS ARE EXACT ANYWAY (measured: all four exact after a reopen, in async mode
+//! with and without a recorded frontier). THE PREMISE ABOVE WAS WRONG FOR THEM: their records are NOT
+//! command-only, even under `async_storage`.
+//!   * `async_storage` changes only whether the append blocks for an fsync (`engine.rs` ~1747,
+//!     `let sync = !config.async_storage ...`); the outcomes a write stages are drained and appended on
+//!     both paths (`engine.rs` ~1724 `take_outcomes`, appended at ~1801 and ~1828), and staging is on
+//!     by default (`wal.rs` ~740 `wal_outcome_items_enabled`, opted out only by `TS_WAL_OUTCOME_ITEMS`;
+//!     `block_in_wal.rs` ~184).
+//!   * Each of the four stages the RESULT, not the delta. `StringIncrBy` and `StringAppend` compute
+//!     the new bytes and run a whole-value `StringSetConditional { condition: Always }`
+//!     (`execute_on_shard.rs` ~1423-1495); `HashIncrBy` writes the field's new value (~2240); a
+//!     `ListPush` names its element by the position it computed (~3320-3345). So a record that is
+//!     installed is idempotent, and a record that is skipped is already in the bucket record.
+//!   * So the replay takes the outcome branch (`engine_lifecycle.rs` ~3971,
+//!     `if !record.outcomes.is_empty()`), where the per-key skip at ~3995-3998 passes over every
+//!     record at or below the folded sequence, and the command is never re-executed. The
+//!     command-only branch (~4108-4139) is reached only by a record with no outcomes: a command that
+//!     stages none, or a build run with `TS_WAL_OUTCOME_ITEMS` off.
+//!   * A replay from 0 (no frontier recorded) is safe for the same reason: every record of a dumped
+//!     key is at or below that key's folded sequence (the record is stamped at the capture anchor,
+//!     `engine_persistence.rs` ~843 `dumped.note`), so all are skipped, and a record of an undumped
+//!     key installs a result.
+//!
+//! THE CONTROL-STATE COUNTER IS NOT IN THESE TESTS. It staged the same kind of result
+//! (`control_counter`, `execute_on_shard.rs` ~226-257) yet read 0 after a reopen in every run, which
+//! is a separate defect with its own tests below the three here.
+//!
 //! THE MECHANISMS LOOKED FOR, AND WHAT EACH ACTUALLY BOUNDS.
 //!   * F equal to A for the written buckets: no. F is `min(claim) - 1` over the buckets STILL dirty
 //!     (`storage_lifecycle_methods.rs` `dumped_log_frontier_of`, ~1590-1620), so one older dirty
@@ -104,12 +131,20 @@ fn is_dirty(engine: &TemporalEngine, bucket: u32) -> bool {
     })
 }
 
+/// Every dirty bucket as (claim, bucket), the order the frontier reads them in.
+fn dirty_claims(engine: &TemporalEngine) -> Vec<(u64, u32)> {
+    engine.shards.with_state(SHARD, |state| {
+        state
+            .map(|shard| shard.bucket_index.bucket_map.dirty_buckets_by_claim().iter().copied().collect())
+            .unwrap_or_default()
+    })
+}
+
 struct Keys {
     string_counter: String,
     hash_counter: String,
     appended: String,
     list: String,
-    control: String,
 }
 
 fn reads(keys: &Keys) -> Vec<(&'static str, Command)> {
@@ -118,17 +153,6 @@ fn reads(keys: &Keys) -> Vec<(&'static str, Command)> {
         ("hash counter", Command::HashGet { key: keys.hash_counter.clone(), field: "n".to_string() }),
         ("string append", Command::StringGet { key: keys.appended.clone() }),
         ("list push", Command::ListRange { key: keys.list.clone(), start: 0, stop: -1 }),
-        ("control-state count", Command::ControlStateCount { key: keys.control.clone(), start_ms: 0, end_ms: u64::MAX }),
-        (
-            "control-state sum",
-            Command::ControlStateQuery {
-                key: keys.control.clone(),
-                start_ms: 0,
-                end_ms: u64::MAX,
-                aggregator: "sum".to_string(),
-                precision_ms: None,
-            },
-        ),
     ]
 }
 
@@ -156,7 +180,15 @@ fn scenario(async_storage: bool, seed_dump: bool) -> (Vec<(&'static str, String)
 
         if seed_dump {
             // Sequence 1 is dumped first: a claim of 1 reads as unknown and would leave no frontier.
-            run(&engine, Command::StringSet { key: seed_key.clone(), value: b"seed".to_vec() });
+            //
+            // THE SEED IS A COUNTER POINT, NOT A STRING, AND THAT IS DELIBERATE. A dump leaves a
+            // log-resident string in the log (`bucket_dump_manifest_methods.rs` ~422-428), and the
+            // recorded frontier is capped one below the oldest log record the captured state still
+            // names (~947-957, `captured_wal_floor`). A seed string at sequence 1 therefore capped
+            // every later frontier at 0, which the index log reads as "none recorded" (`index_log.rs`
+            // ~3883, `dumped_wal_sequence > 0`); the first run of this test saw exactly that. A counter
+            // point writes no block until the dump, so it pins no log record.
+            run(&engine, Command::ControlStateIncrement { key: seed_key.clone(), timestamp_ms: 1, amount: 1 });
             engine.write_ahead_log_store().flush(SHARD).unwrap();
             engine.create_bucket_dump_manifest_and_clear(SHARD, vec![seed_bucket], true).unwrap();
             assert!(!is_dirty(&engine, seed_bucket), "CONTROL: the seed's bucket is still dirty after its dump");
@@ -173,7 +205,6 @@ fn scenario(async_storage: bool, seed_dump: bool) -> (Vec<(&'static str, String)
             hash_counter: key_in(&engine, "hc", bucket_x),
             appended: key_in(&engine, "ap", bucket_x),
             list: key_in(&engine, "li", bucket_x),
-            control: key_in(&engine, "cs", bucket_x),
         };
         let last = (0..5)
             .map(|_| run(&engine, Command::StringIncrBy { key: keys.string_counter.clone(), increment: 1 }))
@@ -189,12 +220,6 @@ fn scenario(async_storage: bool, seed_dump: bool) -> (Vec<(&'static str, String)
         for member in [b"m1", b"m2", b"m3"] {
             run(&engine, Command::ListPush { key: keys.list.clone(), member: member.to_vec(), left: false });
         }
-        for step in 0..5u64 {
-            run(
-                &engine,
-                Command::ControlStateIncrement { key: keys.control.clone(), timestamp_ms: 1_000 + step * 10, amount: 1 },
-            );
-        }
         // A few more keys to X after the counters, so the sequences of its writes span a range.
         for item in 0..3 {
             let key = key_in(&engine, &format!("tail{item}"), bucket_x);
@@ -202,14 +227,20 @@ fn scenario(async_storage: bool, seed_dump: bool) -> (Vec<(&'static str, String)
         }
         engine.write_ahead_log_store().flush(SHARD).unwrap();
         let last_write = engine.write_ahead_log_store().stats_without_rescan(SHARD).last_sequence;
-        assert!(last_write > before_counters + 20, "CONTROL: the counters wrote too few records ({before_counters}..{last_write})");
+        assert!(last_write > before_counters + 15, "CONTROL: the counters wrote too few records ({before_counters}..{last_write})");
 
         before = read_all(&engine, &keys);
         assert!(before[0].1.contains("Some([53])"), "CONTROL: live string counter reads {}", before[0].1);
 
         // (3) Dump ONLY bucket X, completing.
+        let claims_before = dirty_claims(&engine);
+        let recorded_before = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
         engine.create_bucket_dump_manifest_and_clear(SHARD, vec![bucket_x], true).unwrap();
         let frontier = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
+        println!(
+            "dirty (claim, bucket) before the dump {claims_before:?}, after {:?}; frontier recorded before {recorded_before:?}",
+            dirty_claims(&engine),
+        );
         println!(
             "async={async_storage} seed_dump={seed_dump}: recorded frontier {frontier:?}; counter writes are sequences {}..={last_write}; bucket Y dirty: {}; bucket X dirty: {}",
             before_counters + 1,
@@ -266,4 +297,117 @@ fn async_counters_appends_and_pushes_are_exact_after_a_reopen_when_no_frontier_i
     let (before, after) = scenario(true, false);
     let wrong = report("ASYNC, NO FRONTIER", &before, &after);
     assert!(wrong.is_empty(), "applied twice or lost across the dump and reopen: {wrong:#?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE CONTROL-STATE COUNTER, ISOLATED. A counter written with `ControlStateIncrement` read back as
+// its 5 points before a reopen and as 0 after one, in async mode with no frontier and in the default
+// mode alike. Each step below is its own test so that the failing one names the step.
+//
+// How the command stores state: the key as given is the series key (`execute_on_shard.rs` ~5012-5040);
+// no other key is written by this command (the family-prefixed keys are written by `ControlStateSet`
+// and its relatives). The result of each increment is staged as a `control_counter` outcome and NO
+// block is written; the series block is written by the dump for each dirty key in the buckets it
+// captures (`engine_lifecycle.rs` ~3182-3240, called at `bucket_dump_manifest_methods.rs` ~443).
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    NoDump,
+    DumpEveryBucket,
+    DumpOnlyItsOwnBucket,
+}
+
+fn control_reads(engine: &TemporalEngine, key: &str) -> Vec<String> {
+    [
+        Command::ControlStateDetail { key: key.to_string(), start_ms: 0, end_ms: u64::MAX, count: None },
+        Command::ControlStateCount { key: key.to_string(), start_ms: 0, end_ms: u64::MAX },
+        Command::ControlStateQuery {
+            key: key.to_string(),
+            start_ms: 0,
+            end_ms: u64::MAX,
+            aggregator: "sum".to_string(),
+            precision_ms: None,
+        },
+    ]
+    .into_iter()
+    .map(|command| {
+        let response = engine.execute(ExecuteRequest { shard_id: SHARD, command });
+        format!("ok={} {:?}", response.status.ok, response.response)
+    })
+    .collect()
+}
+
+fn control_scenario(async_storage: bool, step: Step) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "cs-counter".to_string();
+    let (live, dumped);
+    {
+        let engine = open(dir.path(), async_storage);
+        let bucket = engine.routing_bucket_for_key(SHARD, &key);
+        let family_key = control_state_family_key(ControlStateFamily::Counter, &key);
+        println!(
+            "{step:?} async={async_storage}: key {key:?} routes to bucket {bucket}; the Counter family key {family_key:?} (written by ControlStateSet, not by this command) routes to {}",
+            engine.routing_bucket_for_key(SHARD, &family_key),
+        );
+        for at in 0..5u64 {
+            run(&engine, Command::ControlStateIncrement { key: key.clone(), timestamp_ms: 1_000 + at * 10, amount: 1 });
+        }
+        engine.write_ahead_log_store().flush(SHARD).unwrap();
+        live = control_reads(&engine, &key);
+        assert!(live[1].contains("Integer { value: 5 }"), "CONTROL: the live count is not 5: {live:?}");
+        println!("{step:?} async={async_storage}: dirty (claim, bucket) after the writes {:?}", dirty_claims(&engine));
+        match step {
+            Step::NoDump => {}
+            Step::DumpEveryBucket => {
+                engine.create_bucket_dump_manifest_and_clear(SHARD, Vec::<u32>::new(), true).unwrap();
+            }
+            Step::DumpOnlyItsOwnBucket => {
+                engine.create_bucket_dump_manifest_and_clear(SHARD, vec![bucket], true).unwrap();
+            }
+        }
+        dumped = control_reads(&engine, &key);
+        println!(
+            "{step:?} async={async_storage}: after the dump: dirty {:?}, recorded frontier {:?}",
+            dirty_claims(&engine),
+            engine.index_log_store.dumped_wal_sequence(SHARD).unwrap(),
+        );
+        assert_eq!(dumped, live, "the dump itself changed what the live engine reads");
+    }
+    let reopened = open(dir.path(), async_storage);
+    let after = control_reads(&reopened, &key);
+    for ((was, now), name) in live.iter().zip(after.iter()).zip(["detail", "count", "sum"]) {
+        println!("{step:?} async={async_storage}: {name}: before {was} | after reopen {now}");
+    }
+    assert_eq!(after, live, "{step:?} async={async_storage}: the counter read differently after the reopen");
+}
+
+#[test]
+fn control_state_counter_survives_a_reopen_with_no_dump() {
+    control_scenario(false, Step::NoDump);
+}
+
+#[test]
+fn control_state_counter_survives_a_dump_of_every_bucket_and_a_reopen() {
+    control_scenario(false, Step::DumpEveryBucket);
+}
+
+#[test]
+fn control_state_counter_survives_a_dump_of_only_its_own_bucket_and_a_reopen() {
+    control_scenario(false, Step::DumpOnlyItsOwnBucket);
+}
+
+#[test]
+fn async_control_state_counter_survives_a_reopen_with_no_dump() {
+    control_scenario(true, Step::NoDump);
+}
+
+#[test]
+fn async_control_state_counter_survives_a_dump_of_every_bucket_and_a_reopen() {
+    control_scenario(true, Step::DumpEveryBucket);
+}
+
+#[test]
+fn async_control_state_counter_survives_a_dump_of_only_its_own_bucket_and_a_reopen() {
+    control_scenario(true, Step::DumpOnlyItsOwnBucket);
 }

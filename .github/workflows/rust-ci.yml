@@ -2362,6 +2362,12 @@ jobs:
               engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::async_counters_appends_and_pushes_in_a_dumped_bucket_are_exact_after_a_reopen \
               engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::synchronous_counters_appends_and_pushes_in_a_dumped_bucket_are_exact_after_a_reopen \
               engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::async_counters_appends_and_pushes_are_exact_after_a_reopen_when_no_frontier_is_recorded \
+              engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::control_state_counter_survives_a_reopen_with_no_dump \
+              engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::control_state_counter_survives_a_dump_of_every_bucket_and_a_reopen \
+              engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::control_state_counter_survives_a_dump_of_only_its_own_bucket_and_a_reopen \
+              engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::async_control_state_counter_survives_a_reopen_with_no_dump \
+              engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::async_control_state_counter_survives_a_dump_of_every_bucket_and_a_reopen \
+              engine::tests::a_write_already_in_a_dump_record_is_not_replayed_twice::async_control_state_counter_survives_a_dump_of_only_its_own_bucket_and_a_reopen \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_no_dirty_bucket_with_an_unknown_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_planted_to_claim_nothing_leaves_a_dirty_bucket_with_no_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_a_bucket_already_dirty_at_claim_zero_unknown \
