@@ -347,6 +347,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<std::thread
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavyAdmission {
+    Auto,
     WriteThrough,
     Eviction,
     StagedEviction,
@@ -375,7 +376,8 @@ impl BlockCache {
                 None | Some("navy") => {
                     let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
                         .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
-                    let (fill_batch_size, admission) = Self::navy_admission_from_env(&config)?;
+                    let (fill_batch_size, admission) =
+                        Self::navy_admission_from_env(&config, NavyAdmission::Auto)?;
                     Self::open_matrixcache_navy_with_policy(
                         &config, Path::new(&library), fill_batch_size, admission,
                     )
@@ -404,7 +406,10 @@ impl BlockCache {
         Self::open_matrixcache_navy_with_policy(config, library, 0, NavyAdmission::WriteThrough)
     }
 
-    fn navy_admission_from_env(config: &BlockCacheConfig) -> Result<(usize, NavyAdmission), String> {
+    fn navy_admission_from_env(
+        config: &BlockCacheConfig,
+        default: NavyAdmission,
+    ) -> Result<(usize, NavyAdmission), String> {
         use crate::env_flag::env_value;
 
         let fill_batch_size = env_value("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE")
@@ -413,6 +418,7 @@ impl BlockCache {
                     .ok_or("TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE must be in 0..=32")
             })?;
         let admission = match env_value("TS_BLOCK_CACHE_NAVY_ADMISSION").as_deref() {
+            None if config.memory_bytes > 0 && config.pmem_bytes == 0 && fill_batch_size == 0 => default,
             None | Some("write-through") => NavyAdmission::WriteThrough,
             Some("eviction") if config.memory_bytes > 0 && fill_batch_size == 0 => NavyAdmission::Eviction,
             Some("eviction-batched") if config.memory_bytes > 0 && fill_batch_size == 0 => NavyAdmission::StagedEviction,
@@ -454,12 +460,18 @@ impl BlockCache {
                 return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
             }
             options.ssd_block_durability = false;
-            options = Self::apply_navy_options(options, admission);
             let min_hits = Self::navy_ssd_promotion_min_hits()?;
             let mut store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
-            if fill_batch_size != 0 && !store.supports_batch_writes() {
+            let batch_writes = store.supports_batch_writes();
+            if fill_batch_size != 0 && !batch_writes {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
             }
+            let admission = match admission {
+                NavyAdmission::Auto if batch_writes => NavyAdmission::StagedEviction,
+                NavyAdmission::Auto => NavyAdmission::WriteThrough,
+                explicit => explicit,
+            };
+            options = Self::apply_navy_options(options, admission);
             if admission == NavyAdmission::StagedEviction {
                 store.stage_demotions().map_err(|error| error.to_string())?;
             }
@@ -612,7 +624,8 @@ impl BlockCache {
         library: &Path,
         root: &Path,
     ) -> Result<Option<Arc<Self>>, String> {
-        let (fill_batch_size, admission) = Self::navy_admission_from_env(config)?;
+        let (fill_batch_size, admission) =
+            Self::navy_admission_from_env(config, NavyAdmission::WriteThrough)?;
         Self::open_matrixcache_navy_recovery_with_policy(
             config, library, root, fill_batch_size, admission,
         )
