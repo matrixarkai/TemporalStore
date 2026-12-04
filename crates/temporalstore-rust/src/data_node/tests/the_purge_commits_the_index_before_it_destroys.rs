@@ -160,7 +160,7 @@ fn the_purge_commits_the_index_before_it_destroys() {
         "the purge destroyed a slab without writing the queued index records \
          (written length {} -> {})",
         seen.written_before,
-        seen.written_afte
+        seen.written_after
     );
 }
 
