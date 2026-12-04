@@ -2,18 +2,18 @@
 # Copyright 2026 MatrixArkAI
 """HTTP command client for a TemporalStore data node.
 
-The data node serves binary ``POST /batch_execute_msgpack``, shared-field hash
-read/write routes, atomic timestamp-conditioned hash writes, and
-``POST /batch_write_msgpack``, plus JSON-compatible ``POST /execute``,
-``POST /batch_execute``, and ``POST /batch_write`` routes.
-They take a shard id and one or more command documents; ``Command`` is a
+The data node serves shared-field hash read/write routes and atomic timestamp-conditioned hash
+writes as protobuf (``POST /batch_hash_multi_get_protobuf``, ``/batch_hash_multi_set_protobuf``,
+``/batch_hash_timestamp_set_protobuf`` and ``/batch_hash_timestamp_set_interleaved_protobuf``),
+plus JSON ``POST /execute``, ``POST /batch_execute`` and ``POST /batch_write`` routes for every
+other command. They take a shard id and one or more command documents; ``Command`` is a
 serde-tagged enum whose ``kind`` is the snake_case variant name.
 
 Two asymmetries in that wire format are load-bearing for anyone measuring it,
 so they are stated here rather than discovered later:
 
-* **Binary request and response payloads stay binary.** MessagePack byte
-  strings avoid base64 expansion for long feature values.
+* **The hash routes carry values as bytes.** A protobuf ``bytes`` field avoids base64 expansion for
+  long feature values; the generic command routes still carry them in the JSON byte encoding.
 * **JSON compatibility payloads use the established byte encodings.**
   :func:`decode_bytes` accepts base64 strings and the older decimal-array
   response shape, so clients can read responses from every node version.
@@ -27,10 +27,13 @@ import json
 import threading
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-try:
-    import msgpack
-except ModuleNotFoundError:  # A source checkout can still use the JSON route.
-    msgpack = None  # type: ignore[assignment]
+from . import _wire
+
+_PROTOBUF = "application/x-protobuf"
+_HASH_GET_ROUTE = "/batch_hash_multi_get_protobuf"
+_HASH_SET_ROUTE = "/batch_hash_multi_set_protobuf"
+_HASH_TIMESTAMP_ROUTE = "/batch_hash_timestamp_set_protobuf"
+_HASH_TIMESTAMP_INTERLEAVED_ROUTE = "/batch_hash_timestamp_set_interleaved_protobuf"
 
 __all__ = [
     "TemporalStoreCommandError",
@@ -90,30 +93,6 @@ def _required_binary(value: Any) -> bytes:
     return decoded
 
 
-def _binary_command(command: Dict[str, Any]) -> Dict[str, Any]:
-    """Return one command with byte-bearing fields represented as bytes."""
-    encoded = dict(command)
-    kind = encoded.get("kind")
-    if kind in {"hash_multi_set", "hash_multi_set_with_ttl", "hash_multi_set_if_timestamp_older"}:
-        encoded["entries"] = [
-            (name, _required_binary(value))
-            for name, value in encoded.get("entries", [])
-        ]
-    elif kind in {"string_set", "string_set_ex", "string_set_conditional", "hash_set"}:
-        value = encoded["value"]
-        encoded["value"] = value if isinstance(value, memoryview) else _required_binary(value)
-    elif kind in {"set_add", "set_remove", "zset_add", "zset_score", "zset_remove"}:
-        encoded["member"] = _required_binary(encoded["member"])
-    elif kind == "set_scan":
-        encoded["after"] = _required_binary(encoded["after"])
-    elif kind in {"feature_append", "feature_append_with_ttl", "feature_append_with_policy", "feature_replace"}:
-        encoded["points"] = [
-            {**point, "value": _required_binary(point["value"])}
-            for point in encoded.get("points", [])
-        ]
-    return encoded
-
-
 def _json_command(command: Dict[str, Any]) -> Dict[str, Any]:
     """Return one command in the established JSON byte encoding."""
     encoded = dict(command)
@@ -137,22 +116,6 @@ def _json_command(command: Dict[str, Any]) -> Dict[str, Any]:
     return encoded
 
 
-def _msgpack_array_header(length: int) -> bytes:
-    if length < 16:
-        return bytes((0x90 | length,))
-    if length <= 0xFFFF:
-        return b"\xdc" + length.to_bytes(2, "big")
-    return b"\xdd" + length.to_bytes(4, "big")
-
-
-def _msgpack_map_header(length: int) -> bytes:
-    if length < 16:
-        return bytes((0x80 | length,))
-    if length <= 0xFFFF:
-        return b"\xde" + length.to_bytes(2, "big")
-    return b"\xdf" + length.to_bytes(4, "big")
-
-
 class TemporalStoreClient:
     """A keep-alive HTTP client for one TemporalStore data node.
 
@@ -172,7 +135,6 @@ class TemporalStoreClient:
         max_batch_request_bytes: int = 4 * 1024 * 1024,
         max_write_batch_commands: Optional[int] = None,
         max_async_read_batches: int = 1,
-        require_binary_batch: bool = False,
     ) -> None:
         write_batch_commands = (
             max_batch_commands
@@ -189,9 +151,6 @@ class TemporalStoreClient:
                 or not isinstance(max_async_read_batches, int)
                 or not 1 <= max_async_read_batches <= 32):
             raise ValueError("async read batch concurrency must be between 1 and 32")
-        if require_binary_batch and msgpack is None:
-            raise ValueError("binary command batches require msgpack")
-        self._require_binary_batch = require_binary_batch
         self.host = host
         self.port = port
         self.shard_id = shard_id
@@ -215,29 +174,14 @@ class TemporalStoreClient:
         self._async_read_transport = None
         self._async_read_available: Optional[bool] = None
         self._batch_write_supported: Optional[bool] = None
-        self._binary_batch_supported: Optional[bool] = False if msgpack is None else None
-        self._binary_write_supported: Optional[bool] = False if msgpack is None else None
-        self._shared_field_read_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
-        self._compact_shared_field_read_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
-        self._shared_field_write_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
-        self._shared_field_ttl_write_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
-        self._conditional_shared_field_write_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
-        self._conditional_shared_field_ttl_write_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
-        self._interleaved_conditional_write_supported: Optional[bool] = (
-            False if msgpack is None else None
-        )
+        # Each route is probed once. `None` means not yet tried, `False` means the node answered
+        # 404 before applying anything and the caller falls back to the JSON command routes.
+        self._shared_field_read_supported: Optional[bool] = None
+        self._shared_field_write_supported: Optional[bool] = None
+        self._shared_field_ttl_write_supported: Optional[bool] = None
+        self._conditional_shared_field_write_supported: Optional[bool] = None
+        self._conditional_shared_field_ttl_write_supported: Optional[bool] = None
+        self._interleaved_conditional_write_supported: Optional[bool] = None
 
     def timestamp_prefetch_preferred(self) -> bool:
         """Whether this thread recently observed mostly stale bulk writes."""
@@ -405,33 +349,7 @@ class TemporalStoreClient:
         """
         if not commands:
             return []
-        if msgpack is not None and self._binary_batch_supported is not False:
-            results: List[Dict[str, Any]] = []
-            try:
-                for chunk, body in self._binary_batches(
-                    commands, self.max_batch_commands
-                ):
-                    request = self._request_read_encoded if all(
-                        command.get("kind") in _READ_ONLY_COMMAND_KINDS for command in chunk
-                    ) else self._request_encoded
-                    raw = request(
-                        "/batch_execute_msgpack", body, "application/msgpack"
-                    )
-                    envelope = msgpack.unpackb(raw, raw=False)
-                    results.extend(self._decode_batch_envelope(envelope, chunk))
-            except TemporalStoreCommandError as error:
-                if self._require_binary_batch or error.code != "http_404" or results:
-                    raise
-                self._binary_batch_supported = False
-            except (ValueError, msgpack.UnpackException) as error:
-                raise TemporalStoreCommandError(
-                    "invalid_binary_response", str(error)
-                ) from error
-            else:
-                self._binary_batch_supported = True
-                return results
-
-        results = []
+        results: List[Dict[str, Any]] = []
         for chunk, body in self._encoded_batches(commands, self.max_batch_commands):
             results.extend(self._batch_once_json(chunk, body))
         return results
@@ -443,58 +361,22 @@ class TemporalStoreClient:
 
         Feature serving asks for the same fields from every entity. Sending
         that projection once avoids repeating every field name in every
-        command. Nodes without the compact result route fall back once to the
-        shared-field response and then to established command batches.
+        command. A node without the shared-field route falls back once to
+        established command batches.
         """
         if not keys:
             return []
-        if (
-            msgpack is not None
-            and self._compact_shared_field_read_supported is not False
-        ):
-            compact_results: List[List[Any]] = []
-            try:
-                for chunk, body in self._shared_field_read_batches(keys, fields):
-                    raw = self._request_read_encoded(
-                        "/batch_hash_multi_get_compact_msgpack",
-                        body,
-                        "application/msgpack",
-                    )
-                    envelope = msgpack.unpackb(raw, raw=False)
-                    compact_results.extend(
-                        self._decode_compact_hash_read_envelope(envelope, len(chunk))
-                    )
-            except TemporalStoreCommandError as error:
-                if error.code != "http_404" or compact_results:
-                    raise
-                self._compact_shared_field_read_supported = False
-            except (ValueError, msgpack.UnpackException) as error:
-                raise TemporalStoreCommandError(
-                    "invalid_binary_response", str(error)
-                ) from error
-            else:
-                self._compact_shared_field_read_supported = True
-                return compact_results
-
-        if msgpack is not None and self._shared_field_read_supported is not False:
+        if self._shared_field_read_supported is not False:
             results: List[List[Any]] = []
             try:
                 for chunk, body in self._shared_field_read_batches(keys, fields):
-                    raw = self._request_read_encoded(
-                        "/batch_hash_multi_get_msgpack",
-                        body,
-                        "application/msgpack",
-                    )
-                    envelope = msgpack.unpackb(raw, raw=False)
-                    results.extend(
-                        (response.get("values") or [])
-                        for response in self._decode_batch_envelope(envelope, chunk)
-                    )
+                    raw = self._request_read_encoded(_HASH_GET_ROUTE, body, _PROTOBUF)
+                    results.extend(self._decode_hash_read_response(raw, len(chunk)))
             except TemporalStoreCommandError as error:
                 if error.code != "http_404" or results:
                     raise
                 self._shared_field_read_supported = False
-            except (ValueError, msgpack.UnpackException) as error:
+            except _wire.WireError as error:
                 raise TemporalStoreCommandError(
                     "invalid_binary_response", str(error)
                 ) from error
@@ -519,14 +401,11 @@ class TemporalStoreClient:
 
         if not keys:
             return []
-        transport = self._get_async_read_transport() if msgpack is not None else None
+        transport = self._get_async_read_transport()
         if transport is None:
             return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
-        routes = (
-            ("/batch_hash_multi_get_compact_msgpack", "_compact_shared_field_read_supported", True),
-            ("/batch_hash_multi_get_msgpack", "_shared_field_read_supported", False),
-        )
-        for path, supported, compact in routes:
+        routes = ((_HASH_GET_ROUTE, "_shared_field_read_supported"),)
+        for path, supported in routes:
             if getattr(self, supported) is False:
                 continue
             results: List[List[Any]] = []
@@ -541,16 +420,16 @@ class TemporalStoreClient:
                     chunk, body = first
                     raw = await transport.read(path, body)
                     if len(raw) > 1024 * 1024:
-                        results = await asyncio.to_thread(self._decode_async_hash_payload, raw, chunk, compact)
+                        results = await asyncio.to_thread(self._decode_hash_read_response, raw, len(chunk))
                     else:
-                        results = self._decode_async_hash_payload(raw, chunk, compact)
+                        results = self._decode_hash_read_response(raw, len(chunk))
                 else:
                     from itertools import chain
                     progress = [False]
                     batches = chain((first, second), batches)
                     first = second = None
                     async for decoded in self._read_hash_batches_async(
-                        transport, path, batches, compact,
+                        transport, path, batches,
                         getattr(self, supported) is True, progress,
                     ):
                         results.extend(decoded)
@@ -562,14 +441,14 @@ class TemporalStoreClient:
                 raise TemporalStoreCommandError("async_read_overloaded", str(error)) from error
             except AsyncReadClosedError as error:
                 raise TemporalStoreCommandError("client_closed", str(error)) from error
-            except (ValueError, msgpack.UnpackException) as error:
+            except _wire.WireError as error:
                 raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
             else:
                 setattr(self, supported, True)
                 return results
         return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
 
-    async def _read_hash_batches_async(self, transport, path, batches, compact,
+    async def _read_hash_batches_async(self, transport, path, batches,
                                       known_supported, progress):
         import asyncio
         from collections import deque
@@ -578,9 +457,9 @@ class TemporalStoreClient:
         async def read_batch(chunk, body):
             raw = await transport.read(path, body)
             if len(raw) > 1024 * 1024:
-                decoded = await asyncio.to_thread(self._decode_async_hash_payload, raw, chunk, compact)
+                decoded = await asyncio.to_thread(self._decode_hash_read_response, raw, len(chunk))
             else:
-                decoded = self._decode_async_hash_payload(raw, chunk, compact)
+                decoded = self._decode_hash_read_response(raw, len(chunk))
             # A later batch can finish before the first. Its success also forbids fallback.
             progress[0] = True
             return decoded
@@ -632,56 +511,71 @@ class TemporalStoreClient:
             if pending:
                 await asyncio.gather(*(task for task, _size in pending), return_exceptions=True)
 
-    def _decode_async_hash_payload(self, raw: bytes, chunk: List[str], compact: bool) -> List[List[Any]]:
-        envelope = msgpack.unpackb(raw, raw=False)
-        if compact:
-            return self._decode_compact_hash_read_envelope(envelope, len(chunk))
-        return [(response.get("values") or [])
-                for response in self._decode_batch_envelope(envelope, chunk)]
-
     @staticmethod
-    def _decode_compact_hash_read_envelope(
-        envelope: Dict[str, Any], expected_count: int
-    ) -> List[List[Any]]:
-        status = envelope.get("status") or {}
-        if not status.get("ok", False):
+    def _decode_hash_read_response(raw: bytes, expected_count: int) -> List[List[Any]]:
+        envelope = _wire.decode_get_response(raw)
+        status = envelope["status"]
+        if not status["ok"]:
             raise TemporalStoreCommandError(
-                status.get("code", "unknown"), status.get("message", "")
+                status["code"] or "unknown", status["message"]
             )
-        rows = envelope.get("rows") or []
+        rows = envelope["rows"]
         if len(rows) != expected_count:
             raise TemporalStoreCommandError(
                 "batch_length_mismatch",
                 f"sent {expected_count} reads, got {len(rows)} rows",
             )
-        errors = envelope.get("errors") or []
+        errors = envelope["errors"]
         if errors:
             first = errors[0]
-            item_status = first.get("status") or {}
+            item_status = first["status"]
             raise TemporalStoreCommandError(
-                item_status.get("code", "unknown"),
-                f"read {first.get('index', '?')}: "
-                f"{item_status.get('message', '')}",
+                item_status["code"] or "unknown",
+                f"read {first['index']}: {item_status['message']}",
             )
         return rows
 
-    def _pack_bounded_shared_request(
-        self, document: Dict[str, Any], encoded_upper_bound: int
-    ) -> Optional[bytes]:
-        # The common single-chunk path should not retain both a row-only
-        # Packer buffer and a second assembled request of the same size.
+    def _bounded_body(self, build, encoded_upper_bound: int) -> Optional[bytes]:
+        """Encode a whole request in one piece when the producer already bounded it.
+
+        ``None`` means the caller must chunk: the bound alone exceeds the request limit, or the
+        body turned out larger than the limit.
+        """
         if encoded_upper_bound > self.max_batch_request_bytes:
             return None
-        # Small requests do not need a 256 KiB initial encoding arena.
-        initial_buffer_bytes = min(256 * 1024, max(256, encoded_upper_bound))
-        body = msgpack.packb(document, use_bin_type=True, buf_size=initial_buffer_bytes)
+        body = build()
         return body if len(body) <= self.max_batch_request_bytes else None
+
+    def _chunked_bodies(self, items, prefix: bytes, suffix: bytes, encode_item, max_items: int):
+        """Split rows into bodies that respect the row and request-size limits.
+
+        A body is ``prefix`` + the encoded rows + ``suffix``. A row is encoded once, here, and its
+        bytes are joined into the body, so a boundary row is never encoded twice.
+        """
+        chunk: List[Any] = []
+        encoded: List[bytes] = []
+        fixed = len(prefix) + len(suffix)
+        size = fixed
+        for item in items:
+            blob = encode_item(item)
+            if chunk and (
+                len(chunk) >= max_items or size + len(blob) > self.max_batch_request_bytes
+            ):
+                yield chunk, b"".join((prefix, *encoded, suffix))
+                chunk = []
+                encoded = []
+                size = fixed
+            chunk.append(item)
+            encoded.append(blob)
+            size += len(blob)
+        if chunk:
+            yield chunk, b"".join((prefix, *encoded, suffix))
 
     def _shared_field_read_batches(
         self, keys: List[str], fields: List[str]
     ) -> Iterator[Tuple[List[str], bytes]]:
-        if msgpack is None:
-            return
+        prefix = _wire.encode_get_request(self.shard_id, (), ())
+        suffix = _wire.encode_get_request(0, (), fields)
         if len(keys) <= self.max_batch_commands:
             encoded_upper_bound = (
                 128
@@ -690,114 +584,18 @@ class TemporalStoreClient:
                 + 4 * sum(map(len, fields))
                 + 5 * len(fields)
             )
-            body = self._pack_bounded_shared_request(
-                {
-                    "shard_id": self.shard_id,
-                    "keys": keys,
-                    "fields": fields,
-                },
+            body = self._bounded_body(
+                lambda: _wire.encode_get_request(self.shard_id, keys, fields),
                 encoded_upper_bound,
             )
             if body is not None:
                 yield keys, body
                 return
-        prefix = (
-            b"\x83"
-            + msgpack.packb("shard_id", use_bin_type=True)
-            + msgpack.packb(self.shard_id, use_bin_type=True)
-            + msgpack.packb("keys", use_bin_type=True)
+        yield from self._chunked_bodies(
+            keys, prefix, suffix,
+            lambda key: _wire.encode_get_request(0, (key,), ()),
+            self.max_batch_commands,
         )
-        suffix = msgpack.packb("fields", use_bin_type=True) + msgpack.packb(
-            fields, use_bin_type=True
-        )
-        chunk: List[str] = []
-        packer = msgpack.Packer(use_bin_type=True, autoreset=False)
-
-        def body_for(key_count: int, payload_end: Optional[int] = None) -> bytes:
-            view = packer.getbuffer()
-            payload = view if payload_end is None else view[:payload_end]
-            body = b"".join(
-                (prefix, _msgpack_array_header(key_count), payload, suffix)
-            )
-            del payload, view
-            return body
-
-        for key in keys:
-            if chunk and len(chunk) >= self.max_batch_commands:
-                completed = chunk
-                body = body_for(len(completed))
-                packer.reset()
-                chunk = []
-                yield completed, body
-
-            previous_payload_bytes = len(packer.getbuffer())
-            packer.pack(key)
-            next_body_bytes = (
-                len(prefix)
-                + len(_msgpack_array_header(len(chunk) + 1))
-                + len(packer.getbuffer())
-                + len(suffix)
-            )
-            if chunk and next_body_bytes > self.max_batch_request_bytes:
-                completed = chunk
-                body = body_for(len(completed), previous_payload_bytes)
-                packer.reset()
-                chunk = []
-                yield completed, body
-                packer.pack(key)
-            chunk.append(key)
-        if chunk:
-            yield chunk, body_for(len(chunk))
-
-    def _binary_batches(
-        self, commands: List[Dict[str, Any]], max_commands: int
-    ) -> Iterator[Tuple[List[Dict[str, Any]], bytes]]:
-        if msgpack is None:
-            return
-        prefix = (
-            b"\x82"
-            + msgpack.packb("shard_id", use_bin_type=True)
-            + msgpack.packb(self.shard_id, use_bin_type=True)
-            + msgpack.packb("commands", use_bin_type=True)
-        )
-        chunk: List[Dict[str, Any]] = []
-        packer = msgpack.Packer(use_bin_type=True, autoreset=False)
-
-        def body_for(command_count: int, payload_end: Optional[int] = None) -> bytes:
-            view = packer.getbuffer()
-            payload = view if payload_end is None else view[:payload_end]
-            body = b"".join((prefix, _msgpack_array_header(command_count), payload))
-            del payload, view
-            return body
-
-        for command in commands:
-            if chunk and len(chunk) >= max_commands:
-                completed = chunk
-                body = body_for(len(completed))
-                packer.reset()
-                chunk = []
-                yield completed, body
-
-            binary_command = _binary_command(command)
-            previous_payload_bytes = len(packer.getbuffer())
-            packer.pack(binary_command)
-            next_body_bytes = (
-                len(prefix)
-                + len(_msgpack_array_header(len(chunk) + 1))
-                + len(packer.getbuffer())
-            )
-            if chunk and next_body_bytes > self.max_batch_request_bytes:
-                completed = chunk
-                body = body_for(len(completed), previous_payload_bytes)
-                packer.reset()
-                chunk = []
-                yield completed, body
-                # This command belongs to the next body. Repacking only the
-                # boundary command avoids retaining every encoded fragment.
-                packer.pack(binary_command)
-            chunk.append(command)
-        if chunk:
-            yield chunk, body_for(len(chunk))
 
     def batch_hash_multi_set(
         self,
@@ -808,8 +606,8 @@ class TemporalStoreClient:
     ) -> None:
         """Write one field projection to many hashes with shared wire metadata.
 
-        Nodes without the compact route fall back once to the regular write
-        batch. A transport failure after any compact chunk is never retried:
+        Nodes without the shared-field route fall back once to the regular write
+        batch. A transport failure after any chunk is never retried:
         the server may already have applied that chunk.
         The request size hint lets a row producer reuse size work it already
         performed and encode a bounded single chunk directly.
@@ -821,23 +619,14 @@ class TemporalStoreClient:
             if ttl_ms is not None
             else self._shared_field_write_supported
         )
-        if msgpack is not None and capability is not False:
+        if capability is not False:
             applied_any = False
             try:
                 for chunk, body in self._shared_field_write_batches(
                     fields, rows, request_upper_bound, ttl_ms
                 ):
-                    raw = self._request_encoded(
-                        (
-                            "/batch_hash_multi_set_ttl_msgpack"
-                            if ttl_ms is not None
-                            else "/batch_hash_multi_set_msgpack"
-                        ),
-                        body,
-                        "application/msgpack",
-                    )
-                    envelope = msgpack.unpackb(raw, raw=False)
-                    self._check_write_count(envelope, len(chunk))
+                    raw = self._request_encoded(_HASH_SET_ROUTE, body, _PROTOBUF)
+                    self._check_write_count(_wire.decode_write_outcome(raw), len(chunk))
                     applied_any = True
             except TemporalStoreCommandError as error:
                 fallback_codes = {"http_404", "compact_ttl_write_unavailable"}
@@ -847,7 +636,7 @@ class TemporalStoreClient:
                     self._shared_field_ttl_write_supported = False
                 else:
                     self._shared_field_write_supported = False
-            except (ValueError, msgpack.UnpackException) as error:
+            except _wire.WireError as error:
                 raise TemporalStoreCommandError(
                     "invalid_binary_response", str(error)
                 ) from error
@@ -930,7 +719,7 @@ class TemporalStoreClient:
                 else self._conditional_shared_field_write_supported
             )
         )
-        if msgpack is None or capability is False:
+        if capability is False:
             return None
 
         processed_any = False
@@ -941,21 +730,13 @@ class TemporalStoreClient:
                 fields, timestamp_field, rows, request_upper_bound, ttl_ms
             ):
                 path = (
-                    "/batch_hash_timestamp_set_interleaved_msgpack"
+                    _HASH_TIMESTAMP_INTERLEAVED_ROUTE
                     if interleaved
-                    else (
-                        "/batch_hash_timestamp_set_ttl_msgpack"
-                        if ttl_ms is not None
-                        else "/batch_hash_timestamp_set_msgpack"
-                    )
+                    else _HASH_TIMESTAMP_ROUTE
                 )
-                raw = self._request_encoded(
-                    path,
-                    body,
-                    "application/msgpack",
-                )
+                raw = self._request_encoded(path, body, _PROTOBUF)
                 processed_any = True
-                envelope = msgpack.unpackb(raw, raw=False)
+                envelope = _wire.decode_conditional_outcome(raw)
                 status = envelope.get("status") or {}
                 if not status.get("ok", False):
                     raise TemporalStoreCommandError(
@@ -993,7 +774,7 @@ class TemporalStoreClient:
             else:
                 self._conditional_shared_field_ttl_write_supported = False
             return None
-        except (ValueError, msgpack.UnpackException) as error:
+        except _wire.WireError as error:
             raise TemporalStoreCommandError(
                 "invalid_binary_response", str(error)
             ) from error
@@ -1014,76 +795,28 @@ class TemporalStoreClient:
         request_upper_bound: Optional[int] = None,
         ttl_ms: Optional[int] = None,
     ) -> Iterator[Tuple[List[Tuple[str, int, int, List[bytes]]], bytes]]:
-        if msgpack is None:
-            return
         if (
             request_upper_bound is not None
             and len(rows) <= self.max_write_batch_commands
         ):
-            document = {
-                "shard_id": self.shard_id,
-                "fields": fields,
-                "timestamp_field": timestamp_field,
-                "rows": rows,
-            }
-            if ttl_ms is not None:
-                document["ttl_ms"] = ttl_ms
-            body = self._pack_bounded_shared_request(
-                document,
+            body = self._bounded_body(
+                lambda: _wire.encode_timestamp_request(
+                    self.shard_id, fields, timestamp_field,
+                    (_wire.encode_timestamp_row(*row) for row in rows),
+                    ttl_ms,
+                ),
                 request_upper_bound,
             )
             if body is not None:
                 yield rows, body
                 return
-        prefix = (
-            _msgpack_map_header(5 if ttl_ms is not None else 4)
-            + msgpack.packb("shard_id", use_bin_type=True)
-            + msgpack.packb(self.shard_id, use_bin_type=True)
-            + msgpack.packb("fields", use_bin_type=True)
-            + msgpack.packb(fields, use_bin_type=True)
-            + msgpack.packb("timestamp_field", use_bin_type=True)
-            + msgpack.packb(timestamp_field, use_bin_type=True)
+        yield from self._chunked_bodies(
+            rows,
+            _wire.encode_timestamp_request(self.shard_id, fields, timestamp_field, (), ttl_ms),
+            b"",
+            lambda row: _wire.encode_timestamp_row(*row),
+            self.max_write_batch_commands,
         )
-        if ttl_ms is not None:
-            prefix += msgpack.packb("ttl_ms", use_bin_type=True) + msgpack.packb(
-                ttl_ms, use_bin_type=True
-            )
-        prefix += msgpack.packb("rows", use_bin_type=True)
-        chunk: List[Tuple[str, int, int, List[bytes]]] = []
-        packer = msgpack.Packer(use_bin_type=True, autoreset=False)
-
-        def body_for(row_count: int, payload_end: Optional[int] = None) -> bytes:
-            view = packer.getbuffer()
-            payload = view if payload_end is None else view[:payload_end]
-            body = b"".join((prefix, _msgpack_array_header(row_count), payload))
-            del payload, view
-            return body
-
-        for row in rows:
-            if chunk and len(chunk) >= self.max_write_batch_commands:
-                completed = chunk
-                body = body_for(len(completed))
-                packer.reset()
-                chunk = []
-                yield completed, body
-
-            previous_payload_bytes = len(packer.getbuffer())
-            packer.pack(row)
-            next_body_bytes = (
-                len(prefix)
-                + len(_msgpack_array_header(len(chunk) + 1))
-                + len(packer.getbuffer())
-            )
-            if chunk and next_body_bytes > self.max_batch_request_bytes:
-                completed = chunk
-                body = body_for(len(completed), previous_payload_bytes)
-                packer.reset()
-                chunk = []
-                yield completed, body
-                packer.pack(row)
-            chunk.append(row)
-        if chunk:
-            yield chunk, body_for(len(chunk))
 
     def _shared_field_write_batches(
         self,
@@ -1092,73 +825,28 @@ class TemporalStoreClient:
         request_upper_bound: Optional[int] = None,
         ttl_ms: Optional[int] = None,
     ) -> Iterator[Tuple[List[Tuple[str, List[bytes]]], bytes]]:
-        if msgpack is None:
-            return
         if (
             request_upper_bound is not None
             and len(rows) <= self.max_write_batch_commands
         ):
-            body = self._pack_bounded_shared_request(
-                {
-                    "shard_id": self.shard_id,
-                    "fields": fields,
-                    "rows": rows,
-                    **({"ttl_ms": ttl_ms} if ttl_ms is not None else {}),
-                },
+            body = self._bounded_body(
+                lambda: _wire.encode_set_request(
+                    self.shard_id, fields,
+                    (_wire.encode_set_row(key, values) for key, values in rows),
+                    ttl_ms,
+                ),
                 request_upper_bound,
             )
             if body is not None:
                 yield rows, body
                 return
-        prefix = (
-            _msgpack_map_header(4 if ttl_ms is not None else 3)
-            + msgpack.packb("shard_id", use_bin_type=True)
-            + msgpack.packb(self.shard_id, use_bin_type=True)
-            + msgpack.packb("fields", use_bin_type=True)
-            + msgpack.packb(fields, use_bin_type=True)
-            + (
-                msgpack.packb("ttl_ms", use_bin_type=True)
-                + msgpack.packb(ttl_ms, use_bin_type=True)
-                if ttl_ms is not None
-                else b""
-            )
-            + msgpack.packb("rows", use_bin_type=True)
+        yield from self._chunked_bodies(
+            rows,
+            _wire.encode_set_request(self.shard_id, fields, ()),
+            _wire.encode_set_request(0, (), (), ttl_ms) if ttl_ms is not None else b"",
+            lambda row: _wire.encode_set_row(row[0], row[1]),
+            self.max_write_batch_commands,
         )
-        chunk: List[Tuple[str, List[bytes]]] = []
-        packer = msgpack.Packer(use_bin_type=True, autoreset=False)
-
-        def body_for(row_count: int, payload_end: Optional[int] = None) -> bytes:
-            view = packer.getbuffer()
-            payload = view if payload_end is None else view[:payload_end]
-            body = b"".join((prefix, _msgpack_array_header(row_count), payload))
-            del payload, view
-            return body
-
-        for row in rows:
-            if chunk and len(chunk) >= self.max_write_batch_commands:
-                completed = chunk
-                body = body_for(len(completed))
-                packer.reset()
-                chunk = []
-                yield completed, body
-
-            previous_payload_bytes = len(packer.getbuffer())
-            packer.pack(row)
-            next_body_bytes = (
-                len(prefix)
-                + len(_msgpack_array_header(len(chunk) + 1))
-                + len(packer.getbuffer())
-            )
-            if chunk and next_body_bytes > self.max_batch_request_bytes:
-                completed = chunk
-                body = body_for(len(completed), previous_payload_bytes)
-                packer.reset()
-                chunk = []
-                yield completed, body
-                packer.pack(row)
-            chunk.append(row)
-        if chunk:
-            yield chunk, body_for(len(chunk))
 
     def _encoded_batches(
         self, commands: List[Dict[str, Any]], max_commands: int
@@ -1235,30 +923,6 @@ class TemporalStoreClient:
         """
         if not commands:
             return
-        if msgpack is not None and self._binary_write_supported is not False:
-            applied_any = False
-            try:
-                for chunk, body in self._binary_batches(
-                    commands, self.max_write_batch_commands
-                ):
-                    raw = self._request_encoded(
-                        "/batch_write_msgpack", body, "application/msgpack"
-                    )
-                    envelope = msgpack.unpackb(raw, raw=False)
-                    self._check_write_envelope(envelope, chunk)
-                    applied_any = True
-            except TemporalStoreCommandError as error:
-                if error.code != "http_404" or applied_any:
-                    raise
-                self._binary_write_supported = False
-            except (ValueError, msgpack.UnpackException) as error:
-                raise TemporalStoreCommandError(
-                    "invalid_binary_response", str(error)
-                ) from error
-            else:
-                self._binary_write_supported = True
-                return
-
         for chunk, body in self._encoded_batches(
             commands, self.max_write_batch_commands
         ):
