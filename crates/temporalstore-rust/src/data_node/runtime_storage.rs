@@ -6548,6 +6548,38 @@ mod page_gate_is_timed {
         read_all(&reopened, "after the move, a dump and a second reopen");
     }
 
+    /// A SLAB-COLLECTION CALL COUNTS NO RELOCATION SKIP FOR A MASKED ROUND. The stage decides
+    /// relocation from its own options and moves slabs in its own steps; the round it also calls
+    /// runs with compaction switched off for this slot, and the skip that round reports for its
+    /// relocation arm is a masking, not a skip. With defaults on, no `reclaim_page_relocate_disabled`
+    /// reason may be counted. CONTROL: the first call builds a round (the snapshot row counts it).
+    /// Planted fault `TS_PLANT_RELOCATE_SKIP_COUNTED`: the masked skip is counted again.
+    #[test]
+    fn a_slab_collection_call_counts_no_relocation_skip_for_a_masked_round() {
+        let engine = TemporalEngine::default();
+        engine.load_shard(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine,
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = BlockGcCursor::default();
+        let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+        let (_, report) = BlockGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context);
+        assert!(report.status.ok, "{report:?}");
+        let stats = runtime.stats();
+        assert!(
+            stats.storage_manager_stage_timing.get("pressure_snapshot").map_or(0, |row| row.rounds_executed) >= 1,
+            "CONTROL: the call built no round, so no masked round ran and this proves nothing"
+        );
+        assert!(
+            !stats.storage_manager_stage_skip_reasons.contains_key("reclaim_page_relocate_disabled"),
+            "a masked round's relocation skip was counted: {:?}",
+            stats.storage_manager_stage_skip_reasons
+        );
+    }
+
     /// AN IDLE SLAB-COLLECTION CALL TAKES NO PRESSURE SNAPSHOT. The stage is called on every tick,
     /// so a call with nothing to do must answer from counters. The first call on a fresh cursor
     /// builds one round (CONTROL: the snapshot row counts it); the calls after it, with the gate
@@ -6998,6 +7030,16 @@ fn stage_enabled(options: &StorageManagerOptions, stage: &str) -> Option<bool> {
         "reclaim_page" => options.enable_block_gc,
         "reclaim_index" => options.enable_index_gc,
         "compact_pages" => options.enable_block_compaction,
+        // Relocation of slabs runs inside slab collection and needs both of its switches.
+        "reclaim_page_relocate" => {
+            // Planted: the stage name is unknown again, so the masked round's relocate skip is
+            // counted (`a_slab_collection_call_counts_no_relocation_skip_for_a_masked_round` must fail).
+            #[cfg(test)]
+            if std::env::var_os("TS_PLANT_RELOCATE_SKIP_COUNTED").is_some() {
+                return None;
+            }
+            options.enable_block_gc && options.enable_block_compaction
+        }
         "reap_metrics" => options.enable_metrics_reap,
         _ => return None,
     })
