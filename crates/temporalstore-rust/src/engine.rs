@@ -93,6 +93,7 @@ mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
 mod bucket_redump_methods;
 pub(crate) mod shard_table;
+mod index_redump_round;
 mod engine_cache;
 pub use engine_cache::{CacheFactory, EngineCache};
 mod relocation_dump_selection;
