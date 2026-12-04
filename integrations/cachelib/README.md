@@ -119,6 +119,8 @@ dedicated cache directory.
 
 Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
+Set `TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH=true` to let MatrixCache's Navy
+backend write directly from its aligned region buffer on flush.
 The default is 4096. Smaller I/O blocks can reduce device reads for small
 cache records. They require a rebuilt bridge and a successful direct I/O
 probe in the cache directory. For recoverable MatrixCache Navy, use a new
