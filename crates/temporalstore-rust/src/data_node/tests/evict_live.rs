@@ -2662,6 +2662,11 @@ fn the_evict_stage_counts_what_it_released_in_the_runtime_stats() {
     assert!(stats.storage_manager_evict_runs > 0, "{stats:?}");
     assert!(stats.storage_manager_evict_buckets_released > 0, "no bucket was counted released: {stats:?}");
     assert!(stats.storage_manager_evict_blocks_released > 0, "no block was counted released: {stats:?}");
+    assert!(
+        stats.storage_manager_evict_objects >= stats.storage_manager_evict_buckets_released,
+        "fewer victims counted than buckets released: {stats:?}"
+    );
+    assert_eq!(stats.storage_manager_evict_limit_bytes_last, resident / 2, "{stats:?}");
     assert_eq!(stats.storage_manager_evict_dropped_objects, 0, "the stage deleted records: {stats:?}");
     assert!(stats.storage_manager_evict_resident_bytes_last > 0, "{stats:?}");
 }

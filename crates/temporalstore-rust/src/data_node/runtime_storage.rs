@@ -813,6 +813,10 @@ impl DataNodeRuntime {
             stats.storage_manager_evict_release_refused = stats
                 .storage_manager_evict_release_refused
                 .saturating_add(report.bucket_index_release_refused as u64);
+            stats.storage_manager_evict_objects = stats
+                .storage_manager_evict_objects
+                .saturating_add(report.selected_victims.len() as u64);
+            stats.storage_manager_evict_limit_bytes_last = report.memory_pressure_threshold;
             stats.storage_manager_evict_dropped_objects = stats
                 .storage_manager_evict_dropped_objects
                 .saturating_add(report.dropped_object_count as u64);

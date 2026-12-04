@@ -257,6 +257,12 @@ pub struct DataNodeRuntimeStats {
     /// Victim buckets a release refused (dirty, mixed owners and so on).
     #[serde(default)]
     pub storage_manager_evict_release_refused: u64,
+    /// Victim buckets the stage took, one object per bucket, whether or not their release went through.
+    #[serde(default)]
+    pub storage_manager_evict_objects: u64,
+    /// Gauge: the resident-index bound the last round that ran the stage was held to (0 when none).
+    #[serde(default)]
+    pub storage_manager_evict_limit_bytes_last: u64,
     /// Records the evict stage deleted. Relieving memory releases blocks and deletes nothing, so this stays 0.
     #[serde(default)]
     pub storage_manager_evict_dropped_objects: u64,
@@ -2562,6 +2568,8 @@ struct MutableRuntimeStats {
     storage_manager_evict_buckets_released: u64,
     storage_manager_evict_blocks_released: u64,
     storage_manager_evict_release_refused: u64,
+    storage_manager_evict_objects: u64,
+    storage_manager_evict_limit_bytes_last: u64,
     storage_manager_evict_dropped_objects: u64,
     storage_manager_evict_resident_bytes_last: u64,
     storage_manager_failed_rounds: u64,
