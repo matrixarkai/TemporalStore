@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(thin.victims.len(), BATCH);
     }
 
-    /// The pass records the clock it was given, so the NEXT pass has a reference point.
+    /// The pass records the clock it was given, so the NEXT pass can read it back.
     ///
     /// The cold count it is read against is reported in the outcome; no stop rule depends on it.
     #[test]
