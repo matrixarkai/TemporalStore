@@ -57,17 +57,24 @@ thread_local! {
 /// context node, a string row, a container row), so the live block entries alone are not the
 /// authoritative key list. This walks each of those maps ONCE and files each key under its routing
 /// bucket (`block_routing_bucket` over `start..=end`), keeping the keys of the asked buckets only:
-/// - every object row of every model kind (`bucket_index.objects`: strings, features, the context
-///   series, control-state blocks and the rest);
+/// - every object row of every model kind in `bucket_index.objects`. `features()`,
+///   `context_events()`, `context_indexes()`, `context_audits()`, `context_children()`,
+///   `context_summaries()`, `context_compressions()` and `context_entities()` are all
+///   `objects_of_kind(..)` over that one map, so this one loop reads each of them, and the string
+///   rows and control-state blocks with them; a kind added later is read without an edit here;
 /// - the container maps `bucket_index.{hashes,sets,zsets,lists}`;
-/// - the side maps `expires_at_ms`, `context_nodes`, `control_state_changes` and
+/// - the side maps `expires_at_ms()`, `context_nodes()`, and the fields `control_state_changes` and
 ///   `control_state_selection`;
 /// - the tombstone rows of each asked bucket's own node (a deleted element names its object).
+///
+/// These are exactly the maps `capture_key_states` reads and `apply_key_states` writes (twelve), plus
+/// the four container maps the carried element rows come from. The test
+/// `the_re_record_key_walk_reads_every_map_the_key_state_capture_reads` pins that.
 ///
 /// COST: O(keys of the shard) per call, whatever the number of asked buckets, except the string rows,
 /// which are reached through the asked buckets' owners when the rows are filed under this range.
 /// The caller holds the shard's read guard; nothing here takes a lock.
-fn every_key_routed_to_buckets(
+pub(super) fn every_key_routed_to_buckets(
     shard: &ShardState,
     buckets: &std::collections::BTreeSet<u32>,
     start: u32,

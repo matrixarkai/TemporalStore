@@ -1076,3 +1076,170 @@ fn the_read_guard_hold_of_a_re_record_at_100k_keys() {
     println!("REDUMP HOLD ms={} keys={}", hold.as_millis(), STRINGS + HASHES);
     println!("REDUMP TOTAL ms={} (capture, append and fsync)", total.as_millis());
 }
+
+/// THE KEY WALK READS EVERY MAP THE KEY-STATE CAPTURE READS.
+///
+/// `capture_key_states` reads twelve per-key maps (`features`, `expires_at_ms`,
+/// `control_state_changes`, `control_state_selection`, `context_nodes`, and the seven series
+/// `context_events`, `context_indexes`, `context_audits`, `context_children`, `context_summaries`,
+/// `context_compressions`, `context_entities`), `apply_key_states` writes the same twelve, and the
+/// carried element rows come from the four container maps. Each of the twelve is filled here for a
+/// key that has state in that map and in no other, through the fold the load itself uses
+/// (`apply_key_states`) on an empty state, and the walk must name the key. The series, the node, the
+/// deadline and the selection have no command that creates them without also writing a block, so
+/// the fold is the only way to make a key whose ONLY state is in that map.
+#[test]
+fn the_re_record_key_walk_reads_every_map_the_key_state_capture_reads() {
+    use crate::engine::bucket_redump_methods::every_key_routed_to_buckets;
+    use crate::engine::state::ShardState;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    run(&engine, Command::StringSet { key: "address-donor".to_string(), value: b"donor".to_vec() });
+    let address_json = engine.shards.with_state(SHARD, |state| {
+        let address = state.expect("the shard is loaded").string_address("address-donor");
+        serde_json::to_value(address.expect("the donor string has an address")).unwrap()
+    });
+    let buckets: BTreeSet<u32> = (0..64).collect();
+    let named = |shard: &ShardState| -> BTreeSet<String> {
+        every_key_routed_to_buckets(shard, &buckets, 0, 63).into_values().flatten().collect()
+    };
+    let blob = |key: &str, field: &str, value: serde_json::Value| {
+        let mut map = serde_json::Map::new();
+        map.insert("key".to_string(), serde_json::Value::String(key.to_string()));
+        map.insert(field.to_string(), value);
+        serde_json::Value::Object(map)
+    };
+    let mut shard = ShardState::default();
+    assert!(named(&shard).is_empty(), "CONTROL: an empty state names a key");
+    let one_point = serde_json::json!({ "1": address_json.clone() });
+    for field in [
+        "features",
+        "context_events",
+        "context_indexes",
+        "context_audits",
+        "context_children",
+        "context_summaries",
+        "context_compressions",
+        "context_entities",
+    ] {
+        crate::engine::apply_key_states(&mut shard, &[blob(&format!("only-{field}"), field, one_point.clone())]);
+    }
+    crate::engine::apply_key_states(
+        &mut shard,
+        &[blob("only-context_nodes", "context_nodes", address_json.clone())],
+    );
+    crate::engine::apply_key_states(
+        &mut shard,
+        &[blob("only-expires_at_ms", "expires_at_ms", serde_json::json!(4_000_000_000_000u64))],
+    );
+    crate::engine::apply_key_states(
+        &mut shard,
+        &[blob(
+            "only-control_state_selection",
+            "control_state_selection",
+            serde_json::json!({ "occur_time_ms": 1, "value": [1], "selection_type": "first" }),
+        )],
+    );
+    crate::engine::hll::record_change(&mut shard, "only-control_state_changes", 1, b"member".to_vec());
+    // CONTROL: each map holds its key, so the walk is asked about state that is really there.
+    let holds: Vec<(&str, bool)> = vec![
+        ("features", shard.features().contains_key("only-features")),
+        ("context_events", shard.context_events().contains_key("only-context_events")),
+        ("context_indexes", shard.context_indexes().contains_key("only-context_indexes")),
+        ("context_audits", shard.context_audits().contains_key("only-context_audits")),
+        ("context_children", shard.context_children().contains_key("only-context_children")),
+        ("context_summaries", shard.context_summaries().contains_key("only-context_summaries")),
+        ("context_compressions", shard.context_compressions().contains_key("only-context_compressions")),
+        ("context_entities", shard.context_entities().contains_key("only-context_entities")),
+        ("context_nodes", shard.context_nodes().contains_key("only-context_nodes")),
+        ("expires_at_ms", shard.expires_at_ms().contains_key("only-expires_at_ms")),
+        (
+            "control_state_selection",
+            shard.control_state_selection.contains_key("only-control_state_selection"),
+        ),
+        ("control_state_changes", shard.control_state_changes.contains_key("only-control_state_changes")),
+    ];
+    let absent: Vec<&str> = holds.iter().filter(|(_, held)| !*held).map(|(field, _)| *field).collect();
+    assert!(absent.is_empty(), "CONTROL: the fixture did not fill these maps: {absent:?}");
+    let walked = named(&shard);
+    let missing: Vec<&str> = holds
+        .iter()
+        .filter(|(field, _)| !walked.contains(&format!("only-{field}")))
+        .map(|(field, _)| *field)
+        .collect();
+    assert!(missing.is_empty(), "the key walk does not read these maps the capture reads: {missing:?}");
+
+    // THE FOUR CONTAINER MAPS AND THE STRING ROWS, on a live shard (a key there also holds blocks,
+    // so this shows the map is read, not that it is read alone).
+    for model in [Model::Str, Model::Hash, Model::Set, Model::ZSet, Model::List] {
+        write(&engine, model, 0);
+    }
+    let live = engine.shards.with_state(SHARD, |state| {
+        let shard = state.expect("the shard is loaded");
+        let present = (
+            shard.bucket_index.hashes.contains_key(&key(Model::Hash, 0)),
+            shard.bucket_index.sets.contains_key(&key(Model::Set, 0)),
+            shard.bucket_index.zsets.contains_key(&key(Model::ZSet, 0)),
+            shard.bucket_index.lists.contains_key(&key(Model::List, 0)),
+            shard.strings().contains_key(key(Model::Str, 0).as_str()),
+        );
+        (present, named(shard))
+    });
+    assert_eq!(live.0, (true, true, true, true, true), "CONTROL: a container map or the string rows lack the key");
+    for model in [Model::Str, Model::Hash, Model::Set, Model::ZSet, Model::List] {
+        assert!(live.1.contains(&key(model, 0)), "the key walk does not name the {model:?} key");
+    }
+}
+
+/// A key whose deadline has already passed still holds its state until something reads or sweeps it,
+/// so the record of its bucket must still name it. The clock is the engine's own replay clock, held
+/// at a past instant for the write only.
+#[test]
+fn a_key_whose_ttl_has_already_passed_is_still_named_by_the_re_record_key_walk() {
+    use crate::engine::bucket_redump_methods::every_key_routed_to_buckets;
+    let dir = tempfile::tempdir().unwrap();
+    let name = "redump-expired-ttl";
+    let live_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    {
+        let engine = open(dir.path());
+        {
+            let _clock = crate::engine::ReplayClockGuard::enter(Some(1_000));
+            run(&engine, Command::StringSetEx { key: name.to_string(), value: b"short-lived".to_vec(), ttl_ms: 5 });
+        }
+        let deadline = deadline_of(&engine, name).expect("CONTROL: the key has no deadline");
+        assert!(deadline < live_now, "CONTROL: the deadline {deadline} is not in the past ({live_now})");
+        // No read of the key before this: a read would sweep it.
+        let buckets: BTreeSet<u32> = (0..64).collect();
+        let bucket = engine.routing_bucket_for_key(SHARD, name);
+        let walked = engine.shards.with_state(SHARD, |state| {
+            every_key_routed_to_buckets(state.expect("the shard is loaded"), &buckets, 0, 63)
+        });
+        assert!(
+            walked.get(&bucket).is_some_and(|keys| keys.contains(name)),
+            "the key walk does not name a key whose deadline has passed"
+        );
+        // Dump and re-record. The record must name the key if the dump left its state in place.
+        dump_all(&engine);
+        let still_held = deadline_of(&engine, name).is_some();
+        let before = noted(&engine);
+        if still_held && !before.is_empty() {
+            let asked: Vec<u32> = before.iter().map(|(bucket, _)| *bucket).collect();
+            for (asked_bucket, outcome) in engine.redump_clean_buckets(SHARD, &asked).unwrap() {
+                redumped(outcome, asked_bucket);
+            }
+            let newest = on_disk(&engine)
+                .into_iter()
+                .filter(|record| record.bucket == bucket)
+                .max_by_key(|record| record.sequence)
+                .expect("a record of the key's bucket");
+            assert!(newest.keys.contains(name), "the re-recorded bucket does not name the expired key");
+        } else {
+            println!("EXPIRED TTL: the dump swept the key (still held: {still_held}); only the walk was checked");
+        }
+    }
+    let reopened = open(dir.path());
+    assert!(string_bytes(&reopened, name).is_none(), "an expired key reads back after the reopen");
+}

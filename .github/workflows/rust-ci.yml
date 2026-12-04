@@ -2343,6 +2343,8 @@ jobs:
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_bucket_with_no_resident_blocks_and_an_unloaded_shard_are_skipped \
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_bucket_holding_every_kind_of_key_state_survives_a_re_record_and_the_truncation_of_its_old_record \
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_re_record_planted_to_use_block_keys_only_leaves_out_the_keys_no_block_names \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::the_re_record_key_walk_reads_every_map_the_key_state_capture_reads \
+              engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_key_whose_ttl_has_already_passed_is_still_named_by_the_re_record_key_walk \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_no_dirty_bucket_with_an_unknown_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_planted_to_claim_nothing_leaves_a_dirty_bucket_with_no_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_a_bucket_already_dirty_at_claim_zero_unknown \
