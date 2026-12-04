@@ -856,10 +856,10 @@ jobs:
           passed=0
           for name in \
             a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
-            dump_only_rounds_keep_the_log_until_page_collection_is_enabled \
-            cold_inline_pages_keep_dump_publication_and_log_collection_separate \
-            cold_inline_eviction_does_not_collect_logs_with_the_page_stage_disabled \
-            page_collection_keeps_an_active_piece_until_it_is_sealed
+            dump_only_rounds_keep_the_log_until_block_collection_is_enabled \
+            cold_inline_blocks_keep_dump_publication_and_log_collection_separate \
+            cold_inline_eviction_does_not_collect_logs_with_the_block_stage_disabled \
+            block_collection_keeps_an_active_piece_until_it_is_sealed
           do
             selector="data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::$name"
             log="$RUNNER_TEMP/sealed-wal-collection-geometry-controls/$name.log"

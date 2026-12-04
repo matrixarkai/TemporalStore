@@ -13672,7 +13672,7 @@ impl ShardState {
     /// Ready pressure therefore cannot shrink merely because memory was released.
     /// An unknown tally retains the existing resident walk rather than treating
     /// its default zero as a known empty shard. TTL-only rows are not counted by
-    /// this page/reference estimate; neither path grants retirement authority.
+    /// this block/reference estimate; neither path grants retirement authority.
     pub(crate) fn index_live_item_count(&self) -> u64 {
         if self.bucket_index.block_slab_live.is_ready() {
             return self.bucket_index.block_slab_live.total_block_refs();
