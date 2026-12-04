@@ -172,6 +172,21 @@ impl StagedDemotions {
 unsafe impl Send for NavyStore {}
 unsafe impl Sync for NavyStore {}
 
+const DEFAULT_REGION_BYTES: u32 = 4 << 20;
+
+fn configured_region_bytes() -> Result<u32, String> {
+    match std::env::var("TS_BLOCK_CACHE_NAVY_REGION_BYTES") {
+        Ok(value) => match value.as_str() {
+            "1048576" => Ok(1 << 20),
+            "2097152" => Ok(2 << 20),
+            "4194304" => Ok(DEFAULT_REGION_BYTES),
+            _ => Err("TS_BLOCK_CACHE_NAVY_REGION_BYTES must be 1048576, 2097152 or 4194304".into()),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_REGION_BYTES),
+        Err(error) => Err(format!("TS_BLOCK_CACHE_NAVY_REGION_BYTES: {error}")),
+    }
+}
+
 pub(super) fn validate_io_alignment(device: &Path) -> Result<u32, String> {
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
@@ -262,12 +277,14 @@ impl NavyStore {
 
     pub(super) fn open(file: &Path, capacity: usize, bridge: &Path) -> Result<Self, String> {
         let alignment = validate_io_alignment(file)?;
-        let mut store = Self::open_file(file, capacity, bridge, true, alignment)?;
+        let mut store = Self::open_file(file, capacity, bridge, true, alignment, configured_region_bytes()?)?;
         store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
         Ok(store)
     }
 
-    fn open_file(file: &Path, capacity: usize, bridge: &Path, fresh: bool, alignment: u32) -> Result<Self, String> {
+    fn open_file(
+        file: &Path, capacity: usize, bridge: &Path, fresh: bool, alignment: u32, region_bytes: u32,
+    ) -> Result<Self, String> {
         if !bridge.is_absolute() {
             return Err("TS_BLOCK_CACHE_CACHELIB_LIBRARY must be an absolute path".into());
         }
@@ -306,7 +323,11 @@ impl NavyStore {
             .ok()
             .map(|symbol| *symbol);
         let mut error = [0; 1024];
-        let handle = if alignment == 4096 {
+        let handle = if region_bytes != DEFAULT_REGION_BYTES {
+            let open: unsafe extern "C" fn(Key, u64, bool, u32, u32, *mut c_char, usize) -> Handle =
+                symbol!("open_layout");
+            unsafe { open(file.as_ptr(), capacity as u64, fresh, alignment, region_bytes, error.as_mut_ptr(), error.len()) }
+        } else if alignment == 4096 {
             let open: unsafe extern "C" fn(Key, u64, bool, *mut c_char, usize) -> Handle = symbol!("open");
             unsafe { open(file.as_ptr(), capacity as u64, fresh, error.as_mut_ptr(), error.len()) }
         } else {
@@ -755,16 +776,24 @@ impl RecoverableNavy {
             alternate_namespace = format!("{namespace}:io{alignment}");
             &alternate_namespace
         };
+        let region_bytes = configured_region_bytes().map_err(CacheError::InvalidConfig)?;
+        let region_namespace;
+        let namespace = if region_bytes == DEFAULT_REGION_BYTES {
+            namespace
+        } else {
+            region_namespace = format!("{namespace}:region{region_bytes}");
+            &region_namespace
+        };
         let manifest = take_clean_key_manifest(&lease, namespace, device)?;
         let reopened = manifest.and_then(|manifest| {
-            let mut store = NavyStore::open_file(device, capacity, bridge, false, alignment).ok()?;
+            let mut store = NavyStore::open_file(device, capacity, bridge, false, alignment, region_bytes).ok()?;
             store.compact_keys = manifest.compact_keys;
             Some((store, manifest.keys))
         });
         let (store, keys, recovered) = match reopened {
             Some((store, keys)) => (store, keys, true),
             None => {
-                let mut store = NavyStore::open_file(device, capacity, bridge, true, alignment)
+                let mut store = NavyStore::open_file(device, capacity, bridge, true, alignment, region_bytes)
                     .map_err(std::io::Error::other)?;
                 store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
                 (store, Vec::new(), false)

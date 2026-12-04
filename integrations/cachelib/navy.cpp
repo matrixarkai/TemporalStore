@@ -41,8 +41,8 @@ int result(navy::Status status) noexcept {
 
 extern "C" {
 
-navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
-                                             bool fresh, uint32_t alignment,
+navy::AbstractCache* ts_navy_v1_open_layout(const char* file, uint64_t bytes,
+                                          bool fresh, uint32_t alignment, uint32_t regionSize,
                                              char* error, size_t error_size) noexcept {
   try {
     if (bytes < (32ULL << 20)) {
@@ -55,7 +55,10 @@ navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
     }
     config.setBlockSize(alignment);
     config.setSimpleFile(file, bytes, fresh);
-    config.blockCache().setRegionSize(4 << 20);
+    if (regionSize != (1 << 20) && regionSize != (2 << 20) && regionSize != (4 << 20)) {
+      throw std::invalid_argument("Invalid Navy region size");
+    }
+    config.blockCache().setRegionSize(regionSize);
     if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH")) {
       const std::string_view setting(value);
       config.blockCache().setDirectFlush(setting == "true" || setting == "1");
@@ -80,6 +83,12 @@ navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
     std::snprintf(error, error_size, "unknown Navy exception");
   }
   return nullptr;
+}
+
+navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
+                                             bool fresh, uint32_t alignment,
+                                             char* error, size_t error_size) noexcept {
+  return ts_navy_v1_open_layout(file, bytes, fresh, alignment, 4 << 20, error, error_size);
 }
 
 navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
