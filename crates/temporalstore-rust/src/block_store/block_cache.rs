@@ -363,8 +363,9 @@ impl BlockCache {
         match env_value("TS_BLOCK_CACHE_BACKEND").as_deref() {
             None | Some("builtin") => Self::open(&config),
             Some("matrixcache") => match env_value("TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND").as_deref() {
-                None | Some("rocksdb") => Self::open_matrixcache(&config),
-                Some("navy") => {
+                Some("rocksdb") => Self::open_matrixcache(&config),
+                None if config.ssd_bytes == 0 => Self::open_matrixcache(&config),
+                None | Some("navy") => {
                     let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
                         .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
                     let (fill_batch_size, admission) = Self::navy_admission_from_env(&config)?;

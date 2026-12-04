@@ -61,10 +61,9 @@ Set `TS_BLOCK_CACHE_SSD_BYTES=0` for DRAM-only caching. CacheLib supports DRAM a
 
 ## Use Navy inside MatrixCache
 
-Keep `TS_BLOCK_CACHE_BACKEND=matrixcache` and select Navy for its SSD tier.
+With `TS_BLOCK_CACHE_BACKEND=matrixcache` and a nonzero SSD budget, TemporalStore selects Navy by default. Set the path to the native bridge on Linux.
 
 ```sh
-export TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND=navy
 export TS_BLOCK_CACHE_CACHELIB_LIBRARY=/absolute/path/to/bridge-build/libtemporalstore_cachelib.so
 ```
 
@@ -72,8 +71,9 @@ The MatrixCache memory and admission policies still run in Rust. The SSD
 tier writes and reads encoded MatrixCache blocks through the native Navy
 engine. Navy requires Linux and an SSD budget of at least 32 MiB. The
 slab-block cache is ephemeral and starts with a fresh file. Use
-`TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND=rocksdb` or omit the setting for
-MatrixCache's default RocksDB SSD tier.
+`TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND=rocksdb` to select RocksDB explicitly.
+Set `TS_BLOCK_CACHE_SSD_BYTES=0` for a MatrixCache configuration that does not
+need a native SSD bridge.
 
 Set `TS_BLOCK_CACHE_NAVY_FILL_BATCH_SIZE=32` to queue slab-read fills and
 submit up to 32 at a time through the native Navy bridge. This requires a
