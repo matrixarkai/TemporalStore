@@ -516,7 +516,8 @@ impl BlockCache {
         let pool = arena.add_pool("temporalstore-dram", capacity, classes)
             .map_err(|error| error.to_string())?;
         if rebalance {
-            arena.set_pool_class_rebalancing(pool, true).map_err(|error| error.to_string())?;
+            arena.set_pool_class_rebalance_policy(pool, matrixcache::SlabClassRebalancePolicy::FreeCapacity)
+                .map_err(|error| error.to_string())?;
         }
         cache.set_memory_slab_pool(arena, pool).map_err(|error| error.to_string())?;
         let worker = if rebalance {
