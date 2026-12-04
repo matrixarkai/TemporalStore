@@ -91,6 +91,7 @@ mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
+mod bucket_redump_methods;
 pub(crate) mod shard_table;
 mod engine_cache;
 pub use engine_cache::{CacheFactory, EngineCache};

@@ -769,6 +769,8 @@ mod what_a_point_read_costs_without_a_kept_answer;
 mod an_unknown_retention_floor_trims_nothing;
 #[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
 mod a_dump_writes_its_records_without_a_frontier;
+#[path = "tests/a_clean_bucket_is_re_recorded_by_compare_and_append.rs"]
+mod a_clean_bucket_is_re_recorded_by_compare_and_append;
 #[path = "tests/a_write_already_in_a_dump_record_is_not_replayed_twice.rs"]
 mod a_write_already_in_a_dump_record_is_not_replayed_twice;
 #[path = "tests/the_index_log_reader_refuses_a_sequence_jump.rs"]
