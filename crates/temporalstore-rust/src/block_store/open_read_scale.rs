@@ -501,6 +501,7 @@ const MODULES: &[(&str, &str)] = &[
     ("quarantine_scan.rs", include_str!("quarantine_scan.rs")),
     ("read_retention.rs", include_str!("read_retention.rs")),
     ("slab_live_stats.rs", include_str!("slab_live_stats.rs")),
+    ("durable_slab_backend.rs", include_str!("durable_slab_backend.rs")),
     ("slab_operations.rs", include_str!("slab_operations.rs")),
     ("slab_restore_bindings.rs", include_str!("slab_restore_bindings.rs")),
 ];
@@ -598,6 +599,7 @@ fn every_production_read_of_a_block_store_file_goes_through_the_counted_door() {
                 | "quarantine_restart_tests.rs"
                 | "quarantine_scan_tests.rs"
                 | "restore_only_tests.rs"
+                | "durable_slab_backend_tests.rs"
                 | "slab_backend_on_served_root_tests.rs"))
         // The block cache's own file, which is not a slab file.
         .filter(|name| !CACHE_FILE_MODULES.contains(&name.as_str()))
