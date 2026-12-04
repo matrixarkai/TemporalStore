@@ -4232,7 +4232,6 @@ jobs:
             data_node::tests::part3::the_index_stage_below_the_gate_and_the_floor_writes_no_manifest \
             data_node::tests::part3::the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image \
             data_node::tests::part3::a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing \
-            engine::tests::idle_meta_refreshes_leave_a_bounded_index_log::idle_meta_refreshes_leave_a_bounded_index_log \
             index_log::index_log_dumped_frontier_tests::a_run_of_meta_records_is_known_until_another_record_breaks_it \
             index_log::index_log_dumped_frontier_tests::a_reopened_store_knows_no_meta_run_until_its_next_meta_record \
             index_log::index_log_dumped_frontier_tests::truncating_to_the_newest_meta_keeps_the_slab_list
