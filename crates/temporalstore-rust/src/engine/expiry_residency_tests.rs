@@ -514,6 +514,30 @@ fn keys_in_bucket(engine: &TemporalEngine, prefix: &str, bucket: u32, count: usi
     keys
 }
 
+/// A base key and its counter family key that route into DIFFERENT buckets. Over an eight-bucket
+/// shard two names collide one time in eight, so the key is searched for and not written by hand.
+fn base_with_family_in_another_bucket(engine: &TemporalEngine, prefix: &str) -> (String, String) {
+    (0..10_000)
+        .map(|index| format!("{prefix}-{index:04}"))
+        .map(|base| {
+            let family = control_state_family_key(ControlStateFamily::Counter, &base);
+            (base, family)
+        })
+        .find(|(base, family)| {
+            engine.routing_bucket_for_key(1, base) != engine.routing_bucket_for_key(1, family)
+        })
+        .expect("a base key whose family key routes elsewhere")
+}
+
+/// The two keys of the mixed-budget fixture: the hot one routes into bucket 0 and the cold one into
+/// bucket 1, so the in-memory cursor (ascending bucket order) meets the hot bucket first.
+fn budget_keys(engine: &TemporalEngine) -> (String, String) {
+    (
+        keys_in_bucket(engine, "hot-budget-due", 0, 1).remove(0),
+        keys_in_bucket(engine, "cold-budget-due", 1, 1).remove(0),
+    )
+}
+
 /// Runs `body` on its own thread and FAILS the test, naming the last step the body reached, if it does
 /// not finish within `seconds`. A test that waits on something that never happens would otherwise hang
 /// the whole library run with no failure to read.
@@ -796,13 +820,14 @@ fn periodic_cold_expiry_defaults_match_between_typed_and_serialized_requests() {
 
 fn mixed_budget_fixture(root: &std::path::Path) -> TemporalEngine {
     let engine = engine_at(root, "cache-budget");
-    for key in ["hot-budget-due", "cold-budget-due"] {
+    let (hot_key, cold_key) = budget_keys(&engine);
+    for key in [hot_key.as_str(), cold_key.as_str()] {
         assert!(engine.execute(ExecuteRequest { shard_id: 1,
             command: Command::StringSetEx { key: key.into(), value: vec![7; 16], ttl_ms: 1 },
         }).status.ok);
     }
-    let hot = engine.routing_bucket_for_key(1, "hot-budget-due");
-    let cold = engine.routing_bucket_for_key(1, "cold-budget-due");
+    let hot = engine.routing_bucket_for_key(1, &hot_key);
+    let cold = engine.routing_bucket_for_key(1, &cold_key);
     assert_ne!(hot, cold);
     engine.shards.with_state_mut(1, |shard| {
         let shard = shard.unwrap();
@@ -821,8 +846,8 @@ fn expiry_residency_uses_only_exact_records_without_family_key_builds() {
     for (cold_base, cold_family) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "residency-cache");
-        let base = "residency-base";
-        let family = control_state_family_key(ControlStateFamily::Counter, base);
+        let (base, family) = base_with_family_in_another_bucket(&engine, "residency-base");
+        let base = base.as_str();
         seed(&engine, [base, family.as_str()].into_iter().map(|key| Command::StringSet {
             key: key.to_owned(), value: b"present".to_vec(),
         }).collect());
@@ -860,8 +885,7 @@ fn hot_expiry_proceeds_while_an_independently_live_related_record_is_cold() {
     for expire_family in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "hot-due-cache");
-        let base = "hot-due-base".to_string();
-        let family = control_state_family_key(ControlStateFamily::Counter, &base);
+        let (base, family) = base_with_family_in_another_bucket(&engine, "hot-due-base");
         let (due, live) = if expire_family { (&family, &base) } else { (&base, &family) };
         seed(&engine, [&base, &family].into_iter().map(|key| Command::StringSetEx {
             key: key.clone(), value: key.as_bytes().to_vec(), ttl_ms: 60_000,
@@ -1039,12 +1063,15 @@ fn maintenance_zero_expiry_budgets_leave_both_residency_classes_untouched() {
 
 #[test]
 fn maintenance_zero_expiry_budget_disables_only_the_requested_residency_class() {
-    for (hot_limit, cold_limit, removed, retained) in [
-        (1, 0, "hot-budget-due", "cold-budget-due"),
-        (0, 1, "cold-budget-due", "hot-budget-due"),
-    ] {
+    for (hot_limit, cold_limit, hot_is_removed) in [(1, 0, true), (0, 1, false)] {
         let dir = tempfile::tempdir().unwrap();
         let engine = mixed_budget_fixture(dir.path());
+        let (hot_key, cold_key) = budget_keys(&engine);
+        let (removed, retained) = if hot_is_removed {
+            (hot_key.as_str(), cold_key.as_str())
+        } else {
+            (cold_key.as_str(), hot_key.as_str())
+        };
         let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
             shard_id: 1, max_hot_buckets_per_round: hot_limit,
             max_cold_buckets_per_round: cold_limit, load_cold_buckets: true,
