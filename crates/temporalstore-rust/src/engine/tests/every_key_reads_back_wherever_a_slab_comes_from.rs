@@ -116,7 +116,6 @@ macro_rules! guards {
                 }
 
                 #[test]
-                #[ignore = "target state: every imported slab is owned by the importing shard; enabled by the owned-import change"]
                 fn a_lazy_checkpoint_restore_attaches_slabs_and_every_slab_is_owned_by_the_shard() {
                     let model = model_named(stringify!($model));
                     let (_root, engine) = after_a_lazy_checkpoint_restore(&model);

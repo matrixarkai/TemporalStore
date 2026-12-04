@@ -1090,7 +1090,10 @@ where
                 std::io::ErrorKind::InvalidData, "saved lazy checkpoint has a noncontiguous allocation",
             ).into());
         }
-        let original = make_source(Arc::clone(&self.object_store), checkpoint_slab_addresses(manifest));
+        let original: Arc<dyn SharedSlabSource> = Arc::new(ImportOwnedSlabSource {
+            inner: make_source(Arc::clone(&self.object_store), checkpoint_slab_addresses(manifest)),
+            owner: manifest.shard_id,
+        });
         let lazy_slabs = manifest.block_slabs.iter().map(|slab| {
             let id = bindings.translate_slab_id(&generation, slab.block_slab_id)?;
             Ok(LazyCheckpointSlab {
@@ -3613,6 +3616,26 @@ struct SharedSlabAddress {
     sha256: String,
 }
 
+/// A checkpoint import gives every slab it brings in to the importing shard.
+///
+/// A slab key that names its owner keeps it; a key that names none is owned by the shard that
+/// imports it, so an imported slab never lands in the store with no owner.
+#[derive(Debug)]
+struct ImportOwnedSlabSource {
+    inner: Arc<dyn SharedSlabSource>,
+    owner: ShardId,
+}
+
+impl SharedSlabSource for ImportOwnedSlabSource {
+    fn slab_owner_shard_id(&self, block_slab_id: u64) -> Result<Option<u64>, BlockStoreError> {
+        Ok(Some(self.inner.slab_owner_shard_id(block_slab_id)?.unwrap_or(self.owner)))
+    }
+
+    fn fetch_slab(&self, block_slab_id: u64) -> Result<Option<Vec<u8>>, BlockStoreError> {
+        self.inner.fetch_slab(block_slab_id)
+    }
+}
+
 #[derive(Debug)]
 struct BoundCheckpointSlabSource {
     original: Arc<dyn SharedSlabSource>,
@@ -3878,7 +3901,10 @@ where
                 .collect();
             block_store.install_lazy_checkpoint_slabs(&lazy_slabs)?;
         }
-        let source = make_source(Arc::clone(&self.object_store), slabs);
+        let source: Arc<dyn SharedSlabSource> = Arc::new(ImportOwnedSlabSource {
+            inner: make_source(Arc::clone(&self.object_store), slabs),
+            owner: manifest.shard_id,
+        });
         block_store.attach_shared_slab_source(source);
         install_index(&index)?;
         Ok(manifest)
