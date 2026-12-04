@@ -1245,7 +1245,7 @@ fn merge_candidate_of(
             if block.deleted() || !MERGE_KINDS.contains(&block.model_id().as_str()) {
                 continue;
             }
-            if registrations && block.dirty {
+            if registrations && block.dirty() {
                 return None;
             }
             let slab = block.address.block_slab_id();
