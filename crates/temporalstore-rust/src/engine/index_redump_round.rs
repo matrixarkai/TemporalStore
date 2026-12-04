@@ -42,6 +42,19 @@ pub(crate) struct RedumpRound {
     pub(crate) busy: bool,
 }
 
+/// Gated rounds that pass without re-recording after a round that asked and re-recorded nothing.
+///
+/// PACING: one batch per gated round, at most [`REDUMP_BUCKETS_PER_ROUND`] buckets. A round whose
+/// every asked bucket was skipped (all dirty, all superseded) re-records nothing, so asking again
+/// at once would only repeat it, and each such round syncs the write-ahead log; the next
+/// `REDUMP_PAUSE_ROUNDS` gated rounds do not ask. A round that re-recorded anything does not pause:
+/// the next batch is the next-oldest buckets.
+pub(crate) const REDUMP_PAUSE_ROUNDS: u32 = 10;
+
+/// Rounds left to pause, by engine and shard. Only the periodic stage's entry reads it.
+static PAUSES: std::sync::Mutex<std::collections::BTreeMap<(usize, ShardId), u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 #[cfg(test)]
 thread_local! {
     /// PLANT: a round that skipped a dirty bucket does not make the write-ahead log durable.
@@ -50,13 +63,54 @@ thread_local! {
 }
 
 impl TemporalEngine {
+    /// The periodic stage's entry: [`Self::redump_pinning_buckets`] with its pacing. `None` while the
+    /// shard is paused after a round that asked and re-recorded nothing.
+    pub(crate) fn redump_pinning_buckets_if_due(&self, shard_id: ShardId) -> Option<RedumpRound> {
+        let key = (self as *const Self as usize, shard_id);
+        {
+            let mut pauses = PAUSES.lock().expect("redump pause registry poisoned");
+            match pauses.get_mut(&key) {
+                Some(left) if *left > 0 => {
+                    *left -= 1;
+                    return None;
+                }
+                Some(_) => {
+                    pauses.remove(&key);
+                }
+                None => {}
+            }
+        }
+        // No recorded frontier (no dump has completed on this shard) means nothing is known to be
+        // pinned beyond what the claims say; ask about nothing.
+        let up_to = self
+            .shards
+            .with_state(shard_id, |state| {
+                state.and_then(|shard| shard.dumped_log_frontier.as_ref().map(|f| f.index_log_sequence))
+            })?;
+        let round = self.redump_pinning_buckets(shard_id, REDUMP_BUCKETS_PER_ROUND, up_to);
+        if round.asked > 0 && round.redumped == 0 {
+            PAUSES
+                .lock()
+                .expect("redump pause registry poisoned")
+                .insert(key, REDUMP_PAUSE_ROUNDS);
+        }
+        Some(round)
+    }
+
     /// Re-record the clean buckets whose records pin the index log, oldest first, at most `limit`.
-    pub(crate) fn redump_pinning_buckets(&self, shard_id: ShardId, limit: usize) -> RedumpRound {
+    ///
+    /// `up_to` is the index-log sequence the last dump recorded as its frontier: the floor could
+    /// rise that far if no bucket record stood in front of it. Only buckets whose oldest record is
+    /// at or below it are asked, because re-recording one is what lets the floor pass it. A bucket
+    /// whose oldest record is already above `up_to` holds the floor back by nothing, and
+    /// re-recording it would append a record and release nothing, so the round would feed itself.
+    pub(crate) fn redump_pinning_buckets(&self, shard_id: ShardId, limit: usize, up_to: u64) -> RedumpRound {
         let mut round = RedumpRound::default();
         if limit == 0 {
             return round;
         }
-        let rows = self.oldest_pinning_bucket_records(shard_id, limit);
+        let mut rows = self.oldest_pinning_bucket_records(shard_id, limit);
+        rows.retain(|(_, sequence)| *sequence <= up_to);
         if rows.is_empty() {
             return round;
         }

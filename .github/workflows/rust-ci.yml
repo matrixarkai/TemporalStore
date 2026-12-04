@@ -3237,6 +3237,9 @@ jobs:
               engine::tests::an_index_round_re_records_the_buckets_that_pin_the_log::a_skipped_dirty_bucket_keeps_its_record_and_the_round_syncs_the_wal \
               engine::tests::an_index_round_re_records_the_buckets_that_pin_the_log::a_round_planted_to_skip_the_sync_leaves_the_wal_unsynced \
               engine::tests::an_index_round_re_records_the_buckets_that_pin_the_log::a_round_with_no_bucket_record_does_nothing \
+              engine::tests::an_index_round_re_records_the_buckets_that_pin_the_log::a_round_that_re_records_nothing_pauses_the_next_ones \
+              engine::tests::an_index_round_re_records_the_buckets_that_pin_the_log::a_round_that_re_records_something_does_not_pause \
+              engine::tests::an_index_round_re_records_the_buckets_that_pin_the_log::a_round_only_asks_about_records_at_or_below_the_frontier \
               engine::tests::a_clean_bucket_is_re_recorded_by_compare_and_append::a_key_whose_ttl_has_already_passed_is_still_named_by_the_re_record_key_walk \
               engine::tests::the_index_log_reader_refuses_a_sequence_jump::an_untouched_log_with_several_dumps_loads_and_every_field_reads_back \
               engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_hole_between_kept_records_is_healthy_and_every_field_reads_back \

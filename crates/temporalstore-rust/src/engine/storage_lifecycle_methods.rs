@@ -3408,7 +3408,7 @@ impl TemporalEngine {
         // (`REDUMP_BUCKETS_PER_ROUND`), oldest record first, and it does nothing while a compaction
         // pass holds the slot. See `index_redump_round`.
         if report.threshold_triggered && report.usage_ratio_triggered && !report.applied {
-            let _ = self.redump_pinning_buckets(shard_id, super::index_redump_round::REDUMP_BUCKETS_PER_ROUND);
+            let _ = self.redump_pinning_buckets_if_due(shard_id);
         }
         let timing = PeriodicIndexGcTiming {
             lifecycle_plan,
