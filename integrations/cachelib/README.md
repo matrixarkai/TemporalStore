@@ -87,7 +87,8 @@ MatrixCache evicts them from DRAM. This requires a nonzero memory budget and
 a Navy fill batch size of zero. It applies to both ephemeral and recoverable
 Navy caches. Select `write-through` to admit fills to Navy immediately.
 With admission unset, the data server selects `eviction-batched` for a
-temporary MatrixCache Navy cache with a nonzero DRAM budget, no PMEM tier,
+temporary MatrixCache Navy cache with a DRAM budget of at least one Navy
+region, no PMEM tier,
 no fill batching, and a bridge that supports native batch writes. Other
 configurations use `write-through` by default.
 

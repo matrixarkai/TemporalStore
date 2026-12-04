@@ -467,7 +467,13 @@ impl BlockCache {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
             }
             let admission = match admission {
-                NavyAdmission::Auto if batch_writes => NavyAdmission::StagedEviction,
+                // A value that can occupy a Navy region must also fit in DRAM.
+                // Otherwise eviction-only admission could bypass the cache entirely.
+                NavyAdmission::Auto if batch_writes
+                    && options.dram_capacity >= navy::configured_region_bytes()? as usize =>
+                {
+                    NavyAdmission::StagedEviction
+                }
                 NavyAdmission::Auto => NavyAdmission::WriteThrough,
                 explicit => explicit,
             };

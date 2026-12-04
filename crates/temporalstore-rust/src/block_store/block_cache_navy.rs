@@ -174,7 +174,7 @@ unsafe impl Sync for NavyStore {}
 
 const DEFAULT_REGION_BYTES: u32 = 4 << 20;
 
-fn configured_region_bytes() -> Result<u32, String> {
+pub(super) fn configured_region_bytes() -> Result<u32, String> {
     match std::env::var("TS_BLOCK_CACHE_NAVY_REGION_BYTES") {
         Ok(value) => match value.as_str() {
             "1048576" => Ok(1 << 20),
