@@ -121,6 +121,11 @@ Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
 Set `TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH=true` to let MatrixCache's Navy
 backend write directly from its aligned region buffer on flush.
+With an updated bridge, set `TS_BLOCK_CACHE_NAVY_REGION_BYTES` to
+`1048576`, `2097152` or `4194304` to use 1, 2 or 4 MiB regions. The
+default is 4 MiB. A smaller region reduces the bytes written when it is
+partially filled and lowers the maximum entry size. Changing the region
+size of a recoverable cache starts it cold.
 The default is 4096. Smaller I/O blocks can reduce device reads for small
 cache records. They require a rebuilt bridge and a successful direct I/O
 probe in the cache directory. For recoverable MatrixCache Navy, use a new
