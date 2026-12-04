@@ -3495,6 +3495,7 @@ impl BlockStore {
         max_slabs_per_round: usize,
         allow_destroy: bool,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
+        self.refuse_in_slab_log_mode("purging or restoring quarantined slabs")?;
         let mut live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
         self.retry_namespace_debt()?;
         let mut inner = self.catalog();

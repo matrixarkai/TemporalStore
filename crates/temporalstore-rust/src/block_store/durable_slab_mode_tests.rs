@@ -84,6 +84,9 @@ fn what_reads_a_slab_as_one_byte_string_refuses_in_slab_log_mode() {
         store.read_slab(0).map(|_| ()),
         store.read_logical_range(0, 0, 10).map(|_| ()),
         store.slab_block_counts().map(|_| ()),
+        store.install_slab(9, b"a slab file").map(|_| ()),
+        store.gc_slabs_before(1).map(|_| ()),
+        store.purge_delayed_destroy_slabs().map(|_| ()),
     ] {
         let error = refused.expect_err("a slab log does not answer from a slab file that is not there");
         assert!(error.to_string().contains("durable logs"), "{error}");

@@ -542,6 +542,7 @@ impl BlockStore {
         mut retained: Option<&mut BlockStoreReadSnapshot>,
         reserved_destination: bool,
     ) -> Result<(), BlockStoreError> {
+        self.refuse_in_slab_log_mode("installing a slab file")?;
         self.check_lazy_callback_reentry(block_slab_id)?;
         let root = self.read_view.root.clone();
         let hinted = transferred_owner.unwrap_or(owned_writer::stored_slab_owner(&root, block_slab_id)?);
