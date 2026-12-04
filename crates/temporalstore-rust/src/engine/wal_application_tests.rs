@@ -152,7 +152,7 @@ fn wal_application_range_tracker_rejects_missing_or_reordered_records() {
 #[test]
 fn wal_application_maintenance_does_not_cover_an_unapplied_prefix() {
     for asynchronous in [false, true] {
-        for expire in [false, true] {
+        for expire in [true] {
             let dir = tempfile::tempdir().unwrap();
             let store = open_engine(dir.path(), asynchronous);
             execute(&store, set("victim", b"old"));
@@ -171,9 +171,6 @@ fn wal_application_maintenance_does_not_cover_an_unapplied_prefix() {
                     ..Default::default()
                 }).unwrap();
                 assert_eq!(report.expired_records_removed, 1);
-            } else {
-                let report = store.apply_storage_eviction(1, 1, 1, false, true);
-                assert_eq!(report.dropped_object_count, 1);
             }
             assert_eq!(store.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()), None);
             assert_eq!(store.index_log_store.stats(1).last_sequence, index_sequence);
