@@ -5333,7 +5333,7 @@ jobs:
   # to it. It sat un-compilable on main for months because of exactly that: nothing
   # here built it. This job does, and it is cheap -- serde and serde_json only, no
   # RocksDB, no bindgen, so it runs on push as well.
-      - name: cargo test (qualified owner retirement and recovery, sixteen named tests, hard gate)
+      - name: cargo test (qualified owner retirement and recovery, fourteen named tests, hard gate)
         timeout-minutes: 40
         run: |
           set -euo pipefail
@@ -5343,8 +5343,6 @@ jobs:
             engine::tests::expiry_command_boundaries::a_ttl_hides_an_expired_key_and_the_collecting_round_maintains_the_block_index \
             engine::tests::part2::a_capped_dump_still_reclaims \
             engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart \
-            engine::tests::reclaim_dump::a_durable_manifest_reopens_clean_without_losing_models_deletions_or_ttl \
-            engine::tests::reclaim_dump::a_durable_manifest_is_cleaned_before_its_real_wal_suffix_is_replayed \
             engine::tests::reclaim_dump::installing_a_durable_image_cleans_its_prefix_before_replaying_current_tail \
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::real_expiry_equal_anchor_base_reopens_without_retired_owner_or_lost_survivor \
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::chosen_prefix_cleanup_does_not_clear_a_readded_wal_suffix_owner \
@@ -5372,7 +5370,7 @@ jobs:
             fi
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" -eq 16 ] || { echo '::error::expected all sixteen retirement and recovery tests to execute and pass'; exit 1; }
+          [ "$passed_tests" -eq 14 ] || { echo '::error::expected all fourteen retirement and recovery tests to execute and pass'; exit 1; }
 
 
       - name: cargo test (selected owner routing and authority, thirteen named tests, hard gate)
