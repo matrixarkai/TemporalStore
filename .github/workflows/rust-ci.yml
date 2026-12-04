@@ -429,6 +429,7 @@ jobs:
             lib:llm_context::embedding_index::row_pages::tests:::3 \
             lib:index_log::tests::malformed_keyed_mode_in_complete_frame_is_not_skipped_or_truncated:1 \
             lib:index_log::tests::keyed_snapshot_with_no_items_survives_log_reopen:1 \
+            lib:index_log::tests::a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept:1 \
             lib:index_log_wire::tests::legacy_protobuf_encoder_rejects_keyed_snapshots:1 \
             lib:index_log_wire::tests::every_field_the_live_record_adds_is_load_bearing:1 \
             lib:index_log::index_log_dumped_frontier_tests:::5 \
