@@ -11149,9 +11149,19 @@ mod tests {
                 command: Command::StringSet { key: key.clone(), value: b"old".to_vec() },
             }).status.ok);
         }
+        for key in keys {
+            assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::CommonExpire { key: key.clone(), ttl_ms: 2 },
+            }).status.ok);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
         let before = engine.wal_store().cached_last_sequence(1);
-        let removed = engine.apply_storage_eviction(1, 0, 0, false, true);
-        assert_eq!(removed.dropped_object_count, keys.len());
+        let removed = engine.sweep_expired_records_with_request(crate::engine::reports::ShardExpirySweepRequest {
+            shard_id: 1, load_cold_buckets: true,
+            max_hot_buckets_per_round: 100, max_cold_buckets_per_round: 100,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(removed.expired_records_removed, keys.len());
         let (records, truncated) = engine.wal_store().scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
         assert!(!truncated);
         let outcomes: Vec<_> = records.into_iter().filter(|(_, record)| record.sequence > before)
