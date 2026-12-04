@@ -124,3 +124,16 @@ fn the_default_options_keep_slabs_in_files_and_serialise_exactly_as_before() {
     assert!(!slab_ids_at(&dir.path().join("store")).unwrap_or_default().is_empty(), "the default store writes a slab file");
     assert_eq!(store.read(&address).unwrap(), b"a block");
 }
+
+#[test]
+fn a_healthy_store_reports_no_fenced_shard_log_in_either_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = BlockStore::with_options(&dir.path().join("files"), BlockStoreOptions::default());
+    assert!(!files.shard_log_is_fenced(0), "a store whose slabs are files has no fenced log");
+    let logs = BlockStore::with_options(&dir.path().join("logs"), log_options());
+    assert!(!logs.shard_log_is_fenced(0), "a log store with no writer yet");
+    append_range(&logs, 0..5);
+    logs.sync_durable().unwrap();
+    assert!(!logs.shard_log_is_fenced(0), "a log store with an open writer that still holds its fence");
+    assert!(!logs.shard_log_is_fenced(7), "the shard argument does not make a healthy store fenced");
+}

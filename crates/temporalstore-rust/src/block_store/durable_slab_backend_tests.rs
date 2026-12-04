@@ -352,3 +352,28 @@ fn a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes_g
         "deleting before the writer is dropped lets its close write the buffered bytes back: {left:?}"
     );
 }
+
+#[test]
+fn a_backend_reports_the_fence_one_of_its_writers_lost() {
+    on_both(|store, logs| {
+        let names = ShardLogNames::new(SHARD);
+        logs.set_fence(&LogFence::default(), &names.fence(), b"owner-1").unwrap();
+        let mine = LogFence { name: names.fence(), data: b"owner-1".to_vec() };
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let old = DurableSlabBackend::new(Arc::clone(&logs), SHARD, mine.clone(), options);
+        assert!(!old.any_writer_fenced(), "{store}: no writer is open, so none is fenced");
+        old.append(1, b"before").unwrap();
+        old.sync(1).unwrap();
+        assert!(!old.any_writer_fenced(), "{store}: the fence is still ours");
+        logs.set_fence(&mine, &names.fence(), b"owner-2").unwrap();
+        let mut told = false;
+        for i in 0..20 {
+            if old.append(1, &record(i)).and_then(|_| old.sync(1)).is_err() {
+                told = true;
+                break;
+            }
+        }
+        assert!(told, "{store}: DENOMINATOR: the old owner must be refused for the check below to mean anything");
+        assert!(old.any_writer_fenced(), "{store}");
+    });
+}

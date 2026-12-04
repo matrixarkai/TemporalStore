@@ -2457,6 +2457,33 @@ jobs:
             fi
           done
 
+      - name: cargo test (fenced log flag, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            durable_log::tests::a_log_reports_the_fence_it_lost_without_taking_its_lock \
+            durable_log::tests::a_plain_append_failure_does_not_report_a_fence \
+            durable_log::tests::a_read_only_log_is_never_fenced \
+            block_store::durable_slab_backend::tests::a_backend_reports_the_fence_one_of_its_writers_lost \
+            block_store::durable_slab_mode_tests::a_healthy_store_reports_no_fenced_shard_log_in_either_mode
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/fenced-log-flag.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/fenced-log-flag.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/fenced-log-flag.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/fenced-log-flag.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/fenced-log-flag.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/fenced-log-flag.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/fenced-log-flag.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
       - name: Batch WAL durability checks
         timeout-minutes: 30
         run: |
