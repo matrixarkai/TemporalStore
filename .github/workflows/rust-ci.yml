@@ -3521,6 +3521,31 @@ jobs:
           done
           [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
+      - name: cargo test (an unfetched lazy slab is never picked for reclaim, planted, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # An unfetched lazy slab is reported as the importing shard's and is not in any set reclaim
+          # selects from; once fetched it joins the shard's owned set. Pinned by exact name, and the
+          # first test is run again with the owner planted into the descriptor, where it must fail.
+          for t in block_store::slab_operations::tests::an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim block_store::slab_operations::tests::a_lazy_slab_joins_the_shards_owned_set_once_it_is_fetched
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-lazy-owner.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-lazy-owner.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-lazy-owner.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+          t=block_store::slab_operations::tests::an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim
+          if TS_PLANT_LAZY_OWNER_IN_DESCRIPTOR=1 cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 > /tmp/pin-lazy-owner-plant.log 2>&1; then
+            echo "::error::the plant (owner in the descriptor) did not turn $t red"
+            exit 1
+          fi
+          grep -q 'test result: FAILED. 0 passed; 1 failed' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run did not fail by an assertion"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
+          grep -q 'entered the shard.s owned set' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run failed for another reason"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
+
       - name: cargo test (WAL frame metadata, three tests, hard gate)
         timeout-minutes: 45
         run: |
