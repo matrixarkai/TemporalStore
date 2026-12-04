@@ -167,183 +167,6 @@ fn never_written_keys_that_answered(engine: &TemporalEngine, probes: usize) -> u
 
 const CONTROL_PROBES: usize = 16;
 
-/// THE FINDING: THE DROP ARM DELETES ACKNOWLEDGED RECORDS, AND THE DELETION SURVIVES A RELOAD.
-///
-/// This is a characterization, not a proposal. `apply_storage_eviction`'s `delete_drop` arm calls
-/// `delete_record` on every live object in its victim buckets -- dirty or clean, dumped or not --
-/// which removes the key from every model map, from the bucket index, and from the expiry and
-/// seen maps (`engine.rs`, `delete_record_exact`). It then writes a `CommonDelete` tombstone per
-/// dropped key and anchors `applied_wal_sequence` past them, so replay observes the deletion
-/// rather than the earlier write. BOTH of those are durability work: the arm does not merely drop a
-/// resident copy, it makes the removal stick.
-///
-/// SIX THINGS ASSERTED, IN THIS ORDER, because the later ones say nothing without the earlier:
-///
-///   1  THE CORPUS READ BACK BEFORE THE ROUND, cold. Keys missing afterwards are then the round's
-///      doing and not the fixture's.
-///   2  THE ARM FIRED AND THE FIXTURE REACHED THE REGIME: the gate opened, victims were taken, the
-///      mode is the drop arm's own, and `dropped_object_count` is positive. A round that declined
-///      proves nothing about what the arm does.
-///   3  ACKNOWLEDGED KEYS ARE NOW MISSING, and exactly as many as the arm says it dropped. That
-///      equality is the accounting: the losses are the arm's deletions and not a read path that
-///      stopped answering.
-///   4  THE NEGATIVE CONTROL, same build, same moment: keys never written read absent. Without it
-///      "missing" is not a reading.
-///   5  KEYS OUTSIDE THE VICTIM BUCKETS STILL READ BACK WHOLE, so this is a selective deletion and
-///      not a store that has stopped working.
-///   6  AND THE MISSING KEYS ARE STILL MISSING AFTER A RELOAD on a fresh engine over the same
-///      directories. That is what separates this finding from "a resident copy was dropped": a
-///      dropped copy comes back, a deleted record does not.
-#[test]
-fn the_drop_arm_deletes_acknowledged_records_and_the_deletion_survives_a_reload() {
-    const KEYS: usize = 600;
-    const BATCH: usize = 16;
-
-    let dir = tempdir().unwrap();
-    let (dropped, missing_before_reload, resident_before, resident_after) = {
-        let engine = seeded_engine(dir.path(), KEYS);
-
-        // --- 1. THE CORPUS READS BACK BEFORE THE ROUND, COLD. ---
-        let _ = engine.cache().invalidate_shard(1);
-        let before = read_back_all(&engine, KEYS);
-        assert!(
-            before.missing.is_empty() && before.wrong.is_empty(),
-            "the fixture lost {} and corrupted {} keys before any eviction round ran, so nothing \
-             below could be attributed to the round",
-            before.missing.len(),
-            before.wrong.len()
-        );
-        assert_eq!(
-            before.verified(),
-            KEYS,
-            "only {} of {KEYS} keys were verified before the round, so the empty lists above are a \
-             loop that did not run",
-            before.verified()
-        );
-
-        let resident_before = engine.bucket_index_resident_bytes(1);
-        assert!(
-            resident_before > 0,
-            "the fixture left no resident index, so there is no memory for a round to reclaim"
-        );
-
-        // threshold 0 so the gate admits, dump_before_evict ON so the victims are dumped first --
-        // which is the most favourable configuration this arm has, and it still deletes.
-        let report = engine.apply_storage_eviction(1, 0, BATCH, true, true);
-
-        // --- 2. THE ARM FIRED, AND THE FIXTURE REACHED THE REGIME. ---
-        assert_eq!(
-            report.mode, "delete_drop",
-            "the round took mode {:?}, so it is not the arm under characterization",
-            report.mode
-        );
-        assert!(
-            report.pressure_gate_open,
-            "the gate never opened, so this round declined: {report:?}"
-        );
-        assert!(
-            !report.selected_victims.is_empty(),
-            "the round took no victims, so it had nothing to act on: {report:?}"
-        );
-        assert!(
-            report.dropped_object_count > 0,
-            "the drop arm deleted nothing, so this fixture never entered the regime it is \
-             arguing about: {report:?}"
-        );
-
-        // --- 3. ACKNOWLEDGED KEYS ARE NOW MISSING, AND THE COUNT ACCOUNTS FOR ITSELF. ---
-        let _ = engine.cache().invalidate_shard(1);
-        let after = read_back_all(&engine, KEYS);
-        assert!(
-            after.wrong.is_empty(),
-            "{} keys answered with bytes that do not belong to the key read, which is a different \
-             failure from deletion: first few {:?}",
-            after.wrong.len(),
-            &after.wrong[..after.wrong.len().min(5)]
-        );
-        assert!(
-            !after.missing.is_empty(),
-            "the arm reported {} records dropped and every key still read back, so this arm does \
-             NOT destroy data and the rest of this test is wrong about it",
-            report.dropped_object_count
-        );
-        assert_eq!(
-            after.missing.len(),
-            report.dropped_object_count,
-            "the arm reported {} records dropped and {} acknowledged keys went missing; the two \
-             must be the same set of objects",
-            report.dropped_object_count,
-            after.missing.len()
-        );
-
-        // --- 4. THE NEGATIVE CONTROL. ---
-        let answered = never_written_keys_that_answered(&engine, CONTROL_PROBES);
-        assert_eq!(
-            answered, 0,
-            "{answered} of {CONTROL_PROBES} keys that were never written answered with a value, so \
-             this store's \"absent\" is not a reading and the missing count above means nothing"
-        );
-
-        // --- 5. KEYS OUTSIDE THE VICTIM BUCKETS SURVIVED. ---
-        assert!(
-            after.verified() > 0,
-            "every one of {KEYS} keys is gone, so the round did not select victims -- it emptied \
-             the shard, and this fixture cannot show a selective deletion"
-        );
-
-        let resident_after = engine.bucket_index_resident_bytes(1);
-        // The deletion is written out here so the reload below comes back from the state the round
-        // left rather than from an index taken before it.
-        engine.flush_shard_index(1);
-        (
-            report.dropped_object_count,
-            after.missing.len(),
-            resident_before,
-            resident_after,
-        )
-    };
-
-    // --- 6. AND THE DELETION SURVIVED A RELOAD. ---
-    //
-    // A fresh engine over the same directories, and only after the first is dropped: two handles on
-    // one directory is its own failure mode and would make this prove something else.
-    let reloaded = engine_at(dir.path());
-    load_shard_on_shipped_range(&reloaded, 2);
-    let reloaded_resident = reloaded.bucket_index_resident_bytes(1);
-    assert!(
-        reloaded_resident > 0,
-        "the reloaded shard rebuilt no resident index, so its reads are not going through the \
-         structure the round changed"
-    );
-    let after_reload = read_back_all(&reloaded, KEYS);
-    assert!(
-        !after_reload.missing.is_empty(),
-        "{missing_before_reload} keys were missing before the reload and none is missing after, so \
-         the arm dropped a resident copy that the reload restored rather than deleting the record"
-    );
-    assert!(
-        after_reload.missing.len() >= missing_before_reload,
-        "{missing_before_reload} keys were deleted and only {} are still missing after a reload, \
-         so some of the deletions did not survive",
-        after_reload.missing.len()
-    );
-    assert_eq!(
-        never_written_keys_that_answered(&reloaded, CONTROL_PROBES),
-        0,
-        "the reloaded store answered a key that was never written"
-    );
-
-    eprintln!(
-        "  [drop-arm-characterization] {KEYS} acknowledged keys, resident index \
-{resident_before} -> {resident_after} B: the drop arm reported {dropped} records dropped and \
-{missing_before_reload} acknowledged keys went MISSING cold; {} still missing after a reload into \
-a {reloaded_resident} B index; {} of {KEYS} survived. {CONTROL_PROBES} never-written keys read \
-absent in both halves.",
-        after_reload.missing.len(),
-        after_reload.verified(),
-    );
-}
-
 /// A runtime over a shard seeded as above, so the STAGE can be run rather than the engine call.
 fn seeded_runtime(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     let engine = seeded_engine(dir, keys);
@@ -400,11 +223,11 @@ fn wide_arm_options() -> StorageManagerOptions {
 /// 3 and 4 are both asserted because either alone is satisfiable by a broken fixture: a round that
 /// did nothing loses nothing, and a round that emptied the shard reclaims plenty.
 ///
-///   7  AND THE AUTHORITY ARM, last, on the reloaded store this test has just pronounced whole:
-///      the deleting arm is invoked DIRECTLY and keys go missing. Without it, "the stage lost
-///      nothing" is also what a read-back loop that cannot see a loss reports. This is the inverse
-///      of 4 on the same fixture at the same moment, which is what makes 4 an isolation rather
-///      than an agreement with nothing.
+///   7  AND THE CONTROL: one key is deleted on purpose, through the command door, on the
+///      reloaded store this test has just pronounced whole, and the same read-back loop must find
+///      exactly that key missing. Without it, "the stage lost nothing" is also what a read-back
+///      loop that cannot see a loss reports. This is the inverse of 4 on the same fixture at the
+///      same moment, which is what makes 4 an isolation rather than an agreement with nothing.
 ///
 /// WHAT WAS TRIED AND IS NOT HERE. An earlier control ran the same options with the retired field
 /// FALSE, expecting a round that refused every candidate for want of a dump. It released 29
@@ -414,7 +237,7 @@ fn wide_arm_options() -> StorageManagerOptions {
 /// the retired field could not be given "force the dump" as a safe new meaning. It would have been
 /// a setting nothing reads.
 #[test]
-fn the_memory_pressure_stage_cannot_route_into_the_arm_that_deletes() {
+fn the_evict_stage_never_deletes_a_record_and_still_reclaims_memory() {
     const KEYS: usize = 1_200;
     const MAX_ROUNDS: usize = 8;
 
@@ -444,8 +267,8 @@ fn the_memory_pressure_stage_cannot_route_into_the_arm_that_deletes() {
             saw_victims |= !eviction.selected_victims.is_empty();
 
             // --- 2. IT WAS NOT THE DELETING ARM. Checked on EVERY round, not on the last one. ---
-            assert_ne!(
-                eviction.mode, "delete_drop",
+            assert_eq!(
+                eviction.mode, "evict_cache",
                 "the stage took the arm that DELETES records to reclaim memory: {eviction:?}"
             );
             assert_eq!(
@@ -558,27 +381,20 @@ fn the_memory_pressure_stage_cannot_route_into_the_arm_that_deletes() {
         "the reloaded store answered a key that was never written"
     );
 
-    // --- 7. THE AUTHORITY ARM. ---
-    //
-    // The same store, the same read-back loop, the same moment -- and the deleting arm invoked
-    // DIRECTLY, which is the one caller it still has. If this loses nothing either, then the loop
-    // that reported "nothing lost" above cannot see a loss and 4 and 6 proved nothing.
-    let authority = reloaded.apply_storage_eviction(1, 0, 16, true, true);
-    assert_eq!(authority.mode, "delete_drop", "{authority:?}");
-    assert!(
-        authority.dropped_object_count > 0,
-        "the deleting arm, called directly, deleted nothing, so this arm cannot establish that the \
-         read-back loop above is able to see a loss: {authority:?}"
-    );
+    // --- 7. THE CONTROL. ---
+    let deleted_key = key_of(0);
+    let deleted = reloaded.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonDelete { key: deleted_key.clone() },
+    });
+    assert!(deleted.status.ok, "{deleted:?}");
     let _ = reloaded.cache().invalidate_shard(1);
-    let after_authority = read_back_all(&reloaded, KEYS);
+    let after_control = read_back_all(&reloaded, KEYS);
     assert_eq!(
-        after_authority.missing.len(),
-        authority.dropped_object_count,
-        "the deleting arm deleted {} records and the same read-back loop that found {KEYS} of \
-         {KEYS} whole a moment ago now finds {} missing; the two must be the same set",
-        authority.dropped_object_count,
-        after_authority.missing.len()
+        after_control.missing,
+        vec![deleted_key],
+        "one key was deleted on purpose and the same read-back loop that found {KEYS} of {KEYS} \
+         whole a moment ago must now find exactly that one missing"
     );
 
     eprintln!(
@@ -586,29 +402,16 @@ fn the_memory_pressure_stage_cannot_route_into_the_arm_that_deletes() {
 {released_total} buckets released, {dropped_total} records deleted, resident index \
 {resident_before} -> {resident_after} B; all {KEYS} read back cold and all {KEYS} again after a \
 reload into a {reloaded_resident} B index; {CONTROL_PROBES} never-written keys absent in both \
-halves. AUTHORITY ARM, deleting arm called directly on that same reloaded store: {} records \
-deleted and {} keys immediately missing, so the loop above can see a loss.",
-        authority.dropped_object_count,
-        after_authority.missing.len(),
+halves. CONTROL: one deliberate delete is the only key the loop finds missing."
     );
 }
 
-/// WHAT THE DROPPABLE HALF RECLAIMS, AND WHAT ONLY A DELETION RECLAIMS -- the number the shipping
-/// decision rests on.
-///
-/// Two fixtures of the same corpus at the same size, one round each, one field apart:
-///
-///   SAFE        dump the dirty victims, clear them, release the block lists. Reclaims the
-///               DERIVED half of the resident index. Keeps every record.
-///   DESTRUCTIVE delete every live object in the victim buckets. Reclaims the derived half AND the
-///               authoritative model-map entries. Loses every record it touched.
-///
-/// WHAT IS ASSERTED rather than printed: the safe arm reclaimed bytes AND lost nothing; the
-/// destructive arm lost records. Both halves on both arms, because "nothing was lost" is satisfied
-/// by a round that did nothing and "memory went down" is satisfied by a round that deleted the
-/// store.
+/// WHAT THE DROPPABLE HALF RECLAIMS: dump the dirty victims, clear them, release the block lists.
+/// It reclaims the DERIVED half of the resident index and keeps every record. Both halves are
+/// asserted, because "nothing was lost" is satisfied by a round that did nothing and "memory went
+/// down" is satisfied by a round that deleted the store.
 #[test]
-fn the_droppable_half_reclaims_without_loss_and_only_a_deletion_takes_the_rest() {
+fn the_droppable_half_reclaims_without_loss() {
     const KEYS: usize = 600;
     const BATCH: usize = 16;
 
@@ -617,7 +420,7 @@ fn the_droppable_half_reclaims_without_loss_and_only_a_deletion_takes_the_rest()
     let safe_engine = seeded_engine(safe_dir.path(), KEYS);
     let _ = safe_engine.cache().invalidate_shard(1);
     let safe_before = safe_engine.bucket_index_resident_bytes(1);
-    let safe = safe_engine.apply_storage_eviction(1, 0, BATCH, true, false);
+    let safe = safe_engine.apply_storage_eviction(1, 0, BATCH, true);
     let safe_after = safe_engine.bucket_index_resident_bytes(1);
     assert_eq!(safe.mode, "evict_cache", "{safe:?}");
     assert!(safe.pressure_gate_open, "the safe arm declined: {safe:?}");
@@ -664,53 +467,17 @@ fn the_droppable_half_reclaims_without_loss_and_only_a_deletion_takes_the_rest()
         "the safe arm's store answered a key that was never written"
     );
 
-    // --- DESTRUCTIVE ARM: the same corpus, the same round, one field moved. ---
-    let drop_dir = tempdir().unwrap();
-    let drop_engine = seeded_engine(drop_dir.path(), KEYS);
-    let _ = drop_engine.cache().invalidate_shard(1);
-    let drop_before = drop_engine.bucket_index_resident_bytes(1);
-    let destructive = drop_engine.apply_storage_eviction(1, 0, BATCH, true, true);
-    let drop_after = drop_engine.bucket_index_resident_bytes(1);
-    assert_eq!(destructive.mode, "delete_drop", "{destructive:?}");
-    assert!(
-        destructive.pressure_gate_open,
-        "the destructive arm declined: {destructive:?}"
-    );
-    assert!(
-        destructive.dropped_object_count > 0,
-        "the destructive arm deleted nothing, so this fixture never entered its regime"
-    );
-    let _ = drop_engine.cache().invalidate_shard(1);
-    let drop_read = read_back_all(&drop_engine, KEYS);
-    assert!(
-        !drop_read.missing.is_empty(),
-        "the destructive arm reported {} records dropped and lost none of {KEYS} keys",
-        destructive.dropped_object_count
-    );
-
-    // THE COMPARISON THAT DECIDES IT, stated as a property of each arm rather than printed only:
-    // the safe arm reclaimed bytes at zero loss; the destructive arm's extra bytes are paid for in
-    // records that no read can reach again.
     let safe_reclaimed = safe_before.saturating_sub(safe_after);
-    let destructive_reclaimed = drop_before.saturating_sub(drop_after);
     assert!(
         safe_reclaimed > 0,
-        "the safe arm reclaimed no bytes, so there is nothing to weigh the destructive arm against"
+        "the safe arm reclaimed no bytes, so \"it lost nothing\" is vacuous"
     );
-
     eprintln!(
-        "  [two-halves] {KEYS} keys, batch {BATCH}. SAFE: {} buckets released ({} refused), \
-resident index {safe_before} -> {safe_after} B = {safe_reclaimed} B reclaimed, {} records \
-deleted, {} of {KEYS} read back whole. DESTRUCTIVE: {} records deleted, resident index \
-{drop_before} -> {drop_after} B = {destructive_reclaimed} B reclaimed, {} acknowledged keys \
-UNREACHABLE, {} of {KEYS} read back whole.",
+        "  [droppable-half] {KEYS} keys, batch {BATCH}: {} buckets released ({} refused), resident \
+index {safe_before} -> {safe_after} B = {safe_reclaimed} B reclaimed, {} of {KEYS} read back whole.",
         safe.bucket_index_buckets_released,
         safe.bucket_index_release_refused,
-        safe.dropped_object_count,
         safe_read.verified(),
-        destructive.dropped_object_count,
-        drop_read.missing.len(),
-        drop_read.verified(),
     );
 }
 
@@ -783,7 +550,7 @@ fn string_eviction_writes_no_checkpoint_for_dirty_clean_or_restated_owners() {
     fn round(engine: &TemporalEngine, dir: &std::path::Path, label: &'static str) -> Arm {
         let before = bytes_under(&dir.join("indexes")) + bytes_under(&dir.join("blocks"));
         let clock = std::time::Instant::now();
-        let report = engine.apply_storage_eviction(1, 1, BATCH, true, false);
+        let report = engine.apply_storage_eviction(1, 1, BATCH, true);
         let round_micros = clock.elapsed().as_micros();
         let after = bytes_under(&dir.join("indexes")) + bytes_under(&dir.join("blocks"));
         assert_eq!(
@@ -833,7 +600,7 @@ fn string_eviction_writes_no_checkpoint_for_dirty_clean_or_restated_owners() {
     let _ = engine_c.cache().invalidate_shard(1);
     // Batch 0 means NO limit here, so the one changed bucket is certainly a victim.
     let before_c = bytes_under(&dir_c.path().join("indexes")) + bytes_under(&dir_c.path().join("blocks"));
-    let report_c = engine_c.apply_storage_eviction(1, 1, 0, true, false);
+    let report_c = engine_c.apply_storage_eviction(1, 1, 0, true);
     let after_c = bytes_under(&dir_c.path().join("indexes")) + bytes_under(&dir_c.path().join("blocks"));
     let arm_c = Arm {
         label: "C one object changed",

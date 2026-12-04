@@ -323,7 +323,7 @@ fn one_round(engine: &TemporalEngine, records: usize, batch_limit: usize, dump: 
         .store(0, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
     // Threshold 0 so the pressure gate admits and the round actually runs.
-    let report = engine.apply_storage_eviction(1, 0, batch_limit, dump, false);
+    let report = engine.apply_storage_eviction(1, 0, batch_limit, dump);
     let round_nanos = started.elapsed().as_nanos();
     let cost = RoundCost {
         records,
@@ -470,7 +470,7 @@ fn the_eviction_fixture_holds_several_slabs_and_the_victims_are_its_oldest_block
         .iter()
         .map(|bucket| (*bucket, slabs_spanned_by(&engine, &BTreeSet::from([*bucket]))))
         .collect();
-    let report = engine.apply_storage_eviction(1, 0, BATCH, false, false);
+    let report = engine.apply_storage_eviction(1, 0, BATCH, false);
     let victims = report
         .selected_victims
         .iter()

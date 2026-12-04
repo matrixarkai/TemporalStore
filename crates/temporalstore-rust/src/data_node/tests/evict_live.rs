@@ -1328,8 +1328,8 @@ fn the_evict_gate_reads_only_this_shards_own_bytes() {
          per-shard gate input and a node-wide one could agree by accident"
     );
 
-    let small_gate = engine.apply_storage_eviction(2, u64::MAX, 16, true, false);
-    let big_gate = engine.apply_storage_eviction(1, u64::MAX, 16, true, false);
+    let small_gate = engine.apply_storage_eviction(2, u64::MAX, 16, true);
+    let big_gate = engine.apply_storage_eviction(1, u64::MAX, 16, true);
     // REGIME 4: both gates really declined, so `pressure_before` is a reading and not the state
     // left behind by a round that acted.
     assert_eq!(
@@ -1716,7 +1716,7 @@ fn the_round_takes_the_coldest_buckets_it_scanned_not_the_first_ones() {
         "no key landed in the {HOT_BUCKETS} lowest-numbered buckets, so nothing was made hot"
     );
 
-    let report = engine.apply_storage_eviction(1, 0, BATCH, true, false);
+    let report = engine.apply_storage_eviction(1, 0, BATCH, true);
     // REGIME 3: the gate opened, so there is a selection to read.
     assert_eq!(
         report.skipped_reason, "",
@@ -2079,7 +2079,7 @@ fn a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted() {
         "only {touched} reads landed in the {band}-bucket band, so part of it was never used"
     );
 
-    let report = engine.apply_storage_eviction(1, 0, BATCH, true, false);
+    let report = engine.apply_storage_eviction(1, 0, BATCH, true);
     assert_eq!(
         report.skipped_reason, "",
         "the gate declined at threshold 0, so there is no selection to read: {report:?}"
@@ -2181,7 +2181,7 @@ fn a_round_that_skips_a_band_in_use_keeps_every_acknowledged_record() {
         let mut released_total = 0usize;
         let mut dropped_total = 0usize;
         for _ in 0..ROUNDS {
-            let report = engine.apply_storage_eviction(1, 0, BATCH, true, false);
+            let report = engine.apply_storage_eviction(1, 0, BATCH, true);
             released_total += report.bucket_index_buckets_released;
             dropped_total += report.dropped_object_count;
         }
@@ -2371,7 +2371,7 @@ fn the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_cloc
     );
 
     crate::engine::reset_eviction_sampler_buckets_scanned();
-    let first = engine.apply_storage_eviction(1, 1, BATCH, true, false);
+    let first = engine.apply_storage_eviction(1, 1, BATCH, true);
     let scanned_first = crate::engine::eviction_sampler_buckets_scanned();
     assert_eq!(
         first.skipped_reason, "",
@@ -2379,7 +2379,7 @@ fn the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_cloc
     );
 
     crate::engine::reset_eviction_sampler_buckets_scanned();
-    let second = engine.apply_storage_eviction(1, 1, BATCH, true, false);
+    let second = engine.apply_storage_eviction(1, 1, BATCH, true);
     let scanned_second = crate::engine::eviction_sampler_buckets_scanned();
     assert_eq!(
         second.skipped_reason, "",
