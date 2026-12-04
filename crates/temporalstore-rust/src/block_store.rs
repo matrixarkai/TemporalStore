@@ -49,7 +49,7 @@ pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
 mod slab_log_fence;
 mod catalog_rows;
-pub(crate) use catalog_rows::delayed_destroy_totals;
+pub(crate) use catalog_rows::{delayed_destroy_bytes_unknown, delayed_destroy_totals};
 mod slab_backend;
 mod durable_slab_backend;
 mod slab_log_reclaim;
