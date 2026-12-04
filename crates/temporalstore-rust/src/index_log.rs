@@ -402,6 +402,19 @@ pub enum IndexLogError {
     /// envelope already passed -- the bytes arrived intact and this build cannot read them.
     #[error("index-log record encoding error: {0}")]
     Encoding(String),
+    /// A bucket dump record whose sequence does not exceed the one read before it: a repeated or
+    /// reordered record, or pieces read out of order. Records are written in strictly increasing
+    /// sequence, so this is a discontinuity in the log. A jump UPWARD is healthy (the checkpoint
+    /// sweep keeps an interior subset of the piece being written) and is never reported.
+    #[error("index-log sequence jump in shard {shard_id}: record {found} follows record {previous} in piece {piece}; the sequence repeats or runs backwards at this discontinuity")]
+    SequenceJump { shard_id: ShardId, previous: u64, found: u64, piece: String },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the bucket dump reader does not check that sequences increase, as before the check.
+    pub(crate) static INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Marks an index-log payload as a binary container rather than JSON.
@@ -3458,9 +3471,21 @@ impl LocalIndexLogStore {
         inner = flush_queued_ok(&stream, inner)?;
         let truncated_before = inner.truncated_before(shard_id);
         let mut tally = IndexLogReadTally::start();
+        // The last bucket dump sequence accepted, carried ACROSS pieces. Sequences only ever
+        // increase in log order, so a record that does not exceed it was repeated or reordered.
+        // A larger jump is healthy and is not looked at.
+        let mut last_sequence = 0_u64;
+        #[cfg(test)]
+        let check_off = INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let check_off = false;
         for path in index_log_segment_paths(&inner.root, shard_id) {
-            if sealed_index_log_span(&path, shard_id).is_some_and(|span| span.end <= truncated_before) {
-                continue;
+            if let Some(span) = sealed_index_log_span(&path, shard_id) {
+                if span.end <= truncated_before {
+                    // From the NAME, as the delta walk does: the next piece starts above it.
+                    last_sequence = last_sequence.max(span.end.saturating_sub(1));
+                    continue;
+                }
             }
             if !storage::exists(&path) {
                 continue;
@@ -3475,6 +3500,15 @@ impl LocalIndexLogStore {
                 if record.sequence < truncated_before {
                     continue;
                 }
+                if !check_off && record.sequence <= last_sequence {
+                    return Err(IndexLogError::SequenceJump {
+                        shard_id,
+                        previous: last_sequence,
+                        found: record.sequence,
+                        piece: path.display().to_string(),
+                    });
+                }
+                last_sequence = record.sequence;
                 take(record);
             }
         }
@@ -4216,9 +4250,11 @@ impl LocalIndexLogStore {
                 }
                 // Enforce delta sequence-continuity: sequences are assigned strictly
                 // monotonically across ALL appended records (whole-index and delta share one
-                // counter), reclaim only ever removes a leading prefix, and pieces are read in
-                // log order -- so each record's sequence must be strictly greater than the
-                // previous one, boundaries included. A drop below or a duplicate means a lost /
+                // counter), the checkpoint sweep rewrites the piece being written and leaves
+                // holes between the records it keeps, so sequences above the truncation mark are
+                // strictly increasing but NOT contiguous. Pieces are read in log order -- so each
+                // record's sequence must be strictly greater than the previous one, boundaries
+                // included. A jump upward is healthy; only a repeat or a step back is refused. A drop below or a duplicate means a lost /
                 // reordered / corrupted record, or pieces read out of order; refuse rather than
                 // fold a holed delta stream.
                 if record.sequence <= last_sequence {

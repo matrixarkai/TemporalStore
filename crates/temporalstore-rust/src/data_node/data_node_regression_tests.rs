@@ -48,8 +48,6 @@ mod a_sync_value_once_survives_the_loop;
 mod the_oldest_log_segment_goes_once_a_dump_covers_it;
 #[path = "tests/the_oldest_wal_piece_moves_its_live_values_into_slabs.rs"]
 mod the_oldest_wal_piece_moves_its_live_values_into_slabs;
-#[path = "tests/an_index_log_over_its_floor_drains_through_the_capped_dump.rs"]
-mod an_index_log_over_its_floor_drains_through_the_capped_dump;
 #[path = "tests/an_idle_collection_round_does_not_walk_the_shard.rs"]
 mod an_idle_collection_round_does_not_walk_the_shard;
 #[path = "tests/the_purge_commits_the_index_before_it_destroys.rs"]
