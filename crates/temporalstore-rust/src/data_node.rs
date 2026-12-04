@@ -1894,7 +1894,7 @@ pub struct StorageManagerPressureDecision {
 pub struct StorageMetricsReapReport {
     /// Durability barriers taken, by the call site that took them.
     #[serde(default)]
-    pub durability_barriers: std::collections::BTreeMap<String, u64>,
+    pub durability_barriers: std::collections::BTreeMap<std::borrow::Cow<'static, str>, u64>,
     #[serde(default)]
     pub durability_barriers_total: u64,
     /// This shard's write-ahead log counters at the moment of the reap.
