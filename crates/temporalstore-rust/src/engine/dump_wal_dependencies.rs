@@ -694,6 +694,15 @@ mod tests {
         )
     }
 
+    /// What a completing dump leaves in the shard's index log: the recorded dumped frontier (none
+    /// when it was capped to 0) and the routing bucket of every bucket record, oldest first.
+    fn recorded_dump_state(engine: &TemporalEngine) -> (Option<(u64, u64)>, Vec<u32>) {
+        let log = &engine.index_log_store;
+        let mut buckets = Vec::new();
+        log.for_each_bucket_dump_record(1, |record| buckets.push(record.routing_bucket)).unwrap();
+        (log.dumped_wal_sequence(1).unwrap(), buckets)
+    }
+
     #[test]
     fn atomic_dump_proof_binds_every_record_and_rejects_a_cut_group() {
         let root = tempfile::tempdir().unwrap();
@@ -1007,9 +1016,9 @@ mod tests {
         let durable_id = durable.manifest_id.clone();
         let manifest = engine.portable_bucket_dump_manifest(durable).unwrap();
         assert_ne!(manifest.manifest_id, durable_id);
-        assert!(engine.list_bucket_dump_manifests(1).iter().any(|entry| {
-            entry.manifest_id == durable_id && entry.wal_frames.len() == 1
-        }));
+        // A dump writes no manifest file, so the durable form is the in-memory value above (one
+        // frame, asserted before the export); the export is what must carry none.
+        assert!(engine.list_bucket_dump_manifests(1).is_empty(), "CONTROL: a dump left a manifest file");
         assert_eq!(manifest.version, 4);
         assert!(manifest.wal_frames.is_empty());
         assert_eq!(manifest.block_slab_ids, [super::super::HOT_BLOCK_SLAB_ID]);
@@ -1279,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn periodic_string_dump_keeps_the_wal_frame_and_writes_no_pages() {
+    fn periodic_string_dump_keeps_the_wal_frame_and_writes_no_blocks() {
         use crate::data_node::{DataNodeRuntime, DataNodeRuntimeOptions, StorageManagerOptions};
         let root = tempfile::tempdir().unwrap();
         let source = engine_at(root.path());
@@ -1311,14 +1320,14 @@ mod tests {
         source.shards.with_state(1, |state| {
             assert_eq!(state.unwrap().string_address("selected"), Some(resident));
         });
-        let manifests = source.list_bucket_dump_manifests(1);
-        assert_eq!(manifests.len(), 1);
-        assert_eq!(manifests[0].bucket_ids, [source.routing_bucket_for_key(1, "selected")]);
-        assert_eq!(manifests[0].version, 4);
-        assert_eq!(manifests[0].wal_frames.len(), 1);
-        source.validate_bucket_dump_manifest(&manifests[0]).unwrap();
+        // The dump left one bucket record, for the string's bucket, and a frontier that stays below
+        // the log frame the string still lives in (a frontier capped to 0 reads back as none).
+        let recorded = recorded_dump_state(&source);
+        assert_eq!(recorded.1, [source.routing_bucket_for_key(1, "selected")]);
         let floor = source.wal_store.block_retention_floor(1);
-        assert!(floor.is_some());
+        let floor_sequence = floor.expect("the string's log frame must pin a retention floor");
+        let frontier = recorded.0.map_or(0, |(wal_sequence, _)| wal_sequence);
+        assert!(frontier < floor_sequence, "the frontier {frontier} reaches the string's frame at {floor_sequence}");
         for _ in 0..32 {
             let idle = runtime.run_wal_reclaim_slot_for_test(1, &options);
             assert!(idle.status.ok);
@@ -1326,7 +1335,7 @@ mod tests {
             assert_eq!(idle.wal_reclaim_round.moved_blocks, 0);
             assert!(idle.skipped_stages.iter().any(|stage| stage == "reclaim_wal_no_pressure"));
         }
-        assert_eq!(source.list_bucket_dump_manifests(1), manifests);
+        assert_eq!(recorded_dump_state(&source), recorded, "an idle round wrote a record or moved the frontier");
         assert_eq!(source.wal_store.block_retention_floor(1), floor);
         let idle_after = source.block_store.stats();
         assert_eq!((after.writes, after.bytes_written), (idle_after.writes, idle_after.bytes_written));
@@ -1336,7 +1345,8 @@ mod tests {
         let reopened = engine_at(root.path());
         reopened.wal_store.disable_background_flush_for_test();
         reopened.load_shard(1);
-        reopened.validate_bucket_dump_manifest(&manifests[0]).unwrap();
+        // The bucket record and the recorded frontier survive the reopen.
+        assert_eq!(recorded_dump_state(&reopened), recorded);
         let got = reopened.execute(ExecuteRequest {
             shard_id: 1, command: Command::StringGet { key: "selected".into() },
         });
@@ -1404,6 +1414,15 @@ mod tests {
         let owner = source.routing_bucket_for_key(1, "selected");
         let base = source.create_bucket_dump_manifest(1, [owner]).unwrap();
         assert_eq!(base.version, 4);
+        // CONTROL: a completing dump of another bucket appends exactly one bucket record, so the
+        // snapshot taken below is not an empty log compared with itself.
+        assert!(source.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: "other".into(), value: vec![5; 64] },
+        }).status.ok);
+        let other = source.routing_bucket_for_key(1, "other");
+        assert_ne!(other, owner);
+        source.create_bucket_dump_manifest_and_clear(1, [other], true).unwrap();
+        assert_eq!(recorded_dump_state(&source).1, [other]);
         put("pending", 2);
         let object = stable_block_object_id(1, "hash", "selected");
         let folded = block_in_wal::wal_resident_key(object, Some("pending"));
@@ -1418,14 +1437,18 @@ mod tests {
         let bytes = source.wal_store.undumped_len_since_dump(1);
         let objects = source.wal_store.undumped_objects_since_dump(1);
         assert!(bytes > 0);
-        let before = source.list_bucket_dump_manifests(1);
-        assert_eq!(before.as_slice(), std::slice::from_ref(&base));
+        // What a refused dump must not move: the recorded frontier, the bucket records and the index
+        // log's last sequence (which counts a record queued but not yet written).
+        let log_state = |engine: &TemporalEngine| {
+            (recorded_dump_state(engine), engine.index_log_store.last_sequence_unflushed(1))
+        };
+        let before = log_state(&source);
         let served_index = std::fs::read(source.index_path(1)).ok();
         let error = source.create_bucket_dump_manifest(1, [owner]).unwrap_err();
         assert_eq!(error.code, "slot_dump_invalid_wal_binding");
         assert_eq!(source.wal_store.undumped_len_since_dump(1), bytes);
         assert_eq!(source.wal_store.undumped_objects_since_dump(1), objects);
-        assert_eq!(source.list_bucket_dump_manifests(1), before);
+        assert_eq!(log_state(&source), before, "a refused dump wrote to the index log");
         assert_eq!(std::fs::read(source.index_path(1)).ok(), served_index);
         source.shards.with_state(1, |state| {
             let after_dirty = state.unwrap().dirty_objects.bucket_counts().collect::<Vec<_>>();
@@ -1565,7 +1588,10 @@ mod tests {
             load_version: 0, readonly: false, table_name: String::new(),
             local_node_id: None, shard_uri: String::new(),
         });
-        assert_eq!(result.status.code, "slot_dump_invalid_wal_binding");
+        // A dump leaves no manifest to bind the log, so a torn log is refused where the load registers
+        // each resident block it replays, not at a manifest check.
+        assert!(!result.status.ok, "a torn log must refuse the load");
+        assert_eq!(result.status.code, "wal_resident_block_missing");
         torn.shards.with_state(1, |state| assert!(state.is_none()));
         assert_eq!(std::fs::read(base).unwrap(), original);
     }
