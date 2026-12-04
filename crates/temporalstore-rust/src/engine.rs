@@ -8031,9 +8031,14 @@ pub(super) fn command_index_record_is_foldable() -> bool {
 ///
 /// The record is already durable before the ack (the coalesced barrier), and it already carries
 /// the value. Writing the same bytes into a block segment as well costs a second write per set
-/// and nothing a recovery or a read uses: the block is served from the record through the
-/// WAL-resident registry until the storage manager's dump moves it into the block store, after
-/// which the log may be reclaimed. Default ON; `TS_SYNC_VALUE_ONCE=0` turns it off.
+/// and nothing a recovery or a read uses: the value is served from the record through the
+/// WAL-resident registry. A hash value leaves the log when the storage manager's dump moves it
+/// into the block store, after which the log may be reclaimed. A STRING IS NOT MOVED BY THE DUMP:
+/// it stays in the log, and its registration holds the log's retention floor until the log-piece
+/// relocation moves it. Only a write that keeps this off (async storage, bulk ingest, WAL replay,
+/// a replicated apply without `wal_data_only`, or `TS_SYNC_VALUE_ONCE=0`) gives a string a block,
+/// and only then has slab compaction a string to relocate. Default ON; `TS_SYNC_VALUE_ONCE=0`
+/// turns it off.
 ///
 /// The known cost, accepted by the project owner when the default was turned on: every such write
 /// holds a log-resident registration, the lowest registration pins the log's retention floor, and
@@ -8179,13 +8184,13 @@ pub(crate) fn evict_sampler_config() -> eviction_sampler::EvictionSamplerConfig 
         // so a larger sample count is bounded by the shard rather than by the store, and more
         // candidates per victim means colder victims.
         samples: parse("TS_EVICT_SAMPLES", 16),
-        pool_size: parse("TS_EVICT_POOL_SIZE", 64),
-        // NOT 1. The ceiling `samples * batch_limit * scan_turns` has to sit well above the
-        // minimum scan `samples * batch_limit`, because the pass keeps walking past the minimum
-        // while the buckets it holds are in use; with one turn the two coincide and the pass ranks
-        // whatever the lowest-numbered window happens to hold. Pinned by
-        // `a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted`.
-        scan_turns: parse("TS_EVICT_SCAN_TURNS", 4),
+        // A pool of sixteen candidates carried between passes.
+        pool_size: parse("TS_EVICT_POOL_SIZE", 16),
+        // ONE TURN. A pass scans `samples * batch_limit * scan_turns` buckets from where the last pass
+        // stopped, so with one turn it looks at one window of `samples * batch_limit` buckets and
+        // ranks that window together with the pool it carries. Pinned by
+        // `a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160`.
+        scan_turns: parse("TS_EVICT_SCAN_TURNS", 1),
     }
 }
 

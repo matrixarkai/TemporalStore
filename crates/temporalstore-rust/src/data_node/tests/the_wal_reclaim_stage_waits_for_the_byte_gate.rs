@@ -361,3 +361,40 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
                    "reopen lost {key} with page collection {collect_pages}");
     }
 }
+
+/// A shard whose dirty buckets have all been dumped has nothing for the stage to dump, so an open
+/// byte gate must not make an idle round run it again: the gate counts log above the recorded
+/// frontier, and a completing dump moves the frontier past everything it captured.
+///
+/// PLANT: `TS_PLANT_CLEAN_SHARD_OPENS_THE_WAL_STAGE=1` opens the gate on any shard; this test must
+/// then fail at its last assertion.
+#[test]
+fn a_fully_dumped_shard_does_not_reopen_the_wal_reclaim_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path(), 200);
+    let options = StorageManagerOptions {
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    let mut rounds = 0;
+    loop {
+        let (pressure, _) = runtime.storage_manager_pressure_snapshot(1, &options);
+        if pressure.dirty_bucket_count == 0 {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds <= 64, "{} dirty buckets left after {rounds} rounds", pressure.dirty_bucket_count);
+        let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(ran_wal_stage(&report), "a dirty shard over the gate did not dump: {:?}", report.executed_stages);
+    }
+    assert!(rounds > 0, "the fixture was never dirty");
+    // NON-VACUITY: the shard really had undumped log (it took `rounds` dumps to clear it), and
+    // the gate is one byte, so any undumped byte would open it.
+    assert!(options.min_undumped_wal_bytes == 1);
+    let idle = runtime.run_storage_manager_once(1, options);
+    assert!(
+        !ran_wal_stage(&idle),
+        "an idle shard with every bucket dumped re-ran the stage: {:?}",
+        idle.executed_stages
+    );
+}

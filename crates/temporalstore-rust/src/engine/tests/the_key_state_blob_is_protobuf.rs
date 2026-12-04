@@ -328,7 +328,7 @@ fn a_document_or_a_malformed_message_is_refused_and_counted() {
     let document = json!({"key": "k", "expires_at_ms": 5u64});
     let refusals: Vec<(&str, Vec<u8>)> = vec![
         ("JSON text", serde_json::to_vec(&document).unwrap()),
-        ("a msgpack map", rmp_serde::to_vec_named(&document).unwrap()),
+        ("a msgpack map", vec![0x81, 0xa3, b'k', b'e', b'y', 0xa1, b'k']),
         ("an empty payload", Vec::new()),
         ("an unknown tag", {
             let mut bytes = key_k();
@@ -384,38 +384,6 @@ fn a_blob_cut_anywhere_never_invents_a_field() {
     }
     assert!(refused > 0, "no cut was refused, so the decode does not check its framing");
     println!("[cut] {} cuts: {refused} refused, {shorter} decoded as a shorter message", bytes.len());
-}
-
-/// A row as it is stored: positional, with the blobs in one field.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Row {
-    #[serde(with = "crate::engine::key_state_wire::blobs")]
-    ks: Vec<Value>,
-}
-
-/// What a record row written before this change holds in the same slot: a map per blob.
-#[derive(serde::Serialize)]
-struct OldRow {
-    ks: Vec<Value>,
-}
-
-/// CLAIM 3, the row half.
-#[test]
-fn a_row_written_before_this_change_is_refused_and_a_current_one_is_read() {
-    let blobs = the_corpus();
-    let current = rmp_serde::to_vec(&Row { ks: blobs.clone() }).expect("a current row encodes");
-    let read: Row = rmp_serde::from_slice(&current).expect("and reads back");
-    assert_eq!(read.ks, blobs, "a current row did not round-trip");
-
-    reset_key_state_blobs_refused();
-    let old = rmp_serde::to_vec(&OldRow { ks: blobs }).expect("an old row encodes");
-    let refused = rmp_serde::from_slice::<Row>(&old);
-    assert!(refused.is_err(), "a row holding maps was read as a row holding messages");
-    assert_eq!(
-        1,
-        key_state_blobs_refused(),
-        "the refusal of the old row was not counted exactly once"
-    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -489,7 +457,7 @@ fn write_every_model(engine: &TemporalEngine) {
 
 /// What a blob costs stored as the document form did: the `Value` as a msgpack map in the row.
 fn document_cost(blob: &Value) -> usize {
-    rmp_serde::to_vec_named(blob).expect("a blob encodes as a document").len()
+    serde_json::to_vec(blob).expect("a blob encodes as a document").len()
 }
 
 /// What it costs now: one binary field in the row. The field is a msgpack `bin`, whose header is

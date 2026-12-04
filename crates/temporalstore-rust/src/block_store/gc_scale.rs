@@ -586,6 +586,9 @@ fn a_matured_slab_behind_a_fresh_one_is_still_destroyed_this_round() {
         .unwrap();
         id += 1;
     }
+    // An entry with no arrival history is left alone, not aged by its file's mtime, so the fresh
+    // half is adopted to give it the arrival the age test reads.
+    super::super::durable_namespace::adopt_legacy_fixture(&store);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         matured + fresh,
@@ -1640,7 +1643,9 @@ fn what_a_round_may_publish_about_the_earliest_arrival() {
     // mutant that kills either arm above does not prevent it running.
     let dir = tempfile::tempdir().unwrap();
     let store = BlockStore::new(dir.path());
-    quarantine_fixture(&store, fresh);
+    // Raw files the namespace never adopted: `quarantine_fixture` adopts them, and an adopted
+    // entry carries an arrival history the manifest describes, so it is not this arm's shape.
+    quarantine_files_from(&store.read_view.root, 0, fresh);
     assert_eq!(
         store.delayed_destroy_slab_ids().unwrap().len() as u64,
         fresh,
