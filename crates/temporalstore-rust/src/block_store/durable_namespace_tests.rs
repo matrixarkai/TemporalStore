@@ -403,6 +403,9 @@ fn legacy_owned_slab_reopens_from_its_shard_directory() {
 
         for _ in 0..2 {
             let store = BlockStore::new(root.path());
+            // The open moves the file into its shard's directory and builds no row for it; the
+            // owning shard's load adopts it from the file, which its reservation names.
+            store.adopt_shard_slabs(owner, &[]).unwrap();
             assert_eq!(store.read_slab(id).unwrap(), header);
             assert!(!old_path.exists());
             assert!(new_path.is_file());
