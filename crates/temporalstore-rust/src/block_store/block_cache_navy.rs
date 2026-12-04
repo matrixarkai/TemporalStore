@@ -6,9 +6,9 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(any(test, feature = "navy-recovery"))]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::{ptr::NonNull, sync::RwLock};
+use std::{ptr::NonNull, sync::{Arc, RwLock}};
 #[cfg(any(test, feature = "navy-recovery"))]
-use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+use std::{collections::BTreeMap, sync::Mutex};
 #[cfg(any(test, feature = "navy-recovery"))]
 use std::sync::{atomic::{AtomicBool, Ordering}, RwLockReadGuard, RwLockWriteGuard};
 
@@ -46,6 +46,40 @@ impl NavyRecoveryGate {
 
 type Handle = *mut c_void;
 type Key = *const c_char;
+type GetOwned = unsafe extern "C" fn(Handle, Key, usize, *mut NavyOwnedValue) -> c_int;
+type ReleaseOwned = unsafe extern "C" fn(Handle);
+
+#[repr(C)]
+struct NavyOwnedValue {
+    owner: Handle,
+    data: *const u8,
+    size: usize,
+}
+
+struct OwnedNavyBuffer {
+    owner: NonNull<c_void>,
+    data: NonNull<u8>,
+    size: usize,
+    release: ReleaseOwned,
+    _library: Arc<Library>,
+}
+
+// The bridge transfers a standalone, immutable Buffer. Its allocation is
+// released once, by its owner, and is independent of the open cache device.
+unsafe impl Send for OwnedNavyBuffer {}
+
+impl AsRef<[u8]> for OwnedNavyBuffer {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for OwnedNavyBuffer {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.owner.as_ptr()) };
+    }
+}
+
 type CopyBatchValue = unsafe extern "C" fn(*mut c_void, usize, *const u8, usize);
 
 #[repr(C)]
@@ -73,6 +107,7 @@ pub(super) struct NavyStore {
     close: unsafe extern "C" fn(Handle),
     get: unsafe extern "C" fn(Handle, Key, usize, *mut c_void, CopyValue) -> c_int,
     get_batch: Option<ReadBatch>,
+    get_owned: Option<(GetOwned, ReleaseOwned)>,
     put: unsafe extern "C" fn(Handle, Key, usize, *const u8, usize) -> c_int,
     put_batch: Option<WriteBatch>,
     remove: unsafe extern "C" fn(Handle, Key, usize) -> c_int,
@@ -87,7 +122,7 @@ pub(super) struct NavyStore {
     device_path: std::path::PathBuf,
     #[cfg(any(test, feature = "navy-recovery"))]
     device_identity: (u64, u64),
-    _library: Library,
+    _library: Arc<Library>,
 }
 
 #[derive(Debug, Default)]
@@ -200,6 +235,9 @@ impl NavyStore {
         }
         let close: unsafe extern "C" fn(Handle) = symbol!("close");
         let get = symbol!("get");
+        let get_owned = unsafe { library.get::<GetOwned>(b"ts_navy_v1_get_owned\0") }.ok()
+            .zip(unsafe { library.get::<ReleaseOwned>(b"ts_navy_v1_release_owned\0") }.ok())
+            .map(|(get, release)| (*get, *release));
         let get_batch = unsafe { library.get::<ReadBatch>(b"ts_navy_v1_get_batch\0") }.ok().map(|symbol| *symbol);
         let put = symbol!("put");
         let put_batch = unsafe { library.get::<WriteBatch>(b"ts_navy_v1_put_batch\0") }.ok().map(|symbol| *symbol);
@@ -240,6 +278,7 @@ impl NavyStore {
             close,
             get,
             get_batch,
+            get_owned,
             put,
             put_batch,
             remove,
@@ -254,7 +293,7 @@ impl NavyStore {
             device_path,
             #[cfg(any(test, feature = "navy-recovery"))]
             device_identity,
-            _library: library,
+            _library: Arc::new(library),
         })
     }
 
@@ -659,6 +698,10 @@ impl SsdBlockStore for RecoverableNavy {
         self.with_store(|store| store.get(key))
     }
 
+    fn try_get_bytes(&self, key: &str) -> Result<Option<bytes::Bytes>, CacheError> {
+        self.with_store(|store| store.try_get_bytes(key))
+    }
+
     fn visit_value(
         &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
     ) -> Result<(), CacheError> {
@@ -799,6 +842,38 @@ impl SsdBlockStore for RecoverableNavy {
 }
 
 impl SsdBlockStore for NavyStore {
+    fn try_get_bytes(&self, key: &str) -> Result<Option<bytes::Bytes>, CacheError> {
+        let Some((get, release)) = self.get_owned else {
+            return Ok(None);
+        };
+        let staged = self.read_demotions();
+        if staged.as_ref().is_some_and(|staged| staged.value(key).is_some()) {
+            return Ok(None);
+        }
+
+        let mut output = NavyOwnedValue {
+            owner: std::ptr::null_mut(),
+            data: std::ptr::null(),
+            size: 0,
+        };
+        let status = unsafe {
+            get(self.handle.as_ptr(), key.as_ptr().cast(), key.len(), &mut output)
+        };
+        let owner = NonNull::new(output.owner).map(|owner| OwnedNavyBuffer {
+            owner,
+            data: NonNull::new(output.data.cast_mut()).unwrap_or_else(NonNull::dangling),
+            size: output.size,
+            release,
+            _library: Arc::clone(&self._library),
+        });
+        Self::result(status, "get_owned")?;
+        let owner = owner.ok_or_else(|| CacheError::InvalidConfig("missing Navy read buffer".into()))?;
+        if output.size > isize::MAX as usize || (output.size != 0 && output.data.is_null()) {
+            return Err(CacheError::InvalidConfig("invalid Navy read buffer".into()));
+        }
+        Ok(Some(bytes::Bytes::from_owner(owner)))
+    }
+
     fn visit_value(
         &self, key: &str, visit: &mut dyn FnMut(&[u8]) -> Result<(), CacheError>,
     ) -> Result<(), CacheError> {

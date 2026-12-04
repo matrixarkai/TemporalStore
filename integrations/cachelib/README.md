@@ -146,6 +146,12 @@ The optional worker sweeps up to 128 entries every 100 ms. It skips pinned
 entries and waits for outstanding byte views to release detached slots.
 It is off by default.
 
+Set `TS_BLOCK_CACHE_MATRIXCACHE_OWNED_POINT_READS=true` to let MatrixCache
+return owning byte views for point reads. With an updated Navy bridge,
+nonpromoting SSD hits can return a slice of the verified native buffer.
+Slab-backed DRAM already selects owning point reads. Older bridges use the
+existing shared read path.
+
 ## Measure reads
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
