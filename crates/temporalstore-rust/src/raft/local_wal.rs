@@ -1535,6 +1535,36 @@ mod node_cursor_tests {
     }
 
     #[test]
+    fn a_follower_append_takes_its_barrier_outside_the_cluster_lock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            dir.path(), 414, [1, 2, 3], RaftConfig::default(),
+        ).unwrap();
+        cluster.set_alive(2, false).unwrap();
+        cluster.propose(Command::StringSet {
+            key: "follower-append".to_owned(), value: vec![5; 16],
+        }).unwrap();
+        cluster.set_alive(2, true).unwrap();
+        let request = cluster.build_append_entries_request(2).unwrap();
+        assert_eq!(request.entries.len(), 1);
+        // 0 = hook never ran, 1 = the cluster lock was free at the barrier, 2 = it was held.
+        let seen = Arc::new(AtomicU64::new(0));
+        let observed = seen.clone();
+        let probe = cluster.clone();
+        let _clear = ClearBarrier;
+        BEFORE_BARRIER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            let free = probe.inner.try_write().is_ok();
+            observed.store(if free { 1 } else { 2 }, Ordering::SeqCst);
+            Ok(())
+        })));
+        let response = cluster.receive_append_entries(request).unwrap();
+        assert!(response.success);
+        assert_eq!(seen.load(Ordering::SeqCst), 1,
+            "the follower's durability barrier must run with the cluster lock released");
+    }
+
+    #[test]
     fn a_failed_barrier_keeps_sources_and_allows_queued_writes_to_retry() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let dir = tempfile::tempdir().unwrap();

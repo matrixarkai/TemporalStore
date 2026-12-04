@@ -624,6 +624,7 @@ jobs:
             raft::local_wal::node_cursor_tests::partial_unlink_failure_keeps_failed_and_unattempted_segments_tracked \
             raft::local_wal::node_cursor_tests::an_empty_log_probe_propagates_metadata_errors_without_allocating_an_owner \
             raft::local_wal::node_cursor_tests::a_failed_barrier_keeps_sources_and_allows_queued_writes_to_retry \
+            raft::local_wal::node_cursor_tests::a_follower_append_takes_its_barrier_outside_the_cluster_lock \
             raft::local_wal::segment_runtime_state_tests::a_state_in_the_file_reads_back_as_written \
             raft::local_wal::segment_runtime_state_tests::the_retired_json_shape_reads_as_the_default \
             raft::local_wal::segment_runtime_state_tests::the_container_byte_is_not_json_and_a_damaged_body_is_refused \
@@ -648,7 +649,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 23 ]
+          [ "$passed_tests" = 24 ]
 
       - name: Retain node-local wal cursor controls evidence
         if: always()
