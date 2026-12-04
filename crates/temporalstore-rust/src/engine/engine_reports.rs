@@ -3519,8 +3519,9 @@ pub struct StorageManagerCycleRequest {
 ///
 /// A round's cost is the bound TIMES the loop rate, so these values and the loop interval are one
 /// setting. At a 1,000 ms interval a round of 200 index-log records is 200 records a second;
-/// the same bounds on a 30 ms loop would be 6,660. The data server ships a 30,000 ms interval
-/// (`MATRIXARK_STORAGE_MANAGER_INTERVAL_MS`), where the same round is under 7 records a second. Changing one without the other changes
+/// the same bounds on a 30 ms loop would be 6,660. The data server runs a 30 ms tick
+/// (`MATRIXARK_STORAGE_MANAGER_TICK_MS`), where the same round is that 6,660 records a second, and
+/// each stage's own gate decides whether a tick has work. Changing one without the other changes
 /// the maintenance throughput by that ratio, which is the thing to check before either moves.
 pub const DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND: usize = 200;
 /// Removable index-log bytes below which a sweep is not worth running. The quantity is the bytes
