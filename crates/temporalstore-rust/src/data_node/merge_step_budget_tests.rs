@@ -61,6 +61,8 @@ fn runtime_after_a_burst(dir: &std::path::Path) -> DataNodeRuntime {
             assert!(response.status.ok, "{:?}", response.status);
         }
     }
+    // Dumped first: until then the log holds every block and the scan leaves such an object alone.
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     engine.block_store().roll_slab_for_shard(1).unwrap();
     DataNodeRuntime::new_without_workers_with_options(
         engine,

@@ -896,6 +896,8 @@ fn merge_the_seeded_hash(plant: bool) -> (TemporalEngine, tempfile::TempDir, usi
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     seed_hash(&engine);
+    // Dumped first: until then the log holds every block and the scan leaves such an object alone.
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     let before = blocks_of(&engine, "catalog");
     assert!(
         before > super::compaction_slices::MERGE_MAX_BLOCKS_PER_TIER,

@@ -106,6 +106,9 @@ fn the_merge_scan_finds_a_three_block_object_after_the_cursor_wraps() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     seed(&engine, true);
+    // The hash is dumped first: its blocks are held by the log until then, and the scan leaves such an
+    // object alone.
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     let bucket = block_routing_bucket(TRIPLE, 0, u32::MAX);
     let mut cursor = MergeScanCursor { bucket: Some(bucket), next_owner: usize::MAX };
     let mut wrapped = false;
@@ -155,6 +158,61 @@ fn seed_catalog(engine: &TemporalEngine) {
         hash_set(engine, "catalog", &format!("f-{field}"), vec![field as u8; 64]);
     }
     engine.block_store.roll_slab_for_shard(1).unwrap();
+}
+
+/// Whether one full pass of the scan, from the first bucket to its wrap, offers the hash.
+fn scan_offers_the_catalog(engine: &TemporalEngine) -> bool {
+    let mut cursor = MergeScanCursor::default();
+    for _ in 0..1_000 {
+        let scan = engine.merge_scan_step(1, &mut cursor, MERGE_SCAN_OBJECTS_PER_STEP);
+        if scan.candidates.iter().any(|candidate| &*candidate.object_key == "catalog") {
+            return true;
+        }
+        if scan.wrapped {
+            return false;
+        }
+    }
+    panic!("the scan never wrapped");
+}
+
+/// THE HINT LEAVES AN OBJECT WHOSE BLOCKS THE LOG STILL HOLDS. Right after its writes every block of
+/// the hash has a log registration, and a merge of it would have to retire those; the scan offers no
+/// candidate, so no merge runs and none can reach a whole-shard finish. After a dump the same hash is
+/// offered.
+fn registered_object_is_offered(walk_buckets: bool, hint_planted: bool) -> (bool, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    seed_catalog(&engine);
+    assert!(
+        crate::engine::block_in_wal::has_registrations(&engine.block_store, 1),
+        "CONTROL: the hash holds no log registration, so the scan has nothing to leave it for"
+    );
+    super::compaction_slices::MERGE_SCAN_WALKS_BUCKETS_FOR_PLANT.with(|walk| walk.set(walk_buckets));
+    super::compaction_slices::MERGE_HINT_IGNORES_REGISTRATIONS_FOR_PLANT.with(|plant| plant.set(hint_planted));
+    let before_dump = scan_offers_the_catalog(&engine);
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
+    let after_dump = scan_offers_the_catalog(&engine);
+    super::compaction_slices::MERGE_SCAN_WALKS_BUCKETS_FOR_PLANT.with(|walk| walk.set(false));
+    super::compaction_slices::MERGE_HINT_IGNORES_REGISTRATIONS_FOR_PLANT.with(|plant| plant.set(false));
+    (before_dump, after_dump)
+}
+
+#[test]
+fn a_merge_scan_offers_no_object_whose_blocks_the_log_still_holds_until_a_dump() {
+    assert_eq!(registered_object_is_offered(false, false), (false, true));
+}
+
+#[test]
+fn the_bucket_walk_leaves_a_registered_object_until_a_dump_too() {
+    assert_eq!(registered_object_is_offered(true, false), (false, true));
+}
+
+/// THE PLANT: the hint ignores registrations. The registered hash is offered again, so the two guards
+/// above go red.
+#[test]
+fn with_the_hint_planted_a_registered_object_is_offered_before_its_dump() {
+    assert_eq!(registered_object_is_offered(false, true), (true, true));
+    assert_eq!(registered_object_is_offered(true, true), (true, true));
 }
 
 /// The distinct blocks the live index names for the hash.
