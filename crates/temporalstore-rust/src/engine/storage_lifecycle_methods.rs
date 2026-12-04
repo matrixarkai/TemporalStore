@@ -2843,20 +2843,10 @@ impl TemporalEngine {
         // all the frontier stands unchanged, which is what it did before.
         let effective_wal_frontier = cursor_wal_floor
             .map_or(durable_wal_frontier, |floor| durable_wal_frontier.min(floor));
-        // OLDER META RECORDS ARE DEAD. Every meta-only record is replaced by the next, so when
-        // nothing but meta-only records lies between the recorded frontier and the newest of them,
-        // the log may be truncated up to (not including) that newest one, however far above the
-        // frontier the idle refreshes have carried the tail. The run is the store's own: it is
-        // known only for records appended since the store opened, and it is broken by any other
-        // record. The cursor floors and the bucket-record clamp below still apply to the result.
-        let retain_basis = match self.index_log_store.meta_only_tail_run(shard_id) {
-            Some((first, last)) if first <= durable_index_log_frontier.saturating_add(1) => {
-                durable_index_log_frontier.max(last.saturating_sub(1))
-            }
-            _ => durable_index_log_frontier,
-        };
-        let effective_index_log_frontier =
-            cursor_index_log_floor.map_or(retain_basis, |floor| retain_basis.min(floor));
+        let effective_index_log_frontier = cursor_index_log_floor.map_or(
+            durable_index_log_frontier,
+            |floor| durable_index_log_frontier.min(floor),
+        );
         // AND NEVER PAST A BUCKET DUMP RECORD ABOVE THE BASE. The load folds those records onto the
         // base, so they are recovery state until a base at or above their dumped WAL sequence is
         // written; collecting one would lose the keys it holds on the next reload.
