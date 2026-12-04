@@ -126,23 +126,32 @@ mod tests {
             with_policy(
                 CompressionPolicy::from_values(Some("1"), Some("16384"), Some(level)),
                 || {
-                    let value =
-                        serde_json::json!({"payload":"durable memory index ".repeat(8_192)});
-                    let payload = encode_index_payload(&value, INDEX_LOG_SHAPE_DELTA).unwrap();
+                    let value = IndexDeltaRecord::<serde_json::Value> {
+                        shard_id: 1,
+                        sequence: 5,
+                        items: Vec::new(),
+                        meta: None,
+                        applied_wal_sequence: Some(4),
+                        upsert: true.into(),
+                        key_states: Vec::new(),
+                        shared_object_key: Some("durable memory index ".repeat(8_192)),
+                        relocated_from: Vec::new(),
+                        relocated_elements: Vec::new(),
+                    };
+                    let payload = encode_index_payload(&value).unwrap();
                     let mut reusable = Vec::new();
-                    encode_index_payload_into(&value, INDEX_LOG_SHAPE_DELTA, &mut reusable)
-                        .unwrap();
+                    encode_index_payload_into(&value, &mut reusable).unwrap();
                     assert_eq!(payload, reusable);
                     assert_eq!(
                         index_container_parts(payload[0]),
-                        (INDEX_LOG_CODEC_MSGPACK_ZSTD, INDEX_LOG_SHAPE_DELTA)
+                        (INDEX_LOG_CODEC_PROTOBUF_ZSTD, INDEX_LOG_SHAPE_DELTA)
                     );
                     assert!(payload.len() < 4_096);
-                    let decoded: serde_json::Value = decode_index_payload(&payload).unwrap();
+                    let decoded: IndexDeltaRecord = decode_index_payload(&payload).unwrap();
                     assert_eq!(decoded, value);
                     let mut truncated = payload;
                     truncated.truncate(truncated.len() / 2);
-                    assert!(decode_index_payload::<serde_json::Value>(&truncated).is_err());
+                    assert!(decode_index_payload::<IndexDeltaRecord>(&truncated).is_err());
                 },
             );
         }
