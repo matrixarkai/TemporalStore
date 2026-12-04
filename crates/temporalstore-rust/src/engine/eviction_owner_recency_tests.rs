@@ -105,7 +105,7 @@ fn pressured_eviction_and_resident_bound_leave_parked_peer_stamps_pending() {
             if bound_route {
                 engine.apply_index_resident_bound(1, resident - 1, 1)
             } else {
-                engine.apply_storage_eviction(1, resident - 1, 1, false, false)
+                engine.apply_storage_eviction(1, resident - 1, 1, false)
             }
         });
         assert!(report.pressure_gate_open);
@@ -126,7 +126,7 @@ fn declined_pressure_and_bound_gates_do_not_fold_either_owner() {
         assert!(resident > 0);
         let stamps = pending_reads(&engine);
         let (report, pending) = with_parked_peer(&engine, || match route {
-            0 => engine.apply_storage_eviction(1, resident, 1, false, false),
+            0 => engine.apply_storage_eviction(1, resident, 1, false),
             1 => engine.apply_index_resident_bound(1, resident, 1),
             _ => engine.apply_index_resident_bound(1, 0, 1),
         });
@@ -160,7 +160,7 @@ fn a_fast_hot_read_is_folded_before_sampled_victim_ranking() {
     let stamp = *pending_stamps(&engine).get(&(1, hot))
         .expect("the real hot read must take the deferred-recency path");
     assert!(stamp > 1);
-    let report = engine.apply_storage_eviction(1, 0, 1, false, false);
+    let report = engine.apply_storage_eviction(1, 0, 1, false);
     assert_eq!(report.selected_victims.iter().map(|v| v.routing_bucket).collect::<Vec<_>>(), vec![cold]);
     engine.shards.with_state(1, |state| {
         assert_eq!(state.unwrap().bucket_recency.get(&hot), Some(&stamp));
@@ -232,7 +232,7 @@ fn a_parked_peer_stamp_mutex_does_not_block_target_read_or_eviction() {
                 let report = if bound_route {
                     engine.apply_index_resident_bound(1, resident - 1, 1)
                 } else {
-                    engine.apply_storage_eviction(1, resident - 1, 1, false, false)
+                    engine.apply_storage_eviction(1, resident - 1, 1, false)
                 };
                 done.send(report).unwrap();
             });
