@@ -325,7 +325,13 @@ fn what_a_removal_leaves_behind() -> Vec<bool> {
         let backend = new_backend(&logs);
         backend.append(1, b"buffered, never synced").unwrap();
         backend.remove(1).unwrap();
-        left.borrow_mut().push(!new_backend(&logs).records(1).unwrap().is_empty());
+        // A leftover the log cannot even read back (a segment whose header was cut off by the
+        // writer's close) is something left behind too, so a read error counts as left.
+        let left_behind = match new_backend(&logs).records(1) {
+            Ok(records) => !records.is_empty(),
+            Err(_) => true,
+        };
+        left.borrow_mut().push(left_behind);
     });
     left.into_inner()
 }
