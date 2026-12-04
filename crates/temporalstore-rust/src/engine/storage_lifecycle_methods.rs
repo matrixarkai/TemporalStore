@@ -1605,6 +1605,34 @@ impl TemporalEngine {
             });
     }
 
+    /// WHAT HOLDS THE WAL TRIM FLOOR, as four numbers for the metrics scrape: the oldest first-dirty
+    /// WAL claim over the dirty buckets (0 when none is dirty), how many dirty buckets carry no claim,
+    /// the WAL sequence of the frontier the last dump recorded (`None` when it recorded none), and
+    /// how many values are resident in the WAL. `None` for a shard that is not loaded.
+    pub(super) fn wal_floor_gauges(&self, shard_id: ShardId) -> Option<(u64, u64, Option<u64>, u64)> {
+        let owner = self.shards.handle(shard_id)?;
+        self.shards.with_handle_state(&owner, |shard| {
+            shard.map(|shard| {
+                let mut oldest = u64::MAX;
+                let mut unclaimed = 0u64;
+                for &(wal_claim, _) in crate::engine::storage_reporting::dirty_bucket_claims(shard).values() {
+                    if wal_claim <= 1 {
+                        unclaimed += 1;
+                    } else {
+                        oldest = oldest.min(wal_claim);
+                    }
+                }
+                let oldest = if oldest == u64::MAX { 0 } else { oldest };
+                (
+                    oldest,
+                    unclaimed,
+                    shard.dumped_log_frontier.map(|frontier| frontier.wal_sequence),
+                    shard.wal_resident_blocks.len() as u64,
+                )
+            })
+        })
+    }
+
     /// The frontier a dump records: the dirty buckets' first-dirty claims, exactly as
     /// [`Self::storage_wal_reclaim_plan_from_claims`] reads them, with "no dirty bucket" resolved to
     /// the logs' last sequences NOW rather than at the reader.
