@@ -2818,8 +2818,8 @@ fn record_pressure_phases(
         if self.inner.engine.shard_is_recovering(shard_id) {
             return Vec::new();
         }
-        // A SHARD WHOSE LOG HAS BEEN TAKEN FROM IT RUNS NO STAGE AND ITS LOOP ENDS, as a stream abort
-        // ends a partition's loop: the writer was displaced, every append and commit from here is
+        // A SHARD WHOSE LOG HAS BEEN TAKEN FROM IT RUNS NO STAGE AND ITS LOOP ENDS: the writer
+        // was displaced, every append and commit from here is
         // refused, and a fence never clears in place, so only a reload (a new writer, a new fence)
         // brings the shard back. One read of the shard's log fenced state per tick, before any stage,
         // behind the recovering check. Setting `stop` ends this shard's loop thread; the supervisor
