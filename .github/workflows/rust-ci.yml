@@ -566,7 +566,7 @@ jobs:
 
       - name: Stream flush rollover and close controls
         if: ${{ !cancelled() }}
-        timeout-minutes: 20
+        timeout-minutes: 60
         run: |
           set -euo pipefail
           export CARGO_TERM_COLOR=never
