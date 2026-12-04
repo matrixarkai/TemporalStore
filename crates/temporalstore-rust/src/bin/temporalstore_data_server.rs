@@ -116,6 +116,10 @@ mod shared_blob;
 mod navy_shutdown;
 
 fn main() {
+    // Off unless asked for: the probe records every shard-lock hold by call site.
+    if std::env::var("TS_HOLD_PROBE").as_deref() == Ok("1") {
+        temporalstore_rust::engine::shard_guard::set_hold_probe(true);
+    }
     let navy_recovery_requested = env_bool("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED", false);
     // Block termination signals before spawning any workers so they inherit the mask.
     #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
@@ -943,6 +947,9 @@ fn main() {
                     metrics.push_str(&raft_state.runtime.cluster().prometheus_metrics());
                 }
                 (200, metrics.into_bytes())
+            }
+            ("GET", "/server/lock_holds") => {
+                (200, temporalstore_rust::engine::shard_guard::hold_report_json().into_bytes())
             }
             ("GET", "/server/info") => json_response(200, &engine.loaded_shard_stats()),
             ("GET", "/server/runtime_stats") => json_response(200, &runtime.stats()),

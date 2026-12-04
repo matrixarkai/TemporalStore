@@ -114,6 +114,35 @@ pub fn hold_report() -> (Vec<ShardLockHold>, u64) {
     (report, SITES_DROPPED.load(Ordering::Relaxed))
 }
 
+/// The hold report as JSON: whether the probe is on, how many sites did not fit the table, and one
+/// entry per call site (longest max hold first). Pure over its arguments so a test can pin the shape.
+pub fn render_hold_report(probe_on: bool, report: &[ShardLockHold], dropped: u64) -> String {
+    let sites: Vec<serde_json::Value> = report
+        .iter()
+        .map(|site| {
+            serde_json::json!({
+                "file": site.file,
+                "line": site.line,
+                "kind": if site.write { "write" } else { "read" },
+                "count": site.count,
+                "total_ns": site.total_ns,
+                "max_ns": site.max_ns,
+                "p50_ns": site.p50_ns,
+                "p99_ns": site.p99_ns,
+                "entries_total": site.entries_total,
+                "entries_max": site.entries_max,
+            })
+        })
+        .collect();
+    serde_json::json!({ "probe_on": probe_on, "dropped_sites": dropped, "sites": sites }).to_string()
+}
+
+/// [`render_hold_report`] of the live table.
+pub fn hold_report_json() -> String {
+    let (report, dropped) = hold_report();
+    render_hold_report(hold_probe_on(), &report, dropped)
+}
+
 struct SiteStats {
     file: &'static str,
     line: u32,
