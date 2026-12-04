@@ -496,7 +496,7 @@ fn direct_compact_encoding_does_not_copy_each_feature_value_first() {
 
     let control_probe = crate::alloc_probe::Probe::start();
     let control_response = runtime.batch_hash_multi_get_compact(request.clone());
-    let control_body = crate::hash_lane_wire::encode_get_response(&control_response).expect("encode owned response");
+    let control_body = crate::hash_lane_wire::encode_get_response(&control_response);
     let control = control_probe.stop();
 
     let direct_probe = crate::alloc_probe::Probe::start();
@@ -540,7 +540,7 @@ fn absent_compact_rows_do_not_allocate_one_null_vector_per_entity() {
         let owned_probe = crate::alloc_probe::Probe::start();
         let owned_response = runtime.batch_hash_multi_get_compact(owned_request);
         let candidate_owned_body =
-            crate::hash_lane_wire::encode_get_response(&owned_response).expect("encode owned absent response");
+            crate::hash_lane_wire::encode_get_response(&owned_response);
         let owned_cost = owned_probe.stop();
         if owned_cost.allocs < owned_best {
             owned_best = owned_cost.allocs;
