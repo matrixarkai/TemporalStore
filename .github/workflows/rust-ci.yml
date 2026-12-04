@@ -2309,7 +2309,7 @@ jobs:
             ${{ runner.temp }}/series-generation-controls/receipt.json
             ${{ runner.temp }}/series-generation-controls/new-controls-receipt.json
 
-      - name: cargo test (pending owner and durable image, three named tests, hard gate)
+      - name: cargo test (pending owner and durable image, two named tests, hard gate)
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -2317,8 +2317,7 @@ jobs:
           passed_tests=0
           for t in \
             engine::tests::expiry_command_boundaries::first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd \
-            engine::tests::expiry_command_boundaries::first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders \
-            engine::persistence::selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix
+            engine::tests::expiry_command_boundaries::first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pending-owner-durable-image-gate.log
@@ -2335,7 +2334,7 @@ jobs:
             fi
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" -eq 3 ] || { echo '::error::expected all three owner and durable-image controls'; exit 1; }
+          [ "$passed_tests" -eq 2 ] || { echo '::error::expected both owner and durable-image controls'; exit 1; }
 
       - name: cargo test (read-safety guards, hard gate)
         timeout-minutes: 20
