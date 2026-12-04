@@ -837,7 +837,16 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
         assert!(report.status.ok, "{:?}", report.status);
     }
     let held = quarantined.engine().block_store().delayed_destroy_slab_ids().unwrap_or_default().len();
-    assert!(held > 0, "PRECONDITION: the rounds quarantined no slab, so the quarantine figures are not exercised");
+    assert!(
+        held > 0,
+        "PRECONDITION: the rounds quarantined no slab, so the quarantine figures are not exercised;          snapshot {:?}; in-memory {:?}; catalog {:?}; tally {:?}",
+        quarantined
+            .storage_manager_pressure_snapshot_with_phase_details(1, &StorageManagerOptions::default(), false, false)
+            .0,
+        quarantined.engine().storage_slab_figures_in_memory(1),
+        quarantined.engine().block_store().catalog_slab_rows(1),
+        quarantined.engine().block_slab_live_tallies(1)
+    );
     let young = quarantined
         .storage_manager_pressure_snapshot_with_phase_details(1, &StorageManagerOptions::default(), false, false)
         .0;

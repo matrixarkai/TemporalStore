@@ -115,6 +115,14 @@ impl TemporalEngine {
             {
                 return None;
             }
+            if tally_alone_authorizes_stale()
+                && row.state != BlockStoreSlabState::DelayedDestroy
+                && !row.writer
+                && !live.contains_key(&row.block_slab_id)
+                && !pinned.contains(&row.block_slab_id)
+            {
+                figures.stale_block_slab_ids.push(row.block_slab_id);
+            }
             match row.state {
                 BlockStoreSlabState::DelayedDestroy if row.owned => {
                     figures.delayed_destroy_slab_count += 1;
@@ -126,9 +134,6 @@ impl TemporalEngine {
                 }
                 BlockStoreSlabState::Sealed if row.owned && !row.writer => {
                     let (refs, bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
-                    if tally_alone_authorizes_stale() && refs == 0 && !pinned.contains(&row.block_slab_id) {
-                        figures.stale_block_slab_ids.push(row.block_slab_id);
-                    }
                     // A dead block is on the slab when its stored bytes exceed what is live.
                     if refs == 0 || bytes < row.stored_record_bytes {
                         figures.reclaim_candidate_count += 1;
