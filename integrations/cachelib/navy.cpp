@@ -56,6 +56,10 @@ navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
     config.setBlockSize(alignment);
     config.setSimpleFile(file, bytes, fresh);
     config.blockCache().setRegionSize(4 << 20);
+    if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH")) {
+      const std::string_view setting(value);
+      config.blockCache().setDirectFlush(setting == "true" || setting == "1");
+    }
     if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS")) {
       const std::string_view setting(value);
       uint32_t buckets = 0;
