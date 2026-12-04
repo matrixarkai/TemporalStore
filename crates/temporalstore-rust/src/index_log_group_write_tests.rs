@@ -467,3 +467,77 @@ fn failed_index_truncation_fences_ack_and_retries_only_the_original_file() {
     assert_eq!(rows.iter().map(|row| (row.sequence, row.applied_wal_sequence)).collect::<Vec<_>>(),
         [(1, Some(1)), (2, Some(2)), (3, Some(3)), (4, Some(4))]);
 }
+
+/// Park a flush of shard 1 at its encode, append one more record to the SAME stream from another
+/// thread, and say whether that append finished while the flush was parked. With `plant` the flush
+/// keeps the stream lock through the encode, as every flush did before the encode moved out of it.
+/// Either way every record must be on disk, in order, once the flush is released, and after a reopen.
+fn a_writer_finishes_while_a_flush_is_parked_at_its_encode(plant: bool) -> bool {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    assert_eq!(append(&store, 1, "first", 1), 1);
+    assert_eq!(append(&store, 1, "second", 2), 2);
+
+    let (arrive, parked) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    let flushing = store.clone();
+    let worker = std::thread::spawn(move || {
+        BEFORE_PENDING_INDEX_ENCODE.with(|slot| *slot.borrow_mut() = Some((arrive, proceed)));
+        ENCODE_UNDER_THE_LOCK.with(|cell| cell.set(plant));
+        flushing.capture_checkpoint_relocations(1, 0, |_| {})
+    });
+    parked.recv_timeout(Duration::from_secs(5)).expect("the flush reached its encode");
+
+    let writing = store.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _group = group_write_in_test(true);
+        let _inactive = flusher_in_test(false);
+        done_tx
+            .send(writing.append_delta(1, vec![item(1, "third")], Vec::new(), Some(3), None, false, false))
+            .ok()
+    });
+    let waited = if plant { Duration::from_secs(1) } else { Duration::from_secs(3) };
+    let early = done_rx.recv_timeout(waited);
+    let finished_early = early.is_ok();
+    resume.send(()).unwrap();
+    assert!(worker.join().unwrap().is_ok());
+    writer.join().unwrap();
+    let third = match early {
+        Ok(result) => result,
+        Err(_) => done_rx.recv().expect("the writer finishes once the flush is released"),
+    };
+    assert_eq!(third.expect("the append is accepted"), 3);
+
+    let sequences = |store: &LocalIndexLogStore| {
+        store.read_delta_records(1, 0).unwrap().into_iter().map(|row| row.sequence).collect::<Vec<_>>()
+    };
+    assert_eq!(sequences(&store), [1, 2, 3]);
+    drop(store);
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert_eq!(sequences(&reopened), [1, 2, 3], "after a reopen");
+    finished_early
+}
+
+/// rust-internal: a writer to a stream is not held while another flush encodes its batch
+#[test]
+fn a_flush_encodes_without_the_stream_lock_so_a_writer_to_the_same_stream_is_not_held() {
+    assert!(
+        a_writer_finishes_while_a_flush_is_parked_at_its_encode(false),
+        "a writer waited for a flush's encode"
+    );
+}
+
+/// rust-internal: the instrument above can see a flush that encodes under the lock
+#[test]
+fn a_flush_that_encodes_under_the_lock_holds_a_writer_back() {
+    assert!(
+        !a_writer_finishes_while_a_flush_is_parked_at_its_encode(true),
+        "the planted flush did not hold the lock; the held-lock test above proves nothing"
+    );
+}
