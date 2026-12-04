@@ -319,6 +319,10 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_round_us_total: u64,
     #[serde(default)]
     pub storage_manager_round_us_max: u64,
+    /// Rounds counted in the two figures above: one per tick on the tick loop (an idle tick
+    /// included), one per whole round on the whole-round loop.
+    #[serde(default)]
+    pub storage_manager_round_runs: u64,
     /// Per stage, summed over rounds: how many rounds ran it, the time in it, the longest. The
     /// per-round report carries these, and the scheduler drops the report, so a running server
     /// could not say which stage its round time went to.
@@ -2576,6 +2580,7 @@ struct MutableRuntimeStats {
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,
+    storage_manager_round_runs: u64,
     storage_manager_stage_timing: std::collections::BTreeMap<String, StorageManagerStageTiming>,
     storage_manager_dump_buckets: u64,
     storage_manager_dump_logical_bytes: u64,
