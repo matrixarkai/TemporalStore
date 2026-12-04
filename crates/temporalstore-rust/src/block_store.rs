@@ -5413,7 +5413,6 @@ mod tests {
         "dumped_slot_count",
         "expired_slot_object_scan_debt",
         "extent_id",
-        "fanout_segment_count",
         "interrupted_slot_dump_installs",
         "page",
         "page_address_count",
@@ -5432,7 +5431,6 @@ mod tests {
         "sealed_segment_count",
         "sealed_storage_zones",
         "segment",
-        "segment_count",
         "segment_id",
         "segment_open_count",
         "segment_sealed_count",
@@ -5440,7 +5438,6 @@ mod tests {
         "selected_slots",
         "slot",
         "slot_dump_manifest",
-        "slot_dump_manifest_id",
         "slot_id",
         "slot_index",
         "slot_index_entry_count",
@@ -5478,6 +5475,9 @@ const RETIRED_NAMES: &[&str] = &[
         "band_manifest_reconciled_on_open",
         "band_manifest_writes",
         "band_state_transition_count",
+        "fanout_segment_count",
+        "segment_count",
+        "slot_dump_manifest_id",
         "block_segment_target_bytes",
         "block_store_segment_api_ready",
         "block_store_zones",
@@ -8684,10 +8684,12 @@ const RETIRED_NAMES: &[&str] = &[
         let (idle_fsyncs, idle_rewrote, idle) = arm(u64::MAX, Vec::new());
         // THE DENOMINATOR: the round really did walk the quarantine. A round that found an empty
         // directory would satisfy everything below for the wrong reason.
+        // Sixteen files sit in quarantine, and one of them names the writer's own active slab,
+        // which a purge never touches, so fifteen are examined.
         assert_eq!(
             idle.retained_too_young_block_slab_ids.len(),
-            16,
-            "the idle round must have examined all sixteen quarantined slabs: {idle:?}"
+            15,
+            "the idle round must have examined the fifteen purgeable quarantined slabs: {idle:?}"
         );
         assert_eq!(idle.processed_block_slabs, 0, "and charged its budget for none: {idle:?}");
         assert!(idle.purged_block_slab_ids.is_empty(), "{idle:?}");
@@ -8709,8 +8711,8 @@ const RETIRED_NAMES: &[&str] = &[
         let (busy_fsyncs, _, busy) = arm(0, Vec::new());
         assert_eq!(
             busy.purged_block_slab_ids.len(),
-            16,
-            "the control round must really have destroyed the quarantine: {busy:?}"
+            15,
+            "the control round must really have destroyed the fifteen purgeable slabs: {busy:?}"
         );
         assert!(
             busy_fsyncs >= 3,
