@@ -446,6 +446,7 @@ impl BlockCache {
             }
             options.ssd_block_durability = false;
             options = Self::apply_navy_options(options, admission);
+            let min_hits = Self::navy_ssd_promotion_min_hits()?;
             let mut store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
@@ -455,7 +456,9 @@ impl BlockCache {
             }
             let store = Arc::new(store);
             observe(&store);
-            MultiLayerCache::try_with_ssd_store(options, store).map_err(|error| error.to_string())
+            let cache = MultiLayerCache::try_with_ssd_store(options, store).map_err(|error| error.to_string())?;
+            cache.set_ssd_promotion_min_hits(min_hits);
+            Ok(cache)
         })
     }
 
@@ -571,6 +574,15 @@ impl BlockCache {
     }
 
     #[cfg(target_os = "linux")]
+    fn navy_ssd_promotion_min_hits() -> Result<u32, String> {
+        let Some(value) = crate::env_flag::env_value("TS_BLOCK_CACHE_NAVY_SSD_PROMOTION_MIN_HITS") else {
+            return Ok(1);
+        };
+        value.parse::<u32>().ok().filter(|&hits| hits > 0 && hits <= (1 << 31))
+            .ok_or_else(|| "TS_BLOCK_CACHE_NAVY_SSD_PROMOTION_MIN_HITS must be in 1..=2147483648".into())
+    }
+
+    #[cfg(target_os = "linux")]
     fn apply_navy_options(mut options: CacheOptions, admission: NavyAdmission) -> CacheOptions {
         options.ssd_promotion_enabled =
             crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_SSD_PROMOTION", options.ssd_promotion_enabled);
@@ -622,6 +634,7 @@ impl BlockCache {
         if config.pmem_bytes != 0 || config.ssd_bytes == 0 || fill_batch_size > 32 {
             return Err("Navy recovery requires SSD capacity, no PMEM, and batching in 0..=32".into());
         }
+        let min_hits = Self::navy_ssd_promotion_min_hits()?;
         let identity = Self::recovery_root_identity(root)?;
         let namespace = format!("slab-store-v1:{}:{}", identity.0, identity.1);
         std::fs::create_dir_all(&config.dir).map_err(|error| error.to_string())?;
@@ -641,6 +654,7 @@ impl BlockCache {
             );
             let cache = MultiLayerCache::try_with_ssd_store(options, store.clone())
                 .map_err(|error| error.to_string())?;
+            cache.set_ssd_promotion_min_hits(min_hits);
             Ok::<_, String>((cache, store, reopened))
         };
         let (mut cache, mut store, reopened) = open()?;
