@@ -1974,7 +1974,8 @@ impl TemporalEngine {
         // machine after the unlink, the reloaded index would name a slab that is gone. Every loaded
         // shard, since the purge is store-wide. A failed commit destroys nothing this round.
         #[cfg(test)]
-        let skip_commit = std::env::var_os("TS_PLANT_PURGE_SKIPS_INDEX_COMMIT").is_some();
+        let skip_commit = std::env::var_os("TS_PLANT_PURGE_SKIPS_INDEX_COMMIT").is_some()
+            || crate::snapshot_probe::purge_skips_index_commit_is_planted();
         #[cfg(not(test))]
         let skip_commit = false;
         if !skip_commit {
@@ -1982,6 +1983,8 @@ impl TemporalEngine {
                 self.index_log_store.commit_queued(shard).map_err(|error| {
                     Status::error("index_commit_before_purge_failed", error.to_string())
                 })?;
+                #[cfg(test)]
+                crate::snapshot_probe::note_purge_index_commit();
             }
         }
         let min_age_ms = crate::block_store::effective_delayed_destroy_age_ms(

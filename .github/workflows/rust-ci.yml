@@ -4579,6 +4579,27 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (the purge commits the index before it destroys, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A purge commits every loaded shard's index log before it unlinks a slab. The count of
+          # commits is moved only by the purge's own commit loop; the control sets the skip in-process
+          # and must count none. Pinned by exact name.
+          for t in \
+            data_node::tests::the_purge_commits_the_index_before_it_destroys::the_purge_commits_the_index_before_it_destroys \
+            data_node::tests::the_purge_commits_the_index_before_it_destroys::with_the_planted_skip_the_purge_makes_no_index_commit
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-purge-commit.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-purge-commit.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-purge-commit.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |
