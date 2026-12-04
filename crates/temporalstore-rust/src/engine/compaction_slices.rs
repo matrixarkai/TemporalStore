@@ -1179,17 +1179,6 @@ fn merge_checks_registrations(shard: &ShardState) -> bool {
     !shard.wal_resident_blocks.is_empty()
 }
 
-/// Whether the log still holds a placement for this block (the object's id and the element's name; an
-/// empty name is the object's own block). A merge moves the block and must then retire that
-/// registration, which a records-only finish cannot do, so the hint leaves the object until a dump
-/// has taken the blocks out of the log.
-fn block_holds_log_registration(shard: &ShardState, object_id: u64, element_name: &str) -> bool {
-    let element = (!element_name.is_empty()).then_some(element_name);
-    shard
-        .wal_resident_blocks
-        .contains_key(&super::block_in_wal::wal_resident_key(object_id, element))
-}
-
 /// One container object's merge candidate in one bucket, read from the object's own refs.
 fn merge_candidate_of(
     shard: &ShardState,
@@ -1219,14 +1208,10 @@ fn merge_candidate_of(
         return None;
     }
     let bucket = index.bucket_map.get(&routing_bucket)?;
-    // THE OBJECT'S BLOCKS STILL IN THE LOG ARE NOT MERGED YET. When the shard holds no log registration
-    // at all the question is a length check and nothing more.
+    // A BLOCK NOT YET DUMPED IS NOT MERGED. While the shard holds a log registration, a block whose items
+    // no dump has taken out of the log may be one of them; the index names no element beside a block, so
+    // the block's own flag is the question asked. When the shard holds none the check is skipped.
     let registrations = merge_checks_registrations(shard);
-    let object_id = if registrations {
-        shard.shard_id().map(|shard_id| stable_block_object_id(shard_id, kind.as_str(), key))
-    } else {
-        None
-    };
     // (slab, offset) -> (length, held only by the log, address), oldest first.
     let mut blocks: Vec<((u64, u64), u64, bool, crate::block_store::ElementEntry)> = Vec::new();
     for refs in homes.into_iter().flatten() {
@@ -1240,14 +1225,8 @@ fn merge_candidate_of(
             if block.deleted() || !MERGE_KINDS.contains(&block.model_id().as_str()) {
                 continue;
             }
-            if let Some(object_id) = object_id {
-                // The element name is the key's own slot, empty for a block with none.
-                let element_name = crate::index_log::block_ref_key_parts(&block_ref.block_ref_key)
-                    .map(|parts| parts.element_name.to_string())
-                    .unwrap_or_default();
-                if block_holds_log_registration(shard, object_id, &element_name) {
-                    return None;
-                }
+            if registrations && block.dirty {
+                return None;
             }
             let slab = block.address.block_slab_id();
             let in_log = block.log_backed() || crate::wal_record::is_wal_resident(slab);
@@ -1290,10 +1269,9 @@ fn merge_scan_by_bucket_walk(
         let mut objects: BTreeMap<Arc<str>, BTreeMap<(u64, u64), (u64, bool)>> = BTreeMap::new();
         let mut addresses: BTreeMap<Arc<str>, BTreeMap<(u64, u64), crate::block_store::ElementEntry>> =
             BTreeMap::new();
-        // Objects with a block the log still holds a registration for: not offered.
+        // Objects with a block no dump has taken out of the log, while the shard holds a registration: not offered.
         let mut registered: BTreeSet<Arc<str>> = BTreeSet::new();
         let check_registrations = merge_checks_registrations(shard);
-        let shard_id = shard.shard_id();
         storage_bucket_internals::visit_owned_bucket_live_block_entries(
             shard,
             routing_bucket,
@@ -1302,13 +1280,8 @@ fn merge_scan_by_bucket_walk(
                 if !MERGE_KINDS.contains(&entry.kind.as_str()) || entry.deleted {
                     return;
                 }
-                if check_registrations {
-                    if let Some(shard_id) = shard_id {
-                        let object_id = stable_block_object_id(shard_id, entry.kind.as_str(), &entry.object_key);
-                        if block_holds_log_registration(shard, object_id, entry.element_name.as_deref().unwrap_or("")) {
-                            registered.insert(entry.object_key.clone());
-                        }
-                    }
+                if check_registrations && entry.dirty {
+                    registered.insert(entry.object_key.clone());
                 }
                 let slab = entry.address.block_slab_id();
                 let at = (slab, entry.address.offset());
