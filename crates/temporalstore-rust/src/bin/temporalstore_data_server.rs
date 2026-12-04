@@ -3197,6 +3197,8 @@ fn block_store_dir_from_env() -> String {
 fn block_store_options_from_env() -> BlockStoreOptions {
     let defaults = BlockStoreOptions::default();
     BlockStoreOptions {
+        // Not read from the environment yet: the slab log mode covers the legacy writer only.
+        slab_log: false,
         compression_enabled: temporalstore_rust::env_flag::env_bool_first(
             &["TS_BLOCK_STORE_COMPRESSION_ENABLED"],
             defaults.compression_enabled,

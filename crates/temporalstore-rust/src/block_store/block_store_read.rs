@@ -288,13 +288,19 @@ impl BlockStore {
         // On-demand lazy recovery: if this slab lives only in shared storage after a
         // metadata-only restore, fetch + cache it before serving the read.
         self.ensure_slab_present(address.block_slab_id())?;
-        let _incarnation = self.slab_read_guard(address.block_slab_id())?;
+        // A slab log has no namespace incarnation to guard: its reader is the log itself.
+        let _incarnation = if self.read_view.slab_log.is_some() { None } else { Some(self.slab_read_guard(address.block_slab_id())?) };
         // NO STORE LOCK ANYWHERE IN A READ. The root is fixed when the store opens and the
         // counters are atomics, so the file open, the positioned read and the decode all run
         // without the mutex that writers, rolls and collection hold -- a read no longer waits
         // behind them, and they no longer wait behind a read's disk and decompression time.
         let mut tally = BlockStoreReadTally::start();
-        let read = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_range(
+        let local = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let backend: &dyn SlabBackend = match &self.read_view.slab_log {
+            Some(durable) => &**durable,
+            None => &local,
+        };
+        let read = backend.read_range(
             address.block_slab_id(),
             address.offset(),
             address.length(),
@@ -343,7 +349,11 @@ impl BlockStore {
         if address.length() < BLOCK_RECORD_HEADER_LEN as u64 {
             return None;
         }
-        let backend = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let local = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let backend: &dyn SlabBackend = match &self.read_view.slab_log {
+            Some(durable) => &**durable,
+            None => &local,
+        };
         let slab_id = address.block_slab_id();
         let end = address.offset().checked_add(address.length())?;
         if backend.len(slab_id).ok()? < end {
@@ -371,9 +381,14 @@ impl BlockStore {
         // On-demand lazy recovery: drive the shared-store read-through for slab-report /
         // streaming reads too, so a not-yet-fetched checkpoint slab is pulled + cached on demand.
         self.ensure_slab_present(block_slab_id)?;
-        let _incarnation = self.slab_read_guard(block_slab_id)?;
+        let _incarnation = if self.read_view.slab_log.is_some() { None } else { Some(self.slab_read_guard(block_slab_id)?) };
         let mut tally = BlockStoreReadTally::start();
-        let read = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_range_at_most(
+        let local = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let backend: &dyn SlabBackend = match &self.read_view.slab_log {
+            Some(durable) => &**durable,
+            None => &local,
+        };
+        let read = backend.read_range_at_most(
             block_slab_id,
             offset,
             size,
@@ -388,6 +403,7 @@ impl BlockStore {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, BlockStoreError> {
+        self.refuse_in_slab_log_mode("reading a logical range of a slab")?;
         // On-demand lazy recovery: drive the shared-store read-through for slab-report /
         // streaming reads too, so a not-yet-fetched checkpoint slab is pulled + cached on demand.
         self.ensure_slab_present(block_slab_id)?;
@@ -418,7 +434,21 @@ impl BlockStore {
     ///
     /// No store lock is taken for any of it, because a whole-slab read under the lock would block
     /// every writer for the length of a slab.
+    /// What a slab log does not do yet: refuse, so nothing answers from a slab file that is not
+    /// there. The reads that assume a slab is one byte string come to the log through its records.
+    pub(super) fn refuse_in_slab_log_mode(&self, what: &str) -> Result<(), BlockStoreError> {
+        if self.read_view.slab_log.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("{what} is not available while slabs are kept in durable logs"),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn read_slab(&self, block_slab_id: u64) -> Result<Vec<u8>, BlockStoreError> {
+        self.refuse_in_slab_log_mode("reading a whole slab")?;
         self.ensure_slab_present(block_slab_id)?;
         let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
@@ -512,6 +542,7 @@ impl BlockStore {
         mut retained: Option<&mut BlockStoreReadSnapshot>,
         reserved_destination: bool,
     ) -> Result<(), BlockStoreError> {
+        self.refuse_in_slab_log_mode("installing a slab file")?;
         self.check_lazy_callback_reentry(block_slab_id)?;
         let root = self.read_view.root.clone();
         let hinted = transferred_owner.unwrap_or(owned_writer::stored_slab_owner(&root, block_slab_id)?);

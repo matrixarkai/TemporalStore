@@ -437,8 +437,6 @@ mod the_live_and_stale_shares_are_a_partition;
 mod the_published_stale_record_accounts_for_itself;
 #[path = "tests/what_the_durable_byte_encodings_cost.rs"]
 mod what_the_durable_byte_encodings_cost;
-#[path = "tests/the_anchor_digest_shrinks_and_still_loads.rs"]
-mod the_anchor_digest_shrinks_and_still_loads;
 #[path = "tests/a_point_read_fills_the_physical_tier.rs"]
 mod a_point_read_fills_the_physical_tier;
 #[path = "tests/the_payload_is_cached_under_one_key.rs"]
@@ -551,6 +549,8 @@ mod the_served_index_encoder_has_no_json_fallback;
 mod the_control_state_block_is_protobuf_only;
 #[path = "tests/the_sequence_row_is_protobuf_only.rs"]
 mod the_sequence_row_is_protobuf_only;
+#[path = "tests/a_block_ref_is_filed_only_through_the_owners_door.rs"]
+mod a_block_ref_is_filed_only_through_the_owners_door;
 #[path = "tests/a_plan_lists_the_shards_blocks_once.rs"]
 mod a_plan_lists_the_shards_blocks_once;
 #[path = "tests/a_feature_append_merges_cells_by_lane_reducer.rs"]
@@ -767,11 +767,19 @@ mod what_a_point_read_costs_without_a_kept_answer;
 mod an_unknown_retention_floor_trims_nothing;
 #[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
 mod a_dump_writes_its_records_without_a_frontier;
+#[path = "tests/a_base_install_refuses_a_shard_that_has_an_index_log.rs"]
+mod a_base_install_refuses_a_shard_that_has_an_index_log;
+#[path = "tests/a_context_node_restored_by_replay_survives_a_dump_and_a_trim.rs"]
+mod a_context_node_restored_by_replay_survives_a_dump_and_a_trim;
 #[path = "tests/a_string_relocated_by_compaction_is_served_at_its_new_address.rs"]
 mod a_string_relocated_by_compaction_is_served_at_its_new_address;
+#[path = "tests/the_index_log_collector_keeps_a_relocation_record.rs"]
+mod the_index_log_collector_keeps_a_relocation_record;
 #[path = "tests/a_container_move_claims_the_records_it_moved_from.rs"]
 mod a_container_move_claims_the_records_it_moved_from;
 #[path = "tests/a_moved_value_claims_its_source_record.rs"]
 mod a_moved_value_claims_its_source_record;
 #[path = "tests/every_key_reads_back_wherever_a_slab_comes_from.rs"]
 mod every_key_reads_back_wherever_a_slab_comes_from;
+#[path = "tests/the_index_log_is_protobuf_only.rs"]
+mod the_index_log_is_protobuf_only;

@@ -134,6 +134,42 @@ impl BlockStore {
         }
     }
 
+    /// THE GATE ONE SHARD'S SLAB COLLECTION ASKS: its own sealed slabs, as
+    /// [`Self::pick_reclaim_victim`] weighs them, so one shard's dead space never makes another
+    /// shard's tick build a round. Slabs with no owner (a store written before slabs had owners)
+    /// belong to no shard, so a separate gate over the unowned sealed slabs alone is asked too, and
+    /// whichever is due answers: those slabs are still collected, by any shard's round.
+    pub fn shard_reclaim_gate(&self, shard_id: u64, threshold_basis_points: u64) -> ReclaimGate {
+        // Planted: the store-wide gate answers for every shard
+        // (`one_shards_dead_space_does_not_make_another_shards_tick_build_a_round` must fail).
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_SLAB_GATE_IS_STORE_WIDE").is_some() {
+            return self.reclaim_gate(threshold_basis_points);
+        }
+        let own = self.pick_reclaim_victim(shard_id, threshold_basis_points).gate;
+        if own.due && own.logical_bytes > 0 {
+            return own;
+        }
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let tally = self.live_tally(&inner);
+        let (mut live, mut logical) = (0_u64, 0_u64);
+        for (id, slab) in inner.slabs.iter() {
+            if slab.owner_shard_id.is_some()
+                || slab.state != BlockStoreSlabState::Sealed
+                || inner.protects_writer_slab(*id)
+            {
+                continue;
+            }
+            let bytes = slab.logical_bytes;
+            logical = logical.saturating_add(bytes);
+            live = live.saturating_add(
+                tally.as_ref().and_then(|tally| tally.get(*id)).map_or(0, |live| live.live_bytes).min(bytes),
+            );
+        }
+        let unowned = evaluate_reclaim_gate(live, logical, tally.is_some(), threshold_basis_points);
+        if unowned.due && unowned.logical_bytes > 0 { unowned } else { own }
+    }
+
     /// THE NEXT SLAB TO EMPTY, for one shard, and the gate that decides whether to empty any.
     ///
     /// Over the shard's SEALED slabs only (the writer's slab and any slab a writer still holds are
@@ -741,6 +777,7 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
+        self.refuse_in_slab_log_mode("collecting slabs")?;
         let root = self.read_view.root.clone();
         crate::served_storage::create_dir_all(&root)?;
         if delayed_destroy {
