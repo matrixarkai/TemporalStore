@@ -1110,6 +1110,8 @@ pub(super) fn unreferenced_physical_registrations(
     shard: &super::ShardState,
     retain_live_real_frames: bool,
 ) -> Vec<RegistrationRetirement> {
+    #[cfg(test)]
+    crate::engine::compaction::ShardGuardHeldForTest::note_registry_walk();
     physical::retirements(block_store, shard_id, store, shard, retain_live_real_frames)
 }
 
@@ -1142,6 +1144,8 @@ pub(super) fn unreferenced_registrations(
     store: &LocalWriteAheadLogStore,
     retained_objects: &std::collections::HashSet<u64>,
 ) -> Vec<RegistrationRetirement> {
+    #[cfg(test)]
+    crate::engine::compaction::ShardGuardHeldForTest::note_registry_walk();
     let owner = block_store.store_id();
     let mut candidates = Vec::new();
     // Folded placement keys are hashes. Preserve a collision with any retained object.

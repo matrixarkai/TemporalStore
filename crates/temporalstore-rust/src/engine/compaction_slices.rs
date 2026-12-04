@@ -431,9 +431,10 @@ struct OffGuardPublish {
     /// when they were chosen. Left out of the image; given up by the live shard only once the
     /// image is durable, and only if the placement is still that one.
     retire_containers: Vec<ContainerRetirement>,
-    /// Registrations nothing durable needs once the image is written: the same rule, and the
-    /// same re-check, as the containers.
-    retire_registrations: Vec<crate::engine::block_in_wal::RegistrationRetirement>,
+    /// Whether the shard held registrations when the capture was taken. The registrations to retire
+    /// are chosen from the capture after the guard is released (`publish_off_guard`), with the same
+    /// rule and the same re-check as the containers.
+    has_registrations: bool,
 }
 
 /// A log-resident container block a finish retires: its owner, its element, its folded key and
@@ -909,15 +910,124 @@ pub(crate) fn set_slice_copy_for_test(hook: Option<Box<dyn FnMut(&TemporalEngine
     SLICE_COPY.with(|cell| *cell.borrow_mut() = hook);
 }
 
+#[cfg(test)]
+mod pass_lookup_tests {
+    use super::*;
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+
+    fn engine(dir: &std::path::Path) -> TemporalEngine {
+        TemporalEngine::with_local_dirs(1 << 20, dir.join("cache"), dir.join("blocks"), dir.join("indexes"))
+    }
+
+    #[test]
+    fn a_published_pass_lookup_does_not_wait_for_directory_publication_or_a_peer_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let first = engine.pass_slot(1);
+        let expected = engine.pass_slot(2);
+        let _first_busy = first.lock().unwrap();
+        std::thread::scope(|scope| {
+            let publication = engine.compaction_passes.hold_writer_for_test();
+            let (tx, rx) = mpsc::channel();
+            let expected = Arc::clone(&expected);
+            let engine = &engine;
+            let worker = scope.spawn(move || {
+                let slot = engine.pass_slot(2);
+                let ready = slot.try_lock().is_ok();
+                tx.send((Arc::ptr_eq(&slot, &expected), ready)).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (true, true));
+            drop(publication);
+            worker.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_peer_unload_finishes_while_pass_directory_publication_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        engine.load_shard(1);
+        engine.load_shard(2);
+        assert!(engine.shards.with_state(2, |state| state.is_some()));
+        let first = engine.pass_slot(1);
+        let _first_busy = first.lock().unwrap();
+        std::thread::scope(|scope| {
+            let publication = engine.compaction_passes.hold_writer_for_test();
+            let (tx, rx) = mpsc::channel();
+            let engine = &engine;
+            let worker = scope.spawn(move || {
+                let reply = engine.unload_shard_with(crate::control::UnloadShardRequest { shard_id: 2 });
+                tx.send((reply.status.ok, engine.shards.with_state(2, |state| state.is_none()))).unwrap();
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, true));
+            drop(publication);
+            worker.join().unwrap();
+        });
+        assert!(engine.shards.with_state(1, |state| state.is_some()));
+    }
+
+    #[test]
+    fn racing_first_pass_lookups_publish_one_shared_same_id_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let start = Barrier::new(9);
+        let slots = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| {
+                let engine = &engine;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    engine.pass_slot(77)
+                })
+            }).collect();
+            start.wait();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        let published = engine.pass_slot(77);
+        assert!(slots.iter().all(|slot| Arc::ptr_eq(slot, &published)));
+        assert_eq!(engine.compaction_passes.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unload_reload_keeps_the_original_same_id_pass_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        engine.load_shard(1);
+        let original = engine.pass_slot(1);
+        engine.unload_shard(1);
+        assert!(engine.shards.with_state(1, |state| state.is_none()));
+        assert!(Arc::ptr_eq(&original, &engine.pass_slot(1)));
+        engine.load_shard(1);
+        assert!(engine.shards.with_state(1, |state| state.is_some()));
+        assert!(Arc::ptr_eq(&original, &engine.pass_slot(1)));
+    }
+
+    #[test]
+    fn a_poisoned_pass_is_not_replaced_by_lookup_and_does_not_poison_its_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        let original = engine.pass_slot(1);
+        let copied = Arc::clone(&original);
+        assert!(std::thread::spawn(move || {
+            let _guard = copied.lock().unwrap();
+            panic!("leave this pass poisoned");
+        }).join().is_err());
+        let looked_up = engine.pass_slot(1);
+        assert!(Arc::ptr_eq(&original, &looked_up));
+        assert!(looked_up.lock().is_err());
+        assert!(engine.pass_slot(2).lock().is_ok());
+    }
+}
+
 impl TemporalEngine {
     pub(in crate::engine) fn pass_slot(&self, shard_id: ShardId) -> PassSlot {
-        Arc::clone(
-            self.compaction_passes
-                .lock()
-                .expect("compaction pass registry poisoned")
-                .entry(shard_id)
-                .or_default(),
-        )
+        if let Some(slot) = self.compaction_passes.get(shard_id) {
+            return slot;
+        }
+        self.compaction_passes.update(|passes| {
+            Arc::clone(passes.entry(shard_id).or_default())
+        })
     }
 
     /// Whether a sliced pass is in flight on this shard, for a caller that steps one.
@@ -1883,10 +1993,13 @@ impl TemporalEngine {
         // NO FLAG REFRESH UNDER THE GUARD: the image's flags are refreshed on the captured copy, after
         // the guard is released (see `publish_off_guard`). The live shard keeps its pending set, and
         // the next pending refresh on the write path covers the buckets the slices touched.
-        // THE RETIREMENTS ARE CHOSEN HERE, against the placements the live shard holds now, and
-        // applied to nothing yet. The image leaves them out (`publish_off_guard`); the live shard
-        // gives them up only once that image is durable (`retire_after_publish`), because until then
-        // the log record is the only durable copy of the block.
+        // THE CONTAINER RETIREMENTS ARE CHOSEN HERE, from the blocks this pass moved, against the
+        // placements the live shard holds now, and applied to nothing yet. The registrations are
+        // chosen after the guard is released, from the capture (`publish_off_guard`): that walk
+        // reads every registration and every retained object of the shard, and a writer must not
+        // wait on it. The image leaves both out; the live shard gives them up only once that image
+        // is durable (`retire_after_publish`), because until then the log record is the only durable
+        // copy of the block.
         let retire_containers = pass
             .retired_container_wal_blocks
             .iter()
@@ -1907,32 +2020,7 @@ impl TemporalEngine {
                 })
             })
             .collect::<Vec<_>>();
-        let mut retire_registrations = Vec::new();
-        if crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id) {
-            let retained_objects = super::retained_objects_outside_slab(
-                shard,
-                shard_id,
-                pass.target_block_slab_id,
-            );
-            retire_registrations = crate::engine::block_in_wal::unreferenced_registrations(
-                &self.block_store,
-                shard_id,
-                &self.wal_store,
-                &retained_objects,
-            );
-            retire_registrations.extend(crate::engine::block_in_wal::unreferenced_physical_registrations(
-                &self.block_store,
-                shard_id,
-                &self.wal_store,
-                shard,
-                true,
-            ));
-        }
-        retire_registrations.retain(|retirement| {
-            shard.wal_resident_blocks.get(&retirement.folded_key).is_some_and(|placement| {
-                placement.log_id == retirement.log_id && placement.sequence == retirement.sequence
-            })
-        });
+        let has_registrations = crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id);
         let publication = self.checkpoint_publications.capture(shard_id);
         let capture = shard.capture_for_checkpoint();
         Ok(OffGuardPublish {
@@ -1941,7 +2029,7 @@ impl TemporalEngine {
             anchor,
             publication,
             retire_containers,
-            retire_registrations,
+            has_registrations,
         })
     }
 
@@ -1957,7 +2045,7 @@ impl TemporalEngine {
             anchor,
             publication,
             retire_containers,
-            retire_registrations,
+            has_registrations,
         } = publish;
         #[cfg(test)]
         if let Some(hook) = OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take()) {
@@ -1976,6 +2064,37 @@ impl TemporalEngine {
         let publish_started = std::time::Instant::now();
         let mut snapshot = capture.finish();
         snapshot.applied_wal_sequence = Some(anchor);
+        // THE REGISTRATIONS ARE CHOSEN HERE, on the captured image, with no shard guard held. The
+        // capture is the live shard as the guarded step left it, so the same walks over it choose what
+        // they would have chosen under the guard. A registration a writer added or replaced since then
+        // names a placement the capture does not hold, and the filter leaves it out; the live shard
+        // re-checks every one again before giving it up (`retire_after_publish`).
+        let mut retire_registrations = Vec::new();
+        if has_registrations {
+            let retained_objects = super::retained_objects_outside_slab(
+                &snapshot,
+                shard_id,
+                pass.target_block_slab_id,
+            );
+            retire_registrations = crate::engine::block_in_wal::unreferenced_registrations(
+                &self.block_store,
+                shard_id,
+                &self.wal_store,
+                &retained_objects,
+            );
+            retire_registrations.extend(crate::engine::block_in_wal::unreferenced_physical_registrations(
+                &self.block_store,
+                shard_id,
+                &self.wal_store,
+                &snapshot,
+                true,
+            ));
+        }
+        retire_registrations.retain(|retirement| {
+            snapshot.wal_resident_blocks.get(&retirement.folded_key).is_some_and(|placement| {
+                placement.log_id == retirement.log_id && placement.sequence == retirement.sequence
+            })
+        });
         // The image names these blocks where the pass moved them, not in the log: a load from it
         // must not look for them there once the log has let the records go.
         for key in retire_containers
@@ -2531,9 +2650,13 @@ mod off_guard_finish_tests {
     }
 
     fn check(engine: &TemporalEngine, updated: bool) {
+        check_key_zero(engine, updated.then_some(b"later".as_slice()));
+    }
+
+    fn check_key_zero(engine: &TemporalEngine, key_zero: Option<&[u8]>) {
         engine.cache().invalidate_shard(1).unwrap();
         for index in 0..8 {
-            let expected = if updated && index == 0 { b"later".to_vec() }
+            let expected = if index == 0 && key_zero.is_some() { key_zero.unwrap().to_vec() }
                 else { format!("value-{index}").into_bytes() };
             let response = engine.execute(ExecuteRequest {
                 shard_id: 1, command: Command::StringGet { key: format!("key-{index}") },
@@ -2569,13 +2692,17 @@ mod off_guard_finish_tests {
     }
 
     fn reopen(root: &std::path::Path, engine: TemporalEngine, updated: bool) -> TemporalEngine {
-        check(&engine, updated);
+        reopen_key_zero(root, engine, updated.then_some(b"later".as_slice()))
+    }
+
+    fn reopen_key_zero(root: &std::path::Path, engine: TemporalEngine, key_zero: Option<&[u8]>) -> TemporalEngine {
+        check_key_zero(&engine, key_zero);
         drop(engine);
         let recovered = TemporalEngine::with_local_dirs(
             1 << 20, root.join("restart-cache"), root.join("blocks"), root.join("indexes"),
         );
         recovered.load_shard(1);
-        check(&recovered, updated);
+        check_key_zero(&recovered, key_zero);
         recovered
     }
 
@@ -2762,6 +2889,67 @@ mod off_guard_finish_tests {
         assert_eq!(
             response.response,
             CommandResponse::Bytes { value: Some(b"while-the-image-waits".to_vec()) }
+        );
+    }
+
+    /// A REGISTERED SHARD'S FINISH WALKS NO REGISTRATION UNDER THE GUARD. Choosing what the finish
+    /// retires reads every registration of the shard and every object it retains; that walk runs on
+    /// the captured image after the guard is released. The fixture must reach the walk, or the
+    /// count of zero proves nothing.
+    #[test]
+    fn a_registered_shards_finish_chooses_its_retirements_off_the_guard() {
+        use crate::engine::compaction::{REGISTRY_WALKS_UNDER_SHARD_GUARD, ShardGuardHeldForTest};
+        let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        assert!(engine.registration_count_for_test(1) > 0, "the shard must hold registrations");
+        REGISTRY_WALKS_UNDER_SHARD_GUARD.with(|count| count.set(0));
+        let reached = Arc::new(AtomicBool::new(false));
+        let hook_reached = Arc::clone(&reached);
+        OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(move |_, _| {
+            hook_reached.store(true, Ordering::Release);
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take());
+        assert!(reached.load(Ordering::Acquire), "the finish did not take the off-guard publish");
+        let under_guard = REGISTRY_WALKS_UNDER_SHARD_GUARD.with(|count| count.get());
+        assert_eq!(under_guard, 0, "the finish walked the shard's registrations under the guard");
+        // The same walk, marked, is counted: the instrument can see one.
+        {
+            let _held = ShardGuardHeldForTest::enter();
+            crate::engine::block_in_wal::unreferenced_registrations(
+                &engine.block_store, 1, &engine.wal_store, &Default::default(),
+            );
+        }
+        assert!(REGISTRY_WALKS_UNDER_SHARD_GUARD.with(|count| count.get()) >= 1);
+        reopen(root.path(), engine, false);
+    }
+
+    /// A VALUE REPLACED BETWEEN THE CAPTURE AND THE CHOICE KEEPS ITS NEW VALUE. The finish chooses
+    /// its registrations from the capture after the guard is released, so a writer can replace a
+    /// registered value first. Its new placement is not the one the capture holds, so it is not
+    /// chosen, and the value it wrote reads back after a restart.
+    #[test]
+    fn a_value_replaced_before_the_choice_reads_back_new() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let _image = super::ImageFinish::opt_in();
+        let root = tempfile::tempdir().unwrap();
+        let (engine, drain) = fixture(root.path(), false);
+        assert!(engine.registration_count_for_test(1) > 0, "the shard must hold registrations");
+        OFF_GUARD_CAPTURED.with(|cell| *cell.borrow_mut() = Some(Box::new(|this, _| {
+            put(this, 1, "key-0", b"replaced-before-the-choice");
+        })));
+        engine.compact_shard_blocks_draining_sliced(1, drain, 2).unwrap();
+        OFF_GUARD_CAPTURED.with(|cell| cell.borrow_mut().take());
+        let recovered = reopen_key_zero(root.path(), engine, Some(b"replaced-before-the-choice"));
+        let response = recovered.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: "key-0".into() },
+        });
+        assert_eq!(
+            response.response,
+            CommandResponse::Bytes { value: Some(b"replaced-before-the-choice".to_vec()) }
         );
     }
 

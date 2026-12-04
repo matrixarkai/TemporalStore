@@ -318,6 +318,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static PERIODIC_INDEX_GC_TRIGGER_OVERRIDE: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+    static LIFECYCLE_CLEANUP_REPORT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The live-share trigger the periodic index collection runs at: the shipped default. A guard
@@ -700,6 +701,27 @@ impl TemporalEngine {
         // Whether a detailed plan lists the shard's live blocks for its report figures. Only
         // `storage_lifecycle_plan_for_round` passes false.
         with_bucket_summaries: bool,
+    ) -> (StorageLifecyclePlan, u64) {
+        self.storage_lifecycle_plan_and_pressure_projection(
+            request, detailed_report, authoritative_inventory, with_bucket_summaries, true,
+        )
+    }
+
+    /// Only Index preparation consumes this projection. The dirty/TTL/model,
+    /// amplification, cap and authoritative relocation decisions are identical
+    /// to a full plan. Cleanup reasons cannot alter its selected bucket set.
+    fn index_gc_dump_selection_is_empty(&self, request: StorageLifecycleRequest) -> bool {
+        self.storage_lifecycle_plan_and_pressure_projection(request, false, true, true, false)
+            .0.selected_dump_buckets.is_empty()
+    }
+
+    fn storage_lifecycle_plan_and_pressure_projection(
+        &self,
+        request: StorageLifecycleRequest,
+        detailed_report: bool,
+        authoritative_inventory: bool,
+        with_bucket_summaries: bool,
+        cleanup_reporting: bool,
     ) -> (StorageLifecyclePlan, u64) {
         LIFECYCLE_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
@@ -1166,21 +1188,31 @@ impl TemporalEngine {
                 reasons.push("block_gc_dependency_blocked".to_string());
             }
         }
-        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
-            request.shard_id,
-            request.follower_replay_cursors.clone(),
-            request.block_gc_raft_snapshot_refs.clone(),
-        );
-        if !manifest_prune_plan.prunable_manifest_ids.is_empty()
-            || !manifest_prune_plan.prunable_marker_manifest_ids.is_empty()
-        {
-            reasons.push("slot_dump_manifest_prune".to_string());
-        }
-        if !self
-            .interrupted_bucket_dump_installs(request.shard_id)
-            .is_empty()
-        {
-            reasons.push("slot_dump_install_roll_forward_check".to_string());
+        // Full public/cycle plans retain these reasons. The private Index
+        // selection query consumes only selected_dump_buckets: do not walk all
+        // historical manifests or install markers merely to discard the report.
+        // Actual prefix adoption still checks install markers independently.
+        if cleanup_reporting {
+            #[cfg(test)]
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(count.get() + 1));
+            let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
+                request.shard_id,
+                request.follower_replay_cursors.clone(),
+                request.block_gc_raft_snapshot_refs.clone(),
+            );
+            if !manifest_prune_plan.prunable_manifest_ids.is_empty()
+                || !manifest_prune_plan.prunable_marker_manifest_ids.is_empty()
+            {
+                reasons.push("slot_dump_manifest_prune".to_string());
+            }
+            #[cfg(test)]
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(count.get() + 1));
+            if !self
+                .interrupted_bucket_dump_installs(request.shard_id)
+                .is_empty()
+            {
+                reasons.push("slot_dump_install_roll_forward_check".to_string());
+            }
         }
         let selected_unclaimed_dump_buckets = selected_dump_buckets
             .iter()
@@ -1630,6 +1662,19 @@ impl TemporalEngine {
         follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
         raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
     ) -> Option<StorageWalReclaimPlan> {
+        self.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            shard_id, follower_replay_cursors, raft_snapshot_refs,
+            || self.index_log_store.stats_without_rescan(shard_id).last_sequence,
+        )
+    }
+
+    fn storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+        current_index_sequence: impl FnOnce() -> u64,
+    ) -> Option<StorageWalReclaimPlan> {
         let recorded = self
             .shards
             .with_state(shard_id, |shard| shard.and_then(|shard| shard.dumped_log_frontier))?;
@@ -1639,10 +1684,7 @@ impl TemporalEngine {
             .write_ahead_log_store()
             .stats_without_rescan(shard_id)
             .last_sequence;
-        let current_index_log_sequence = self
-            .index_log_store
-            .stats_without_rescan(shard_id)
-            .last_sequence;
+        let current_index_log_sequence = current_index_sequence();
         let manifests = manifests_for_a_gate_plan(&self.index_dir, shard_id);
         Some(self.finish_wal_reclaim_plan(
             shard_id,
@@ -3259,10 +3301,14 @@ impl TemporalEngine {
                 // and recorded values. The next dump records a frontier and the round after it runs.
                 // Explicit collection and the cycle endpoint still build the whole plan.
                 let wal_plan = self
-                    .storage_wal_reclaim_plan_from_dumped_frontier(
+                    .storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
                         shard_id,
                         &follower_replay_cursors,
                         &raft_snapshot_refs,
+                        // Observation only: both retirement frontiers still come from
+                        // the captured dump record. Do not write queued Index payloads
+                        // merely to report their already assigned tail.
+                        || self.index_log_store.last_sequence_unflushed(shard_id),
                     )
                     .or_else(|| {
                         self.storage_wal_reclaim_plan_from_claims(
@@ -3288,10 +3334,7 @@ impl TemporalEngine {
             },
             || {
                 let plan_started = std::time::Instant::now();
-                let selects_nothing = self
-                    .storage_lifecycle_plan_with_inventory(request, false, true)
-                    .selected_dump_buckets
-                    .is_empty();
+                let selects_nothing = self.index_gc_dump_selection_is_empty(request);
                 plan_time.set(plan_started.elapsed());
                 selects_nothing
             },
@@ -3369,7 +3412,11 @@ impl TemporalEngine {
         // an unsafe WAL/index frontier: those counts are the diagnosis for why the frontier is
         // stuck. The two below are the cases where nobody is asking for a number -- the feature is
         // off, or the log is too small to be worth collecting.
-        let quick_bytes = self.index_log_store.log_len_bytes(request.shard_id);
+        let quick_bytes = if periodic {
+            self.index_log_store.log_len_bytes_unflushed(request.shard_id)
+        } else {
+            self.index_log_store.log_len_bytes(request.shard_id)
+        };
         let quick_threshold_missed = request.index_gc_index_log_bytes_threshold != 0
             && quick_bytes < request.index_gc_index_log_bytes_threshold;
         let quick_skip_reason = if !request.enable_index_gc {
@@ -3424,9 +3471,40 @@ impl TemporalEngine {
         // concatenation of the frames -- and the on-disk length is already what
         // `IndexLogGcReport::bytes_before` reports, so the two halves of a round's report now
         // measure the log the same way instead of two ways that happen to agree.
-        let gate = self
-            .index_log_store
-            .gate_summary(request.shard_id, wal_plan.retain_from_index_log_sequence);
+        let gate = if periodic {
+            use crate::index_log::PressureStep;
+            let Some(publication) = self.checkpoint_publications.current_catalog_prefix(request.shard_id)
+            else { return skip("Index pressure has no publication lifetime"); };
+            match self.index_log_store.periodic_pressure_step(publication.authority,
+                wal_plan.retain_from_index_log_sequence, request.index_gc_max_entries_per_round) {
+                Ok(PressureStep::Ready(summary)) => summary,
+                Ok(PressureStep::Pending { physical_frames }) => {
+                    let mut report = skip("Index pressure preparation pending");
+                    report.index_preparation_frames = physical_frames;
+                    return report;
+                }
+                Ok(PressureStep::Failed { physical_frames, error }) => {
+                    tracing::warn!(shard_id = request.shard_id, %error, "Index pressure preparation failed");
+                    let mut report = skip("Index pressure preparation failed");
+                    report.index_preparation_frames = physical_frames;
+                    return report;
+                }
+                Ok(PressureStep::Busy) => return skip("Index pressure preparation busy"),
+                Ok(PressureStep::Stale { physical_frames }) => {
+                    let mut report = skip("Index pressure preparation stale");
+                    report.index_preparation_frames = physical_frames;
+                    return report;
+                }
+                Ok(PressureStep::Blocked) => return skip("Index pressure preparation blocked"),
+                Err(error) => {
+                    tracing::warn!(shard_id = request.shard_id, %error, "Index pressure preparation failed");
+                    return skip("Index pressure preparation failed");
+                }
+            }
+        } else {
+            self.index_log_store
+                .gate_summary(request.shard_id, wal_plan.retain_from_index_log_sequence)
+        };
         let records_before = gate.records;
         let bytes_before = gate.bytes;
         let removable_bytes_before = gate.removable_bytes;
@@ -3499,7 +3577,27 @@ impl TemporalEngine {
             .then(|| self.start_periodic_index_prefix(wal_plan, request.index_gc_max_entries_per_round));
         let mut bounded_applied = false;
         let mut bounded_reason = None;
+        let mut active_validation_frames = 0;
         let gc = match bounded {
+            Some(Ok(Some(CatalogPrefixStep::Active(step)))) => {
+                use crate::index_log::ActiveValidationStep as Step;
+                match step {
+                    Step::Pending { physical_frames } => {
+                        active_validation_frames = physical_frames;
+                        bounded_reason = Some("active Index validation pending");
+                        None
+                    }
+                    Step::Complete { physical_frames, report } => {
+                        active_validation_frames = physical_frames;
+                        bounded_applied = true;
+                        Some(report)
+                    }
+                    Step::Busy => { bounded_reason = Some("active Index validation busy"); None }
+                    Step::Stale | Step::Blocked => {
+                        bounded_reason = Some("active Index validation has no current retirement proof"); None
+                    }
+                }
+            }
             Some(Ok(Some(CatalogPrefixStep::Removed(report)))) => {
                 bounded_applied = true;
                 Some(report)
@@ -3522,11 +3620,16 @@ impl TemporalEngine {
                 None
             }
             None | Some(Ok(None | Some(CatalogPrefixStep::Ineligible))) if should_apply => {
-                self.index_log_store.gc_before_sequence_limited(
-                    request.shard_id,
-                    wal_plan.retain_from_index_log_sequence,
-                    request.index_gc_max_entries_per_round,
-                ).ok()
+                if periodic {
+                    bounded_reason = Some("active Index validation awaits a complete base publication");
+                    None
+                } else {
+                    self.index_log_store.gc_before_sequence_limited(
+                        request.shard_id,
+                        wal_plan.retain_from_index_log_sequence,
+                        request.index_gc_max_entries_per_round,
+                    ).ok()
+                }
             }
             _ => None,
         };
@@ -3567,6 +3670,8 @@ impl TemporalEngine {
         }
         .to_string();
         StorageIndexGcReport {
+            index_preparation_frames: 0,
+            active_validation_frames,
             shard_id: request.shard_id,
             enabled: request.enable_index_gc,
             applied: gc
@@ -3598,6 +3703,11 @@ impl TemporalEngine {
             safe_to_truncate,
             skipped_reason,
         }
+    }
+
+    pub(crate) fn periodic_index_pressure_pending(&self, shard: ShardId) -> bool {
+        self.checkpoint_publications.current_catalog_prefix(shard)
+            .is_some_and(|publication| publication.authority.pressure_pending())
     }
 
     /// Pick victims with a bounded sampled scan instead of enumerating every bucket.
@@ -4237,6 +4347,331 @@ impl TemporalEngine {
             cooldown: pressure_after >= pressure_before,
             ..StorageEvictionReport::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod index_dump_selection_controls {
+    use super::*;
+    use crate::index_log::{ActiveValidationStep, CatalogPrefixStep, IndexLogGcReport};
+    use crate::engine::reports::BucketDumpInstallMarker;
+
+    struct Settings {
+        bytes: Option<u64>,
+        trigger: Option<u64>,
+    }
+    impl Settings {
+        fn new() -> Self {
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(0));
+            Self {
+                bytes: PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(std::cell::Cell::get),
+                trigger: PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(std::cell::Cell::get),
+            }
+        }
+    }
+    impl Drop for Settings {
+        fn drop(&mut self) {
+            crate::index_log::set_index_log_segment_bytes_for_test(None);
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(0));
+            PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(|value| value.set(self.bytes));
+            PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(|value| value.set(self.trigger));
+            crate::index_log::BEFORE_ACTIVE_SCAN.with(|slot| { slot.borrow_mut().take(); });
+        }
+    }
+
+    fn seed(root: &std::path::Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(1 << 22, root.join("cache"), root.join("blocks"), root.join("indexes"));
+        engine.wal_store.disable_background_flush_for_test();
+        engine.seed_active_validation_shard_for_test(1);
+        engine.flush_shard_index(1);
+        engine
+    }
+
+    fn request(cap: usize) -> StorageLifecycleRequest {
+        StorageLifecycleRequest { shard_id: 1, max_dump_buckets_per_round: cap, ..Default::default() }
+    }
+
+    fn reads() -> u64 { LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.replace(0)) }
+
+    fn compare_selection(engine: &TemporalEngine, request: StorageLifecycleRequest) -> StorageLifecyclePlan {
+        reads();
+        let full = engine.storage_lifecycle_plan_with_inventory(request.clone(), false, true);
+        assert_eq!(reads(), 2, "positive control: the ordinary plan must enter both real cleanup-report readers");
+        let mut expected = full.clone();
+        expected.reasons.retain(|reason| !matches!(reason.as_str(),
+            "slot_dump_manifest_prune" | "slot_dump_install_roll_forward_check"));
+        let projected = engine.storage_lifecycle_plan_and_pressure_projection(request.clone(), false, true, true, false).0;
+        assert_eq!(reads(), 0);
+        assert_eq!(projected, expected, "all selection, slab, cap, claim and non-cleanup fields remain real and identical");
+        assert_eq!(engine.index_gc_dump_selection_is_empty(request), full.selected_dump_buckets.is_empty());
+        assert_eq!(reads(), 0);
+        full
+    }
+
+    fn periodic(engine: &TemporalEngine) -> StorageIndexGcReport {
+        // Existing per-thread test controls admit a small real log. No retirement
+        // floor, successful checkpoint or published root is fabricated here.
+        with_periodic_index_gc_bytes_threshold_for_test(0, || {
+            with_periodic_index_gc_trigger_for_test(10_000, || {
+                engine.apply_periodic_index_gc_timed(request(2), None, 1).0
+            })
+        })
+    }
+
+    fn finish(engine: &TemporalEngine) -> IndexLogGcReport {
+        for _ in 0..1024 {
+            match engine.resume_periodic_index_prefix(1, 8, &[], &[]).unwrap().unwrap() {
+                CatalogPrefixStep::Active(ActiveValidationStep::Pending { physical_frames }) => assert!(physical_frames <= 8),
+                CatalogPrefixStep::Active(ActiveValidationStep::Complete { physical_frames, report }) => {
+                    assert!(physical_frames <= 8);
+                    return report;
+                }
+                other => panic!("actual prefix must remain resumable: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+        panic!("real captured prefix did not finish");
+    }
+
+    fn check_seed(engine: &TemporalEngine) {
+        engine.cache().invalidate_shard(1).unwrap();
+        for i in 0..32 {
+            let response = engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key: format!("active-{i}") } });
+            assert!(response.status.ok, "{response:?}");
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+    }
+
+    fn reopen(root: &std::path::Path) {
+        let engine = TemporalEngine::with_local_dirs(1 << 22, root.join("fresh-cache"), root.join("blocks"), root.join("indexes"));
+        engine.load_shard(1);
+        check_seed(&engine);
+    }
+
+    #[test]
+    fn periodic_recorded_planning_keeps_queued_bytes_and_the_real_flush_failure_for_retry() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        let before = engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &[], &[]).unwrap();
+        assert!(before.safe_to_reclaim, "{before:?}");
+        let path = log.active_validation_path_for_test(1);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        let mark = log.active_validation_mark_for_test(1);
+        let _group = crate::index_log::group_write_in_test(true);
+        let accepted = log.refresh_meta(1).unwrap();
+        assert!(accepted > before.current_index_log_sequence);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        crate::index_log::fail_next_pending_index_write_for_test();
+
+        let report = periodic(&engine);
+        assert_eq!(report.skipped_reason, "active Index validation pending", "{report:?}");
+        assert_eq!(report.active_validation_frames, 1);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert!(log.commit_queued(1).is_err(), "the actual write fault must remain unconsumed by planning");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        log.commit_queued(1).unwrap();
+        assert_eq!(log.queued_records_for_test(1), 0);
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64);
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0, "{complete:?}");
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn a_recorded_plan_keeps_dirty_models_and_reader_limits_without_flushing_the_index_tail() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for command in [
+                Command::HashSet { key: "plan-hash".into(), field: "field".into(), value: vec![7; 128] },
+                Command::StringSetEx { key: "plan-ttl".into(), value: vec![8; 128], ttl_ms: 600_000 },
+                Command::FeatureAppend { key: "plan-feature".into(),
+                    points: vec![crate::types::FeaturePoint { timestamp_ms: 1000, value: vec![9; 128] }] },
+            ] {
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1, command }).status.ok);
+            }
+        }
+        assert!(engine.shards.with_state(1, |shard|
+            !crate::engine::storage_reporting::dirty_bucket_claims(shard.unwrap()).is_empty()));
+        let recorded = engine.shards.with_state(1, |shard| shard.unwrap().dumped_log_frontier).unwrap();
+        let followers = [BucketDumpFollowerReplayCursor {
+            shard_id: 1, wal_sequence: recorded.wal_sequence.saturating_sub(1),
+            index_log_sequence: recorded.index_log_sequence.saturating_sub(1), ..Default::default()
+        }];
+        let snapshots = [BucketDumpRaftSnapshotRef {
+            shard_id: 1, wal_sequence: recorded.wal_sequence,
+            index_log_sequence: recorded.index_log_sequence, ..Default::default()
+        }];
+        let log = engine.index_log_store();
+        let path = log.active_validation_path_for_test(1);
+        let bytes = std::fs::read(&path).unwrap();
+        let _group = crate::index_log::group_write_in_test(true);
+        let accepted = log.refresh_meta(1).unwrap();
+        assert_eq!(log.queued_records_for_test(1), 1);
+        let projected = engine.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            1, &followers, &snapshots, || log.last_sequence_unflushed(1),
+        ).unwrap();
+        assert_eq!(projected.current_index_log_sequence, accepted);
+        assert_eq!(projected.durable_bucket_generation_frontier_index_log_sequence, recorded.index_log_sequence);
+        assert!(projected.durable_bucket_generation_frontier_index_log_sequence < accepted);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let legacy = engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &followers, &snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&projected).unwrap(), serde_json::to_value(&legacy).unwrap());
+        assert_eq!(log.queued_records_for_test(1), 0, "the explicit API must retain its real flush");
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64);
+        assert!(projected.retain_from_index_log_sequence <= followers[0].index_log_sequence.saturating_add(1));
+        assert!(projected.follower_cursor_block_count > 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn a_missing_recorded_frontier_never_turns_a_queued_tail_into_dump_authority() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(true);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(1 << 22,
+            root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+        engine.wal_store.disable_background_flush_for_test();
+        engine.load_shard(1);
+        assert!(engine.shards.with_state(1, |shard| shard.unwrap().dumped_log_frontier).is_none());
+        let log = engine.index_log_store();
+        let accepted = log.refresh_meta(1).unwrap();
+        assert!(accepted > 0);
+        assert!(log.queued_records_for_test(1) > 0);
+        let queued = log.queued_records_for_test(1);
+        assert!(engine.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            1, &[], &[], || panic!("a missing dump must decline before observing any assigned tail"),
+        ).is_none());
+        assert_eq!(log.queued_records_for_test(1), queued);
+        assert!(!engine.periodic_index_prefix_pending(1));
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        log.commit_queued(1).unwrap();
+    }
+
+    #[test]
+    fn index_selection_keeps_dirty_ttl_model_and_cap_decisions_without_cleanup_reports() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let clean = compare_selection(&engine, request(2));
+        assert!(clean.selected_dump_buckets.is_empty());
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for i in 0..16 {
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                    command: Command::StringSetEx { key: format!("selection-ttl-{i}"), value: vec![i as u8; 128], ttl_ms: 600_000 } }).status.ok);
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                    command: Command::HashSet { key: format!("selection-hash-{i}"), field: "field".into(), value: vec![i as u8; 128] } }).status.ok);
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                    command: Command::FeatureAppend { key: format!("selection-feature-{i}"),
+                        points: vec![crate::types::FeaturePoint { timestamp_ms: 1000 + i, value: vec![i as u8; 128] }] } }).status.ok);
+            }
+        }
+        let capped = compare_selection(&engine, request(2));
+        assert!(capped.dirty_bucket_count > 2, "the cap comparison must be nonvacuous");
+        assert_eq!(capped.selected_dump_buckets.len(), 2);
+        let uncapped = compare_selection(&engine, request(0));
+        assert!(uncapped.selected_dump_buckets.len() > 2);
+        let explicit = StorageLifecycleRequest {
+            shard_id: 1, selected_dump_buckets: vec![uncapped.selected_dump_buckets[0]], ..Default::default()
+        };
+        assert_eq!(compare_selection(&engine, explicit).selected_dump_buckets.len(), 1);
+        check_seed(&engine);
+    }
+
+    #[test]
+    fn actual_periodic_index_retires_a_real_prefix_without_building_cleanup_reports() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        compare_selection(&engine, request(2));
+        let mark = log.active_validation_mark_for_test(1);
+        let report = periodic(&engine);
+        assert!(report.threshold_triggered && report.usage_ratio_triggered && report.safe_to_truncate, "{report:?}");
+        assert_eq!(report.active_validation_frames, 1);
+        assert_eq!(report.skipped_reason, "active Index validation pending");
+        assert_eq!(reads(), 0, "actual default periodic call must use selection, not a full cleanup report");
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert!(engine.periodic_index_prefix_pending(1));
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0, "real productive retirement is required: {complete:?}");
+        assert!(!engine.periodic_index_prefix_pending(1));
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn skipping_install_reporting_cannot_bypass_the_real_prefix_adoption_fence() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        // Export actual current data, then publish a new actual base. This export
+        // is not itself treated as a durable recovery root.
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        engine.flush_shard_index(1);
+        let mut marker = BucketDumpInstallMarker { shard_id: 1, manifest_id: manifest.manifest_id.clone(),
+            phase: "prepare".into(), wal_sequence: manifest.wal_sequence,
+            index_log_sequence: manifest.index_log_sequence, created_unix_ms: now_ms() };
+        super::super::bucket_dump_io::write_bucket_dump_install_marker(&engine.index_dir, &marker).unwrap();
+        assert_eq!(super::super::bucket_dump_io::interrupted_bucket_dump_installs_at(&engine.index_dir, 1).unwrap().len(), 1);
+        let full = compare_selection(&engine, request(2));
+        assert!(full.reasons.iter().any(|reason| reason == "slot_dump_install_roll_forward_check"));
+        let log = engine.index_log_store();
+        let mark = log.active_validation_mark_for_test(1);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        crate::index_log::BEFORE_ACTIVE_SCAN.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        })));
+        let report = periodic(&engine);
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst), "the attempt must actually reach the active validator");
+        assert!(!report.applied, "an interrupted install cannot be hidden by skipping its report: {report:?}");
+        assert_eq!(reads(), 0);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        check_seed(&engine);
+        // Commit the same typed marker through its real durable producer, then
+        // republish the actual base. No floor or success bit is patched by hand.
+        marker.phase = "commit".into();
+        super::super::bucket_dump_io::write_bucket_dump_install_marker(&engine.index_dir, &marker).unwrap();
+        assert!(super::super::bucket_dump_io::interrupted_bucket_dump_installs_at(&engine.index_dir, 1).unwrap().is_empty());
+        engine.flush_shard_index(1);
+        let retry = periodic(&engine);
+        assert_eq!(retry.skipped_reason, "active Index validation pending", "{retry:?}");
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
     }
 }
 
