@@ -50,6 +50,8 @@ mod slab_ids;
 mod catalog_rows;
 mod slab_backend;
 mod durable_slab_backend;
+#[cfg(test)]
+mod durable_slab_mode_tests;
 mod slab_live_stats;
 pub use slab_live_stats::{SlabLive, SlabLiveStats, SLAB_LIVE_RING_SLOTS};
 pub use slab_backend::block_store_file_read_counts;
@@ -1166,6 +1168,13 @@ pub struct BlockStoreOptions {
     pub compression_min_bytes: usize,
     #[serde(default = "default_block_record_compression_level")]
     pub compression_level: i32,
+    /// Keep the legacy writer's slabs in durable logs instead of slab files. Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slab_log: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The payload is BORROWED. A caller already holds the encoded block -- it keeps it for the
@@ -1189,6 +1198,7 @@ impl Default for BlockStoreOptions {
             compression_enabled: default_block_record_compression_enabled(),
             compression_min_bytes: default_block_record_compression_min_bytes(),
             compression_level: default_block_record_compression_level(),
+            slab_log: false,
         }
     }
 }
@@ -2090,6 +2100,8 @@ struct ReadView {
     /// The catalog's owner index, so a reader holding only a slab id can name the slab's shard
     /// without the catalog lock.
     owners: Arc<OwnerIndex>,
+    /// The slabs as durable logs, when the store was opened with `slab_log`.
+    slab_log: Option<Arc<durable_slab_backend::DurableSlabBackend>>,
 }
 
 #[derive(Debug, Default)]
@@ -2668,6 +2680,29 @@ impl BlockStore {
                 owned_recovery_error = Some(error.to_string());
             }
         }
+        // SLAB LOG MODE is for a store with no slab files: files and logs are never mixed.
+        let slab_log = if options.slab_log {
+            if !on_disk_slab_ids.is_empty() {
+                identity_error.get_or_insert_with(|| "the slab log mode needs a store with no slab files".to_string());
+                None
+            } else {
+                let opened = crate::durable_log::DurableLogs::open(&format!("file://{}", root.join("slab-logs").display()));
+                match opened {
+                    Ok(logs) => Some(Arc::new(durable_slab_backend::DurableSlabBackend::new(
+                        Arc::new(logs),
+                        0,
+                        crate::durable_log::LogFence::default(),
+                        crate::durable_log::LogOptions { flush_interval: None, ..crate::durable_log::LogOptions::default() },
+                    ))),
+                    Err(error) => {
+                        identity_error.get_or_insert_with(|| error.to_string());
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let identity = BlockStoreIdentity::new();
         let read_view = Arc::new(ReadView {
             root: root.clone(),
@@ -2677,6 +2712,7 @@ impl BlockStore {
             slab_live: Arc::new(SlabLiveStats::default()),
             block_cache: std::sync::OnceLock::new(),
             owners: slabs.owner_index(),
+            slab_log,
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
             options, owned_recovery_error, unadopted_owners,
@@ -3975,6 +4011,7 @@ impl BlockStore {
     }
 
     fn slab_block_counts_where(&self, sealed_only: bool) -> Result<Vec<(u64, u64, u64)>, BlockStoreError> {
+        self.refuse_in_slab_log_mode("counting the blocks of a slab")?;
         self.catalog().check_owned_recovery()?;
         let root = self
             .inner
@@ -4237,10 +4274,16 @@ fn roll_slab_inner(
     let root = inner.root.clone();
     let previous_file = inner.active_append_file.take();
     let previous_block_slab_id = inner.block_slab_id;
+    let durable = inner.store().read_view.slab_log.clone();
     // The outgoing slab may hold relaxed (un-fsynced) bulk appends; make them
     // durable before we seal and stop writing to it.
     let next_from_disk = inner.unlocked(|| {
         drop(previous_file);
+        if let Some(backend) = durable.as_ref() {
+            // A slab log: commit the outgoing log; there is no directory to list for the next id.
+            backend.sync(previous_block_slab_id)?;
+            return Ok(0);
+        }
         crate::served_storage::create_dir_all(&root)?;
         let prev_path = slab_path_of(&root, None, previous_block_slab_id);
         match crate::served_storage::open_append_existing(&prev_path) {
@@ -4271,9 +4314,15 @@ fn roll_slab_inner(
     set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Active);
     let provisional = inner.slabs.writer_lease(next).expect("reserved legacy slab lease");
     let store = inner.store();
-    let created = inner.unlocked(|| Ok(store.create_legacy_root(next)))?;
-    if created.is_err() { set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Sealed); }
-    created?;
+    if let Some(backend) = durable.as_ref() {
+        // No slab file and no namespace root for a log: the backend learns the id, and the rows
+        // are filled in below, since no namespace commit writes them.
+        backend.adopt([next]);
+    } else {
+        let created = inner.unlocked(|| Ok(store.create_legacy_root(next)))?;
+        if created.is_err() { set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Sealed); }
+        created?;
+    }
     drop(provisional);
     inner.block_slab_id = next;
     inner.write_offset = 0;
@@ -4310,6 +4359,9 @@ fn roll_slab_inner(
     let block_slab_id = inner.block_slab_id;
     if inner.slabs.get(&block_slab_id).is_none() {
         inner.slabs.insert(block_slab_id, new_slab, retired);
+    }
+    if durable.is_some() {
+        inner.persist_slab_manifest_counted()?;
     }
     Ok(BlockStoreRollReport {
         previous_block_slab_id,

@@ -261,3 +261,88 @@ fn a_backend_learns_the_slabs_the_manifest_names() {
         assert!(other.len(7).unwrap() > 0, "{store}");
     });
 }
+
+
+/// While a read-only open of one slab is held, after the handle lock is released, does an append
+/// to another slab finish?
+fn an_append_finishes_during_a_cold_open_of_another_slab() -> bool {
+    use std::sync::mpsc;
+    let logs = matrixobject_logs();
+    let backend = Arc::new(new_backend(&logs));
+    backend.append(1, b"one").unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        entered_tx.lock().unwrap().send(()).ok();
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20));
+    });
+    *super::plants::READER_OPEN_GATE.lock().unwrap() = Some(gate);
+    let cold = {
+        let backend = Arc::clone(&backend);
+        std::thread::spawn(move || backend.len(2))
+    };
+    entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the cold open of slab 2 began");
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let appender = {
+        let backend = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            let appended = backend.append(1, b"two");
+            done_tx.send(()).ok();
+            appended
+        })
+    };
+    let finished = done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+    release_tx.send(()).ok();
+    *super::plants::READER_OPEN_GATE.lock().unwrap() = None;
+    let _ = cold.join();
+    appender.join().unwrap().unwrap();
+    finished
+}
+
+#[test]
+fn a_cold_read_of_one_slab_does_not_hold_up_an_append_to_another() {
+    assert!(
+        an_append_finishes_during_a_cold_open_of_another_slab(),
+        "an append to slab 1 waited for the open of slab 2"
+    );
+}
+
+#[test]
+fn a_cold_read_of_one_slab_does_not_hold_up_an_append_to_another_goes_red_under_its_plant() {
+    use std::sync::atomic::Ordering;
+    super::plants::PLANT_OPEN_UNDER_THE_HANDLE_LOCK.store(true, Ordering::SeqCst);
+    let finished = an_append_finishes_during_a_cold_open_of_another_slab();
+    super::plants::PLANT_OPEN_UNDER_THE_HANDLE_LOCK.store(false, Ordering::SeqCst);
+    assert!(!finished, "with the open under the handle lock, an append to another slab waits for it");
+}
+
+/// Whether a removed slab left any record on the store, on each store.
+fn what_a_removal_leaves_behind() -> Vec<bool> {
+    let left = std::cell::RefCell::new(Vec::new());
+    on_both(|_, logs| {
+        let backend = new_backend(&logs);
+        backend.append(1, b"buffered, never synced").unwrap();
+        backend.remove(1).unwrap();
+        left.borrow_mut().push(!new_backend(&logs).records(1).unwrap().is_empty());
+    });
+    left.into_inner()
+}
+
+#[test]
+fn a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes() {
+    assert_eq!(what_a_removal_leaves_behind(), vec![false, false]);
+}
+
+#[test]
+fn a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes_goes_red_under_its_plant() {
+    use std::sync::atomic::Ordering;
+    super::plants::PLANT_REMOVE_DELETES_BEFORE_DROPPING_THE_WRITER.store(true, Ordering::SeqCst);
+    let left = what_a_removal_leaves_behind();
+    super::plants::PLANT_REMOVE_DELETES_BEFORE_DROPPING_THE_WRITER.store(false, Ordering::SeqCst);
+    assert!(
+        left.iter().any(|left| *left),
+        "deleting before the writer is dropped lets its close write the buffered bytes back: {left:?}"
+    );
+}
