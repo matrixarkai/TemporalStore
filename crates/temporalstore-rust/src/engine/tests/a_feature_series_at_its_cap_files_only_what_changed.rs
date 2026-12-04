@@ -320,6 +320,20 @@ fn log(engine: &TemporalEngine) -> Vec<crate::wal::WriteAheadLogRecord> {
         .collect()
 }
 
+/// Every delta record of the shard's index log, with the wall-clock fields set to zero: the
+/// meta's `timestamp_ms` and each slab entry's created and updated times.
+fn index_records_without_clocks(engine: &TemporalEngine) -> Vec<crate::index_log::IndexDeltaRecord> {
+    let mut records = engine.index_log_store().read_delta_records(1, 0).unwrap();
+    for meta in records.iter_mut().filter_map(|record| record.meta.as_mut()) {
+        meta.timestamp_ms = 0;
+        for slab in &mut meta.slabs {
+            slab.created_unix_ms = None;
+            slab.updated_unix_ms = None;
+        }
+    }
+    records
+}
+
 #[test]
 fn the_old_and_the_new_filing_store_the_same() {
     const BOUND: usize = 40;
@@ -373,6 +387,15 @@ fn the_old_and_the_new_filing_store_the_same() {
             continue;
         }
         let other = &new_files[name];
+        // The index log's meta records stamp the wall clock (`MetaItem::timestamp_ms`, and the
+        // slab entries' created/updated times), so two runs differ in those bytes. A log that
+        // differs is held to the same length here and compared record by record, clocks
+        // cleared, below.
+        if name.starts_with("indexes/indexlogs/") && bytes != other {
+            assert_eq!(bytes.len(), other.len(), "{name}: the logs differ in length");
+            compared_bytes += bytes.len();
+            continue;
+        }
         let at = bytes.iter().zip(other).position(|(a, b)| a != b);
         assert!(
             at.is_none() && bytes.len() == other.len(),
@@ -383,6 +406,9 @@ fn the_old_and_the_new_filing_store_the_same() {
         compared_bytes += bytes.len();
     }
     assert!(compared_bytes > 100_000, "only {compared_bytes} bytes of files were compared");
+    let (old_records, new_records) = (index_records_without_clocks(&old), index_records_without_clocks(&new));
+    assert!(!old_records.is_empty(), "the index log decoded to no records");
+    assert_eq!(old_records, new_records, "the index logs hold different records");
     let index_log_bytes: usize = old_files
         .iter()
         .filter(|(name, _)| name.starts_with("indexes"))
