@@ -2395,6 +2395,13 @@ jobs:
               engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_write_its_records_only_with_a_frontier_loses_the_hash \
               engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_whose_record_append_fails_leaves_its_buckets_dirty \
               engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_append_after_the_clear_leaves_its_buckets_clean_with_no_record \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::an_untouched_log_with_several_dumps_loads_and_every_field_reads_back \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_hole_between_kept_records_is_healthy_and_every_field_reads_back \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_repeated_record_fails_the_load_naming_both_sequences \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_reordered_pair_fails_the_load_naming_both_sequences \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_reordered_first_pair_fails_the_load_naming_both_sequences \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_planted_log_with_the_check_off_loads_a_repeated_record_without_an_error \
+              engine::tests::the_index_log_reader_refuses_a_sequence_jump::a_planted_log_with_the_check_off_folds_a_reordered_pair_and_reads_stale_values \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::an_install_over_a_shard_with_an_index_log_is_refused_and_changes_nothing \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::an_install_on_a_shard_with_no_index_log_installs_and_every_key_reads_back \
               engine::tests::a_base_install_refuses_a_shard_that_has_an_index_log::the_entries_that_rebase_or_ship_a_log_tail_refuse_an_index_log_and_append_nothing \
