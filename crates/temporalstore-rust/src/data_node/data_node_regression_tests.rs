@@ -48,8 +48,6 @@ mod a_sync_value_once_survives_the_loop;
 mod the_oldest_log_segment_goes_once_a_dump_covers_it;
 #[path = "tests/the_oldest_wal_piece_moves_its_live_values_into_slabs.rs"]
 mod the_oldest_wal_piece_moves_its_live_values_into_slabs;
-#[path = "tests/an_index_log_over_its_floor_drains_through_the_capped_dump.rs"]
-mod an_index_log_over_its_floor_drains_through_the_capped_dump;
 #[path = "tests/an_idle_collection_round_does_not_walk_the_shard.rs"]
 mod an_idle_collection_round_does_not_walk_the_shard;
 #[path = "tests/the_purge_commits_the_index_before_it_destroys.rs"]
@@ -71,8 +69,6 @@ mod the_shard_leadership_source_is_read_without_a_lock;
 mod a_write_checks_the_shard_lifecycle_without_a_lock;
 #[path = "tests/the_evict_stage_runs_the_cache_budget.rs"]
 mod the_evict_stage_runs_the_cache_budget;
-#[path = "tests/a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage.rs"]
-mod a_dirty_bucket_with_no_log_claim_is_dumped_by_the_capped_stage;
 #[path = "tests/no_writer_leaves_a_dirty_bucket_without_a_log_claim.rs"]
 mod no_writer_leaves_a_dirty_bucket_without_a_log_claim;
 #[path = "tests/a_restart_after_releasing_dirty_containers_finds_every_element.rs"]

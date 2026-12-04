@@ -589,6 +589,8 @@ mod a_move_after_capture_keeps_the_buckets_log_claim;
 mod the_index_collection_floor_comes_from_the_claims;
 #[path = "tests/the_index_collector_reads_the_frontier_the_dump_recorded.rs"]
 mod the_index_collector_reads_the_frontier_the_dump_recorded;
+#[path = "tests/a_collection_round_lists_no_dump_manifests.rs"]
+mod a_collection_round_lists_no_dump_manifests;
 #[path = "tests/a_dump_records_its_frontier_in_the_index_log.rs"]
 mod a_dump_records_its_frontier_in_the_index_log;
 
@@ -767,6 +769,12 @@ mod what_a_point_read_costs_without_a_kept_answer;
 mod an_unknown_retention_floor_trims_nothing;
 #[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
 mod a_dump_writes_its_records_without_a_frontier;
+#[path = "tests/a_write_already_in_a_dump_record_is_not_replayed_twice.rs"]
+mod a_write_already_in_a_dump_record_is_not_replayed_twice;
+#[path = "tests/the_index_log_reader_refuses_a_sequence_jump.rs"]
+mod the_index_log_reader_refuses_a_sequence_jump;
+#[path = "tests/a_base_install_refuses_a_shard_that_has_an_index_log.rs"]
+mod a_base_install_refuses_a_shard_that_has_an_index_log;
 #[path = "tests/a_context_node_restored_by_replay_survives_a_dump_and_a_trim.rs"]
 mod a_context_node_restored_by_replay_survives_a_dump_and_a_trim;
 #[path = "tests/a_string_relocated_by_compaction_is_served_at_its_new_address.rs"]

@@ -4827,6 +4827,10 @@ pub(super) struct BlockSlabLiveIndex {
     /// read the shard's live bytes without walking the map. Charged and discharged in the same
     /// two functions that move `by_slab`, and rebuilt by the two that replace it.
     total_live_bytes: u64,
+    /// Exact sum of the per-slab reference tallies, including released buckets.
+    /// Keep overflow debt so a later discharge has the same saturated answer as
+    /// the previous per-slab fold. This is pressure metadata, not a GC grant.
+    total_block_refs: u128,
     /// The store-wide table every change to `by_slab` is forwarded to, as the exact difference it
     /// made. Set only on the index of a shard state the registry holds; see [`SlabLiveSink`].
     sink: SlabLiveSink,
@@ -4879,6 +4883,16 @@ impl Drop for BlockSlabLiveIndex {
 /// stays true on a box that is busy.
 pub static BLOCK_SLAB_LIVE_CHARGES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static INDEX_LIVE_ITEM_BUCKETS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_index_live_item_bucket_visits_for_test() -> u64 {
+    INDEX_LIVE_ITEM_BUCKETS_VISITED.with(|count| count.replace(0))
+}
 
 pub fn block_slab_live_charges() -> u64 {
     BLOCK_SLAB_LIVE_CHARGES.load(std::sync::atomic::Ordering::Relaxed)
@@ -4975,6 +4989,7 @@ impl BlockSlabLiveIndex {
     #[cfg(test)]
     pub(super) fn drop_slab_for_test(&mut self, block_slab_id: u64) {
         if let Some(before) = self.by_slab.remove(&block_slab_id) {
+            self.total_block_refs = self.total_block_refs.saturating_sub(u128::from(before.block_refs));
             self.forward(block_slab_id, before, SlabLiveTally::default());
         }
     }
@@ -4996,6 +5011,7 @@ impl BlockSlabLiveIndex {
         tally.bytes = tally.bytes.saturating_add(address.length());
         let after = *tally;
         self.total_live_bytes = self.total_live_bytes.saturating_add(address.length());
+        self.total_block_refs += u128::from(after.block_refs - before.block_refs);
         self.forward(block_slab_id, before, after);
     }
 
@@ -5042,6 +5058,7 @@ impl BlockSlabLiveIndex {
         tally.bytes = tally.bytes.saturating_sub(address.length());
         let after = *tally;
         self.total_live_bytes = self.total_live_bytes.saturating_sub(discharged);
+        self.total_block_refs = self.total_block_refs.saturating_sub(u128::from(before.block_refs - after.block_refs));
         if tally.block_refs == 0 && tally.bytes == 0 {
             // A slab nothing points at any more is ABSENT, not zero. Keeping the entry would grow
             // this map with every slab the store ever rolled, and the caller that wants a zero for
@@ -5240,9 +5257,7 @@ impl BlockSlabLiveIndex {
     }
 
     pub(super) fn total_block_refs(&self) -> u64 {
-        self.by_slab
-            .values()
-            .fold(0_u64, |sum, tally| sum.saturating_add(tally.block_refs))
+        u64::try_from(self.total_block_refs).unwrap_or(u64::MAX)
     }
 
     /// Declare the tally derived, without replacing it.
@@ -5274,6 +5289,7 @@ impl BlockSlabLiveIndex {
             self.forward(block_slab_id, before, SlabLiveTally::default());
         }
         self.total_live_bytes = 0;
+        self.total_block_refs = 0;
         self.stale.clear();
         self.stale_bytes_by_cause = [0; 3];
         self.stale_slabs_pruned = 0;
@@ -5292,6 +5308,7 @@ impl BlockSlabLiveIndex {
     /// to it would delete true records every time the drift check ran. `clear` is how the retired
     /// set is emptied, and it is called where the index is actually replaced.
     pub(super) fn reset_from(&mut self, tallies: BTreeMap<u64, SlabLiveTally>) {
+        self.total_block_refs = tallies.values().map(|tally| u128::from(tally.block_refs)).sum::<u128>();
         self.total_live_bytes = tallies
             .values()
             .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
@@ -13648,19 +13665,26 @@ impl ShardState {
         self.dirty_objects.contains(object_key)
     }
 
-    /// The index items the shard holds: every block its resident buckets index. What the
-    /// index-log collection's trigger weighs against the log's length.
+    /// The block references the shard holds, including released buckets when the
+    /// existing all-model tally is ready. Used only to weigh Index-log pressure.
     ///
-    /// One pass over the buckets -- no total is maintained yet, so the collection asks for this
-    /// only past its cheap exits (a log under the byte threshold, an unknown floor). A RELEASED
-    /// bucket's blocks are not in memory and are not counted, which reads the log as less live
-    /// than it is: the round may come sooner than it needs to, never remove more, because what it
-    /// removes is still bounded by the retain floor.
+    /// A release empties resident block indexes but does not retire their references.
+    /// Ready pressure therefore cannot shrink merely because memory was released.
+    /// An unknown tally retains the existing resident walk rather than treating
+    /// its default zero as a known empty shard. TTL-only rows are not counted by
+    /// this block/reference estimate; neither path grants retirement authority.
     pub(crate) fn index_live_item_count(&self) -> u64 {
+        if self.bucket_index.block_slab_live.is_ready() {
+            return self.bucket_index.block_slab_live.total_block_refs();
+        }
         self.bucket_index
             .bucket_map
             .iter()
-            .map(|(_, bucket)| bucket.block_index.len() as u64)
+            .map(|(_, bucket)| {
+                #[cfg(test)]
+                INDEX_LIVE_ITEM_BUCKETS_VISITED.with(|count| count.set(count.get().saturating_add(1)));
+                bucket.block_index.len() as u64
+            })
             .sum()
     }
 

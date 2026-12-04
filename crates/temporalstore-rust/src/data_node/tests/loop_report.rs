@@ -1857,7 +1857,7 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
         ..quiet.clone()
     };
     let cursor = || {
-        runtime.inner.reap_cursors.lock().unwrap().get(&1).copied().flatten()
+        runtime.inner.engine.metrics_reap_cursor_for_test(1)
     };
     // A fresh state's first slot falls due a sixth of a period from now: nothing is due yet.
     let mut idle = ShardRoundState::new(std::time::Instant::now(), period);
@@ -2514,5 +2514,45 @@ fn index_collection_runs_on_the_first_tick_its_log_reaches_the_floor() {
         ran.iter().any(|(slot, _)| *slot == HeavySlot::IndexGc),
         "the index log reached its floor after {index} writes and index collection did not run on a \
          tick no period was due"
+    );
+}
+
+/// EVERY TICK IS COUNTED AND TIMED AS A WHOLE, an idle one included. The whole-tick figure is the
+/// loop's round time (`storage_manager_round_us_*`), and the top-level stage rows tile inside it.
+/// Planted fault: counting a tick only when a heavy slot ran reads 0 here on a quiet shard.
+#[test]
+fn every_tick_is_counted_and_timed_as_a_whole() {
+    use crate::data_node::round_budget::ShardRoundState;
+    let period = std::time::Duration::from_secs(600);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 8);
+    let options = StorageManagerOptions::default();
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    let before = runtime.stats();
+    const TICKS: u64 = 5;
+    for _ in 0..TICKS {
+        runtime.run_storage_manager_tick(1, &options, &mut state, period);
+    }
+    let after = runtime.stats();
+    assert_eq!(
+        after.storage_manager_round_runs - before.storage_manager_round_runs,
+        TICKS,
+        "every tick is a round of the series, one that found nothing to do included"
+    );
+    assert!(
+        after.storage_manager_round_us_total > before.storage_manager_round_us_total,
+        "the ticks took time and the whole-tick figure did not move"
+    );
+    assert!(after.storage_manager_round_us_max <= after.storage_manager_round_us_total);
+    let staged_us: u64 = after
+        .storage_manager_stage_timing
+        .iter()
+        .filter(|(stage, _)| !stage.contains('.'))
+        .map(|(_, timing)| timing.total_us)
+        .sum();
+    assert!(
+        staged_us <= after.storage_manager_round_us_total,
+        "the top-level stages sum to {staged_us} us against {} us of whole-tick time",
+        after.storage_manager_round_us_total
     );
 }

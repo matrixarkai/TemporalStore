@@ -378,7 +378,7 @@ impl TemporalEngine {
         self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None)
     }
 
-    pub(super) fn create_bucket_dump_manifest_and_clear(
+    pub(crate) fn create_bucket_dump_manifest_and_clear(
         &self,
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
@@ -801,7 +801,7 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
         // A successful physical manifest can carry forward validated scan progress.
         // Its own periodic planner must still authorize a cut before adoption.
-        let published = self.checkpoint_publications.publish_with_catalog_prefix(&publication, || {
+        let publish_capture = || {
             if let Some(proof) = &mut wal_proof {
                 proof.arm_adoption();
             }
@@ -817,9 +817,13 @@ impl TemporalEngine {
             if let Some(growth) = &captured_growth {
                 self.wal_store.mark_dumped_through(growth);
             }
-            let prefix = None;
-            Ok((metadata, prefix))
-        }).map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
+            Ok(metadata)
+        };
+        let published = if completion.is_some() {
+            self.checkpoint_publications.publish_dump_capture(&publication, publish_capture)
+        } else {
+            self.checkpoint_publications.publish(&publication, publish_capture)
+        }.map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
         let Some(metadata) = published else {
             return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
         };
@@ -973,11 +977,22 @@ impl TemporalEngine {
                     claims_frontier_wal_sequence = frontier.wal_sequence,
                     "dump: records appended"
                 );
-                self.index_log_store
-                    .set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
-                    .map_err(|err| Status::error("slot_dump_failed", format!(
-                        "dumped frontier could not be recorded in the index log: {err}"
-                    )))?;
+                let published = self.checkpoint_publications.publish_dump_frontier(&publication, || {
+                    let (sequence, root) = self.index_log_store.set_dumped_frontier_for_gc(
+                        shard_id, wal_sequence, frontier.index_log_sequence,
+                    ).map_err(|err| std::io::Error::other(err.to_string()))?;
+                    Ok((sequence, root))
+                }).map_err(|err| Status::error("slot_dump_failed", format!(
+                    "dumped frontier could not be recorded in the index log: {err}"
+                )))?;
+                if published.is_none() {
+                    // Preserve the old conservative record path after an unrelated publication;
+                    // it must not confer a new owner/root authority from the old capture.
+                    self.index_log_store.set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
+                        .map_err(|err| Status::error("slot_dump_failed", format!(
+                            "dumped frontier could not be recorded in the index log: {err}"
+                        )))?;
+                }
             } else {
                 // NO FRONTIER ANSWERED: the records were appended before the clear (above), so they
                 // are written whatever the claims could say. The frontier stays unrecorded; the last

@@ -171,3 +171,36 @@ fn the_in_memory_slab_figures_never_call_a_slab_stale_that_the_tally_omits() {
         "CONTROL: the plant must make the omitted sealed slab read stale, or the guard proves nothing"
     );
 }
+
+/// THE PER-SLAB ROW AND ITS TWO QUESTIONS. A slab with nothing live has dead space and nothing to
+/// move; one with live blocks that total less than its records has both; one whose live bytes equal
+/// its records has neither. The tally counts stored lengths, so the records' total it is held
+/// against is the stored one.
+#[test]
+fn a_slab_row_tells_dead_space_from_something_worth_moving() {
+    let row = |live_refs, live_bytes, stored_record_bytes| crate::engine::slab_figures::SlabLiveRow {
+        block_slab_id: 1,
+        live_refs,
+        live_bytes,
+        stored_record_bytes,
+    };
+    assert!(row(0, 0, 20).has_dead_space() && !row(0, 0, 20).is_relocatable());
+    assert!(row(3, 10, 20).has_dead_space() && row(3, 10, 20).is_relocatable());
+    assert!(!row(3, 20, 20).has_dead_space() && !row(3, 20, 20).is_relocatable());
+}
+
+/// THE ROWS ANSWER FROM MEMORY WHILE EVERY SLAB IS NAMED, AND DECLINE THE MOMENT ONE IS NOT. The
+/// same rule as the figures: a slab the tally omits may be stale, and only the authoritative walk
+/// may say so.
+#[test]
+fn the_slab_rows_decline_when_the_tally_omits_a_slab() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let ids = physical(&engine);
+    engine.block_store.roll_slab().unwrap();
+    let pending = engine.block_store.append(&[9; 64]).unwrap().block_slab_id();
+    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]));
+    assert!(engine.sealed_slab_live_rows(1).is_some(), "CONTROL: every slab is named or pinned");
+    engine.forget_tally_slab_for_test(1, ids[0]);
+    assert!(engine.sealed_slab_live_rows(1).is_none(), "a slab the tally omits was answered for");
+}

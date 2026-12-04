@@ -8,6 +8,10 @@ use std::path::Path;
 
 use super::record::{encode_slab_owner, slab_owner, OWNED_SLAB_HEADER_LEN};
 
+#[cfg(test)]
+#[path = "owned_directory_tests.rs"]
+mod published_directory_tests;
+
 #[derive(Debug, Default)]
 pub(super) struct OwnedWriterEntry {
     writer: Mutex<OwnedWriter>,
@@ -27,7 +31,8 @@ impl std::ops::Deref for OwnedWriterEntry {
 
 #[derive(Debug)]
 pub(super) struct OwnedWriterDirectory {
-    state: std::sync::RwLock<OwnedWriterDirectoryState>,
+    state: arc_swap::ArcSwap<OwnedWriterDirectoryState>,
+    writer: Mutex<()>,
     #[cfg(test)]
     reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -46,7 +51,7 @@ pub(super) struct OwnedWriterDirectory {
     accounting_entry_visits: std::sync::atomic::AtomicUsize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct OwnedWriterDirectoryState {
     writers: BTreeMap<u64, Arc<OwnedWriterEntry>>,
     options: BlockStoreOptions,
@@ -57,6 +62,40 @@ struct OwnedWriterDirectoryState {
     unadopted: BTreeSet<u64>,
     /// Shards whose load adopted their slabs in this store's lifetime.
     adopted: BTreeSet<u64>,
+}
+
+struct OwnedWriterDirectoryWrite<'a> {
+    directory: &'a OwnedWriterDirectory,
+    next: Option<OwnedWriterDirectoryState>,
+    writer: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl std::ops::Deref for OwnedWriterDirectoryWrite<'_> {
+    type Target = OwnedWriterDirectoryState;
+    fn deref(&self) -> &Self::Target { self.next.as_ref().expect("directory write is unpublished") }
+}
+
+impl std::ops::DerefMut for OwnedWriterDirectoryWrite<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.next.as_mut().expect("directory write is unpublished")
+    }
+}
+
+impl Drop for OwnedWriterDirectoryWrite<'_> {
+    fn drop(&mut self) {
+        let next = self.next.take();
+        // Never publish an interrupted mutation. Dropping the writer below preserves poison.
+        let (displaced, abandoned) = if std::thread::panicking() {
+            (None, next)
+        } else {
+            let next = next.expect("directory write publishes once");
+            (Some(self.directory.state.swap(Arc::new(next))), None)
+        };
+        // Publication remains serialized; file/lease teardown of the old map does not.
+        drop(self.writer.take());
+        drop(displaced);
+        drop(abandoned);
+    }
 }
 
 impl OwnedWriterDirectoryState {
@@ -76,9 +115,10 @@ impl OwnedWriterDirectory {
         unadopted: BTreeSet<u64>,
     ) -> Self {
         Self {
-            state: std::sync::RwLock::new(OwnedWriterDirectoryState {
+            state: arc_swap::ArcSwap::from_pointee(OwnedWriterDirectoryState {
                 writers: BTreeMap::new(), options, recovery_error, unadopted, adopted: BTreeSet::new(),
             }),
+            writer: Mutex::new(()),
             #[cfg(test)]
             reads: Default::default(),
             #[cfg(test)]
@@ -98,16 +138,21 @@ impl OwnedWriterDirectory {
         }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, OwnedWriterDirectoryState> {
+    fn read(&self) -> arc_swap::Guard<Arc<OwnedWriterDirectoryState>> {
+        // One coherent admission/options/membership snapshot; no publisher lock is taken.
         #[cfg(test)]
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.state.read().expect("owned writer directory lock poisoned")
+        assert!(!self.writer.is_poisoned(), "owned writer directory lock poisoned");
+        self.state.load()
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, OwnedWriterDirectoryState> {
+    fn write(&self) -> OwnedWriterDirectoryWrite<'_> {
         #[cfg(test)]
         self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.state.write().expect("owned writer directory lock poisoned")
+        let writer = self.writer.lock().expect("owned writer directory lock poisoned");
+        // Cold membership changes copy the map, preserving every existing writer identity.
+        let next = self.state.load().as_ref().clone();
+        OwnedWriterDirectoryWrite { directory: self, next: Some(next), writer: Some(writer) }
     }
 
     pub(super) fn check_admission(&self) -> Result<(), BlockStoreError> {
@@ -2507,7 +2552,7 @@ mod tests {
         });
         outcome.0.unwrap();
         assert!(outcome.1.unwrap().unwrap().is_none());
-        assert_eq!(outcome.2, (0, 1, 0, 1), "actual catalog/read-directory/write-directory/writer attempts");
+        assert_eq!(outcome.2, (0, 1, 0, 1), "catalog locks/directory snapshots/directory writes/writer locks");
         assert!(outcome.3, "the real catalog consumer must await explicit release");
         outcome.4.unwrap();
         assert_eq!(fs::read(cursor_path(root.path(), 7)).unwrap(), cursor);

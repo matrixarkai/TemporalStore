@@ -337,6 +337,29 @@ fn index_records_without_clocks(engine: &TemporalEngine) -> Vec<crate::index_log
 #[test]
 fn the_old_and_the_new_filing_store_the_same() {
     const BOUND: usize = 40;
+    const CLOCK: u64 = 1_700_000_000_000;
+    let _clock = crate::test_clock::pin_now_ms(CLOCK);
+    {
+        let _nested = crate::test_clock::pin_now_ms(CLOCK + 1);
+        assert_eq!(crate::test_clock::now_ms(), Some(CLOCK + 1));
+    }
+    assert_eq!(crate::test_clock::now_ms(), Some(CLOCK));
+    {
+        let root = tempfile::tempdir().unwrap();
+        let wal = crate::wal::LocalWriteAheadLogStore::new(root.path());
+        wal.disable_background_flush_for_test();
+        let (record, id) = wal.append_with_sync_reporting(91,
+            Command::StringSet { key: "clock-input".into(), value: vec![7; 16] }, false).unwrap();
+        assert!(record.outcomes.is_empty());
+        assert_eq!(record.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(CLOCK));
+        wal.flush(91).unwrap();
+        let bytes = wal.read_frame_at_log_id(91, id).unwrap().unwrap();
+        let stored = crate::wal::decode_wal_line(&bytes).unwrap();
+        assert!(stored.outcomes.is_empty());
+        assert_eq!(stored.command, record.command);
+        assert_eq!(stored.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(CLOCK),
+            "the command-replay wire path must retain the actual supplied clock");
+    }
     let dir_old = tempfile::tempdir().unwrap();
     let dir_new = tempfile::tempdir().unwrap();
     let old = open(dir_old.path(), BOUND);
@@ -366,12 +389,26 @@ fn the_old_and_the_new_filing_store_the_same() {
     assert_eq!(old_log.len(), new_log.len());
     assert!(old_log.len() >= 150, "the log holds {} records", old_log.len());
     let mut outcome_items = 0usize;
+    let mut elided_clocks = 0usize;
     for (n, (a, b)) in old_log.iter().zip(&new_log).enumerate() {
+        // Outcome replay uses recorded absolute effects; only command replay reads this stamp.
+        let expected = if a.outcomes.is_empty() { CLOCK } else { 0 };
+        elided_clocks += usize::from(!a.outcomes.is_empty());
+        assert_eq!(a.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(expected), "old record {n}");
+        assert_eq!(b.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(expected), "new record {n}");
         assert_eq!(a.outcomes, b.outcomes, "record {n}: the outcome items differ");
         assert_eq!(a.command, b.command, "record {n}: the command differs");
         outcome_items += a.outcomes.len();
     }
     assert!(outcome_items > 400, "only {outcome_items} outcome items were compared");
+    assert!(elided_clocks > 0, "the actual outcome-only clock-elision path must run");
+    for engine in [&old, &new] {
+        let meta: Vec<_> = engine.index_log_store.read_delta_records(1, 0).unwrap()
+            .into_iter().filter_map(|record| record.meta).collect();
+        assert!(!meta.is_empty(), "the clock control must exercise real Index metadata");
+        assert!(meta.iter().all(|item| item.timestamp_ms == CLOCK),
+            "both engines must encode the same supplied metadata clock");
+    }
     // THE FILES: the index log the writes appended (every delta record, key-state blobs and
     // all) and the block slabs, byte for byte.
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
@@ -415,8 +452,7 @@ fn the_old_and_the_new_filing_store_the_same() {
         .map(|(_, bytes)| bytes.len())
         .sum();
     assert!(index_log_bytes > 50_000, "the index log held only {index_log_bytes} bytes");
-    // AND AFTER A FLUSH, the stored index image. (The flush stamps a time into the image, so a
-    // difference is reported with where it is rather than failing on the stamp alone.)
+    // The same input clock remains pinned through the full-image flush as well.
     old.flush_shard_index(1);
     new.flush_shard_index(1);
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
