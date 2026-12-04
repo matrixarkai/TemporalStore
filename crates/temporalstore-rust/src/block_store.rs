@@ -2498,6 +2498,19 @@ fn slab_log_cursor_is_planted() -> bool {
     false
 }
 
+/// Test-only: the open of a log store reconciles its slab rows against slab files, as a file store does.
+#[cfg(test)]
+pub(crate) static PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+fn slab_log_open_is_planted() -> bool {
+    PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(test))]
+fn slab_log_open_is_planted() -> bool {
+    false
+}
+
 fn latest_sealed_legacy_slab_with(
     slabs: &SlabCatalog,
     mut is_file: impl FnMut(u64) -> bool,
@@ -2564,7 +2577,10 @@ impl BlockStore {
         // counter here used to mean reading every block header in every slab to work out one
         // integer -- on a live-store copy, the bulk of a steady-state open.
         let next_block_id = 0;
-        let reconciled = if namespace_error.is_none() && root_is_dir {
+        // A log store has no slab files, so the walk that gives up every row whose file is absent
+        // would give up all of them. Its rows are the record of what exists, and are kept as read.
+        let reconcile_rows_against_files = !options.slab_log || slab_log_open_is_planted();
+        let reconciled = if namespace_error.is_none() && root_is_dir && reconcile_rows_against_files {
             slab_manifest::reconcile_with_identity(&root, &mut slabs, &namespace)
         } else { Ok(Default::default()) };
         let (reconciled, mut recovery_error) = match reconciled {
