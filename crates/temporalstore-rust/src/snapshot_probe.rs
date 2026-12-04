@@ -273,3 +273,18 @@ pub fn counts() -> SnapshotCounts {
         engine_publishes: ENGINE_PUBLISHES.with(Cell::get),
     }
 }
+
+thread_local! {
+    /// Store-wide durability barriers (`BlockStore::sync_durable`) run on this thread.
+    static STORE_WIDE_BARRIERS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A store-wide barrier ran: it takes every shard's writer lock to stage and to finish its sync.
+pub fn note_store_wide_barrier() {
+    STORE_WIDE_BARRIERS.with(|count| count.set(count.get() + 1));
+}
+
+/// How many store-wide barriers this thread has run.
+pub fn store_wide_barriers() -> u64 {
+    STORE_WIDE_BARRIERS.with(Cell::get)
+}

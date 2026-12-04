@@ -2487,6 +2487,33 @@ jobs:
             fi
           done
 
+      - name: cargo test (fenced log flag, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            durable_log::tests::a_log_reports_the_fence_it_lost_without_taking_its_lock \
+            durable_log::tests::a_plain_append_failure_does_not_report_a_fence \
+            durable_log::tests::a_read_only_log_is_never_fenced \
+            block_store::durable_slab_backend::tests::a_backend_reports_the_fence_one_of_its_writers_lost \
+            block_store::durable_slab_mode_tests::a_healthy_store_reports_no_fenced_shard_log_in_either_mode
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/fenced-log-flag.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/fenced-log-flag.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/fenced-log-flag.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/fenced-log-flag.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/fenced-log-flag.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/fenced-log-flag.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/fenced-log-flag.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
       - name: Batch WAL durability checks
         timeout-minutes: 30
         run: |
@@ -3256,6 +3283,8 @@ jobs:
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_load_planted_to_skip_a_string_relocation_without_a_row_leaves_the_strings_at_their_old_address \
               engine::recovery_sweep_compact::merge_scan_tests::every_field_of_a_merged_hash_reads_back_after_a_dump_without_a_base_and_a_reopen \
               engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_dumped_hash_reopens_on_its_old_blocks \
+              data_node::compaction_stage::compaction_idle_walk_tests::idle_ticks_with_nothing_relocatable_read_no_directory \
+              data_node::compaction_stage::compaction_idle_walk_tests::with_the_memory_answer_planted_away_every_idle_tick_walks \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
               block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
               block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \
@@ -4506,6 +4535,28 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-roll.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (a finishing slab round syncs only its own shard, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A round that moves a slab's last live blocks off it ends with a durability barrier. It is
+          # the shard's own (plus the shared writer's), so no other shard's writer lock is taken while
+          # the shard collects; the control puts the store-wide barrier back and must count one.
+          # Pinned by exact name.
+          for t in \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_finishing_slab_round_runs_no_store_wide_barrier \
+            engine::recovery_sweep_compact::compaction_slice_copy_tests::with_the_planted_store_wide_barrier_a_finishing_round_counts_one
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-round-barrier.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-round-barrier.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-round-barrier.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |

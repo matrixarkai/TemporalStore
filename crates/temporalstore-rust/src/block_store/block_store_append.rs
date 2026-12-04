@@ -66,6 +66,8 @@ impl BlockStore {
     pub fn sync_durable(&self) -> Result<(), BlockStoreError> {
         #[cfg(test)]
         crate::snapshot_probe::note_io_under_guard();
+        #[cfg(test)]
+        crate::snapshot_probe::note_store_wide_barrier();
         self.check_legacy_writer_callback()?;
         let owned_writers = self.owned_directory.snapshot()?;
         self.sync_durable_writers(owned_writers, true)

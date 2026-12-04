@@ -2556,3 +2556,68 @@ fn every_tick_is_counted_and_timed_as_a_whole() {
         after.storage_manager_round_us_total
     );
 }
+
+/// Measurement harness, not a gate: what a writer waits while the storage tick loop runs beside it
+/// and while it does not, on the same seeded shard shape. `--ignored --nocapture`, one test thread.
+///
+/// `LOOP_KEYS` seeds the shard (default 20000), `WL_SECONDS` is each phase's length (default 10) and
+/// `WL_TICK_MS` is the loop's tick (default 30, the shipped value). Three phases, each on a freshly
+/// seeded shard: `off` (no loop), `on` (the loop started through the supervisor the data server
+/// uses) and `off-again`, so a difference that is only the order of the phases shows as `off` and
+/// `off-again` disagreeing. The writer is the stall probe's: one string write, then 200 us of rest,
+/// so its writes keep dirtying the shard and the loop has real work. One line per phase:
+/// `P <phase> writes p50 p99 p999 max` (microseconds per write, a write is charged to the moment it
+/// began), then the loop's own whole-tick figures for the `on` phase.
+#[test]
+#[ignore]
+fn what_a_writer_waits_with_the_tick_loop_running_and_not() {
+    let env = |name: &str, default: usize| {
+        std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+    };
+    let keys = env("LOOP_KEYS", 20_000);
+    let seconds = env("WL_SECONDS", 10) as u64;
+    let tick_ms = env("WL_TICK_MS", 30) as u64;
+    for (phase, with_loop) in [("off", false), ("on", true), ("off-again", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = seeded_runtime(dir.path(), keys);
+        let engine = std::sync::Arc::new(runtime.engine());
+        let before = runtime.stats();
+        let (stall, ()) = crate::engine::writer_stall_probe::measure_writer_stall_with(&engine, 1, || {
+            let scheduler = with_loop.then(|| {
+                runtime.start_storage_manager_tick_scheduler_for_all_shards(
+                    std::time::Duration::from_millis(tick_ms),
+                    std::time::Duration::from_secs(600),
+                    StorageManagerOptions::default(),
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            if let Some(scheduler) = scheduler {
+                scheduler.stop();
+            }
+        });
+        let all = stall.window_stalls(&[("all".to_string(), 0, stall.round_us as u64)]);
+        let all = &all[0];
+        let mut waits: Vec<u128> = stall
+            .samples
+            .iter()
+            .filter(|s| s.started_us >= stall.round_start_us && s.started_us < stall.round_start_us + stall.round_us)
+            .map(|s| s.wait_us)
+            .collect();
+        waits.sort_unstable();
+        eprintln!(
+            "P {phase:<10} keys={keys} tick_ms={tick_ms} writes={:<8} p50={:>6} us p99={:>7} us p999={:>8} us max={:>9} us",
+            all.writes,
+            all.p50_us,
+            all.p99_us,
+            crate::engine::writer_stall_probe::percentile_us(&waits, 999),
+            all.max_wait_us
+        );
+        let after = runtime.stats();
+        eprintln!(
+            "      {phase:<10} loop whole-tick runs={} total={} us max={} us",
+            after.storage_manager_round_runs.saturating_sub(before.storage_manager_round_runs),
+            after.storage_manager_round_us_total.saturating_sub(before.storage_manager_round_us_total),
+            after.storage_manager_round_us_max
+        );
+    }
+}

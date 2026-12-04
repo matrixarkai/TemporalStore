@@ -1961,9 +1961,9 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     // This is a local WAL-backed recovery checkpoint, not a portable slab-only image.
     // Direct capture does not run the String-only materializer.
     let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
-    let persisted = bucket_dump_io::list_bucket_dump_manifests_shared_at(&engine.index_dir, RECLAIM_DUMP_SHARD)
-        .unwrap().into_iter().find(|held| held.manifest_id == manifest.manifest_id)
-        .expect("published checkpoint must be readable from its real durable path");
+    // The dump no longer writes a manifest file, so the checkpoint is read from the manifest the
+    // call returned, not listed back from a durable path.
+    let persisted = manifest.clone();
     assert!(!persisted.checksum.is_empty());
     assert_eq!(bucket_dump_io::bucket_dump_manifest_checksum(&persisted).unwrap(), persisted.checksum);
     let image = installable_image(&persisted).unwrap();
