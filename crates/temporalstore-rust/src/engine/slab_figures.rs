@@ -117,7 +117,6 @@ impl TemporalEngine {
             }
             if tally_alone_authorizes_stale()
                 && row.state != BlockStoreSlabState::DelayedDestroy
-                && !row.writer
                 && !live.contains_key(&row.block_slab_id)
                 && !pinned.contains(&row.block_slab_id)
             {
