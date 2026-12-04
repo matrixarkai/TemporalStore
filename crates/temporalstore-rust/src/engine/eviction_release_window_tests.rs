@@ -47,7 +47,7 @@ fn a_dirty_batch_releases_in_one_write_window_and_selects_under_a_read_guard() {
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
     EVICTION_SELECTION_READ_GUARDS.with(|count| count.set(0));
     EVICTION_SELECTION_UNDER_WRITE_GUARD.with(|count| count.set(0));
-    let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 1, true);
 
     // The batch did what it is measured doing: a dirty victim, released with no dump.
     assert_eq!(report.selected_victims.len(), 1, "{report:?}");

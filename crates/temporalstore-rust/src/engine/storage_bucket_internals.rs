@@ -12236,7 +12236,7 @@ fn eviction_drops_detached_index_after_releasing_its_owner() {
             worker.join().unwrap();
         }));
     });
-    let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 1, true);
     assert_eq!(report.bucket_index_buckets_released, 1);
     assert_eq!(report.bucket_index_blocks_released, 1);
     assert!(report.dump_manifest_ids.is_empty());
@@ -12327,7 +12327,7 @@ fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
                 });
             }
         }
-        let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+        let report = engine.apply_storage_eviction(1, 0, 1, true);
         if matches!(case, Case::FailedDump) {
             std::fs::remove_file(&manifest_dir).unwrap();
             if saved {
