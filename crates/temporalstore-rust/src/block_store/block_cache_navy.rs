@@ -48,6 +48,7 @@ type Handle = *mut c_void;
 type Key = *const c_char;
 type GetOwned = unsafe extern "C" fn(Handle, Key, usize, *mut NavyOwnedValue) -> c_int;
 type GetOwnedBatch = unsafe extern "C" fn(Handle, *const NavyRead, usize, *mut NavyOwnedValue) -> c_int;
+type OpenLayout = unsafe extern "C" fn(Key, u64, bool, u32, u32, *mut c_char, usize) -> Handle;
 type ReleaseOwned = unsafe extern "C" fn(Handle);
 
 #[repr(C)]
@@ -277,22 +278,28 @@ impl NavyStore {
 
     pub(super) fn open(file: &Path, capacity: usize, bridge: &Path) -> Result<Self, String> {
         let alignment = validate_io_alignment(file)?;
-        let mut store = Self::open_file(file, capacity, bridge, true, alignment, configured_region_bytes()?)?;
+        let region_bytes = configured_region_bytes()?;
+        let library = Self::load_bridge(bridge)?;
+        let mut store = Self::open_file(file, capacity, library, true, alignment, region_bytes)?;
         store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
         Ok(store)
     }
 
-    fn open_file(
-        file: &Path, capacity: usize, bridge: &Path, fresh: bool, alignment: u32, region_bytes: u32,
-    ) -> Result<Self, String> {
+    fn load_bridge(bridge: &Path) -> Result<Arc<Library>, String> {
         if !bridge.is_absolute() {
             return Err("TS_BLOCK_CACHE_CACHELIB_LIBRARY must be an absolute path".into());
         }
+        unsafe { Library::open(Some(bridge), RTLD_NOW | RTLD_LOCAL) }
+            .map(Arc::new)
+            .map_err(|error| format!("could not load Navy bridge {}: {error}", bridge.display()))
+    }
+
+    fn open_file(
+        file: &Path, capacity: usize, library: Arc<Library>, fresh: bool, alignment: u32, region_bytes: u32,
+    ) -> Result<Self, String> {
         #[cfg(any(test, feature = "navy-recovery"))]
         let device_path = file.to_path_buf();
         let file = CString::new(file.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
-        let library = unsafe { Library::open(Some(bridge), RTLD_NOW | RTLD_LOCAL) }
-            .map_err(|error| format!("could not load Navy bridge {}: {error}", bridge.display()))?;
         macro_rules! symbol {
             ($name:literal) => {{
                 let name = concat!("ts_navy_v1_", $name, "\0");
@@ -324,8 +331,7 @@ impl NavyStore {
             .map(|symbol| *symbol);
         let mut error = [0; 1024];
         let handle = if region_bytes != DEFAULT_REGION_BYTES {
-            let open: unsafe extern "C" fn(Key, u64, bool, u32, u32, *mut c_char, usize) -> Handle =
-                symbol!("open_layout");
+            let open: OpenLayout = symbol!("open_layout");
             unsafe { open(file.as_ptr(), capacity as u64, fresh, alignment, region_bytes, error.as_mut_ptr(), error.len()) }
         } else if alignment == 4096 {
             let open: unsafe extern "C" fn(Key, u64, bool, *mut c_char, usize) -> Handle = symbol!("open");
@@ -369,7 +375,7 @@ impl NavyStore {
             device_path,
             #[cfg(any(test, feature = "navy-recovery"))]
             device_identity,
-            _library: Arc::new(library),
+            _library: library,
         })
     }
 
@@ -784,24 +790,31 @@ impl RecoverableNavy {
             region_namespace = format!("{namespace}:region{region_bytes}");
             &region_namespace
         };
+        // Check required recovery capabilities before consuming the clean marker.
+        let library = NavyStore::load_bridge(bridge).map_err(CacheError::InvalidConfig)?;
+        if unsafe { library.get::<unsafe extern "C" fn(Handle) -> c_int>(b"ts_navy_v1_persist\0") }.is_err() {
+            return Err(CacheError::InvalidConfig("Navy recovery needs a bridge with persistence support".into()));
+        }
+        if region_bytes != DEFAULT_REGION_BYTES
+            && unsafe { library.get::<OpenLayout>(b"ts_navy_v1_open_layout\0") }.is_err()
+        {
+            return Err(CacheError::InvalidConfig("Custom Navy regions need a bridge with layout support".into()));
+        }
         let manifest = take_clean_key_manifest(&lease, namespace, device)?;
         let reopened = manifest.and_then(|manifest| {
-            let mut store = NavyStore::open_file(device, capacity, bridge, false, alignment, region_bytes).ok()?;
+            let mut store = NavyStore::open_file(device, capacity, Arc::clone(&library), false, alignment, region_bytes).ok()?;
             store.compact_keys = manifest.compact_keys;
             Some((store, manifest.keys))
         });
         let (store, keys, recovered) = match reopened {
             Some((store, keys)) => (store, keys, true),
             None => {
-                let mut store = NavyStore::open_file(device, capacity, bridge, true, alignment, region_bytes)
+                let mut store = NavyStore::open_file(device, capacity, library, true, alignment, region_bytes)
                     .map_err(std::io::Error::other)?;
                 store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
                 (store, Vec::new(), false)
             }
         };
-        if store.persist.is_none() {
-            return Err(CacheError::InvalidConfig("Navy recovery needs a bridge with persistence support".into()));
-        }
         let mut inventory = RecoveryKeys::new(key_limit);
         for key in keys {
             inventory.remember(&key);
