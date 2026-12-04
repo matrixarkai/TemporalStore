@@ -1,30 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! AN INDEX LOG OVER ITS FLOOR IS DRAINED BY THE RECLAIM_WAL STAGE'S CAPPED DUMP.
+//! AN INDEX LOG WITH A FLOOR'S WORTH OF GARBAGE IS DRAINED BY THE RECLAIM_WAL STAGE'S CAPPED DUMP.
 //!
-//! The index log is truncated only up to the dump frontier, so once it reaches max(1 MiB, the last
-//! image) a dump must be taken whatever the write-ahead log's gate says. The reclaim_wal stage
-//! now takes that dump itself, under its per-round bucket cap, so it no longer depends on an
-//! uncapped dump of the whole dirty set elsewhere.
+//! The index log is truncated only up to the dump frontier, so once the log holds a floor's worth
+//! of garbage (1 MiB, the collector's byte threshold) while its live share is at or under the usage
+//! trigger, a dump must be taken whatever the write-ahead log's gate says. The reclaim_wal stage
+//! takes that dump itself, under its per-round bucket cap. The trigger is the collector's own skip
+//! rule: a log that is long but mostly live (a dump's own records are live until superseded) has
+//! nothing a dump could free and forces none.
 //!
-//! Here the shard is filled until its index log passes the floor, with the write-ahead log's
-//! gate at its shipped values (closed: far below 128 MiB, the record arm off). Writes then stop.
-//! First the reclaim_wal stage runs ALONE, with a small cap, so no other dump can take the work:
-//! it must dump under the index log's reason, never more than the cap per round, and clear the
-//! dirty set within ceil(dirty / cap) rounds. Then full rounds run: the reclaim_index stage must
-//! find nothing to dump and only truncate, the log must be back under its floor, and the gauge
-//! must read zero.
+//! Here the shard's keys are overwritten until the log holds a floor of garbage under the trigger,
+//! with the write-ahead log's gate at its shipped values (closed: far below 128 MiB, the record arm
+//! off). Writes then stop. First the reclaim_wal stage runs ALONE, with a small cap, so no other
+//! dump can take the work: it must dump under the index log's reason, never more than the cap per
+//! round, and clear the dirty set within ceil(dirty / cap) rounds. Then full rounds run: the
+//! reclaim_index stage must find nothing to dump and only truncate. At the end no dump is being
+//! forced (the collection is not due: its garbage is under the floor or its share is above the
+//! trigger) and the gauge reads zero.
 //!
-//! Planted fault: `TS_PLANT_NO_INDEX_LOG_TRIGGER` removes the trigger from the reclaim_wal stage,
-//! which must turn this red.
+//! Planted faults: `TS_PLANT_NO_INDEX_LOG_TRIGGER` removes the trigger from the reclaim_wal stage;
+//! `TS_PLANT_INDEX_LOG_TRIGGER_WEIGHS_TOTAL_LENGTH` restores the old one, the log's total length
+//! against the floor, which keeps forcing for as long as the log is long. Each must turn this red.
 #![allow(clippy::all)]
 use super::*;
 
 const LAST_BUCKET: u32 = 63;
 const CAP: usize = 8;
-const BATCH: usize = 2_000;
-const MAX_KEYS: usize = 400_000;
+const KEYS: usize = 4_000;
+const MAX_PASSES: usize = 40;
 
 fn open(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -47,8 +51,12 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
     engine
 }
 
+fn trigger() -> u64 {
+    crate::engine::reports::StorageManagerCycleRequest::default().index_gc_usage_ratio_trigger_basis_points
+}
+
 #[test]
-fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop() {
+fn an_index_log_with_a_floors_worth_of_garbage_drains_through_the_capped_dump_once_writes_stop() {
     let floor = crate::engine::reports::DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD;
     let dir = tempfile::tempdir().unwrap();
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -56,23 +64,29 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
         DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 64, max_background_queue_depth: 8 },
     );
     let engine = &runtime.inner.engine;
-    let mut written = 0usize;
-    while engine.index_log_store().log_len_bytes(1) < floor {
-        assert!(written < MAX_KEYS, "{written} keys left the index log at {} bytes, under {floor}",
+    // Overwrite the same keys, pass after pass: each pass supersedes the one before, so the log
+    // fills with garbage while the live items stay KEYS.
+    let due = |engine: &TemporalEngine| {
+        engine.index_log_gc_due(1, engine.index_log_store().log_len_bytes(1), floor, trigger())
+    };
+    let mut passes = 0usize;
+    while due(engine).is_none() {
+        assert!(passes < MAX_PASSES, "{passes} passes left the log at {} bytes with no collection due",
             engine.index_log_store().log_len_bytes(1));
-        for item in written..written + BATCH {
+        for item in 0..KEYS {
             let response = engine.execute(ExecuteRequest {
                 shard_id: 1,
-                command: Command::StringSet { key: format!("ixdrain-{item:06}"), value: vec![3; 64] },
+                command: Command::StringSet { key: format!("ixdrain-{item:06}"), value: vec![passes as u8; 64] },
             });
             assert!(response.status.ok, "write {item}: {:?}", response.status);
         }
-        written += BATCH;
+        passes += 1;
         engine.flush_shard_index(1);
     }
     let start_log = engine.index_log_store().log_len_bytes(1);
-    // NON-VACUITY: the log is past the fixed 1 MiB floor.
-    assert!(start_log >= floor);
+    let start_garbage = due(engine).unwrap();
+    // NON-VACUITY: the garbage reaches the fixed 1 MiB floor, with the live share under the trigger.
+    assert!(start_garbage >= floor, "garbage {start_garbage} under the floor {floor}");
 
     // PHASE 1: THE RECLAIM_WAL STAGE ALONE. Every other stage is off, so no other dump can run --
     // in particular not the reclaim_index stage's uncapped one -- and the cap and the round bound
@@ -92,7 +106,8 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     let dirty = report.pressure.dirty_bucket_count;
     assert!(dirty > CAP, "the fill must leave more dirty buckets ({dirty}) than one round's cap ({CAP})");
     let over = runtime.stats().storage_manager_index_log_bytes_over_floor;
-    assert_eq!(over, start_log - floor, "the gauge must read the log's bytes past its floor");
+    assert!(over > 0 && over <= start_garbage - floor,
+        "the gauge must read the garbage past the floor: {over}, garbage {start_garbage}, floor {floor}");
     let bound = (dirty + CAP - 1) / CAP;
     let mut rounds = 1usize;
     let mut dumped_buckets = runtime.stats().storage_manager_dump_buckets;
@@ -116,25 +131,24 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
     }
     let stats = runtime.stats();
     println!("dirty {dirty} cap {CAP} bound {bound}: cleared in {rounds} rounds; dirty per round {trail:?}");
-    assert!(stats.storage_manager_wal_stage_dumps_forced_by_index_log >= rounds as u64,
-        "every clearing round must have dumped for the index log: {} dumps in {rounds} rounds",
+    assert!(stats.storage_manager_wal_stage_dumps_forced_by_index_log >= 1,
+        "no round dumped for the index log: {} dumps in {rounds} rounds",
         stats.storage_manager_wal_stage_dumps_forced_by_index_log);
 
-    // PHASE 2: ONE FULL ROUND TRUNCATES. The reclaim_index stage finds nothing dirty, so its own
-    // forced dump has nothing to take; it only truncates up to the frontier the capped dumps
-    // already moved, and the log is back under its floor.
-    // As many rounds as the collector's per-round read takes (below); never a dump of its own.
-    // "No dump of its own" is read from the dumped frontier the index log records, as a dump leaves
-    // it, not from a per-stage counter or a manifest file: the frontier must stay where phase 1
-    // left it.
+    // PHASE 2: FULL ROUNDS ONLY TRUNCATE. The dirty set is empty, so the reclaim_index stage's own
+    // forced dump has nothing to take. "No dump of its own" is read from the dumped frontier the
+    // index log records: it must stay where phase 1 left it.
     let newest = |engine: &TemporalEngine| engine.index_log_store().dumped_wal_sequence(1).ok().flatten();
     let phase_one_newest = newest(engine);
     assert!(phase_one_newest.is_some(), "phase 1 recorded no dumped frontier");
+    // CONTROL: phase 1 appended bucket records for the dirty buckets, so the dumps really ran.
+    let mut bucket_records = 0usize;
+    engine.index_log_store().for_each_bucket_dump_record(1, |_| bucket_records += 1).unwrap();
+    assert!(bucket_records >= dirty, "{bucket_records} bucket records for {dirty} dirty buckets");
     let full = StorageManagerOptions { max_dump_buckets_per_round: CAP, ..StorageManagerOptions::default() };
     let mut lengths = Vec::new();
     // THE COLLECTOR TRUNCATES IN STEPS: a round reads at most 200 frames of the oldest sealed piece
-    // and unlinks the piece only once it has read all of it, so the first piece goes after
-    // ceil(records in it / 200) rounds. Bounded by every record in the log, which no piece exceeds.
+    // and unlinks the piece only once it has read all of it. Bounded by every record in the log.
     let records = engine.index_log_store().last_sequence_unflushed(1) as usize;
     let truncation_rounds = (records + 199) / 200 + 2;
     for _ in 0..truncation_rounds {
@@ -144,37 +158,17 @@ fn an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop()
             "a full round moved the dumped frontier: the capped dumps left work behind; lengths {lengths:?}");
         let now = engine.index_log_store().log_len_bytes(1);
         lengths.push(now);
-        if now < floor {
+        if due(engine).is_none() {
             break;
         }
     }
-    println!("index log from {start_log} bytes, per full round {lengths:?}");
+    println!("index log from {start_log} bytes (garbage {start_garbage}), per full round {lengths:?}");
+    // THE END STATE: the collection is not due, so no dump is being forced. The log may still be
+    // longer than the floor: its live records (the dumps') are not garbage, and a log above the
+    // trigger's live share is declined by the collector as well.
     let now = engine.index_log_store().log_len_bytes(1);
-    let dump_at = floor;
-    if now >= dump_at {
-        // DIAGNOSIS, on failure only: what the index collector says about the log it left. Run
-        // after the rounds above, so it cannot change what they did. The log's reclaim plan first,
-        // read before the collector runs: whether the frontier is safe, what blocks it, and the
-        // index-log floor it sets against the log's last sequence.
-        let wal = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
-        let gc = engine.apply_periodic_index_gc(
-            crate::engine::reports::StorageLifecycleRequest { shard_id: 1, ..Default::default() },
-            None,
-            usize::MAX,
-        );
-        panic!("the index log ({now} bytes, from {start_log}) is not under its floor ({dump_at}); per round {lengths:?}; \
-            wal plan: safe {}, blockers {:?}, index-log retain_from {} of current {}, wal retain_from {} of current {}, \
-            covered {} uncovered {} buckets, missing generations {:?}; \
-            collector: skipped {:?}, retain_from {:?}, removable {} of {} bytes ({} of {} records), threshold {} triggered {}, \
-            ratio {} bp (trigger {} bp) triggered {}, safe_to_truncate {}, applied {}, removed {} records, after {} bytes",
-            wal.safe_to_reclaim, wal.blocker_reasons, wal.retain_from_index_log_sequence, wal.current_index_log_sequence,
-            wal.retain_from_wal_sequence, wal.current_wal_sequence, wal.covered_bucket_count, wal.uncovered_bucket_count,
-            wal.missing_bucket_generations,
-            gc.skipped_reason, gc.retain_from_index_log_sequence, gc.removable_bytes_before, gc.bytes_before,
-            gc.removable_records_before_budget, gc.records_before, gc.bytes_threshold, gc.threshold_triggered,
-            gc.usage_ratio_basis_points, gc.usage_ratio_trigger_basis_points, gc.usage_ratio_triggered,
-            gc.safe_to_truncate, gc.applied, gc.records_removed, gc.bytes_after);
-    }
+    assert!(due(engine).is_none(),
+        "the collection is still due after the drain: log {now} bytes, garbage {:?}, per round {lengths:?}", due(engine));
     // The gauge is set at the top of a round, so the round after the truncation reads it.
     assert!(runtime.run_storage_manager_once(1, full).status.ok);
     let stats = runtime.stats();

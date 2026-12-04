@@ -2989,6 +2989,39 @@ impl TemporalEngine {
         Ok(floor)
     }
 
+    /// THE INDEX LOG'S COLLECTION IS DUE: the garbage in it (log bytes minus what the shard's
+    /// current index items occupy at the size an item has taken in the log) reaches `floor`, AND the
+    /// live share is at or under the usage trigger. That is the collector's own skip rule, read the
+    /// other way round: a round it would run is one whose removal is bounded by the dump frontier,
+    /// so a dump is forced exactly then. A log that is mostly live has nothing a dump could free,
+    /// and one under `floor` of garbage is not worth collecting, so neither forces a dump however
+    /// long the log is. Returns the garbage bytes when due.
+    ///
+    /// The log's length is the cheap exit: garbage cannot exceed it, so a log shorter than `floor`
+    /// answers without the pass over the shard's buckets the live count takes.
+    pub(crate) fn index_log_gc_due(
+        &self,
+        shard_id: ShardId,
+        log_bytes: u64,
+        floor: u64,
+        usage_trigger_basis_points: u64,
+    ) -> Option<u64> {
+        if floor != 0 && log_bytes < floor {
+            return None;
+        }
+        let live_items = self.shards.with_state(shard_id, |shard| {
+            shard.map(|shard| shard.index_live_item_count()).unwrap_or(0)
+        });
+        let share = crate::index_log::live_share(
+            self.index_log_store.appended_item_totals(shard_id),
+            live_items,
+            log_bytes,
+            usage_trigger_basis_points,
+            floor,
+        );
+        share.triggered().then_some(share.garbage_bytes)
+    }
+
     pub fn apply_storage_wal_reclaim(
         &self,
         plan: StorageWalReclaimPlan,

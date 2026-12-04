@@ -1591,12 +1591,17 @@ fn record_pressure_phases(
         let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id);
         // THE TRIGGER IS THE CONFIGURED FLOOR ALONE, a fixed threshold, no IO: the length above is
         // the ledger's.
-        let index_log_over_floor = index_log_floor != 0 && index_log_forces_dump(index_log_bytes, index_log_floor);
+        let index_log_garbage = index_log_forced_dump_garbage(
+            &self.inner.engine, shard_id, index_log_bytes, index_log_floor,
+        );
+        let index_log_over_floor = index_log_garbage.is_some();
         #[cfg(test)]
         let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
         self.inner.stats.lock().expect("runtime stats lock poisoned")
-            .storage_manager_index_log_bytes_over_floor =
-            if index_log_over_floor { index_log_bytes.saturating_sub(index_log_floor) } else { 0 };
+            .storage_manager_index_log_bytes_over_floor = match index_log_garbage {
+            Some(garbage) if index_log_over_floor => garbage.saturating_sub(index_log_floor),
+            _ => 0,
+        };
         let dump_pressure = gate_pressure || unclaimed_dirty || index_log_over_floor;
         self.inner
             .stats
@@ -3937,9 +3942,34 @@ fn undumped_gate_reads_the_plan() -> bool {
     false
 }
 
-/// The index log forces a dump once it reaches the configured floor: a fixed threshold.
-fn index_log_forces_dump(index_log_bytes: u64, floor: u64) -> bool {
-    index_log_bytes >= floor
+/// THE INDEX LOG FORCES A DUMP WHEN ITS COLLECTION IS DUE: the garbage in it reaches the configured
+/// floor and its live share is at or under the usage trigger, the collector's own skip rule. The
+/// floor is a constant (1 MiB) measured on GARBAGE, not on the log's length: a log that is mostly
+/// live records (a dump's own records are live until superseded) has nothing a dump could free,
+/// and forcing one for its length alone dumped every round without end. Returns the garbage bytes
+/// when due; a floor of 0 never forces one.
+///
+/// PLANT: `TS_PLANT_INDEX_LOG_TRIGGER_WEIGHS_TOTAL_LENGTH` restores the old trigger, the log's
+/// total length against the floor, with the garbage reported as the whole length.
+fn index_log_forced_dump_garbage(
+    engine: &TemporalEngine,
+    shard_id: ShardId,
+    index_log_bytes: u64,
+    floor: u64,
+) -> Option<u64> {
+    if floor == 0 {
+        return None;
+    }
+    #[cfg(test)]
+    if std::env::var_os("TS_PLANT_INDEX_LOG_TRIGGER_WEIGHS_TOTAL_LENGTH").is_some() {
+        return (index_log_bytes >= floor).then_some(index_log_bytes);
+    }
+    engine.index_log_gc_due(
+        shard_id,
+        index_log_bytes,
+        floor,
+        StorageManagerCycleRequest::default().index_gc_usage_ratio_trigger_basis_points,
+    )
 }
 
 /// Charge one phase of the reclaim_index stage to the round timing table as
@@ -3963,20 +3993,32 @@ fn record_index_stage_phase(
 
 #[cfg(test)]
 mod index_log_forces_dump_guards {
-    use super::index_log_forces_dump;
+    use crate::index_log::{live_share, AppendedItemTotals};
 
     const FLOOR: u64 = 1 << 20;
+    const TRIGGER: u64 = 5_000;
 
-    /// The floor decides: a log below it never forces a dump, one at or past it always does.
-    ///
-    /// Planted fault: a strict `>` makes the third assertion fail; dropping the comparison makes
-    /// the first fail.
+    fn due(live_items: u64, log_bytes: u64) -> bool {
+        let mut totals = AppendedItemTotals::default();
+        for _ in 0..1_000 {
+            totals.note(100, 1);
+        }
+        live_share(totals, live_items, log_bytes, TRIGGER, FLOOR).triggered()
+    }
+
+    /// The decision is the collector's own skip rule: garbage must reach the floor AND the live share
+    /// must be at or under the trigger. A long log that is mostly live, or a log whose garbage is
+    /// under the floor, forces nothing.
     #[test]
     fn the_floor_bounds_the_decision_from_below() {
-        assert!(!index_log_forces_dump(0, FLOOR));
-        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR));
-        assert!(index_log_forces_dump(FLOOR, FLOOR));
-        assert!(index_log_forces_dump(8 * FLOOR, FLOOR));
+        // 8 MiB of log, nearly all live: nothing to free, however long it is.
+        assert!(!due(80_000, 8 * FLOOR));
+        // 2 MiB of log, half live: garbage is 1 MiB reaching the floor, share at the trigger.
+        assert!(due(10_485, 2 * FLOOR));
+        // A log under the floor has garbage under it too, whatever its share.
+        assert!(!due(0, FLOOR - 1));
+        // Garbage reaches the floor with the share above the trigger.
+        assert!(!due(60_000, FLOOR + 600_000));
     }
 }
 
@@ -5327,7 +5369,7 @@ impl WalDumpStage<'_> {
         // (no IO).
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
         let index_log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
-        let index_log_over_floor = floor != 0 && index_log_forces_dump(index_log_bytes, floor);
+        let index_log_over_floor = index_log_forced_dump_garbage(engine, shard, index_log_bytes, floor).is_some();
         #[cfg(test)]
         let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
         if !(gate_pressure || unclaimed_dirty || index_log_over_floor) {
