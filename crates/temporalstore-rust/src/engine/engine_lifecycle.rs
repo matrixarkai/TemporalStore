@@ -66,6 +66,14 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the dump's container move re-files its buckets with no claim again, the shape this
+    /// replaced. Inert unless a test sets it.
+    pub(crate) static CONTAINER_MOVE_CLAIMS_NOTHING_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn moved_claim_left_unknown() -> bool {
     #[cfg(test)]
     if MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(std::cell::Cell::get) {
@@ -3105,9 +3113,46 @@ impl TemporalEngine {
             let mark = !MOVED_KEY_LEFT_CLEAN.with(std::cell::Cell::get);
             #[cfg(not(test))]
             let mark = true;
+            // THE LOWEST RECORD ANY MOVED ELEMENT CAME FROM, read before its registration is retired below.
+            let lowest_source_record = stats
+                .retired_container_wal_blocks
+                .iter()
+                .filter_map(|(object_id, element_name)| {
+                    shard
+                        .wal_resident_blocks
+                        .get(&super::block_in_wal::wal_resident_key(*object_id, Some(element_name)))
+                        .map(|placement| placement.sequence)
+                })
+                .filter(|sequence| *sequence > 0)
+                .min();
             if mark && !stats.moved.is_empty() {
+                // THE BUCKETS ALREADY DIRTY AT CLAIM 0, read before the marking below: that debt is
+                // unknown and a move cannot narrow it, so they keep 0 (as a replay keeps them).
+                let unknown_before = replay_unknown_owner_claims(shard, keys.iter().map(|key| key.as_ref()), (start, end));
                 for key in &keys {
                     super::storage_bucket_internals::mark_object_dirty(shard, key.as_ref(), start, end);
+                }
+                // A MOVE WRITES NO LOG RECORD, SO IT CLAIMS THE ONE THE ELEMENTS CAME FROM, as a moved
+                // string does (`repoint_resident_string`). A bucket marked dirty with no claim reads as
+                // unknown, and one unknown claim anywhere in the shard keeps a dump from answering a
+                // frontier. The lowest source record is used for every bucket: a lower claim only holds
+                // the log longer. An older claim already on a bucket stands.
+                #[cfg(test)]
+                let claims = !CONTAINER_MOVE_CLAIMS_NOTHING_FOR_PLANT.with(std::cell::Cell::get);
+                #[cfg(not(test))]
+                let claims = true;
+                if let (true, Some(sequence)) = (claims, lowest_source_record) {
+                    for key in &keys {
+                        let bucket = super::hashing::block_routing_bucket(key.as_ref(), start, end);
+                        if unknown_before.contains(&bucket) {
+                            continue;
+                        }
+                        if let Some(mut node) = shard.bucket_index.bucket_map.get_mut(&bucket) {
+                            if node.dirty() && (node.first_dirty_wal_sequence == 0 || node.first_dirty_wal_sequence > sequence) {
+                                node.first_dirty_wal_sequence = sequence;
+                            }
+                        }
+                    }
                 }
             }
             let mut retired = 0usize;

@@ -600,7 +600,7 @@ fn relieving_memory_reclaims_no_space_and_reclaiming_space_is_its_own_call() {
     );
 
     // --- THE EVICTION ROUND. ---
-    let report = engine.apply_storage_eviction(1, 1, 16, true, false);
+    let report = engine.apply_storage_eviction(1, 1, 16, true);
     assert_eq!(
         report.skipped_reason, "",
         "the eviction gate declined, so this arm measures a refusal: {report:?}"

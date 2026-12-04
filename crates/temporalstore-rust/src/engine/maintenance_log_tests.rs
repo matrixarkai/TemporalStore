@@ -621,10 +621,6 @@ fn deletion_round_replays(expire: bool) {
             })
             .unwrap();
         assert_eq!(report.expired_records_removed, keys.len());
-    } else {
-        let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-        assert!(report.dropped_object_count >= keys.len());
-        assert!(report.skipped_reason.is_empty());
     }
     let after = engine.wal_store.stats_without_rescan(1).last_sequence;
     let (records, truncated) = engine
@@ -689,13 +685,8 @@ fn maintenance_log_batches_expiry_results_with_bucket_ownership() {
 }
 
 #[test]
-fn maintenance_log_batches_delete_eviction_and_preserves_later_writes() {
-    deletion_round_replays(false);
-}
-
-#[test]
 fn maintenance_log_failure_leaves_unlogged_records_live() {
-    for expire in [false, true] {
+    for expire in [true] {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = engine_at(dir.path(), "indexes");
         engine.load_shard(1);
@@ -712,10 +703,6 @@ fn maintenance_log_failure_leaves_unlogged_records_live() {
             });
             let error = engine.sweep_expired_records(1).unwrap_err();
             assert_eq!(error.code, "maintenance_log_append_failed");
-        } else {
-            let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-            assert_eq!(report.skipped_reason, "maintenance_log_append_failed");
-            assert_eq!(report.dropped_object_count, 0);
         }
         assert_eq!(
             engine.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()),
@@ -819,71 +806,8 @@ fn maintenance_log_byte_target_keeps_related_records_together() {
 }
 
 #[test]
-fn maintenance_log_partial_failure_applies_and_mirrors_only_complete_frames() {
-    #[derive(Debug, Default)]
-    struct Mirror(std::sync::Mutex<Vec<String>>);
-    impl crate::data_node::SharedWalSink for Mirror {
-        fn record_write(&self, _: ShardId, _: &Command) {
-            panic!("expected exact outcomes");
-        }
-        fn record_outcomes(&self, _: ShardId, outcomes: &[crate::wal::WalOutcomeItem]) {
-            self.0.lock().unwrap().extend(outcomes.iter().map(|item| item.object_key.clone()));
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_at(dir.path(), "indexes");
-    engine.load_shard(1);
-    assert!(
-        engine
-            .set_config(SetConfigRequest {
-                shard_id: 1,
-                config: Config {
-                    version: 2,
-                    async_storage: true,
-                    ..Default::default()
-                },
-            })
-            .ok
-    );
-    let keys = (0..513)
-        .map(|i| format!("partial-{i:04}"))
-        .collect::<Vec<_>>();
-    for key in &keys {
-        write(&engine, key, b"old");
-    }
-    let before = engine.wal_store.stats_without_rescan(1).last_sequence;
-    let mirror = std::sync::Arc::new(Mirror::default());
-    engine.set_maintenance_wal_mirror(mirror.clone());
-    FAIL_APPEND_AFTER.with(|remaining| remaining.set(Some(1)));
-    let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-    assert_eq!(report.dropped_object_count, MAX_DELETION_ITEMS);
-    assert_eq!(report.skipped_reason, "maintenance_log_append_failed");
-    assert_eq!(
-        engine.shards.with_state(1, |state| state.unwrap().checkpoint_wal_sequence()),
-        Some(before + 1)
-    );
-    assert_eq!(*mirror.0.lock().unwrap(), keys[..MAX_DELETION_ITEMS]);
-    for (index, key) in keys.iter().enumerate() {
-        assert_eq!(
-            value(&engine, key),
-            (index >= MAX_DELETION_ITEMS).then(|| b"old".to_vec())
-        );
-    }
-    engine.wal_store.flush(1).unwrap();
-    drop(engine);
-    let restored = engine_at(dir.path(), "indexes");
-    restored.load_shard(1);
-    for (index, key) in keys.iter().enumerate() {
-        assert_eq!(
-            value(&restored, key),
-            (index >= MAX_DELETION_ITEMS).then(|| b"old".to_vec())
-        );
-    }
-}
-
-#[test]
 fn maintenance_log_replay_counts_overlapping_families_once() {
-    for expire in [false, true] {
+    for expire in [true] {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "indexes");
         engine.load_shard(1);
@@ -911,13 +835,6 @@ fn maintenance_log_replay_counts_overlapping_families_once() {
                 })
                 .unwrap();
             assert_eq!(report.expired_records_removed, 2);
-        } else {
-            assert_eq!(
-                engine
-                    .apply_storage_eviction(1, 0, 0, false, true)
-                    .dropped_object_count,
-                1
-            );
         }
         assert_eq!(
             engine.wal_store.stats_without_rescan(1).last_sequence,
@@ -1188,31 +1105,6 @@ fn an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_cli
         let restored = reopen_after_background_deletion(dir.path());
         assert_eq!(value(&restored, CLAIM_VICTIM), None);
         assert_eq!(value(&restored, &live), Some(b"keep".to_vec()));
-    });
-}
-
-#[test]
-fn a_delete_drop_round_dispatches_its_retained_deletions_without_a_later_client_write() {
-    crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
-        assert!(wal_single_barrier());
-        let dir = tempfile::tempdir().unwrap();
-        let (engine, _, live, before) = cold_background_claim_owner(dir.path());
-        let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-        assert_eq!(report.dropped_object_count, 2, "{report:?}");
-        assert!(report.skipped_reason.is_empty(), "{report:?}");
-        let accepted = engine.wal_store.raw_stats(1).last_sequence;
-        assert_eq!(accepted, before + 1);
-        engine.shards.with_state(1, |state| {
-            assert!(!state.unwrap().strings().contains_key(CLAIM_VICTIM));
-            assert!(!state.unwrap().strings().contains_key(live.as_str()));
-        });
-        assert!(engine.wal_store.background_flush_started_for_test());
-        wait_for_background_deletion(|| engine.wal_store.durable_sequence_for_test(1) >= accepted);
-        assert_eq!(engine.wal_store.raw_stats(1).last_sequence, accepted);
-        drop(engine);
-        let restored = reopen_after_background_deletion(dir.path());
-        assert_eq!(value(&restored, CLAIM_VICTIM), None);
-        assert_eq!(value(&restored, &live), None);
     });
 }
 

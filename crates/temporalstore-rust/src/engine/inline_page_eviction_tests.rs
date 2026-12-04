@@ -273,7 +273,7 @@ fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
                 .map(|(bucket, node)| (*bucket, node.block_index.resident_heap_bytes()))
                 .collect::<BTreeMap<_, _>>()
             });
-            let report = engine.apply_storage_eviction(1, 0, 1, dump_fallback, false);
+            let report = engine.apply_storage_eviction(1, 0, 1, dump_fallback);
             assert_eq!(report.bucket_index_buckets_released, 1, "{report:?}");
             assert_eq!(EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.get()), retry_locks_before);
             assert_eq!(EVICTION_RELEASE_WINDOWS.with(|count| count.get()), windows_before + 1);
@@ -356,7 +356,7 @@ fn unsupported_mixed_owners_stay_resident_and_recover_after_dump_fallback() {
         }).status.ok);
         engine.use_sampled_eviction_for_test();
         let mixed = engine.routing_bucket_for_key(1, "key-0");
-        let report = engine.apply_storage_eviction(1, 0, 0, dump_fallback, false);
+        let report = engine.apply_storage_eviction(1, 0, 0, dump_fallback);
         assert!(report.bucket_index_buckets_released > 0, "{report:?}");
         assert_eq!(report.dropped_object_count, 0);
         assert_eq!(report.dump_manifest_ids.is_empty(), !dump_fallback, "{report:?}");
@@ -510,7 +510,7 @@ fn a_dirty_hash_bucket_evicted_with_no_dump_is_captured_by_the_next_dump_and_sur
     engine.use_sampled_eviction_for_test();
     let frontier = engine.storage_dump_wal_sequence(1);
     crate::engine::reset_bucket_dump_manifest_io_counts();
-    let report = engine.apply_storage_eviction(1, 0, 0, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 0, true);
     assert!(report.bucket_index_buckets_released > 0, "{report:?}");
     assert!(report.dump_manifest_ids.is_empty(), "a dirty hash bucket was dumped before eviction: {report:?}");
     assert_eq!(crate::engine::bucket_dump_manifest_io_counts().file_writes, 0);

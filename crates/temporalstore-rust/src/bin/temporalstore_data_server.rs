@@ -1574,7 +1574,10 @@ fn open_server_block_cache(
         let config = BlockCacheConfig::from_env(default_dir)?;
         if !config.enabled
             || env_value("TS_BLOCK_CACHE_BACKEND").as_deref() != Some("matrixcache")
-            || env_value("TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND").as_deref() != Some("navy")
+            || !matches!(
+                env_value("TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND").as_deref(),
+                None | Some("navy")
+            )
         {
             return Err("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED requires an enabled MatrixCache Navy block cache".into());
         }

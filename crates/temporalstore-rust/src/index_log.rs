@@ -7576,6 +7576,41 @@ mod tests {
         format!("TSIDX\x01\x02{tag}").into_bytes()
     }
 
+    /// A BUCKET DUMP RECORD AT EXACTLY THE BASE'S ANCHOR IS COVERED; ONE ABOVE IT IS KEPT.
+    ///
+    /// `first_bucket_dump_above` is the collector's clamp: it keeps a noted bucket dump record only
+    /// when its dumped WAL sequence is STRICTLY above the base's anchor. The anchor is inclusive --
+    /// the image holds every write up to it and none after -- so a record at the anchor is the
+    /// base's own state and is forgotten, and the first record past it is recovery state.
+    ///
+    /// Mutation that must fail this: `>` to `>=` in `first_bucket_dump_above`. The anchor-100 case
+    /// then returns Some(11) rather than Some(12).
+    #[test]
+    fn a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept() {
+        // (index-log sequence, dumped WAL sequence)
+        const NOTED: [(u64, u64); 3] = [(10, 99), (11, 100), (12, 101)];
+        // (base anchor, the oldest record the collector must keep)
+        let cases = [
+            (98, Some(10)),  // all three are above a base this old
+            (99, Some(11)),  // the record AT the anchor, (10, 99), is covered
+            (100, Some(12)), // the record AT the anchor, (11, 100), is covered; only 101 is above
+            (101, None),     // every record is at or below the anchor
+        ];
+        for (anchor, expected) in cases {
+            // A fresh store per case: the call forgets what is covered, so cases must not share one.
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalIndexLogStore::new(dir.path());
+            store.note_bucket_dumps_above_base(7, NOTED.to_vec());
+            assert!(store.has_bucket_dumps_noted(7), "vacuous: nothing was noted");
+            assert_eq!(
+                store.first_bucket_dump_above(7, anchor),
+                expected,
+                "base anchor {anchor}: a record exactly at the anchor must count as covered and one \
+                 above it as recovery state"
+            );
+        }
+    }
+
     /// The splicing appender and the parsing one must produce the SAME record bytes.
     ///
     /// The engine's index-log appends were routed to the splicing path to stop re-parsing and
