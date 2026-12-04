@@ -445,7 +445,7 @@ impl BlockCache {
                 return Err("Navy requires a nonzero TS_BLOCK_CACHE_SSD_BYTES".into());
             }
             options.ssd_block_durability = false;
-            options = Self::apply_navy_admission(options, admission);
+            options = Self::apply_navy_options(options, admission);
             let mut store = navy::NavyStore::open(&dir.join("navy.cache"), options.ssd_capacity, library)?;
             if fill_batch_size != 0 && !store.supports_batch_writes() {
                 return Err("Navy fill batching needs a bridge with native batch writes".into());
@@ -571,7 +571,9 @@ impl BlockCache {
     }
 
     #[cfg(target_os = "linux")]
-    fn apply_navy_admission(options: CacheOptions, admission: NavyAdmission) -> CacheOptions {
+    fn apply_navy_options(mut options: CacheOptions, admission: NavyAdmission) -> CacheOptions {
+        options.ssd_promotion_enabled =
+            crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_SSD_PROMOTION", options.ssd_promotion_enabled);
         if admission == NavyAdmission::WriteThrough {
             options
         } else {
@@ -634,7 +636,7 @@ impl BlockCache {
                 store.stage_demotions().map_err(|error| error.to_string())?;
             }
             let store = Arc::new(store);
-            let options = Self::apply_navy_admission(
+            let options = Self::apply_navy_options(
                 Self::matrixcache_options(config, &config.dir, fill_batch_size), admission,
             );
             let cache = MultiLayerCache::try_with_ssd_store(options, store.clone())
