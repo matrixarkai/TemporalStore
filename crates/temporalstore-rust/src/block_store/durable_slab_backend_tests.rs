@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! The slab backend over durable logs, checked on both stores: MatrixObject (in this process,
+//! through the real gateway code over a memory cluster) and local files.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::plants::{
+    Armed, PLANT_APPEND_ANSWERS_THE_LENGTH, PLANT_A_LOST_FENCE_IS_NOT_REPORTED, PLANT_READ_RANGE_ACCEPTS_ANY_LENGTH,
+    PLANT_SYNC_WRITES_NOTHING,
+};
+use super::*;
+use crate::durable_log::{ObjectSegments, SegmentStorage};
+use crate::stream_format::{BLOCK_SIZE, FOOTER_SIZE};
+
+const SHARD: u64 = 3;
+
+fn matrixobject_logs() -> Arc<DurableLogs> {
+    let store = crate::served_storage::tests::matrixobject();
+    Arc::new(DurableLogs::new(SegmentStorage::MatrixObject(ObjectSegments::new(store, "logs/"))))
+}
+
+fn file_logs(dir: &Path) -> Arc<DurableLogs> {
+    Arc::new(DurableLogs::open(&format!("file://{}", dir.display())).expect("a file root opens"))
+}
+
+/// Run `check` on each store.
+fn on_both(check: impl Fn(&str, Arc<DurableLogs>)) {
+    let dir = tempfile::tempdir().unwrap();
+    check("matrixobject", matrixobject_logs());
+    check("file", file_logs(dir.path()));
+}
+
+fn quiet() -> LogOptions {
+    LogOptions { flush_interval: None, ..LogOptions::default() }
+}
+
+fn new_backend(logs: &Arc<DurableLogs>) -> DurableSlabBackend {
+    DurableSlabBackend::new(Arc::clone(logs), SHARD, LogFence::default(), quiet())
+}
+
+/// Sizes that hit the fast path, the slow path, padding and records spanning several blocks.
+fn record(i: usize) -> Vec<u8> {
+    let size = match i % 5 {
+        0 => 1,
+        1 => 100,
+        2 => 5_000,
+        3 => BLOCK_SIZE - FOOTER_SIZE - 3,
+        _ => 3 * BLOCK_SIZE + 17,
+    };
+    (0..size).map(|b| (b as u8).wrapping_mul(31).wrapping_add(i as u8)).collect()
+}
+
+fn read(backend: &DurableSlabBackend, slab: u64, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+    let mut tally = BlockStoreReadTally::start();
+    backend.read_range(slab, offset, length, &mut tally).map(CountedSlabRead::into_bytes_charged_to_the_process_only)
+}
+
+#[test]
+fn a_record_reads_back_by_the_id_its_append_answered() {
+    on_both(|store, logs| {
+        let backend = new_backend(&logs);
+        let mut written = Vec::new();
+        for i in 0..10 {
+            let bytes = record(i);
+            written.push((backend.append(1, &bytes).unwrap(), bytes));
+        }
+        let ids: Vec<u64> = written.iter().map(|(id, _)| *id).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{store}: ids increase: {ids:?}");
+        for (id, bytes) in &written {
+            assert_eq!(&read(&backend, 1, *id, bytes.len() as u64).unwrap(), bytes, "{store}: the record at {id}");
+        }
+        backend.sync(1).unwrap();
+        for (id, bytes) in &written {
+            assert_eq!(&read(&backend, 1, *id, bytes.len() as u64).unwrap(), bytes, "{store}: and after the sync");
+        }
+    });
+}
+
+#[test]
+fn a_record_reads_back_by_the_id_its_append_answered_goes_red_under_its_plant() {
+    let _plant = Armed::new(&PLANT_APPEND_ANSWERS_THE_LENGTH);
+    on_both(|store, logs| {
+        let backend = new_backend(&logs);
+        let first = backend.append(1, b"first record").unwrap();
+        let second = backend.append(1, b"second record").unwrap();
+        assert!(
+            read(&backend, 1, second, 13).is_err() || read(&backend, 1, first, 12).is_err(),
+            "{store}: with the length answered for the id, a record cannot be found by it"
+        );
+    });
+}
+
+#[test]
+fn a_read_is_exact_and_a_tolerant_read_is_not() {
+    on_both(|store, logs| {
+        let backend = new_backend(&logs);
+        let id = backend.append(1, b"exactly this").unwrap();
+        assert_eq!(read(&backend, 1, id, 12).unwrap(), b"exactly this", "{store}");
+        assert!(read(&backend, 1, id, 11).is_err(), "{store}: an address that is short of its record is an error");
+        assert!(read(&backend, 1, id, 13).is_err(), "{store}: and one that is past it");
+        let mut tally = BlockStoreReadTally::start();
+        let tolerant = backend.read_range_at_most(1, id, 5, &mut tally).unwrap().into_bytes_charged_to_the_process_only();
+        assert_eq!(tolerant, b"exact", "{store}: the tolerant read returns what it is asked for");
+        let beyond = backend.read_range_at_most(1, id + 1_000_000, 5, &mut tally).unwrap().into_bytes_charged_to_the_process_only();
+        assert!(beyond.is_empty(), "{store}: and nothing past the end");
+    });
+}
+
+#[test]
+fn a_read_is_exact_and_a_tolerant_read_is_not_goes_red_under_its_plant() {
+    let _plant = Armed::new(&PLANT_READ_RANGE_ACCEPTS_ANY_LENGTH);
+    on_both(|store, logs| {
+        let backend = new_backend(&logs);
+        let id = backend.append(1, b"exactly this").unwrap();
+        assert!(read(&backend, 1, id, 13).is_ok(), "{store}: with the plant, a record of the wrong length is accepted");
+    });
+}
+
+#[test]
+fn a_slab_read_whole_is_its_payloads_back_to_back_and_its_records_carry_the_ids() {
+    on_both(|store, logs| {
+        let backend = new_backend(&logs);
+        let mut ids = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..6 {
+            let bytes = record(i);
+            ids.push(backend.append(2, &bytes).unwrap());
+            all.extend(bytes);
+        }
+        backend.sync(2).unwrap();
+        let mut tally = BlockStoreReadTally::start();
+        let whole = backend.read_all(2, &mut tally).unwrap().into_bytes_charged_to_the_process_only();
+        assert_eq!(whole, all, "{store}");
+        let records = backend.records(2).unwrap();
+        assert_eq!(records.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids, "{store}: the walk that needs addresses has them");
+        assert!(backend.len(2).unwrap() > all.len() as u64, "{store}: the length of the id space counts the framing");
+    });
+}
+
+#[test]
+fn a_slab_is_durable_at_its_sync_and_not_before() {
+    on_both(|store, logs| {
+        let writer = new_backend(&logs);
+        writer.append(1, b"synced").unwrap();
+        let reader = || new_backend(&logs).records(1).unwrap();
+        assert!(reader().is_empty(), "{store}: nothing is durable before the sync");
+        writer.sync(1).unwrap();
+        assert_eq!(reader().len(), 1, "{store}: the sync made it durable");
+    });
+}
+
+#[test]
+fn a_slab_is_durable_at_its_sync_and_not_before_goes_red_under_its_plant() {
+    let _plant = Armed::new(&PLANT_SYNC_WRITES_NOTHING);
+    on_both(|store, logs| {
+        let writer = new_backend(&logs);
+        writer.append(1, b"synced").unwrap();
+        writer.sync(1).unwrap();
+        assert!(new_backend(&logs).records(1).unwrap().is_empty(), "{store}: a sync that writes nothing leaves a synced record out of the store");
+    });
+}
+
+#[test]
+fn a_slab_reopened_after_a_torn_tail_continues_at_its_last_whole_record() {
+    on_both(|store, logs| {
+        let ids: Vec<u64> = {
+            let writer = new_backend(&logs);
+            let ids = (0..5).map(|i| writer.append(1, &record(i)).unwrap()).collect();
+            writer.sync(1).unwrap();
+            ids
+        };
+        let names = ShardLogNames::new(SHARD);
+        let segments = logs.storage().list(&names.slab(1)).unwrap();
+        // A record whose header landed and whose payload did not.
+        logs.storage().append(&format!("{}{}", names.slab(1), segments.last().unwrap()), &[0x90, 0x4e, 1, 2, 3, 4, 9, 9]).unwrap();
+        let writer = new_backend(&logs);
+        let after = writer.append(1, b"after the tear").unwrap();
+        writer.sync(1).unwrap();
+        let records = writer.records(1).unwrap();
+        assert_eq!(records.iter().map(|(id, _)| *id).take(5).collect::<Vec<_>>(), ids, "{store}: the whole records are as they were");
+        assert_eq!(records.last().unwrap(), &(after, b"after the tear".to_vec()), "{store}: and the next one follows them");
+        assert_eq!(records.len(), 6, "{store}: the torn record is gone");
+    });
+}
+
+#[test]
+fn a_writer_that_lost_its_fence_is_told_so() {
+    on_both(|store, logs| {
+        let names = ShardLogNames::new(SHARD);
+        logs.set_fence(&LogFence::default(), &names.fence(), b"owner-1").unwrap();
+        let mine = LogFence { name: names.fence(), data: b"owner-1".to_vec() };
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let old = DurableSlabBackend::new(Arc::clone(&logs), SHARD, mine.clone(), options);
+        old.append(1, b"before").unwrap();
+        old.sync(1).unwrap();
+        // A new owner takes the fence; the old writer finds out at its next roll.
+        logs.set_fence(&mine, &names.fence(), b"owner-2").unwrap();
+        let mut failed = None;
+        for i in 0..20 {
+            if let Err(error) = old.append(1, &record(i)).and_then(|_| old.sync(1)) {
+                failed = Some(error);
+                break;
+            }
+        }
+        let error = failed.unwrap_or_else(|| panic!("{store}: the old owner was never told"));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{store}: {error}");
+    });
+}
+
+#[test]
+fn a_writer_that_lost_its_fence_is_told_so_goes_red_under_its_plant() {
+    let _plant = Armed::new(&PLANT_A_LOST_FENCE_IS_NOT_REPORTED);
+    on_both(|store, logs| {
+        let names = ShardLogNames::new(SHARD);
+        logs.set_fence(&LogFence::default(), &names.fence(), b"owner-1").unwrap();
+        let mine = LogFence { name: names.fence(), data: b"owner-1".to_vec() };
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let old = DurableSlabBackend::new(Arc::clone(&logs), SHARD, mine.clone(), options);
+        old.append(1, b"before").unwrap();
+        old.sync(1).unwrap();
+        logs.set_fence(&mine, &names.fence(), b"owner-2").unwrap();
+        let told = (0..20).any(|i| old.append(1, &record(i)).and_then(|_| old.sync(1)).is_err());
+        assert!(!told, "{store}: with the plant the old owner is never told it lost the slab");
+    });
+}
+
+#[test]
+fn a_slab_is_removed_listed_and_never_cut() {
+    on_both(|store, logs| {
+        let backend = new_backend(&logs);
+        backend.append(1, b"one").unwrap();
+        backend.append(2, b"two").unwrap();
+        backend.sync(1).unwrap();
+        backend.sync(2).unwrap();
+        assert_eq!(backend.slab_ids().unwrap(), vec![1, 2], "{store}");
+        assert!(backend.exists(1) && backend.exists(2) && !backend.exists(9), "{store}");
+        assert_eq!(backend.truncate(1, 0).unwrap_err().kind(), io::ErrorKind::Unsupported, "{store}: a log is never cut");
+        backend.remove(1).unwrap();
+        assert_eq!(backend.slab_ids().unwrap(), vec![2], "{store}");
+        assert!(!backend.exists(1), "{store}");
+        assert_eq!(backend.len(1).unwrap_err().kind(), io::ErrorKind::NotFound, "{store}: a removed slab has no length");
+        assert!(new_backend(&logs).records(1).unwrap().is_empty(), "{store}: and no log left on the store");
+        assert_eq!(backend.records(2).unwrap().len(), 1, "{store}: the other slab is untouched");
+    });
+}
+
+#[test]
+fn a_backend_learns_the_slabs_the_manifest_names() {
+    on_both(|store, logs| {
+        let writer = new_backend(&logs);
+        writer.append(7, b"seven").unwrap();
+        writer.sync(7).unwrap();
+        let other = new_backend(&logs);
+        assert!(other.slab_ids().unwrap().is_empty(), "{store}: logs cannot be listed");
+        other.adopt([7, 8]);
+        assert_eq!(other.slab_ids().unwrap(), vec![7, 8], "{store}");
+        assert_eq!(other.len(8).unwrap(), 0, "{store}: a slab the manifest names and nothing wrote is empty");
+        assert!(other.len(7).unwrap() > 0, "{store}");
+    });
+}
