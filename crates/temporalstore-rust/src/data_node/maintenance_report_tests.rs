@@ -855,9 +855,19 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
     let young = quarantined
         .storage_manager_pressure_snapshot_with_phase_details(1, &StorageManagerOptions::default(), false, false)
         .0;
+    // The quarantine's bytes are the trash files' own sizes, as the store lists them. Held to that
+    // figure rather than to "above zero", which says nothing about what the files hold.
+    let listed_bytes = quarantined
+        .engine()
+        .block_store()
+        .delayed_destroy_slab_reports()
+        .unwrap_or_default()
+        .iter()
+        .map(|report| report.physical_bytes)
+        .sum::<u64>();
     assert!(
-        young.delayed_destroy_slab_count > 0 && young.reclaimable_physical_bytes > 0,
-        "the loop snapshot does not see the quarantine: {young:?}"
+        young.delayed_destroy_slab_count > 0 && young.reclaimable_physical_bytes == listed_bytes,
+        "the loop snapshot does not see the quarantine (the trash lists {listed_bytes} bytes): {young:?}"
     );
     compare(&quarantined, "quarantined, inside the grace");
     quarantined
