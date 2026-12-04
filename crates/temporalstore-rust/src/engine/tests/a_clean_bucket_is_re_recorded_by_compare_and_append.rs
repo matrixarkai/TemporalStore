@@ -32,7 +32,24 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
     open_range(dir, 0, 63)
 }
 
+/// The default configuration, as the frontier tests open: a write's WAL record carries its outcomes
+/// (which is what the replay's per-key skip reads, `engine_lifecycle.rs`), and a dump of strings
+/// records a frontier. With `async_storage` a string write is logged as its command alone and the
+/// dump of strings records no frontier, so neither the skip nor the trim can be shown.
+fn open_sync(dir: &std::path::Path) -> TemporalEngine {
+    open_range_with(dir, 0, 63, false)
+}
+
 fn open_range(dir: &std::path::Path, start_routing_bucket: u32, end_routing_bucket: u32) -> TemporalEngine {
+    open_range_with(dir, start_routing_bucket, end_routing_bucket, true)
+}
+
+fn open_range_with(
+    dir: &std::path::Path,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    async_storage: bool,
+) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         dir.join("cache"),
@@ -50,8 +67,10 @@ fn open_range(dir: &std::path::Path, start_routing_bucket: u32, end_routing_buck
         local_node_id: Some(1),
     });
     assert!(response.status.ok, "load shard {SHARD}: {:?}", response.status);
-    let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
-    assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: SHARD, config }).ok);
+    if async_storage {
+        let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
+        assert!(engine.set_config(crate::control::SetConfigRequest { shard_id: SHARD, config }).ok);
+    }
     engine
 }
 
@@ -81,7 +100,8 @@ fn key(model: Model, item: usize) -> String {
 }
 
 fn string_value(item: usize) -> Vec<u8> {
-    format!("string-value-{item}-{}", "x".repeat(40)).into_bytes()
+    // 48 bytes, the size the frontier tests write.
+    format!("{item:02}{}", "x".repeat(46)).into_bytes()
 }
 
 fn member(model: Model, item: usize, element: usize) -> Vec<u8> {
@@ -314,8 +334,10 @@ fn reclaim_and_collect(engine: &TemporalEngine, done: &[(u32, u64, u64)]) -> usi
 /// Returns the number of keys that do not read back exactly after the reopen.
 fn redump_collect_and_reopen(model: Model) -> usize {
     let dir = tempfile::tempdir().unwrap();
+    // Strings are opened in the default configuration so the dump records a frontier (see `open_sync`).
+    let opener = |path: &std::path::Path| if matches!(model, Model::Str) { open_sync(path) } else { open(path) };
     {
-        let engine = open(dir.path());
+        let engine = opener(dir.path());
         for item in 0..KEYS {
             write(&engine, model, item);
         }
@@ -327,7 +349,7 @@ fn redump_collect_and_reopen(model: Model) -> usize {
         let removed = reclaim_and_collect(&engine, &done);
         assert!(removed > 0, "the reclaim removed no WAL record, so a clean reopen proves nothing");
     }
-    let reopened = open(dir.path());
+    let reopened = opener(dir.path());
     (0..KEYS).filter(|item| !exact(&reopened, model, *item)).count()
 }
 
@@ -369,21 +391,31 @@ fn one_wide_hash(drop_rows: bool) -> (usize, usize) {
         run(&engine, Command::HashMultiSet { key: "wide-hash".to_string(), entries });
         dump_all(&engine);
         let bucket = engine.routing_bucket_for_key(SHARD, "wide-hash");
-        let old_sequence = noted(&engine).iter().find(|(b, _)| *b == bucket).map(|(_, s)| *s).unwrap();
+        // FILLER AFTER THE DUMP AND A SECOND DUMP, so the recorded frontier passes the hash's WAL
+        // records and the reclaim has records to remove. The filler avoids the hash's bucket, which
+        // keeps that bucket at one record.
+        let mut filler = 0;
+        for item in 0..64 {
+            let name = format!("filler-{item:03}");
+            if engine.routing_bucket_for_key(SHARD, &name) == bucket {
+                continue;
+            }
+            run(&engine, Command::StringSet { key: name, value: vec![b'f'; 48] });
+            filler += 1;
+        }
+        assert!(filler > 0, "CONTROL: no filler was written");
+        dump_all(&engine);
         crate::engine::bucket_dump_manifest_methods::DROP_CARRIED_CONTAINER_ELEMENTS
             .with(|cell| cell.set(drop_rows));
-        let outcome = engine.redump_clean_bucket(SHARD, bucket);
+        let done = redump_every_bucket(&engine);
         crate::engine::bucket_dump_manifest_methods::DROP_CARRIED_CONTAINER_ELEMENTS
             .with(|cell| cell.set(false));
-        let (new_sequence, _) = redumped(outcome.unwrap(), bucket);
-        assert!(new_sequence > old_sequence);
+        let new_sequence = done.iter().find(|(b, _, _)| *b == bucket).map(|(_, _, s)| *s).expect("the hash's bucket was re-dumped");
         rows = on_disk(&engine)
             .iter()
             .find(|record| record.sequence == new_sequence)
             .map(|record| record.hash_field_rows)
             .unwrap();
-        let done = vec![(bucket, old_sequence, new_sequence)];
-        // Only this bucket's older record matters here; the other buckets hold no key.
         let removed = reclaim_and_collect(&engine, &done);
         assert!(removed > 0, "the reclaim removed no WAL record, so a clean reopen proves nothing");
     }
@@ -426,7 +458,7 @@ fn relocate_redump_and_reload() -> (usize, usize, usize) {
     let dir = tempfile::tempdir().unwrap();
     let moved;
     {
-        let engine = open(dir.path());
+        let engine = open_sync(dir.path());
         for item in 0..STRINGS {
             run(&engine, Command::StringSet { key: skey(item), value: vec![(item % 251) as u8; 96] });
         }
@@ -446,7 +478,7 @@ fn relocate_redump_and_reload() -> (usize, usize, usize) {
         let done = redump_every_bucket(&engine);
         reclaim_and_collect(&engine, &done);
     }
-    let reopened = open(dir.path());
+    let reopened = open_sync(dir.path());
     let expected = std::fs::read_to_string(dir.path().join("expected-addresses")).unwrap();
     let expected: Vec<&str> = expected.lines().collect();
     let at_new_address = (0..STRINGS)
@@ -472,13 +504,20 @@ fn a_re_dump_after_a_compaction_relocation_keeps_the_strings_at_the_address_comp
 }
 
 /// Counters are incremented, dumped and re-dumped, then incremented once more with no dump after.
-/// Returns the number of counters that do not read exactly BEFORE + 1 after the reopen.
-fn increment_after_the_redump(plant: bool) -> usize {
+/// Returns (counters that do not read exactly BEFORE + 1 after the reopen, outcomes the replay passed
+/// over because a folded record already reflected them).
+///
+/// THE STAMP REACHES THE REPLAY ONLY THROUGH ITS PER-KEY SKIP, and only for a WAL record that carries
+/// outcomes (`engine_lifecycle.rs`, `reflected_through(..) >= record.sequence`, whose map is the MAX
+/// stamp over the records naming the key, `FoldedBucketDumps::note`). A record logged as its command
+/// alone (`async_storage`) is replayed above the watermark with no skip at all, so this opens in the
+/// default configuration.
+fn increment_after_the_redump(plant: bool) -> (usize, u64) {
     const BEFORE: i64 = 5;
     let ckey = |item: usize| format!("redump-counter-{item:03}");
     let dir = tempfile::tempdir().unwrap();
     {
-        let engine = open(dir.path());
+        let engine = open_sync(dir.path());
         for item in 0..KEYS {
             run(&engine, Command::StringIncrBy { key: ckey(item), increment: BEFORE });
         }
@@ -506,25 +545,33 @@ fn increment_after_the_redump(plant: bool) -> usize {
             );
         }
     }
-    let reopened = open(dir.path());
-    (0..KEYS)
+    let reopened = open_sync(dir.path());
+    let skipped = crate::engine::persistence::BUCKET_REPLAY_SKIPPED.with(std::cell::Cell::get);
+    let wrong = (0..KEYS)
         .filter(|item| {
             !matches!(
                 try_run(&reopened, Command::StringGet { key: ckey(*item) }),
                 Some(CommandResponse::Bytes { value }) if value == Some((BEFORE + 1).to_string().into_bytes())
             )
         })
-        .count()
+        .count();
+    (wrong, skipped)
 }
 
 #[test]
 fn a_write_after_a_re_dump_replays_exactly_once_after_a_reopen() {
-    assert_eq!(increment_after_the_redump(false), 0);
+    let (wrong, skipped) = increment_after_the_redump(false);
+    assert_eq!(wrong, 0, "{wrong} counters did not replay their write exactly once");
+    assert_eq!(skipped, 0, "the replay passed over {skipped} outcomes the re-dump does not hold");
 }
 
 #[test]
 fn a_re_dump_planted_to_stamp_above_its_state_loses_the_write_after_it() {
-    let wrong = increment_after_the_redump(true);
+    let (wrong, skipped) = increment_after_the_redump(true);
+    assert!(
+        skipped >= KEYS as u64,
+        "PLANT: the stamp above the state did not reach the replay's skip ({skipped} outcomes passed over)"
+    );
     assert!(wrong > 0, "PLANT: with the stamp above the state every counter still replayed its write");
 }
 
@@ -574,7 +621,7 @@ fn a_newer_record_lands_between_capture_and_append(plant: bool) -> (RedumpOutcom
     let outcome;
     let appended;
     {
-        let engine = open(dir.path());
+        let engine = open_sync(dir.path());
         let target = key(Model::Str, 0);
         run(&engine, Command::StringSet { key: target.clone(), value: b"old".to_vec() });
         dump_all(&engine);
@@ -589,7 +636,9 @@ fn a_newer_record_lands_between_capture_and_append(plant: bool) -> (RedumpOutcom
             *cell.borrow_mut() = Some(Box::new(move || {
                 let engine = unsafe { &*(engine_at as *const TemporalEngine) };
                 run(engine, Command::StringSet { key: hook_target, value: b"new".to_vec() });
-                dump_all_buckets_of(engine, bucket);
+                // A dump of everything, as the frontier tests run it, so it records a frontier.
+                let _ = bucket;
+                dump_all(engine);
             }));
         });
         let records_before_the_dump = on_disk(&engine).len();
@@ -598,23 +647,28 @@ fn a_newer_record_lands_between_capture_and_append(plant: bool) -> (RedumpOutcom
         REDUMP_APPENDS_WITHOUT_COMPARE_FOR_PLANT.with(|cell| cell.set(false));
         // One record from the hook's dump; a second one only if the re-dump appended.
         appended = on_disk(&engine).len() - records_before_the_dump - 1;
-        // The newer dump recorded a frontier past the overwrite; the WAL record of the overwrite goes.
+        // The newer dump recorded a frontier past the overwrite, so the WAL record of the overwrite is
+        // below the replay's watermark and goes: only the log order of the bucket records is left to
+        // decide the value. (With no frontier the whole WAL replays over the fold and the newest write
+        // wins whatever the records say.)
+        let applied = engine.shards.with_state(SHARD, |state| state.unwrap().checkpoint_wal_sequence()).unwrap();
+        let (frontier, _) = engine
+            .index_log_store
+            .dumped_wal_sequence(SHARD)
+            .unwrap()
+            .expect("CONTROL: the newer dump recorded no frontier");
+        assert!(frontier >= applied, "CONTROL: the frontier {frontier} is below the overwrite at {applied}");
         engine.index_log_store.refresh_meta(SHARD).unwrap();
         let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
         let removed = engine.apply_storage_wal_reclaim(plan).wal_records_removed;
         assert!(removed > 0, "the reclaim removed no WAL record, so the reopen cannot see an old record win");
     }
-    let reopened = open(dir.path());
+    let reopened = open_sync(dir.path());
     let value = match try_run(&reopened, Command::StringGet { key: key(Model::Str, 0) }) {
         Some(CommandResponse::Bytes { value }) => value,
         _ => None,
     };
     (outcome, appended, value)
-}
-
-fn dump_all_buckets_of(engine: &TemporalEngine, bucket: u32) {
-    engine.write_ahead_log_store().flush(SHARD).unwrap();
-    engine.create_bucket_dump_manifest_and_clear(SHARD, vec![bucket], true).unwrap();
 }
 
 #[test]
@@ -630,7 +684,9 @@ fn a_re_dump_planted_to_append_without_the_compare_lets_the_older_capture_win() 
     let (outcome, appended, value) = a_newer_record_lands_between_capture_and_append(true);
     assert!(matches!(outcome, RedumpOutcome::Redumped { .. }), "PLANT: the append did not happen: {outcome:?}");
     assert_eq!(appended, 1, "PLANT: the stale record was not appended");
-    assert_eq!(value, Some(b"old".to_vec()), "PLANT: the stale record did not override the newer one");
+    // The stale record's string sits at the WAL record of the first write, which the reclaim may have
+    // removed, so the read may fail instead of answering "old": either way the newer value lost.
+    assert_ne!(value, Some(b"new".to_vec()), "PLANT: the stale record did not override the newer one");
 }
 
 #[test]
@@ -860,20 +916,28 @@ fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
 }
 
 struct EveryKindOutcome {
-    /// Keys that did not read back exactly after the reopen.
+    /// Keys of a re-dumped bucket that did not read back exactly after the reopen.
     wrong: Vec<String>,
-    /// Keys the fresh record of their bucket does not name.
+    /// Keys of a skipped bucket that did not read back (only a forced cut of the log can lose them).
+    wrong_in_skipped: Vec<String>,
+    /// Buckets the re-dump skipped for holding only blockless keys.
+    skipped_buckets: usize,
+    /// Keys of a re-dumped bucket that the fresh record of their bucket does not name.
     missing_from_records: BTreeSet<String>,
-    /// Written keys that the bucket holds no live block entry of.
+    /// Written keys of a re-dumped bucket that the bucket holds no live block entry of.
     keys_without_a_block: BTreeSet<String>,
     wal_removed: usize,
     index_removed: u64,
 }
 
-fn every_kind_through_a_re_record(plant: bool) -> EveryKindOutcome {
+/// `plant`: the record's keys come from the block entries only. `by_the_plan`: the index log is
+/// collected by the collector's own floor, not cut at the oldest fresh record.
+fn every_kind_through_a_re_record(plant: bool, by_the_plan: bool) -> EveryKindOutcome {
     let dir = tempfile::tempdir().unwrap();
     let probes;
-    let (missing_from_records, keys_without_a_block, wal_removed, index_removed);
+    let (missing_from_records, wal_removed, index_removed);
+    let mut keys_without_a_block: BTreeSet<String>;
+    let mut skipped_buckets = BTreeSet::<u32>::new();
     {
         let engine = open(dir.path());
         let fixture = write_every_kind(&engine);
@@ -938,15 +1002,32 @@ fn every_kind_through_a_re_record(plant: bool) -> EveryKindOutcome {
         let mut done = Vec::new();
         for ((bucket, outcome), (asked, old_sequence)) in outcomes.into_iter().zip(before.iter()) {
             assert_eq!(bucket, *asked);
+            if outcome == RedumpOutcome::SkippedNotResident {
+                // A BUCKET WHOSE ONLY KEYS ARE BLOCKLESS HAS NO BUCKET NODE, so there is nothing resident
+                // to walk and the re-dump leaves it alone. The walk's own count says that is the only
+                // reason: such a bucket holds no live block entry.
+                // CONSEQUENCE: the older records of such a bucket are not released by a re-dump, and
+                // they keep pinning the index-log prefix they sit in.
+                let held = block_keys.get(&bucket).map_or(0, |keys| keys.len());
+                assert_eq!(held, 0, "bucket {bucket} was skipped as not resident but holds {held} block keys");
+                skipped_buckets.insert(bucket);
+                continue;
+            }
             let (new_sequence, _) = redumped(outcome, bucket);
             assert!(new_sequence > *old_sequence);
             done.push((bucket, *old_sequence, new_sequence));
         }
-        // THE FRESH RECORD OF EACH BUCKET NAMES EVERY KEY THAT ROUTES TO IT AND HOLDS STATE.
+        assert!(!done.is_empty(), "CONTROL: no bucket was re-dumped");
+        println!("EVERY KIND: {} buckets re-dumped, {} skipped for holding only blockless keys", done.len(), skipped_buckets.len());
+        let in_a_re_dumped_bucket =
+            |name: &String| !skipped_buckets.contains(&engine.routing_bucket_for_key(SHARD, name));
+        keys_without_a_block = keys_without_a_block.into_iter().filter(|name| in_a_re_dumped_bucket(name)).collect();
+        // THE FRESH RECORD OF EACH RE-DUMPED BUCKET NAMES EVERY KEY THAT ROUTES TO IT AND HOLDS STATE.
         let records = on_disk(&engine);
         missing_from_records = fixture
             .live_keys
             .iter()
+            .filter(|name| in_a_re_dumped_bucket(name))
             .filter(|name| {
                 let bucket = engine.routing_bucket_for_key(SHARD, name);
                 let newest = records.iter().filter(|record| record.bucket == bucket).max_by_key(|r| r.sequence);
@@ -954,31 +1035,45 @@ fn every_kind_through_a_re_record(plant: bool) -> EveryKindOutcome {
             })
             .cloned()
             .collect::<BTreeSet<String>>();
-        // THE COLLECTOR TRUNCATES THE OLD RECORDS, and the log is reclaimed so replay cannot rescue a
-        // key the record left out.
+        // THE WAL IS RECLAIMED so replay cannot rescue a key the record left out.
         engine.index_log_store.refresh_meta(SHARD).unwrap();
         let wal_plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
         wal_removed = engine.apply_storage_wal_reclaim(wal_plan).wal_records_removed as usize;
         let mut removed = 0u64;
-        for _ in 0..32 {
-            let plan = engine.storage_wal_reclaim_plan(SHARD, Vec::new(), Vec::new());
+        if by_the_plan {
+            // THE COLLECTOR'S OWN FLOOR: the ledger still holds a skipped bucket's older record, so the
+            // plan retains the log from it and the records after it stay.
+            for _ in 0..32 {
+                let plan = engine.storage_wal_reclaim_plan(SHARD, Vec::new(), Vec::new());
+                let report = engine
+                    .index_log_store
+                    .gc_before_sequence_limited(SHARD, plan.retain_from_index_log_sequence, usize::MAX)
+                    .expect("the index log collection failed");
+                removed += report.records_removed as u64;
+                if report.records_removed == 0 {
+                    break;
+                }
+            }
+        } else {
+            // EVERYTHING BELOW THE OLDEST FRESH RECORD, which is what the re-dump alone would let the
+            // collector take if it did not have to keep a skipped bucket's record. The older record of
+            // each re-dumped bucket must be gone from disk (asserted), so only the fresh one can serve
+            // the reopen. A skipped bucket's keys are lost to this forced cut and are counted apart.
+            let first_new = done.iter().map(|(_, _, new)| *new).min().unwrap();
             let report = engine
                 .index_log_store
-                .gc_before_sequence_limited(SHARD, plan.retain_from_index_log_sequence, usize::MAX)
+                .gc_before_sequence(SHARD, first_new)
                 .expect("the index log collection failed");
-            removed += report.records_removed as u64;
-            if report.records_removed == 0 {
-                break;
+            removed = report.records_removed as u64;
+            let left = on_disk(&engine);
+            for (bucket, _, new_sequence) in &done {
+                assert!(
+                    !left.iter().any(|record| record.bucket == *bucket && record.sequence < *new_sequence),
+                    "CONTROL: an older record of bucket {bucket} is still in the log, so the reopen does not need the new one"
+                );
             }
         }
         index_removed = removed;
-        let left = on_disk(&engine);
-        for (bucket, _, new_sequence) in &done {
-            assert!(
-                !left.iter().any(|record| record.bucket == *bucket && record.sequence < *new_sequence),
-                "CONTROL: an older record of bucket {bucket} is still in the log, so the reopen does not need the new one"
-            );
-        }
         probes = fixture.probes;
     }
     let reopened = open(dir.path());
@@ -987,17 +1082,30 @@ fn every_kind_through_a_re_record(plant: bool) -> EveryKindOutcome {
         .filter(|(_, probe)| !probe(&reopened))
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
-    EveryKindOutcome { wrong, missing_from_records, keys_without_a_block, wal_removed, index_removed }
+    let (wrong_in_skipped, wrong): (Vec<String>, Vec<String>) = wrong
+        .into_iter()
+        .partition(|name| skipped_buckets.contains(&reopened.routing_bucket_for_key(SHARD, name)));
+    EveryKindOutcome {
+        wrong,
+        wrong_in_skipped,
+        skipped_buckets: skipped_buckets.len(),
+        missing_from_records,
+        keys_without_a_block,
+        wal_removed,
+        index_removed,
+    }
 }
 
 #[test]
 fn a_bucket_holding_every_kind_of_key_state_survives_a_re_record_and_the_truncation_of_its_old_record() {
-    let outcome = every_kind_through_a_re_record(false);
+    let outcome = every_kind_through_a_re_record(false, false);
     println!(
-        "EVERY KIND: wal records removed {}, index records removed {}, {} keys wrong after the reopen",
+        "EVERY KIND: wal records removed {}, index records removed {}, {} keys wrong after the reopen, {} lost in {} skipped buckets",
         outcome.wal_removed,
         outcome.index_removed,
-        outcome.wrong.len()
+        outcome.wrong.len(),
+        outcome.wrong_in_skipped.len(),
+        outcome.skipped_buckets
     );
     assert!(outcome.wal_removed > 0, "the reclaim removed no WAL record, so a clean reopen proves nothing");
     assert!(outcome.index_removed > 0, "the collector removed no index record, so a clean reopen proves nothing");
@@ -1009,13 +1117,33 @@ fn a_bucket_holding_every_kind_of_key_state_survives_a_re_record_and_the_truncat
     assert!(outcome.wrong.is_empty(), "keys that read back wrong after the reopen: {:?}", outcome.wrong);
 }
 
+/// A bucket whose only keys are blockless is skipped, so its older record stays in the ledger and the
+/// collector's own floor keeps it (and the records after it): under that floor EVERY key, the skipped
+/// buckets' included, reads back. The consequence is that such a bucket's older records are not
+/// released by a re-dump.
+#[test]
+fn a_bucket_skipped_for_holding_only_blockless_keys_keeps_its_older_record_and_loses_nothing() {
+    let outcome = every_kind_through_a_re_record(false, true);
+    println!(
+        "EVERY KIND, BY THE PLAN: {} skipped buckets, index records removed {}, wrong {:?}, wrong in skipped {:?}",
+        outcome.skipped_buckets, outcome.index_removed, outcome.wrong, outcome.wrong_in_skipped
+    );
+    assert!(
+        outcome.skipped_buckets > 0,
+        "CONTROL: no bucket was skipped, so this fixture does not exercise a bucket of blockless keys"
+    );
+    assert!(outcome.wal_removed > 0, "the reclaim removed no WAL record, so a clean reopen proves nothing");
+    assert!(outcome.wrong.is_empty(), "keys of a re-dumped bucket read back wrong: {:?}", outcome.wrong);
+    assert!(outcome.wrong_in_skipped.is_empty(), "keys of a skipped bucket read back wrong: {:?}", outcome.wrong_in_skipped);
+}
+
 /// The plant takes the record's keys from the block entries only, the source this replaced. It can
 /// show a loss only for a key that holds state and no block entry in its bucket, and the fixture
 /// measures how many of those it has; with none, it asserts only that the plant names exactly the
 /// block keys.
 #[test]
 fn a_re_record_planted_to_use_block_keys_only_leaves_out_the_keys_no_block_names() {
-    let outcome = every_kind_through_a_re_record(true);
+    let outcome = every_kind_through_a_re_record(true, false);
     println!(
         "EVERY KIND, PLANT: {} keys without a block entry, {} missing from the records, {} wrong after the reopen: {:?}",
         outcome.keys_without_a_block.len(),
