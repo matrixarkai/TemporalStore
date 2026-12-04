@@ -1606,6 +1606,40 @@ jobs:
           grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-evict-stage.log \
             || { echo "::error::$t did not pass"; exit 1; }
 
+      - name: cargo test (durable slab backend, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            block_store::durable_slab_backend::tests::a_record_reads_back_by_the_id_its_append_answered \
+            block_store::durable_slab_backend::tests::a_record_reads_back_by_the_id_its_append_answered_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_read_is_exact_and_a_tolerant_read_is_not \
+            block_store::durable_slab_backend::tests::a_read_is_exact_and_a_tolerant_read_is_not_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_slab_read_whole_is_its_payloads_back_to_back_and_its_records_carry_the_ids \
+            block_store::durable_slab_backend::tests::a_slab_is_durable_at_its_sync_and_not_before \
+            block_store::durable_slab_backend::tests::a_slab_is_durable_at_its_sync_and_not_before_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_slab_reopened_after_a_torn_tail_continues_at_its_last_whole_record \
+            block_store::durable_slab_backend::tests::a_writer_that_lost_its_fence_is_told_so \
+            block_store::durable_slab_backend::tests::a_writer_that_lost_its_fence_is_told_so_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_slab_is_removed_listed_and_never_cut \
+            block_store::durable_slab_backend::tests::a_backend_learns_the_slabs_the_manifest_names
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/durable-slab-backend.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/durable-slab-backend.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/durable-slab-backend.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/durable-slab-backend.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/durable-slab-backend.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/durable-slab-backend.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/durable-slab-backend.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
       - name: Batch WAL durability checks
         timeout-minutes: 30
         run: |
