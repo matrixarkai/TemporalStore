@@ -26,13 +26,12 @@ pub(crate) struct CatalogSlabRow {
 }
 
 impl BlockStore {
-    /// Every slab the asking shard owns, plus those with no owner, as the catalog has them.
+    /// Every slab in the store, as the catalog has it, with whether the asking shard owns it.
     pub(crate) fn catalog_slab_rows(&self, shard_id: u64) -> Vec<CatalogSlabRow> {
         let inner = self.inner.lock().expect("block store lock poisoned");
         inner
             .slabs
             .iter()
-            .filter(|(_, slab)| slab.owner_shard_id.is_none_or(|owner| owner == shard_id))
             .map(|(id, slab)| CatalogSlabRow {
                 block_slab_id: *id,
                 state: slab.state,
