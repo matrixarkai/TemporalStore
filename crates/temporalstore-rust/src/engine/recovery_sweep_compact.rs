@@ -16,6 +16,13 @@ pub fn slab_live_publish_fallbacks() -> u64 {
 
 #[cfg(test)]
 thread_local! {
+    /// PLANT: an install that does not ask whether the shard still holds an index log.
+    pub(crate) static INSTALL_SKIPS_THE_INDEX_LOG_CHECK_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Calls of the all-shard publish on this thread, so a test can tell the walk from a read of
     /// the kept table.
     static ALL_SHARD_PUBLISH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -688,12 +695,20 @@ impl TemporalEngine {
     /// Writes the stamp BEFORE the index, so a crash between the two leaves a stamp with no index --
     /// which reads as "no on-disk state", the harmless order. The reverse leaves an index with no
     /// stamp, which is refused.
+    ///
+    /// REFUSES A SHARD THAT STILL HOLDS AN INDEX LOG, and changes nothing when it does. A load folds
+    /// every bucket record in the log that is stamped above the base's anchor and starts its replay
+    /// at the log's recorded frontier, so a base installed over a log that belongs to an earlier life
+    /// of the shard is overlaid with that life's records and replays from the wrong place. The
+    /// install is for a shard with no index log; the check runs before the stamp or the base is
+    /// written.
     pub fn install_index_bytes(
         &self,
         shard_id: ShardId,
         bytes: &[u8],
         routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
     ) -> Result<(), std::io::Error> {
+        self.refuse_an_install_over_an_index_log(shard_id)?;
         self.checkpoint_publications.publish_current(shard_id, || {
             fs::create_dir_all(&self.index_dir)?;
             crate::engine::routing_range_stamp::write_routing_range_stamp(
@@ -703,6 +718,30 @@ impl TemporalEngine {
             )?;
             atomic_write_bytes(&self.index_path(shard_id), bytes)
         })
+    }
+
+    /// Asked the way a load asks whether a shard is a fresh source: the index log's last sequence is
+    /// zero. Every install entry point asks it before it writes or appends anything.
+    pub(crate) fn refuse_an_install_over_an_index_log(&self, shard_id: ShardId) -> Result<(), std::io::Error> {
+        #[cfg(test)]
+        if INSTALL_SKIPS_THE_INDEX_LOG_CHECK_FOR_PLANT.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        let last_record = self.index_log_store.stats(shard_id).last_sequence;
+        if last_record != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "shard {shard_id} still holds an index log (its last record is number {last_record}) in {logs}; \
+                     a load folds every record of a leftover log over an installed base, so a log left by an \
+                     earlier life of the shard would overwrite what is installed. Stop the node, remove the \
+                     files named shard-{shard_id}.indexlog.* and shard-{shard_id}.indexmark from {logs}, \
+                     and install again",
+                    logs = self.index_dir.join("indexlogs").display(),
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub fn storage_recovery_report(&self, shard_id: ShardId) -> StorageRecoveryReport {

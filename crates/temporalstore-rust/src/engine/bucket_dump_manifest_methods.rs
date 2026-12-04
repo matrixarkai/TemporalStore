@@ -378,7 +378,7 @@ impl TemporalEngine {
         self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None)
     }
 
-    pub(super) fn create_bucket_dump_manifest_and_clear(
+    pub(crate) fn create_bucket_dump_manifest_and_clear(
         &self,
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
