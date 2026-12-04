@@ -59,6 +59,10 @@ thread_local! {
 #[path = "merge_step_budget_tests.rs"]
 mod merge_step_budget_tests;
 
+#[cfg(test)]
+#[path = "compaction_idle_walk_tests.rs"]
+mod compaction_idle_walk_tests;
+
 impl CompactionCursor {
     /// Whether a pass is underway: its drain set is chosen and the next step resumes it.
     pub(crate) fn in_pass(&self) -> bool {
