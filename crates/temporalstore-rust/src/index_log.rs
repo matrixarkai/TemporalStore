@@ -6023,6 +6023,12 @@ thread_local! {
     /// PLANT: keep the stream lock while a batch is encoded, as every flush did before the encode
     /// moved out of it. The held-lock test must turn red with this on.
     static ENCODE_UNDER_THE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PLANT: keep the stream lock while the batch is written, as every flush did before the write
+    /// moved out of it. The held-lock test for the write must turn red with this on.
+    static WRITE_UNDER_THE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Park a flush just before its unlocked file write.
+    static BEFORE_INDEX_BATCH_WRITE: std::cell::RefCell<Option<IndexTestPause>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -6375,8 +6381,45 @@ fn flush_queued<'a>(
         Some(inner) => inner,
         None => stream.lock().expect("index log lock poisoned"),
     };
+    let EncodedBatch { bytes, frames, mut first_error, payload, frame } = encoded;
+    inner.encode_scratch = payload;
+    inner.frame_scratch = frame;
+    let result = if frames.is_empty() {
+        first_error.map_or(Ok(()), Err)
+    } else {
+        match prepare_batch_locked(&mut inner, shard_id) {
+            Err(err) => {
+                inner.stuck.push(StuckBatch { shard_id, bytes, frames, _pending: pending });
+                first_error.get_or_insert(err);
+            }
+            Ok(target) => {
+                // The file write runs without the lock too; the flush stays in flight until the
+                // batch is published, so nothing observes the log between the two.
+                let held = if write_under_the_lock_in_test() {
+                    Some(inner)
+                } else {
+                    drop(inner);
+                    None
+                };
+                #[cfg(test)]
+                if let Some((arrived, resume)) = BEFORE_INDEX_BATCH_WRITE.with(|slot| slot.borrow_mut().take()) {
+                    let _ = arrived.send(());
+                    let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+                }
+                let written = write_batch_io(&target.active, target.base_len, &bytes);
+                inner = match held {
+                    Some(inner) => inner,
+                    None => stream.lock().expect("index log lock poisoned"),
+                };
+                if let Err(err) = finish_batch_locked(&mut inner, shard_id, &target, &bytes, &frames, written) {
+                    inner.stuck.push(StuckBatch { shard_id, bytes, frames, _pending: pending });
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    };
     flag.armed = false;
-    let result = write_encoded_locked(&mut inner, shard_id, encoded, pending);
     inner.flushing = false;
     inner.flight.notify_all();
     (inner, result)
@@ -6391,23 +6434,29 @@ fn flush_queued_ok<'a>(
     result.map(|()| inner)
 }
 
-/// One write of a batch of framed records onto the end of a shard's active piece.
-///
-/// The piece is resolved and rolled ONCE for the batch, as it was once per record. A failed write
-/// cuts the piece back to where it started before returning, so the retry writes the same bytes
-/// over the same place and never leaves a torn record in front of a whole one.
-fn write_frames_locked(
-    inner: &mut IndexLogInner,
-    shard_id: ShardId,
-    bytes: &[u8],
-    frames: &[FrameMeta],
-) -> Result<(), IndexLogError> {
+/// Where a batch goes: the active piece, resolved (and rolled if it was full) under the stream lock.
+struct BatchTarget {
+    active: PathBuf,
+    base_len: u64,
+}
+
+/// A batch write that failed. `unresolved` is set when the write could not be cut back, and then
+/// the stream must refuse further appends until it is.
+struct BatchWriteFailure {
+    error: IndexLogError,
+    unresolved: Option<FailedIndexAppend>,
+}
+
+/// First part of a batch write, under the stream lock: resolve the active piece and roll it once
+/// for the whole batch, as it was once per record.
+fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<BatchTarget, IndexLogError> {
     #[cfg(test)]
     if FAIL_NEXT_FRAME_WRITE.with(|cell| cell.replace(false)) {
         return Err(IndexLogError::Io(std::io::Error::other(
             "injected: the batch write failed",
         )));
     }
+    inner.check_append_fence()?;
     inner.ensure_root()?;
     let (mut active, active_len) = active_index_log(&inner.root, shard_id);
     let cached_span = active_span_at(inner, shard_id, &active, active_len);
@@ -6421,13 +6470,68 @@ fn write_frames_locked(
         active = active_index_log(&inner.root, shard_id).0;
     }
     let base_len = if rolled { 0 } else { active_len };
-    inner.write_active_frames(&active, base_len, bytes, false)?;
-    let mut previous_len = base_len;
+    Ok(BatchTarget { active, base_len })
+}
+
+/// The file write of a batch. Touches no stream state, so it runs with or without the stream lock.
+///
+/// A failed write cuts the piece back to where it started before returning, so the retry writes the
+/// same bytes over the same place and never leaves a torn record in front of a whole one.
+fn write_batch_io(path: &Path, base_len: u64, bytes: &[u8]) -> Result<StorageFile, BatchWriteFailure> {
+    let mut file = storage::open_append(path)
+        .map_err(|error| BatchWriteFailure { error: error.into(), unresolved: None })?;
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(cut) = FAIL_PARTIAL_FRAME_WRITE.with(|cell| cell.take()) {
+            file.write_all(&bytes[..cut.min(bytes.len())])?;
+            return Err(std::io::Error::other("injected: the write stopped part-way"));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let failed = FailedIndexAppend {
+            path: path.to_path_buf(),
+            file,
+            prefix_end: base_len,
+            attempted_end: base_len.saturating_add(bytes.len() as u64),
+        };
+        if let Err(rollback) = failed.rollback() {
+            let error = std::io::Error::new(
+                rollback.kind(),
+                format!("Index write failed: {error}; rollback failed: {rollback}"),
+            );
+            return Err(BatchWriteFailure { error: error.into(), unresolved: Some(failed) });
+        }
+        return Err(BatchWriteFailure { error: error.into(), unresolved: None });
+    }
+    Ok(file)
+}
+
+/// Last part of a batch write, under the stream lock: keep an unresolved tail, or publish what was
+/// written (the active length, the gate's records, the counters).
+fn finish_batch_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    target: &BatchTarget,
+    bytes: &[u8],
+    frames: &[FrameMeta],
+    written: Result<StorageFile, BatchWriteFailure>,
+) -> Result<(), IndexLogError> {
+    if let Err(failure) = written {
+        if let Some(failed) = failure.unresolved {
+            inner.failed_append = Some(failed);
+        }
+        return Err(failure.error);
+    }
+    let active = &target.active;
+    let mut previous_len = target.base_len;
     for frame in frames {
         note_active_append(
             inner,
             shard_id,
-            &active,
+            active,
             previous_len,
             frame.len,
             frame.sequence,
@@ -6446,6 +6550,30 @@ fn write_frames_locked(
     #[cfg(test)]
     probe::APPENDS_COMPLETED.fetch_add(frames.len() as u64, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+/// One write of a batch of framed records onto the end of a shard's active piece, with the stream
+/// lock held throughout: the retry of a stuck batch, and a stream nobody else can reach.
+fn write_frames_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    bytes: &[u8],
+    frames: &[FrameMeta],
+) -> Result<(), IndexLogError> {
+    let target = prepare_batch_locked(inner, shard_id)?;
+    let written = write_batch_io(&target.active, target.base_len, bytes);
+    finish_batch_locked(inner, shard_id, &target, bytes, frames, written)
+}
+
+fn write_under_the_lock_in_test() -> bool {
+    #[cfg(test)]
+    {
+        WRITE_UNDER_THE_LOCK.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 impl Default for LocalIndexLogStore {
