@@ -2457,6 +2457,36 @@ jobs:
             fi
           done
 
+      - name: cargo test (slab log reclaim, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::a_collection_in_a_log_store_sets_old_slabs_aside_by_state_and_keeps_their_logs \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::a_purge_in_a_log_store_waits_for_the_age_and_then_gives_up_the_logs \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::a_purge_in_a_log_store_waits_for_the_age_and_then_gives_up_the_logs_goes_red_under_its_plant \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::a_purge_in_a_log_store_gives_back_a_slab_the_live_set_names \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::a_purge_in_a_log_store_gives_back_a_slab_the_live_set_names_goes_red_under_its_plant \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::a_set_aside_slab_stays_set_aside_across_a_reopen_and_is_then_purged \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::an_immediate_collection_in_a_log_store_gives_up_the_logs_at_once \
+            block_store::slab_log_reclaim::slab_log_reclaim_tests::the_writer_slab_is_never_set_aside_and_appends_continue_after_a_round
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/slab-log-reclaim.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/slab-log-reclaim.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/slab-log-reclaim.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/slab-log-reclaim.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/slab-log-reclaim.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/slab-log-reclaim.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/slab-log-reclaim.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
       - name: cargo test (fenced log flag, hard gate)
         timeout-minutes: 60
         run: |

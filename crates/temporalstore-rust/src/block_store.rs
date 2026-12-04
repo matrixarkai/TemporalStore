@@ -52,6 +52,7 @@ mod catalog_rows;
 pub(crate) use catalog_rows::delayed_destroy_totals;
 mod slab_backend;
 mod durable_slab_backend;
+mod slab_log_reclaim;
 #[cfg(test)]
 mod durable_slab_mode_tests;
 mod slab_live_stats;
@@ -3497,8 +3498,16 @@ impl BlockStore {
         max_slabs_per_round: usize,
         allow_destroy: bool,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
-        self.refuse_in_slab_log_mode("purging or restoring quarantined slabs")?;
         let mut live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
+        if self.read_view.slab_log.is_some() {
+            return self.run_delayed_destroy_round_in_logs(
+                min_age_ms,
+                live_block_slab_ids,
+                selected_block_slab_ids,
+                max_slabs_per_round,
+                allow_destroy,
+            );
+        }
         self.retry_namespace_debt()?;
         let mut inner = self.catalog();
         inner.check_owned_recovery()?;

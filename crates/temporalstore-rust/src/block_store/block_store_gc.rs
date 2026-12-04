@@ -8,13 +8,13 @@ use super::*;
 /// The per-slab live figures a reader consults: the table the shard indexes keep on their
 /// mutation path when every loaded shard is attached to it, else the last published snapshot.
 #[derive(Clone)]
-enum LiveTally {
+pub(super) enum LiveTally {
     Kept(Arc<SlabLiveStats>),
     Published(Arc<BTreeMap<u64, BlockStoreSlabLive>>),
 }
 
 impl LiveTally {
-    fn get(&self, block_slab_id: u64) -> Option<BlockStoreSlabLive> {
+    pub(super) fn get(&self, block_slab_id: u64) -> Option<BlockStoreSlabLive> {
         match self {
             LiveTally::Kept(stats) => stats.get(block_slab_id).map(|live| BlockStoreSlabLive {
                 live_block_refs: live.block_refs,
@@ -33,7 +33,7 @@ impl BlockStore {
 
     /// What a reader of live bytes should consult. The kept table wins whenever it is ready;
     /// `None` means no figure at all, which every reader treats as unknown.
-    fn live_tally(&self, inner: &BlockStoreInner) -> Option<LiveTally> {
+    pub(super) fn live_tally(&self, inner: &BlockStoreInner) -> Option<LiveTally> {
         if self.read_view.slab_live.is_ready() {
             return Some(LiveTally::Kept(Arc::clone(&self.read_view.slab_live)));
         }
@@ -777,7 +777,14 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
-        self.refuse_in_slab_log_mode("collecting slabs")?;
+        if self.read_view.slab_log.is_some() {
+            return self.gc_slabs_in_logs(
+                retain_from_block_slab_id,
+                live_block_slab_ids.into_iter().collect(),
+                delayed_destroy,
+                selected_block_slab_ids,
+            );
+        }
         let root = self.read_view.root.clone();
         crate::served_storage::create_dir_all(&root)?;
         if delayed_destroy {
