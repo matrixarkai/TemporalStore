@@ -45,7 +45,9 @@ fn engine_over(
             });
             assert!(loaded.status.ok, "load shard 1: {:?}", loaded.status);
         }
-        None => engine.load_shard(1),
+        None => {
+            engine.load_shard(1);
+        }
     }
     assert!(
         engine
