@@ -147,8 +147,11 @@ impl<'a> CompactionStage<'a> {
         // root and the trash directory on every tick to learn the same zero. The live tally and the slab
         // catalog name each sealed slab's live refs and bytes without touching a directory: when no row has
         // a live block and dead space to give back, the shard has nothing to drain. A `None` (the tally is
-        // not derived, or a slab it does not name) leaves the question to the plan, as before.
-        if let Some(rows) = self.runtime.inner.engine.sealed_slab_live_rows(shard) {
+        // not derived) leaves the question to the plan, as before. A sealed slab the tally shows with no
+        // live ref counts as having nothing to relocate: for this choice alone, and if the tally is
+        // stale the cost is a compaction missed this round, never a lost block. That answer never
+        // authorizes calling a slab stale or destroying it; those keep their own evidence.
+        if let Some(rows) = self.runtime.inner.engine.sealed_slab_live_rows_for_drain(shard) {
             if !rows.iter().any(|row| row.is_relocatable()) {
                 return None;
             }
