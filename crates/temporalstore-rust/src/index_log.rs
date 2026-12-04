@@ -3168,6 +3168,10 @@ struct IndexLogInner {
     /// Batches whose write failed, already encoded, in order. They are written again, whole and
     /// before anything newer, so a transient error costs a delay and never a hole.
     stuck: Vec<StuckBatch>,
+    /// A batch has been taken out of `queued` and is being encoded without this lock. Anything that
+    /// needs the log complete waits on `flight` until it is written, and never writes around it.
+    flushing: bool,
+    flight: Arc<std::sync::Condvar>,
 }
 
 /// The largest scratch buffer worth keeping between appends.
@@ -3680,7 +3684,7 @@ impl LocalIndexLogStore {
     pub(crate) fn commit_queued(&self, shard_id: ShardId) -> Result<(), IndexLogError> {
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         let (active, _) = active_index_log(&inner.root, shard_id);
         if active.exists() {
             storage::open_append(&active)?.sync_data().map_err(IndexLogError::Io)?;
@@ -3885,6 +3889,8 @@ impl LocalIndexLogStore {
                 queued: Vec::new(),
                 queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
                 stuck: Vec::new(),
+                flushing: false,
+                flight: Arc::new(std::sync::Condvar::new()),
             }));
             Arc::new(IndexStreamHandle {
                 writer,
@@ -4126,7 +4132,7 @@ impl LocalIndexLogStore {
         );
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         inner.ensure_root()?;
         let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -4227,7 +4233,7 @@ impl LocalIndexLogStore {
         }
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         inner.ensure_root()?;
         let mut last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -4306,7 +4312,7 @@ impl LocalIndexLogStore {
     ) -> Result<(), IndexLogError> {
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         let truncated_before = inner.truncated_before(shard_id);
         let mut tally = IndexLogReadTally::start();
         for path in index_log_segment_paths(&inner.root, shard_id) {
@@ -4586,7 +4592,7 @@ impl LocalIndexLogStore {
         }
         // This record is written now, so whatever is still queued goes first and the log stays in
         // sequence order.
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         // Seal the piece being written if this record would take it past the rolling threshold,
         // so reclaim has whole pieces to unlink instead of a file to rewrite. The check is a
         // stat; the piece is walked only when the in-memory span is unavailable, never to
@@ -4893,9 +4899,8 @@ impl LocalIndexLogStore {
         let mut recovery = None;
         let mut active_capture = None;
         let mut inner = if capture_relocations {
-            let mut inner = stream.lock().expect("index log lock poisoned");
-            flush_queued_locked(&mut inner)?;
-            inner
+            let inner = stream.lock().expect("index log lock poisoned");
+            flush_queued_ok(&stream, inner)?
         } else {
             let inner = lock_stream_flushed(&stream);
             inner.check_append_fence()?;
@@ -5720,7 +5725,7 @@ impl LocalIndexLogStore {
         // first hold. `a_sweep_lets_appends_through_while_it_unlinks_and_reads` reads the rest.
         #[cfg(test)]
         let lock_span = probe::SweepLockSpan::new();
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         let _recovery_change = recovery_publication::Mutation::begin(&mut inner);
         let root = inner.root.clone();
         let path = index_log_path(&root, shard_id);
@@ -5945,7 +5950,7 @@ impl LocalIndexLogStore {
         // same reason: this is the lock `append_index_bytes` takes.
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         #[cfg(test)]
         let _lock_span = probe::SweepLockSpan::new();
         storage::create_dir_all(&inner.root)?;
@@ -6395,6 +6400,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_COLD_META_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// PLANT: keep the stream lock while a batch is encoded, as every flush did before the encode
+    /// moved out of it. The held-lock test must turn red with this on.
+    static ENCODE_UNDER_THE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -6466,8 +6474,9 @@ fn release_unless_planted(
 
 /// Flush the selected stream before observing its log.
 fn lock_stream_flushed(stream: &Mutex<IndexLogInner>) -> std::sync::MutexGuard<'_, IndexLogInner> {
-    let mut inner = stream.lock().expect("index log lock poisoned");
-    if let Err(error) = flush_queued_locked(&mut inner) {
+    let inner = stream.lock().expect("index log lock poisoned");
+    let (inner, result) = flush_queued(stream, inner);
+    if let Err(error) = result {
         tracing::error!(shard_id = inner.shard_id, %error, "index log batch write failed");
     }
     inner
@@ -6476,10 +6485,10 @@ fn lock_stream_flushed(stream: &Mutex<IndexLogInner>) -> std::sync::MutexGuard<'
 impl LocalIndexLogStore {
     /// Number a record and queue it. Returns the sequence it will be written under.
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_delta(
+    fn enqueue_delta<'a>(
         &self,
-        stream: &Arc<Mutex<IndexLogInner>>,
-        mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
+        stream: &'a Arc<Mutex<IndexLogInner>>,
+        mut inner: std::sync::MutexGuard<'a, IndexLogInner>,
         shard_id: ShardId,
         next_sequence: u64,
         items: Vec<IndexItem>,
@@ -6490,7 +6499,7 @@ impl LocalIndexLogStore {
         prepare_expiry: bool,
     ) -> Result<u64, IndexLogError> {
         if !inner.queued_pending.try_add() {
-            flush_queued_locked(&mut inner)?;
+            inner = flush_queued_ok(stream, inner)?;
             if !inner.queued_pending.try_add() {
                 return Err(IndexLogError::Io(std::io::Error::other("the index log queue is full")));
             }
@@ -6543,7 +6552,7 @@ impl Drop for IndexLogInner {
     /// orderly stop has no reason to.
     fn drop(&mut self) {
         if self.failed_append.is_some() || !self.queued.is_empty() || !self.stuck.is_empty() {
-            let _ = flush_queued_locked(self);
+            let _ = flush_queued_exclusive(self);
         }
     }
 }
@@ -6574,33 +6583,28 @@ fn encode_pending_delta(record: &IndexDeltaRecord<KeyState>, payload: &mut Vec<u
     }
 }
 
-/// Retry older frames before writing this stream's newly admitted records.
-fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
-    inner.repair_failed_append()?;
-    while !inner.stuck.is_empty() {
-        let batch = inner.stuck.remove(0);
-        if let Err(err) = write_frames_locked(inner, batch.shard_id, &batch.bytes, &batch.frames) {
-            inner.stuck.insert(0, batch);
-            return Err(err);
-        }
-    }
-    if inner.queued.is_empty() {
-        return Ok(());
-    }
-    let records = std::mem::take(&mut inner.queued);
-    let mut pending = inner.queued_pending.take();
-    debug_assert_eq!(records.len(), pending.count);
-    #[cfg(test)]
-    if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
-        let _ = arrived.send(());
-        let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
-    }
-    let shard_id = inner.shard_id;
+/// One batch after encoding: the bytes to write, what each frame is, and what the scratch
+/// buffers grew to.
+struct EncodedBatch {
+    bytes: Vec<u8>,
+    frames: Vec<FrameMeta>,
+    first_error: Option<IndexLogError>,
+    payload: Vec<u8>,
+    frame: Vec<u8>,
+}
+
+/// Encode and frame a batch taken out of a stream's queue. Touches no stream state, so it runs
+/// with or without the stream lock.
+fn encode_batch(
+    shard_id: ShardId,
+    records: Vec<PendingDelta>,
+    pending: &mut PendingIndexRecords,
+    mut payload: Vec<u8>,
+    mut frame: Vec<u8>,
+) -> EncodedBatch {
     let mut first_error: Option<IndexLogError> = None;
     let mut bytes: Vec<u8> = Vec::new();
     let mut frames: Vec<FrameMeta> = Vec::with_capacity(records.len());
-    let mut payload = std::mem::take(&mut inner.encode_scratch);
-    let mut frame = std::mem::take(&mut inner.frame_scratch);
     for queued in records {
         let record = match queued {
             PendingDelta::Deferred(queued) => queued.prepare(),
@@ -6645,6 +6649,17 @@ fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
     if frame.capacity() > MAX_INDEX_ENCODE_SCRATCH_BYTES {
         frame = Vec::new();
     }
+    EncodedBatch { bytes, frames, first_error, payload, frame }
+}
+
+/// Write an encoded batch under the stream lock, or keep it as a stuck batch if the write fails.
+fn write_encoded_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    encoded: EncodedBatch,
+    pending: PendingIndexRecords,
+) -> Result<(), IndexLogError> {
+    let EncodedBatch { bytes, frames, mut first_error, payload, frame } = encoded;
     inner.encode_scratch = payload;
     inner.frame_scratch = frame;
     if frames.is_empty() {
@@ -6660,6 +6675,131 @@ fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
         first_error.get_or_insert(err);
     }
     first_error.map_or(Ok(()), Err)
+}
+
+/// Retry older frames before writing this stream's newly admitted records, with the stream lock
+/// held throughout. For a stream nobody else can reach (its last handle is going away).
+fn flush_queued_exclusive(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
+    inner.repair_failed_append()?;
+    while !inner.stuck.is_empty() {
+        let batch = inner.stuck.remove(0);
+        if let Err(err) = write_frames_locked(inner, batch.shard_id, &batch.bytes, &batch.frames) {
+            inner.stuck.insert(0, batch);
+            return Err(err);
+        }
+    }
+    if inner.queued.is_empty() {
+        return Ok(());
+    }
+    let records = std::mem::take(&mut inner.queued);
+    let mut pending = inner.queued_pending.take();
+    debug_assert_eq!(records.len(), pending.count);
+    let shard_id = inner.shard_id;
+    let payload = std::mem::take(&mut inner.encode_scratch);
+    let frame = std::mem::take(&mut inner.frame_scratch);
+    let encoded = encode_batch(shard_id, records, &mut pending, payload, frame);
+    write_encoded_locked(inner, shard_id, encoded, pending)
+}
+
+/// Ends a flush in flight if its encoding unwinds, so nothing waits on it forever. The batch is
+/// lost, as a record that cannot be encoded is: the WAL holds the writes it describes.
+struct FlushFlag<'a> {
+    stream: &'a Mutex<IndexLogInner>,
+    armed: bool,
+}
+
+impl Drop for FlushFlag<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.flushing = false;
+            inner.flight.notify_all();
+        }
+    }
+}
+
+fn encode_under_the_lock_in_test() -> bool {
+    #[cfg(test)]
+    {
+        ENCODE_UNDER_THE_LOCK.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Retry older frames before writing this stream's newly admitted records, and hand the stream
+/// lock back.
+///
+/// ONE FLUSH IS IN FLIGHT PER STREAM, AND ITS ENCODING RUNS WITHOUT THE STREAM LOCK. The flusher
+/// takes the queued records and marks the flush in flight under the lock, releases it for the
+/// encode and framing (the CPU part of a batch), and relocks to write and publish. A writer
+/// that only queues a record takes the lock, numbers and queues, and returns. Anything that needs
+/// the log complete before it reads or writes waits here for a flush in flight and then flushes
+/// what is queued itself, so a reader never sees neither the queue nor the file and a batch is
+/// never written behind a newer one. The write itself still runs under the lock.
+fn flush_queued<'a>(
+    stream: &'a Mutex<IndexLogInner>,
+    mut inner: std::sync::MutexGuard<'a, IndexLogInner>,
+) -> (std::sync::MutexGuard<'a, IndexLogInner>, Result<(), IndexLogError>) {
+    if inner.flushing {
+        let flight = Arc::clone(&inner.flight);
+        while inner.flushing {
+            inner = flight.wait(inner).expect("index log lock poisoned");
+        }
+    }
+    if let Err(err) = inner.repair_failed_append() {
+        return (inner, Err(err));
+    }
+    while !inner.stuck.is_empty() {
+        let batch = inner.stuck.remove(0);
+        if let Err(err) = write_frames_locked(&mut inner, batch.shard_id, &batch.bytes, &batch.frames) {
+            inner.stuck.insert(0, batch);
+            return (inner, Err(err));
+        }
+    }
+    if inner.queued.is_empty() {
+        return (inner, Ok(()));
+    }
+    let records = std::mem::take(&mut inner.queued);
+    let mut pending = inner.queued_pending.take();
+    debug_assert_eq!(records.len(), pending.count);
+    let shard_id = inner.shard_id;
+    let payload = std::mem::take(&mut inner.encode_scratch);
+    let frame = std::mem::take(&mut inner.frame_scratch);
+    inner.flushing = true;
+    let mut flag = FlushFlag { stream, armed: true };
+    let held = if encode_under_the_lock_in_test() {
+        Some(inner)
+    } else {
+        drop(inner);
+        None
+    };
+    #[cfg(test)]
+    if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
+        let _ = arrived.send(());
+        let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+    }
+    let encoded = encode_batch(shard_id, records, &mut pending, payload, frame);
+    let mut inner = match held {
+        Some(inner) => inner,
+        None => stream.lock().expect("index log lock poisoned"),
+    };
+    flag.armed = false;
+    let result = write_encoded_locked(&mut inner, shard_id, encoded, pending);
+    inner.flushing = false;
+    inner.flight.notify_all();
+    (inner, result)
+}
+
+/// [`flush_queued`] for the callers that want the guard back only on success.
+fn flush_queued_ok<'a>(
+    stream: &'a Mutex<IndexLogInner>,
+    inner: std::sync::MutexGuard<'a, IndexLogInner>,
+) -> Result<std::sync::MutexGuard<'a, IndexLogInner>, IndexLogError> {
+    let (inner, result) = flush_queued(stream, inner);
+    result.map(|()| inner)
 }
 
 /// One write of a batch of framed records onto the end of a shard's active piece.

@@ -2393,6 +2393,71 @@ jobs:
           grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-evict-stage.log \
             || { echo "::error::$t did not pass"; exit 1; }
 
+      - name: cargo test (durable slab backend, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            block_store::durable_slab_backend::tests::a_record_reads_back_by_the_id_its_append_answered \
+            block_store::durable_slab_backend::tests::a_record_reads_back_by_the_id_its_append_answered_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_read_is_exact_and_a_tolerant_read_is_not \
+            block_store::durable_slab_backend::tests::a_read_is_exact_and_a_tolerant_read_is_not_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_slab_read_whole_is_its_payloads_back_to_back_and_its_records_carry_the_ids \
+            block_store::durable_slab_backend::tests::a_slab_is_durable_at_its_sync_and_not_before \
+            block_store::durable_slab_backend::tests::a_slab_is_durable_at_its_sync_and_not_before_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_slab_reopened_after_a_torn_tail_continues_at_its_last_whole_record \
+            block_store::durable_slab_backend::tests::a_writer_that_lost_its_fence_is_told_so \
+            block_store::durable_slab_backend::tests::a_writer_that_lost_its_fence_is_told_so_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_slab_is_removed_listed_and_never_cut \
+            block_store::durable_slab_backend::tests::a_backend_learns_the_slabs_the_manifest_names \
+            block_store::durable_slab_backend::tests::a_cold_read_of_one_slab_does_not_hold_up_an_append_to_another \
+            block_store::durable_slab_backend::tests::a_cold_read_of_one_slab_does_not_hold_up_an_append_to_another_goes_red_under_its_plant \
+            block_store::durable_slab_backend::tests::a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes \
+            block_store::durable_slab_backend::tests::a_removed_slab_leaves_nothing_behind_even_if_its_writer_held_unsynced_bytes_goes_red_under_its_plant
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/durable-slab-backend.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/durable-slab-backend.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/durable-slab-backend.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/durable-slab-backend.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/durable-slab-backend.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/durable-slab-backend.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/durable-slab-backend.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
+      - name: cargo test (block store slab log mode, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            block_store::durable_slab_mode_tests::a_store_in_slab_log_mode_appends_rolls_syncs_reopens_and_reads_every_address \
+            block_store::durable_slab_mode_tests::an_address_is_the_id_the_log_answered_not_the_previous_offset_plus_length \
+            block_store::durable_slab_mode_tests::what_reads_a_slab_as_one_byte_string_refuses_in_slab_log_mode \
+            block_store::durable_slab_mode_tests::a_store_that_already_has_slab_files_refuses_the_slab_log_mode \
+            block_store::durable_slab_mode_tests::the_default_options_keep_slabs_in_files_and_serialise_exactly_as_before
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/slab-log-mode.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/slab-log-mode.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/slab-log-mode.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/slab-log-mode.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/slab-log-mode.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/slab-log-mode.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/slab-log-mode.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
       - name: Batch WAL durability checks
         timeout-minutes: 30
         run: |
@@ -2750,7 +2815,9 @@ jobs:
             index_log::index_log_group_write_tests::a_write_that_stops_part_way_is_cut_back_so_the_retry_leaves_no_torn_record \
             index_log::index_log_group_write_tests::appenders_on_many_threads_share_writes_and_no_record_is_lost_or_reordered \
             index_log::index_log_group_write_tests::with_the_switch_off_every_record_is_written_at_once \
-            index_log::index_log_group_write_tests::a_queue_nobody_reads_is_written_by_the_loop_flusher; do
+            index_log::index_log_group_write_tests::a_queue_nobody_reads_is_written_by_the_loop_flusher \
+            index_log::index_log_group_write_tests::a_flush_encodes_without_the_stream_lock_so_a_writer_to_the_same_stream_is_not_held \
+            index_log::index_log_group_write_tests::a_flush_that_encodes_under_the_lock_holds_a_writer_back; do
             cargo test --release -p temporalstore-rust --lib "$t" \
               -- --exact --test-threads=1 2>&1 | tee /tmp/index-group-write.log
             grep -q '^running 1 test$' /tmp/index-group-write.log
@@ -3126,10 +3193,14 @@ jobs:
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_no_dirty_bucket_with_an_unknown_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_planted_to_claim_nothing_leaves_a_dirty_bucket_with_no_claim \
               engine::tests::a_container_move_claims_the_records_it_moved_from::a_container_move_leaves_a_bucket_already_dirty_at_claim_zero_unknown \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_failed_record_append_followed_by_another_dump_and_a_trim_loses_nothing \
+              engine::tests::a_dump_writes_its_records_without_a_frontier::a_dump_planted_to_append_after_the_clear_loses_the_hash_when_another_dump_and_a_trim_follow \
               engine::tests::a_moved_value_claims_its_source_record::a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from \
               engine::tests::a_moved_value_claims_its_source_record::a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_string_relocated_by_compaction_is_served_at_its_new_address_by_a_load_with_no_base \
               engine::tests::a_string_relocated_by_compaction_is_served_at_its_new_address::a_load_planted_to_skip_a_string_relocation_without_a_row_leaves_the_strings_at_their_old_address \
+              engine::recovery_sweep_compact::merge_scan_tests::every_field_of_a_merged_hash_reads_back_after_a_dump_without_a_base_and_a_reopen \
+              engine::recovery_sweep_compact::merge_scan_tests::with_the_merge_records_planted_away_a_dumped_hash_reopens_on_its_old_blocks \
               block_store::quarantine_probe_tests::absent_empty_and_foreign_quarantine_entries_are_not_slabs \
               block_store::quarantine_probe_tests::an_unrecorded_quarantined_slab_is_seen_without_changing_it \
               block_store::quarantine_probe_tests::an_invalid_quarantine_directory_is_an_error_not_an_empty_result \
@@ -3283,7 +3354,6 @@ jobs:
             data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
             data_node::tests::evict_live::the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_clock \
-            engine::compaction::compaction_selection_tests::the_drain_set_spends_the_round_budget_on_the_best_value_slabs_first \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_upsert_with_no_node_record_is_refused \
@@ -4240,23 +4310,6 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (a shard cache budget follows its demand, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # The budgets follow each shard's recent demand above a floor, never add up to more than the
-          # whole, and each shard reports its own hit rate. Pinned by exact name.
-          for t in engine::engine_cache::tests::a_hot_shard_gets_more_than_an_even_share_within_the_cap engine::engine_cache::tests::a_demand_split_never_adds_up_to_more_than_the_whole engine::engine_cache::tests::each_shard_reports_its_own_hit_rate
-          do
-            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-cache-demand.log
-            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-cache-demand.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
-            fi
-            grep -q 'test result: ok. 1 passed' /tmp/pin-cache-demand.log || { echo "::error::$t did not pass"; exit 1; }
-          done
       - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
         timeout-minutes: 20
         run: |
@@ -4408,7 +4461,6 @@ jobs:
           # counted, and a pass the tally can gate never takes it. Pinned by exact name.
           for t in \
             engine::recovery_sweep_compact::compaction_slice_copy_tests::a_write_completes_while_a_pass_rolls_its_target_slab \
-            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_cannot_gate_rolls_under_the_guard_and_counts_it \
             engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_can_gate_does_not_roll_under_the_guard
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-roll.log

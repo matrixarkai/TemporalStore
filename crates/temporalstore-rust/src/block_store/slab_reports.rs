@@ -414,6 +414,10 @@ impl BlockStore {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
             for id in self.bound_slab_ids_at(&root)? {
+                // This report inspects slab files; slabs kept in durable logs have none to inspect.
+                if self.read_view.slab_log.is_some() {
+                    break;
+                }
                 // A slab with no row belongs to a shard that has not adopted it yet.
                 if !slabs.contains_key(&id) {
                     continue;

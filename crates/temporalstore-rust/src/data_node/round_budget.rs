@@ -1,22 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! The storage loop as short ticks, one heavy stage at a time, each stage able to be bounded.
+//! The storage loop as short ticks, every stage called on every tick, each able to be bounded.
 //!
 //! A whole storage round reads every live block of the shard several times to plan itself, then
 //! runs every stage to completion. On a 100k-key shard that is several seconds in one piece, and
 //! everything that queues behind it waits. This module splits the loop two ways.
 //!
-//! * A TICK is short. Every tick does the cheap work (pre-allocating the next slab, one bounded
-//!   expiry sweep) and AT MOST ONE heavy stage.
-//! * A heavy stage runs when it is DUE, once per period, and the five stages are staggered across
-//!   the period so no two share a tick.
+//! * A TICK is short (30 ms by default). Every tick calls EVERY stage, in the round's order:
+//!   prepare, the write-ahead log, memory (expire, then evict), slabs, index, compaction, and last
+//!   the metrics reap (`run_storage_manager_tick_until` in `runtime_storage.rs`).
+//! * Each stage decides inside its own call whether it has work, from counters, and an idle call
+//!   returns at once. A stage that has work does a bounded step and keeps its own cursor for the
+//!   next tick. There is no per-stage period in front of a stage that is called this way.
 //!
-//! The types below are the contract a stage implements to stop being "a whole pass per due time"
-//! and become "a bounded step per tick": it is handed a [`StageBudget`], keeps its own cursor, and
-//! reports whether it finished a pass, ran out of budget, or had nothing to do. A stage that has
-//! not adopted the contract runs through the legacy path in `runtime_storage.rs`: the existing
-//! whole-pass function with only its own stage enabled, at its own due time.
+//! The types below are the contract a stage implements to be "a bounded step per tick": it is
+//! handed a [`StageBudget`], keeps its own cursor, and reports whether it finished a pass, ran out
+//! of budget, or had nothing to do.
+//!
+//! `ShardRoundState`'s due times, `due_slot` and `SlotGate::Period` belong to the earlier design in
+//! which one heavy stage ran per tick, once per period, staggered across the period. The tick no
+//! longer schedules by them; the compaction stage's `finished` and `resume_next_tick` calls and the
+//! `Period` answers of `slot_gate` still read them.
 
 use super::*;
 use std::time::{Duration, Instant};

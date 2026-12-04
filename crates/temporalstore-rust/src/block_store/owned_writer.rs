@@ -2620,6 +2620,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let options = BlockStoreOptions {
             compression_enabled: false, compression_min_bytes: 117, compression_level: 5,
+            slab_log: false,
         };
         let store = BlockStore::with_options(root.path(), options);
         let start = Barrier::new(8);
