@@ -1588,6 +1588,24 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/memory-protobuf-route-gate.log
           grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/memory-protobuf-route-gate.log
 
+      - name: cargo test (evict stage never deletes a record, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The eviction stage frees memory only: every round reports the eviction mode, deletes no
+          # record, and every acknowledged key reads back whole cold and after a reload. Pinned by
+          # exact name so a renamed or dropped test is a red step and not a silent skip.
+          t=data_node::tests::evict_dump_drop::the_evict_stage_never_deletes_a_record_and_still_reclaims_memory
+          cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-evict-stage.log
+          # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-evict-stage.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+            exit 1
+          fi
+          grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/pin-evict-stage.log \
+            || { echo "::error::$t did not pass"; exit 1; }
+
       - name: Batch WAL durability checks
         timeout-minutes: 30
         run: |
