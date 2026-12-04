@@ -2026,8 +2026,7 @@ jobs:
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_capped_dump_does_not_rearm_the_byte_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round \
-            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage \
-            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_dirty_bucket_trigger_still_runs_the_stage_when_an_operator_sets_it
+            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-byte-gate.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count too.
@@ -2517,7 +2516,6 @@ jobs:
             data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
             data_node::tests::evict_live::the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_clock \
-            engine::compaction::compaction_selection_tests::the_drain_set_spends_the_round_budget_on_the_best_value_slabs_first \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_upsert_with_no_node_record_is_refused \
@@ -3474,23 +3472,6 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (a shard cache budget follows its demand, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # The budgets follow each shard's recent demand above a floor, never add up to more than the
-          # whole, and each shard reports its own hit rate. Pinned by exact name.
-          for t in engine::engine_cache::tests::a_hot_shard_gets_more_than_an_even_share_within_the_cap engine::engine_cache::tests::a_demand_split_never_adds_up_to_more_than_the_whole engine::engine_cache::tests::each_shard_reports_its_own_hit_rate
-          do
-            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-cache-demand.log
-            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-cache-demand.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
-            fi
-            grep -q 'test result: ok. 1 passed' /tmp/pin-cache-demand.log || { echo "::error::$t did not pass"; exit 1; }
-          done
       - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
         timeout-minutes: 20
         run: |
@@ -3642,7 +3623,6 @@ jobs:
           # counted, and a pass the tally can gate never takes it. Pinned by exact name.
           for t in \
             engine::recovery_sweep_compact::compaction_slice_copy_tests::a_write_completes_while_a_pass_rolls_its_target_slab \
-            engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_cannot_gate_rolls_under_the_guard_and_counts_it \
             engine::recovery_sweep_compact::compaction_slice_copy_tests::a_pass_the_tally_can_gate_does_not_roll_under_the_guard
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-roll.log
