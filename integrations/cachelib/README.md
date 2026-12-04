@@ -85,7 +85,12 @@ synchronous fills.
 Set `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction` to admit records to Navy as
 MatrixCache evicts them from DRAM. This requires a nonzero memory budget and
 a Navy fill batch size of zero. It applies to both ephemeral and recoverable
-Navy caches. The default, `write-through`, admits fills to Navy immediately.
+Navy caches. Select `write-through` to admit fills to Navy immediately.
+With admission unset, the data server selects `eviction-batched` for a
+temporary MatrixCache Navy cache with a DRAM budget of at least one Navy
+region, no PMEM tier,
+no fill batching, and a bridge that supports native batch writes. Other
+configurations use `write-through` by default.
 
 Use `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction-batched` to stage evictions
 before submitting native writes. The staging buffer holds up to 32
