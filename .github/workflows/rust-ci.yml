@@ -2525,6 +2525,13 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
           grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
 
+      - name: Dump capture sharing checks
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          cargo test -p temporalstore-rust --lib --features alloc-probe a_capture_shares_the_live_buckets             -- --test-threads=1 2>&1 | tee /tmp/dump-capture-sharing-gate.log
+          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/dump-capture-sharing-gate.log
+
       - name: Follower catch-up cost checks
         timeout-minutes: 30
         run: |
