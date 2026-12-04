@@ -655,3 +655,88 @@ fn a_write_that_fails_outside_the_lock_is_retried_whole_before_a_record_queued_m
     let seen = parked_at_the_write(false, true);
     assert!(seen.writer_finished_early, "a writer waited for a flush's file write");
 }
+
+fn disk_sequences(store: &LocalIndexLogStore) -> Vec<u64> {
+    store.read_delta_records(1, 0).unwrap().into_iter().map(|row| row.sequence).collect()
+}
+
+/// rust-internal: a kill inside the unlocked write leaves a partial frame; the reader cuts it
+#[test]
+fn a_partial_frame_at_the_tail_after_a_kill_inside_the_write_is_cut_and_appends_continue() {
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    // The bytes a third record would have written, from a twin store that wrote all three.
+    let other = tempfile::tempdir().unwrap();
+    let twin = LocalIndexLogStore::new(other.path());
+    for (index, key) in ["first", "second", "third"].into_iter().enumerate() {
+        append(&twin, 1, key, index as u64 + 1);
+    }
+    assert_eq!(disk_sequences(&twin), [1, 2, 3]);
+    let twin_bytes = fs::read(active_index_log(other.path(), 1).0).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    append(&store, 1, "first", 1);
+    append(&store, 1, "second", 2);
+    assert_eq!(disk_sequences(&store), [1, 2]);
+    let piece = active_index_log(dir.path(), 1).0;
+    let whole = fs::metadata(&piece).unwrap().len() as usize;
+    drop(store);
+
+    // The write was killed part-way: half of the third frame reached the file, nothing cut it back.
+    let third = &twin_bytes[whole..];
+    assert!(third.len() > 8, "the third frame must be long enough to tear");
+    let mut file = fs::OpenOptions::new().append(true).open(&piece).unwrap();
+    file.write_all(&third[..third.len() / 2]).unwrap();
+    drop(file);
+
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert_eq!(disk_sequences(&reopened), [1, 2], "the earlier records survive and the torn frame is cut");
+    assert_eq!(append(&reopened, 1, "third", 3), 3, "numbering continues after the last whole record");
+    assert_eq!(disk_sequences(&reopened), [1, 2, 3]);
+    drop(reopened);
+    let again = LocalIndexLogStore::new(dir.path());
+    assert_eq!(disk_sequences(&again), [1, 2, 3], "a later append survives a reopen");
+}
+
+/// rust-internal: a commit that returns covers every record queued before it was called
+#[test]
+fn a_commit_returns_only_after_the_batch_in_flight_is_on_disk() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    assert_eq!(append(&store, 1, "first", 1), 1);
+    assert_eq!(append(&store, 1, "second", 2), 2);
+
+    let (arrive, parked) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    let flushing = store.clone();
+    let worker = std::thread::spawn(move || {
+        BEFORE_INDEX_BATCH_WRITE.with(|slot| *slot.borrow_mut() = Some((arrive, proceed)));
+        flushing.capture_checkpoint_relocations(1, 0, |_| {})
+    });
+    parked.recv_timeout(Duration::from_secs(5)).expect("the flush reached its write");
+    // A record queued while the first batch is in flight, then a commit that covers it.
+    assert_eq!(append(&store, 1, "third", 3), 3);
+    let committing = store.clone();
+    let (done, finished) = mpsc::channel();
+    let committer = std::thread::spawn(move || done.send(committing.commit_queued(1)).ok());
+    assert!(
+        finished.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a commit returned while the batch in flight was not on disk"
+    );
+    resume.send(()).unwrap();
+    assert!(worker.join().unwrap().is_ok());
+    committer.join().unwrap();
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the commit returns once the batches are written")
+        .expect("the commit succeeds");
+    // Everything queued before the commit is in the file: a second store reads it from disk.
+    let on_disk = LocalIndexLogStore::new(dir.path());
+    assert_eq!(disk_sequences(&on_disk), [1, 2, 3]);
+}
