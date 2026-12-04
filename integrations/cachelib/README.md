@@ -155,7 +155,9 @@ existing shared read path.
 With batch reads enabled, set
 `TS_BLOCK_CACHE_MATRIXCACHE_OWNED_BATCH_READS=true` to use owning batch
 views. An updated Navy bridge can transfer verified buffers for
-nonpromoting SSD hits. Slab-backed DRAM already selects owning batch reads.
+nonpromoting SSD hits. Slab-backed DRAM already selects owning point and
+batch reads. When SSD hits are promoted synchronously into a DRAM slab,
+MatrixCache can copy directly from the verified Navy buffer into the slab.
 
 ## Measure reads
 
