@@ -6657,9 +6657,14 @@ mod page_gate_is_timed {
                 assert!(response.status.ok, "write {item}: {:?}", response.status);
             }
         };
+        // Three generations over three sealed slabs: the first two are dead, the last is live, so
+        // the shard's sealed slabs are a third live. Two generations sat exactly at the 0.5 gate,
+        // which is not due.
         write(&engine, 0);
         let dead = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
         write(&engine, 1);
+        engine.block_store().roll_slab_for_shard(1).unwrap();
+        write(&engine, 2);
         engine.block_store().roll_slab_for_shard(1).unwrap();
         let runtime = DataNodeRuntime::new_without_workers_with_options(
             engine,
