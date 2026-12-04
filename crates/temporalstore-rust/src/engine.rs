@@ -3926,6 +3926,7 @@ impl TemporalEngine {
     /// Whether some dirty bucket names no write-ahead log claim (claim 0): a bucket re-filed
     /// without a log record, which the byte and record gates cannot see. The dirty set is ordered
     /// by claim, so this reads its first element under the read guard.
+    #[cfg(test)]
     pub(crate) fn has_dirty_bucket_without_wal_claim(&self, shard_id: ShardId) -> bool {
         self.shards.with_state(shard_id, |state| {
             state.is_some_and(|shard| {

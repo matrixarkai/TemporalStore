@@ -549,6 +549,8 @@ mod the_served_index_encoder_has_no_json_fallback;
 mod the_control_state_block_is_protobuf_only;
 #[path = "tests/the_sequence_row_is_protobuf_only.rs"]
 mod the_sequence_row_is_protobuf_only;
+#[path = "tests/a_block_ref_is_filed_only_through_the_owners_door.rs"]
+mod a_block_ref_is_filed_only_through_the_owners_door;
 #[path = "tests/a_plan_lists_the_shards_blocks_once.rs"]
 mod a_plan_lists_the_shards_blocks_once;
 #[path = "tests/a_feature_append_merges_cells_by_lane_reducer.rs"]
@@ -765,6 +767,8 @@ mod what_a_point_read_costs_without_a_kept_answer;
 mod an_unknown_retention_floor_trims_nothing;
 #[path = "tests/a_dump_writes_its_records_without_a_frontier.rs"]
 mod a_dump_writes_its_records_without_a_frontier;
+#[path = "tests/a_base_install_refuses_a_shard_that_has_an_index_log.rs"]
+mod a_base_install_refuses_a_shard_that_has_an_index_log;
 #[path = "tests/a_context_node_restored_by_replay_survives_a_dump_and_a_trim.rs"]
 mod a_context_node_restored_by_replay_survives_a_dump_and_a_trim;
 #[path = "tests/a_string_relocated_by_compaction_is_served_at_its_new_address.rs"]

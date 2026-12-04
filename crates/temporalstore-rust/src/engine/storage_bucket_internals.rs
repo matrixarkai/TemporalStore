@@ -4002,7 +4002,7 @@ pub(super) fn reload_released_bucket(
         Some(objects) if !planted => {
             let entries = collect_model_live_block_entries_of(shard, routing_bucket, objects);
             #[cfg(test)]
-            assert_scoped_reload_matches_the_shard(shard, routing_bucket, &entries);
+            assert_scoped_reload_matches_the_shard(shard, routing_bucket, objects, &entries);
             entries
         }
         _ => collect_model_live_block_entries_in_bucket(shard, routing_bucket),
@@ -4014,7 +4014,12 @@ pub(super) fn reload_released_bucket(
 /// shard would. Runs on every scoped reload a test makes, and leaves the last-walk visit count as
 /// the scoped walk set it.
 #[cfg(test)]
-fn assert_scoped_reload_matches_the_shard(shard: &ShardState, routing_bucket: u32, scoped: &[LiveBlockEntry]) {
+fn assert_scoped_reload_matches_the_shard(
+    shard: &ShardState,
+    routing_bucket: u32,
+    objects: &[crate::engine::state::ReleasedObject],
+    scoped: &[LiveBlockEntry],
+) {
     let scoped_visits = LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get);
     let project = |entries: &[LiveBlockEntry]| {
         let mut facts = entries
@@ -4032,7 +4037,13 @@ fn assert_scoped_reload_matches_the_shard(shard: &ShardState, routing_bucket: u3
         facts.sort();
         facts
     };
-    let whole = collect_model_live_block_entries_in_bucket(shard, routing_bucket);
+    // WHAT THE RELEASE DROPPED, and nothing else. A walk of the shard also enumerates a row that was
+    // never filed in the bucket (a replayed context node, a reconstructed string with no filing
+    // evidence), and a reload that restored it would invent an entry the bucket never held.
+    let whole: Vec<LiveBlockEntry> = collect_model_live_block_entries_in_bucket(shard, routing_bucket)
+        .into_iter()
+        .filter(|entry| objects.iter().any(|(kind, key)| *kind == entry.kind && **key == *entry.object_key))
+        .collect();
     assert_eq!(
         project(scoped),
         project(&whole),

@@ -217,11 +217,6 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_compact_runs: u64,
     #[serde(default)]
     pub storage_manager_index_gc_runs: u64,
-    /// Dumps the reclaim_wal stage took only because a dirty bucket named no write-ahead log
-    /// claim: a bucket re-filed by the periodic value move, which writes no log record and so
-    /// never reaches the byte or record gate on its own.
-    #[serde(default)]
-    pub storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
     /// Dumps the reclaim_wal stage wrote because the index log outgrew max(1 MiB, the last
     /// image) while the write-ahead log's byte gate was still closed. Capped like every dump
     /// that stage writes.
@@ -325,6 +320,10 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_round_us_total: u64,
     #[serde(default)]
     pub storage_manager_round_us_max: u64,
+    /// Rounds counted in the two figures above: one per tick on the tick loop (an idle tick
+    /// included), one per whole round on the whole-round loop.
+    #[serde(default)]
+    pub storage_manager_round_runs: u64,
     /// Per stage, summed over rounds: how many rounds ran it, the time in it, the longest. The
     /// per-round report carries these, and the scheduler drops the report, so a running server
     /// could not say which stage its round time went to.
@@ -548,10 +547,6 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
     metrics.insert(
         "storage_manager_index_gc_count".to_string(),
         stats.storage_manager_index_gc_runs,
-    );
-    metrics.insert(
-        "storage_manager_wal_stage_dump_forced_unclaimed_dirty_count".to_string(),
-        stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty,
     );
     metrics.insert(
         "storage_manager_wal_stage_dump_forced_index_log_count".to_string(),
@@ -2554,7 +2549,6 @@ struct MutableRuntimeStats {
     storage_manager_reclaim_block_runs: u64,
     storage_manager_compact_runs: u64,
     storage_manager_index_gc_runs: u64,
-    storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
     storage_manager_wal_stage_dumps_forced_by_index_log: u64,
     storage_manager_wal_stage_manifests_pruned: u64,
     storage_manager_wal_stage_installs_rolled_forward: u64,
@@ -2584,6 +2578,7 @@ struct MutableRuntimeStats {
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,
+    storage_manager_round_runs: u64,
     storage_manager_stage_timing: std::collections::BTreeMap<String, StorageManagerStageTiming>,
     storage_manager_dump_buckets: u64,
     storage_manager_dump_logical_bytes: u64,
