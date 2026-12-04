@@ -85,8 +85,6 @@ impl DataNodeRuntime {
             storage_manager_reclaim_block_runs: stats.storage_manager_reclaim_block_runs,
             storage_manager_compact_runs: stats.storage_manager_compact_runs,
             storage_manager_index_gc_runs: stats.storage_manager_index_gc_runs,
-            storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: stats
-                .storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty,
             storage_manager_wal_stage_dumps_forced_by_index_log: stats
                 .storage_manager_wal_stage_dumps_forced_by_index_log,
             storage_manager_wal_stage_manifests_pruned: stats.storage_manager_wal_stage_manifests_pruned,
