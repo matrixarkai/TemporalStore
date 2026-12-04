@@ -7,7 +7,6 @@ use super::record::{decode_block_record_view, sha256_bytes, DecodedBlockRecord};
 use bytes::Bytes;
 use std::borrow::Cow;
 
-const BLOCK_CACHE_BATCH_WINDOW: usize = 32;
 type BatchBlockRead = Option<Result<Bytes, BlockStoreError>>;
 
 impl BlockStore {
@@ -129,8 +128,8 @@ impl BlockStore {
         let addresses: Vec<_> = addresses.collect();
         let mut results = Vec::with_capacity(addresses.len());
         results.resize_with(addresses.len(), || None);
-        for (window, output) in addresses.chunks(BLOCK_CACHE_BATCH_WINDOW)
-            .zip(results.chunks_mut(BLOCK_CACHE_BATCH_WINDOW)) {
+        let batch_size = cache.read_batch_size();
+        for (window, output) in addresses.chunks(batch_size).zip(results.chunks_mut(batch_size)) {
             #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
             if cache.has_durable_navy() {
                 self.read_durable_navy_batch(cache, shard_id, window, output);
@@ -182,8 +181,8 @@ impl BlockStore {
             return;
         }
         let Some(records) = cache.get_shared_batch(&keys) else { return };
-        let mut served_misses: [Option<(usize, u64, u64)>; BLOCK_CACHE_BATCH_WINDOW] =
-            [None; BLOCK_CACHE_BATCH_WINDOW];
+        let mut served_misses: [Option<(usize, u64, u64)>; block_cache::MAX_READ_BATCH_SIZE] =
+            [None; block_cache::MAX_READ_BATCH_SIZE];
         for (index, ((position, address, key, source), record)) in entries.into_iter().zip(records).enumerate() {
             let missed = record.is_none();
             if missed {

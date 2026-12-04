@@ -131,6 +131,10 @@ keys restored from a clean checkpoint and uses point I/O for keys written
 since startup. Benchmark the expected workload on your storage before
 enabling the option.
 
+Set `TS_BLOCK_CACHE_MATRIXCACHE_READ_BATCH_SIZE` to a value from 2 through
+32 to tune the number of positions processed together by the MatrixCache
+slab read path. The default is 32.
+
 Set `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` to enable slab-backed
 MatrixCache DRAM. Add workload-specific slot sizes with
 `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES=4096,8192`.
