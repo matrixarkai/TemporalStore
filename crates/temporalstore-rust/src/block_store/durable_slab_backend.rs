@@ -53,6 +53,12 @@ pub(crate) mod plants {
         pub(crate) static PLANT_A_LOST_FENCE_IS_NOT_REPORTED: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// Process-wide, because the properties these guard are about other threads.
+    pub(crate) static PLANT_OPEN_UNDER_THE_HANDLE_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static PLANT_REMOVE_DELETES_BEFORE_DROPPING_THE_WRITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// A test holds a read-only open here, after the handle lock is released.
+    pub(crate) static READER_OPEN_GATE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+
     pub(crate) fn armed(plant: &'static std::thread::LocalKey<Cell<bool>>) -> bool {
         plant.with(Cell::get)
     }
@@ -87,11 +93,17 @@ fn io_error(error: LogError) -> io::Error {
     }
 }
 
+/// One slab's writer, opened at most once: the slot's own lock is held while it opens, so two first
+/// opens of one slab cannot both start a segment, and no other slab waits for it.
+type WriterSlot = Mutex<Option<Arc<DurableLog>>>;
+
 #[derive(Default)]
 struct Handles {
-    /// The slabs this backend writes, each with its one open writer.
-    writers: HashMap<u64, Arc<DurableLog>>,
-    /// The slabs it only reads, opened read-only so that reading writes nothing.
+    /// The slabs this backend writes.
+    writers: HashMap<u64, Arc<WriterSlot>>,
+    /// The slabs it only reads, opened read-only so that reading writes nothing. A handle shows the
+    /// log as it was when it was opened: it is for sealed slabs, and a slab written by another
+    /// process has to be opened again to be read.
     readers: HashMap<u64, Arc<DurableLog>>,
     /// Every slab id this backend has opened or been told about.
     known: BTreeSet<u64>,
@@ -106,6 +118,12 @@ pub(crate) struct DurableSlabBackend {
     handles: Mutex<Handles>,
 }
 
+impl std::fmt::Debug for DurableSlabBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("DurableSlabBackend").field("shard", &self.names.fence()).finish_non_exhaustive()
+    }
+}
+
 impl DurableSlabBackend {
     /// A backend for `shard_id`'s slabs in `logs`. Writers open under `fence` (an empty fence is no
     /// fence) with `options`.
@@ -118,36 +136,93 @@ impl DurableSlabBackend {
         self.handles.lock().expect("slab log handles").known.extend(slab_ids);
     }
 
-    /// The slab's writer, opened on first use.
-    ///
-    /// Opening holds the handle lock, which is deliberate: it happens once per slab per process,
-    /// and two first opens of one slab must not both run, because each would start a segment.
+    /// The slab's writer, opened on first use. The handle table is locked only to find the slab's
+    /// slot; the open itself runs under the slot's lock, so a slow open of one slab never holds up
+    /// an append to another.
     fn writer(&self, slab_id: u64) -> io::Result<Arc<DurableLog>> {
-        let mut handles = self.handles.lock().expect("slab log handles");
-        if let Some(log) = handles.writers.get(&slab_id) {
+        let slot = {
+            let mut handles = self.handles.lock().expect("slab log handles");
+            Arc::clone(handles.writers.entry(slab_id).or_insert_with(|| Arc::new(Mutex::new(None))))
+        };
+        let mut open = slot.lock().expect("slab writer slot");
+        if let Some(log) = open.as_ref() {
             return Ok(Arc::clone(log));
         }
         let log = self
             .logs
             .open_log(&self.fence, &self.names.slab(slab_id), self.options.clone())
             .map_err(io_error)?;
+        *open = Some(Arc::clone(&log));
+        drop(open);
+        let mut handles = self.handles.lock().expect("slab log handles");
         // A reader opened before the writer would not see what the writer appends.
         handles.readers.remove(&slab_id);
         handles.known.insert(slab_id);
-        handles.writers.insert(slab_id, Arc::clone(&log));
         Ok(log)
     }
 
-    /// The log to read the slab from: its writer if this backend writes it, else a read-only open.
+    /// The log to read the slab from: its writer if this backend writes it, else a cached read-only
+    /// open. The open runs outside the handle lock; a loser of a race drops its extra handle.
     fn reader(&self, slab_id: u64) -> io::Result<Arc<DurableLog>> {
+        let slot = {
+            let handles = self.handles.lock().expect("slab log handles");
+            if let Some(log) = handles.readers.get(&slab_id) {
+                return Ok(Arc::clone(log));
+            }
+            handles.writers.get(&slab_id).cloned()
+        };
+        if let Some(slot) = slot {
+            if let Some(log) = slot.lock().expect("slab writer slot").as_ref() {
+                return Ok(Arc::clone(log));
+            }
+        }
+        let log = self.open_read_only(slab_id)?;
         let mut handles = self.handles.lock().expect("slab log handles");
-        if let Some(log) = handles.writers.get(&slab_id).or_else(|| handles.readers.get(&slab_id)) {
-            return Ok(Arc::clone(log));
+        Ok(Arc::clone(handles.readers.entry(slab_id).or_insert(log)))
+    }
+
+    /// A read-only open, outside the handle lock.
+    fn open_read_only(&self, slab_id: u64) -> io::Result<Arc<DurableLog>> {
+        #[cfg(test)]
+        {
+            if plants::PLANT_OPEN_UNDER_THE_HANDLE_LOCK.load(std::sync::atomic::Ordering::SeqCst) {
+                let _held = self.handles.lock().expect("slab log handles");
+                let gate = plants::READER_OPEN_GATE.lock().expect("gate").clone();
+                if let Some(gate) = gate {
+                    gate();
+                }
+            } else {
+                let gate = plants::READER_OPEN_GATE.lock().expect("gate").clone();
+                if let Some(gate) = gate {
+                    gate();
+                }
+            }
         }
         let options = LogOptions { read_only: true, ..self.options.clone() };
-        let log = self.logs.open_log(&self.fence, &self.names.slab(slab_id), options).map_err(io_error)?;
-        handles.readers.insert(slab_id, Arc::clone(&log));
-        Ok(log)
+        self.logs.open_log(&self.fence, &self.names.slab(slab_id), options).map_err(io_error)
+    }
+
+    /// The slab's length without keeping a handle: a probe of a slab nothing here has opened leaves
+    /// nothing behind.
+    fn probe_length(&self, slab_id: u64) -> io::Result<u64> {
+        {
+            let handles = self.handles.lock().expect("slab log handles");
+            if let Some(log) = handles.readers.get(&slab_id) {
+                return Ok(log.stats().length);
+            }
+        }
+        self.reader_or_probe(slab_id).map(|log| log.stats().length)
+    }
+
+    /// The slab's writer or cached reader if there is one, else a read-only open that is not kept.
+    fn reader_or_probe(&self, slab_id: u64) -> io::Result<Arc<DurableLog>> {
+        let slot = self.handles.lock().expect("slab log handles").writers.get(&slab_id).cloned();
+        if let Some(slot) = slot {
+            if let Some(log) = slot.lock().expect("slab writer slot").as_ref() {
+                return Ok(Arc::clone(log));
+            }
+        }
+        self.open_read_only(slab_id)
     }
 
     /// Every record of the slab with its id, in order: the walk that needs addresses.
@@ -219,7 +294,7 @@ impl SlabBackend for DurableSlabBackend {
     }
 
     fn len(&self, slab_id: u64) -> io::Result<u64> {
-        let length = self.reader(slab_id)?.stats().length;
+        let length = self.probe_length(slab_id)?;
         let known = self.handles.lock().expect("slab log handles").known.contains(&slab_id);
         if length == 0 && !known {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("slab {slab_id} has no log")));
@@ -235,12 +310,30 @@ impl SlabBackend for DurableSlabBackend {
     }
 
     fn remove(&self, slab_id: u64) -> io::Result<()> {
-        self.logs.delete_log(&self.fence, &self.names.slab(slab_id)).map_err(io_error)?;
-        let mut handles = self.handles.lock().expect("slab log handles");
-        handles.writers.remove(&slab_id);
-        handles.readers.remove(&slab_id);
-        handles.known.remove(&slab_id);
-        Ok(())
+        let slot = {
+            let mut handles = self.handles.lock().expect("slab log handles");
+            handles.readers.remove(&slab_id);
+            handles.known.remove(&slab_id);
+            handles.writers.get(&slab_id).cloned()
+        };
+        // Hold the writer's slot across the drop and the delete: a writer that comes for this slab
+        // meanwhile waits, then finds no writer and opens a fresh log, and never appends to the log
+        // being deleted.
+        let mut open = slot.as_ref().map(|slot| slot.lock().expect("slab writer slot"));
+        #[cfg(test)]
+        let drop_first = !plants::PLANT_REMOVE_DELETES_BEFORE_DROPPING_THE_WRITER.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let drop_first = true;
+        if drop_first {
+            if let Some(open) = open.as_mut() {
+                open.take();
+            }
+        }
+        let deleted = self.logs.delete_log(&self.fence, &self.names.slab(slab_id)).map_err(io_error);
+        if let Some(open) = open.as_mut() {
+            open.take();
+        }
+        deleted
     }
 
     fn slab_ids(&self) -> io::Result<Vec<u64>> {
@@ -252,7 +345,8 @@ impl SlabBackend for DurableSlabBackend {
         if plants::armed(&plants::PLANT_SYNC_WRITES_NOTHING) {
             return Ok(());
         }
-        let writer = self.handles.lock().expect("slab log handles").writers.get(&slab_id).cloned();
+        let slot = self.handles.lock().expect("slab log handles").writers.get(&slab_id).cloned();
+        let writer = slot.and_then(|slot| slot.lock().expect("slab writer slot").clone());
         match writer {
             Some(log) => {
                 let committed = log.commit();
@@ -272,7 +366,7 @@ impl SlabBackend for DurableSlabBackend {
         if self.handles.lock().expect("slab log handles").known.contains(&slab_id) {
             return true;
         }
-        self.reader(slab_id).map(|log| log.stats().length > 0).unwrap_or(false)
+        self.probe_length(slab_id).map(|length| length > 0).unwrap_or(false)
     }
 }
 

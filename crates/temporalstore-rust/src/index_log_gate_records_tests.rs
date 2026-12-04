@@ -238,14 +238,12 @@ fn undecodable_and_nonmonotonic_records_never_create_a_gate_cache() {
             append(&store, item);
         }
         let payload = if nonmonotonic {
-            encode_index_payload(
-                &IndexLogRecord {
-                    shard_id: SHARD,
-                    sequence: 1,
-                    index: serde_json::json!({"kept": true}),
-                },
-                INDEX_LOG_SHAPE_WHOLE,
-            )
+            encode_index_payload(&IndexAnchorRecord {
+                shard_id: SHARD,
+                sequence: 1,
+                index_sha256: vec![7; 32],
+                index_len: 1,
+            })
             .unwrap()
         } else {
             b"not an index record".to_vec()
@@ -397,12 +395,13 @@ fn a_changed_warm_tail_is_repaired_before_collection() {
         for item in 0..32 {
             append(&store, item);
         }
-        let record = IndexLogRecord {
+        let record = IndexAnchorRecord {
             shard_id: SHARD,
             sequence: 33,
-            index: serde_json::json!({"torn": true}),
+            index_sha256: vec![9; 32],
+            index_len: 33,
         };
-        let payload = encode_index_payload(&record, INDEX_LOG_SHAPE_WHOLE).unwrap();
+        let payload = encode_index_payload(&record).unwrap();
         let frame = crate::log_framing::encode_record(&payload);
         OpenOptions::new()
             .append(true)

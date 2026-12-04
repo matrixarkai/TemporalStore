@@ -99,6 +99,13 @@ impl DataNodeRuntime {
             storage_manager_dump_unclaimed_buckets_last_round: stats
                 .storage_manager_dump_unclaimed_buckets_last_round,
             storage_manager_evict_runs: stats.storage_manager_evict_runs,
+            storage_manager_evict_buckets_released: stats.storage_manager_evict_buckets_released,
+            storage_manager_evict_blocks_released: stats.storage_manager_evict_blocks_released,
+            storage_manager_evict_release_refused: stats.storage_manager_evict_release_refused,
+            storage_manager_evict_objects: stats.storage_manager_evict_objects,
+            storage_manager_evict_limit_bytes_last: stats.storage_manager_evict_limit_bytes_last,
+            storage_manager_evict_dropped_objects: stats.storage_manager_evict_dropped_objects,
+            storage_manager_evict_resident_bytes_last: stats.storage_manager_evict_resident_bytes_last,
             storage_dump_failures: self.inner.engine.storage_dump_failures(),
             storage_manager_failed_rounds: stats.storage_manager_failed_rounds,
             storage_manager_stage_skips: stats.storage_manager_stage_skips,

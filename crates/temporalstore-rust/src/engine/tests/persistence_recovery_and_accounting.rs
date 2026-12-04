@@ -3692,7 +3692,8 @@ fn corrupt_index_log_delta_refuses_load_rather_than_silently_skipping() {
     );
     // Corrupt an interior record (not the tail) so it is committed corruption, not a torn tail.
     // Framed the way the writer frames, so what fails is the decode rather than the envelope.
-    lines[0] = crate::log_framing::encode_record(b"corrupt-not-a-record");
+    // A delta by its container byte (protobuf codec 3, shape 1) whose body is not a message.
+    lines[0] = crate::log_framing::encode_record(&[0x31, 0xFF, 0xFF, 0xFF]);
     let mut rebuilt = Vec::new();
     for line in &lines {
         rebuilt.extend_from_slice(line);

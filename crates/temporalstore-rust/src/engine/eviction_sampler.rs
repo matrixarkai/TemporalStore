@@ -812,6 +812,32 @@ mod tests {
         );
     }
 
+    /// THE ENGINE'S SHIPPED SAMPLER, ON A REAL PASS: 16 samples, a pool of 16, one scan turn. A pass
+    /// over a store of in-use buckets (none cold, so it cannot stop early) scans exactly
+    /// samples x batch x scan_turns = 160 buckets at the shipped batch of 10, however large the store is.
+    #[test]
+    fn a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160() {
+        let shipped = crate::engine::evict_sampler_config();
+        assert_eq!(
+            (shipped.samples, shipped.pool_size, shipped.scan_turns),
+            (16, 16, 1),
+            "the engine's shipped sampler moved"
+        );
+        let batch = crate::engine::reports::DEFAULT_EVICTION_BATCH_LIMIT;
+        assert_eq!(batch, 10, "the shipped eviction batch moved");
+        let expected = shipped.samples * batch * shipped.scan_turns;
+        assert_eq!(expected, 160);
+        for count in [1_000u32, 5_000] {
+            // Every bucket was used since the previous pass (stamp 5), so none is cold.
+            let all_in_use: Vec<BucketSample> = (0..count)
+                .map(|routing_bucket| BucketSample { routing_bucket, eligible: true, last_used_ms: 10 })
+                .collect();
+            let mut state = EvictionSamplerState { last_pass_ms: 5, ..EvictionSamplerState::default() };
+            let outcome = select_victims(&mut state, shipped, batch, all_in_use.as_slice(), 6);
+            assert_eq!(outcome.scanned, expected, "a pass over {count} in-use buckets scanned {}", outcome.scanned);
+        }
+    }
+
     #[test]
     fn the_pool_stays_bounded_and_keeps_the_coldest() {
         let config = EvictionSamplerConfig {

@@ -741,6 +741,7 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
+        self.refuse_in_slab_log_mode("collecting slabs")?;
         let root = self.read_view.root.clone();
         crate::served_storage::create_dir_all(&root)?;
         if delayed_destroy {

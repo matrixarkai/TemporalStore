@@ -122,10 +122,9 @@ fn element_item(engine: &TemporalEngine, kind: &'static str, key: &str, element:
     })
 }
 
-fn run_with_codec(protobuf: bool, body: impl FnOnce()) {
-    crate::index_log::PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(protobuf));
+/// The index log has one codec; the flag is kept so each case still names the arm it ran.
+fn run_with_codec(_protobuf: bool, body: impl FnOnce()) {
     body();
-    crate::index_log::PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(false));
 }
 
 /// (i) BASE + A DURABLE RELOCATION: the reload that loads only the base serves the key at its NEW

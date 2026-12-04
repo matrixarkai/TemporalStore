@@ -5287,6 +5287,7 @@ fn open_remote_store(request: &RecordLogRequest, proxy_addr: &str) -> Result<Rec
 fn matrixark_proxy_block_store_options() -> BlockStoreOptions {
     let defaults = BlockStoreOptions::default();
     BlockStoreOptions {
+        slab_log: false,
         compression_enabled: env_bool_any(
             &[
                 "MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_ENABLED",
