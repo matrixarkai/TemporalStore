@@ -172,6 +172,10 @@ MatrixCache can copy directly from the verified Navy buffer into the slab.
 
 ## Measure reads
 
+Set `TS_BLOCK_CACHE_NAVY_SSD_PROMOTION=false` to serve MatrixCache Navy
+hits without admitting those records back into DRAM. This can reduce
+demotion writes and increase repeated SSD reads. Promotion is on by default.
+
 Set `TS_BLOCK_CACHE_NAVY_COMPACT_KEYS=true` to use compact native slab keys
 on new MatrixCache Navy devices. When a recoverable device reopens after a
 clean shutdown, it uses the key format recorded in its shutdown marker.
