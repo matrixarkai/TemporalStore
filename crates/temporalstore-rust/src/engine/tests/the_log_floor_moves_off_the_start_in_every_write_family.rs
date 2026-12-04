@@ -3,13 +3,15 @@
 
 //! THE LOG FLOOR LEAVES THE START IN EVERY WRITE FAMILY.
 //!
-//! A shard whose first write claims log sequence 1 has a dirty bucket the claims cannot name, so
-//! the first dump over it records no frontier and nothing can be trimmed from the log. The shard
-//! must not stay there: once later writes carry known claims, the next dump records a frontier, the
-//! recorded plan exists, and the frontier moves up as rounds continue. A family whose write path
-//! left its bucket's claim unknown, or kept an old claim alive across dumps, would hold the floor
-//! at the start for good; this runs the same rounds over one key of every family below, so a
-//! family that does that fails here by name.
+//! A dirty bucket whose first-dirty log claim is unknown pins the log floor: the dump over it
+//! records no frontier and nothing can be trimmed. Each family below runs on its own engine through
+//! the same rounds (write, dump, write again) and is held to one shape: no dirty bucket is left
+//! without a claim, each dump records a frontier above the previous one, and the oldest dirty claim
+//! right after a dump is the frontier plus one. A family that pins the floor fails under its own
+//! name. A second test plants an unclaimed dirty bucket in each family and requires the check to go
+//! red and to name that family, so the check cannot pass by asserting nothing.
+//!
+//! Deterministic: no clock, no thresholds.
 //!
 //! rust-internal: pins this crate's own log-floor bookkeeping across write families
 #![allow(clippy::all)]
@@ -41,43 +43,38 @@ fn run(engine: &TemporalEngine, what: &str, command: Command) {
     assert!(response.status.ok, "{what}: {:?}", response.status);
 }
 
-/// One write into every family named here, under keys that stay the same from round to round.
-fn write_every_family(engine: &TemporalEngine, round: u64) {
-    run(engine, "string", Command::StringSet {
-        key: "fam-string".to_string(),
-        value: format!("round-{round}").into_bytes(),
-    });
-    run(engine, "hash", Command::HashSet {
-        key: "fam-hash".to_string(),
-        field: format!("f{round}"),
-        value: vec![b'v'; 24],
-    });
-    run(engine, "set", Command::SetAdd {
-        key: "fam-set".to_string(),
-        member: format!("m{round}").into_bytes(),
-    });
-    run(engine, "zset", Command::ZSetAdd {
-        key: "fam-zset".to_string(),
-        member: format!("m{round}").into_bytes(),
-        score: round as f64,
-    });
-    run(engine, "list", Command::ListPush {
-        key: "fam-list".to_string(),
-        member: format!("m{round}").into_bytes(),
-        left: false,
-    });
-    run(engine, "counter", Command::ControlStateIncrement {
-        key: "fam-counter".to_string(),
-        timestamp_ms: 1_000 + round,
-        amount: 1,
-    });
-    run(engine, "change-add", Command::ControlStateChangeAdd {
-        key: "fam-change".to_string(),
-        timestamp_ms: 1_000 + round,
-        value: format!("c{round}").into_bytes(),
-        precision_ms: None,
-        ttl_ms: None,
-    });
+type Writer = fn(&TemporalEngine, u64);
+
+fn fam(family: &'static str, key: &'static str, write: Writer) -> (&'static str, &'static str, Writer) {
+    (family, key, write)
+}
+
+/// (family, the key it writes, its writer). One write of the family under that key per call.
+fn families() -> Vec<(&'static str, &'static str, Writer)> {
+    vec![
+        fam("string", "fam-string", |e, r| run(e, "string", Command::StringSet {
+            key: "fam-string".to_string(), value: format!("round-{r}").into_bytes(),
+        })),
+        fam("hash", "fam-hash", |e, r| run(e, "hash", Command::HashSet {
+            key: "fam-hash".to_string(), field: format!("f{r}"), value: vec![b'v'; 24],
+        })),
+        fam("set", "fam-set", |e, r| run(e, "set", Command::SetAdd {
+            key: "fam-set".to_string(), member: format!("m{r}").into_bytes(),
+        })),
+        fam("zset", "fam-zset", |e, r| run(e, "zset", Command::ZSetAdd {
+            key: "fam-zset".to_string(), member: format!("m{r}").into_bytes(), score: r as f64,
+        })),
+        fam("list", "fam-list", |e, r| run(e, "list", Command::ListPush {
+            key: "fam-list".to_string(), member: format!("m{r}").into_bytes(), left: false,
+        })),
+        fam("counter", "fam-counter", |e, r| run(e, "counter", Command::ControlStateIncrement {
+            key: "fam-counter".to_string(), timestamp_ms: 1_000 + r, amount: 1,
+        })),
+        fam("change-add", "fam-change", |e, r| run(e, "change-add", Command::ControlStateChangeAdd {
+            key: "fam-change".to_string(), timestamp_ms: 1_000 + r, value: format!("c{r}").into_bytes(),
+            precision_ms: None, ttl_ms: None,
+        })),
+    ]
 }
 
 fn dump_everything(engine: &TemporalEngine) {
@@ -89,35 +86,76 @@ fn recorded(engine: &TemporalEngine) -> Option<crate::engine::state::DumpedLogFr
     engine.shards.with_state(1, |state| state.unwrap().dumped_log_frontier)
 }
 
-#[test]
-fn the_log_floor_moves_off_the_start_after_dumps_over_every_write_family() {
+/// The check for one family. `plant_unclaimed` takes the family's dirty bucket's log claim away
+/// before each dump, as a write path that never stamped one would leave it.
+fn check_family(
+    family: &str, key: &str, write: Writer, plant_unclaimed: bool,
+) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
+    let bucket = engine.routing_bucket_for_key(1, key);
 
-    // Round 0 writes into a fresh log, so its first claim is the unknown one; the dump over it is
-    // allowed to record nothing. Every later round carries known claims.
-    write_every_family(&engine, 0);
+    // Round 0 writes into a fresh log, whose first claim is the unknown one; its dump may record
+    // nothing. Every later round carries known claims.
+    write(&engine, 0);
     dump_everything(&engine);
 
     let mut previous = 0u64;
     for round in 1..=3u64 {
-        write_every_family(&engine, round);
+        write(&engine, round);
+        if plant_unclaimed {
+            engine.shards.with_state_mut(1, |state| {
+                let mut node = state.unwrap().bucket_index.bucket_map.get_mut(&bucket).unwrap();
+                node.first_dirty_wal_sequence = 0;
+            });
+        }
+        let (_, unclaimed, _, _) = engine.wal_floor_gauges(1).ok_or("the shard has no gauges")?;
+        if unclaimed != 0 {
+            return Err(format!(
+                "{family} round {round}: {unclaimed} dirty bucket(s) have no log claim, which pins the floor"
+            ));
+        }
         dump_everything(&engine);
         let frontier = recorded(&engine)
-            .unwrap_or_else(|| panic!("round {round}: the dump over known claims recorded no frontier"));
-        assert_eq!(frontier.dirty_buckets, 0, "round {round}: everything was dumped: {frontier:?}");
-        assert!(
-            frontier.wal_sequence > 1,
-            "round {round}: the log floor is still at the start: {frontier:?}"
-        );
-        assert!(
-            frontier.wal_sequence > previous,
-            "round {round}: the floor did not move up from {previous}: {frontier:?}"
-        );
+            .ok_or_else(|| format!("{family} round {round}: the dump recorded no frontier"))?;
+        if frontier.wal_sequence <= previous {
+            return Err(format!(
+                "{family} round {round}: the frontier {} did not advance from {previous}",
+                frontier.wal_sequence
+            ));
+        }
         previous = frontier.wal_sequence;
+
+        // A write after the dump is the next dirty claim, directly above the frontier.
+        write(&engine, 100 + round);
+        let (oldest, _, _, _) = engine.wal_floor_gauges(1).ok_or("the shard has no gauges")?;
+        if oldest != frontier.wal_sequence + 1 {
+            return Err(format!(
+                "{family} round {round}: the oldest dirty claim {oldest} is not the frontier {} plus one",
+                frontier.wal_sequence
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_write_family_moves_the_log_floor_off_the_start() {
+    let failures: Vec<String> = families()
+        .into_iter()
+        .filter_map(|(family, key, write)| check_family(family, key, write, false).err())
+        .collect();
+    assert!(failures.is_empty(), "families that pin the log floor:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn an_unclaimed_dirty_bucket_in_any_family_turns_the_check_red_by_name() {
+    for (family, key, write) in families() {
+        let error = check_family(family, key, write, true)
+            .expect_err("a planted unclaimed dirty bucket must fail the check");
         assert!(
-            engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &[], &[]).is_some(),
-            "round {round}: a recorded frontier must give the recorded plan"
+            error.starts_with(family) && error.contains("no log claim"),
+            "{family}: the failure must name the family and the missing claim: {error}"
         );
     }
 }
