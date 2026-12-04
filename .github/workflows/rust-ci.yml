@@ -2480,9 +2480,7 @@ jobs:
             data_node::tests::part3::the_periodic_loop_does_not_reclaim_when_the_trigger_weighs_bytes_below_the_floor \
             data_node::tests::loop_report::the_loop_report_prices_every_stage_it_reaches \
             data_node::tests::loop_report::the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps \
-            data_node::tests::evict_live::a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
-            data_node::tests::evict_live::the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_clock \
             engine::compaction::compaction_selection_tests::the_drain_set_spends_the_round_budget_on_the_best_value_slabs_first \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \

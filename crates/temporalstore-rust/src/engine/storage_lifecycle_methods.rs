@@ -163,8 +163,8 @@ thread_local! {
 /// shipped report carried it, so the one clause that makes a steady-state pass CHEAP had no
 /// engine-side guard: a selector handed a constant clock instead of a real one sees no candidate
 /// as cold, walks its whole ceiling on every pass for ever, and is indistinguishable from a
-/// correct one by every other number a round publishes. `the_second_pass_stops_at_its_minimum_\
-/// scan_once_the_first_has_stamped_its_clock` is what reads it.
+/// correct one by every other number a round publishes. The shipped bound itself is pinned by
+/// `a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160`.
 ///
 /// PROCESS-WIDE, like the counter below it, so a test that reads it has to run serially. CI runs
 /// this suite with `--test-threads=1`.
