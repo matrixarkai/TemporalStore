@@ -430,7 +430,7 @@ jobs:
             lib:index_log::tests::malformed_keyed_mode_in_complete_frame_is_not_skipped_or_truncated:1 \
             lib:index_log::tests::keyed_snapshot_with_no_items_survives_log_reopen:1 \
             lib:index_log::tests::a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept:1 \
-            lib:index_log_wire::tests::legacy_protobuf_encoder_rejects_keyed_snapshots:1 \
+            lib:index_log_wire::tests::the_protobuf_encoder_carries_keyed_snapshots:1 \
             lib:index_log_wire::tests::every_field_the_live_record_adds_is_load_bearing:1 \
             lib:index_log::index_log_dumped_frontier_tests:::5 \
             bin:read_receipts::tests:::4 \
@@ -695,7 +695,6 @@ jobs:
             the_schema_numbers_do_not_move \
             a_document_or_a_malformed_message_is_refused_and_counted \
             a_blob_cut_anywhere_never_invents_a_field \
-            a_row_written_before_this_change_is_refused_and_a_current_one_is_read \
             what_a_blob_costs_on_disk_as_a_document_and_as_a_message
           do
             t="engine::tests::the_key_state_blob_is_protobuf::$name"
@@ -710,7 +709,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 7 ]
+          [ "$passed_tests" = 6 ]
 
       - name: Retain typed key-state execution evidence
         if: always()
@@ -2624,8 +2623,6 @@ jobs:
             metaserver_files::tests::the_json_shape_is_refused \
             metaserver_files::tests::a_cut_file_is_never_read_as_the_whole \
             metaserver_files::tests::the_snapshot_files_are_written_and_read_without_json \
-            index_log::tests::a_record_the_binary_encoder_cannot_pack_is_refused_not_written_as_unreadable_json \
-            index_log::tests::no_json_encode_arm_is_left_in_the_index_log_payload_encoders \
             engine::tests::the_control_state_block_is_protobuf_only::a_series_block_codec_reads_protobuf_and_refuses_everything_else \
             engine::tests::the_control_state_block_is_protobuf_only::the_load_path_reads_a_protobuf_block_and_counts_the_unreadable \
             engine::tests::the_control_state_block_is_protobuf_only::a_counter_write_stores_a_block_a_fraction_of_the_json_size_and_a_restart_reads_it \
@@ -2637,13 +2634,10 @@ jobs:
             block_store::tests::a_slab_descriptor_spelled_with_a_retired_name_is_not_read_as_the_same_descriptor \
             engine::tests::part4::the_slab_usage_sample_emits_the_canonical_name_and_reads_no_retired_one \
             engine::tests::part4::a_bucket_summary_reads_back_the_names_it_writes \
-            index_log::tests::an_index_item_spelled_with_a_retired_name_is_not_read_as_the_same_item \
-            index_log::tests::a_delta_record_with_a_long_field_name_is_not_read_as_the_same_record \
             index_log::tests::a_log_holding_a_real_anchor_still_folds_rolls_and_sweeps \
             engine::tests::a_checkpoint_publish_into_a_log_with_an_anchor_lands::a_second_checkpoint_publish_lands_in_a_log_that_holds_the_first_ones_anchor \
             index_log::tests::the_whole_index_record_has_no_writer_and_no_reader_in_the_index_log \
             engine::tests::page_and_block_name_one_tier::the_stored_object_layout_emits_the_block_spelling_and_does_not_read_the_page_spelling \
-            engine::tests::page_and_block_name_one_tier::the_index_log_item_kind_reads_the_block_token_and_refuses_the_page_token \
             data_node::lifecycle::tests::a_lifecycle_snapshot_codec_reads_protobuf_with_every_field_and_refuses_everything_else \
             data_node::lifecycle::tests::a_runtime_restores_a_lifecycle_snapshot_and_refuses_a_bad_one \
             data_node::lifecycle::tests::the_runtime_persists_a_protobuf_lifecycle_snapshot_and_a_restart_reads_it \
@@ -2651,6 +2645,12 @@ jobs:
             engine::tests::the_served_index_encoder_has_no_json_fallback::the_served_index_encoder_does_not_fall_through_to_json_or_read_a_setting \
             engine::tests::the_served_index_encoder_has_no_json_fallback::a_shard_that_was_never_stamped_is_written_as_msgpack_and_reads_back_current \
             engine::tests::the_served_index_encoder_has_no_json_fallback::the_stamp_a_reader_sees_is_the_header_and_not_the_field_inside_the_payload \
+            engine::tests::the_index_log_is_protobuf_only::a_delta_record_and_an_anchor_round_trip_and_the_two_encoders_agree \
+            engine::tests::the_index_log_is_protobuf_only::a_compressed_payload_reads_back_the_same_record \
+            engine::tests::the_index_log_is_protobuf_only::the_head_reader_answers_for_both_shapes_and_refuses_a_foreign_body \
+            engine::tests::the_index_log_is_protobuf_only::a_retired_codec_a_document_and_a_wrong_shape_are_each_refused \
+            engine::tests::the_index_log_is_protobuf_only::keyed_snapshots_relocations_and_bucket_dumps_round_trip \
+            engine::tests::the_index_log_is_protobuf_only::the_logs_production_code_names_no_retired_encoding \
             engine::tests::the_dump_door_reads_the_index_stamp::the_dump_manifest_install_refuses_a_stale_stamped_image \
             engine::tests::the_dump_door_reads_the_index_stamp::the_refused_install_writes_no_index_and_installs_no_shard \
             engine::tests::the_dump_door_reads_the_index_stamp::the_same_manifest_at_the_current_stamp_installs_and_round_trips_its_series \

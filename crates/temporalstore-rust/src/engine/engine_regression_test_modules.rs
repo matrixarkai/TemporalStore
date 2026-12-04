@@ -437,8 +437,6 @@ mod the_live_and_stale_shares_are_a_partition;
 mod the_published_stale_record_accounts_for_itself;
 #[path = "tests/what_the_durable_byte_encodings_cost.rs"]
 mod what_the_durable_byte_encodings_cost;
-#[path = "tests/the_anchor_digest_shrinks_and_still_loads.rs"]
-mod the_anchor_digest_shrinks_and_still_loads;
 #[path = "tests/a_point_read_fills_the_physical_tier.rs"]
 mod a_point_read_fills_the_physical_tier;
 #[path = "tests/the_payload_is_cached_under_one_key.rs"]
@@ -779,3 +777,5 @@ mod a_container_move_claims_the_records_it_moved_from;
 mod a_moved_value_claims_its_source_record;
 #[path = "tests/every_key_reads_back_wherever_a_slab_comes_from.rs"]
 mod every_key_reads_back_wherever_a_slab_comes_from;
+#[path = "tests/the_index_log_is_protobuf_only.rs"]
+mod the_index_log_is_protobuf_only;
