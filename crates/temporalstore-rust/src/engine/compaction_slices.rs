@@ -253,6 +253,23 @@ pub fn compaction_whole_shard_finishes() -> u64 {
     COMPACTION_WHOLE_SHARD_FINISHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many MERGE passes needed the whole-shard image finish: a merge ran beside a log registration
+/// the hint did not see. The hint asks a block's dirty flag, not its registration (the index names no
+/// element beside a block), so a registration on a block that is no longer dirty gets through and shows here.
+pub(crate) static MERGE_WHOLE_SHARD_FINISHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The merge passes that paid a whole-shard finish.
+pub fn merge_whole_shard_finishes() -> u64 {
+    MERGE_WHOLE_SHARD_FINISHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The same count as `MERGE_WHOLE_SHARD_FINISHES`, for the calling thread only.
+    pub(crate) static MERGE_WHOLE_SHARD_FINISHES_ON_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// The same count, for the calling thread only.
@@ -1210,7 +1227,10 @@ fn merge_candidate_of(
     let bucket = index.bucket_map.get(&routing_bucket)?;
     // A BLOCK NOT YET DUMPED IS NOT MERGED. While the shard holds a log registration, a block whose items
     // no dump has taken out of the log may be one of them; the index names no element beside a block, so
-    // the block's own flag is the question asked. When the shard holds none the check is skipped.
+    // the block's own flag is the question asked, NOT the registration. LIMITATION: a registration left on
+    // a block that is no longer dirty is not seen. Its merge is still correct (it takes the whole-shard
+    // image finish) and costs the latency this check removes; `merge_whole_shard_finishes` counts those.
+    // When the shard holds no registration the check is skipped.
     let registrations = merge_checks_registrations(shard);
     // (slab, offset) -> (length, held only by the log, address), oldest first.
     let mut blocks: Vec<((u64, u64), u64, bool, crate::block_store::ElementEntry)> = Vec::new();
@@ -1824,10 +1844,18 @@ impl TemporalEngine {
         let merge_waits = MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let merge_waits = false;
-        pass.retired_container_wal_blocks.is_empty()
+        let off_guard = pass.retired_container_wal_blocks.is_empty()
             && pass.relocated_wal_blocks.is_empty()
             && ((pass.merge_blocks.is_some() && !merge_waits)
-                || !crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id))
+                || !crate::engine::block_in_wal::has_registrations(&self.block_store, shard_id));
+        if !off_guard && pass.merge_blocks.is_some() {
+            // A MERGE THAT STILL PAYS THE IMAGE: the hint's dirty-flag check let through a block that holds a
+            // log registration. Counted, so the leftover case shows up in a measurement.
+            MERGE_WHOLE_SHARD_FINISHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            MERGE_WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+        }
+        off_guard
     }
 
     /// The guarded half of an off-guard finish: complete the index, refresh the flags, and capture

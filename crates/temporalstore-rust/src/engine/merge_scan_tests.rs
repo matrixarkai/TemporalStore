@@ -246,6 +246,7 @@ fn wrong_catalog_fields(engine: &TemporalEngine) -> Vec<usize> {
 /// What one merge of the hash did while another object holds a log registration in the shard.
 struct MergeOutcome {
     whole_shard_finishes: u64,
+    merge_whole_shard_finishes: u64,
     before: usize,
     after: usize,
     wrong: Vec<usize>,
@@ -279,8 +280,11 @@ fn merge_beside_a_registration(wait_planted: bool, records_planted_away: bool) -
     super::compaction_slices::MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT.with(|plant| plant.set(wait_planted));
     super::compaction_slices::MERGE_RECORDS_NOT_APPENDED_FOR_PLANT.with(|plant| plant.set(records_planted_away));
     let finishes_before = super::whole_shard_finishes_on_this_thread_for_test();
+    let merge_finishes_before = super::compaction_slices::MERGE_WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(std::cell::Cell::get);
     let merged = engine.merge_object_blocks(1, &candidate);
     let whole_shard_finishes = super::whole_shard_finishes_on_this_thread_for_test() - finishes_before;
+    let merge_whole_shard_finishes =
+        super::compaction_slices::MERGE_WHOLE_SHARD_FINISHES_ON_THIS_THREAD.with(std::cell::Cell::get) - merge_finishes_before;
     super::compaction_slices::MERGE_FINISH_WAITS_ON_REGISTRATIONS_FOR_PLANT.with(|plant| plant.set(false));
     super::compaction_slices::MERGE_RECORDS_NOT_APPENDED_FOR_PLANT.with(|plant| plant.set(false));
     assert!(merged.expect("the merge failed"), "the merge did not run");
@@ -290,6 +294,7 @@ fn merge_beside_a_registration(wait_planted: bool, records_planted_away: bool) -
     let reopened = open(dir.path());
     MergeOutcome {
         whole_shard_finishes,
+        merge_whole_shard_finishes,
         before,
         after,
         wrong,
@@ -306,6 +311,7 @@ fn a_merge_ends_on_its_records_while_another_object_holds_a_log_registration() {
     let outcome = merge_beside_a_registration(false, false);
     assert_eq!(outcome.whole_shard_finishes, 0,
         "the merge took {} whole-shard finishes for one object", outcome.whole_shard_finishes);
+    assert_eq!(outcome.merge_whole_shard_finishes, 0, "the merge counter saw a merge that paid the image finish");
     assert!(outcome.after < outcome.before, "the merge left the hash on {} blocks, from {}", outcome.after, outcome.before);
     assert!(outcome.wrong.is_empty(), "the merge lost or changed fields {:?}", outcome.wrong);
     assert_eq!(outcome.reopened_blocks, outcome.after,
@@ -319,6 +325,7 @@ fn a_merge_ends_on_its_records_while_another_object_holds_a_log_registration() {
 fn with_the_registration_wait_planted_a_merge_pays_a_whole_shard_finish() {
     let outcome = merge_beside_a_registration(true, false);
     assert!(outcome.whole_shard_finishes > 0, "the planted wait took no whole-shard finish, so the test above proves nothing");
+    assert!(outcome.merge_whole_shard_finishes > 0, "the merge counter did not count the merge that paid the image finish");
 }
 
 /// PLANT: the merge's records are counted but never appended. A reopen must then find the hash on
