@@ -119,6 +119,13 @@ dedicated cache directory.
 
 Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
+Set `TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH=true` to let MatrixCache's Navy
+backend write directly from its aligned region buffer on flush.
+With an updated bridge, set `TS_BLOCK_CACHE_NAVY_REGION_BYTES` to
+`1048576`, `2097152` or `4194304` to use 1, 2 or 4 MiB regions. The
+default is 4 MiB. A smaller region reduces the bytes written when it is
+partially filled and lowers the maximum entry size. Changing the region
+size of a recoverable cache starts it cold.
 The default is 4096. Smaller I/O blocks can reduce device reads for small
 cache records. They require a rebuilt bridge and a successful direct I/O
 probe in the cache directory. For recoverable MatrixCache Navy, use a new
@@ -131,7 +138,50 @@ keys restored from a clean checkpoint and uses point I/O for keys written
 since startup. Benchmark the expected workload on your storage before
 enabling the option.
 
+Set `TS_BLOCK_CACHE_MATRIXCACHE_READ_BATCH_SIZE` to a value from 2 through
+32 to tune the number of positions processed together by the MatrixCache
+slab read path. The default is 32.
+
+Set `TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB=true` to enable slab-backed
+MatrixCache DRAM. Add workload-specific slot sizes with
+`TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_EXTRA_CLASSES=4096,8192`.
+Sizes are in bytes, must be multiples of eight, and must be between
+64 bytes and 4 MiB. An allocation uses the smallest configured slot
+that fits the full cached record, including its header.
+
+With slab-backed DRAM enabled, set
+`TS_BLOCK_CACHE_MATRIXCACHE_DRAM_SLAB_REBALANCE=true` to try moving slabs
+between size classes under allocation pressure. A donor class must have a
+slab's worth of free slots and retain at least one slab after the move.
+The optional worker sweeps up to 128 entries every 100 ms. It skips pinned
+entries and waits for outstanding byte views to release detached slots.
+It is off by default.
+
+Set `TS_BLOCK_CACHE_MATRIXCACHE_OWNED_POINT_READS=true` to let MatrixCache
+return owning byte views for point reads. With an updated Navy bridge,
+nonpromoting SSD hits can return a slice of the verified native buffer.
+Slab-backed DRAM already selects owning point reads. Older bridges use the
+existing shared read path.
+
+With batch reads enabled, set
+`TS_BLOCK_CACHE_MATRIXCACHE_OWNED_BATCH_READS=true` to use owning batch
+views. An updated Navy bridge can transfer verified buffers for
+nonpromoting SSD hits. Slab-backed DRAM already selects owning point and
+batch reads. When SSD hits are promoted synchronously into a DRAM slab,
+MatrixCache can copy directly from the verified Navy buffer into the slab.
+
 ## Measure reads
+
+Set `TS_BLOCK_CACHE_NAVY_SSD_PROMOTION=false` to serve MatrixCache Navy
+hits without admitting those records back into DRAM. This can reduce
+demotion writes and increase repeated SSD reads. Promotion is on by default.
+With promotion enabled, set `TS_BLOCK_CACHE_NAVY_SSD_PROMOTION_MIN_HITS=2`
+to wait for at least two recorded cache hits before promotion. Hits from
+any tier count. The default is one.
+
+Set `TS_BLOCK_CACHE_NAVY_COMPACT_KEYS=true` to use compact native slab keys
+on new MatrixCache Navy devices. When a recoverable device reopens after a
+clean shutdown, it uses the key format recorded in its shutdown marker.
 
 Run the benchmark on a filesystem that supports Navy's direct I/O. Set `TMPDIR` to control where it places its slabs and cache files.
 
@@ -141,3 +191,8 @@ cargo test --release -p temporalstore-rust --lib block_cache_backend_throughput 
 ```
 
 The benchmark uses the same 100,000 reads and verifies payloads through TemporalStore's slab read path in every arm. It reports throughput, p50 and p99 latency, slab reads, cache hits, disk-tier hits, and writes. The built-in disk tier can serve queued blocks from memory, so its disk-tier hits include those hits. With `TS_BLOCK_CACHE_CACHELIB_LIBRARY` unset, the benchmark runs the baseline arms.
+
+Set `TS_BLOCK_CACHE_BENCHMARK_GROUP_SIZE=8` with
+`TS_BLOCK_CACHE_MATRIXCACHE_BATCH_READS=true` to measure grouped reads
+through the MatrixCache projection path. Group sizes from 1 to 32 are
+supported. The benchmark reports group completion latency for each backend.

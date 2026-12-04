@@ -41,8 +41,8 @@ int result(navy::Status status) noexcept {
 
 extern "C" {
 
-navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
-                                             bool fresh, uint32_t alignment,
+navy::AbstractCache* ts_navy_v1_open_layout(const char* file, uint64_t bytes,
+                                          bool fresh, uint32_t alignment, uint32_t regionSize,
                                              char* error, size_t error_size) noexcept {
   try {
     if (bytes < (32ULL << 20)) {
@@ -55,7 +55,14 @@ navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
     }
     config.setBlockSize(alignment);
     config.setSimpleFile(file, bytes, fresh);
-    config.blockCache().setRegionSize(4 << 20);
+    if (regionSize != (1 << 20) && regionSize != (2 << 20) && regionSize != (4 << 20)) {
+      throw std::invalid_argument("Invalid Navy region size");
+    }
+    config.blockCache().setRegionSize(regionSize);
+    if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH")) {
+      const std::string_view setting(value);
+      config.blockCache().setDirectFlush(setting == "true" || setting == "1");
+    }
     if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_INDEX_BUCKETS")) {
       const std::string_view setting(value);
       uint32_t buckets = 0;
@@ -76,6 +83,12 @@ navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
     std::snprintf(error, error_size, "unknown Navy exception");
   }
   return nullptr;
+}
+
+navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
+                                             bool fresh, uint32_t alignment,
+                                             char* error, size_t error_size) noexcept {
+  return ts_navy_v1_open_layout(file, bytes, fresh, alignment, 4 << 20, error, error_size);
 }
 
 navy::AbstractCache* ts_navy_v1_open(const char* file, uint64_t bytes,
@@ -187,14 +200,49 @@ int ts_navy_v1_get(navy::AbstractCache* cache, const char* key, size_t key_size,
   }
 }
 
+struct NavyOwnedValue {
+  void* owner;
+  const uint8_t* data;
+  size_t size;
+};
+
+int ts_navy_v1_get_owned(navy::AbstractCache* cache, const char* key,
+                         size_t key_size, NavyOwnedValue* output) noexcept {
+  *output = {};
+  try {
+    const auto hashed = keyOf(key, key_size);
+    if (!cache->couldExist(hashed)) {
+      return 1;
+    }
+    navy::Buffer bytes;
+    uint32_t accessed = 0;
+    const auto status = cache->lookup(hashed, bytes, accessed);
+    if (status != navy::Status::Ok) {
+      return result(status);
+    }
+    auto owner = std::make_unique<navy::Buffer>(std::move(bytes));
+    output->data = owner->data();
+    output->size = owner->size();
+    output->owner = owner.release();
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+void ts_navy_v1_release_owned(void* owner) noexcept {
+  delete static_cast<navy::Buffer*>(owner);
+}
+
 struct NavyRead {
   const char* key;
   size_t key_size;
 };
 
-int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
-                        size_t count, void* context,
-                        void (*copy)(void*, size_t, const uint8_t*, size_t)) noexcept {
+static int readNavyBatch(navy::AbstractCache* cache, const NavyRead* reads,
+                         size_t count, void* context,
+                         void (*copy)(void*, size_t, const uint8_t*, size_t),
+                         NavyOwnedValue* owned) noexcept {
   if (count == 0) {
     return 0;
   }
@@ -287,11 +335,17 @@ int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
   batch->wait();
   for (size_t index = first; index < count; ++index) {
     try {
-      const auto& entry = batch->results[index];
+      auto& entry = batch->results[index];
       const auto status = entry.status;
       const auto& bytes = entry.bytes;
       if (status == navy::Status::Ok) {
-        copy(context, index, bytes.data(), bytes.size());
+        if (owned) {
+          auto buffer = std::make_unique<navy::Buffer>(std::move(entry.bytes));
+          owned[index] = {buffer.get(), buffer->data(), buffer->size()};
+          buffer.release();
+        } else {
+          copy(context, index, bytes.data(), bytes.size());
+        }
       } else if (status != navy::Status::NotFound && outcome == 0) {
         outcome = result(status);
       }
@@ -300,6 +354,20 @@ int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
     }
   }
   return outcome;
+}
+
+int ts_navy_v1_get_batch(navy::AbstractCache* cache, const NavyRead* reads,
+                        size_t count, void* context,
+                        void (*copy)(void*, size_t, const uint8_t*, size_t)) noexcept {
+  return readNavyBatch(cache, reads, count, context, copy, nullptr);
+}
+
+// Every populated output transfers ownership to the caller, including
+// successful entries returned alongside a nonzero batch status.
+int ts_navy_v1_get_batch_owned(navy::AbstractCache* cache, const NavyRead* reads,
+                              size_t count, NavyOwnedValue* output) noexcept {
+  std::fill_n(output, count, NavyOwnedValue{});
+  return readNavyBatch(cache, reads, count, nullptr, nullptr, output);
 }
 
 int ts_navy_v1_remove(navy::AbstractCache* cache, const char* key,

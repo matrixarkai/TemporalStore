@@ -5741,6 +5741,13 @@ mod index_gc_stage_tests {
     #[cfg(unix)]
     #[test]
     fn actual_periodic_pressure_resumes_before_a_planted_idle_memo_with_physical_work() {
+        use std::io::{BufReader, Read};
+        const MAX_REFRESH_RECORDS: usize = 32_768;
+        const MAX_SETUP_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_INPUT_FRAMES: usize = 65_536;
+        const FRAME_BUDGET: usize = 3;
+        assert!(!crate::engine::command_index_record_is_foldable(),
+            "this control must retain the default compact command-record mode");
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
@@ -5762,20 +5769,74 @@ mod index_gc_stage_tests {
         }
         let log = engine.index_log_store();
         log.commit_queued(1).unwrap();
+        let frontier_before_refresh = log.dumped_wal_sequence(1).unwrap();
+        assert!(frontier_before_refresh.is_some());
+        let threshold = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        let mut refresh_records = 0usize;
+        // Default command records carry no items. Build actual pressure through
+        // the same metadata refresh used by prepare, without changing either mode or gate.
+        while log.log_len_bytes_unflushed(1) < threshold {
+            assert!(refresh_records < MAX_REFRESH_RECORDS,
+                "bounded metadata setup appended {refresh_records} records but has {} bytes below {threshold}",
+                log.log_len_bytes_unflushed(1));
+            for _ in refresh_records..(refresh_records + 32).min(MAX_REFRESH_RECORDS) {
+                assert!(log.refresh_meta(1).unwrap() > 0);
+            }
+            refresh_records = (refresh_records + 32).min(MAX_REFRESH_RECORDS);
+            log.commit_queued(1).unwrap();
+            assert!(log.log_len_bytes_unflushed(1) <= MAX_SETUP_BYTES,
+                "metadata setup exceeded its encoded-byte admission cap");
+        }
+        assert!(refresh_records > 0, "the default compact writes must need real metadata pressure");
+        assert_eq!(log.dumped_wal_sequence(1).unwrap(), frontier_before_refresh,
+            "metadata refresh must not publish a new dumped frontier");
+        eprintln!("periodic pressure fixture: refresh_records={refresh_records} encoded_bytes={} threshold={threshold}",
+            log.log_len_bytes_unflushed(1));
         assert!(!engine.periodic_index_prefix_pending(1), "this control must enter pressure, not resume retirement");
         assert!(log.log_len_bytes_unflushed(1)
             >= StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold,
             "the actual runtime byte gate must be reached without a threshold override");
+        assert!(log.validation_sealed_paths_for_test(1).is_empty(),
+            "the no-roll control must census exactly one active source");
+        let input_bytes = log.log_len_bytes_unflushed(1);
+        assert!(input_bytes <= MAX_SETUP_BYTES);
+        let input_frames = {
+            let input = std::fs::File::open(log.active_validation_path_for_test(1)).unwrap();
+            let end = input.metadata().unwrap().len();
+            assert_eq!(end, input_bytes);
+            let mut reader = BufReader::new(input.take(end));
+            let mut consumed = 0_u64;
+            let mut frames = 0_usize;
+            while consumed < end {
+                let (bytes, _) = crate::log_framing::read_frame(&mut reader).unwrap()
+                    .expect("the committed fixed extent must contain a complete physical frame");
+                assert!(bytes > 0);
+                consumed = consumed.checked_add(u64::try_from(bytes).unwrap())
+                    .filter(|&offset| offset <= end).expect("frame exceeds captured extent");
+                frames = frames.checked_add(1).unwrap();
+                assert!(frames <= MAX_INPUT_FRAMES, "pressure input exceeded its physical-frame cap");
+            }
+            assert_eq!(consumed, end);
+            assert!(crate::log_framing::read_frame(&mut reader).unwrap().is_none());
+            assert_eq!(reader.get_ref().get_ref().metadata().unwrap().len(), end);
+            frames
+        }; // The fixture FD closes before the real pressure cursor opens its own.
+        assert!(input_frames > FRAME_BUDGET);
+        // Pressure scans every physical frame once. Its final Pending stores Ready;
+        // one further invocation consumes that scalar summary, not a second scan.
+        let round_limit = input_frames.div_ceil(FRAME_BUDGET).checked_add(1).unwrap();
+        assert!(round_limit <= MAX_INPUT_FRAMES.div_ceil(FRAME_BUDGET) + 1);
+        eprintln!("periodic pressure census: frames={input_frames} bytes={input_bytes} round_limit={round_limit}");
         log.forget_pressure_cache_for_test(1);
         let mark = log.active_validation_mark_for_test(1);
         let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
             DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
-        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: 3, ..Default::default() };
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: FRAME_BUDGET, ..Default::default() };
         let context = StageContext { options: &options, plan: None };
         let mut cursor = IndexGcCursor::default();
         let mut total = 0;
         let mut completed = false;
-        for round in 0..4096 {
+        for round in 0..round_limit {
             if round != 0 {
                 // An incorrect memo must not hide a saved physical pressure cursor.
                 cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
@@ -5786,6 +5847,8 @@ mod index_gc_stage_tests {
             assert!(step.status.ok, "{:?}", step.status);
             assert!(step.work_done <= 3);
             if engine.periodic_index_pressure_pending(1) {
+                assert!(!engine.periodic_index_prefix_pending(1),
+                    "pressure accounting must not include a survivor-prefix continuation");
                 assert_eq!(step.progress, StageProgress::More);
                 assert!(step.work_done > 0);
                 assert_eq!(cursor.frontier_seen, None);
@@ -5798,6 +5861,8 @@ mod index_gc_stage_tests {
             }
         }
         assert!(completed);
+        assert_eq!(total, u64::try_from(input_frames).unwrap(),
+            "the real pressure continuation must charge the entire physical census exactly once");
         let wal = engine.write_ahead_log_store();
         wal.commit_barrier(1, wal.stats(1).last_sequence).unwrap();
         drop(wal); drop(runtime); drop(log); drop(engine);
