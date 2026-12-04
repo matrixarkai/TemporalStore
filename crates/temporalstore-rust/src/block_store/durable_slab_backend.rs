@@ -229,6 +229,17 @@ impl DurableSlabBackend {
     pub(crate) fn records(&self, slab_id: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
         self.reader(slab_id)?.records(0, u64::MAX).map_err(io_error)
     }
+
+    /// True when a writer this backend holds has been refused by its fence for good. A slot that is
+    /// busy (a writer opening, or a slab being dropped) is skipped, never waited for: this is read once per
+    /// maintenance tick and must not queue behind a slab's open.
+    pub(crate) fn any_writer_fenced(&self) -> bool {
+        let slots: Vec<Arc<WriterSlot>> = self.handles.lock().expect("slab log handles").writers.values().cloned().collect();
+        slots.iter().any(|slot| match slot.try_lock() {
+            Ok(open) => open.as_ref().is_some_and(|log| log.is_fenced()),
+            Err(_) => false,
+        })
+    }
 }
 
 impl SlabBackend for DurableSlabBackend {
@@ -338,17 +349,6 @@ impl SlabBackend for DurableSlabBackend {
 
     fn slab_ids(&self) -> io::Result<Vec<u64>> {
         Ok(self.handles.lock().expect("slab log handles").known.iter().copied().collect())
-    }
-
-    /// True when a writer this backend holds has been refused by its fence for good. A slot that is
-    /// busy (a writer opening, or a slab being dropped) is skipped, never waited for: this is read once per
-    /// maintenance tick and must not queue behind a slab's open.
-    pub(crate) fn any_writer_fenced(&self) -> bool {
-        let slots: Vec<Arc<WriterSlot>> = self.handles.lock().expect("slab log handles").writers.values().cloned().collect();
-        slots.iter().any(|slot| match slot.try_lock() {
-            Ok(open) => open.as_ref().is_some_and(|log| log.is_fenced()),
-            Err(_) => false,
-        })
     }
 
     fn sync(&self, slab_id: u64) -> io::Result<()> {
