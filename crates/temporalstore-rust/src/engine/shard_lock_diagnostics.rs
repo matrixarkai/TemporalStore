@@ -17,6 +17,8 @@ pub enum ShardLockSite {
     CoherentRegistry,
     CoherentTry,
     CoherentWait,
+    WalWriter,
+    WalBufferedAdmission,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +50,7 @@ impl ShardLockTimes {
 /// One thread's measurements. Enable separately on each worker being measured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardLockDiagnostics {
-    sites: [[ShardLockTimes; 2]; ShardLockSite::CoherentWait as usize + 1],
+    sites: [[ShardLockTimes; 2]; ShardLockSite::WalBufferedAdmission as usize + 1],
     active_guards: u64,
     pub busy_retries: u64,
     pub membership_retries: u64,
@@ -56,7 +58,7 @@ pub struct ShardLockDiagnostics {
 
 impl ShardLockDiagnostics {
     const EMPTY: Self = Self {
-        sites: [const { [const { ShardLockTimes::EMPTY }; 2] }; ShardLockSite::CoherentWait as usize + 1],
+        sites: [const { [const { ShardLockTimes::EMPTY }; 2] }; ShardLockSite::WalBufferedAdmission as usize + 1],
         active_guards: 0,
         busy_retries: 0,
         membership_retries: 0,
@@ -99,6 +101,19 @@ pub fn measure_shard_locks<R>(run: impl FnOnce() -> R) -> (R, ShardLockDiagnosti
     (value, *report)
 }
 
+/// Measure on this worker unless a caller already owns its diagnostic scope.
+/// `None` means the outer scope owns the observations, not that no locks were acquired.
+pub fn measure_shard_locks_if_unmeasured<R>(
+    run: impl FnOnce() -> R,
+) -> (R, Option<ShardLockDiagnostics>) {
+    if ENABLED.with(Cell::get) {
+        (run(), None)
+    } else {
+        let (value, report) = measure_shard_locks(run);
+        (value, Some(report))
+    }
+}
+
 #[inline]
 fn start() -> Option<Instant> {
     ENABLED.with(Cell::get).then(Instant::now)
@@ -136,7 +151,8 @@ pub(super) fn retry(busy: bool) {
     }
 }
 
-pub(super) struct Observed<G> {
+#[derive(Debug)]
+pub(crate) struct Observed<G> {
     guard: Option<G>,
     timing: Option<(Instant, ShardLockSite, bool)>,
 }
@@ -184,6 +200,48 @@ impl<G> Drop for Observed<G> {
                 let count = &mut times.hold_buckets[bucket(elapsed)];
                 *count = count.saturating_add(1);
             });
+        }
+    }
+}
+
+pub(crate) type DiagnosticMutexGuard<'a, T> = Observed<std::sync::MutexGuard<'a, T>>;
+
+/// Keeps the original mutex, including poison and nonblocking acquisition semantics.
+#[derive(Debug)]
+pub(crate) struct DiagnosticMutex<T> {
+    lock: std::sync::Mutex<T>,
+    site: ShardLockSite,
+}
+
+impl<T> DiagnosticMutex<T> {
+    pub(crate) fn new(value: T, site: ShardLockSite) -> Self {
+        Self { lock: std::sync::Mutex::new(value), site }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_poison(&self) {
+        self.lock.clear_poison();
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::LockResult<DiagnosticMutexGuard<'_, T>> {
+        let attempt = start();
+        match self.lock.lock() {
+            Ok(guard) => Ok(Observed::new(guard, attempt, self.site, true)),
+            Err(error) => Err(std::sync::PoisonError::new(
+                Observed::new(error.into_inner(), attempt, self.site, true))),
+        }
+    }
+
+    pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<DiagnosticMutexGuard<'_, T>> {
+        let attempt = start();
+        match self.lock.try_lock() {
+            Ok(guard) => Ok(Observed::new(guard, attempt, self.site, true)),
+            Err(TryLockError::WouldBlock) => {
+                would_block_at(attempt, self.site, true);
+                Err(TryLockError::WouldBlock)
+            }
+            Err(TryLockError::Poisoned(error)) => Err(TryLockError::Poisoned(
+                std::sync::PoisonError::new(Observed::new(error.into_inner(), attempt, self.site, true)))),
         }
     }
 }
@@ -372,11 +430,15 @@ pub(super) fn state_try_write<T>(lock: &StateLock<T>) -> Option<Observed<StateWr
 }
 
 fn would_block(attempt: Option<Instant>, write: bool) {
+    would_block_at(attempt, ShardLockSite::CoherentTry, write);
+}
+
+fn would_block_at(attempt: Option<Instant>, site: ShardLockSite, write: bool) {
     if attempt.is_some() {
         REPORT.with(|report| {
             let mut report = report.borrow_mut();
             let report = report.as_mut().expect("active diagnostics");
-            let times = &mut report.sites[ShardLockSite::CoherentTry as usize][usize::from(write)];
+            let times = &mut report.sites[site as usize][usize::from(write)];
             times.would_block = times.would_block.saturating_add(1);
         });
     }
@@ -385,6 +447,56 @@ fn would_block(attempt: Option<Instant>, write: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_physical_mutex_diagnostics_allocate_no_report_and_keep_try_lock_semantics() {
+        let lock = DiagnosticMutex::new(7, ShardLockSite::WalWriter);
+        let guard = lock.lock().unwrap();
+        assert!(guard.timing.is_none());
+        assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(REPORT.with(|report| report.borrow().is_none()));
+        drop(guard);
+        assert_eq!(*lock.try_lock().unwrap(), 7);
+        assert!(start().is_none());
+    }
+
+    #[test]
+    fn physical_mutex_diagnostics_count_success_busy_and_poisoned_guard_lifetimes() {
+        let lock = DiagnosticMutex::new(7, ShardLockSite::WalWriter);
+        let (_, counted) = measure_shard_locks(|| {
+            let guard = lock.lock().unwrap();
+            assert!(matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(guard);
+            assert_eq!(*lock.try_lock().unwrap(), 7);
+        });
+        let times = counted.times(ShardLockSite::WalWriter, true);
+        assert_eq!(times.acquired, 2);
+        assert_eq!(times.would_block, 1);
+        assert_eq!(times.wait_buckets.iter().sum::<u64>(), 2);
+        assert_eq!(times.hold_buckets.iter().sum::<u64>(), 2);
+        assert!(counted.times(ShardLockSite::WalBufferedAdmission, true).acquired == 0);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("poison the actual underlying mutex");
+        }));
+        assert!(failed.is_err());
+        let (_, poisoned) = measure_shard_locks(|| {
+            let guard = match lock.lock() {
+                Err(error) => error.into_inner(),
+                Ok(_) => panic!("diagnostics cleared mutex poison"),
+            };
+            assert_eq!(*guard, 7);
+            drop(guard);
+            match lock.try_lock() {
+                Err(TryLockError::Poisoned(error)) => assert_eq!(*error.into_inner(), 7),
+                _ => panic!("try_lock lost the poison result"),
+            };
+        });
+        assert_eq!(poisoned.times(ShardLockSite::WalWriter, true).acquired, 2);
+        assert_eq!(poisoned.times(ShardLockSite::WalWriter, true).hold_buckets.iter().sum::<u64>(), 2);
+        lock.clear_poison();
+        assert_eq!(*lock.lock().unwrap(), 7);
+    }
 
     #[test]
     fn disabled_diagnostics_take_no_timestamp_or_report_buffer() {
@@ -431,5 +543,21 @@ mod tests {
         }));
         assert!(lock.try_write().is_ok());
         assert!(REPORT.with(|report| report.borrow().is_none()));
+    }
+
+    #[test]
+    fn optional_worker_measurement_keeps_outer_observations_without_a_false_zero() {
+        let lock = RwLock::new(7);
+        let ((value, nested), outer) = measure_shard_locks(|| {
+            measure_shard_locks_if_unmeasured(|| *read(&lock, ShardLockSite::OwnerAccess))
+        });
+        assert_eq!(value, 7);
+        assert!(nested.is_none());
+        assert_eq!(outer.times(ShardLockSite::OwnerAccess, false).acquired, 1);
+        let (value, own) = measure_shard_locks_if_unmeasured(|| {
+            *read(&lock, ShardLockSite::OwnerAccess)
+        });
+        assert_eq!(value, 7);
+        assert_eq!(own.unwrap().times(ShardLockSite::OwnerAccess, false).acquired, 1);
     }
 }

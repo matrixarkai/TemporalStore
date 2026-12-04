@@ -46,7 +46,7 @@ impl<V> std::fmt::Debug for ShardTable<V> {
 pub(crate) struct ShardTableWrite<'a, V> {
     table: &'a ShardTable<V>,
     next: Option<HashMap<ShardId, V>>,
-    _writer: MutexGuard<'a, ()>,
+    _writer: Option<MutexGuard<'a, ()>>,
 }
 
 impl<V> Deref for ShardTableWrite<'_, V> {
@@ -64,9 +64,11 @@ impl<V> DerefMut for ShardTableWrite<'_, V> {
 
 impl<V> Drop for ShardTableWrite<'_, V> {
     fn drop(&mut self) {
-        if let Some(next) = self.next.take() {
-            self.table.current.store(Arc::new(next));
-        }
+        let retired = self.next.take().map(|next| self.table.current.swap(Arc::new(next)));
+        // Publish before unlocking, but destroy the displaced map after unlocking.
+        // A removed value may release resources or reenter this table on its final drop.
+        drop(self._writer.take());
+        drop(retired);
     }
 }
 
@@ -81,7 +83,7 @@ impl<V: Clone> ShardTable<V> {
     pub(crate) fn write(&self) -> Result<ShardTableWrite<'_, V>, Infallible> {
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let next = HashMap::clone(&self.current.load());
-        Ok(ShardTableWrite { table: self, next: Some(next), _writer: writer })
+        Ok(ShardTableWrite { table: self, next: Some(next), _writer: Some(writer) })
     }
 
     /// The shard's entry as published now. No lock.
@@ -156,5 +158,40 @@ mod tests {
         let _held = table.hold_writer_for_test();
         assert_eq!(table.with(7, |value| value.copied()), Some(70));
         assert_eq!(table.read().unwrap().get(&7), Some(&70));
+    }
+
+    #[test]
+    fn a_removed_value_drops_after_publication_without_the_directory_writer() {
+        use std::sync::{mpsc, Weak};
+        struct Probe {
+            id: u64,
+            table: Weak<ShardTable<Arc<Probe>>>,
+            done: mpsc::Sender<(bool, bool, bool)>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if self.id != 1 { return; }
+                let table = self.table.upgrade().expect("table remains live through removal");
+                let unlocked = match table.writer.try_lock() {
+                    Ok(held) => { drop(held); true }
+                    Err(_) => false,
+                };
+                let published = table.get(1).is_none();
+                if unlocked {
+                    let peer = table.get(2).expect("retained peer");
+                    table.insert(3, peer);
+                }
+                let reentered = table.get(3).is_some_and(|value| value.id == 2);
+                self.done.send((unlocked, published, reentered)).unwrap();
+            }
+        }
+        let table = Arc::new(ShardTable::default());
+        let (tx, rx) = mpsc::channel();
+        table.insert(1, Arc::new(Probe { id: 1, table: Arc::downgrade(&table), done: tx.clone() }));
+        table.insert(2, Arc::new(Probe { id: 2, table: Arc::downgrade(&table), done: tx }));
+        table.remove(1);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap(), (true, true, true));
+        assert!(table.get(1).is_none());
+        assert_eq!(table.get(3).unwrap().id, 2);
     }
 }

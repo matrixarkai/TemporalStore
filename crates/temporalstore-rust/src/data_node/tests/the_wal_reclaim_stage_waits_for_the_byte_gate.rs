@@ -214,38 +214,87 @@ fn a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate() {
 }
 
 #[test]
-fn dump_only_rounds_keep_the_log_until_page_collection_is_enabled() {
+fn dump_only_rounds_keep_the_log_until_block_collection_is_enabled() {
     check_hot_bucket_log_collection(false, false);
 }
 
 #[test]
-fn cold_inline_pages_keep_dump_publication_and_log_collection_separate() {
+fn cold_inline_blocks_keep_dump_publication_and_log_collection_separate() {
     check_hot_bucket_log_collection(true, true);
 }
 
 #[test]
-fn cold_inline_eviction_does_not_collect_logs_with_the_page_stage_disabled() {
+fn cold_inline_eviction_does_not_collect_logs_with_the_block_stage_disabled() {
     check_hot_bucket_log_collection(false, true);
 }
 
-fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
-    struct ResetSegmentSize;
-    impl Drop for ResetSegmentSize {
-        fn drop(&mut self) {
-            crate::wal::set_wal_segment_bytes_for_test(None);
-        }
+struct SegmentSize;
+impl SegmentSize {
+    fn new(bytes: u64) -> Self {
+        crate::wal::set_wal_segment_bytes_for_test(Some(bytes));
+        Self
     }
+}
+impl Drop for SegmentSize {
+    fn drop(&mut self) {
+        crate::wal::set_wal_segment_bytes_for_test(None);
+    }
+}
 
-    // The page stage only drops sealed segments. The fixture must roll at its small workload.
-    crate::wal::set_wal_segment_bytes_for_test(Some(8 * 1024));
-    let _reset_segment_size = ResetSegmentSize;
+#[test]
+fn block_collection_keeps_an_active_piece_until_it_is_sealed() {
+    let _segment_size = SegmentSize::new(0);
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path(), 200);
+    let options = StorageManagerOptions {
+        min_undumped_wal_bytes: 1,
+        max_dump_buckets_per_round: 0,
+        enable_index_gc: false,
+        enable_block_compaction: false,
+        enable_block_gc: true,
+        enable_expire: false,
+        enable_evict: false,
+        ..StorageManagerOptions::default()
+    };
+    let before = runtime.inner.engine.write_ahead_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap().len();
+    assert_eq!(before, 200);
+    assert!(runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live(1).is_empty());
+    let report = runtime.run_storage_manager_once(1, options);
+    assert!(report.status.ok && report.wal_reclaim_round.dumped, "{report:?}");
+    assert_eq!(report.wal_reclaim_round.wal_records_removed, 0);
+    let checked = report.page_log_reclaim.expect("enabled block stage checks the completed frontier");
+    assert!(checked.applied, "{checked:?}");
+    assert_eq!(checked.wal_records_removed, 0);
+    assert_eq!(checked.wal_segments_dropped, 0);
+    assert_eq!(runtime.inner.engine.write_ahead_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), before);
+    assert!(runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live(1).is_empty());
+    drop(runtime);
+    let reopened = seeded(dir.path(), 0);
+    reopened.inner.engine.cache().invalidate_shard(1).unwrap();
+    for index in 0..200 {
+        let response = reopened.inner.engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: format!("gate-{index:06}") },
+        });
+        assert!(response.status.ok, "{response:?}");
+        assert_eq!(response.response, crate::CommandResponse::Bytes { value: Some(vec![b'v'; 96]) });
+    }
+}
+
+fn check_hot_bucket_log_collection(collect_blocks: bool, evict_inline: bool) {
+    // The periodic block stage removes whole sealed pieces, never the active piece. Make real
+    // seals within this small corpus instead of depending on encoding size reaching 256 KiB.
+    let _segment_size = SegmentSize::new(8 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded(dir.path(), 200);
+    assert!(!runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live(1).is_empty(),
+        "the collection control requires an actual sealed WAL piece");
     let options = StorageManagerOptions {
         min_undumped_wal_bytes: 20_000,
         enable_index_gc: false,
         enable_block_compaction: false,
-        enable_block_gc: collect_pages,
+        enable_block_gc: collect_blocks,
         enable_expire: false,
         eviction_memory_pressure_threshold: if evict_inline { 1 } else {
             StorageManagerOptions::default().eviction_memory_pressure_threshold
@@ -257,8 +306,10 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
     };
     let mut written = 200usize;
     let mut dumps = 0usize;
+    let mut reported_records_rewritten = 0usize;
     let mut segments_dropped = 0usize;
     let mut released_buckets = 0usize;
+    let mut last_reclaim = None;
     for round in 0..60usize {
         for index in 0..20usize {
             let response = runtime.inner.engine.execute(ExecuteRequest {
@@ -285,10 +336,12 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         assert_eq!(report.wal_reclaim_round.wal_records_removed, 0,
                    "the dump stage must not collect physical log records");
         if let Some(reclaim) = report.page_log_reclaim.as_ref() {
-            assert!(collect_pages, "a disabled page stage collected the log");
+            assert!(collect_blocks, "a disabled block stage collected the log");
+            reported_records_rewritten += reclaim.wal_records_removed;
             segments_dropped += reclaim.wal_segments_dropped;
+            last_reclaim = Some(reclaim.clone());
         }
-        if !collect_pages {
+        if !collect_blocks {
             assert!(report.page_log_reclaim.is_none());
             assert!(!report.executed_stages.iter().any(|stage| stage == "reclaim_page"));
             assert!(report.skipped_stages.iter().any(|stage| stage == "reclaim_page_disabled"));
@@ -304,22 +357,35 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         .scan(1, 0, u64::MAX, u64::MAX)
         .map(|records| records.len())
         .unwrap_or(usize::MAX);
+    assert!(records <= written, "the physical scan found {records} records for {written} writes");
+    let records_removed = written - records;
+    assert!(reported_records_rewritten <= records_removed,
+        "reported rewritten records {reported_records_rewritten} exceed actual removed records {records_removed}");
     assert!(dumps > 0, "the fixture must actually publish a dump");
     if evict_inline {
         assert!(released_buckets > 0, "the fixture never released an inline page");
     }
-    if collect_pages {
-        assert!(segments_dropped > 0, "the enabled page stage never dropped a sealed segment");
+    if collect_blocks {
+        assert!(segments_dropped > 0,
+            "the enabled block stage dropped no sealed piece: last_reclaim={last_reclaim:?}");
+        assert!(records_removed > 0,
+            "the enabled block stage never collected records: remaining={records} written={written} \
+             last_reclaim={last_reclaim:?} dumped={:?} registered_floor={:?} sealed={:?}",
+            runtime.inner.engine.index_log_store().dumped_wal_sequence(1),
+            runtime.inner.engine.write_ahead_log_store().block_retention_floor(1),
+            runtime.inner.engine.write_ahead_log_store().sealed_wal_piece_live_values(1));
         assert!(
             records < written / 2,
             "the log holds {records} of {written} written records after 60 rounds with one hot dirty bucket"
         );
     } else {
+        assert_eq!(records_removed, 0);
+        assert_eq!(reported_records_rewritten, 0);
         assert_eq!(segments_dropped, 0);
         assert_eq!(records, written, "dump-only rounds must retain every physical record");
     }
-    eprintln!("page_enabled={collect_pages} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} segments_dropped={segments_dropped} remaining={records} written={written}");
-    if !collect_pages {
+    eprintln!("block_enabled={collect_blocks} inline_eviction={evict_inline} released={released_buckets} dumps={dumps} segments_dropped={segments_dropped} remaining={records} written={written}");
+    if !collect_blocks {
         let dumped = runtime.inner.engine.storage_dump_wal_sequence(1);
         let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
         let report = runtime.run_storage_manager_once(1, StorageManagerOptions {
@@ -341,8 +407,10 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         let remaining = runtime.inner.engine.write_ahead_log_store()
             .scan(1, 0, u64::MAX, u64::MAX).unwrap().len();
+        assert!(remaining < records, "the block-only round removed no physical record: {reclaimed:?}");
         assert!(remaining < written / 2, "the page-only round left {remaining} of {written} records");
-        eprintln!("page_only segments_dropped={} remaining={remaining}", reclaimed.wal_segments_dropped);
+        eprintln!("block_only removed={} segments={} remaining={remaining}",
+            records - remaining, reclaimed.wal_segments_dropped);
     }
     drop(runtime);
     let reopened = seeded(dir.path(), 0);
@@ -358,7 +426,7 @@ fn check_hot_bucket_log_collection(collect_pages: bool, evict_inline: bool) {
         });
         assert!(response.status.ok, "reopen read {key}: {:?}", response.status);
         assert_eq!(response.response, crate::CommandResponse::Bytes { value: Some(expected) },
-                   "reopen lost {key} with page collection {collect_pages}");
+                   "reopen lost {key} with block collection {collect_blocks}");
     }
 }
 

@@ -20,21 +20,19 @@
 //! no parameter and no consumer: the `0` is a REPORT FIELD, and its value is already
 //! `IndexLogGcReport::default()`'s. It reports honestly that the sweep applied no entry budget.
 //!
-//! AND AN ENTRY BUDGET IS NOT A BOUND ON WORK. When the budget is reached the record is pushed
-//! onto `retained` -- the loop does not break. So the budget:
+//! AND AN ENTRY BUDGET IS NOT A BOUND ON WORK. When the budget is reached the record is counted
+//! as retained -- the loop does not break. So the budget:
 //!
 //! - does NOT bound what the sweep READS (both loops read the piece being written to its end);
 //! - does NOT bound how long the sweep holds `inner`, which is the lock `append_index_bytes` takes;
 //! - does bound what the sweep REMOVES.
 //!
-//! It used to make the rewrite COPY MORE, not less: every record the budget kept was copied into a
-//! new piece. A truncation now moves a mark instead of rewriting, so neither arm copies anything,
-//! and [`an_entry_budget_copies_more_and_reads_exactly_as_much`] now pins that in counts.
+//! The budgeted path advances a prefix mark without rewriting active bytes. The reflected path
+//! can still rewrite retained payloads; all-garbage fixtures alone do not exercise that work.
 //!
-//! WHAT DOES BOUND EITHER SWEEP is the rolling threshold. Whole sealed pieces are unlinked by
-//! name without being opened, so the walk and the rewrite see only the piece being written --
-//! at most `TS_INDEX_LOG_SEGMENT_BYTES`, 64 KiB by default. That is a bound on what the sweep
-//! READS, which the campaign's survey found the engine has exactly one of.
+//! Rolling normally limits the active piece to `TS_INDEX_LOG_SEGMENT_BYTES`, 64 KiB by default,
+//! but oversized records and disabled rolling are exceptions. This is not an iteration or time
+//! bound. Sealed-path listing/unlink work is independent of the active removal cap.
 //!
 //! Counted, never timed: the box these run on carries other tenants.
 
@@ -625,120 +623,110 @@ fn the_sweep_probes_recover_exactly_what_was_planted() {
     );
 }
 
-/// THE SWEEP HOLDS THE LOCK EVERY APPEND NEEDS, FOR THE WHOLE ROUND.
+/// THE SWEEP LETS APPENDS THROUGH WHILE IT UNLINKS AND READS.
 ///
-/// Direction decides what this is worth. A sweep that stops early leaves space held -- visible,
-/// recoverable, merely slower. A sweep that stalls every writer on the shard while it runs is a
-/// latency spike on a shared path, and that is what an unbounded round would be here IF the round
-/// were unbounded in the corpus. It is not (see the cost measurement above), but the hold is real
-/// and is measured rather than reasoned about.
+/// The append lock is held for memory work only. The sweep takes it once to flush and capture the
+/// piece being written, and once more to update the sealed ledger and move the truncation mark.
+/// The listing, the unlinks, the directory barrier and the read of the active piece run between
+/// the two holds. So an append started from another thread at that moment must COMPLETE before
+/// the sweep goes on; while the lock is held across that work, it cannot complete until the sweep
+/// returns.
 ///
-/// NO TIMING IN IT. The first version of this compared appends landed during the sweep against a
-/// control window of the same measured length -- and read 485x on an idle box and 11x on a busy
-/// one, off identical code, because the leakage between sampling a counter and the sweep taking
-/// the lock is a FIXED COUNT while the sweep's duration is not. That test would have joined the
-/// load-dependent ones.
+/// NO TIMING DECIDES THE PASS. The append either completes within a generous bound, or it waits
+/// for the sweep's whole round, which the hook is still inside. The same check runs twice:
 ///
-/// The instrument instead reads a counter of COMPLETED APPENDS -- incremented beside
-/// `inner.stats.writes` at all three append sites, so it moves only while an appender holds the
-/// very lock in question -- at the moment the sweep TAKES the lock and again at the last statement
-/// before it drops it (`probe::SweepLockSpan`, declared after the guard so it drops before it).
-/// If the lock is held across the round those two readings are EQUAL, exactly.
+/// - plain, where the append must complete;
+/// - with the plant that keeps the first hold across the file work, where the same append must
+///   NOT complete. That shows the check can see a held lock before it is believed about a
+///   released one.
 ///
-/// BOTH CONTROLS, because `0 == 0` is what a dead counter reports too:
-///
-/// - the appender must have completed appends over the test, so the counter is live;
-/// - and the same two readings taken across a window where the lock is NOT held must DIFFER, so
-///   the instrument is shown able to see movement before it is believed about the absence of it.
+/// The controls: the hook ran, and the sweep did file work -- it unlinked sealed pieces, read
+/// the piece being written and removed records.
 #[test]
-fn a_sweep_holds_the_lock_every_append_needs() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+fn a_sweep_lets_appends_through_while_it_unlinks_and_reads() {
+    for planted in [false, true] {
+        let outcome = sweep_with_an_append_between_its_locks(planted);
+        println!("  planted={planted}: {outcome:?}");
+        assert!(outcome.hook_ran, "planted={planted}: the hook between the two holds never ran");
+        assert!(
+            outcome.dropped_segments > 0 && outcome.active_frames_read > 0 && outcome.records_removed > 0,
+            "planted={planted}: the sweep unlinked {} pieces, read {} frames of the piece being \
+             written and removed {} records, so it had no file work for an append to wait on",
+            outcome.dropped_segments,
+            outcome.active_frames_read,
+            outcome.records_removed
+        );
+        assert_eq!(
+            outcome.append_completed, !planted,
+            "planted={planted}: an append between the sweep's two holds {}",
+            if planted { "completed although the plant holds the lock" } else { "waited for the sweep's whole round" }
+        );
+    }
+}
 
-    let _one_piece = roll_at(0);
+#[derive(Debug)]
+struct BetweenLocksOutcome {
+    hook_ran: bool,
+    append_completed: bool,
+    dropped_segments: usize,
+    records_removed: usize,
+    active_frames_read: u64,
+}
+
+fn sweep_with_an_append_between_its_locks(planted: bool) -> BetweenLocksOutcome {
+    use std::sync::{mpsc, Arc};
+
     let dir = tempfile::tempdir().unwrap();
-    // Big enough that the sweep really walks, and every record removable.
-    let store = Arc::new(seed(dir.path(), 8_000));
+    // Small pieces, so the round has sealed pieces to unlink as well as an active one to read.
+    let store = {
+        let _small_pieces = roll_at(16 * 1024);
+        Arc::new(seed(dir.path(), 2_000))
+    };
     let last = store.stats(SHARD).last_sequence;
 
-    probe::reset();
-    let stop = Arc::new(AtomicBool::new(false));
-    let handle = {
-        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let _ = store.append_delta(
-                    SHARD,
-                    vec![item("writer/subject")],
-                    Vec::new(),
-                    Some(1),
-                    None,
-                    false,
-                    false,
-                );
-            }
-        })
-    };
-    // Wait for the writer to be going, rather than sleeping a fixed span and hoping.
-    let mut waited = 0;
-    while probe::appends_completed() == 0 && waited < 600 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        waited += 1;
+    let (sent, received) = mpsc::channel::<bool>();
+    {
+        let store = Arc::clone(&store);
+        BETWEEN_SWEEP_LOCKS.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let (done, finished) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let appended = store.append_delta(
+                        SHARD,
+                        vec![item("writer/between-the-sweep-locks")],
+                        Vec::new(),
+                        Some(1),
+                        None,
+                        false,
+                        false,
+                    );
+                    let _ = done.send(appended.is_ok());
+                });
+                // A bounded wait, generous next to one append. Under the held lock the append
+                // cannot finish before this hook returns, whatever the bound.
+                let completed = finished
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or(false);
+                let _ = sent.send(completed);
+            }));
+        });
     }
-    let before_window = probe::appends_completed();
-    assert!(
-        before_window > 0,
-        "the appender completed nothing in {} ms, so it cannot say anything about what the sweep \
-         blocks",
-        waited * 10
-    );
-
-    // THE NEGATIVE CONTROL, FIRST AND WITH ITS OWN MESSAGE: the same two readings across a window
-    // in which NO sweep holds the lock must DIFFER. Without this, the zero below is equally well
-    // explained by a counter that never moves.
-    let control_open = probe::appends_completed();
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    let control_close = probe::appends_completed();
-    let control_landed = control_close - control_open;
-    assert!(
-        control_landed > 0,
-        "the counter did not move across a 30 ms window with nothing holding the lock, so a zero \
-         across the sweep would say nothing at all"
-    );
-
-    // THE SUBJECT.
-    let report = store.gc_before_sequence_limited(SHARD, last + 1, 0).unwrap();
-    let during = probe::appends_during_the_sweep_lock();
-    stop.store(true, Ordering::Relaxed);
-    handle.join().unwrap();
-    let total = probe::appends_completed();
-
-    println!(
-        "  lock hold: the sweep read {} frames and removed {} records; {during} append(s) completed between the lock being taken and released. Control: {control_landed} append(s) in a 30 ms window with nothing holding it; {total} appends completed over the test.",
-        report.records_before, report.records_removed,
-    );
-
-    // The sweep did real work -- otherwise the zero is a claim about an instant.
-    assert!(
-        report.records_removed > 6_000,
-        "the sweep removed only {} records, so it did not hold the lock long enough to say \
-         anything",
-        report.records_removed
-    );
-    // And the appender kept going THROUGH the sweep, so it was there to be blocked.
-    assert!(
-        total > before_window,
-        "the appender completed nothing after the window opened ({total} against \
-         {before_window}); it stopped rather than being blocked"
-    );
-
-    // EXACTLY ZERO. No ratio, no window, no duration.
-    assert_eq!(
-        during, 0,
-        "{during} append(s) completed between the sweep taking the lock and releasing it; the \
-         sweep no longer holds the lock across its walk, which changes what a bound on it would \
-         be FOR"
-    );
+    probe::reset();
+    SWEEP_HOLDS_ITS_LOCK_FOR_PLANT.with(|plant| plant.set(planted));
+    // Every record but the last is below the floor, so the round removes from the active piece
+    // as well as unlinking the sealed ones.
+    let report = store.gc_before_sequence_limited(SHARD, last, 0);
+    SWEEP_HOLDS_ITS_LOCK_FOR_PLANT.with(|plant| plant.set(false));
+    BETWEEN_SWEEP_LOCKS.with(|slot| slot.borrow_mut().take());
+    let report = report.unwrap();
+    let outcome = received.try_recv();
+    BetweenLocksOutcome {
+        hook_ran: outcome.is_ok(),
+        append_completed: outcome.unwrap_or(false),
+        dropped_segments: report.dropped_segments,
+        records_removed: report.records_removed,
+        active_frames_read: probe::sweep_frames_read(),
+    }
 }
 
 /// THE INTEGRAL, SUMMED OVER ROUNDS RATHER THAN ASSUMED FROM ONE.
@@ -1054,4 +1042,89 @@ fn the_default_entry_budget_belongs_to_the_path_that_runs_when_asked() {
         !unbounded.budget_exhausted,
         "a budget of {POST_DUMP_SWEEP_ENTRY_BUDGET} reported itself exhausted"
     );
+}
+
+#[test]
+fn a_mark_only_sweep_keeps_counts_not_all_retained_payloads() {
+    const RECORDS: usize = 512;
+    let _rolling = roll_at(64 * 1024 * 1024);
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            probe::KEEP_SWEEP_PAYLOADS_FOR_PLANT.with(|flag| flag.set(self.0));
+        }
+    }
+    for retain_from in [0, RECORDS as u64 / 2] {
+        for planted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = seed(dir.path(), RECORDS);
+            let before = store.read_delta_records(SHARD, 0).unwrap();
+            assert_eq!(before.len(), RECORDS);
+            assert_eq!(store.piece_count(SHARD), 1, "CONTROL: the fixture must keep every frame active");
+            let path = index_log_path(dir.path(), SHARD);
+            let raw = std::fs::read(&path).unwrap();
+            assert!(!raw.is_empty());
+            let reset = Reset(probe::KEEP_SWEEP_PAYLOADS_FOR_PLANT.with(|flag| flag.replace(planted)));
+            let report = store.gc_before_sequence_limited(SHARD, retain_from, 7).unwrap();
+            let peak = probe::SWEEP_PAYLOAD_BYTES_PEAK.with(std::cell::Cell::get);
+            drop(reset);
+            let removed = if retain_from == 0 { 0 } else { 7 };
+            assert_eq!(report.records_before, RECORDS);
+            assert_eq!(report.records_removed, removed);
+            assert_eq!(report.records_after, RECORDS - removed);
+            assert_eq!(report.budget_exhausted, retain_from != 0);
+            assert!(report.rewrite_skipped);
+            assert_eq!(report.bytes_copied, 0);
+            assert_eq!(std::fs::read(&path).unwrap(), raw, "the active bytes must not be rewritten");
+            if planted {
+                assert!(peak > raw.len() / 2, "CONTROL: the plant retained only {peak} payload bytes of {} file bytes", raw.len());
+            } else {
+                assert!(peak > 0 && peak < raw.len() / 8,
+                    "the collector held {peak} payload bytes over {} active file bytes", raw.len());
+            }
+            let expected = format!("{:?}", &before[removed..]).into_bytes();
+            assert_eq!(format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
+            drop(store);
+            let reopened = LocalIndexLogStore::new(dir.path());
+            assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
+        }
+    }
+}
+
+#[test]
+fn a_mark_only_sweep_refuses_a_bad_retained_frame_after_its_removal_budget() {
+    let _rolling = roll_at(64 * 1024 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed(dir.path(), 32);
+    let expected = format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes();
+    let path = index_log_path(dir.path(), SHARD);
+    let raw = std::fs::read(&path).unwrap();
+    let mut at = 0;
+    let (last_at, last_payload_len) = loop {
+        let (consumed, payload) = crate::log_framing::next_frame(&raw[at..]).unwrap().unwrap();
+        if at + consumed == raw.len() {
+            break (at, payload.len());
+        }
+        at += consumed;
+    };
+    let mut damaged = raw[..last_at].to_vec();
+    // Valid framing with the original length makes this a committed decode failure, not a
+    // torn append or a different active extent that would take the tail-repair path first.
+    damaged.extend(crate::log_framing::encode_record(&vec![b'!'; last_payload_len]));
+    assert_eq!(damaged.len(), raw.len());
+    std::fs::write(&path, &damaged).unwrap();
+    assert!(store.gc_before_sequence_limited(SHARD, 33, 7).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    {
+        let stream = store.stream(SHARD);
+        let mut inner = stream.lock().unwrap();
+        assert_eq!(inner.truncated_before(SHARD), 0, "failed validation must not publish a mark");
+    }
+    std::fs::write(&path, &raw).unwrap();
+    assert_eq!(format!("{:?}", &store.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
+    drop(store);
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert_eq!(format!("{:?}", &reopened.read_delta_records(SHARD, 0).unwrap()).into_bytes(), expected);
+    let report = reopened.gc_before_sequence_limited(SHARD, 33, 7).unwrap();
+    assert_eq!((report.records_before, report.records_removed, report.records_after), (32, 7, 25));
 }

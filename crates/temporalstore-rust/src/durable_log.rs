@@ -346,6 +346,11 @@ const FLUSH_ATTEMPTS: usize = 3;
 /// How much of a segment `copy_log_to` reads and writes at a time.
 const COPY_CHUNK_BYTES: u64 = 4 << 20;
 
+#[cfg(test)]
+thread_local! {
+    static FULL_TAIL_SNAPSHOT_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The largest slab target, in payload bytes, whose records still have ids that fit in 32 bits.
 ///
 /// A block address keeps its offset in the low 32 bits of a 64-bit word. On a log the offset is
@@ -440,15 +445,15 @@ struct State {
     inflight: usize,
     inflight_end: Position,
     buffer: Vec<u8>,
-    /// Segments readable by `read_at` and `records`, oldest first. The last is the current one.
-    segments: Vec<LogSegment>,
+    /// Published together; readers retain the immutable directory without copying every entry.
+    segments: Arc<[LogSegment]>,
 }
 
 struct InstalledSegment {
     header: BlobHeader,
     key: String,
     physical: u64,
-    segments: Vec<LogSegment>,
+    segments: Arc<[LogSegment]>,
 }
 
 struct RollInput {
@@ -477,6 +482,8 @@ struct Inner {
     waiting_closes: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     append_failure: Mutex<Option<LogError>>,
+    #[cfg(test)]
+    tail_snapshot_bytes: std::sync::atomic::AtomicUsize,
 }
 
 pub struct DurableLog {
@@ -508,7 +515,7 @@ fn open_log(
             inflight: 0,
             inflight_end: Position::default(),
             buffer: Vec::new(),
-            segments: Vec::new(),
+            segments: Arc::from([]),
         }),
         flushed: Condvar::new(),
         #[cfg(test)]
@@ -521,6 +528,8 @@ fn open_log(
         waiting_closes: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(test)]
         append_failure: Mutex::new(None),
+        #[cfg(test)]
+        tail_snapshot_bytes: std::sync::atomic::AtomicUsize::new(0),
     });
     if read_only {
         inner.load_read_only()?;
@@ -664,7 +673,7 @@ impl Inner {
         });
         state.header = header;
         state.segment_key = key;
-        state.segments = segments;
+        state.segments = segments.into();
         state.incoming = position;
         state.durable = position;
         Ok(())
@@ -720,7 +729,7 @@ impl Inner {
         self.storage.install(&self.fence, &key, &head)?;
         let mut segments: Vec<LogSegment> = live.iter().map(Self::segment_from_info).collect();
         segments.push(LogSegment { id, start_offset: header.start_offset, data_start, end_offset: u64::MAX });
-        Ok(InstalledSegment { header, key, physical: data_start, segments })
+        Ok(InstalledSegment { header, key, physical: data_start, segments: segments.into() })
     }
 
     fn publish_segment(state: &mut State, installed: InstalledSegment) {
@@ -1474,16 +1483,45 @@ impl DurableLog {
     /// reclaimed, whatever the truncation mark says. An `id` that is not the start of a record is
     /// an error, not the next record.
     pub fn read_record(&self, id: u64) -> LogResult<Vec<u8>> {
-        let (segments, durable, tail, incoming) = {
+        let (segments, limit, tail, tail_start, incoming) = {
             let state = self.inner.lock();
-            (state.segments.clone(), state.durable.length, state.buffer.clone(), state.incoming.length)
+            let first = state.segments.first().map(|segment| segment.start_offset).unwrap_or(0);
+            let incoming = state.incoming.length;
+            if id < first || id >= incoming {
+                return Err(LogError::OutOfRange { offset: id, first, end: incoming });
+            }
+            let durable = state.durable.length;
+            if id < durable {
+                (Arc::clone(&state.segments), durable, Vec::new(), durable, incoming)
+            } else {
+                let start = usize::try_from(id - durable)
+                    .map_err(|_| corrupt(&self.inner.name, "record offset does not fit in memory"))?;
+                let available = state.buffer.get(start..)
+                    .ok_or_else(|| corrupt(&self.inner.name, "buffered record offset is absent"))?;
+                let probe = &available[..available.len().min(9)];
+                let (length, _) = read_varint32(probe, 0)
+                    .ok_or_else(|| corrupt(&self.inner.name, "record length is incomplete"))?;
+                // This is only a copy bound. The existing reader still checks framing and CRC
+                // off-lock. Include header, every possible crossed footer, and the final block's
+                // footer/padding even when the requested record ends before them.
+                let length = u64::from(length);
+                let span = length + 9 + (length / (BS - FS) + 2) * FS + BS;
+                #[cfg(test)]
+                let full = FULL_TAIL_SNAPSHOT_FOR_PLANT.with(std::cell::Cell::get);
+                #[cfg(not(test))]
+                let full = false;
+                let (available, tail_start) = if full { (state.buffer.as_slice(), durable) } else { (available, id) };
+                let copied = available.len().min(usize::try_from(span).unwrap_or(usize::MAX));
+                let copied = if full { available.len() } else { copied };
+                let tail = available[..copied].to_vec();
+                #[cfg(test)]
+                self.inner.tail_snapshot_bytes.fetch_add(tail.len(), std::sync::atomic::Ordering::Relaxed);
+                (Arc::clone(&state.segments), tail_start + copied as u64, tail, tail_start, incoming)
+            }
         };
         let first = segments.first().map(|p| p.start_offset).unwrap_or(0);
-        if id < first || id >= incoming {
-            return Err(LogError::OutOfRange { offset: id, first, end: incoming });
-        }
         let mut reader = RecordReader {
-            log: &self.inner, segments: &segments, limit: incoming, tail: &tail, tail_start: durable,
+            log: &self.inner, segments: &segments, limit, tail: &tail, tail_start,
             scan_windows: None,
         };
         match reader.next(id)? {
@@ -1520,7 +1558,7 @@ impl DurableLog {
     pub fn export_tail(&self) -> LogTail {
         let state = self.inner.lock();
         LogTail {
-            segments: state.segments.clone(),
+            segments: state.segments.to_vec(),
             durable_length: state.durable.length,
             truncated_offset: state.durable.truncated,
         }
@@ -1534,7 +1572,7 @@ impl DurableLog {
         if tail.durable_length < state.durable.length {
             return Ok(());
         }
-        state.segments = tail.segments.clone();
+        state.segments = tail.segments.clone().into();
         state.durable.length = tail.durable_length;
         state.durable.truncated = tail.truncated_offset;
         state.incoming = state.durable;

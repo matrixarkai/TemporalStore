@@ -560,12 +560,256 @@ jobs:
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
       - name: Build the release test binary
+        id: stream_test_build
         # Keep cold-cache compilation outside the stream controls' runtime budget.
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Cold Index publication feedback controls
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/cold-index-publication-feedback
+          passed_tests=0
+          for t in \
+            engine::persistence::active_validation_controls::physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded \
+            engine::persistence::active_validation_controls::a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix \
+            engine::persistence::active_validation_controls::an_export_without_a_completed_recovery_root_cannot_authorize_periodic_retirement
+          do
+            log="/tmp/cold-index-publication-feedback/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 3 ]
+
+      - name: Retain cold Index publication feedback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-index-publication-feedback
+          path: /tmp/cold-index-publication-feedback/
+
+      - name: Compile allocation harness before generation controls (required)
+        timeout-minutes: 45
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          """Compile only; timed test controls execute in the next step."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import selectors
+          import signal
+          import subprocess
+          import time
+
+          folder = Path(os.environ['RUNNER_TEMP']) / 'series-generation-build'
+          folder.mkdir(parents=True, exist_ok=False)
+          log = folder / 'allocation-build.log'
+          argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust',
+                  '--lib', '--features', 'alloc-probe', '--no-run']
+          receipt = dict(status='compiling', tests_executed=False, command=argv,
+              public_head=os.environ['PR_HEAD_SHA'], compile_budget_seconds=2400,
+              log=log.name)
+          try:
+              with log.open('xb') as output:
+                  process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1',
+                           'RUST_TEST_THREADS': '1'}, start_new_session=True)
+                  try:
+                      deadline, size = time.monotonic() + 2400, 0
+                      with selectors.DefaultSelector() as ready:
+                          ready.register(process.stdout, selectors.EVENT_READ)
+                          while True:
+                              remaining = deadline - time.monotonic()
+                              if remaining <= 0 or not ready.select(remaining):
+                                  raise TimeoutError('allocation harness compilation exceeded forty minutes')
+                              chunk = os.read(process.stdout.fileno(), 65536)
+                              if not chunk:
+                                  break
+                              room = 2 * 1024 * 1024 - size
+                              output.write(chunk[:room])
+                              size += min(room, len(chunk))
+                              if len(chunk) > room:
+                                  raise ValueError('allocation build log exceeded two MiB')
+                      code = process.wait(timeout=10)
+                  finally:
+                      if process.poll() is None:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      process.wait()
+                      process.stdout.close()
+              receipt['exit_code'] = code
+              if code != 0:
+                  raise RuntimeError('allocation harness compilation failed')
+              receipt['status'] = 'compiled'
+          except BaseException as error:
+              receipt.update(status='failed', error=str(error))
+              raise
+          finally:
+              raw = log.read_bytes() if log.exists() else b''
+              receipt.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+              (folder / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          print('Allocation harness compiled; no tests executed', flush=True)
+          PY
+
+      - name: Retain generation harness compilation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: series-generation-build-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          compression-level: 9
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/series-generation-build/allocation-build.log
+            ${{ runner.temp }}/series-generation-build/receipt.json
+
+      - name: Series logical-edit generation controls (required)
+        id: series_generation_controls
+        timeout-minutes: 45
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          """Run exact release generation controls and retain bounded evidence."""
+          if not __debug__:
+              raise RuntimeError('generation gate requires non-optimized Python')
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import selectors
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          sys.path.insert(0, str(Path('scripts').resolve()))
+          from owned_slab_locking_gate import require_one_pass, write_receipt
+
+          SERIES = 'engine::tests::a_feature_series_at_its_cap_files_only_what_changed::logical_edit_generation::'
+          TRACKER = 'engine::storage_bucket_internals::series_generation_tracker_tests::'
+          CONTROLS = [
+              (SERIES + 'real_series_commands_preserve_generation_refs_and_independent_claims_in_both_modes', False),
+              (SERIES + 'empty_clean_series_edits_and_external_helpers_keep_their_generation_rules', False),
+              (SERIES + 'membership_only_removal_from_a_shared_block_has_the_same_epoch_in_both_modes', False),
+              (SERIES + 'a_real_captured_dump_cannot_clear_a_later_series_edit_in_either_mode', False),
+              (SERIES + 'partial_retirement_then_fallback_advances_each_actual_historical_bucket_once', False),
+              (TRACKER + 'inline_tracker_retains_max_spills_by_distinct_bucket_and_finishes_survivors', False),
+              (TRACKER + 'only_a_second_distinct_bucket_allocates_tracker_storage', True),
+              ('engine::tests::a_feature_series_at_its_cap_files_only_what_changed::the_old_and_the_new_filing_store_the_same', False),
+          ]
+          if len(CONTROLS) != 8 or len({name for name, _ in CONTROLS}) != 8 or [probe for _, probe in CONTROLS] != [False] * 6 + [True, False]:
+              raise ValueError('expected six new default controls, one allocation control, then the original oracle')
+          folder = Path(os.environ['RUNNER_TEMP']) / 'series-generation-controls'
+          folder.mkdir(parents=True, exist_ok=True)
+          receipt_path = folder / 'receipt.json'
+          receipt = dict(status='running', complete=False, expected=8, default_expected=7,
+                         alloc_probe_expected=1, new_controls_expected=7, original_oracle_expected=1,
+                         scope='all-eight-generation-and-byte-oracle-controls',
+                         results=[], public_head=os.environ['PR_HEAD_SHA'])
+          write_receipt(receipt_path, receipt)
+
+
+          def cancelled(signum, _frame):
+              raise InterruptedError(f'cancelled by signal {signum}')
+
+
+          for signum in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(signum, cancelled)
+          try:
+              receipt['actual_checkout'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], timeout=10).decode().strip()
+              receipt['actual_tree'] = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], timeout=10).decode().strip()
+              for index, (selector, alloc_probe) in enumerate(CONTROLS):
+                  argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust', '--lib']
+                  if alloc_probe:
+                      argv += ['--features', 'alloc-probe']
+                  argv += [selector, '--', '--exact', '--test-threads=1', '--color', 'never']
+                  log = folder / f'{index:03d}.log'
+                  print(' '.join(argv), flush=True)
+                  with log.open('wb') as output:
+                      process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1', 'RUST_TEST_THREADS': '1'},
+                          start_new_session=True)
+                      try:
+                          deadline, size = time.monotonic() + 600, 0
+                          with selectors.DefaultSelector() as ready:
+                              ready.register(process.stdout, selectors.EVENT_READ)
+                              while True:
+                                  remaining = deadline - time.monotonic()
+                                  if remaining <= 0 or not ready.select(remaining):
+                                      raise TimeoutError('generation control exceeded ten minutes')
+                                  chunk = os.read(process.stdout.fileno(), 65536)
+                                  if not chunk:
+                                      break
+                                  room = 2 * 1024 * 1024 - size
+                                  output.write(chunk[:room])
+                                  size += min(room, len(chunk))
+                                  if len(chunk) > room:
+                                      raise ValueError('generation control log exceeded two MiB')
+                          code = process.wait(timeout=10)
+                      finally:
+                          if process.poll() is None:
+                              os.killpg(process.pid, signal.SIGKILL)
+                          process.wait()
+                          process.stdout.close()
+                  raw = log.read_bytes()
+                  text = raw.decode('utf-8', errors='strict')
+                  summary = require_one_pass(selector, text, code)
+                  if not re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s', summary):
+                      raise ValueError('generation control has an invalid complete summary')
+                  receipt['results'].append(dict(selector=selector, features=['alloc-probe'] if alloc_probe else [],
+                      command=argv, exit_code=code, summary=summary, log=log.name, bytes=len(raw),
+                      sha256=hashlib.sha256(raw).hexdigest()))
+                  write_receipt(receipt_path, receipt)
+                  if len(receipt['results']) == 7:
+                      # Retain completed new-control evidence before the original oracle can fail.
+                      # This snapshot does not qualify the entire eight-control gate.
+                      new_controls = dict(status='passed', complete=True, expected=7,
+                          default_expected=6, alloc_probe_expected=1, scope='new-generation-controls-only',
+                          public_head=receipt['public_head'], actual_checkout=receipt['actual_checkout'],
+                          actual_tree=receipt['actual_tree'], results=list(receipt['results']),
+                          original_oracle_required=True, original_oracle_complete=False, full_eight_complete=False)
+                      write_receipt(folder / 'new-controls-receipt.json', new_controls)
+                  print('PASS exact generation control: ' + selector, flush=True)
+              if len(receipt['results']) != 8:
+                  raise ValueError('not all eight generation and original-oracle controls completed')
+              receipt.update(status='passed', complete=True)
+          except BaseException as error:
+              receipt.update(status='failed', complete=False, error=str(error))
+              raise
+          finally:
+              write_receipt(receipt_path, receipt)
+          PY
+
+      # Upload only when the step that writes this evidence actually ran (see the rollup
+      # allocation upload below): a skipped producer writes nothing and must not add a red.
+      - name: Retain series logical-edit generation evidence
+        if: ${{ always() && steps.series_generation_controls.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: series-generation-controls-${{ github.event.pull_request.head.sha || github.sha }}
+          retention-days: 7
+          compression-level: 9
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/series-generation-controls/*.log
+            ${{ runner.temp }}/series-generation-controls/receipt.json
+            ${{ runner.temp }}/series-generation-controls/new-controls-receipt.json
+
       - name: Stream flush rollover and close controls
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           set -euo pipefail
@@ -601,6 +845,277 @@ jobs:
           name: stream-state-controls
           path: ${{ runner.temp }}/stream-state-controls/
           if-no-files-found: error
+
+      - name: Sealed WAL collection geometry controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/sealed-wal-collection-geometry-controls"
+          passed=0
+          for name in \
+            a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
+            dump_only_rounds_keep_the_log_until_block_collection_is_enabled \
+            cold_inline_blocks_keep_dump_publication_and_log_collection_separate \
+            cold_inline_eviction_does_not_collect_logs_with_the_block_stage_disabled \
+            block_collection_keeps_an_active_piece_until_it_is_sealed
+          do
+            selector="data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::$name"
+            log="$RUNNER_TEMP/sealed-wal-collection-geometry-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive sealed WAL collection geometry controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sealed-wal-collection-geometry-controls
+          path: ${{ runner.temp }}/sealed-wal-collection-geometry-controls/
+          if-no-files-found: error
+
+
+      - name: Cold buffered WAL encoding controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/cold-buffered-wal-encoding-controls"
+          passed=0
+          for name in \
+            cold_buffer_encoding_allows_same_stream_and_peer_progress_before_admission \
+            cold_buffer_encoding_revalidates_a_real_roll_and_preserves_all_records \
+            cold_buffered_append_keeps_process_ownership_through_adoption \
+            warm_buffer_encoding_allows_peer_append_and_revalidates_same_stream \
+            two_overtakes_give_the_buffered_encoder_a_turn_without_holding_the_writer \
+            every_raw_append_form_and_reclaim_plan_honor_an_existing_encoder_turn \
+            encoder_priority_cleanup_does_not_clear_a_replacement_ticket \
+            active_reclaim_rechecks_encoder_priority_after_its_detached_copy \
+            unwinding_an_encoder_turn_releases_its_request_before_poisoning_admission
+          do
+            selector="wal::selected_flush_tests::$name"
+            log="$RUNNER_TEMP/cold-buffered-wal-encoding-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 9
+
+      - name: Archive cold buffered WAL encoding controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-buffered-wal-encoding-controls
+          path: ${{ runner.temp }}/cold-buffered-wal-encoding-controls/
+          if-no-files-found: error
+
+
+      - name: Retained WAL admission controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/retained-wal-admission-controls"
+          passed=0
+          for name in \
+            a_torn_threshold_flush_keeps_its_admitted_receipt_but_not_a_durable_receipt \
+            threshold_failure_reporting_releases_the_selected_writer_before_peer_progress \
+            cold_unaccepted_and_unbuffered_appends_still_return_errors \
+            a_cross_block_append_does_not_admit_past_a_failed_prior_drain
+          do
+            selector="wal::ready_writer_tests::$name"
+            log="$RUNNER_TEMP/retained-wal-admission-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 4
+
+      - name: Archive retained WAL admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retained-wal-admission-controls
+          path: ${{ runner.temp }}/retained-wal-admission-controls/
+          if-no-files-found: error
+
+
+      - name: Accepted fallback batch claim controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/fallback-batch-claim-controls"
+          passed=0
+          for name in \
+            fallback_atomic_batches_claim_accepted_records_without_index_persistence \
+            fallback_atomic_batches_preserve_unknown_and_lower_prior_claims \
+            failed_fallback_atomic_appends_do_not_mint_claims \
+            readonly_and_mixed_batches_qualify_only_retained_writes \
+            declined_and_invalid_commands_cannot_qualify_fallback_claims
+          do
+            selector="engine::stream_batch_methods::fallback_batch_claim_tests::$name"
+            log="$RUNNER_TEMP/fallback-batch-claim-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive accepted fallback batch claims
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fallback-batch-claim-controls
+          path: ${{ runner.temp }}/fallback-batch-claim-controls/
+          if-no-files-found: error
+
+
+      - name: Bounded stream record read controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/stream-read-controls"
+          passed=0
+          for name in \
+            point_reads_copy_no_pending_bytes_for_durable_records_and_bound_buffered_record_copies \
+            bounded_tail_snapshots_keep_block_crossings_padding_and_checksum_refusal \
+            a_bounded_snapshot_reads_records_on_both_sides_of_actual_header_padding
+          do
+            selector="durable_log::tests::$name"
+            log="$RUNNER_TEMP/stream-read-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive bounded stream record reads
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-read-controls
+          path: ${{ runner.temp }}/stream-read-controls/
+          if-no-files-found: error
+
+
+      - name: String relocation claim controls
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/string-relocation-claims"
+          passed=0
+          for name in \
+            a_value_moved_out_of_the_log_refiles_its_bucket_under_the_records_sequence \
+            a_bucket_claiming_a_later_record_is_lowered_to_the_one_a_moved_value_came_from \
+            a_string_move_preserves_a_bucket_that_was_already_dirty_with_an_unknown_claim
+          do
+            selector="engine::tests::a_moved_value_claims_its_source_record::$name"
+            log="$RUNNER_TEMP/string-relocation-claims/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            grep -Fqx "test $selector ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in ' "$log"
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive String relocation claim controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: string-relocation-claims
+          path: ${{ runner.temp }}/string-relocation-claims/
+          if-no-files-found: error
+
+      - name: Maintenance deletion claims and expiry round cutoff controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/maintenance-round-controls"
+          passed=0
+          for selector in \
+            engine::maintenance_log::tests::a_clean_expiry_owner_claims_its_accepted_deletion_record_and_replays_it \
+            engine::maintenance_log::tests::maintenance_deletion_preserves_unknown_and_lower_prior_claims \
+            engine::maintenance_log::tests::a_failed_maintenance_append_mints_no_claim_and_retry_uses_the_accepted_record \
+            engine::recovery_sweep_compact::expiry_round_clock_tests::one_expiry_round_keeps_its_cutoff_across_hot_holds_and_cold_loading \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_asynchronous_storage \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_synchronous_storage \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::a_moved_value_planted_to_leave_its_claim_unknown_is_seen_by_the_walk \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::an_expiry_round_leaves_no_dirty_bucket_without_a_log_claim \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::an_expiry_planted_to_leave_its_buckets_unclaimed_is_seen_by_the_walk \
+            data_node::tests::no_writer_leaves_a_dirty_bucket_without_a_log_claim::an_expired_key_stays_gone_after_a_reopen_and_its_bucket_is_claimed
+          do
+            log="$RUNNER_TEMP/maintenance-round-controls/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 10
+
+      - name: Archive maintenance round controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-round-controls
+          path: ${{ runner.temp }}/maintenance-round-controls/
+          if-no-files-found: error
+
 
       - name: Node-local WAL cursor controls
         timeout-minutes: 30
@@ -657,6 +1172,278 @@ jobs:
         with:
           name: wal-node-cursor-controls
           path: /tmp/wal-node-cursor-controls/
+
+      - name: Build maintenance worker lock measurement tests
+        id: stage_lock_measurements_build
+        timeout-minutes: 45
+        run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
+      - name: Buffered maintenance outcome controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          TS_WAL_LEGACY_RECOVERY: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/buffered-maintenance-outcomes"
+          passed=0
+          for selector in \
+            wal::selected_flush_tests::a_buffered_outcome_batch_keeps_the_old_wire_shape_without_an_immediate_payload_write \
+            wal::selected_flush_tests::a_buffered_outcome_batch_retains_its_exact_deletion_after_torn_threshold_failure \
+            wal::selected_flush_tests::disabling_group_writes_keeps_outcome_batches_on_the_existing_unbuffered_path \
+            engine::maintenance_log::tests::the_default_expiry_round_retains_its_deletion_without_an_immediate_payload_write \
+            engine::maintenance_log::tests::a_real_expiry_round_keeps_its_accepted_deletion_when_threshold_and_barrier_writes_fail \
+            engine::maintenance_log::tests::a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barrier \
+            engine::maintenance_log::tests::an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_client_write \
+            engine::maintenance_log::tests::an_empty_explicit_expiry_round_dispatches_an_already_retained_tail
+          do
+            log="$RUNNER_TEMP/buffered-maintenance-outcomes/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 8
+
+      - name: Archive buffered maintenance outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buffered-maintenance-outcomes
+          path: ${{ runner.temp }}/buffered-maintenance-outcomes/
+          if-no-files-found: error
+
+
+      - name: WAL physical lock measurement controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/wal-physical-lock-measurements"
+          passed=0
+          for selector in \
+            engine::shard_state_registry::diagnostics::tests::disabled_physical_mutex_diagnostics_allocate_no_report_and_keep_try_lock_semantics \
+            engine::shard_state_registry::diagnostics::tests::physical_mutex_diagnostics_count_success_busy_and_poisoned_guard_lifetimes \
+            wal::selected_flush_tests::actual_buffered_and_raw_appends_report_their_physical_writer_and_admission_guards \
+            wal::selected_flush_tests::a_held_physical_writer_reports_same_stream_wait_without_blocking_peer_progress \
+            data_node::stage_lock_measurements::tests::a_worker_report_attributes_a_real_wal_append_to_the_worker_not_dispatcher
+          do
+            log="$RUNNER_TEMP/wal-physical-lock-measurements/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive WAL physical lock measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-physical-lock-measurements
+          path: ${{ runner.temp }}/wal-physical-lock-measurements/
+          if-no-files-found: error
+
+
+      - name: Maintenance worker lock measurement controls
+        if: ${{ !cancelled() && steps.stage_lock_measurements_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/maintenance-worker-lock-measurements"
+          passed=0
+          for selector in \
+            data_node::stage_lock_measurements::tests::disabled_worker_measurement_returns_the_result_without_a_report \
+            data_node::stage_lock_measurements::tests::a_real_worker_reports_its_owner_lock_while_the_dispatching_thread_observes_none \
+            data_node::stage_lock_measurements::tests::an_existing_scope_is_explicitly_unavailable_at_the_inner_stage_not_zero \
+            data_node::stage_lock_measurements::tests::a_failed_worker_resets_measurement_before_the_next_stage \
+            data_node::stage_lock_measurements::tests::the_real_quiet_tick_emits_each_enabled_stage_in_execution_order \
+            engine::shard_state_registry::diagnostics::tests::optional_worker_measurement_keeps_outer_observations_without_a_false_zero
+          do
+            log="$RUNNER_TEMP/maintenance-worker-lock-measurements/$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 6
+
+      - name: Archive maintenance worker lock measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-worker-lock-measurements
+          path: ${{ runner.temp }}/maintenance-worker-lock-measurements/
+          if-no-files-found: error
+
+
+      - name: Owner metrics and atomic counter controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_DURABILITY_COUNTER_TEST_CHILD
+          mkdir -p /tmp/owner-metrics-lock-checks
+          passed_tests=0
+          for t in \
+            engine::storage_reports::owner_metrics_cursor_tests::each_owner_metrics_cursor_visits_exactly_its_routing_order_and_wraps \
+            engine::storage_reports::owner_metrics_cursor_tests::a_held_metrics_cursor_allows_peer_reap_and_same_owner_commands \
+            engine::storage_reports::owner_metrics_cursor_tests::a_published_gauge_handle_allows_commands_while_directory_publication_is_held \
+            engine::storage_reports::owner_metrics_cursor_tests::unloading_and_reloading_restarts_only_the_replaced_owners_metrics_cursor \
+            engine::storage_reports::owner_metrics_cursor_tests::a_retired_cursor_cannot_hold_the_same_ids_replacement_reap \
+            engine::storage_reports::owner_metrics_cursor_tests::concurrent_same_owner_reaps_advance_two_distinct_windows \
+            engine::storage_reports::owner_metrics_cursor_tests::a_zero_metrics_cap_does_not_advance_or_modify_its_owner \
+            engine::storage_reports::owner_metrics_cursor_tests::borrowed_barrier_names_keep_the_owned_string_wire_and_decode_independently \
+            engine::storage_reports::owner_metrics_cursor_tests::missing_owner_gauge_queries_do_not_publish_handles_or_wait_for_the_directory \
+            engine::shard_table::tests::a_reader_sees_the_old_table_until_the_writer_publishes \
+            engine::shard_table::tests::a_reader_does_not_wait_for_a_held_writer \
+            engine::shard_table::tests::a_removed_value_drops_after_publication_without_the_directory_writer \
+            durability_metrics::tests::every_counted_scan_is_exported_under_its_name \
+            durability_metrics::tests::counts_are_attributed_per_site_and_reset_clears_them \
+            durability_metrics::tests::a_reader_does_not_wait_for_a_writer_held_inside_record_barrier \
+            durability_metrics::tests::a_writer_does_not_wait_for_a_reader_paused_mid_walk \
+            durability_metrics::tests::a_full_table_counts_into_its_own_name \
+            durability_metrics::tests::two_sites_with_one_name_share_one_count \
+            durability_metrics::tests::a_named_overflow_site_and_table_overflow_keep_both_counts \
+            durability_metrics::tests::concurrent_first_records_publish_one_site_without_losing_adds \
+            durability_metrics::tests::colliding_names_keep_independent_counters \
+            durability_metrics::tests::explicit_zero_work_is_observed_but_reset_hides_old_registration \
+            data_node::tests::loop_report::the_metrics_reap_runs_on_every_tick_after_the_heavy_slot
+          do
+            log="/tmp/owner-metrics-lock-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 23 ]
+
+      - name: Retain owner metrics and counter evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-metrics-lock-checks
+          path: /tmp/owner-metrics-lock-checks/
+          if-no-files-found: error
+
+      - name: Published slab writer directory controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/published-slab-writer-directory-controls"
+          passed=0
+          for name in \
+            warm_prepare_and_peer_append_do_not_wait_for_a_directory_publisher \
+            cold_creation_still_waits_and_rechecks_the_published_admission_fence \
+            concurrent_first_creators_publish_one_writer_and_exact_options \
+            an_unwinding_publisher_is_poisoned_and_does_not_publish_partial_membership \
+            selected_writer_lock_still_blocks_its_owner_while_a_peer_appends
+          do
+            selector="block_store::owned_writer::published_directory_tests::$name"
+            log="$RUNNER_TEMP/published-slab-writer-directory-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 5
+
+      - name: Archive published slab writer directory controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-slab-writer-directory-controls
+          path: ${{ runner.temp }}/published-slab-writer-directory-controls/
+          if-no-files-found: error
+
+
+      - name: Off-guard compaction publication controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/off-guard-compaction-checks
+          passed_tests=0
+          for t in \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::productive_finish_publishes_physical_capture_off_guard \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_published_pass_lookup_does_not_wait_for_directory_publication_or_a_peer_pass \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_peer_unload_finishes_while_pass_directory_publication_is_held \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::racing_first_pass_lookups_publish_one_shared_same_id_gate \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::unload_reload_keeps_the_original_same_id_pass_gate \
+            engine::recovery_sweep_compact::compaction_slices::pass_lookup_tests::a_poisoned_pass_is_not_replaced_by_lookup_and_does_not_poison_its_peer \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shard_finishes_off_the_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_registered_shards_finish_chooses_its_retirements_off_the_guard \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_choice_reads_back_new \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_value_replaced_before_the_retirement_reads_back_new \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::a_dump_between_the_image_and_the_retirement_loses_no_value \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::no_capped_maintenance_hold_does_durability_io \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::newer_checkpoint_wins_while_finish_is_parked \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::failed_detached_barrier_keeps_sources_and_previous_base \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::history_anchor_stays_inside_the_same_publication_gate \
+            engine::recovery_sweep_compact::compaction_slices::off_guard_finish_tests::detached_finish_preserves_the_changed_deadline_and_refreshes_its_rollup \
+            engine::recovery_sweep_compact::compaction_slices::relocation_barrier_tests::delta_flush_validates_destination_owner_before_publishing
+          do
+            log="/tmp/off-guard-compaction-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 17 ]
+
+      - name: Retain off-guard compaction publication controls evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: off-guard-compaction-checks
+          path: /tmp/off-guard-compaction-checks/
+          if-no-files-found: error
 
       - name: Atomic WAL batch cache checks
         timeout-minutes: 30
@@ -1753,6 +2540,207 @@ jobs:
       - name: Networked durability startup fails closed
         run: python3 scripts/check_networked_startup_failure.py target/release/matrixark_rust_datanode
 
+      - name: Published Index stream handle controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/index-handle-controls"
+          passed=0
+          for name in \
+            existing_index_handles_and_durable_appends_do_not_wait_for_the_directory_writer \
+            racing_first_index_handle_creation_publishes_one_complete_identity \
+            a_selected_index_writer_still_serializes_its_shard_but_not_a_peer
+          do
+            selector="index_log::published_handles_tests::$name"
+            log="$RUNNER_TEMP/index-handle-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive published Index stream handles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-handle-controls
+          path: ${{ runner.temp }}/index-handle-controls/
+          if-no-files-found: error
+
+
+      - name: Absent and empty Index recovery cache controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/index-empty-recovery-controls"
+          passed=0
+          for name in \
+            absent_active_recovery_does_not_publish_a_present_file_length \
+            real_empty_active_recovery_keeps_its_zero_length_and_first_append \
+            a_real_append_before_absent_recovery_adoption_keeps_the_successor_metadata
+          do
+            selector="index_log::recovery_publication::tests::$name"
+            log="$RUNNER_TEMP/index-empty-recovery-controls/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 3
+
+      - name: Archive absent and empty Index recovery cache controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-empty-recovery-controls
+          path: ${{ runner.temp }}/index-empty-recovery-controls/
+          if-no-files-found: error
+
+      - name: Active Index validation continuation controls
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/active-index-validation-controls"
+          export TS_WAL_LEGACY_RECOVERY=false
+          passed=0
+          for selector in \
+            engine::persistence::active_validation_controls::a_real_base_grant_validates_a_fixed_extent_before_any_mark \
+            engine::persistence::active_validation_controls::a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix \
+            engine::persistence::active_validation_controls::compatible_dump_and_base_publications_keep_the_same_validation_progress \
+            engine::persistence::active_validation_controls::a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume \
+            engine::persistence::active_validation_controls::a_lower_follower_cut_and_a_real_roll_refuse_saved_active_eligibility \
+            engine::persistence::active_validation_controls::closing_an_owner_drops_the_scan_off_publication_and_writer_guards \
+            engine::persistence::active_validation_controls::late_corruption_or_a_torn_header_never_turns_a_partial_scan_into_a_mark \
+            engine::persistence::active_validation_controls::failed_publication_and_real_append_debt_release_pending_validation_without_a_mark \
+            engine::persistence::active_validation_controls::physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded \
+            engine::persistence::active_validation_controls::an_export_without_a_completed_recovery_root_cannot_authorize_periodic_retirement \
+            engine::persistence::active_validation_controls::a_survivor_recipient_barrier_allows_owner_and_peer_progress_and_copies_the_late_suffix \
+            engine::persistence::active_validation_controls::a_failed_real_recipient_barrier_cannot_retire_the_source_or_leak_its_admission \
+            engine::persistence::active_validation_controls::survivor_rewrite_crosses_a_retained_meta_without_reordering_its_typed_records \
+            engine::persistence::active_validation_controls::failed_postrename_sync_keeps_the_durable_recipient_and_the_old_read_descriptor \
+            engine::persistence::active_validation_controls::a_real_full_base_covers_feature_and_ttl_state_without_erasing_late_mutations \
+            engine::persistence::active_validation_controls::actual_compaction_placements_retire_only_after_the_consuming_base_is_durable \
+            engine::persistence::active_validation_controls::a_bucket_frontier_cannot_inherit_a_full_base_model_or_placement_decision \
+            engine::persistence::active_validation_controls::a_fixed_survivor_source_finishes_while_every_round_accepts_another_owner_write \
+            engine::persistence::active_validation_controls::sealing_does_not_flush_or_rename_accepted_queued_records_into_the_old_source \
+            engine::persistence::active_validation_controls::survivor_rewrite_restates_actual_latest_metadata_without_fresh_sequence_or_wal_anchor \
+            engine::persistence::active_validation_controls::a_lower_cut_after_the_source_seal_discards_progress_without_retiring_bytes \
+            engine::persistence::active_validation_controls::unload_after_a_real_source_seal_releases_the_cursor_before_same_id_recovery \
+            engine::persistence::active_validation_controls::a_fixed_session_rewrites_later_pieces_without_crossing_an_earlier_retained_claim \
+            index_log::active_validation::session_metadata_tests::middle_piece_replacement_keeps_all_prefix_totals_exact_and_prunes_retired_nodes \
+            data_node::runtime_storage::index_gc_stage_tests::multi_piece_survivors_report_more_between_files_before_the_idle_memo \
+            data_node::runtime_storage::index_gc_stage_tests::active_validation_resumes_before_idle_memo_and_reports_physical_more_work \
+            engine::persistence::active_validation_controls::actual_cold_owner_recovery_reuses_its_index_metadata_in_the_next_preparation \
+            index_log::recovery_publication::tests::a_real_recovery_pass_seeds_the_next_metadata_queries_without_another_scan \
+            index_log::recovery_publication::tests::periodic_metadata_queries_do_not_encode_or_drain_accepted_queued_records \
+            index_log::recovery_publication::tests::a_late_real_append_refuses_the_old_recovery_metadata_but_keeps_its_snapshot \
+            index_log::recovery_publication::tests::a_roll_before_metadata_adoption_preserves_the_successor_writer_cache \
+            index_log::recovery_publication::tests::explicit_metadata_writers_and_recovery_share_the_same_cache_order \
+            index_log::recovery_publication::tests::recovery_during_an_actual_detached_sweep_cannot_publish_a_partial_inventory \
+            index_log::recovery_publication::tests::incomplete_eof_and_real_rollback_debt_never_become_recovery_metadata \
+            engine::persistence::active_validation_controls::oversized_active_pressure_finishes_its_fixed_extent_during_real_late_appends \
+            engine::persistence::active_validation_controls::parked_pressure_releases_the_selected_writer_and_reserves_only_one_reader \
+            engine::persistence::active_validation_controls::a_lower_pressure_floor_and_a_real_roll_discard_old_observations_without_marking \
+            engine::persistence::active_validation_controls::late_pressure_corruption_and_partial_headers_never_publish_a_partial_summary \
+            engine::persistence::active_validation_controls::warm_pressure_uses_existing_boundaries_and_pending_pressure_cancellation_drops_its_fd \
+            engine::persistence::active_validation_controls::pressure_and_survivors_share_the_actual_descriptor_cap_and_unload_releases_capacity \
+            data_node::runtime_storage::index_gc_stage_tests::actual_periodic_pressure_resumes_before_a_planted_idle_memo_with_physical_work \
+            engine::tests::the_live_total_follows_every_charge::the_reference_total_matches_every_charge_discharge_clone_reset_and_clear \
+            engine::tests::the_live_total_follows_every_charge::a_reference_total_keeps_saturation_debt_until_the_actual_tallies_fit \
+            engine::tests::the_live_total_follows_every_charge::actual_released_hash_and_other_model_references_remain_in_periodic_pressure \
+            engine::tests::the_live_total_follows_every_charge::an_unknown_pressure_tally_keeps_the_resident_fallback_and_never_changes_index_bytes \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::index_selection_keeps_dirty_ttl_model_and_cap_decisions_without_cleanup_reports \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::actual_periodic_index_retires_a_real_prefix_without_building_cleanup_reports \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::skipping_install_reporting_cannot_bypass_the_real_prefix_adoption_fence \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::periodic_recorded_planning_keeps_queued_bytes_and_the_real_flush_failure_for_retry \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::a_recorded_plan_keeps_dirty_models_and_reader_limits_without_flushing_the_index_tail \
+            engine::storage_lifecycle_methods::index_dump_selection_controls::a_missing_recorded_frontier_never_turns_a_queued_tail_into_dump_authority \
+            index_log::cold_meta_tests::a_cold_meta_fold_keeps_its_descriptor_while_same_writer_rolls_and_peer_meta_progresses \
+            index_log::cold_meta_tests::a_cold_meta_fold_refuses_partial_framing_without_caching_an_older_frontier \
+            index_log::cold_meta_tests::a_cold_meta_fold_propagates_real_queued_write_failure_before_same_queue_retry \
+            index_log::cold_meta_tests::a_failed_meta_append_rebuilds_the_cold_cache_before_carrying_forward_current_fields
+          do
+            log="$RUNNER_TEMP/active-index-validation-controls/${selector##*::}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            passed=$((passed + 1))
+          done
+          test "$passed" -eq 55
+
+      - name: Archive active Index validation continuation controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: active-index-validation-controls
+          path: ${{ runner.temp }}/active-index-validation-controls/
+          if-no-files-found: error
+
+      - name: Detached Index gate snapshot controls
+        timeout-minutes: 20
+        env:
+          TS_INDEX_LOG_PROTOBUF_ENABLED: 'false'
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/detached-index-gate-checks
+          passed_tests=0
+          for t in \
+            index_log::detached_gate_tests::a_cold_gate_allows_same_shard_and_peer_appends_before_decoding_its_fixed_extent \
+            index_log::detached_gate_tests::a_cold_gate_publishes_exact_warm_counts_without_advancing_the_mark \
+            index_log::detached_gate_tests::an_invalidated_piece_epoch_prevents_a_same_file_gate_cache_adoption \
+            index_log::detached_gate_tests::a_roll_during_gate_decode_keeps_the_successor_cache_and_all_records \
+            index_log::detached_gate_tests::an_invalid_complete_payload_cannot_become_a_warm_gate_cache_or_a_truncation_mark \
+            index_log::detached_gate_tests::a_changed_truncation_mark_refuses_old_gate_cache_adoption \
+            index_log::detached_gate_tests::a_pending_append_fence_prevents_gate_cache_adoption_without_repairing_its_debt \
+            index_log::detached_gate_tests::a_nested_cold_gate_does_not_reenter_a_borrowed_test_hook
+          do
+            log="/tmp/detached-index-gate-checks/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 8 ]
+
+      - name: Retain detached Index gate snapshot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: detached-index-gate-checks
+          path: /tmp/detached-index-gate-checks/
+
       - name: Active index gate record accounting checks
         run: |
           set -o pipefail
@@ -1780,15 +2768,36 @@ jobs:
 
       - name: Raft cache write admission checks
         run: |
-          set -o pipefail
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/raft-cache-admission"
+          passed=0
           for t in \
+            raft::tests::part2::a_replication_timeout_counts_confirmed_voters_not_alive_shadows \
+            raft::tests::part2::a_joint_replication_timeout_names_the_voting_set_missing_its_own_majority \
             raft::tests::part2::quorum_refusal_before_append_is_retryable_without_writing \
             raft::tests::part2::a_local_follower_cannot_propose_through_the_remote_leaders_shadow \
             raft::tests::part2::deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer; do
-            cargo test --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 2>&1 | tee /tmp/raft-cache-admission.log
-            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/raft-cache-admission.log
+            log="$RUNNER_TEMP/raft-cache-admission/test-$passed.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed=$((passed + 1))
           done
+          test "$passed" -eq 5
+
+      - name: Archive Raft cache admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: raft-cache-admission
+          path: ${{ runner.temp }}/raft-cache-admission/
+          if-no-files-found: error
 
       # The delta records of concurrent writers reach the index log as one write per batch.
       # `cargo test` EXITS 0 WHEN THE FILTER MATCHES NOTHING, so each name is run alone and the
@@ -2063,7 +3072,8 @@ jobs:
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_capped_dump_does_not_rearm_the_byte_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_hot_bucket_dirtied_every_round_keeps_the_log_near_the_gate \
             data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_shard_opened_over_an_undumped_tail_runs_the_stage_in_its_first_round \
-            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage
+            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::a_dirty_shard_below_the_byte_gate_does_not_run_the_wal_reclaim_stage \
+            data_node::tests::the_wal_reclaim_stage_waits_for_the_byte_gate::the_same_shard_runs_the_stage_once_its_log_reaches_the_byte_gate
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-byte-gate.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count too.
@@ -2097,218 +3107,6 @@ jobs:
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/wal-segment-gate.log
             grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/wal-segment-gate.log || { echo "guard did not run and pass: $t"; exit 1; }
           done
-      - name: Compile allocation harness before generation controls (required)
-        timeout-minutes: 45
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          """Compile only; timed test controls execute in the next step."""
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import selectors
-          import signal
-          import subprocess
-          import time
-
-          folder = Path(os.environ['RUNNER_TEMP']) / 'series-generation-build'
-          folder.mkdir(parents=True, exist_ok=False)
-          log = folder / 'allocation-build.log'
-          argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust',
-                  '--lib', '--features', 'alloc-probe', '--no-run']
-          receipt = dict(status='compiling', tests_executed=False, command=argv,
-              public_head=os.environ['PR_HEAD_SHA'], compile_budget_seconds=2400,
-              log=log.name)
-          try:
-              with log.open('xb') as output:
-                  process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                      env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1',
-                           'RUST_TEST_THREADS': '1'}, start_new_session=True)
-                  try:
-                      deadline, size = time.monotonic() + 2400, 0
-                      with selectors.DefaultSelector() as ready:
-                          ready.register(process.stdout, selectors.EVENT_READ)
-                          while True:
-                              remaining = deadline - time.monotonic()
-                              if remaining <= 0 or not ready.select(remaining):
-                                  raise TimeoutError('allocation harness compilation exceeded forty minutes')
-                              chunk = os.read(process.stdout.fileno(), 65536)
-                              if not chunk:
-                                  break
-                              room = 2 * 1024 * 1024 - size
-                              output.write(chunk[:room])
-                              size += min(room, len(chunk))
-                              if len(chunk) > room:
-                                  raise ValueError('allocation build log exceeded two MiB')
-                      code = process.wait(timeout=10)
-                  finally:
-                      if process.poll() is None:
-                          os.killpg(process.pid, signal.SIGKILL)
-                      process.wait()
-                      process.stdout.close()
-              receipt['exit_code'] = code
-              if code != 0:
-                  raise RuntimeError('allocation harness compilation failed')
-              receipt['status'] = 'compiled'
-          except BaseException as error:
-              receipt.update(status='failed', error=str(error))
-              raise
-          finally:
-              raw = log.read_bytes() if log.exists() else b''
-              receipt.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-              (folder / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
-          print('Allocation harness compiled; no tests executed', flush=True)
-          PY
-
-      - name: Retain generation harness compilation evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: series-generation-build-${{ github.event.pull_request.head.sha || github.sha }}
-          retention-days: 7
-          compression-level: 9
-          if-no-files-found: warn
-          path: |
-            ${{ runner.temp }}/series-generation-build/allocation-build.log
-            ${{ runner.temp }}/series-generation-build/receipt.json
-
-      - name: Series logical-edit generation controls (required)
-        id: series_generation_controls
-        timeout-minutes: 45
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          """Run exact release generation controls and retain bounded evidence."""
-          if not __debug__:
-              raise RuntimeError('generation gate requires non-optimized Python')
-          import hashlib
-          import os
-          from pathlib import Path
-          import re
-          import selectors
-          import signal
-          import subprocess
-          import sys
-          import time
-
-          sys.path.insert(0, str(Path('scripts').resolve()))
-          from owned_slab_locking_gate import require_one_pass, write_receipt
-
-          SERIES = 'engine::tests::a_feature_series_at_its_cap_files_only_what_changed::logical_edit_generation::'
-          TRACKER = 'engine::storage_bucket_internals::series_generation_tracker_tests::'
-          CONTROLS = [
-              (SERIES + 'real_series_commands_preserve_generation_refs_and_independent_claims_in_both_modes', False),
-              (SERIES + 'empty_clean_series_edits_and_external_helpers_keep_their_generation_rules', False),
-              (SERIES + 'membership_only_removal_from_a_shared_block_has_the_same_epoch_in_both_modes', False),
-              (SERIES + 'a_real_captured_dump_cannot_clear_a_later_series_edit_in_either_mode', False),
-              (SERIES + 'partial_retirement_then_fallback_advances_each_actual_historical_bucket_once', False),
-              (TRACKER + 'inline_tracker_retains_max_spills_by_distinct_bucket_and_finishes_survivors', False),
-              (TRACKER + 'only_a_second_distinct_bucket_allocates_tracker_storage', True),
-              ('engine::tests::a_feature_series_at_its_cap_files_only_what_changed::the_old_and_the_new_filing_store_the_same', False),
-          ]
-          if len(CONTROLS) != 8 or len({name for name, _ in CONTROLS}) != 8 or [probe for _, probe in CONTROLS] != [False] * 6 + [True, False]:
-              raise ValueError('expected six new default controls, one allocation control, then the original oracle')
-          folder = Path(os.environ['RUNNER_TEMP']) / 'series-generation-controls'
-          folder.mkdir(parents=True, exist_ok=True)
-          receipt_path = folder / 'receipt.json'
-          receipt = dict(status='running', complete=False, expected=8, default_expected=7,
-                         alloc_probe_expected=1, new_controls_expected=7, original_oracle_expected=1,
-                         scope='all-eight-generation-and-byte-oracle-controls',
-                         results=[], public_head=os.environ['PR_HEAD_SHA'])
-          write_receipt(receipt_path, receipt)
-
-
-          def cancelled(signum, _frame):
-              raise InterruptedError(f'cancelled by signal {signum}')
-
-
-          for signum in (signal.SIGINT, signal.SIGTERM):
-              signal.signal(signum, cancelled)
-          try:
-              receipt['actual_checkout'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], timeout=10).decode().strip()
-              receipt['actual_tree'] = subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], timeout=10).decode().strip()
-              for index, (selector, alloc_probe) in enumerate(CONTROLS):
-                  argv = ['cargo', 'test', '--locked', '--release', '-p', 'temporalstore-rust', '--lib']
-                  if alloc_probe:
-                      argv += ['--features', 'alloc-probe']
-                  argv += [selector, '--', '--exact', '--test-threads=1', '--color', 'never']
-                  log = folder / f'{index:03d}.log'
-                  print(' '.join(argv), flush=True)
-                  with log.open('wb') as output:
-                      process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          env={**os.environ, 'CARGO_TERM_COLOR': 'never', 'CARGO_BUILD_JOBS': '1', 'RUST_TEST_THREADS': '1'},
-                          start_new_session=True)
-                      try:
-                          deadline, size = time.monotonic() + 600, 0
-                          with selectors.DefaultSelector() as ready:
-                              ready.register(process.stdout, selectors.EVENT_READ)
-                              while True:
-                                  remaining = deadline - time.monotonic()
-                                  if remaining <= 0 or not ready.select(remaining):
-                                      raise TimeoutError('generation control exceeded ten minutes')
-                                  chunk = os.read(process.stdout.fileno(), 65536)
-                                  if not chunk:
-                                      break
-                                  room = 2 * 1024 * 1024 - size
-                                  output.write(chunk[:room])
-                                  size += min(room, len(chunk))
-                                  if len(chunk) > room:
-                                      raise ValueError('generation control log exceeded two MiB')
-                          code = process.wait(timeout=10)
-                      finally:
-                          if process.poll() is None:
-                              os.killpg(process.pid, signal.SIGKILL)
-                          process.wait()
-                          process.stdout.close()
-                  raw = log.read_bytes()
-                  text = raw.decode('utf-8', errors='strict')
-                  summary = require_one_pass(selector, text, code)
-                  if not re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s', summary):
-                      raise ValueError('generation control has an invalid complete summary')
-                  receipt['results'].append(dict(selector=selector, features=['alloc-probe'] if alloc_probe else [],
-                      command=argv, exit_code=code, summary=summary, log=log.name, bytes=len(raw),
-                      sha256=hashlib.sha256(raw).hexdigest()))
-                  write_receipt(receipt_path, receipt)
-                  if len(receipt['results']) == 7:
-                      # Retain completed new-control evidence before the original oracle can fail.
-                      # This snapshot does not qualify the entire eight-control gate.
-                      new_controls = dict(status='passed', complete=True, expected=7,
-                          default_expected=6, alloc_probe_expected=1, scope='new-generation-controls-only',
-                          public_head=receipt['public_head'], actual_checkout=receipt['actual_checkout'],
-                          actual_tree=receipt['actual_tree'], results=list(receipt['results']),
-                          original_oracle_required=True, original_oracle_complete=False, full_eight_complete=False)
-                      write_receipt(folder / 'new-controls-receipt.json', new_controls)
-                  print('PASS exact generation control: ' + selector, flush=True)
-              if len(receipt['results']) != 8:
-                  raise ValueError('not all eight generation and original-oracle controls completed')
-              receipt.update(status='passed', complete=True)
-          except BaseException as error:
-              receipt.update(status='failed', complete=False, error=str(error))
-              raise
-          finally:
-              write_receipt(receipt_path, receipt)
-          PY
-
-      # Upload only when the step that writes this evidence actually ran (see the rollup
-      # allocation upload below): a skipped producer writes nothing and must not add a red.
-      - name: Retain series logical-edit generation evidence
-        if: ${{ always() && steps.series_generation_controls.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: series-generation-controls-${{ github.event.pull_request.head.sha || github.sha }}
-          retention-days: 7
-          compression-level: 9
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/series-generation-controls/*.log
-            ${{ runner.temp }}/series-generation-controls/receipt.json
-            ${{ runner.temp }}/series-generation-controls/new-controls-receipt.json
-
       - name: cargo test (pending owner and durable image, two named tests, hard gate)
         timeout-minutes: 20
         run: |
@@ -2373,6 +3171,7 @@ jobs:
               engine::tests::the_index_collection_floor_comes_from_the_claims::a_write_between_a_dumps_capture_and_its_clear_keeps_the_floor_below_that_dump \
               engine::tests::the_index_collection_floor_comes_from_the_claims::past_the_byte_gate_a_round_with_known_claims_lists_no_block \
               engine::tests::the_index_collector_reads_the_frontier_the_dump_recorded::a_write_after_the_capture_keeps_the_recorded_frontier_below_it \
+              engine::tests::a_collection_round_lists_no_dump_manifests::a_collection_round_lists_no_dump_manifests \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::a_completed_dump_makes_the_frontier_it_computed_durable \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::the_recorded_frontier_survives_a_reopen \
               engine::tests::a_dump_records_its_frontier_in_the_index_log::an_unknown_claim_is_bounded_by_the_recorded_frontier \
@@ -2579,6 +3378,9 @@ jobs:
             engine::tests::what_each_maintenance_bound_costs_per_round::the_shipped_bounds_fit_inside_the_shipped_interval \
             data_node::tests::part3::the_block_gc_budget_reaches_the_periodic_loop \
             index_log::index_log_sweep_bound::the_default_entry_budget_belongs_to_the_path_that_runs_when_asked \
+            index_log::index_log_sweep_bound::a_sweep_lets_appends_through_while_it_unlinks_and_reads \
+            index_log::index_log_sweep_bound::a_mark_only_sweep_keeps_counts_not_all_retained_payloads \
+            index_log::index_log_sweep_bound::a_mark_only_sweep_refuses_a_bad_retained_frame_after_its_removal_budget \
             data_node::tests::part3::an_idle_shard_stops_accumulating_slabs \
             engine::tests::part4::the_recovery_boundary_reads_the_recorded_dump_frontier \
             data_node::tests::part3::the_shipped_default_bounds_the_log_by_size \
@@ -3362,8 +4164,7 @@ jobs:
           for t in \
             data_node::tests::part3::the_index_stage_below_the_gate_and_the_floor_writes_no_manifest \
             data_node::tests::part3::the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image \
-            data_node::tests::part3::a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing \
-            data_node::runtime_storage::index_log_forces_dump_guards::the_floor_bounds_the_decision_from_below
+            data_node::tests::part3::a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-index.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
@@ -3414,26 +4215,6 @@ jobs:
               exit 1
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-memo.log \
-              || { echo "::error::$t did not pass"; exit 1; }
-          done
-      - name: cargo test (the capped dump answers the index log, hard gate)
-        timeout-minutes: 20
-        run: |
-          set -o pipefail
-          # The reclaim_wal stage's capped dump is what bounds the index log once it outgrows its
-          # floor. That trigger turned off leaves a log that grows without bound. Pinned by exact
-          # name: it ran only in the advisory suite.
-          for t in \
-            data_node::tests::an_index_log_over_its_floor_drains_through_the_capped_dump::an_index_log_over_its_floor_drains_through_the_capped_dump_once_writes_stop
-          do
-            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-capped-dump.log
-            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-capped-dump.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
-            fi
-            grep -q 'test result: ok. 1 passed' /tmp/pin-capped-dump.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a dump moves the container kinds and leaves strings in the log, hard gate)
@@ -3804,7 +4585,6 @@ jobs:
             engine::recovery_sweep_compact::compaction_execution_tests::two_failed_compaction_rounds_keep_the_slabs_of_the_first \
             engine::recovery_sweep_compact::compaction_execution_tests::a_drain_round_asks_only_about_keys_that_hold_a_block_on_the_drain_slab \
             engine::recovery_sweep_compact::compaction_execution_tests::a_compaction_round_keeps_every_buckets_dirty_generation \
-            data_node::runtime_storage::maintenance_report_tests::a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes \
             data_node::runtime_storage::maintenance_report_tests::a_tick_compaction_step_is_timed_under_the_compaction_stage_name \
             engine::recovery_sweep_compact::compaction_slice_tests::a_pass_reads_the_buckets_it_reaches_and_not_the_shard \
             engine::recovery_sweep_compact::compaction_slice_tests::the_pin_covers_a_slab_the_tally_forgot \
@@ -4002,7 +4782,6 @@ jobs:
         run: |
           set -o pipefail
           for t in \
-            engine::storage_lifecycle_methods::lifecycle_report_work_tests::periodic_index_collection_does_not_build_unused_block_summaries \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::execution_plan_uses_dirty_metadata_without_block_summaries \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::the_index_gate_weighs_live_items_not_the_bytes_below_the_floor \
             engine::storage_lifecycle_methods::lifecycle_report_work_tests::a_reload_after_the_index_collection_reads_what_it_read_before \

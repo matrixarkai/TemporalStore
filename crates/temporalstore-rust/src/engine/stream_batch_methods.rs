@@ -24,6 +24,10 @@ mod projected_read_snapshot_tests;
 mod shared_row_commit_tests;
 
 #[cfg(test)]
+#[path = "fallback_batch_claim_tests.rs"]
+mod fallback_batch_claim_tests;
+
+#[cfg(test)]
 #[path = "tests/read_filled_cache.rs"]
 mod read_filled_cache_tests;
 
@@ -31,6 +35,8 @@ mod read_filled_cache_tests;
 thread_local! {
     static BEFORE_SHARED_ROW_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine, ShardId, u64)>>> =
         const { std::cell::RefCell::new(None) };
+    static FALLBACK_CLAIM_CAPTURE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FALLBACK_CLAIM_STAMPED_BUCKETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1422,6 +1428,7 @@ impl TemporalEngine {
             // per-batch record of touched buckets and forces the full sweep below.
             let mut rebuilt_bucket_index = false;
             let mut wal_commands = Vec::new();
+            let mut fallback_prior_claims = BTreeMap::<u32, (bool, u64, bool)>::new();
             let mut wal_payloads_elided = false;
             let mut context_embedding_commands = Vec::new();
             // Shared rows can be served from retained WAL frames while materialization is deferred.
@@ -1609,6 +1616,24 @@ impl TemporalEngine {
                 let defer_object_key_clone = reuse_consumed_metadata && !persist_index_delta;
                 let mut owned_object_keys =
                     (!defer_object_key_clone).then(|| command_object_keys(&command));
+                // Recycled shared rows must use data-only records. Other batches can
+                // fall back after execution, so remember first-touch debt before mutation.
+                if write_command && !reuse_consumed_metadata {
+                    for key in owned_object_keys.as_deref().unwrap_or(&[]) {
+                        let id = block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                        fallback_prior_claims.entry(id).or_insert_with(|| {
+                            #[cfg(test)]
+                            FALLBACK_CLAIM_CAPTURE_LOOKUPS.with(|count| count.set(count.get() + 1));
+                            let logical = shard.dirty_objects.has_bucket(id);
+                            shard.bucket_index.bucket_map.get(&id)
+                                .map(|bucket| {
+                                    ((bucket.dirty() || logical) && bucket.first_dirty_wal_sequence == 0,
+                                     bucket.first_dirty_wal_sequence, false)
+                                })
+                                .unwrap_or((logical, 0, false))
+                        });
+                    }
+                }
                 let context_before = super::context_series_index::ContextSeriesBefore::capture(
                     shard, owned_object_keys.as_deref().unwrap_or(&[]),
                 );
@@ -1788,6 +1813,16 @@ impl TemporalEngine {
                         );
                     });
                 }
+                if !outcome.mutated && write_command && !reuse_consumed_metadata {
+                    // A declined attempt supplies no retained command. Recapture its state if a
+                    // later write actually mutates this bucket, unless an earlier write owns it.
+                    for key in object_keys {
+                        let id = block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                        if fallback_prior_claims.get(&id).is_some_and(|claim| !claim.2) {
+                            fallback_prior_claims.remove(&id);
+                        }
+                    }
+                }
                 if outcome.mutated {
                     mutated_any = true;
                     // Same question as the single-command path, through the SAME function: a
@@ -1937,15 +1972,6 @@ impl TemporalEngine {
                             object_keys, written_element_names, command_state_changed,
                         );
                     }
-                    // Every per-command consumer above borrows these keys. The batch delta keeps
-                    // them beyond this iteration, so transfer ownership only after maintenance.
-                    if persist_index_delta {
-                        delta_command_keys.extend(
-                            owned_object_keys
-                                .take()
-                                .expect("persisted index delta owns command keys"),
-                        );
-                    }
                     if !expiry_maintained_index && !maintained_bucket_index
                         && !defer_bucket_index_reconstruct()
                         // A command that writes no block cannot have changed the block index, so a
@@ -1970,12 +1996,27 @@ impl TemporalEngine {
                     if write_command {
                         wal_payloads_elided |= payload_elided;
                         if !command_source.recycles_commands() {
+                            for key in object_keys {
+                                let id = block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                                if let Some(claim) = fallback_prior_claims.get_mut(&id) {
+                                    claim.2 = true;
+                                }
+                            }
                             wal_commands.push(
                                 command_for_post_write
                                     .take()
                                     .expect("post-write command is available for the WAL"),
                             );
                         }
+                    }
+                    // Claim qualification above also borrows these keys. Transfer them only
+                    // after the command has been retained for the fallback WAL.
+                    if persist_index_delta {
+                        delta_command_keys.extend(
+                            owned_object_keys
+                                .take()
+                                .expect("persisted index delta owns command keys"),
+                        );
                     }
                 }
                 if let Some(command) = command_for_post_write.take() {
@@ -2101,6 +2142,25 @@ impl TemporalEngine {
                         .map(|(records, carrier)| {
                             if let (Some(first), Some(last)) = (records.first(), records.last()) {
                                 shard.note_wal_application(first.sequence, last.sequence);
+                                // Only the successful atomic append supplies this boundary. Index
+                                // persistence is optional; older unknown debt is not covered by it.
+                                for (&id, &(unknown, prior, retained)) in &fallback_prior_claims {
+                                    if !retained { continue; }
+                                    let logical = shard.dirty_objects.has_bucket(id);
+                                    if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&id) {
+                                        if bucket.dirty() || logical {
+                                            #[cfg(test)]
+                                            FALLBACK_CLAIM_STAMPED_BUCKETS.with(|count| count.set(count.get() + 1));
+                                            bucket.first_dirty_wal_sequence = if unknown {
+                                                0
+                                            } else {
+                                                [prior, bucket.first_dirty_wal_sequence, first.sequence]
+                                                    .into_iter().filter(|sequence| *sequence != 0)
+                                                    .min().unwrap_or(0)
+                                            };
+                                        }
+                                    }
+                                }
                                 if let Some(log_id) = carrier {
                                     let locations = super::block_in_wal::register_record_with_outcomes(
                                         &self.block_store, shard_id, &last.staged_blocks, &last.outcomes,
@@ -2155,12 +2215,16 @@ impl TemporalEngine {
                     //
                     // Only when unset, for the same reason as the sibling: the field is the OLDEST
                     // undumped write, so a later batch into an already-dirty bucket must not move it.
-                    for key in &delta_command_keys {
-                        let routing_bucket =
-                            block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
-                        if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
-                            if bucket.first_dirty_wal_sequence == 0 {
-                                bucket.first_dirty_wal_sequence = batch_first_wal_sequence;
+                    // Fallback records were stamped from their actual receipt above, including
+                    // preservation of unknown debt. Keep the existing data-only behavior here.
+                    if use_data_only {
+                        for key in &delta_command_keys {
+                            let routing_bucket =
+                                block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                            if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
+                                if bucket.first_dirty_wal_sequence == 0 {
+                                    bucket.first_dirty_wal_sequence = batch_first_wal_sequence;
+                                }
                             }
                         }
                     }

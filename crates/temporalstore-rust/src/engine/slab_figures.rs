@@ -65,7 +65,86 @@ fn tally_alone_authorizes_stale() -> bool {
     }
 }
 
+/// One sealed, owned, non-writer slab of a shard, as the maintenance loop reads it from memory: the
+/// live tally's figures beside what the slab's records total. The tally counts each address's
+/// STORED length, so the comparison is against `stored_record_bytes` (the slab file less its owner
+/// header), never the descriptor's uncompressed `logical_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlabLiveRow {
+    pub(crate) block_slab_id: u64,
+    pub(crate) live_refs: u64,
+    pub(crate) live_bytes: u64,
+    pub(crate) stored_record_bytes: u64,
+}
+
+impl SlabLiveRow {
+    /// A dead block is on the slab: nothing on it is live, or what is live is less than what the
+    /// records total.
+    pub(crate) fn has_dead_space(&self) -> bool {
+        self.live_refs == 0 || self.live_bytes < self.stored_record_bytes
+    }
+
+    /// Worth moving: something live to relocate and dead space to give back.
+    #[allow(dead_code)] // read by the compaction stage's drain-set choice once it decides from memory
+    pub(crate) fn is_relocatable(&self) -> bool {
+        self.live_refs > 0 && self.live_bytes < self.stored_record_bytes
+    }
+}
+
 impl TemporalEngine {
+    #[allow(dead_code)] // read by the compaction stage's drain-set choice once it decides from memory
+    /// The sealed, owned, non-writer slabs of a shard with their live figures, from memory only.
+    /// `None` on the same conditions as [`Self::storage_slab_figures_in_memory`]: the tally is not
+    /// derived, or a slab on the shard is neither named by the tally nor pinned, which only the
+    /// authoritative address walk may rule on.
+    pub(crate) fn sealed_slab_live_rows(&self, shard_id: ShardId) -> Option<Vec<SlabLiveRow>> {
+        #[cfg(test)]
+        if PLANT_SNAPSHOT_READS_THE_FILES.with(std::cell::Cell::get) {
+            return None;
+        }
+        let live = self.shards.with_state(shard_id, |shard| {
+            shard
+                .filter(|shard| shard.bucket_index.block_slab_live.is_ready())
+                .map(|shard| {
+                    shard
+                        .bucket_index
+                        .block_slab_live
+                        .iter()
+                        .filter(|(_, tally)| tally.block_refs > 0)
+                        .map(|(id, tally)| (id, (tally.block_refs, tally.bytes)))
+                        .collect::<BTreeMap<u64, (u64, u64)>>()
+                })
+        })?;
+        let pinned = self
+            .unpublished_compaction_slabs
+            .read()
+            .expect("unpublished compaction lock poisoned")
+            .get(&shard_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for row in self.block_store.catalog_slab_rows(shard_id) {
+            if row.state != BlockStoreSlabState::DelayedDestroy
+                && (row.owned || row.unowned)
+                && row.physical_bytes > 0
+                && !live.contains_key(&row.block_slab_id)
+                && !pinned.contains(&row.block_slab_id)
+            {
+                return None;
+            }
+            if row.state == BlockStoreSlabState::Sealed && row.owned && !row.writer {
+                let (live_refs, live_bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
+                rows.push(SlabLiveRow {
+                    block_slab_id: row.block_slab_id,
+                    live_refs,
+                    live_bytes,
+                    stored_record_bytes: row.stored_record_bytes,
+                });
+            }
+        }
+        Some(rows)
+    }
+
     /// The slab figures from the catalog and the shard's live tally. `None` when the shard's tally
     /// is not derived yet: an empty tally cannot be told from a shard with no live blocks, which
     /// would make every slab look stale, so the caller takes the file census instead. It is also
@@ -126,9 +205,14 @@ impl TemporalEngine {
             }
             match row.state {
                 BlockStoreSlabState::Sealed if row.owned && !row.writer => {
-                    let (refs, bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
-                    // A dead block is on the slab when its stored bytes exceed what is live.
-                    if refs == 0 || bytes < row.stored_record_bytes {
+                    let (live_refs, live_bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
+                    let slab = SlabLiveRow {
+                        block_slab_id: row.block_slab_id,
+                        live_refs,
+                        live_bytes,
+                        stored_record_bytes: row.stored_record_bytes,
+                    };
+                    if slab.has_dead_space() {
                         figures.reclaim_candidate_count += 1;
                     }
                 }

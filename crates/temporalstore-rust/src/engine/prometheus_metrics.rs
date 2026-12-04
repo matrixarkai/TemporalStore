@@ -503,6 +503,16 @@ impl TemporalEngine {
         out.push_str("# TYPE temporalstore_object_manager_dirty_objects gauge\n");
         out.push_str("# HELP temporalstore_object_manager_dirty_buckets Dirty routing buckets tracked by shard.\n");
         out.push_str("# TYPE temporalstore_object_manager_dirty_buckets gauge\n");
+        out.push_str("# HELP temporalstore_wal_floor_oldest_dirty_claim Oldest first-dirty WAL claim over the dirty buckets by shard (0 when none is dirty).\n");
+        out.push_str("# TYPE temporalstore_wal_floor_oldest_dirty_claim gauge\n");
+        out.push_str("# HELP temporalstore_wal_floor_unclaimed_dirty_buckets Dirty buckets carrying no WAL claim by shard.\n");
+        out.push_str("# TYPE temporalstore_wal_floor_unclaimed_dirty_buckets gauge\n");
+        out.push_str("# HELP temporalstore_wal_floor_dumped_frontier_recorded Whether the last dump recorded a log frontier, by shard (1 or 0).\n");
+        out.push_str("# TYPE temporalstore_wal_floor_dumped_frontier_recorded gauge\n");
+        out.push_str("# HELP temporalstore_wal_floor_dumped_frontier_sequence WAL sequence of the frontier the last dump recorded by shard (0 when none).\n");
+        out.push_str("# TYPE temporalstore_wal_floor_dumped_frontier_sequence gauge\n");
+        out.push_str("# HELP temporalstore_wal_floor_resident_blocks Values resident in the WAL by shard.\n");
+        out.push_str("# TYPE temporalstore_wal_floor_resident_blocks gauge\n");
         out.push_str("# HELP temporalstore_storage_bucket_block_refs Live block refs by shard and routing bucket.\n");
         out.push_str("# TYPE temporalstore_storage_bucket_block_refs gauge\n");
         out.push_str("# HELP temporalstore_storage_bucket_bytes Live bytes by shard, routing bucket, and kind.\n");
@@ -879,6 +889,26 @@ impl TemporalEngine {
                 &[("shard_id", stats.shard_id.to_string())],
                 stats.object_manager.dirty_bucket_count as u64,
             );
+            if let Some((oldest_claim, unclaimed, frontier, resident)) =
+                self.wal_floor_gauges(stats.shard_id)
+            {
+                let shard_label = [("shard_id", stats.shard_id.to_string())];
+                push_metric(&mut out, "temporalstore_wal_floor_oldest_dirty_claim", &shard_label, oldest_claim);
+                push_metric(&mut out, "temporalstore_wal_floor_unclaimed_dirty_buckets", &shard_label, unclaimed);
+                push_metric(
+                    &mut out,
+                    "temporalstore_wal_floor_dumped_frontier_recorded",
+                    &shard_label,
+                    u64::from(frontier.is_some()),
+                );
+                push_metric(
+                    &mut out,
+                    "temporalstore_wal_floor_dumped_frontier_sequence",
+                    &shard_label,
+                    frontier.unwrap_or(0),
+                );
+                push_metric(&mut out, "temporalstore_wal_floor_resident_blocks", &shard_label, resident);
+            }
             // One routing slot is derived per key, so these are four series per RECORD: measured
             // 20,140 sample lines and 1.6 MB at 5k records, 240,140 lines and 18.9 MB at 60k, with
             // the scrape already at 460 ms. A few million records would build a multi-gigabyte

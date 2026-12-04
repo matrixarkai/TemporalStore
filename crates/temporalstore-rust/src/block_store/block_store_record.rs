@@ -1110,7 +1110,7 @@ fn record_slab_inspection_error(
 #[cfg(test)]
 mod owned_slab_tests {
     use super::*;
-    use super::super::{BlockStore, slab_path};
+    use super::super::{BlockStore, slab_path, slab_path_of};
 
     fn owned_slab(slab_id: u64, owner: u64) -> Vec<u8> {
         encode_slab_owner(slab_id, owner).to_vec()
@@ -1218,7 +1218,11 @@ mod owned_slab_tests {
         let slab_id = address.block_slab_id();
         let active = store.active_block_slab_ids();
         let offset = store.active_slab_write_offset();
-        let path = super::super::paths::slab_path_of(root.path(), Some(42), slab_id);
+        let owner = store.read_view.owners.owner_of(slab_id);
+        assert_eq!(owner, Some(42));
+        let path = slab_path_of(root.path(), owner, slab_id);
+        let owner_dir = path.parent().unwrap();
+        assert_ne!(owner_dir, root.path(), "the fixture must use an owned slab directory");
         let bytes = std::fs::read(&path).unwrap();
         let files = |directory: &std::path::Path| {
             std::fs::read_dir(directory)
@@ -1226,7 +1230,6 @@ mod owned_slab_tests {
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<BTreeSet<_>>()
         };
-        let owner_dir = path.parent().unwrap();
         let before = (files(root.path()), files(owner_dir));
         let mut malformed = owned_slab(slab_id, 42);
         malformed[16] ^= 1;
@@ -1235,8 +1238,16 @@ mod owned_slab_tests {
         assert_eq!((files(root.path()), files(owner_dir)), before);
         assert_eq!(store.active_block_slab_ids(), active);
         assert_eq!(store.active_slab_write_offset(), offset);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(store.read_slab(slab_id).unwrap(), bytes);
         assert_eq!(store.read(&address).unwrap(), b"existing value");
+        let next = store.append_block_of_object_for_shard(42, b"next value", None, None, 0).unwrap();
+        assert_eq!(next.block_slab_id(), slab_id);
+        assert!(next.offset() >= address.offset() + address.length());
+        assert_eq!(store.read(&next).unwrap(), b"next value");
+        let reopened = store.reopen_adopting_for_test();
+        assert_eq!(reopened.read(&address).unwrap(), b"existing value");
+        assert_eq!(reopened.read(&next).unwrap(), b"next value");
     }
 
     #[test]

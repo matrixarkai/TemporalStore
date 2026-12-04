@@ -3085,6 +3085,12 @@ pub struct PeriodicIndexGcTiming {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageIndexGcReport {
+    /// Physical frames decoded by periodic pressure preparation, not by retirement.
+    #[serde(skip)]
+    pub index_preparation_frames: usize,
+    /// Internal stage accounting, never part of the report wire format.
+    #[serde(skip)]
+    pub active_validation_frames: usize,
     pub shard_id: ShardId,
     pub enabled: bool,
     pub applied: bool,
