@@ -542,3 +542,43 @@ fn a_dirty_hash_bucket_evicted_with_no_dump_is_captured_by_the_next_dump_and_sur
     load(&reopened);
     verify_hashes(&reopened);
 }
+
+/// A ROW THE BUCKET NEVER HELD A BLOCK FOR IS NOT RESTORED BY A RELOAD, AND IS NOT LOST BY A RELEASE.
+///
+/// Two production paths leave a model-map row with an address and no bucket entry: a replayed context
+/// node (it installs only the hash element) and a string reconstructed with no filing evidence. The
+/// release names blocks from the bucket's block list, so it never drops them, and a reload restores
+/// what the release dropped: the block count comes back unchanged and the row still reads.
+#[test]
+fn a_row_with_no_block_in_the_bucket_is_neither_dropped_by_a_release_nor_invented_by_a_reload() {
+    for context_node in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        let bucket = engine.routing_bucket_for_key(1, "key-0");
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let unfiled = (0..128).map(|i| format!("unfiled-{i}"))
+                .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
+            let address = ElementEntry::from_parts(9, 999, 3, Some(0), Some(1));
+            if context_node {
+                shard.bucket_index.hashes.replay_install_element(&unfiled, Arc::from("meta"), address.clone());
+            } else {
+                let mut slot = shard.strings()["key-0"].clone();
+                slot.set_address(&address);
+                shard.strings_mut().insert(unfiled.as_str().into(), slot);
+                shard.strings_mut().unverify_string(&unfiled);
+            }
+            let count = shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len();
+            let outcome = release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
+            assert_eq!(outcome.released_buckets, vec![bucket], "{outcome:?}");
+            assert!(reload_released_bucket(shard, 1, bucket));
+            assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count,
+                "a reload changed the bucket's block count (context_node={context_node})");
+            if context_node {
+                assert!(shard.bucket_index.hashes.get(&unfiled).is_some(), "the replayed row is gone");
+            } else {
+                assert_eq!(shard.string_address(&unfiled).map(|a| format!("{a:?}")), Some(format!("{address:?}")));
+            }
+        });
+    }
+}
