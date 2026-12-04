@@ -198,6 +198,52 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
         "temporalstore_storage_manager_evict_runs_total {}\n",
         stats.storage_manager_evict_runs
     ));
+    for (name, help, kind, value) in [
+        (
+            "temporalstore_storage_manager_evict_buckets_released_total",
+            "Buckets the evict stage released.",
+            "counter",
+            stats.storage_manager_evict_buckets_released,
+        ),
+        (
+            "temporalstore_storage_manager_evict_blocks_released_total",
+            "Blocks the evict stage's releases dropped from memory.",
+            "counter",
+            stats.storage_manager_evict_blocks_released,
+        ),
+        (
+            "temporalstore_storage_manager_evict_release_refused_total",
+            "Victim buckets a release refused.",
+            "counter",
+            stats.storage_manager_evict_release_refused,
+        ),
+        (
+            "temporalstore_storage_manager_evict_objects_total",
+            "Victim buckets the evict stage took, one object per bucket.",
+            "counter",
+            stats.storage_manager_evict_objects,
+        ),
+        (
+            "temporalstore_storage_manager_evict_limit_bytes",
+            "The resident bucket index bound the last evict round was held to; 0 is no limit.",
+            "gauge",
+            stats.storage_manager_evict_limit_bytes_last,
+        ),
+        (
+            "temporalstore_storage_manager_evict_dropped_objects_total",
+            "Records the evict stage deleted; relieving memory deletes nothing, so this stays 0.",
+            "counter",
+            stats.storage_manager_evict_dropped_objects,
+        ),
+        (
+            "temporalstore_storage_manager_evict_resident_bytes",
+            "The shard's resident bucket index bytes after the last round that ran the evict stage.",
+            "gauge",
+            stats.storage_manager_evict_resident_bytes_last,
+        ),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
+    }
     out.push_str("# HELP temporalstore_data_node_runtime_queue_depth Current data node runtime queue depth.\n");
     out.push_str("# TYPE temporalstore_data_node_runtime_queue_depth gauge\n");
     out.push_str("temporalstore_data_node_runtime_queue_depth ");

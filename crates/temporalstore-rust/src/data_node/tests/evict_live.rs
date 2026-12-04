@@ -2638,3 +2638,35 @@ fn an_acknowledged_row_keeps_its_fields_across_the_cache_budget() {
         &wrong[..wrong.len().min(5)]
     );
 }
+
+/// THE EVICT STAGE COUNTS WHAT IT RELEASED in the runtime stats, which is what the loop's /metrics
+/// exports: a round under a bound the index crosses releases buckets and blocks, deletes nothing, and
+/// leaves a resident-bytes reading.
+#[test]
+fn the_evict_stage_counts_what_it_released_in_the_runtime_stats() {
+    let dir = tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 1_200);
+    let resident = runtime.engine().bucket_index_resident_bytes(1);
+    assert!(resident > 1, "the fixture left no resident index");
+    let options = StorageManagerOptions {
+        index_resident_limit_bytes: resident / 2,
+        ..StorageManagerOptions::default()
+    };
+    for _ in 0..8 {
+        runtime.run_storage_manager_once(1, options.clone());
+        if runtime.stats().storage_manager_evict_buckets_released > 0 {
+            break;
+        }
+    }
+    let stats = runtime.stats();
+    assert!(stats.storage_manager_evict_runs > 0, "{stats:?}");
+    assert!(stats.storage_manager_evict_buckets_released > 0, "no bucket was counted released: {stats:?}");
+    assert!(stats.storage_manager_evict_blocks_released > 0, "no block was counted released: {stats:?}");
+    assert!(
+        stats.storage_manager_evict_objects >= stats.storage_manager_evict_buckets_released,
+        "fewer victims counted than buckets released: {stats:?}"
+    );
+    assert_eq!(stats.storage_manager_evict_limit_bytes_last, resident / 2, "{stats:?}");
+    assert_eq!(stats.storage_manager_evict_dropped_objects, 0, "the stage deleted records: {stats:?}");
+    assert!(stats.storage_manager_evict_resident_bytes_last > 0, "{stats:?}");
+}
