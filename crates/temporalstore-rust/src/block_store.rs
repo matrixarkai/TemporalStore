@@ -48,6 +48,7 @@ mod quarantine_probe_tests;
 pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
 mod catalog_rows;
+pub(crate) use catalog_rows::delayed_destroy_totals;
 mod slab_backend;
 mod durable_slab_backend;
 #[cfg(test)]

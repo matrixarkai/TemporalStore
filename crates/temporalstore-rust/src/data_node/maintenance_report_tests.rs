@@ -835,6 +835,10 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
         written += 400;
         let report = quarantined.run_storage_manager_once(1, StorageManagerOptions::default());
         assert!(report.status.ok, "{:?}", report.status);
+        // Seal the slab this round wrote to. A slab only falls out of use once it is sealed and
+        // every block on it has been overwritten, and the default slab is far larger than this
+        // keyspace, so without the roll nothing is ever sealed and nothing can be quarantined.
+        quarantined.engine().block_store().roll_slab().expect("roll the writer slab");
     }
     let held = quarantined.engine().block_store().delayed_destroy_slab_ids().unwrap_or_default().len();
     assert!(

@@ -21,11 +21,9 @@ pub(crate) struct SlabFigures {
     pub(crate) stale_block_slab_ids: Vec<u64>,
     /// Sealed slabs with a dead block on them, plus the quarantined ones.
     pub(crate) reclaim_candidate_count: usize,
-    /// Quarantined slabs this shard owns. Unowned ones are counted apart so a sum over shards
-    /// counts each of them once.
+    /// Every quarantined slab in the store, whoever owns it, as the store's trash lists them.
     pub(crate) delayed_destroy_slab_count: usize,
     pub(crate) delayed_destroy_bytes: u64,
-    pub(crate) unowned_delayed_destroy_slab_count: usize,
 }
 
 impl SlabFigures {
@@ -36,7 +34,6 @@ impl SlabFigures {
             reclaim_candidate_count: slab.reclaim_candidates.len(),
             delayed_destroy_slab_count: slab.delayed_destroy_reports.len(),
             delayed_destroy_bytes: slab.delayed_destroy_bytes(),
-            unowned_delayed_destroy_slab_count: 0,
         }
     }
 }
@@ -102,12 +99,16 @@ impl TemporalEngine {
             .cloned()
             .unwrap_or_default();
         let mut figures = SlabFigures::default();
-        for row in self.block_store.catalog_slab_rows(shard_id) {
+        let rows = self.block_store.catalog_slab_rows(shard_id);
+        (figures.delayed_destroy_slab_count, figures.delayed_destroy_bytes) =
+            crate::block_store::delayed_destroy_totals(&rows);
+        for row in rows {
             // A positive tally may postpone collection, never authorize deletion. A slab the
             // tally does not name could be stale, and only the authoritative address walk may say
             // so: the caller takes the file census, exactly as the plan does for such a slab.
             // A slab with no bytes has no file yet, so the directory listing never named it either.
             if row.state != BlockStoreSlabState::DelayedDestroy
+                && (row.owned || row.unowned)
                 && row.physical_bytes > 0
                 && !live.contains_key(&row.block_slab_id)
                 && !pinned.contains(&row.block_slab_id)
@@ -117,20 +118,13 @@ impl TemporalEngine {
             }
             if tally_alone_authorizes_stale()
                 && row.state != BlockStoreSlabState::DelayedDestroy
+                && (row.owned || row.unowned)
                 && !live.contains_key(&row.block_slab_id)
                 && !pinned.contains(&row.block_slab_id)
             {
                 figures.stale_block_slab_ids.push(row.block_slab_id);
             }
             match row.state {
-                BlockStoreSlabState::DelayedDestroy if row.owned => {
-                    figures.delayed_destroy_slab_count += 1;
-                    figures.delayed_destroy_bytes =
-                        figures.delayed_destroy_bytes.saturating_add(row.physical_bytes);
-                }
-                BlockStoreSlabState::DelayedDestroy if row.unowned => {
-                    figures.unowned_delayed_destroy_slab_count += 1;
-                }
                 BlockStoreSlabState::Sealed if row.owned && !row.writer => {
                     let (refs, bytes) = live.get(&row.block_slab_id).copied().unwrap_or((0, 0));
                     // A dead block is on the slab when its stored bytes exceed what is live.
