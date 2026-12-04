@@ -424,11 +424,18 @@ fn the_old_and_the_new_filing_store_the_same() {
     let differing: Vec<&String> = old_files
         .iter()
         .filter(|(name, bytes)| {
-            !name.starts_with("cache") && !name.ends_with("slab_manifest.pb") && new_files[*name] != **bytes
+            !name.starts_with("cache")
+                && !name.ends_with("slab_manifest.pb")
+                // The index log's meta records stamp the clock; it is compared decoded, below.
+                && !name.starts_with("indexes/indexlogs/")
+                && new_files[*name] != **bytes
         })
         .map(|(name, _)| name)
         .collect();
     assert!(differing.is_empty(), "after a flush these files differ: {differing:?}");
+    let (old_records, new_records) = (index_records_without_clocks(&old), index_records_without_clocks(&new));
+    assert!(!old_records.is_empty(), "the index log decoded to no records after the flush");
+    assert_eq!(old_records, new_records, "after a flush the index logs hold different records");
 }
 
 /// Every file under `root`, by path relative to it.
