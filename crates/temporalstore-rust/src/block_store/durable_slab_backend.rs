@@ -340,6 +340,17 @@ impl SlabBackend for DurableSlabBackend {
         Ok(self.handles.lock().expect("slab log handles").known.iter().copied().collect())
     }
 
+    /// True when a writer this backend holds has been refused by its fence for good. A slot that is
+    /// busy (a writer opening, or a slab being dropped) is skipped, never waited for: this is read once per
+    /// maintenance tick and must not queue behind a slab's open.
+    pub(crate) fn any_writer_fenced(&self) -> bool {
+        let slots: Vec<Arc<WriterSlot>> = self.handles.lock().expect("slab log handles").writers.values().cloned().collect();
+        slots.iter().any(|slot| match slot.try_lock() {
+            Ok(open) => open.as_ref().is_some_and(|log| log.is_fenced()),
+            Err(_) => false,
+        })
+    }
+
     fn sync(&self, slab_id: u64) -> io::Result<()> {
         #[cfg(test)]
         if plants::armed(&plants::PLANT_SYNC_WRITES_NOTHING) {

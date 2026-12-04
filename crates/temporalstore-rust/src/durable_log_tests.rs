@@ -901,3 +901,61 @@ fn an_unwinding_close_releases_its_drain_ownership() {
         assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, b"known durable".to_vec())]);
     });
 }
+
+#[test]
+fn a_log_reports_the_fence_it_lost_without_taking_its_lock() {
+    on_both(|store, logs| {
+        logs.set_fence(&LogFence::default(), "shard-fence", b"owner-1").unwrap();
+        let mine = LogFence { name: "shard-fence".into(), data: b"owner-1".to_vec() };
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let log = logs.open_log(&mine, "a/", options).unwrap();
+        log.append_durable(b"before").unwrap();
+        assert!(!log.is_fenced(), "{store}: nothing has taken the fence yet");
+        logs.set_fence(&mine, "shard-fence", b"owner-2").unwrap();
+        let mut failed = None;
+        for i in 0..20 {
+            if let Err(error) = log.append_parts(&[&payload(i)]).and_then(|_| log.commit()) {
+                failed = Some(error);
+                break;
+            }
+        }
+        assert!(matches!(failed, Some(LogError::Fenced { .. })), "{store}: {failed:?}");
+        assert!(log.is_fenced(), "{store}: the first refusal sets it");
+        // The answer must not wait for the state lock: hold the lock on this thread, ask from another.
+        let held = log.inner.lock();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| sender.send(log.is_fenced()).unwrap());
+            assert_eq!(receiver.recv_timeout(Duration::from_secs(10)), Ok(true), "{store}");
+        });
+        drop(held);
+        assert!(log.is_fenced(), "{store}: it never clears");
+    });
+}
+
+#[test]
+fn a_plain_append_failure_does_not_report_a_fence() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: 2 * BLOCK_SIZE as u64, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "a/", options).unwrap();
+        log.append_durable(b"prefix").unwrap();
+        log.append_parts(&[&vec![0x29; 2 * BLOCK_SIZE + 17]]).unwrap();
+        let error = LogError::Io { what: "append fault".into(), detail: "a plain failure".into() };
+        *log.inner.append_failure.lock().unwrap() = Some(error.clone());
+        assert_eq!(log.close(), Err(error), "{store}");
+        assert!(!log.is_fenced(), "{store}: an io failure is retried on a new segment, not a lost fence");
+        *log.inner.append_failure.lock().unwrap() = None;
+        log.close().unwrap();
+    });
+}
+
+#[test]
+fn a_read_only_log_is_never_fenced() {
+    on_both(|store, logs| {
+        let writer = logs.open_log(&LogFence::default(), "a/", quiet()).unwrap();
+        writer.append_durable(b"one").unwrap();
+        let reader = logs.open_log(&LogFence::default(), "a/", LogOptions { read_only: true, ..quiet() }).unwrap();
+        assert!(!reader.is_fenced(), "{store}");
+        assert!(!writer.is_fenced(), "{store}");
+    });
+}

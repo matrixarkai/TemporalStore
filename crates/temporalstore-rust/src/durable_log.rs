@@ -464,6 +464,9 @@ struct Inner {
     name: String,
     options: LogOptions,
     state: Mutex<State>,
+    /// Mirrors `state.stale`, so that a caller can ask without the state lock. Set where `stale` is set and
+    /// never cleared: a log that has stopped accepting writes stays that way until it is opened again.
+    fenced: std::sync::atomic::AtomicBool,
     /// Signalled when a flush in flight ends, so a commit that rides it can look again.
     flushed: Condvar,
     /// A test holds the storage append open here, outside the state lock.
@@ -496,6 +499,7 @@ fn open_log(
         fence,
         name,
         options,
+        fenced: std::sync::atomic::AtomicBool::new(false),
         state: Mutex::new(State {
             close_state: CloseState::Open,
             stale: false,
@@ -687,6 +691,7 @@ impl Inner {
             Err(error) => {
                 if matches!(error, LogError::Fenced { .. }) {
                     state.stale = true;
+                    self.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(error)
             }
@@ -850,6 +855,7 @@ impl Inner {
                         state.inflight = 0;
                         if matches!(error, LogError::Fenced { .. }) {
                             state.stale = true;
+                            self.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
                         } else {
                             state.roll_required = true;
                         }
@@ -896,6 +902,7 @@ impl Inner {
                 }
                 Err(error @ LogError::Fenced { .. }) => {
                     state.stale = true;
+                    self.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.flushed.notify_all();
                     return (state, Err(error));
                 }
@@ -1184,6 +1191,7 @@ impl Drop for InflightGuard<'_> {
             // Storage may have accepted bytes or a successor before unwinding. Only reopen can
             // recover that boundary; another append must not guess which segment is writable.
             state.stale = true;
+            self.inner.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
             self.inner.flushed.notify_all();
         }
     }
@@ -1412,6 +1420,13 @@ impl DurableLog {
         let id = self.append_parts(&[bytes])?;
         self.commit()?;
         Ok(id)
+    }
+
+    /// True once this writer has stopped accepting writes for good: its fence was taken by another
+    /// owner, or an operation unwound and left the tail unknown. Never clears; open the log again to
+    /// write. Reads do not need it and keep working. One relaxed load, no lock.
+    pub fn is_fenced(&self) -> bool {
+        self.inner.fenced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn append_parts(&self, parts: &[&[u8]]) -> LogResult<u64> {
