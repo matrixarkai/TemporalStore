@@ -520,6 +520,32 @@ fn context_series_index_overwrite_and_delete_do_not_resurrect_old_events() {
     );
 }
 
+/// The live block refs an engine cannot read from its own block store, named by kind, key, slab and
+/// whether the slab is a log-resident one, for a failure message that says which refs a refusal
+/// counted.
+fn unreadable_refs(engine: &TemporalEngine) -> String {
+    engine.shards.with_state(1, |state| {
+        let Some(shard) = state else {
+            return "shard not loaded".to_string();
+        };
+        let entries = super::storage_bucket_internals::collect_live_block_entries(shard);
+        let unreadable: Vec<String> = entries
+            .iter()
+            .filter(|entry| engine.block_store.read(&entry.address).is_err())
+            .map(|entry| {
+                format!(
+                    "{}:{} slab {} wal_resident={}",
+                    entry.kind.as_str(),
+                    entry.object_key,
+                    entry.address.block_slab_id(),
+                    crate::wal_record::is_wal_resident(entry.address.block_slab_id())
+                )
+            })
+            .collect();
+        format!("{} of {}: [{}]", unreadable.len(), entries.len(), unreadable.join("; "))
+    })
+}
+
 #[test]
 fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
     for loaded in [false, true] {
@@ -536,13 +562,19 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         let expected: Vec<_> = queries().into_iter().map(|q| execute(&source, q)).collect();
         let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
         source.wal_store.flush(1).unwrap();
+        let source_refs = unreadable_refs(&source);
         let target = if loaded {
             source
         } else {
             drop(source);
             engine(dir.path(), "cache-target")
         };
-        target.install_bucket_dump_manifest(&manifest).unwrap();
+        target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
+            panic!(
+                "explicit install, loaded={loaded}: {status:?}; refs the source could not read \
+                 before the install (count of total: [kind:key slab wal_resident]): {source_refs}"
+            )
+        });
         if !loaded {
             target.load_shard(1);
         }
