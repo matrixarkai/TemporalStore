@@ -187,6 +187,40 @@ int ts_navy_v1_get(navy::AbstractCache* cache, const char* key, size_t key_size,
   }
 }
 
+struct NavyOwnedValue {
+  void* owner;
+  const uint8_t* data;
+  size_t size;
+};
+
+int ts_navy_v1_get_owned(navy::AbstractCache* cache, const char* key,
+                         size_t key_size, NavyOwnedValue* output) noexcept {
+  *output = {};
+  try {
+    const auto hashed = keyOf(key, key_size);
+    if (!cache->couldExist(hashed)) {
+      return 1;
+    }
+    navy::Buffer bytes;
+    uint32_t accessed = 0;
+    const auto status = cache->lookup(hashed, bytes, accessed);
+    if (status != navy::Status::Ok) {
+      return result(status);
+    }
+    auto owner = std::make_unique<navy::Buffer>(std::move(bytes));
+    output->data = owner->data();
+    output->size = owner->size();
+    output->owner = owner.release();
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+void ts_navy_v1_release_owned(void* owner) noexcept {
+  delete static_cast<navy::Buffer*>(owner);
+}
+
 struct NavyRead {
   const char* key;
   size_t key_size;

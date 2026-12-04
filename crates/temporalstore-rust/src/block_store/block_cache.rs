@@ -292,6 +292,7 @@ enum Backend {
         _dir: Option<tempfile::TempDir>,
         batch_fills: bool,
         dram_slab: bool,
+        owning_point_reads: bool,
         #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
         recoverable: Option<Arc<navy::RecoverableNavy>>,
         #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -475,6 +476,7 @@ impl BlockCache {
             _dram_rebalance: Mutex::new(worker),
             cache,
             dram_slab,
+            owning_point_reads: crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_OWNED_POINT_READS", false),
             _dir: Some(dir),
             batch_fills: fill_batch_size != 0,
             #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
@@ -655,6 +657,7 @@ impl BlockCache {
             _dram_rebalance: Mutex::new(worker),
             cache,
             dram_slab,
+            owning_point_reads: crate::env_flag::env_bool("TS_BLOCK_CACHE_MATRIXCACHE_OWNED_POINT_READS", false),
             _dir: None,
             batch_fills: fill_batch_size != 0,
             recoverable: Some(store),
@@ -885,9 +888,9 @@ impl BlockCache {
     /// spill included, before it is answered.
     pub(crate) fn get(&self, key: &BlockCacheKey) -> Option<CachedBlockRecord> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        if let Backend::MatrixCache { cache, dram_slab, .. } = &self.backend {
+        if let Backend::MatrixCache { cache, dram_slab, owning_point_reads, .. } = &self.backend {
             let key = key.matrixcache_key();
-            let (record, tier) = if *dram_slab {
+            let (record, tier) = if *dram_slab || *owning_point_reads {
                 let (record, tier) = cache.get_bytes_with_tier(&key).ok()??;
                 (CachedBlockRecord::Bytes(record), tier)
             } else {
@@ -1156,6 +1159,7 @@ mod tests {
             _dir: None,
             batch_fills: false,
             dram_slab: true,
+            owning_point_reads: false,
             #[cfg(target_os = "linux")]
             recoverable: None,
             #[cfg(target_os = "linux")]
