@@ -3506,6 +3506,8 @@ impl TemporalEngine {
         if shard.string_address(key).as_ref() != Some(previous) {
             return None;
         }
+        let unknown_before = shard.bucket_index.bucket_map.get(&routing_bucket)
+            .is_some_and(|bucket| bucket.dirty() && bucket.first_dirty_wal_sequence == 0);
         // THE RECORD THE VALUE CAME FROM, read before its registration goes: the bucket this
         // re-files claims it below.
         let moved_from = shard
@@ -3547,7 +3549,8 @@ impl TemporalEngine {
         // bucket still names, so a bucket whose claim is newer than it (a write dirtied the bucket
         // after that dump) would let the log be trimmed past the record before a dump captures the
         // new address, and a reload would find the value nowhere.
-        if let Some(sequence) = moved_from.filter(|_| !moved_claim_left_unknown()) {
+        // Moving one value cannot qualify unrelated debt already held by this bucket.
+        if let Some(sequence) = moved_from.filter(|_| !unknown_before && !moved_claim_left_unknown()) {
             if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
                 let claim = bucket.first_dirty_wal_sequence;
                 if bucket.dirty() && (claim == 0 || (claim > sequence && !moved_claim_keeps_a_later_one())) {

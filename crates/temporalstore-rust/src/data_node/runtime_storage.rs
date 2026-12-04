@@ -365,7 +365,6 @@ impl DataNodeRuntime {
         shard_id: ShardId,
         options: &StorageManagerOptions,
         gate_pressure: bool,
-        index_log_over_floor: bool,
         detailed_report: bool,
     ) -> (StorageManagerWalReclaimRound, StorageLifecycleReport) {
         #[cfg(test)]
@@ -399,11 +398,11 @@ impl DataNodeRuntime {
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: dump_cap,
-            // Opened only by an unclaimed bucket or by an index log over its floor:
-            // thresholds of zero, which the plan's own gate (`dump_gate_delays`) reads
+            // Thresholds of zero when the gate was shut, which the plan's own gate
+            // (`dump_gate_delays`) reads
             // as "never wait".
-            min_undumped_wal_records: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_records } else { 0 },
-            min_undumped_wal_bytes: if gate_pressure && !index_log_over_floor { options.min_undumped_wal_bytes } else { 0 },
+            min_undumped_wal_records: if gate_pressure { options.min_undumped_wal_records } else { 0 },
+            min_undumped_wal_bytes: if gate_pressure { options.min_undumped_wal_bytes } else { 0 },
             purge_delayed_destroy: false,
             purge_delayed_destroy_slab_ids: None,
             prune_bucket_dump_manifests: false,
@@ -442,10 +441,6 @@ impl DataNodeRuntime {
                 .expect("runtime stats lock poisoned");
             stats.dump_runs += 1;
             stats.storage_manager_reclaim_wal_runs += 1;
-            if !gate_pressure {
-                // The gate stayed shut, so the index log asked.
-                stats.storage_manager_wal_stage_dumps_forced_by_index_log += 1;
-            }
             let unclaimed = response.report.plan.selected_unclaimed_dump_buckets as u64;
             stats.storage_manager_dump_unclaimed_buckets =
                 stats.storage_manager_dump_unclaimed_buckets.saturating_add(unclaimed);
@@ -1560,31 +1555,13 @@ fn record_pressure_phases(
         // must fail.
         #[cfg(test)]
         let gate_pressure = gate_pressure || std::env::var_os("TS_PLANT_CLEAN_SHARD_OPENS_THE_WAL_STAGE").is_some();
-        // THE DUMP OPENS FOR BYTES OF UNDUMPED LOG, OR FOR THE INDEX LOG, AND FOR NOTHING ELSE. Every
-        // dirty bucket carries the claim of the log record that dirtied it (writes, deletes, expiry,
-        // a value moved out of the log and a replay all give one), so the undumped bytes above are
-        // the whole of what a dump waits for and no bucket needs a gate of its own.
-        // THE INDEX LOG'S FORCED DUMP IS THIS STAGE'S TOO, under the same per-round cap. The index
-        // log is truncated only up to the dump frontier, so once it reaches max(1 MiB, the last
-        // image) a dump has to be taken whatever the write-ahead log's gate says, or that log grows
-        // without bound. It is re-read every round, so while the log stays over its floor every
-        // round with dirty buckets dumps another capped slice, and the log drains in
-        // ceil(dirty / cap) rounds once writes stop.
-        let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        // UNFLUSHED: this only decides whether the stage dumps, and the flushed read encodes and
-        // writes every writer's queued index-log record under the stream lock to answer. The queue
-        // the read leaves out is at most one batch, and the dump this gate opens takes the flushed
-        // read it needs.
-        let index_log_bytes = self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id);
-        // THE TRIGGER IS THE CONFIGURED FLOOR ALONE, a fixed threshold, no IO: the length above is
-        // the ledger's.
-        let index_log_over_floor = index_log_floor != 0 && index_log_forces_dump(index_log_bytes, index_log_floor);
-        #[cfg(test)]
-        let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
-        self.inner.stats.lock().expect("runtime stats lock poisoned")
-            .storage_manager_index_log_bytes_over_floor =
-            if index_log_over_floor { index_log_bytes.saturating_sub(index_log_floor) } else { 0 };
-        let dump_pressure = gate_pressure || index_log_over_floor;
+        // THE DUMP OPENS FOR BYTES OF UNDUMPED LOG AND FOR NOTHING ELSE. Every dirty bucket carries
+        // the claim of the log record that dirtied it (writes, deletes, expiry, a value moved out of
+        // the log and a replay all give one), so the undumped bytes above are the whole of what a
+        // dump waits for and no bucket needs a gate of its own. The index log's size does not open
+        // it: how large that log is says nothing about how much of it is garbage, and the index
+        // stage collects by what the log holds that is live.
+        let dump_pressure = gate_pressure;
         self.inner
             .stats
             .lock()
@@ -1598,7 +1575,7 @@ fn record_pressure_phases(
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
             let (round, report) =
-                self.wal_stage_dump(shard_id, &options, gate_pressure, index_log_over_floor, detailed_report);
+                self.wal_stage_dump(shard_id, &options, gate_pressure, detailed_report);
             wal_reclaim_round = round;
             lifecycle_report = Some(report);
             executed_stages.push("reclaim_wal".to_string());
@@ -2659,6 +2636,11 @@ fn record_pressure_phases(
     /// report the cycle returns and in the runtime's stats; stopping the loop over one bad round
     /// would turn a transient error into a store that never reclaims again, which is the state
     /// this exists to end.
+    ///
+    /// THE DATA SERVER NO LONGER STARTS THIS LOOP. It starts
+    /// [`Self::start_storage_manager_tick_scheduler_for_all_shards`], which calls every stage on
+    /// every tick. This one runs a whole round per interval and stays as the harness that tests and
+    /// the scheduler probe use to run whole rounds on a timer.
     pub fn start_storage_manager_scheduler_for_all_shards(
         &self,
         interval: Duration,
@@ -2844,10 +2826,12 @@ fn record_pressure_phases(
         let mut timed: Vec<(&'static str, u64)> = Vec::new();
         let prepare_started = std::time::Instant::now();
         if options.enable_prepare {
-            let prepared = self.inner.engine.block_store().prepare_next_slab_for_shard(
-                shard_id,
-                crate::storage_config::effective_block_slab_target_bytes(),
-            );
+            let prepared = super::stage_lock_measurements::measure(shard_id, "prepare.allocate", || {
+                self.inner.engine.block_store().prepare_next_slab_for_shard(
+                    shard_id,
+                    crate::storage_config::effective_block_slab_target_bytes(),
+                )
+            });
             #[cfg(test)]
             let prepared = if tick_probe::prepare_fails(shard_id) {
                 Err(std::io::Error::other("planted prepare failure").into())
@@ -2871,7 +2855,9 @@ fn record_pressure_phases(
                     .last_index_meta_refresh
                     .is_none_or(|at| at.elapsed() > INDEX_META_REFRESH_INTERVAL)
             {
-                if let Err(error) = self.inner.engine.index_log_store().refresh_meta(shard_id) {
+                if let Err(error) = super::stage_lock_measurements::measure(shard_id, "prepare.index_meta", || {
+                    self.inner.engine.index_log_store().refresh_meta(shard_id)
+                }) {
                     tracing::warn!(shard_id, %error, "the storage manager could not refresh the index meta");
                 }
                 state.last_index_meta_refresh = Some(std::time::Instant::now());
@@ -2898,7 +2884,9 @@ fn record_pressure_phases(
             .is_none_or(|at| at.elapsed() >= SLAB_TALLY_PUBLISH_INTERVAL);
         if tally_due && (options.enable_block_gc || options.enable_block_compaction) {
             let started = std::time::Instant::now();
-            let kept_table_used = self.inner.engine.refresh_block_slab_live_bytes();
+            let kept_table_used = super::stage_lock_measurements::measure(shard_id, "slab_tally_refresh", || {
+                self.inner.engine.refresh_block_slab_live_bytes()
+            });
             let took_us = started.elapsed().as_micros() as u64;
             state.last_slab_tally_publish = Some(std::time::Instant::now());
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
@@ -2925,7 +2913,7 @@ fn record_pressure_phases(
                 .then(std::time::Instant::now);
             if slot == HeavySlot::Memory && options.enable_expire {
                 let started = std::time::Instant::now();
-                let removed = self
+                let removed = super::stage_lock_measurements::measure(shard_id, "expire", || self
                     .inner
                     .engine
                     .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
@@ -2935,7 +2923,7 @@ fn record_pressure_phases(
                         load_cold_buckets: true,
                     })
                     .map(|report| report.expired_records_removed)
-                    .unwrap_or(0);
+                    .unwrap_or(0));
                 {
                     let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                     stats.storage_manager_expire_runs += 1;
@@ -2947,7 +2935,13 @@ fn record_pressure_phases(
                     return ran;
                 }
             }
-            let report = self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed);
+            let report = if stage_enabled(options, slot.stage_name()) == Some(true) {
+                super::stage_lock_measurements::measure(shard_id, slot.stage_name(), || {
+                    self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed)
+                })
+            } else {
+                self.tick_heavy_stage(shard_id, options, state, period, slot, &mut timed)
+            };
             if let Some(started) = memory_started {
                 // Expire then evict, the cache budget included: the whole call is the figure.
                 let us = started.elapsed().as_micros() as u64;
@@ -2967,7 +2961,9 @@ fn record_pressure_phases(
         // still advances its cursor.
         if options.enable_metrics_reap && !stop.load(Ordering::Relaxed) {
             let started = std::time::Instant::now();
-            let reap = self.metrics_reap_step(shard_id, options);
+            let reap = super::stage_lock_measurements::measure(shard_id, "reap_metrics", || {
+                self.metrics_reap_step(shard_id, options)
+            });
             // THE REAP PUBLISHES WHAT IT READ, ON EVERY TICK. The backlog gauges a scrape exports
             // were set only by a round that ran, so on a quiet shard they stood still while the log
             // grew. Set here from the reap's own counter reads, they move on every tick, as the
@@ -3426,25 +3422,10 @@ fn record_pressure_phases(
     ) -> StorageMetricsReapReport {
         let engine = &self.inner.engine;
         let bucket_sweep = if options.reap_metrics_max_buckets_per_round > 0 {
-            let after = self
-                .inner
-                .reap_cursors
-                .lock()
-                .expect("reap cursor lock poisoned")
-                .get(&shard_id)
-                .copied()
-                .flatten();
-            let sweep = engine.bucket_gauge_sweep(
+            engine.bucket_gauge_sweep_for_maintenance(
                 shard_id,
-                after,
                 options.reap_metrics_max_buckets_per_round,
-            );
-            self.inner
-                .reap_cursors
-                .lock()
-                .expect("reap cursor lock poisoned")
-                .insert(shard_id, sweep.next_after);
-            sweep
+            )
         } else {
             Default::default()
         };
@@ -3488,6 +3469,9 @@ fn record_pressure_phases(
         }
     }
 
+    /// Run a whole round for ONE shard on an interval. Like
+    /// [`Self::start_storage_manager_scheduler_for_all_shards`], the data server does not start it;
+    /// it is a harness for tests.
     pub fn start_storage_manager_scheduler(
         &self,
         interval: Duration,
@@ -3922,11 +3906,6 @@ fn undumped_gate_reads_the_plan() -> bool {
     false
 }
 
-/// The index log forces a dump once it reaches the configured floor: a fixed threshold.
-fn index_log_forces_dump(index_log_bytes: u64, floor: u64) -> bool {
-    index_log_bytes >= floor
-}
-
 /// Charge one phase of the reclaim_index stage to the round timing table as
 /// `reclaim_index.<phase>`, the same table and shape `reclaim_page.<phase>` uses: rounds the phase
 /// ran in, total time, and the longest single run.
@@ -3944,25 +3923,6 @@ fn record_index_stage_phase(
     timing.rounds_executed += 1;
     timing.total_us = timing.total_us.saturating_add(us);
     timing.max_us = timing.max_us.max(us);
-}
-
-#[cfg(test)]
-mod index_log_forces_dump_guards {
-    use super::index_log_forces_dump;
-
-    const FLOOR: u64 = 1 << 20;
-
-    /// The floor decides: a log below it never forces a dump, one at or past it always does.
-    ///
-    /// Planted fault: a strict `>` makes the third assertion fail; dropping the comparison makes
-    /// the first fail.
-    #[test]
-    fn the_floor_bounds_the_decision_from_below() {
-        assert!(!index_log_forces_dump(0, FLOOR));
-        assert!(!index_log_forces_dump(FLOOR - 1, FLOOR));
-        assert!(index_log_forces_dump(FLOOR, FLOOR));
-        assert!(index_log_forces_dump(8 * FLOOR, FLOOR));
-    }
 }
 
 #[cfg(test)]
@@ -5143,15 +5103,18 @@ impl IndexGcStage<'_> {
             &options.raft_snapshot_refs,
         ) {
             Ok(Some(step)) => {
-                let pending = matches!(step, crate::index_log::CatalogPrefixStep::Pending);
-                let removed = matches!(step, crate::index_log::CatalogPrefixStep::Removed(_));
-                budget.spend(1);
+                let pending = step.is_pending();
+                let frames = step.physical_frames();
+                let active = matches!(&step, crate::index_log::CatalogPrefixStep::Active(_));
+                let removed = matches!(step, crate::index_log::CatalogPrefixStep::Removed(_)
+                    | crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Complete { .. }));
+                budget.spend(if active { frames as u64 } else { 1 });
                 cursor.frontier_seen = None;
                 self.count_run();
                 return (
                     StageStep {
                         progress: if pending { StageProgress::More } else { StageProgress::Done },
-                        work_done: u64::from(pending || removed),
+                        work_done: if active { frames as u64 } else { u64::from(pending || removed) },
                         status: Status::ok(),
                     },
                     index_step_report(shard, Status::ok(), started, true),
@@ -5160,18 +5123,29 @@ impl IndexGcStage<'_> {
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(shard_id = shard, %error, "resuming a covered index prefix failed");
+                cursor.frontier_seen = None;
+                budget.spend(options.index_gc_max_entries_per_round as u64);
+                let status = Status::error("index_gc_failed", error.to_string());
+                return (
+                    StageStep { progress: StageProgress::Done, work_done: 0, status: status.clone() },
+                    index_step_report(shard, status, started, true),
+                );
             }
         }
+        let pressure_pending = engine.periodic_index_pressure_pending(shard);
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        if floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
+        if !pressure_pending && floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
             return idle();
         }
         let frontier = engine.index_log_store().dumped_wal_sequence(shard).ok().flatten();
+        let publication = engine.index_gc_image_marker(shard);
         #[cfg(test)]
         let memo_forgotten = INDEX_STAGE_MEMO_FORGOTTEN_FOR_PLANT.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let memo_forgotten = false;
-        if !memo_forgotten && cursor.frontier_seen == Some(frontier) {
+        if !memo_forgotten && !pressure_pending
+            && cursor.frontier_seen == Some(frontier)
+            && cursor.publication_seen == Some(publication) {
             return idle();
         }
         #[cfg(test)]
@@ -5185,16 +5159,29 @@ impl IndexGcStage<'_> {
         record_index_stage_phase(&self.runtime.inner, "wal_plan", timing.wal_plan);
         record_index_stage_phase(&self.runtime.inner, "collect", timing.collect);
         self.count_run();
-        let pending = gc.skipped_reason == "covered sealed prefix continuation pending";
-        cursor.frontier_seen = if gc.applied || pending { None } else { Some(frontier) };
-        budget.spend(gc.records_removed as u64);
+        let pending = matches!(gc.skipped_reason.as_str(), "covered sealed prefix continuation pending"
+            | "active Index validation pending" | "active Index validation busy"
+            | "Index pressure preparation pending" | "Index pressure preparation busy"
+            | "Index pressure preparation stale");
+        let pressure_failed = matches!(gc.skipped_reason.as_str(),
+            "Index pressure preparation failed" | "Index pressure preparation blocked");
+        cursor.frontier_seen = if gc.applied || pending || pressure_failed { None } else { Some(frontier) };
+        cursor.publication_seen = Some(engine.index_gc_image_marker(shard));
+        let work = if gc.index_preparation_frames != 0 {
+            gc.index_preparation_frames as u64
+        } else if gc.active_validation_frames != 0 {
+            gc.active_validation_frames as u64
+        } else { gc.records_removed as u64 };
+        budget.spend(work);
+        let status = if pressure_failed { Status::error("index_pressure_failed", gc.skipped_reason) }
+            else { Status::ok() };
         (
             StageStep {
                 progress: if pending { StageProgress::More } else { StageProgress::Done },
-                work_done: gc.records_removed as u64,
-                status: Status::ok(),
+                work_done: work,
+                status: status.clone(),
             },
-            index_step_report(shard, Status::ok(), started, true),
+            index_step_report(shard, status, started, true),
         )
     }
 
@@ -5304,18 +5291,11 @@ impl WalDumpStage<'_> {
             let byte_gate = options.min_undumped_wal_bytes > 0 && bytes >= options.min_undumped_wal_bytes;
             records >= options.min_undumped_wal_records.max(1) || byte_gate
         };
-        // The index log over its forced-dump floor, a fixed threshold. Its length is the ledger's
-        // (no IO).
-        let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        let index_log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
-        let index_log_over_floor = floor != 0 && index_log_forces_dump(index_log_bytes, floor);
-        #[cfg(test)]
-        let index_log_over_floor = index_log_over_floor && std::env::var_os("TS_PLANT_NO_INDEX_LOG_TRIGGER").is_none();
-        if !(gate_pressure || index_log_over_floor) {
+        if !gate_pressure {
             return idle();
         }
         let (round, report) =
-            runtime.wal_stage_dump(shard, options, gate_pressure, index_log_over_floor, false);
+            runtime.wal_stage_dump(shard, options, gate_pressure, false);
         let buckets = report.dump_manifest.as_ref().map_or(0, |manifest| manifest.bucket_ids.len() as u64);
         budget.spend(buckets);
         (
@@ -5710,6 +5690,278 @@ mod wal_dump_stage_tests {
 #[cfg(test)]
 mod index_gc_stage_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_periodic_pressure_resumes_before_a_planted_idle_memo_with_physical_work() {
+        use std::io::{BufReader, Read};
+        const MAX_REFRESH_RECORDS: usize = 32_768;
+        const MAX_SETUP_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_INPUT_FRAMES: usize = 65_536;
+        const FRAME_BUDGET: usize = 3;
+        assert!(!crate::engine::command_index_record_is_foldable(),
+            "this control must retain the default compact command-record mode");
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let _group = crate::index_log::group_write_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::seed_active_validation_for_test(root.path());
+        engine.flush_shard_index(1);
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for i in 0..1100 {
+                let key = format!("pressure-stage-{i}-{}", "x".repeat(1024));
+                let response = engine.execute(crate::types::ExecuteRequest { shard_id: 1,
+                    command: crate::types::Command::StringSet { key, value: vec![7; 128] } });
+                assert!(response.status.ok, "{response:?}");
+            }
+        }
+        let log = engine.index_log_store();
+        log.commit_queued(1).unwrap();
+        let frontier_before_refresh = log.dumped_wal_sequence(1).unwrap();
+        assert!(frontier_before_refresh.is_some());
+        let threshold = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
+        let mut refresh_records = 0usize;
+        // Default command records carry no items. Build actual pressure through
+        // the same metadata refresh used by prepare, without changing either mode or gate.
+        while log.log_len_bytes_unflushed(1) < threshold {
+            assert!(refresh_records < MAX_REFRESH_RECORDS,
+                "bounded metadata setup appended {refresh_records} records but has {} bytes below {threshold}",
+                log.log_len_bytes_unflushed(1));
+            for _ in refresh_records..(refresh_records + 32).min(MAX_REFRESH_RECORDS) {
+                assert!(log.refresh_meta(1).unwrap() > 0);
+            }
+            refresh_records = (refresh_records + 32).min(MAX_REFRESH_RECORDS);
+            log.commit_queued(1).unwrap();
+            assert!(log.log_len_bytes_unflushed(1) <= MAX_SETUP_BYTES,
+                "metadata setup exceeded its encoded-byte admission cap");
+        }
+        assert!(refresh_records > 0, "the default compact writes must need real metadata pressure");
+        assert_eq!(log.dumped_wal_sequence(1).unwrap(), frontier_before_refresh,
+            "metadata refresh must not publish a new dumped frontier");
+        eprintln!("periodic pressure fixture: refresh_records={refresh_records} encoded_bytes={} threshold={threshold}",
+            log.log_len_bytes_unflushed(1));
+        assert!(!engine.periodic_index_prefix_pending(1), "this control must enter pressure, not resume retirement");
+        assert!(log.log_len_bytes_unflushed(1)
+            >= StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold,
+            "the actual runtime byte gate must be reached without a threshold override");
+        assert!(log.validation_sealed_paths_for_test(1).is_empty(),
+            "the no-roll control must census exactly one active source");
+        let input_bytes = log.log_len_bytes_unflushed(1);
+        assert!(input_bytes <= MAX_SETUP_BYTES);
+        let input_frames = {
+            let input = std::fs::File::open(log.active_validation_path_for_test(1)).unwrap();
+            let end = input.metadata().unwrap().len();
+            assert_eq!(end, input_bytes);
+            let mut reader = BufReader::new(input.take(end));
+            let mut consumed = 0_u64;
+            let mut frames = 0_usize;
+            while consumed < end {
+                let (bytes, _) = crate::log_framing::read_frame(&mut reader).unwrap()
+                    .expect("the committed fixed extent must contain a complete physical frame");
+                assert!(bytes > 0);
+                consumed = consumed.checked_add(u64::try_from(bytes).unwrap())
+                    .filter(|&offset| offset <= end).expect("frame exceeds captured extent");
+                frames = frames.checked_add(1).unwrap();
+                assert!(frames <= MAX_INPUT_FRAMES, "pressure input exceeded its physical-frame cap");
+            }
+            assert_eq!(consumed, end);
+            assert!(crate::log_framing::read_frame(&mut reader).unwrap().is_none());
+            assert_eq!(reader.get_ref().get_ref().metadata().unwrap().len(), end);
+            frames
+        }; // The fixture FD closes before the real pressure cursor opens its own.
+        assert!(input_frames > FRAME_BUDGET);
+        // Pressure scans every physical frame once. Its final Pending stores Ready;
+        // one further invocation consumes that scalar summary, not a second scan.
+        let round_limit = input_frames.div_ceil(FRAME_BUDGET).checked_add(1).unwrap();
+        assert!(round_limit <= MAX_INPUT_FRAMES.div_ceil(FRAME_BUDGET) + 1);
+        eprintln!("periodic pressure census: frames={input_frames} bytes={input_bytes} round_limit={round_limit}");
+        log.forget_pressure_cache_for_test(1);
+        let mark = log.active_validation_mark_for_test(1);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: FRAME_BUDGET, ..Default::default() };
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = IndexGcCursor::default();
+        let mut total = 0;
+        let mut completed = false;
+        for round in 0..round_limit {
+            if round != 0 {
+                // An incorrect memo must not hide a saved physical pressure cursor.
+                cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
+                cursor.publication_seen = Some(engine.index_gc_image_marker(1));
+            }
+            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+            let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+            assert!(step.status.ok, "{:?}", step.status);
+            assert!(step.work_done <= 3);
+            if engine.periodic_index_pressure_pending(1) {
+                assert!(!engine.periodic_index_prefix_pending(1),
+                    "pressure accounting must not include a survivor-prefix continuation");
+                assert_eq!(step.progress, StageProgress::More);
+                assert!(step.work_done > 0);
+                assert_eq!(cursor.frontier_seen, None);
+                assert_eq!(log.active_validation_mark_for_test(1), mark);
+                total += step.work_done;
+            } else {
+                assert!(round > 0 && total > 3, "the fixture must actually cross tick boundaries");
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        assert_eq!(total, u64::try_from(input_frames).unwrap(),
+            "the real pressure continuation must charge the entire physical census exactly once");
+        let wal = engine.write_ahead_log_store();
+        wal.commit_barrier(1, wal.stats(1).last_sequence).unwrap();
+        drop(wal); drop(runtime); drop(log); drop(engine);
+        let fresh = TemporalEngine::with_local_dirs(1 << 20, root.path().join("pressure-cache"),
+            root.path().join("blocks"), root.path().join("indexes"));
+        fresh.load_shard(1);
+        for i in 0..32 {
+            assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringGet { key: format!("active-{i}") } }).response,
+                crate::CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+        for i in 0..1100 {
+            let key = format!("pressure-stage-{i}-{}", "x".repeat(1024));
+            assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringGet { key } }).response,
+                crate::CommandResponse::Bytes { value: Some(vec![7; 128]) });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_piece_survivors_report_more_between_files_before_the_idle_memo() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::seed_active_validation_for_test(root.path());
+        let log = engine.index_log_store();
+        for piece in 0..3u8 {
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
+            log.refresh_meta(1).unwrap();
+            log.commit_queued(1).unwrap();
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+            let _placement = crate::engine::value_once_in_test(false);
+            for item in 0..6u8 {
+                assert!(engine.execute(crate::types::ExecuteRequest { shard_id: 1,
+                    command: crate::types::Command::StringSet { key: format!("stage-piece-{piece}-{item}"),
+                        value: vec![piece * 6 + item; 128] } }).status.ok);
+            }
+        }
+        engine.publish_active_validation_base_for_test(1).unwrap();
+        engine.flush_shard_index(1);
+        assert!(log.validation_sealed_paths_for_test(1).len() >= 3);
+        let plan = engine.storage_wal_reclaim_plan(1, [], []);
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        assert!(matches!(engine.start_periodic_index_prefix_for_test(&plan, 1).unwrap().unwrap(),
+            crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Pending { physical_frames: 1 })));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: 3, ..Default::default() };
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = IndexGcCursor::default();
+        cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
+        let mut boundaries = 0;
+        let mut complete = false;
+        for _ in 0..4096 {
+            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+            let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+            assert!(step.status.ok && step.work_done <= 3);
+            if step.progress == StageProgress::Done { complete = true; break; }
+            assert_eq!(step.progress, StageProgress::More);
+            assert_eq!(cursor.frontier_seen, None);
+            assert!(engine.periodic_index_prefix_pending(1));
+            if engine.index_survivor_between_for_test(1).is_some() {
+                boundaries += 1;
+                assert_eq!(log.active_validation_files_for_test(), 0);
+                assert_eq!(log.active_rewrite_bytes_for_test(), 0);
+            }
+        }
+        assert!(complete && boundaries >= 2, "the actual stage must cross real piece boundaries");
+        assert!(!engine.periodic_index_prefix_pending(1));
+        drop(runtime); drop(log); drop(engine);
+        let fresh = TemporalEngine::with_local_dirs(1 << 20,
+            root.path().join("session-stage-cache"), root.path().join("blocks"), root.path().join("indexes"));
+        fresh.load_shard(1);
+        for piece in 0..3u8 {
+            for item in 0..6u8 {
+                assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                    command: crate::types::Command::StringGet { key: format!("stage-piece-{piece}-{item}") } }).response,
+                    crate::CommandResponse::Bytes { value: Some(vec![piece * 6 + item; 128]) });
+            }
+        }
+        for i in 0..32 {
+            assert_eq!(fresh.execute(crate::types::ExecuteRequest { shard_id: 1,
+                command: crate::types::Command::StringGet { key: format!("active-{i}") } }).response,
+                crate::CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_validation_resumes_before_idle_memo_and_reports_physical_more_work() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::seed_active_validation_for_test(root.path());
+        let log = engine.index_log_store();
+        let plan = engine.storage_wal_reclaim_plan(1, [], []);
+        assert!(plan.safe_to_reclaim, "{plan:?}");
+        let mark = log.active_validation_mark_for_test(1);
+        assert!(matches!(engine.start_periodic_index_prefix_for_test(&plan, 1).unwrap().unwrap(),
+            crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Pending { physical_frames: 1 })));
+        let runtime = DataNodeRuntime::new_without_workers_with_options(engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 });
+        let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: 2, ..Default::default() };
+        let mut cursor = IndexGcCursor::default();
+        cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
+        let context = StageContext { options: &options, plan: None };
+        let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+        let first = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+        assert_eq!(first.progress, StageProgress::More);
+        assert_eq!(first.work_done, 2);
+        assert!(first.status.ok);
+        assert_eq!(cursor.frontier_seen, None);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        let mut complete = false;
+        for _ in 0..128 {
+            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+            let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
+            assert!(step.status.ok && step.work_done <= 2);
+            if step.progress == StageProgress::Done { complete = true; break; }
+            assert_eq!(step.progress, StageProgress::More);
+            assert_eq!(log.active_validation_mark_for_test(1), mark);
+        }
+        assert!(complete);
+        assert!(log.active_validation_mark_for_test(1) > mark);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        drop(runtime); drop(log); drop(engine);
+        let fresh = TemporalEngine::with_local_dirs(1 << 20,
+            root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
+        fresh.load_shard(1);
+        for i in 0..32 {
+            let response = fresh.execute(crate::types::ExecuteRequest {
+                shard_id: 1, command: crate::types::Command::StringGet { key: format!("active-{i}") },
+            });
+            assert!(response.status.ok);
+            assert_eq!(response.response, crate::CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+    }
 
     const SHARD: u64 = 1;
 
@@ -6657,6 +6909,56 @@ mod page_gate_is_timed {
         assert!(report.status.ok, "{report:?}");
         assert_eq!(step.progress, StageProgress::Idle);
         assert!(!runtime.stats().storage_manager_stage_timing.contains_key("pressure_snapshot"));
+    }
+
+    /// A FULLY LIVE COMPRESSED SLAB READS FULLY LIVE. The live tally counts each live block at the
+    /// length it occupies in the slab (compressed), so the slab's total must be stored bytes too.
+    /// Against the uncompressed total, a slab of records that compress well read as a fraction live
+    /// and held the gate due on a store with nothing to collect. Here every key is live, the slab is
+    /// sealed, and compression saved bytes (CONTROL): the slab's utility must read 9,900 basis points
+    /// or more and the gate must not be due. Planted fault `TS_PLANT_GATE_USES_LOGICAL_BYTES` puts
+    /// the uncompressed total back and the test fails.
+    #[test]
+    fn a_fully_live_compressed_slab_reads_fully_live() {
+        use crate::types::{Command, ExecuteRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024,
+            dir.path().join("cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine
+            .set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 2, async_storage: false, ..Default::default() },
+            })
+            .ok);
+        for item in 0..32usize {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("compressible-{item:03}"),
+                    value: format!("{item:04}-{}", "compressible ".repeat(300)).into_bytes(),
+                },
+            });
+            assert!(response.status.ok, "write {item}: {:?}", response.status);
+        }
+        let sealed = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
+        let saved = engine.block_store().stats().compression_bytes_saved;
+        assert!(saved > 0, "CONTROL: nothing was compressed, so this proves nothing");
+        engine.publish_block_slab_live_bytes();
+        let threshold = crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS;
+        let pick = engine.block_store().pick_reclaim_victim(1, threshold);
+        let lowest = pick.lowest.expect("the sealed slab is weighed");
+        assert_eq!(lowest.0, sealed, "the sealed slab is the one weighed: {pick:?}");
+        assert!(
+            lowest.1 >= 9_900,
+            "a fully live slab (compression saved {saved} bytes) reads {} basis points live: {pick:?}",
+            lowest.1
+        );
+        assert!(!pick.gate.due, "a fully live store has nothing to collect, yet the gate is due: {:?}", pick.gate);
     }
 
     /// ONE SHARD'S DEAD SPACE DOES NOT MAKE ANOTHER SHARD'S TICK BUILD A ROUND. Each shard gates

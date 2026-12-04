@@ -1857,7 +1857,7 @@ fn the_metrics_reap_runs_on_every_tick_after_the_heavy_slot() {
         ..quiet.clone()
     };
     let cursor = || {
-        runtime.inner.reap_cursors.lock().unwrap().get(&1).copied().flatten()
+        runtime.inner.engine.metrics_reap_cursor_for_test(1)
     };
     // A fresh state's first slot falls due a sixth of a period from now: nothing is due yet.
     let mut idle = ShardRoundState::new(std::time::Instant::now(), period);

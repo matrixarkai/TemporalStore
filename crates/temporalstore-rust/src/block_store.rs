@@ -10382,9 +10382,18 @@ const RETIRED_NAMES: &[&str] = &[
             slabs,
             "every slab is in quarantine"
         );
+        // Counted as files in the store root: a file written straight there is not bound to a
+        // slab identity, so the store's own listing does not show it.
+        let occupied_files = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("block_segment_") && name.ends_with(".seg")
+            })
+            .count() as u64;
         assert_eq!(
-            store.slab_ids().unwrap().len() as u64,
-            blocked,
+            occupied_files, blocked,
             "and exactly the blocked ids are already occupied in the store"
         );
 
