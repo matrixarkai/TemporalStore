@@ -138,6 +138,17 @@ impl<'a> CompactionStage<'a> {
         // `storage_slab_pressure` computes on its own -- the same call the plan makes for them, so
         // the same candidates -- without the dirty claims, dump selection or manifest listing the
         // rest of the plan costs.
+        // NOTHING RELOCATABLE IS ANSWERED FROM MEMORY. The gate above stays due on a shard whose sealed
+        // slabs hold dead space with nothing live to move, and the slab plan below then lists the slab
+        // root and the trash directory on every tick to learn the same zero. The live tally and the slab
+        // catalog name each sealed slab's live refs and bytes without touching a directory: when no row has
+        // a live block and dead space to give back, the shard has nothing to drain. A `None` (the tally is
+        // not derived, or a slab it does not name) leaves the question to the plan, as before.
+        if let Some(rows) = self.runtime.inner.engine.sealed_slab_live_rows(shard) {
+            if !rows.iter().any(|row| row.is_relocatable()) {
+                return None;
+            }
+        }
         let slab = self.runtime.inner.engine.storage_slab_pressure(shard, false, false);
         if crate::engine::compaction_relocatable_block_refs(&slab.reclaim_candidates) == 0 {
             return None;
