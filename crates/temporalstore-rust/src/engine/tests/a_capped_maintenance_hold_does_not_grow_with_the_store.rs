@@ -446,7 +446,7 @@ fn an_eviction_batch_releases_in_counted_holds_of_bounded_size() {
     reset_capped_steps();
     crate::snapshot_probe::reset();
     set_hold_probe(true);
-    let report = engine.apply_storage_eviction(1, 0, 40, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 40, true);
     set_hold_probe(false);
     let selected = report.selected_victims.len();
     assert!(selected > 0, "DENOMINATOR: the batch selected no victim: {report:?}");

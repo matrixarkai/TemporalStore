@@ -39,7 +39,7 @@ fn no_dump_preserves_first_refusal_without_a_retry_lock() {
         .ok);
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
     EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
-    let report = engine.apply_storage_eviction(1, 0, 1, false, false);
+    let report = engine.apply_storage_eviction(1, 0, 1, false);
     assert!(!report.selected_victims.is_empty(), "the round chose no victim, so it measures nothing");
     assert_eq!(report.bucket_index_buckets_released, 0, "{report:?}");
     assert!(report.bucket_index_release_refused > 0, "the inline refusal was dropped: {report:?}");
@@ -111,7 +111,7 @@ fn inline_identity_refusal_still_runs_the_productive_noninline_fallback() {
 
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
     EVICTION_RELEASE_WINDOWS.with(|count| count.set(0));
-    let report = engine.apply_storage_eviction(1, 0, 1, false, false);
+    let report = engine.apply_storage_eviction(1, 0, 1, false);
     assert!(report.dump_manifest_ids.is_empty(), "no dump ran, so only the refusal can open the retry");
     assert_eq!(report.bucket_index_buckets_released, 1, "{report:?}");
     assert_eq!(report.bucket_index_blocks_released, 2, "{report:?}");

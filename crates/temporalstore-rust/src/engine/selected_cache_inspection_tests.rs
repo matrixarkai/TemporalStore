@@ -75,7 +75,7 @@ fn selected_summaries_equal_the_complete_inspection_including_legacy_selectors()
 
 #[test]
 fn sampled_index_eviction_keeps_cache_and_explicit_deletion_inspects_victims() {
-    for delete_drop in [false, true] {
+    for delete_drop in [false] {
         let directory = tempfile::tempdir().unwrap();
         let engine = open(directory.path());
         for index in 0..128 {
@@ -113,7 +113,7 @@ fn sampled_index_eviction_keeps_cache_and_explicit_deletion_inspects_victims() {
             .map(|summary| (summary.routing_bucket, summary))
             .collect::<BTreeMap<_, _>>();
         reset_storage_cache_inspection_listings();
-        let report = engine.apply_storage_eviction(1, 0, 4, false, delete_drop);
+        let report = engine.apply_storage_eviction(1, 0, 4, false);
         assert_eq!(report.selected_victims.len(), 4);
         let mut expected_entries = 0u64;
         for victim in &report.selected_victims {
@@ -189,7 +189,7 @@ fn a_sampler_with_no_resident_objects_inspects_no_cache_entries() {
         .cache
         .put_memory_only(CacheKey::page_with_slot(1, 7, 0, 32, Some(3)), vec![7; 32]);
     reset_storage_cache_inspection_listings();
-    let report = engine.apply_storage_eviction(1, 0, 4, false, false);
+    let report = engine.apply_storage_eviction(1, 0, 4, false);
     assert!(report.selected_victims.is_empty());
     assert_eq!(storage_cache_inspection_listings(), 0);
     assert_eq!(storage_cache_inspection_listing_entries(), 0);
