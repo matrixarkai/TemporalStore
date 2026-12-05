@@ -624,17 +624,35 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         // log has not reached yet, so the manifest is stale against its own source the moment the
         // flush runs -- not a fact about the install this test means to exercise.
         source.wal_store.flush(1).unwrap();
+        eprintln!(
+            "DIAG (ii) after flush, before capture: source.stats={} ",
+            source.index_log_store.stats(1).last_sequence,
+        );
         let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
+        eprintln!(
+            "DIAG (i) after capture: source.stats={} manifest.index_log_sequence={}",
+            source.index_log_store.stats(1).last_sequence,
+            manifest.index_log_sequence,
+        );
         let source_refs = unreadable_refs(&source);
         let target = if loaded {
             source
         } else {
             drop(source);
             let target = engine(dir.path(), "cache-target");
+            eprintln!(
+                "DIAG (iii) right before drop(source): source.stats={}",
+                source.index_log_store.stats(1).last_sequence,
+            );
             // A cold open reads only the names of the owned slabs; a shard's load is what adopts
             // them, naming each slab's owner and so its file. Take that adoption, with no meta, so
             // the install reads the slabs the way a loaded shard would.
             target.block_store.adopt_shard_slabs(1, &[]).unwrap();
+            eprintln!(
+                "DIAG (iv) on target, before install: target.stats={} manifest.index_log_sequence={}",
+                target.index_log_store.stats(1).last_sequence,
+                manifest.index_log_sequence,
+            );
             target
         };
         target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
