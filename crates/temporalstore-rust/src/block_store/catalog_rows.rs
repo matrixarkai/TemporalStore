@@ -73,6 +73,14 @@ pub(crate) fn delayed_destroy_totals(rows: &[CatalogSlabRow]) -> (usize, u64) {
         .fold((0, 0), |(count, bytes), row| (count + 1, bytes + row.physical_bytes))
 }
 
+/// Whether any quarantined slab's catalog row records no bytes. The trash directory sizes a slab by
+/// its file, and the block-collection trigger reads those bytes, so a quarantine whose rows say
+/// zero cannot be summed from the catalog: the caller takes the file census instead.
+pub(crate) fn delayed_destroy_bytes_unknown(rows: &[CatalogSlabRow]) -> bool {
+    rows.iter()
+        .any(|row| row.state == BlockStoreSlabState::DelayedDestroy && row.physical_bytes == 0)
+}
+
 #[cfg(test)]
 mod quarantine_totals_tests {
     use super::*;
@@ -87,6 +95,18 @@ mod quarantine_totals_tests {
             physical_bytes,
             stored_record_bytes: physical_bytes,
         }
+    }
+
+    /// A QUARANTINE WHOSE ROWS RECORD NO BYTES CANNOT BE SUMMED FROM THE CATALOG. One quarantined slab
+    /// with a zero row is enough; rows that all record bytes, or no quarantine at all, are not.
+    #[test]
+    fn a_quarantine_with_a_row_of_no_bytes_is_unknown() {
+        let sealed = row(4, BlockStoreSlabState::Sealed, true, false, 0);
+        let known = row(1, BlockStoreSlabState::DelayedDestroy, true, false, 10);
+        let unknown = row(2, BlockStoreSlabState::DelayedDestroy, false, true, 0);
+        assert!(!delayed_destroy_bytes_unknown(&[sealed, known]));
+        assert!(delayed_destroy_bytes_unknown(&[sealed, known, unknown]));
+        assert!(!delayed_destroy_bytes_unknown(&[]));
     }
 
     /// A QUARANTINED SLAB COUNTS WHOEVER OWNS IT. One the asking shard owns, one with no owner and

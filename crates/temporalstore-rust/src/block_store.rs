@@ -49,7 +49,7 @@ pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
 mod slab_log_fence;
 mod catalog_rows;
-pub(crate) use catalog_rows::delayed_destroy_totals;
+pub(crate) use catalog_rows::{delayed_destroy_bytes_unknown, delayed_destroy_totals};
 mod slab_backend;
 mod durable_slab_backend;
 mod slab_log_reclaim;
@@ -2466,6 +2466,51 @@ fn live_set_names_a_quarantined_slab(
     })
 }
 
+/// Where a store with its slabs in logs resumes writing: the last slab that was being written, else one
+/// past the highest slab it has. `None` for a store with no slab rows yet. Slabs an owned writer holds
+/// are not the legacy writer's and do not count.
+fn slab_log_cursor_of(rows: &[(u64, Option<u64>, BlockStoreSlabState)]) -> Option<u64> {
+    let shared = || rows.iter().filter(|(_, owner, _)| owner.is_none());
+    shared()
+        .filter(|(_, _, state)| *state == BlockStoreSlabState::Active)
+        .map(|(id, _, _)| *id)
+        .max()
+        .or_else(|| shared().map(|(id, _, _)| *id).max().map(|id| id.saturating_add(1)))
+}
+
+fn slab_log_cursor(slabs: &SlabCatalog) -> Option<u64> {
+    let rows: Vec<(u64, Option<u64>, BlockStoreSlabState)> =
+        slabs.values().map(|slab| (slab.block_slab_id, slab.owner_shard_id, slab.state)).collect();
+    slab_log_cursor_of(&rows)
+}
+
+/// Test-only: the open ignores the catalog and keeps the cursor it guessed from files, as it did before
+/// the cursor came from the rows.
+#[cfg(test)]
+pub(crate) static PLANT_SLAB_LOG_CURSOR_STAYS_AT_THE_FILE_GUESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+fn slab_log_cursor_is_planted() -> bool {
+    PLANT_SLAB_LOG_CURSOR_STAYS_AT_THE_FILE_GUESS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(test))]
+fn slab_log_cursor_is_planted() -> bool {
+    false
+}
+
+/// Test-only: the open of a log store reconciles its slab rows against slab files, as a file store does.
+#[cfg(test)]
+pub(crate) static PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+fn slab_log_open_is_planted() -> bool {
+    PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(test))]
+fn slab_log_open_is_planted() -> bool {
+    false
+}
+
 fn latest_sealed_legacy_slab_with(
     slabs: &SlabCatalog,
     mut is_file: impl FnMut(u64) -> bool,
@@ -2532,7 +2577,10 @@ impl BlockStore {
         // counter here used to mean reading every block header in every slab to work out one
         // integer -- on a live-store copy, the bulk of a steady-state open.
         let next_block_id = 0;
-        let reconciled = if namespace_error.is_none() && root_is_dir {
+        // A log store has no slab files, so the walk that gives up every row whose file is absent
+        // would give up all of them. Its rows are the record of what exists, and are kept as read.
+        let reconcile_rows_against_files = !options.slab_log || slab_log_open_is_planted();
+        let reconciled = if namespace_error.is_none() && root_is_dir && reconcile_rows_against_files {
             slab_manifest::reconcile_with_identity(&root, &mut slabs, &namespace)
         } else { Ok(Default::default()) };
         let (reconciled, mut recovery_error) = match reconciled {
@@ -2616,6 +2664,13 @@ impl BlockStore {
                 }
             }
         }
+        // A store that keeps its slabs in logs has no slab files to say where the writer stopped, so the
+        // cursor above is a guess from files and lands on slab 0. The catalog rows say where it was.
+        let block_slab_id = if options.slab_log && !slab_log_cursor_is_planted() {
+            slab_log_cursor(&slabs).unwrap_or(block_slab_id)
+        } else {
+            block_slab_id
+        };
         let mut write_offset = slab_path_of(&root, None, block_slab_id)
             .metadata()
             .map(|metadata| metadata.len())
@@ -3760,6 +3815,10 @@ impl BlockStore {
         if !purged.is_empty() || !restored.is_empty() {
             let batch = self.prepare_namespace(plans, &mut tickets)?;
             own_changes = (batch.plans.len() as u64).checked_mul(2).expect("namespace epoch count overflow");
+            #[cfg(test)]
+            if !purged.is_empty() {
+                crate::snapshot_probe::note_first_slab_destroy();
+            }
             for ticket in &tickets { batch.execute(self, ticket)?; }
             #[cfg(test)]
             quarantine_scan::notify(quarantine_scan::ScanPoint::BeforeSync);

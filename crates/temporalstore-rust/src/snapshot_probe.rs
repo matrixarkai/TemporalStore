@@ -279,6 +279,46 @@ thread_local! {
     static STORE_WIDE_BARRIERS: Cell<u64> = const { Cell::new(0) };
 }
 
+thread_local! {
+    static PURGE_INDEX_COMMITS: Cell<u64> = const { Cell::new(0) };
+    static PURGE_SKIPS_INDEX_COMMIT: Cell<bool> = const { Cell::new(false) };
+    static COMMITS_AT_FIRST_DESTROY: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A purge is about to destroy its first slab: remember how many index commits it had made by now.
+/// Later destroys in the same round do not overwrite it; the test takes it after each purge.
+pub fn note_first_slab_destroy() {
+    COMMITS_AT_FIRST_DESTROY.with(|seen| {
+        if seen.get().is_none() {
+            seen.set(Some(purge_index_commits()));
+        }
+    });
+}
+
+/// The commit count at the first destroy since the last call, or `None` if nothing was destroyed.
+pub fn take_commits_at_first_destroy() -> Option<u64> {
+    COMMITS_AT_FIRST_DESTROY.with(|seen| seen.replace(None))
+}
+
+/// One index-log commit made by the purge, before it destroys anything. Only that loop calls it,
+/// so a count that moves can have come from nowhere else.
+pub fn note_purge_index_commit() {
+    PURGE_INDEX_COMMITS.with(|count| count.set(count.get() + 1));
+}
+
+pub fn purge_index_commits() -> u64 {
+    PURGE_INDEX_COMMITS.with(Cell::get)
+}
+
+/// Planted fault, in-process: the purge skips its index commit.
+pub fn plant_purge_skips_index_commit(planted: bool) {
+    PURGE_SKIPS_INDEX_COMMIT.with(|flag| flag.set(planted));
+}
+
+pub fn purge_skips_index_commit_is_planted() -> bool {
+    PURGE_SKIPS_INDEX_COMMIT.with(Cell::get)
+}
+
 /// A store-wide barrier ran: it takes every shard's writer lock to stage and to finish its sync.
 pub fn note_store_wide_barrier() {
     STORE_WIDE_BARRIERS.with(|count| count.set(count.get() + 1));
