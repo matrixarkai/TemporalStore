@@ -731,11 +731,31 @@ fn settled(dir: &std::path::Path) -> DataNodeRuntime {
 }
 
 /// The same settling, at a caller-chosen key count: seed, then round until nothing is left dirty.
+///
+/// Settling forces the dump gate open (`min_undumped_wal_records: 0`, which the gate reads as a
+/// floor of 1 record) rather than using `StorageManagerOptions::default()`'s real floors: the
+/// record trigger defaults OFF (`WAL_DUMP_RECORD_TRIGGER_OFF` = `u64::MAX`) and the byte trigger
+/// defaults to 128 MiB, so at small key counts the seeded bytes cross that floor anyway and the
+/// gate opens on its own, but at larger counts with small values (100,000 x 96 B is ~9.6 MB, well
+/// under 128 MiB) neither floor ever trips, nothing is ever dumped, and every later round still
+/// finds the same shard fully dirty. Forcing the gate for settling answers "is the shard actually
+/// idle once it has been dumped", not "does this fixture's byte total happen to clear the
+/// production floor". NOTE: `min_undumped_wal_bytes: 0` does NOT force the gate open -- the byte
+/// term is itself gated on `min_undumped_wal_bytes > 0`, so 0 disables it, same as OFF.
 fn settled_with(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     let runtime = seeded_keys(dir, keys);
+    // Also lifts the per-round dump cap (`0` means "every dirty bucket, uncapped" -- see
+    // `selected_dirty_bucket_count`'s own match arm): the production default caps a round at 200
+    // buckets, so 12 settle rounds could clear at most 2,400 of 100,000 -- the gate opening is not
+    // enough by itself at this scale.
+    let settle_options = StorageManagerOptions {
+        min_undumped_wal_records: 0,
+        max_dump_buckets_per_round: 0,
+        ..StorageManagerOptions::default()
+    };
     for _ in 0..12 {
         let report = runtime.run_storage_manager_once_with_report_details(
-            1, StorageManagerOptions::default(), false,
+            1, settle_options.clone(), false,
         );
         assert!(report.status.ok, "{:?}", report.status);
     }
