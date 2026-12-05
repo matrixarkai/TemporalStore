@@ -85,7 +85,12 @@ synchronous fills.
 Set `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction` to admit records to Navy as
 MatrixCache evicts them from DRAM. This requires a nonzero memory budget and
 a Navy fill batch size of zero. It applies to both ephemeral and recoverable
-Navy caches. The default, `write-through`, admits fills to Navy immediately.
+Navy caches. Select `write-through` to admit fills to Navy immediately.
+With admission unset, the data server selects `eviction-batched` for a
+temporary MatrixCache Navy cache with a DRAM budget of at least one Navy
+region, no PMEM tier,
+no fill batching, and a bridge that supports native batch writes. Other
+configurations use `write-through` by default.
 
 Use `TS_BLOCK_CACHE_NAVY_ADMISSION=eviction-batched` to stage evictions
 before submitting native writes. The staging buffer holds up to 32
@@ -119,6 +124,14 @@ dedicated cache directory.
 
 Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
+Set `TS_BLOCK_CACHE_NAVY_REINSERTION_HITS=2` on a MatrixCache Navy
+cache to keep frequently hit SSD entries eligible for reinsertion when their
+region is reclaimed. The threshold accepts 0 through 255 and defaults to 0
+(disabled). A nonzero threshold requires a bridge exporting
+`ts_navy_v1_open_reinsertion`. Reinsertion can trade additional SSD traffic for
+fewer misses. Clean Navy recovery preserves the index hit counts, and Navy
+uses the configured threshold after reopening the cache.
+
 Set `TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH=true` to let MatrixCache's Navy
 backend write directly from its aligned region buffer on flush.
 With an updated bridge, set `TS_BLOCK_CACHE_NAVY_REGION_BYTES` to

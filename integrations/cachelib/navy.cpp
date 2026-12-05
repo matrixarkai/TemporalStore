@@ -41,9 +41,9 @@ int result(navy::Status status) noexcept {
 
 extern "C" {
 
-navy::AbstractCache* ts_navy_v1_open_layout(const char* file, uint64_t bytes,
-                                          bool fresh, uint32_t alignment, uint32_t regionSize,
-                                             char* error, size_t error_size) noexcept {
+navy::AbstractCache* ts_navy_v1_open_reinsertion(
+    const char* file, uint64_t bytes, bool fresh, uint32_t alignment,
+    uint32_t regionSize, uint8_t hitsThreshold, char* error, size_t error_size) noexcept {
   try {
     if (bytes < (32ULL << 20)) {
       throw std::invalid_argument("Navy SSD capacity must be at least 32 MiB");
@@ -59,6 +59,9 @@ navy::AbstractCache* ts_navy_v1_open_layout(const char* file, uint64_t bytes,
       throw std::invalid_argument("Invalid Navy region size");
     }
     config.blockCache().setRegionSize(regionSize);
+    if (hitsThreshold != 0) {
+      config.blockCache().enableHitsBasedReinsertion(hitsThreshold);
+    }
     if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH")) {
       const std::string_view setting(value);
       config.blockCache().setDirectFlush(setting == "true" || setting == "1");
@@ -83,6 +86,13 @@ navy::AbstractCache* ts_navy_v1_open_layout(const char* file, uint64_t bytes,
     std::snprintf(error, error_size, "unknown Navy exception");
   }
   return nullptr;
+}
+
+navy::AbstractCache* ts_navy_v1_open_layout(
+    const char* file, uint64_t bytes, bool fresh, uint32_t alignment,
+    uint32_t regionSize, char* error, size_t error_size) noexcept {
+  return ts_navy_v1_open_reinsertion(
+      file, bytes, fresh, alignment, regionSize, 0, error, error_size);
 }
 
 navy::AbstractCache* ts_navy_v1_open_aligned(const char* file, uint64_t bytes,
