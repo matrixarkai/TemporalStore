@@ -186,6 +186,24 @@ fn a_reopened_log_store_resumes_the_slab_it_was_writing_goes_red_under_its_plant
 }
 
 #[test]
+fn a_reopened_log_store_keeps_every_slab_row_goes_red_when_the_open_reconciles_against_files() {
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let (_written, last, before) = written_over_several_slabs(&root);
+    assert!(last >= 2, "DENOMINATOR: {last}");
+    super::PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reopened = BlockStore::with_options(&root, log_options());
+    super::PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.store(false, std::sync::atomic::Ordering::SeqCst);
+    let after = states_of(&reopened);
+    assert_ne!(after, before, "under the plant the open gives up the rows of slabs that have no file");
+    assert!(
+        after.iter().filter(|(_, state)| *state == BlockStoreSlabState::Purged).count() >= 2,
+        "under the plant the rolled slabs read as purged: {after:?}"
+    );
+}
+
+#[test]
 fn the_cursor_of_a_log_store_is_the_last_active_slab_else_one_past_every_row() {
     use BlockStoreSlabState::{Active, DelayedDestroy, Purged, Sealed};
     assert_eq!(slab_log_cursor_of(&[]), None, "an empty catalog keeps the guess");
