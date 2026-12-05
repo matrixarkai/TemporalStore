@@ -972,6 +972,20 @@ fn quiet_round_cost_probe_100k() {
         assert!(report.status.ok, "{:?}", report.status);
     }
     let total = started.elapsed();
+    // The per-stage timing the runtime already keeps for itself (`reclaim_wal.*` and the rest),
+    // read after the rounds above instead of threaded through the report, which carries none of
+    // it on this path.
+    for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+        if timing.rounds_executed > 0 {
+            println!(
+                "QUIET ROUND PROBE 100K: stage {name} total {} us over {} rounds ({:.2} us/round), max {} us",
+                timing.total_us,
+                timing.rounds_executed,
+                timing.total_us as f64 / timing.rounds_executed as f64,
+                timing.max_us
+            );
+        }
+    }
     let after = crate::durability_metrics::snapshot();
     println!(
         "QUIET ROUND PROBE 100K: {rounds} rounds in {:.1} ms, mean {:.2} ms per round",
