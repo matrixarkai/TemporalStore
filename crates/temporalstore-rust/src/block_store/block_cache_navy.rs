@@ -140,7 +140,6 @@ pub(super) struct NavyStore {
     reset: unsafe extern "C" fn(Handle) -> c_int,
     flush: unsafe extern "C" fn(Handle) -> c_int,
     demotions: Option<RwLock<StagedDemotions>>,
-    #[cfg(test)]
     device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
     #[cfg(any(test, feature = "navy-recovery"))]
     persist: Option<unsafe extern "C" fn(Handle) -> c_int>,
@@ -175,7 +174,7 @@ unsafe impl Sync for NavyStore {}
 
 const DEFAULT_REGION_BYTES: u32 = 4 << 20;
 
-fn configured_region_bytes() -> Result<u32, String> {
+pub(super) fn configured_region_bytes() -> Result<u32, String> {
     match std::env::var("TS_BLOCK_CACHE_NAVY_REGION_BYTES") {
         Ok(value) => match value.as_str() {
             "1048576" => Ok(1 << 20),
@@ -321,7 +320,6 @@ impl NavyStore {
         let remove = symbol!("remove");
         let reset = symbol!("reset");
         let flush = symbol!("flush");
-        #[cfg(test)]
         let device_bytes = unsafe { library.get(b"ts_navy_v1_device_bytes\0") }
             .ok()
             .map(|symbol| *symbol);
@@ -367,7 +365,6 @@ impl NavyStore {
             reset,
             flush,
             demotions: None,
-            #[cfg(test)]
             device_bytes,
             #[cfg(any(test, feature = "navy-recovery"))]
             persist,
@@ -506,7 +503,6 @@ impl NavyStore {
         self.put_batch.is_some()
     }
 
-    #[cfg(test)]
     pub(super) fn device_bytes(&self) -> Option<(f64, f64)> {
         let poll = self.device_bytes?;
         let (mut read, mut written) = (0.0, 0.0);
@@ -831,6 +827,10 @@ impl RecoverableNavy {
     fn with_store<T>(&self, operation: impl FnOnce(&NavyStore) -> Result<T, CacheError>) -> Result<T, CacheError> {
         let store = self.store.read().expect("Navy recovery store poisoned");
         operation(store.as_ref().ok_or(CacheError::Stopped)?)
+    }
+
+    pub(super) fn device_bytes(&self) -> Option<(f64, f64)> {
+        self.store.read().ok()?.as_ref()?.device_bytes()
     }
 
     pub(super) fn shutdown(&self) -> Result<(), CacheError> {
