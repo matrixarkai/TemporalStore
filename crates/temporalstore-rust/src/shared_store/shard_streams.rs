@@ -141,7 +141,7 @@ mod tests {
     fn quiet() -> LogOptions { LogOptions { flush_interval: None, ..LogOptions::default() } }
 
     async fn check_families<O: ObjectStore + 'static>(store: Arc<O>) {
-        let replica = SharedStoreReplicator::new("cluster/../one", store.clone());
+        let replica = SharedStoreReplicator::new("cluster/one", store.clone());
         let owner = replica.acquire_shard_streams(7, 3, "owner-a", quiet()).await.unwrap();
         let peer = replica.acquire_shard_streams(8, 1, "owner-b", quiet()).await.unwrap();
         assert_eq!((owner.shard_id(), owner.load_version()), (7, 3));
@@ -213,6 +213,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FileObjectStore::new(dir.path()));
         let replica = SharedStoreReplicator::new("invalid", store.clone());
+        let invalid_path = SharedStoreReplicator::new("cluster/../one", store.clone());
+        assert!(invalid_path.acquire_shard_streams(7, 1, "a", quiet()).await.is_err());
+        assert!(store.list("streams/").await.unwrap().is_empty(),
+            "a rejected lease path must not issue a stream writer");
         assert!(replica.acquire_shard_streams(7, 1, "a", LogOptions { read_only: true, ..quiet() }).await.is_err());
         assert!(replica.acquire_shard_streams(7, 1, "x".repeat(FENCE_MAX_BYTES), quiet()).await.is_err());
         assert!(replica.clone().with_fence(1, "configured")
