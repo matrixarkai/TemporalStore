@@ -638,12 +638,12 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         let target = if loaded {
             source
         } else {
-            drop(source);
-            let target = engine(dir.path(), "cache-target");
             eprintln!(
                 "DIAG (iii) right before drop(source): source.stats={}",
                 source.index_log_store.stats(1).last_sequence,
             );
+            drop(source);
+            let target = engine(dir.path(), "cache-target");
             // A cold open reads only the names of the owned slabs; a shard's load is what adopts
             // them, naming each slab's owner and so its file. Take that adoption, with no meta, so
             // the install reads the slabs the way a loaded shard would.
