@@ -2048,21 +2048,20 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     // A completing dump: it appends the bucket records and records the frontier, which a restart
     // needs to see anything durable (a non-completing capture writes no record).
     let manifest = dump_and_record(&engine);
-    // The dump no longer writes a manifest file, so the checkpoint is read from the manifest the
-    // call returned, not listed back from a durable path.
-    let persisted = manifest.clone();
-    assert!(!persisted.checksum.is_empty());
-    assert_eq!(bucket_dump_io::bucket_dump_manifest_checksum(&persisted).unwrap(), persisted.checksum);
-    let image = installable_image(&persisted).unwrap();
-    assert_eq!(sha256_hex_bytes(image), persisted.index_sha256);
-    let snapshot = decode_index_bytes(image).unwrap();
-    assert_eq!(snapshot.wal_resident_blocks.get(&folded), Some(&placement));
-    assert!(collect_live_block_entries(&snapshot).iter().any(|entry| {
-        entry.kind.as_str() == "set" && entry.object_key.as_ref() == "removed-set"
-            && entry.deleted && entry.address == address
+    // The checkpoint is the bucket records, not an embedded image: the manifest the call returns
+    // carries no installable index, so the state is read from the live engine and the records.
+    assert!(bucket_record_count(&engine) >= 1, "CONTROL: the completing dump appended no bucket record");
+    assert!(!manifest.checksum.is_empty());
+    assert_eq!(bucket_dump_io::bucket_dump_manifest_checksum(&manifest).unwrap(), manifest.checksum);
+    assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        state.unwrap().wal_resident_blocks.get(&folded).copied()
+    }), Some(placement));
+    assert!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        collect_live_block_entries(state.unwrap()).iter().any(|entry| {
+            entry.kind.as_str() == "set" && entry.object_key.as_ref() == "removed-set"
+                && entry.deleted && entry.address == address
+        })
     }));
-    assert_eq!(storage_lifecycle_methods::wal_floor_of_index_image(&snapshot), Some(2));
-    assert_eq!(snapshot.applied_wal_sequence, Some(manifest.wal_sequence));
     assert_eq!(manifest.wal_sequence, 4);
     assert_wal_tombstone(&engine);
     drop(engine);
