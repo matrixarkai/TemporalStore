@@ -964,27 +964,27 @@ fn quiet_round_cost_probe_100k() {
     let runtime = settled_with(dir.path(), 100_000);
     let before = crate::durability_metrics::snapshot();
     let rounds = 20u32;
-    // The round's own named phase timings, already carried on the report for every call: summed
-    // across the rounds below, so the slow ones are not lost to an average alone.
-    let mut phase_us: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     for _ in 0..rounds {
         let report = runtime.run_storage_manager_once_with_report_details(
             1, StorageManagerOptions::default(), false,
         );
         assert!(report.status.ok, "{:?}", report.status);
-        for (key, us) in &report.lifecycle.storage_lifecycle_metrics {
-            if key.starts_with("timing_") {
-                *phase_us.entry(key.clone()).or_default() += us;
-            }
-        }
     }
     let total = started.elapsed();
-    for (key, us) in &phase_us {
-        println!(
-            "QUIET ROUND PROBE 100K: {key} {us} us over {rounds} rounds ({:.2} us per round)",
-            *us as f64 / f64::from(rounds)
-        );
+    // The per-stage timing the runtime already keeps for itself (`reclaim_wal.*` and the rest),
+    // read after the rounds above instead of threaded through the report, which carries none of
+    // it on this path.
+    for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+        if timing.rounds_executed > 0 {
+            println!(
+                "QUIET ROUND PROBE 100K: stage {name} total {} us over {} rounds ({:.2} us/round), max {} us",
+                timing.total_us,
+                timing.rounds_executed,
+                timing.total_us as f64 / timing.rounds_executed as f64,
+                timing.max_us
+            );
+        }
     }
     let after = crate::durability_metrics::snapshot();
     println!(
