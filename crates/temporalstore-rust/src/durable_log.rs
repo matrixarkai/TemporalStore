@@ -1317,12 +1317,14 @@ impl RecordReader<'_> {
     }
 
     /// Read `len` payload bytes starting at `at`, skipping footers; returns the bytes and the
-    /// offset after them.
-    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64)> {
+    /// offset after them and greatest truncation mark in the checked footers.
+    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64, u64)> {
         let mut out = Vec::with_capacity(len);
+        let mut truncated = 0;
         while out.len() < len {
             if at % BS == BS - FS {
-                decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                let footer = decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                truncated = truncated.max(footer.truncated_offset);
                 at += FS;
                 continue;
             }
@@ -1331,7 +1333,7 @@ impl RecordReader<'_> {
             out.extend(self.read(at, take)?);
             at += take as u64;
         }
-        Ok((out, at))
+        Ok((out, at, truncated))
     }
 
     fn header_at(&mut self, at: u64) -> LogResult<Option<(u32, u32, u64)>> {
@@ -1358,7 +1360,7 @@ impl RecordReader<'_> {
         if body + u64::from(length) > self.limit {
             return Ok(None);
         }
-        let (payload, next) = self.read_spanning(body, length as usize)?;
+        let (payload, next, _) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
             return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
@@ -1396,7 +1398,7 @@ impl RecordReader<'_> {
             return Ok(false);
         }
         let header_bytes = self.read(at, (body - at) as usize)?;
-        let (payload, next) = self.read_spanning(body, length as usize)?;
+        let (payload, next, truncated) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
             return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
@@ -1417,6 +1419,7 @@ impl RecordReader<'_> {
             cursor += take as u64;
         }
         position.block_crc = block_crc;
+        position.truncated = position.truncated.max(truncated);
         position.length = next;
         position.sequence += 1;
         Ok(true)

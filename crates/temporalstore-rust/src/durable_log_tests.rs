@@ -527,15 +527,27 @@ fn follower_tail_restore_does_not_lower_a_durable_truncation_mark() {
         writer.truncate_before(1).unwrap();
         let bytes = vec![0x53; 2 * BLOCK_SIZE + 31];
         let retained = writer.append_durable(&bytes).unwrap();
+        let durable = writer.export_tail();
+        assert!(durable.truncated_offset > 0, "{store}: writer committed an actual truncation");
         let follower = logs.open_log(&LogFence::default(), "truncated/",
             LogOptions { read_only: true, ..quiet() }).unwrap();
         let before = follower.export_tail();
         assert!(before.truncated_offset > 0, "{store}: actual durable truncation required");
+        assert_eq!(before.truncated_offset, durable.truncated_offset, "{store}");
         let mut bad = writer.export_tail();
         bad.truncated_offset = 0;
         assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
         assert_eq!(follower.export_tail(), before, "{store}");
         assert_eq!(follower.read_record(retained).unwrap(), bytes, "{store}");
+        writer.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "truncated/", quiet()).unwrap();
+        assert_eq!(reopened.export_tail().truncated_offset, durable.truncated_offset, "{store}");
+        assert_eq!(reopened.read_record(retained).unwrap(), bytes, "{store}");
+        let next = reopened.append_durable(b"continued").unwrap();
+        follower.import_tail(&reopened.export_tail()).unwrap();
+        assert_eq!(follower.export_tail().truncated_offset, durable.truncated_offset, "{store}");
+        assert_eq!(follower.read_record(retained).unwrap(), bytes, "{store}");
+        assert_eq!(follower.read_record(next).unwrap(), b"continued", "{store}");
     });
 }
 
