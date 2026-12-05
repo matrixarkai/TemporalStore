@@ -731,12 +731,19 @@ impl TemporalEngine {
             // A reused bulk image was decoded before capture. A new image
             // was encoded from this completed owned state.
             let entries = collect_live_block_entries(&dump_index_state);
-            let proof = self.read_local_dump_wal_dependencies(
+            // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
+            // so there is no commitment for an installer to compare; what it owes the log is the floor,
+            // which stays the lowest placement of the whole image, and a proof that what it rewrites is
+            // bound to its frames. A bucket it does not select was proven by the dump that wrote it.
+            // Re-reading every resident frame of the shard on each dump was the cost of a dump round.
+            let scope = (completion.is_some() && !bulk_capture).then_some(&selected_buckets);
+            let proof = self.read_local_dump_wal_dependencies_scoped(
                 shard_id,
                 wal_sequence,
                 &dump_index_state,
                 &entries,
                 super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
+                scope,
             )?.ok_or_else(|| Status::error("slot_dump_invalid_wal_binding",
                 "captured resident dump has no verified WAL dependencies"))?;
             Some(proof)
