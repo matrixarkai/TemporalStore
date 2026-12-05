@@ -509,7 +509,10 @@ impl ObjectStore for FileObjectStore {
     async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
         let path = self.resolve(key)?;
         match tokio::fs::metadata(path).await {
-            Ok(metadata) => Ok(metadata.len()),
+            Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
+            Ok(_) => Err(ObjectStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, "object path is not a regular file",
+            ))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(ObjectStoreError::NotFound(key.to_owned()))
             }

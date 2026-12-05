@@ -103,6 +103,9 @@ async fn file_metadata_preserves_growth_empty_missing_and_key_errors() {
     store.delete("data").await.unwrap();
     assert!(matches!(store.object_length("data").await, Err(ObjectStoreError::NotFound(_))));
     assert!(matches!(store.object_length("../outside").await, Err(ObjectStoreError::InvalidKey(_))));
+    store.put("folder/data", Bytes::from_static(b"nested")).await.unwrap();
+    assert!(matches!(store.object_length("folder").await, Err(ObjectStoreError::Io(_))));
+    assert_eq!(store.object_length("folder/data").await.unwrap(), 6);
 }
 
 #[tokio::test]
