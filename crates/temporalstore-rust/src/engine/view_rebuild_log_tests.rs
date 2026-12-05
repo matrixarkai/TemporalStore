@@ -625,6 +625,11 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         let target = if loaded {
             source
         } else {
+            // A slab the writer is still filling is filed under its shard's directory, and an engine
+            // that opens the directory cold resolves a slab id to a file through the slab
+            // namespace, which names only sealed slabs. Seal the writer's slab before the source goes
+            // away, as a clean shutdown does.
+            source.block_store.roll_slab_for_shard(1).unwrap();
             drop(source);
             engine(dir.path(), "cache-target")
         };
