@@ -565,6 +565,40 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Native object backend boundary controls
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/native-object-boundaries"
+          count=0
+          for t in \
+            ceph_store::tests::invalid_identifiers_refuse_before_native_connection \
+            ceph_store::tests::only_definite_version_conflicts_allow_append_retry \
+            ceph_store::tests::shared_adapter_reuses_durable_log_recovery_and_fence_checks
+          do
+            log="$RUNNER_TEMP/native-object-boundaries/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 3 ]
+
+      - name: Retain native object boundary controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-object-boundaries
+          path: ${{ runner.temp }}/native-object-boundaries/
+          if-no-files-found: error
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |

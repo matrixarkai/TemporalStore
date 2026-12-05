@@ -129,6 +129,12 @@ pub struct DurableLogs {
 }
 
 impl DurableLogs {
+    /// Use an explicitly configured shared backend with the existing segment and log code.
+    /// This does not change environment selection or the local Raft storage path.
+    pub fn with_shared_object_store(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
+        Self::new(SegmentStorage::SharedObject(ObjectSegments::new(store, prefix)))
+    }
+
     pub fn new(storage: SegmentStorage) -> Self {
         Self { storage: Arc::new(storage) }
     }
@@ -1645,6 +1651,7 @@ const SEGMENT_TMP_SUFFIX: &str = ".tmp";
 pub enum SegmentStorage {
     Files(FileSegments),
     MatrixObject(ObjectSegments),
+    SharedObject(ObjectSegments),
 }
 
 macro_rules! each_storage {
@@ -1652,6 +1659,7 @@ macro_rules! each_storage {
         match $self {
             SegmentStorage::Files($store) => $call,
             SegmentStorage::MatrixObject($store) => $call,
+            SegmentStorage::SharedObject($store) => $call,
         }
     };
 }
