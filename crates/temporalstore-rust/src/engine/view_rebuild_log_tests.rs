@@ -627,10 +627,10 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         } else {
             drop(source);
             let target = engine(dir.path(), "cache-target");
-            // A cold open reads only the names of the owned slabs; a slab's owner, and so its file,
-            // is known once its shard has adopted them. The first use of the shard's writer is
-            // that adoption, so take it before the install reads any block.
-            target.block_store.writer_slab_for_shard(1).unwrap();
+            // A cold open reads only the names of the owned slabs; a shard's load is what adopts
+            // them, naming each slab's owner and so its file. Take that adoption, with no meta, so
+            // the install reads the slabs the way a loaded shard would.
+            target.block_store.adopt_shard_slabs(1, &[]).unwrap();
             target
         };
         target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
