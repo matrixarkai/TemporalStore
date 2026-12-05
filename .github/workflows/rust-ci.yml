@@ -3461,6 +3461,8 @@ jobs:
             data_node::tests::loop_report::the_loop_report_prices_every_stage_it_reaches \
             data_node::tests::loop_report::the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
+            engine::eviction_sampler::tests::the_sampler_keeps_no_per_pass_clock_and_no_cold_count \
+            engine::eviction_sampler::tests::a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160 \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_upsert_with_no_node_record_is_refused \
