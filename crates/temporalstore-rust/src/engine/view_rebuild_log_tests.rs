@@ -619,8 +619,12 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
         // Explicit installation requires durable physical slabs, unlike local WAL-backed loads.
         source.compact_shard_blocks(1).unwrap();
         let expected: Vec<_> = queries().into_iter().map(|q| execute(&source, q)).collect();
-        let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
+        // Flush BEFORE capture: under async storage, an index write is not folded into the index
+        // log synchronously, and the flush is what drains it. Capturing first names a sequence the
+        // log has not reached yet, so the manifest is stale against its own source the moment the
+        // flush runs -- not a fact about the install this test means to exercise.
         source.wal_store.flush(1).unwrap();
+        let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
         let source_refs = unreadable_refs(&source);
         let target = if loaded {
             source
