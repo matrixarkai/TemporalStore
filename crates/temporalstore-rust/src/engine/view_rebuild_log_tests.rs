@@ -653,6 +653,23 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
                 target.index_log_store.stats(1).last_sequence,
                 manifest.index_log_sequence,
             );
+            {
+                let mut dump_seqs = Vec::new();
+                target.index_log_store.for_each_bucket_dump_record(1, |record| {
+                    if record.sequence > 6 { dump_seqs.push(record.sequence); }
+                }).unwrap();
+                let mut delta_seqs = Vec::new();
+                let mut meta_seqs = Vec::new();
+                target.index_log_store.for_each_delta_record(1, 0, |record| {
+                    if record.sequence > 6 {
+                        if record.meta.is_some() { meta_seqs.push(record.sequence); }
+                        else { delta_seqs.push(record.sequence); }
+                    }
+                }).unwrap();
+                eprintln!(
+                    "DIAG (iv.b) sequences > 6 on target: dump={dump_seqs:?} delta(no meta)={delta_seqs:?} delta(with meta)={meta_seqs:?}",
+                );
+            }
             target
         };
         target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
