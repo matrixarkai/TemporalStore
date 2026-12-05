@@ -96,7 +96,7 @@ pub struct LogOptions {
     pub reclaim_min_gap: u64,
     /// Buffered records are flushed by a background loop this often (`None`: commit only).
     pub flush_interval: Option<Duration>,
-    /// An append flushes inline once this much is buffered.
+    /// An append flushes inline once the first record-delimited prefix reaches this size.
     pub flush_batch_bytes: usize,
 }
 
@@ -445,8 +445,20 @@ struct State {
     inflight: usize,
     inflight_end: Position,
     buffer: Vec<u8>,
+    delimiters: std::collections::VecDeque<Position>,
     /// Published together; readers retain the immutable directory without copying every entry.
     segments: Arc<[LogSegment]>,
+}
+
+impl State {
+    fn flush_end(&self) -> Position {
+        self.delimiters.front().copied().unwrap_or(self.incoming)
+    }
+
+    fn flush_size(&self) -> usize {
+        usize::try_from(self.flush_end().length - self.durable.length)
+            .expect("a flush prefix belongs to the buffered address range")
+    }
 }
 
 struct InstalledSegment {
@@ -519,6 +531,7 @@ fn open_log(
             inflight: 0,
             inflight_end: Position::default(),
             buffer: Vec::new(),
+            delimiters: std::collections::VecDeque::new(),
             segments: Arc::from([]),
         }),
         flushed: Condvar::new(),
@@ -559,7 +572,7 @@ fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
                 return;
             }
             if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0 {
-                let target = state.incoming.length;
+                let target = state.flush_end().length;
                 let _ = inner.flush(state, target);
             }
         })
@@ -839,7 +852,8 @@ impl Inner {
                 self.waiting_flushes.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 continue;
             }
-            let size = state.buffer.len();
+            let end = state.flush_end();
+            let size = state.flush_size();
             let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
             let written_since_header = state.segment_physical - data_start;
             let roll = (state.roll_required || failures > 0 || (written_since_header > 0
@@ -849,9 +863,9 @@ impl Inner {
                     durable: state.durable, data_start,
                 });
             state.inflight = size;
-            state.inflight_end = state.incoming;
+            state.inflight_end = end;
             let key = state.segment_key.clone();
-            let bytes = state.buffer.clone();
+            let bytes = state.buffer[..size].to_vec();
             drop(state);
             // If the append panics, the flush in flight must still end, or every waiter hangs.
             let in_flight = InflightGuard { inner: self, armed: true };
@@ -901,11 +915,14 @@ impl Inner {
                     state.durable = Position { truncated, ..end };
                     state.segment_physical += size as u64;
                     state.buffer.drain(..size);
+                    while state.delimiters.front().is_some_and(|point| point.length <= end.length) {
+                        state.delimiters.pop_front();
+                    }
                     failures = 0;
-                    // Bytes buffered during the flush that already make a full batch go out now:
-                    // nothing else would send them when no flush loop runs.
-                    if state.buffer.len() >= self.options.flush_batch_bytes {
-                        target = target.max(state.incoming.length);
+                    // Continue a full ready prefix, without making unrelated later
+                    // bytes part of the caller's captured commit target.
+                    if state.flush_size() >= self.options.flush_batch_bytes {
+                        target = target.max(state.flush_end().length);
                     }
                     self.flushed.notify_all();
                 }
@@ -955,6 +972,11 @@ impl Inner {
             id = self.frame_across_blocks(state, &all, header.len() + size);
         }
         state.incoming.sequence += 1;
+        let previous = state.delimiters.back().map_or(state.durable.length, |point| point.length);
+        if state.incoming.length - previous >= BS {
+            let point = state.incoming;
+            state.delimiters.push_back(point);
+        }
         id
     }
 
@@ -1453,8 +1475,8 @@ impl DurableLog {
             return Err(LogError::Stale);
         }
         let id = self.inner.frame(&mut state, parts);
-        if state.buffer.len() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
-            let target = state.incoming.length;
+        if state.flush_size() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
+            let target = state.flush_end().length;
             let (_state, result) = self.inner.flush(state, target);
             result?;
         }

@@ -1356,3 +1356,126 @@ fn a_bounded_snapshot_reads_records_on_both_sides_of_actual_header_padding() {
         assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, prefix.clone()), (second, b"x".to_vec())]);
     });
 }
+
+#[test]
+fn stream_flushes_publish_only_the_record_delimited_prefix_in_flight() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "prefixes/", options.clone()).unwrap();
+        let peer = logs.open_log(&LogFence::default(), "peer-prefix/", quiet()).unwrap();
+        let mut expected = Vec::new();
+        let mut ends = Vec::new();
+        for (i, length) in [BLOCK_SIZE + 17, 2 * BLOCK_SIZE + 29, BLOCK_SIZE + 43].into_iter().enumerate() {
+            let payload = vec![i as u8 + 1; length];
+            let id = log.append_parts(&[&payload]).unwrap();
+            expected.push((id, payload));
+            ends.push(log.stats().length);
+            if i == 0 { log.truncate_before(ends[0]).unwrap(); }
+        }
+        assert_eq!(log.inner.lock().delimiters.len(), 3, "{store}: actual framed records need three prefixes");
+        let (entered, release) = hold_appends(&log);
+        std::thread::scope(|scope| {
+            let committer = scope.spawn(|| log.commit());
+            struct Release(std::sync::mpsc::Sender<()>);
+            impl Drop for Release {
+                fn drop(&mut self) { for _ in 0..3 { let _ = self.0.send(()); } }
+            }
+            let release = Release(release);
+            for i in 0..3 {
+                entered.recv_timeout(Duration::from_secs(5)).expect("the next prefix reached storage");
+                let prior = if i == 0 { 0 } else { ends[i - 1] };
+                {
+                    let state = log.inner.lock();
+                    assert_eq!(state.durable.length, prior, "{store}: unwritten suffix became durable");
+                    assert_eq!(state.inflight as u64, ends[i] - prior, "{store}: storage received more than the first prefix");
+                    assert_eq!(state.inflight_end.length, ends[i]);
+                    assert_eq!(state.inflight_end.sequence, i as u64 + 1);
+                    assert_eq!(state.inflight_end.truncated, if i == 0 { 0 } else { ends[0] });
+                }
+                let (done, finished) = std::sync::mpsc::channel();
+                let log_ref = &log;
+                let peer_ref = &peer;
+                let expected_ref = &expected;
+                let reader = scope.spawn(move || {
+                    for (id, bytes) in expected_ref { assert_eq!(&log_ref.read_record(*id).unwrap(), bytes); }
+                    let id = peer_ref.append_durable(b"peer makes progress").unwrap();
+                    assert_eq!(peer_ref.read_record(id).unwrap(), b"peer makes progress");
+                    done.send(()).unwrap();
+                });
+                finished.recv_timeout(Duration::from_secs(3)).expect("reads and peer commit must finish before release");
+                reader.join().unwrap();
+                release.0.send(()).unwrap();
+            }
+            committer.join().unwrap().unwrap();
+            *log.inner.append_gate.lock().unwrap() = None;
+            assert!(entered.try_recv().is_err());
+        });
+        assert_eq!(log.stats().durable_length, *ends.last().unwrap());
+        assert_eq!(log.stats().first_live_offset, ends[0]);
+        assert_eq!(log.records(0, u64::MAX).unwrap(), expected);
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "prefixes/", options).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), expected);
+        assert_eq!(reopened.stats().first_live_offset, ends[0]);
+    });
+}
+
+#[test]
+fn stream_prefix_failure_does_not_publish_the_unwritten_suffix() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "prefix-failure/", options.clone()).unwrap();
+        let first = vec![7; BLOCK_SIZE + 17];
+        let first_id = log.append_parts(&[&first]).unwrap();
+        let first_end = log.stats().length;
+        let second = vec![9; BLOCK_SIZE + 31];
+        let second_id = log.append_parts(&[&second]).unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = entered.clone();
+        *log.inner.append_gate.lock().unwrap() = Some(Arc::new(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                panic!("injected second-prefix storage unwind");
+            }
+        }));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.commit()));
+        assert!(failed.is_err(), "{store}: second physical append was not exercised");
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 2);
+        *log.inner.append_gate.lock().unwrap() = None;
+        assert!(log.is_fenced());
+        assert_eq!(log.stats().durable_length, first_end);
+        assert_eq!(log.records(0, u64::MAX).unwrap(), vec![(first_id, first.clone())]);
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "prefix-failure/", options).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first_id, first)]);
+        assert!(reopened.read_record(second_id).is_err());
+        let next = reopened.append_durable(b"after failed prefix").unwrap();
+        assert!(next >= first_end);
+        assert_eq!(reopened.read_record(next).unwrap(), b"after failed prefix");
+    });
+}
+
+#[test]
+fn stream_small_records_share_one_prefix_without_changing_their_ids() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "small-prefix/", options.clone()).unwrap();
+        let mut expected = Vec::new();
+        for value in 0..3u8 {
+            let payload = vec![value; 1024];
+            expected.push((log.append_parts(&[&payload]).unwrap(), payload));
+        }
+        assert!(log.inner.lock().delimiters.is_empty());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        *log.inner.append_gate.lock().unwrap() = Some(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        log.commit().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{store}");
+        *log.inner.append_gate.lock().unwrap() = None;
+        assert_eq!(log.records(0, u64::MAX).unwrap(), expected);
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "small-prefix/", options).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), expected);
+    });
+}
