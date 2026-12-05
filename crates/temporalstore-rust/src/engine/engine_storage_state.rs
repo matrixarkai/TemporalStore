@@ -2756,7 +2756,12 @@ pub fn reset_bucket_node_scan_visits() {
 /// A `OnceLock` so a read through `&self` can fill it and a `&mut self` operation can drop it.
 #[derive(Debug, Default)]
 pub(super) struct BucketMap {
-    nodes: BTreeMap<u32, BucketNode>,
+    /// SHARED NODES. A checkpoint capture takes a pointer to each node instead of copying it, so the
+    /// capture's hold on the shard is the number of buckets and not their size. A node is copied
+    /// by the first write that reaches it while a capture still holds it (`Arc::make_mut`); with no
+    /// capture alive the count is one and a write copies nothing. Every mutable path below goes
+    /// through `make_mut`, so a captured node can never change under the capture.
+    nodes: BTreeMap<u32, Arc<BucketNode>>,
     dirty: std::sync::OnceLock<BTreeSet<u32>>,
     /// THE SAME DIRTY BUCKETS, ORDERED BY THEIR CLAIM: `(first_dirty_wal_sequence, routing_bucket)`.
     ///
@@ -2812,9 +2817,52 @@ impl Clone for BucketMap {
     }
 }
 
+/// A walk over shared nodes that hands out plain `&BucketNode`, so callers read a node the same
+/// way whether or not a capture also holds it.
+pub(super) struct NodeRefs<I>(I);
+
+impl<'a, K: 'a, I: Iterator<Item = (K, &'a Arc<BucketNode>)>> Iterator for NodeRefs<I> {
+    type Item = (K, &'a BucketNode);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, node)| (key, &**node))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K: 'a, I: DoubleEndedIterator<Item = (K, &'a Arc<BucketNode>)>> DoubleEndedIterator for NodeRefs<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|(key, node)| (key, &**node))
+    }
+}
+
+impl<'a, K: 'a, I: ExactSizeIterator<Item = (K, &'a Arc<BucketNode>)>> ExactSizeIterator for NodeRefs<I> {}
+
+/// As [`NodeRefs`], for the values alone.
+pub(super) struct NodeValues<I>(I);
+
+impl<'a, I: Iterator<Item = &'a Arc<BucketNode>>> Iterator for NodeValues<I> {
+    type Item = &'a BucketNode;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|node| &**node)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, I: DoubleEndedIterator<Item = &'a Arc<BucketNode>>> DoubleEndedIterator for NodeValues<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|node| &**node)
+    }
+}
+
+impl<'a, I: ExactSizeIterator<Item = &'a Arc<BucketNode>>> ExactSizeIterator for NodeValues<I> {}
+
 impl BucketMap {
     pub(super) fn get(&self, routing_bucket: &u32) -> Option<&BucketNode> {
-        self.nodes.get(routing_bucket)
+        self.nodes.get(routing_bucket).map(|node| &**node)
     }
 
     pub(super) fn contains_key(&self, routing_bucket: &u32) -> bool {
@@ -2836,24 +2884,24 @@ impl BucketMap {
     pub(super) fn range_after(
         &self,
         after: Option<u32>,
-    ) -> std::collections::btree_map::Range<'_, u32, BucketNode> {
+    ) -> NodeRefs<std::collections::btree_map::Range<'_, u32, Arc<BucketNode>>> {
         use std::ops::Bound;
-        match after {
+        NodeRefs(match after {
             Some(bucket) => self.nodes.range((Bound::Excluded(bucket), Bound::Unbounded)),
             None => self.nodes.range(..),
-        }
+        })
     }
 
-    pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, u32, BucketNode> {
-        self.nodes.iter()
+    pub(super) fn iter(&self) -> NodeRefs<std::collections::btree_map::Iter<'_, u32, Arc<BucketNode>>> {
+        NodeRefs(self.nodes.iter())
     }
 
-    pub(super) fn keys(&self) -> std::collections::btree_map::Keys<'_, u32, BucketNode> {
+    pub(super) fn keys(&self) -> std::collections::btree_map::Keys<'_, u32, Arc<BucketNode>> {
         self.nodes.keys()
     }
 
-    pub(super) fn values(&self) -> std::collections::btree_map::Values<'_, u32, BucketNode> {
-        self.nodes.values()
+    pub(super) fn values(&self) -> NodeValues<std::collections::btree_map::Values<'_, u32, Arc<BucketNode>>> {
+        NodeValues(self.nodes.values())
     }
 
     /// THE DIRTY BUCKETS, in ascending order. The set when it is held; otherwise one walk, kept.
@@ -2882,7 +2930,8 @@ impl BucketMap {
     }
 
     pub(super) fn get_mut(&mut self, routing_bucket: &u32) -> Option<BucketMut<'_>> {
-        let node = self.nodes.get_mut(routing_bucket)?;
+        // The first write to a node a capture still holds copies that node, once.
+        let node = Arc::make_mut(self.nodes.get_mut(routing_bucket)?);
         let was_block_heap = self.resident_block_heap.get()
             .map(|_| node.block_index.resident_heap_bytes()).unwrap_or_default();
         Some(BucketMut {
@@ -2912,8 +2961,8 @@ impl BucketMap {
     pub(super) fn range<R: std::ops::RangeBounds<u32>>(
         &self,
         bounds: R,
-    ) -> std::collections::btree_map::Range<'_, u32, BucketNode> {
-        self.nodes.range(bounds)
+    ) -> NodeRefs<std::collections::btree_map::Range<'_, u32, Arc<BucketNode>>> {
+        NodeRefs(self.nodes.range(bounds))
     }
 
     /// The only entry shape the engine uses: find the bucket or file a new one.
@@ -2925,7 +2974,7 @@ impl BucketMap {
         let now_dirty = node.dirty();
         let now_claim = node.first_dirty_wal_sequence;
         let block_heap = node.block_index.resident_heap_bytes();
-        let replaced = self.nodes.insert(routing_bucket, node);
+        let replaced = self.nodes.insert(routing_bucket, Arc::new(node)).map(unshare_node);
         if let Some(order) = self.dirty_by_claim.get_mut() {
             if let Some(old) = replaced.as_ref().filter(|old| old.dirty()) {
                 order.remove(&(old.first_dirty_wal_sequence, routing_bucket));
@@ -2950,7 +2999,7 @@ impl BucketMap {
     }
 
     pub(super) fn remove(&mut self, routing_bucket: &u32) -> Option<BucketNode> {
-        let removed = self.nodes.remove(routing_bucket);
+        let removed = self.nodes.remove(routing_bucket).map(unshare_node);
         if let (Some(order), Some(old)) = (self.dirty_by_claim.get_mut(), removed.as_ref()) {
             if old.dirty() {
                 order.remove(&(old.first_dirty_wal_sequence, *routing_bucket));
@@ -2977,21 +3026,21 @@ impl BucketMap {
     /// node and this type does not see which.
     pub(super) fn values_mut(
         &mut self,
-    ) -> std::collections::btree_map::ValuesMut<'_, u32, BucketNode> {
+    ) -> impl Iterator<Item = &mut BucketNode> + '_ {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.values_mut()
+        self.nodes.values_mut().map(Arc::make_mut)
     }
 
     /// As [`BucketMap::values_mut`], with the keys.
     pub(super) fn iter_mut(
         &mut self,
-    ) -> std::collections::btree_map::IterMut<'_, u32, BucketNode> {
+    ) -> impl Iterator<Item = (&u32, &mut BucketNode)> + '_ {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.iter_mut()
+        self.nodes.iter_mut().map(|(key, node)| (&*key, Arc::make_mut(node)))
     }
 
     /// The maintained order (filled if absent) and the order a walk of the flags derives now.
@@ -3004,7 +3053,8 @@ impl BucketMap {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.retain(keep);
+        let mut keep = keep;
+        self.nodes.retain(|key, node| keep(key, Arc::make_mut(node)));
     }
 }
 
@@ -3028,14 +3078,20 @@ impl<'a> BucketEntry<'a> {
 
 impl<'a> IntoIterator for &'a BucketMap {
     type Item = (&'a u32, &'a BucketNode);
-    type IntoIter = std::collections::btree_map::Iter<'a, u32, BucketNode>;
+    type IntoIter = NodeRefs<std::collections::btree_map::Iter<'a, u32, Arc<BucketNode>>>;
     fn into_iter(self) -> Self::IntoIter {
-        self.nodes.iter()
+        NodeRefs(self.nodes.iter())
     }
 }
 
 /// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
-pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, BucketNode>) -> BTreeSet<(u64, u32)> {
+/// A node taken out of the map: moved out when this is the only holder, copied when a capture still
+/// holds it.
+fn unshare_node(node: Arc<BucketNode>) -> BucketNode {
+    Arc::try_unwrap(node).unwrap_or_else(|shared| (*shared).clone())
+}
+
+pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, Arc<BucketNode>>) -> BTreeSet<(u64, u32)> {
     nodes
         .iter()
         .filter(|(_routing_bucket, node)| node.dirty())
