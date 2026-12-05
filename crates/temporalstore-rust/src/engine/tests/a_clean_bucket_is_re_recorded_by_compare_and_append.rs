@@ -304,7 +304,12 @@ fn redump_every_bucket(engine: &TemporalEngine) -> Vec<(u32, u64, u64)> {
         assert_eq!(new.bucket, *bucket);
         assert!(!old.keys.is_empty(), "CONTROL: the old record names no key");
         assert_eq!(new.keys, old.keys, "bucket {bucket}: the re-dump covers other keys than the dump did");
-        assert_eq!(new.stamp, old.stamp, "bucket {bucket}: the re-dump is stamped at another position");
+        // A re-record is stamped at the position the bucket's state reflects NOW: unchanged when
+        // nothing was written since the dump, and the shard's write position when other buckets
+        // were written (the bucket itself did not change, so the newer stamp loses nothing).
+        let wal_end = engine.write_ahead_log_store().stats_without_rescan(SHARD).last_sequence;
+        assert!(new.stamp >= old.stamp, "bucket {bucket}: the re-dump is stamped older ({}) than the dump ({})", new.stamp, old.stamp);
+        assert!(new.stamp <= wal_end, "bucket {bucket}: the re-dump is stamped above the write position ({} > {wal_end})", new.stamp);
     }
     done
 }
