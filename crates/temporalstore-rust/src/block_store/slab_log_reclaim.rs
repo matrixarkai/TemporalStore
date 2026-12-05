@@ -262,6 +262,10 @@ impl BlockStore {
         inner.quarantine_known_empty = false;
         drop(inner);
         let mut first_error = None;
+        #[cfg(test)]
+        if !purged.is_empty() {
+            crate::snapshot_probe::note_first_slab_destroy();
+        }
         for id in &purged {
             if let Err(error) = backend.remove(*id) {
                 first_error.get_or_insert(error);

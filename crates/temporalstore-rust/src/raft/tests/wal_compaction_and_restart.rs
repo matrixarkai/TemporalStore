@@ -344,6 +344,20 @@ fn wal_rebases_when_the_log_suffix_is_overwritten() {
         });
     }
     record.hard_state.commit_index = 15;
+    // The record carries a storage apply fence that restates the commit index, so editing the commit
+    // index means writing the fence the node would have written for it: committed, applied and
+    // epoch all at 15, with the checksum over them. The writer refuses a fence that disagrees.
+    record.storage_apply_fence.committed_index = 15;
+    record.storage_apply_fence.applied_index = 15;
+    record.storage_apply_fence.storage_epoch = 15;
+    record.storage_apply_fence.checksum = raft_storage_apply_fence_checksum(
+        record.storage_apply_fence.shard_id,
+        record.storage_apply_fence.raft_term,
+        record.storage_apply_fence.committed_index,
+        record.storage_apply_fence.applied_index,
+        record.storage_apply_fence.snapshot_id.as_deref(),
+        record.storage_apply_fence.storage_epoch,
+    );
     wal.persist_node_segmented(93, 1, &record, 1024 * 1024, 8)
         .unwrap();
 
