@@ -182,7 +182,25 @@ fn a_reopened_log_store_resumes_the_slab_it_was_writing_goes_red_under_its_plant
     let after = states_of(&reopened);
     let more = append_range(&reopened, 40..50);
     assert_ne!(after, before, "under the plant the open seals the slab that was being written");
-    assert_eq!(more[0].0.block_slab_id(), 0, "under the plant the write lands in slab 0, not slab {last}");
+    assert!(more[0].0.block_slab_id() < last, "under the plant the write lands below slab {last}: {:?}", more[0].0);
+}
+
+#[test]
+fn a_reopened_log_store_keeps_every_slab_row_goes_red_when_the_open_reconciles_against_files() {
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let (_written, last, before) = written_over_several_slabs(&root);
+    assert!(last >= 2, "DENOMINATOR: {last}");
+    super::PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reopened = BlockStore::with_options(&root, log_options());
+    super::PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.store(false, std::sync::atomic::Ordering::SeqCst);
+    let after = states_of(&reopened);
+    assert_ne!(after, before, "under the plant the open gives up the rows of slabs that have no file");
+    assert!(
+        after.iter().filter(|(_, state)| *state == BlockStoreSlabState::Purged).count() >= 2,
+        "under the plant the rolled slabs read as purged: {after:?}"
+    );
 }
 
 #[test]

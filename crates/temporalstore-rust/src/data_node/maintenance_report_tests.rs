@@ -727,7 +727,12 @@ fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
 /// A settled shard: seeded, then given enough loop rounds to dump what the seed wrote and collect
 /// what that freed. Nobody writes to it afterwards.
 fn settled(dir: &std::path::Path) -> DataNodeRuntime {
-    let runtime = seeded_keys(dir, 64);
+    settled_with(dir, 64)
+}
+
+/// The same settling, at a caller-chosen key count: seed, then round until nothing is left dirty.
+fn settled_with(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
+    let runtime = seeded_keys(dir, keys);
     for _ in 0..12 {
         let report = runtime.run_storage_manager_once_with_report_details(
             1, StorageManagerOptions::default(), false,
@@ -908,5 +913,78 @@ fn a_loop_tick_reads_its_slab_figures_from_memory() {
             runtime.engine().block_store().catalog_slab_rows(1),
             runtime.engine().block_slab_live_tallies(1)
         );
+    }
+}
+
+/// A MEASUREMENT, NOT A GUARD: what a quiet maintenance round costs, and which scans it makes.
+///
+/// A shard that has been settled and is then left alone, 200 production-mode rounds back to back.
+/// It prints the mean time per round and every scan counter that moved, per round. Run with
+/// `--ignored --nocapture`. A counter that moves on every quiet round is a walk the round makes
+/// for nothing.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn quiet_round_cost_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled(dir.path());
+    let before = crate::durability_metrics::snapshot();
+    let rounds = 200u32;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    let total = started.elapsed();
+    let after = crate::durability_metrics::snapshot();
+    println!(
+        "QUIET ROUND PROBE: {rounds} rounds in {:.1} ms, mean {:.1} us per round",
+        total.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1_000_000.0 / f64::from(rounds)
+    );
+    for (name, count) in &after {
+        let moved = count.saturating_sub(before.get(name).copied().unwrap_or(0));
+        if moved > 0 {
+            println!(
+                "QUIET ROUND PROBE: scan {name} moved {moved} over {rounds} rounds ({:.2} per round)",
+                moved as f64 / f64::from(rounds)
+            );
+        }
+    }
+}
+
+/// THE SAME PROBE, AT 100,000 KEYS: whether the quiet-round cost at scale is in the slab figures
+/// (which stay at zero scans per `quiet_round_cost_probe`) or elsewhere. Fewer rounds, because one
+/// round at this size is not free.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn quiet_round_cost_probe_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 100_000);
+    let before = crate::durability_metrics::snapshot();
+    let rounds = 20u32;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    let total = started.elapsed();
+    let after = crate::durability_metrics::snapshot();
+    println!(
+        "QUIET ROUND PROBE 100K: {rounds} rounds in {:.1} ms, mean {:.2} ms per round",
+        total.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0 / f64::from(rounds)
+    );
+    for (name, count) in &after {
+        let moved = count.saturating_sub(before.get(name).copied().unwrap_or(0));
+        if moved > 0 {
+            println!(
+                "QUIET ROUND PROBE 100K: scan {name} moved {moved} over {rounds} rounds ({:.2} per round)",
+                moved as f64 / f64::from(rounds)
+            );
+        }
     }
 }
