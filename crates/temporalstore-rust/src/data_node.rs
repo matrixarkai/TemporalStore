@@ -69,6 +69,7 @@ mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
 mod slow_requests;
+mod heartbeat_timeout;
 mod task_output;
 #[path = "data_node/data_node_worker.rs"]
 mod worker;
@@ -87,6 +88,7 @@ enum SharedWriteExecution {
 
 pub use lifecycle::{decode_lifecycle_snapshot_file, encode_lifecycle_snapshot_file};
 pub use round_budget::storage_manager_tick_ms;
+pub use heartbeat_timeout::{server_heartbeat_timeout_ms, DEFAULT_SERVER_HEARTBEAT_TIMEOUT_MS};
 pub use slow_requests::{
     slow_request_log_sample_count, slow_request_threshold_us, slow_request_threshold_us_in_force,
     slow_requests_total, DEFAULT_SLOW_REQUEST_LOG_SAMPLE_COUNT, DEFAULT_SLOW_REQUEST_THRESHOLD_US,
