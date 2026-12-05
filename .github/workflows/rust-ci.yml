@@ -2443,6 +2443,7 @@ jobs:
             block_store::durable_slab_mode_tests::the_default_options_keep_slabs_in_files_and_serialise_exactly_as_before \
             block_store::durable_slab_mode_tests::a_reopened_log_store_resumes_the_slab_it_was_writing \
             block_store::durable_slab_mode_tests::a_reopened_log_store_resumes_the_slab_it_was_writing_goes_red_under_its_plant \
+            block_store::durable_slab_mode_tests::a_reopened_log_store_keeps_every_slab_row_goes_red_when_the_open_reconciles_against_files \
             block_store::durable_slab_mode_tests::the_cursor_of_a_log_store_is_the_last_active_slab_else_one_past_every_row
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \

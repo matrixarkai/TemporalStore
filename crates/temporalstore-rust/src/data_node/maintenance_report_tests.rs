@@ -910,3 +910,41 @@ fn a_loop_tick_reads_its_slab_figures_from_memory() {
         );
     }
 }
+
+/// A MEASUREMENT, NOT A GUARD: what a quiet maintenance round costs, and which scans it makes.
+///
+/// A shard that has been settled and is then left alone, 200 production-mode rounds back to back.
+/// It prints the mean time per round and every scan counter that moved, per round. Run with
+/// `--ignored --nocapture`. A counter that moves on every quiet round is a walk the round makes
+/// for nothing.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn quiet_round_cost_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled(dir.path());
+    let before = crate::durability_metrics::snapshot();
+    let rounds = 200u32;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    let total = started.elapsed();
+    let after = crate::durability_metrics::snapshot();
+    println!(
+        "QUIET ROUND PROBE: {rounds} rounds in {:.1} ms, mean {:.1} us per round",
+        total.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1_000_000.0 / f64::from(rounds)
+    );
+    for (name, count) in &after {
+        let moved = count.saturating_sub(before.get(name).copied().unwrap_or(0));
+        if moved > 0 {
+            println!(
+                "QUIET ROUND PROBE: scan {name} moved {moved} over {rounds} rounds ({:.2} per round)",
+                moved as f64 / f64::from(rounds)
+            );
+        }
+    }
+}
