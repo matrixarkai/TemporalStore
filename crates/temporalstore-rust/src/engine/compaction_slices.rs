@@ -483,14 +483,24 @@ fn no_image_hook(
 /// split across rounds.
 pub(crate) const COMPACTION_ROUND_BUCKETS: usize = 500;
 
-// A ROUND IS CAPPED BY ITS BUCKETS AND ITS BYTES, AND BY NOTHING ELSE: `COMPACTION_ROUND_BUCKETS`
-// routing buckets and `COMPACTION_ROUND_BYTES` bytes to copy, whichever comes first. A round of
-// many small objects is not cut short by a count of objects or blocks, so its install hold grows
-// with how many keys the round's buckets hold. Tests can still shrink the round with the per-thread
-// object and block caps below, to make a small fixture take several rounds.
+// A ROUND IS CAPPED BY ITS BUCKETS, ITS OBJECTS, AND ITS BYTES, WHICHEVER COMES FIRST:
+// `COMPACTION_ROUND_BUCKETS` routing buckets, `COMPACTION_ROUND_OBJECTS` objects, and
+// `COMPACTION_ROUND_BYTES` bytes to copy. The object cap is what keeps a round's install hold from
+// growing with key density the way the bucket cap alone would let it: a bucket can hold many
+// objects, so a round over dense buckets now stops on its objects before its buckets run out. A
+// round of a few large objects still stops on bytes. Tests can still shrink the round with the
+// per-thread object and block caps below, to make a small fixture take several rounds.
+
+/// Objects a drain round takes before it stops, once its buckets have not already stopped it. A
+/// round's cost should stay flat in key count rather than grow with how densely its buckets are
+/// packed: without this cap, a round over dense buckets could take many more objects than one over
+/// sparse buckets for the same number of buckets scanned. A bucket is still taken whole, so a round
+/// can pass this cap by one bucket's objects -- the closest equivalent, since splitting a bucket
+/// across rounds is not done.
+pub(crate) const COMPACTION_ROUND_OBJECTS: usize = 500;
 
 /// A compaction round also stops taking buckets once the blocks it will copy hold this many bytes,
-/// whichever of the two caps is reached first: a round of a few large objects would otherwise copy
+/// whichever of the three caps is reached first: a round of a few large objects would otherwise copy
 /// all of them inside one install. Counted over the blocks on drain slabs only -- the bytes the
 /// round actually copies -- and, like the other caps, a bucket is taken whole, so a round can pass
 /// it by one bucket's blocks.
@@ -507,6 +517,9 @@ thread_local! {
     /// PLANT: a round ignores its bucket cap and stops on its bytes only.
     /// `a_round_planted_to_ignore_its_buckets_breaks_the_bound` must fail the bound with it on.
     pub(crate) static ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PLANT: a round ignores its object cap and stops on its buckets and bytes only.
+    /// `a_round_planted_to_ignore_its_objects_breaks_the_bound` must fail the bound with it on.
+    pub(crate) static ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn round_byte_cap() -> u64 {
@@ -522,7 +535,7 @@ fn round_object_cap() -> usize {
     if let Some(cap) = ROUND_OBJECTS_FOR_TEST.with(|cap| cap.get()) {
         return cap.max(1);
     }
-    usize::MAX
+    COMPACTION_ROUND_OBJECTS
 }
 
 fn round_block_cap() -> usize {
@@ -2441,9 +2454,9 @@ impl TemporalEngine {
 
     /// The owners holding a block on a drain slab in the next `buckets_per_round` routing buckets
     /// after the pass's cursor, stopping early once the buckets taken hold
-    /// [`COMPACTION_ROUND_BYTES`] bytes to copy (or a test's object or block cap). A bucket is taken whole, never split across rounds, and
-    /// each is validated before any of its blocks moves. The scan reads the index only; no block is
-    /// read.
+    /// [`COMPACTION_ROUND_OBJECTS`] objects or [`COMPACTION_ROUND_BYTES`] bytes to copy (or a test's
+    /// block cap). A bucket is taken whole, never split across rounds, and each is validated before
+    /// any of its blocks moves. The scan reads the index only; no block is read.
     fn next_bucket_keys(
         shard_id: ShardId,
         shard: &ShardState,
@@ -2457,6 +2470,8 @@ impl TemporalEngine {
         let budget = if ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT.with(std::cell::Cell::get) { usize::MAX } else { budget };
         let block_cap = round_block_cap();
         let object_cap = round_object_cap();
+        #[cfg(test)]
+        let object_cap = if ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT.with(std::cell::Cell::get) { usize::MAX } else { object_cap };
         let byte_cap = round_byte_cap();
         let mut scanned = 0usize;
         let mut blocks = 0usize;
