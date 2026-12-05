@@ -565,7 +565,7 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
-      - name: Shared roots recover after node disk loss
+      - name: Shared roots and slab logs recover after process loss
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -576,7 +576,10 @@ jobs:
           for t in \
             served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped \
             served_roots::tests::a_node_on_a_file_backed_store_loses_no_key_when_its_disk_is_wiped \
-            served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants
+            served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants \
+            block_store::slab_log_crash_tests::a_killed_slab_writer_keeps_its_durable_prefix_without_flushing_its_buffer_on_drop \
+            block_store::slab_log_crash_tests::a_killed_slab_writer_keeps_every_record_after_the_completed_sync \
+            block_store::slab_log_crash_tests::a_slab_store_reopens_every_address_after_an_incomplete_log_record
           do
             log="/tmp/shared-roots-disk-loss/test-$passed_tests.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
@@ -589,7 +592,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 3 ]
+          [ "$passed_tests" = 6 ]
 
       - name: Retain shared roots disk-loss results
         if: always()
