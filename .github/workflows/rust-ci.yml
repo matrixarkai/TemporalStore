@@ -577,6 +577,7 @@ jobs:
             served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped \
             served_roots::tests::a_node_on_a_file_backed_store_loses_no_key_when_its_disk_is_wiped \
             served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants \
+            block_store::durable_slab_backend::tests::a_cold_reader_does_not_publish_its_old_view_over_a_new_slab_writer \
             block_store::slab_log_crash_tests::a_killed_slab_writer_keeps_its_durable_prefix_without_flushing_its_buffer_on_drop \
             block_store::slab_log_crash_tests::a_killed_slab_writer_keeps_every_record_after_the_completed_sync \
             block_store::slab_log_crash_tests::a_slab_store_reopens_every_address_after_an_incomplete_log_record
@@ -592,7 +593,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 6 ]
+          [ "$passed_tests" = 7 ]
 
       - name: Retain shared roots disk-loss results
         if: always()
