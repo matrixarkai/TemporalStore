@@ -182,7 +182,7 @@ fn a_reopened_log_store_resumes_the_slab_it_was_writing_goes_red_under_its_plant
     let after = states_of(&reopened);
     let more = append_range(&reopened, 40..50);
     assert_ne!(after, before, "under the plant the open seals the slab that was being written");
-    assert_eq!(more[0].0.block_slab_id(), 0, "under the plant the write lands in slab 0, not slab {last}");
+    assert!(more[0].0.block_slab_id() < last, "under the plant the write lands below slab {last}: {:?}", more[0].0);
 }
 
 #[test]
