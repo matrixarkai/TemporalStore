@@ -670,6 +670,13 @@ impl TemporalEngine {
         .map_err(|err| {
             Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
         })?;
+        // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
+        // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
+        // every resident entry's log frame -- used to be charged to it, so a round dominated by the
+        // proof read as a log flush. It is timed under its own name.
+        dump_phases.enter("dump: wal dependency proof");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: wal dependency proof");
         // The manifest's replay watermark MUST equal the WAL sequence the EMBEDDED index
         // actually reflects -- NOT the live WAL tail. Under MATRIXARK_BULK_INGEST the on-disk
         // index (what export_index_bytes returns) stays frozen at the last flush_shard_index
