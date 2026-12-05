@@ -562,15 +562,18 @@ fn manifest_refs_unreadable(
     let entries = super::storage_bucket_internals::collect_live_block_entries(&restored);
     let unreadable: Vec<String> = entries
         .iter()
-        .filter(|entry| engine.block_store.read(&entry.address).is_err())
-        .map(|entry| {
-            format!(
-                "{}:{} slab {} wal_resident={}",
-                entry.kind.as_str(),
-                entry.object_key,
-                entry.address.block_slab_id(),
-                crate::wal_record::is_wal_resident(entry.address.block_slab_id())
-            )
+        .filter_map(|entry| {
+            engine.block_store.read(&entry.address).err().map(|err| {
+                format!(
+                    "{}:{} slab {} offset {} length {} wal_resident={}: {err}",
+                    entry.kind.as_str(),
+                    entry.object_key,
+                    entry.address.block_slab_id(),
+                    entry.address.offset(),
+                    entry.address.length(),
+                    crate::wal_record::is_wal_resident(entry.address.block_slab_id())
+                )
+            })
         })
         .collect();
     let mut files = Vec::new();
@@ -623,7 +626,12 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
             source
         } else {
             drop(source);
-            engine(dir.path(), "cache-target")
+            let target = engine(dir.path(), "cache-target");
+            // A cold open reads only the names of the owned slabs; a shard's load is what adopts
+            // them, naming each slab's owner and so its file. Take that adoption, with no meta, so
+            // the install reads the slabs the way a loaded shard would.
+            target.block_store.adopt_shard_slabs(1, &[]).unwrap();
+            target
         };
         target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
             panic!(
