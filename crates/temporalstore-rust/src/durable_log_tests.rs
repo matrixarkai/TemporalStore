@@ -1313,17 +1313,18 @@ fn bounded_tail_snapshots_keep_block_crossings_padding_and_checksum_refusal() {
         let payload_offset = {
             let state = log.inner.lock();
             let offset = (*id - state.durable.length) as usize;
-            let (_, after) = read_varint32(&state.buffer, offset).unwrap();
-            let mut body = after + 4;
+            let probe = state.buffer.copy_range(offset, (state.buffer.len() - offset).min(9)).unwrap();
+            let (_, after) = read_varint32(&probe, 0).unwrap();
+            let mut body = offset + after + 4;
             if (state.durable.length + body as u64) % BS == BS - FS {
                 body += FOOTER_SIZE;
             }
-            assert_eq!(state.buffer[body], expected[0]);
+            assert_eq!(state.buffer.copy_range(body, 1).unwrap(), [expected[0]]);
             body
         };
-        log.inner.lock().buffer[payload_offset] ^= 1;
+        *log.inner.lock().buffer.byte_mut(payload_offset).unwrap() ^= 1;
         assert!(matches!(log.read_record(*id), Err(LogError::Corrupt { .. })), "{store}: corrupt payload passed");
-        log.inner.lock().buffer[payload_offset] ^= 1;
+        *log.inner.lock().buffer.byte_mut(payload_offset).unwrap() ^= 1;
         assert_eq!(&log.read_record(*id).unwrap(), expected);
         log.commit().unwrap();
         log.close().unwrap();
@@ -1346,7 +1347,7 @@ fn a_bounded_snapshot_reads_records_on_both_sides_of_actual_header_padding() {
         assert_eq!(second, BS, "{store}: the five-byte header must skip padding and the footer");
         {
             let state = log.inner.lock();
-            assert_eq!(&state.buffer[padded_from as usize..BLOCK_SIZE - FOOTER_SIZE], &[0, 0, 0]);
+            assert_eq!(state.buffer.copy_range(padded_from as usize, 3).unwrap(), [0, 0, 0]);
         }
         assert_eq!(log.read_record(first).unwrap(), prefix);
         assert_eq!(log.read_record(second).unwrap(), b"x");
@@ -1477,5 +1478,33 @@ fn stream_small_records_share_one_prefix_without_changing_their_ids() {
         log.close().unwrap();
         let reopened = logs.open_log(&LogFence::default(), "small-prefix/", options).unwrap();
         assert_eq!(reopened.records(0, u64::MAX).unwrap(), expected);
+    });
+}
+
+#[test]
+fn framed_record_chunks_reserve_exactly_their_written_header_payload_and_footers() {
+    on_both(|store, logs| {
+        let log = logs.open_log(&LogFence::default(), "chunk-layout/",
+            LogOptions { flush_batch_bytes: usize::MAX, ..quiet() }).unwrap();
+        let mut records = Vec::new();
+        let mut previous_end = 0;
+        for size in [0, 1, 127, 128, BLOCK_SIZE - FOOTER_SIZE - 8,
+                     BLOCK_SIZE - FOOTER_SIZE - 3, BLOCK_SIZE, 3 * BLOCK_SIZE + 17] {
+            let payload = vec![0x6d; size];
+            records.push((log.append_parts(&[&payload]).unwrap(), payload));
+            let end = log.stats().length;
+            let allocations = log.inner.lock().buffer.allocations();
+            assert_eq!(allocations.len(), records.len(), "{store}: one retained payload chunk per framed record");
+            let (_, written, reserved) = *allocations.last().unwrap();
+            assert_eq!(written as u64, end - previous_end);
+            assert_eq!(reserved, written, "{store}: frame sizing added unused payload capacity");
+            previous_end = end;
+        }
+        for (id, payload) in &records { assert_eq!(&log.read_record(*id).unwrap(), payload); }
+        log.commit().unwrap();
+        assert!(log.inner.lock().buffer.allocations().is_empty());
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "chunk-layout/", quiet()).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), records);
     });
 }
