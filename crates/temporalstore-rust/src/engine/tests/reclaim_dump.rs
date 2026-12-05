@@ -2045,7 +2045,9 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
 
     // This is a local WAL-backed recovery checkpoint, not a portable slab-only image.
     // Direct capture does not run the String-only materializer.
-    let manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    // A completing dump: it appends the bucket records and records the frontier, which a restart
+    // needs to see anything durable (a non-completing capture writes no record).
+    let manifest = dump_and_record(&engine);
     // The dump no longer writes a manifest file, so the checkpoint is read from the manifest the
     // call returned, not listed back from a durable path.
     let persisted = manifest.clone();
@@ -2062,7 +2064,6 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     assert_eq!(storage_lifecycle_methods::wal_floor_of_index_image(&snapshot), Some(2));
     assert_eq!(snapshot.applied_wal_sequence, Some(manifest.wal_sequence));
     assert_eq!(manifest.wal_sequence, 4);
-    engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &manifest);
     assert_wal_tombstone(&engine);
     drop(engine);
 
