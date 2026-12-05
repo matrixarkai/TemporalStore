@@ -565,6 +565,39 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Shared roots recover after node disk loss
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/shared-roots-disk-loss
+          passed_tests=0
+          for t in \
+            served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped \
+            served_roots::tests::a_node_on_a_file_backed_store_loses_no_key_when_its_disk_is_wiped \
+            served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants
+          do
+            log="/tmp/shared-roots-disk-loss/test-$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 3 ]
+
+      - name: Retain shared roots disk-loss results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-roots-disk-loss
+          path: /tmp/shared-roots-disk-loss/
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
