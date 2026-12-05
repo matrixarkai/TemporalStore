@@ -167,9 +167,15 @@ fn the_block_store_counters_count_calls_and_not_bytes() {
         samples.push(counter_sample("read-large-object-cold", &engine));
     }
 
-    // 4. A cache hit: the same key twice in one process, the second read served from memory.
+    // 4. A cache hit: the same key twice in one process, the second read served from the block
+    //    cache. A slab block is cached by the block cache the store has attached, and none is
+    //    attached by default, so this arm attaches one; without it the second read reaches the
+    //    store, which is what every other arm here relies on.
     {
         let engine = counter_engine(&root, "cache-g");
+        let block_cache =
+            crate::block_store::block_cache::BlockCache::for_test(&root.join("block-cache-g"));
+        assert!(engine.block_store().attach_block_cache(block_cache));
         counter_get(&engine, "single");
         let before = counter_sample("read-cache-warm-first", &engine);
         samples.push(before);

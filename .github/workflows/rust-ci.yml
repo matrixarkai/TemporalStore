@@ -4396,6 +4396,23 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (the block store counters count calls and not bytes, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # Nine shaped workloads against the block store counters: a cold read is one call whatever the
+          # size of the value, ten cold reads are ten calls, and a read served by an attached block cache
+          # reaches the store no more. No block cache is attached by default, so the cache-hit arm
+          # attaches one. Pinned by name.
+          t=the_block_store_counters_count_calls_and_not_bytes
+          cargo test --release -p temporalstore-rust --lib "$t" -- --test-threads=1 --nocapture 2>&1 | tee /tmp/pin-counters.log
+          # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-counters.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-counters.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
         timeout-minutes: 20
         run: |
