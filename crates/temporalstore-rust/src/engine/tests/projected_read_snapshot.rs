@@ -108,8 +108,8 @@ fn snapshot_preserves_missing_duplicate_and_empty_projections() {
     for fields in [vec![], vec!["empty", "missing", "large", "empty"]] {
         let req = request(&["row", "missing", "row"], &fields);
         let full = engine.batch_hash_multi_get_compact(req.clone());
-        let bytes = engine.batch_hash_multi_get_compact_msgpack(req.clone());
-        assert_eq!(bytes, rmp_serde::to_vec_named(&full).unwrap());
+        let bytes = engine.batch_hash_multi_get_compact_protobuf(req.clone());
+        assert_eq!(bytes, crate::hash_lane_wire::encode_get_response(&full));
         engine
             .visit_batch_hash_multi_get(req, |_, values| {
                 assert!(matches!(engine.shards.handle(1).expect("shard is loaded").try_write_loaded_for_test(), Ok(true)));
