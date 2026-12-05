@@ -663,6 +663,41 @@ jobs:
           path: /tmp/follower-tail-restore/
           if-no-files-found: warn
 
+      - name: Acquired shard leases bind independent stream families
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/acquired-shard-streams
+          count=0
+          for test_name in \
+            shared_store::shard_streams::tests::acquired_lease_binds_all_three_families_and_keeps_shards_independent \
+            shared_store::shard_streams::tests::takeover_refuses_old_cold_opens_but_not_the_peer_shard \
+            shared_store::shard_streams::tests::invalid_binding_options_do_not_claim_a_lease \
+            shared_store::shard_streams::tests::competing_acquisitions_issue_only_one_stream_context \
+            shared_store::shard_streams::tests::cold_stream_open_does_not_hold_the_directory_or_the_peer \
+            shared_store::tests::every_object_writer_writes_the_marker_and_reads_back
+          do
+            log=/tmp/acquired-shard-streams/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 6 ]
+
+      - name: Retain acquired shard stream controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acquired-shard-streams
+          path: /tmp/acquired-shard-streams/
+          if-no-files-found: warn
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
