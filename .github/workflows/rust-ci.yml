@@ -565,6 +565,31 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Container deletion survives WAL and durable Index recovery
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          export RUST_BACKTRACE=1
+          mkdir -p /tmp/container-deletion-recovery
+          test_name=engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart
+          log=/tmp/container-deletion-recovery/result.log
+          cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+          [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+          [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+
+      - name: Retain container deletion recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-deletion-recovery
+          path: /tmp/container-deletion-recovery/
+          if-no-files-found: warn
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
