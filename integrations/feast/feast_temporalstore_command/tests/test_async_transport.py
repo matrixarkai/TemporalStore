@@ -17,12 +17,14 @@ from unittest import mock
 import weakref
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wire_fixtures
+from feast_temporalstore_command import _wire
 from feast_temporalstore_command.async_transport import AsyncReadClosedError, AsyncReadLimitError, AsyncReadTransport
 from feast_temporalstore_command.client import TemporalStoreClient, TemporalStoreCommandError
 
 try:
     import aiohttp
-    import msgpack
     AVAILABLE = True
 except ModuleNotFoundError:
     AVAILABLE = False
@@ -36,7 +38,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        document = msgpack.unpackb(body, raw=False)
+        document = wire_fixtures.decode_get_request(body)
         with self.server.lock:
             self.server.requests.append((self.path, document, self.client_address))
             action = self.server.actions.pop(0) if self.server.actions else "ok"
@@ -50,15 +52,11 @@ class _Handler(BaseHTTPRequestHandler):
         status = int(action) if action in {"404", "500"} else 200
         rows = [[None if field == "missing" else key.encode() + b"/" + field.encode()
                  for field in document["fields"]] for key in document["keys"]]
-        envelope = {"status": {"ok": True}, "rows": rows}
-        if self.path == "/batch_hash_multi_get_msgpack":
-            envelope = {"status": {"ok": True}, "responses": [
-                {"status": {"ok": True}, "response": {"values": row}} for row in rows]}
-        payload = msgpack.packb(envelope, use_bin_type=True)
+        payload = wire_fixtures.get_response(rows)
         if action == "invalid":
-            payload = b"\xc1"
+            payload = b"\x0a\x7f"
         self.send_response(status)
-        self.send_header("Content-Type", "application/msgpack")
+        self.send_header("Content-Type", wire_fixtures.CONTENT_TYPE)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         try:
@@ -73,7 +71,7 @@ class _Handler(BaseHTTPRequestHandler):
             pass
 
 
-@unittest.skipUnless(AVAILABLE, "aiohttp and msgpack are required for native async HTTP checks")
+@unittest.skipUnless(AVAILABLE, "aiohttp is required for native async HTTP checks")
 class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
@@ -133,7 +131,7 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_warm_chunks_use_multiple_connections_and_release_admission(self):
         self.client.max_batch_commands = 1
         self.client.max_async_read_batches = 3
-        self.client._compact_shared_field_read_supported = True
+        self.client._shared_field_read_supported = True
         self.server.actions = ["delay", "delay", "delay"]
         pending = asyncio.create_task(self.client.batch_hash_multi_get_async(["a", "b", "c", "d"], ["f"]))
 
@@ -177,20 +175,18 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "http_500")
         self.assertEqual(len(self.server.requests), 1)
 
-    async def test_compact_route_falls_back_to_shared_route_once(self):
-        self.server.actions = ["404", "ok", "ok"]
-        for _ in range(2):
-            self.assertEqual(await self.client.batch_hash_multi_get_async(["a"], ["f"]), [[b"a/f"]])
-        self.assertEqual([row[0] for row in self.server.requests], [
-            "/batch_hash_multi_get_compact_msgpack", "/batch_hash_multi_get_msgpack", "/batch_hash_multi_get_msgpack"])
+    async def test_the_read_route_is_the_protobuf_route(self):
+        await self.client.batch_hash_multi_get_async(["a"], ["f"])
+        self.assertEqual([row[0] for row in self.server.requests], [wire_fixtures.GET_ROUTE])
 
-    async def test_missing_shared_routes_fall_back_to_the_blocking_client(self):
-        self.server.actions = ["404", "404"]
+    async def test_a_missing_shared_route_falls_back_to_the_blocking_client_once(self):
+        self.server.actions = ["404"]
         with mock.patch.object(self.client, "batch_hash_multi_get", return_value=[[b"legacy"]]) as fallback:
-            self.assertEqual(await self.client.batch_hash_multi_get_async(["a"], ["f"]), [[b"legacy"]])
-        fallback.assert_called_once_with(["a"], ["f"])
-        self.assertFalse(self.client._compact_shared_field_read_supported)
+            for _ in range(2):
+                self.assertEqual(await self.client.batch_hash_multi_get_async(["a"], ["f"]), [[b"legacy"]])
+        self.assertEqual(fallback.call_count, 2)
         self.assertFalse(self.client._shared_field_read_supported)
+        self.assertEqual(len(self.server.requests), 1)
 
     async def test_a_partial_prefix_never_falls_back_or_duplicates_rows(self):
         self.server.actions = ["ok", "404"]
@@ -211,23 +207,23 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_request_budget_and_cancellation_release_admission(self):
         transport = self.transport(max_requests=1)
         self.server.actions = ["delay", "ok"]
-        body = msgpack.packb({"keys": ["a"], "fields": ["f"]})
-        pending = asyncio.create_task(transport.read("/batch_hash_multi_get_compact_msgpack", body))
+        body = _wire.encode_get_request(1, ["a"], ["f"])
+        pending = asyncio.create_task(transport.read("/batch_hash_multi_get_protobuf", body))
         self.assertTrue(await asyncio.to_thread(self.server.arrived.wait, 2))
         with self.assertRaises(AsyncReadLimitError):
-            await transport.read("/batch_hash_multi_get_compact_msgpack", body)
+            await transport.read("/batch_hash_multi_get_protobuf", body)
         pending.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await pending
         self.assertEqual((transport._requests, transport._bytes), (0, 0))
         self.server.release.set()
-        await transport.read("/batch_hash_multi_get_compact_msgpack", body)
+        await transport.read("/batch_hash_multi_get_protobuf", body)
         self.assertEqual(len(self.server.requests), 2)
 
     async def test_body_budget_rejects_before_opening_a_session(self):
         transport = self.transport(max_pending_bytes=2)
         with self.assertRaises(AsyncReadLimitError):
-            await transport.read("/batch_hash_multi_get_compact_msgpack", b"abc")
+            await transport.read("/batch_hash_multi_get_protobuf", b"abc")
         self.assertEqual(len(transport._sessions), 0)
         self.assertEqual((transport._requests, transport._bytes), (0, 0))
 
@@ -266,7 +262,7 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
         transport = self.transport()
         transport.close()
         with self.assertRaises(AsyncReadClosedError):
-            await transport.read("/batch_hash_multi_get_compact_msgpack", b"body")
+            await transport.read("/batch_hash_multi_get_protobuf", b"body")
         self.assertFalse(transport._sessions)
         self.assertFalse(self.server.requests)
 
@@ -279,7 +275,7 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
             await proceed.wait()
             return await original()
         with mock.patch.object(transport, "_get_session", new=delayed):
-            pending = asyncio.create_task(transport.read("/batch_hash_multi_get_compact_msgpack", b"body"))
+            pending = asyncio.create_task(transport.read("/batch_hash_multi_get_protobuf", b"body"))
             await admitted.wait()
             transport.close()
             proceed.set()
@@ -338,11 +334,11 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_connection_pool_bounds_active_socket_requests(self):
         transport = self.transport(max_connections=1)
-        body = msgpack.packb({"keys": ["a"], "fields": ["f"]})
+        body = _wire.encode_get_request(1, ["a"], ["f"])
         self.server.actions = ["delay", "ok"]
-        first = asyncio.create_task(transport.read("/batch_hash_multi_get_compact_msgpack", body))
+        first = asyncio.create_task(transport.read("/batch_hash_multi_get_protobuf", body))
         self.assertTrue(await asyncio.to_thread(self.server.arrived.wait, 2))
-        second = asyncio.create_task(transport.read("/batch_hash_multi_get_compact_msgpack", body))
+        second = asyncio.create_task(transport.read("/batch_hash_multi_get_protobuf", body))
         await asyncio.sleep(0)
         self.assertEqual(len(self.server.requests), 1)
         self.assertFalse(second.done())
@@ -400,7 +396,7 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
                 return response
         self_test = self
         with mock.patch.object(transport, "_get_session", new=mock.AsyncMock(return_value=SimpleNamespace(session=Session()))):
-            self.assertEqual(await transport.read("/batch_hash_multi_get_compact_msgpack", b"body"), b"ok")
+            self.assertEqual(await transport.read("/batch_hash_multi_get_protobuf", b"body"), b"ok")
         self.assertEqual(len(calls), 2)
 
     async def test_write_routes_and_invalid_limits_are_refused(self):
@@ -414,7 +410,7 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     if not AVAILABLE:
-        raise SystemExit("Native async HTTP checks require aiohttp and msgpack")
+        raise SystemExit("Native async HTTP checks require aiohttp")
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(AsyncReadTransportTests)
     expected = suite.countTestCases()
     assert expected >= 28

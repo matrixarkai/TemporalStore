@@ -9,20 +9,16 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wire_fixtures
 from feast_temporalstore_command.async_transport import AsyncReadHttpError
 from feast_temporalstore_command.client import TemporalStoreClient, TemporalStoreCommandError
 
-try:
-    import msgpack
-except ModuleNotFoundError:
-    msgpack = None
 
-
-@unittest.skipIf(msgpack is None, "msgpack is required")
 class AsyncReadBatchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = TemporalStoreClient(max_batch_commands=1, max_async_read_batches=3)
-        self.client._compact_shared_field_read_supported = True
+        self.client._shared_field_read_supported = True
         self.tasks = []
         self.patches = []
 
@@ -48,11 +44,11 @@ class AsyncReadBatchTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def key(body):
-        return msgpack.unpackb(body, raw=False)["keys"][0]
+        return wire_fixtures.decode_get_request(body)["keys"][0]
 
     @staticmethod
     def payload(key):
-        return msgpack.packb({"status": {"ok": True}, "rows": [[key.encode()]]}, use_bin_type=True)
+        return wire_fixtures.get_response([[key.encode()]])
 
     async def test_warm_batches_overlap_with_bounded_ordered_results(self):
         gates = {str(n): asyncio.Event() for n in range(7)}
@@ -92,7 +88,7 @@ class AsyncReadBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((peak, active), (3, 0))
 
     async def test_unknown_route_probes_one_batch_before_overlap(self):
-        self.client._compact_shared_field_read_supported = None
+        self.client._shared_field_read_supported = None
         first, window = asyncio.Event(), asyncio.Event()
         release_first, release_rest = asyncio.Event(), asyncio.Event()
         started = []
@@ -182,7 +178,7 @@ class AsyncReadBatchTests(unittest.IsolatedAsyncioTestCase):
         never = asyncio.Event()
 
         async def read(path, body):
-            self.assertEqual(path, "/batch_hash_multi_get_compact_msgpack")
+            self.assertEqual(path, wire_fixtures.GET_ROUTE)
             key = self.key(body)
             if key == "0":
                 await accepted.wait()
