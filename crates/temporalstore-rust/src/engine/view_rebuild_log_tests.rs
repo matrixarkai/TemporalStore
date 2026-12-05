@@ -562,15 +562,18 @@ fn manifest_refs_unreadable(
     let entries = super::storage_bucket_internals::collect_live_block_entries(&restored);
     let unreadable: Vec<String> = entries
         .iter()
-        .filter(|entry| engine.block_store.read(&entry.address).is_err())
-        .map(|entry| {
-            format!(
-                "{}:{} slab {} wal_resident={}",
-                entry.kind.as_str(),
-                entry.object_key,
-                entry.address.block_slab_id(),
-                crate::wal_record::is_wal_resident(entry.address.block_slab_id())
-            )
+        .filter_map(|entry| {
+            engine.block_store.read(&entry.address).err().map(|err| {
+                format!(
+                    "{}:{} slab {} offset {} length {} wal_resident={}: {err}",
+                    entry.kind.as_str(),
+                    entry.object_key,
+                    entry.address.block_slab_id(),
+                    entry.address.offset(),
+                    entry.address.length(),
+                    crate::wal_record::is_wal_resident(entry.address.block_slab_id())
+                )
+            })
         })
         .collect();
     let mut files = Vec::new();
