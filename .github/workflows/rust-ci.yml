@@ -565,6 +565,96 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Container deletion survives WAL and durable Index recovery
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          export RUST_BACKTRACE=1
+          mkdir -p /tmp/container-deletion-recovery
+          test_name=engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart
+          log=/tmp/container-deletion-recovery/result.log
+          cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+          [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+          [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+
+      - name: Retain container deletion recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-deletion-recovery
+          path: /tmp/container-deletion-recovery/
+          if-no-files-found: warn
+
+      - name: Context recovery replaces its served base before reclaim
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          export RUST_BACKTRACE=1
+          mkdir -p /tmp/context-catalog-recovery
+          count=0
+          for test_name in \
+            engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_restored_by_replay_is_still_served_after_a_dump_a_trim_and_a_reopen \
+            engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_written_by_a_command_and_dumped_is_still_served_after_a_trim_and_a_reopen
+          do
+            log="/tmp/context-catalog-recovery/test-$count.log"
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 2 ]
+
+      - name: Retain context catalog recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-catalog-recovery
+          path: /tmp/context-catalog-recovery/
+          if-no-files-found: error
+
+      - name: Dump capture sharing checks
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/capture-sharing-controls"
+          count=0
+          for t in \
+            engine::state::checkpoint_capture::tests::a_capture_shares_the_live_buckets_and_a_write_copies_only_the_bucket_it_reaches \
+            engine::state::checkpoint_capture::tests::a_capture_shares_the_live_buckets_planted_copy_is_seen
+          do
+            log="$RUNNER_TEMP/capture-sharing-controls/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 2 ]
+
+      - name: Retain capture sharing controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capture-sharing-controls
+          path: ${{ runner.temp }}/capture-sharing-controls/
+          if-no-files-found: error
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
@@ -1172,6 +1262,39 @@ jobs:
         with:
           name: wal-node-cursor-controls
           path: /tmp/wal-node-cursor-controls/
+
+      - name: Dump log-proof scope controls
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/dump-log-proof-scope
+          passed_tests=0
+          for name in \
+            a_scoped_proof_reads_only_the_selected_buckets_frames_and_keeps_the_whole_floor \
+            a_scoped_proof_still_refuses_a_replaced_frame_of_a_selected_bucket
+          do
+            t="engine::dump_wal_dependencies::tests::$name"
+            log="/tmp/dump-log-proof-scope/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 2 ]
+
+      - name: Retain dump log-proof scope evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-log-proof-scope
+          path: /tmp/dump-log-proof-scope/
 
       - name: Build maintenance worker lock measurement tests
         id: stage_lock_measurements_build
@@ -2525,13 +2648,6 @@ jobs:
           cargo test -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
             -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
           grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
-
-      - name: Dump capture sharing checks
-        timeout-minutes: 30
-        run: |
-          set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe a_capture_shares_the_live_buckets             -- --test-threads=1 2>&1 | tee /tmp/dump-capture-sharing-gate.log
-          grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/dump-capture-sharing-gate.log
 
       - name: Follower catch-up cost checks
         timeout-minutes: 30

@@ -670,6 +670,13 @@ impl TemporalEngine {
         .map_err(|err| {
             Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
         })?;
+        // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
+        // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
+        // every resident entry's log frame -- used to be charged to it, so a round dominated by the
+        // proof read as a log flush. It is timed under its own name.
+        dump_phases.enter("dump: wal dependency proof");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: wal dependency proof");
         // The manifest's replay watermark MUST equal the WAL sequence the EMBEDDED index
         // actually reflects -- NOT the live WAL tail. Under MATRIXARK_BULK_INGEST the on-disk
         // index (what export_index_bytes returns) stays frozen at the last flush_shard_index
@@ -724,12 +731,19 @@ impl TemporalEngine {
             // A reused bulk image was decoded before capture. A new image
             // was encoded from this completed owned state.
             let entries = collect_live_block_entries(&dump_index_state);
-            let proof = self.read_local_dump_wal_dependencies(
+            // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
+            // so there is no commitment for an installer to compare; what it owes the log is the floor,
+            // which stays the lowest placement of the whole image, and a proof that what it rewrites is
+            // bound to its frames. A bucket it does not select was proven by the dump that wrote it.
+            // Re-reading every resident frame of the shard on each dump was the cost of a dump round.
+            let scope = (completion.is_some() && !bulk_capture).then_some(&selected_buckets);
+            let proof = self.read_local_dump_wal_dependencies_scoped(
                 shard_id,
                 wal_sequence,
                 &dump_index_state,
                 &entries,
                 super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
+                scope,
             )?.ok_or_else(|| Status::error("slot_dump_invalid_wal_binding",
                 "captured resident dump has no verified WAL dependencies"))?;
             Some(proof)

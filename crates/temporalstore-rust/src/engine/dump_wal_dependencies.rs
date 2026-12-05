@@ -11,11 +11,14 @@ pub(super) struct VerifiedDumpWal {
     _leases: Vec<crate::wal::WriteAheadLogReadLease>,
     placements: BTreeSet<u64>,
     adopt: bool,
+    /// The image depends on log frames even when this proof read none of them: a scoped proof of
+    /// buckets that hold no resident entry still carries the whole image's floor.
+    depends: bool,
 }
 
 impl VerifiedDumpWal {
     pub(super) fn floor(&self) -> Option<u64> {
-        (!self.commitments.is_empty()).then_some(self.floor)
+        (!self.commitments.is_empty() || self.depends).then_some(self.floor)
     }
 
     pub(super) fn prune_capture_placements(&self, capture: &mut ShardState) -> bool {
@@ -264,6 +267,26 @@ impl TemporalEngine {
         entries: &[LiveBlockEntry],
         source: DumpWalSource<'_>,
     ) -> Result<Option<VerifiedDumpWal>, Status> {
+        self.read_local_dump_wal_dependencies_scoped(shard_id, anchor, restored, entries, source, None)
+    }
+
+    /// The same proof, with the log frames it reads limited to the entries of `scope`'s buckets.
+    ///
+    /// EVERYTHING THAT NEEDS NO LOG READ STAYS WHOLE-SHARD: the inventory of resident rows, each
+    /// row's placement, its bound against the anchor, and the floor, which is the lowest placement of
+    /// the whole image. What `scope` narrows is the part that costs IO: reading, decoding, hashing
+    /// and re-binding each frame. A bucket the dump does not select was proven when it was dumped,
+    /// and a dump that rewrites only its own buckets does not depend on a frame it did not touch.
+    /// `None` proves every frame, which a manifest that is published or installed still needs.
+    pub(super) fn read_local_dump_wal_dependencies_scoped(
+        &self,
+        shard_id: ShardId,
+        anchor: u64,
+        restored: &ShardState,
+        entries: &[LiveBlockEntry],
+        source: DumpWalSource<'_>,
+        scope: Option<&BTreeSet<u32>>,
+    ) -> Result<Option<VerifiedDumpWal>, Status> {
         use crate::engine::{live_block_key, storage_bucket_internals::ModelWalkTally};
         use crate::wal_record::is_wal_resident;
 
@@ -439,8 +462,10 @@ impl TemporalEngine {
             }
             found.insert((kind.clone(), key.clone(), locator));
             floor = floor.min(placement.sequence);
-            requirements.entry(placement.log_id).or_default().push(
-                (placement.sequence, owner, object, kind, key, field, locator, false));
+            if scope.is_none_or(|scope| scope.contains(&owner)) {
+                requirements.entry(placement.log_id).or_default().push(
+                    (placement.sequence, owner, object, kind, key, field, locator, false));
+            }
         }
         for (owner, kind, row, locator) in tombstone_blocks {
             let key = row.object_key.as_ref();
@@ -466,10 +491,12 @@ impl TemporalEngine {
                 expected_placements.insert(logical_key);
             }
             floor = floor.min(placement.sequence);
-            requirements.entry(placement.log_id).or_default().push((
-                placement.sequence, owner, object, kind.to_owned(), key.to_owned(),
-                Some(field.to_owned()), locator, true,
-            ));
+            if scope.is_none_or(|scope| scope.contains(&owner)) {
+                requirements.entry(placement.log_id).or_default().push((
+                    placement.sequence, owner, object, kind.to_owned(), key.to_owned(),
+                    Some(field.to_owned()), locator, true,
+                ));
+            }
         }
         if filed.keys().ne(found.iter())
             || (committed_frames.is_some()
@@ -477,13 +504,16 @@ impl TemporalEngine {
         {
             return Err(bad("resident placements, model entries or committed frame inventory differ"));
         }
-        if requirements.is_empty() {
+        // No placement at all: nothing in the image lives in the log. A scope that selects none of
+        // the resident rows leaves `requirements` empty but the floor set, and falls through.
+        if floor == u64::MAX {
             if committed_frames.is_some_and(|frames| !frames.is_empty()) {
                 return Err(bad("metadata-only image carries unexpected WAL commitments"));
             }
             return Ok((!raw_tombstones.is_empty()).then(|| VerifiedDumpWal {
                 commitments: Vec::new(), floor: u64::MAX, store: self.wal_store.clone(),
                 shard: shard_id, _leases: Vec::new(), placements: expected_placements, adopt: false,
+                depends: false,
             }));
         }
         // A sealed-segment GC already in flight planned its unlinks before this new lease.
@@ -657,7 +687,7 @@ impl TemporalEngine {
             commitments: commitments.into_iter()
                 .map(|(log_id, sha256)| DumpWalFrameCommitment { log_id, sha256 }).collect(),
             floor, store: self.wal_store.clone(), shard: shard_id, _leases: leases,
-            placements: expected_placements, adopt: false,
+            placements: expected_placements, adopt: false, depends: true,
         }))
     }
 
@@ -1765,5 +1795,90 @@ mod tests {
             assert!(read.status.ok);
             assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
         }
+    }
+
+    /// Two strings in two buckets, written to the log, and the capture a dump would prove: the
+    /// engine, the decoded image, its live entries, the anchor, and the two buckets.
+    fn two_bucket_log_resident_capture(root: &Path) -> (TemporalEngine, ShardState, Vec<LiveBlockEntry>, u64, u32, u32) {
+        let source = engine_at(root);
+        source.load_shard(1);
+        assert!(source.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        let first = "scoped-a";
+        let first_bucket = source.routing_bucket_for_key(1, first);
+        let second = (0..256).map(|i| format!("scoped-b{i}"))
+            .find(|key| source.routing_bucket_for_key(1, key) != first_bucket)
+            .expect("a key in another bucket");
+        for key in [first, second.as_str()] {
+            assert!(source.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![7; 64] },
+            }).status.ok);
+        }
+        source.wal_store.flush(1).unwrap();
+        let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
+        assert_eq!(manifest.version, 4);
+        let state = crate::engine::decode_index_bytes(crate::engine::installable_image(&manifest).unwrap()).unwrap();
+        let entries = crate::engine::storage_bucket_internals::collect_live_block_entries(&state);
+        let second_bucket = source.routing_bucket_for_key(1, &second);
+        (source, state, entries, manifest.wal_sequence, first_bucket, second_bucket)
+    }
+
+    #[test]
+    fn a_scoped_proof_reads_only_the_selected_buckets_frames_and_keeps_the_whole_floor() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, entries, anchor, first, second) = two_bucket_log_resident_capture(root.path());
+        let prove = |scope: Option<&BTreeSet<u32>>| {
+            source.read_local_dump_wal_dependencies_scoped(
+                1, anchor, &state, &entries, DumpWalSource::RecoveryCapture, scope,
+            ).unwrap().expect("a log-resident image holds a proof")
+        };
+        let whole = prove(None);
+        assert_eq!(whole.commitments.len(), 2, "the unscoped proof covers both buckets' frames");
+        let whole_floor = whole.floor().expect("a log-resident image has a floor");
+        drop(whole);
+        let only_first = BTreeSet::from([first]);
+        let scoped = prove(Some(&only_first));
+        assert_eq!(scoped.commitments.len(), 1, "the scoped proof covers the selected bucket's frame only");
+        assert_eq!(scoped.floor(), Some(whole_floor));
+        drop(scoped);
+        // The floor is the lowest placement of the WHOLE image, not of the selected buckets: the
+        // second string's own frame is later than the first's, and selecting only it still pins the
+        // first's.
+        let only_second = BTreeSet::from([second]);
+        let scoped = prove(Some(&only_second));
+        assert_eq!(scoped.commitments.len(), 1);
+        assert_eq!(scoped.floor(), Some(whole_floor));
+        drop(scoped);
+        // Selecting no bucket with a resident row reads no frame and still reports the floor.
+        let none = BTreeSet::new();
+        let scoped = prove(Some(&none));
+        assert!(scoped.commitments.is_empty());
+        assert_eq!(scoped.floor(), Some(whole_floor));
+    }
+
+    #[test]
+    fn a_scoped_proof_still_refuses_a_replaced_frame_of_a_selected_bucket() {
+        use std::io::{Seek, SeekFrom, Write};
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, entries, anchor, first, second) = two_bucket_log_resident_capture(root.path());
+        let mut log_ids: Vec<u64> = state.wal_resident_blocks.values().map(|placement| placement.log_id).collect();
+        log_ids.sort_unstable();
+        log_ids.dedup();
+        assert_eq!(log_ids.len(), 2);
+        let offset = source.wal_store.resolve_log_id(1, log_ids[1]).unwrap().unwrap();
+        let log = root.path().join("indexes/wals/shard-1.wal.bin");
+        let mut writer = std::fs::OpenOptions::new().read(true).write(true).open(log).unwrap();
+        writer.seek(SeekFrom::Start(offset)).unwrap();
+        writer.write_all(&[0xff; 16]).unwrap();
+        writer.sync_all().unwrap();
+        let prove = |scope: Option<&BTreeSet<u32>>| source.read_local_dump_wal_dependencies_scoped(
+            1, anchor, &state, &entries, DumpWalSource::RecoveryCapture, scope,
+        );
+        assert!(prove(None).is_err(), "the unscoped proof reads the replaced frame");
+        assert!(prove(Some(&BTreeSet::from([second]))).is_err(),
+            "a scoped proof refuses a replaced frame of a selected bucket");
+        assert!(prove(Some(&BTreeSet::from([first]))).is_ok(),
+            "a scoped proof does not read a frame of a bucket it did not select");
     }
 }
