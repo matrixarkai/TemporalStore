@@ -964,6 +964,16 @@ fn quiet_round_cost_probe_100k() {
     let runtime = settled_with(dir.path(), 100_000);
     let before = crate::durability_metrics::snapshot();
     let rounds = 20u32;
+    // VERIFYING THE FIXTURE ITSELF: is the store actually quiet, or still working a dump backlog
+    // the settling rounds' dump cap could not clear? If this is nonzero, the rounds below are
+    // measuring backlog dumping, not an idle tick.
+    let pre = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "QUIET ROUND PROBE 100K: before measured rounds, dirty_bucket_count={} undumped_wal_records={}",
+        pre.dirty_bucket_count, pre.undumped_wal_records
+    );
     let started = std::time::Instant::now();
     for _ in 0..rounds {
         let report = runtime.run_storage_manager_once_with_report_details(
@@ -972,6 +982,13 @@ fn quiet_round_cost_probe_100k() {
         assert!(report.status.ok, "{:?}", report.status);
     }
     let total = started.elapsed();
+    let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "QUIET ROUND PROBE 100K: after measured rounds, dirty_bucket_count={} undumped_wal_records={}",
+        post.dirty_bucket_count, post.undumped_wal_records
+    );
     // The per-stage timing the runtime already keeps for itself (`reclaim_wal.*` and the rest),
     // read after the rounds above instead of threaded through the report, which carries none of
     // it on this path.
