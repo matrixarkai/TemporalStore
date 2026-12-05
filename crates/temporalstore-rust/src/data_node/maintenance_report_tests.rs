@@ -731,11 +731,20 @@ fn settled(dir: &std::path::Path) -> DataNodeRuntime {
 }
 
 /// The same settling, at a caller-chosen key count: seed, then round until nothing is left dirty.
+///
+/// Settling forces the dump gate open (`min_undumped_wal_bytes: 0`) rather than using
+/// `StorageManagerOptions::default()`'s real 128 MiB floor: at small key counts the seeded bytes
+/// cross that floor anyway and the gate opens on its own, but at larger counts with small values
+/// (100,000 x 96 B is ~9.6 MB, well under 128 MiB) the floor never trips, nothing is ever dumped,
+/// and every later round still finds the same shard fully dirty. Forcing the gate for settling
+/// answers "is the shard actually idle once it has been dumped", not "does this fixture's byte
+/// total happen to clear the production floor".
 fn settled_with(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     let runtime = seeded_keys(dir, keys);
+    let settle_options = StorageManagerOptions { min_undumped_wal_bytes: 0, ..StorageManagerOptions::default() };
     for _ in 0..12 {
         let report = runtime.run_storage_manager_once_with_report_details(
-            1, StorageManagerOptions::default(), false,
+            1, settle_options.clone(), false,
         );
         assert!(report.status.ok, "{:?}", report.status);
     }
