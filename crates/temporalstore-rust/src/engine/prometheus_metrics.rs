@@ -470,6 +470,19 @@ impl TemporalEngine {
                     value,
                 );
             }
+            #[cfg(target_os = "linux")]
+            if let Some((read, written)) = cache.navy_device_bytes() {
+                out.push_str("# HELP temporalstore_block_cache_navy_device_bytes_total Bytes transferred by the native Navy device.\n");
+                out.push_str("# TYPE temporalstore_block_cache_navy_device_bytes_total counter\n");
+                for (direction, value) in [("read", read), ("write", written)] {
+                    push_metric(
+                        &mut out,
+                        "temporalstore_block_cache_navy_device_bytes_total",
+                        &[("direction", direction.to_owned())],
+                        value,
+                    );
+                }
+            }
         }
         out.push_str("# HELP temporalstore_shard_records Number of records by shard and kind.\n");
         out.push_str("# TYPE temporalstore_shard_records gauge\n");
