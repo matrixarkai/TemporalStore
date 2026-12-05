@@ -101,7 +101,12 @@ fn assert_every_slab_is_owned_by(engine: &TemporalEngine, shard: u64, model: &st
     assert!(!held.is_empty(), "{model} after {way}: no slab of the shard was found, so ownership was not checked");
     let unowned: Vec<u64> =
         held.iter().filter(|slab| slab.owner_shard_id != Some(shard)).map(|slab| slab.block_slab_id).collect();
-    assert!(unowned.is_empty(), "{model} after {way}: slabs {unowned:?} are not owned by shard {shard}");
+    let held_rows: Vec<(u64, String, Option<u64>)> =
+        held.iter().map(|slab| (slab.block_slab_id, format!("{:?}", slab.state), slab.owner_shard_id)).collect();
+    assert!(
+        unowned.is_empty(),
+        "{model} after {way}: slabs {unowned:?} are not owned by shard {shard}; held (id, state, owner): {held_rows:?}"
+    );
 }
 
 // ---- string: STRINGS_PER_ROUND keys a round, each key written once ----

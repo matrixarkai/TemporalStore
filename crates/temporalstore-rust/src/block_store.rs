@@ -1709,6 +1709,8 @@ pub struct LazyCheckpointSlab {
     pub last_block_id: Option<u64>,
     pub created_unix_ms: Option<u64>,
     pub updated_unix_ms: Option<u64>,
+    /// The shard the restore imports the slab for. `None` leaves it unowned until a fetch names one.
+    pub owner_shard_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2190,6 +2192,9 @@ struct BlockStoreInner {
     write_offset: u64,
     next_block_id: u64,
     slabs: SlabCatalog,
+    /// The shard a lazy checkpoint restore imported each not-yet-fetched slab for. In memory only:
+    /// a restart rebuilds it when the lazy sources are reattached. Read by `slab_descriptors` alone.
+    lazy_import_owners: BTreeMap<u64, u64>,
     /// Slab installs since the manifest was last written out. Writing it costs the whole manifest,
     /// so it is written every so often rather than every install; the load rebuilds from the slabs
     /// when what it reads does not match them.
@@ -2805,6 +2810,7 @@ impl BlockStore {
                 write_offset,
                 next_block_id,
                 slabs,
+                lazy_import_owners: BTreeMap::new(),
                 slab_manifest_reconciled_on_open,
                 slabs_skipped_reinspection_on_open,
                 open_file_bytes_read,
@@ -3048,7 +3054,12 @@ impl BlockStore {
             // `reserve_lazy_checkpoint_range` then seals; that stale empty descriptor must be
             // overwritten with the checkpoint's real slab metadata, not skipped) a complete
             // SEALED descriptor so accounting is correct before any fetch.
-            let descriptor = BlockStoreSlabDescriptor {
+            // THE DESCRIPTOR STAYS UNOWNED INSIDE THE STORE. Its owner index, reclaim gates, victim pick,
+            // slab paths and manifest all read this field, and a slab with no file yet must not enter any
+            // of them as the shard's own. The importing shard is kept beside it (`lazy_import_owners`)
+            // and shown by `slab_descriptors`, which is where ownership is reported.
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut descriptor = BlockStoreSlabDescriptor {
                 stored_slab_id: slab.block_slab_id,
                 block_slab_id: slab.block_slab_id,
                 owner_shard_id: None,
@@ -3066,6 +3077,16 @@ impl BlockStore {
                 first_error: None,
             };
             if inner.slabs.protected(slab.block_slab_id) { continue; }
+            if let Some(owner) = slab.owner_shard_id {
+                inner.lazy_import_owners.insert(slab.block_slab_id, owner);
+            }
+            // Planted: the owner goes into the descriptor itself, which puts an unfetched slab in the
+            // shard's owned set (`an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim`
+            // must fail).
+            #[cfg(test)]
+            if std::env::var_os("TS_PLANT_LAZY_OWNER_IN_DESCRIPTOR").is_some() {
+                descriptor.owner_shard_id = slab.owner_shard_id;
+            }
             if inner.slabs.get(&slab.block_slab_id).as_deref() != Some(&descriptor) {
                 inner.note_quarantine_scan_change();
                 inner.delayed_destroy_earliest_unix_ms = None;
