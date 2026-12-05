@@ -744,7 +744,15 @@ fn settled(dir: &std::path::Path) -> DataNodeRuntime {
 /// term is itself gated on `min_undumped_wal_bytes > 0`, so 0 disables it, same as OFF.
 fn settled_with(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     let runtime = seeded_keys(dir, keys);
-    let settle_options = StorageManagerOptions { min_undumped_wal_records: 0, ..StorageManagerOptions::default() };
+    // Also lifts the per-round dump cap (`0` means "every dirty bucket, uncapped" -- see
+    // `selected_dirty_bucket_count`'s own match arm): the production default caps a round at 200
+    // buckets, so 12 settle rounds could clear at most 2,400 of 100,000 -- the gate opening is not
+    // enough by itself at this scale.
+    let settle_options = StorageManagerOptions {
+        min_undumped_wal_records: 0,
+        max_dump_buckets_per_round: 0,
+        ..StorageManagerOptions::default()
+    };
     for _ in 0..12 {
         let report = runtime.run_storage_manager_once_with_report_details(
             1, settle_options.clone(), false,
