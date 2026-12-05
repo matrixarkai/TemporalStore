@@ -783,7 +783,10 @@ jobs:
             durable_log::tests::a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call \
             durable_log::tests::a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another \
             durable_log::tests::a_tail_reader_sees_the_inflight_prefix_and_later_buffer_without_waiting_for_storage \
-            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark
+            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark \
+            durable_log::tests::an_append_outside_its_reserved_physical_range_never_becomes_durable \
+            durable_log::tests::rolled_append_receipts_use_the_installed_header_and_preserve_record_ids \
+            durable_log::tests::displaced_append_receipts_wake_commit_waiters_and_leave_peer_streams_free
           do
             log=/tmp/pending-record-buffers/test-$count.log
             cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
@@ -795,7 +798,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
             count=$((count + 1))
           done
-          [ "$count" -eq 10 ]
+          [ "$count" -eq 13 ]
 
       - name: Retain pending record buffer controls
         if: always()

@@ -869,6 +869,7 @@ impl Inner {
             state.inflight = size;
             state.inflight_end = end;
             let key = state.segment_key.clone();
+            let physical_start = state.segment_physical;
             let bytes = state.buffer.copy_range(0, size)
                 .expect("the selected flush prefix remains buffered");
             drop(state);
@@ -902,7 +903,18 @@ impl Inner {
                     gate();
                 }
             }
-            let result = self.append_to_storage(key, &bytes);
+            let physical_start = installed.as_ref().map_or(physical_start, |segment| segment.physical);
+            let result = match physical_start.checked_add(size as u64) {
+                Some(expected_end) => self.append_to_storage(key, &bytes).and_then(|actual_end| {
+                    if actual_end == expected_end {
+                        Ok(actual_end)
+                    } else {
+                        Err(fenced(key, format!(
+                            "append ended at {actual_end}, not the reserved physical end {expected_end}")))
+                    }
+                }),
+                None => Err(fenced(key, "the reserved physical append range overflows")),
+            };
             let mut in_flight = in_flight;
             in_flight.armed = false;
             state = self.lock();
@@ -912,13 +924,13 @@ impl Inner {
             }
             state.inflight = 0;
             match result {
-                Ok(_) => {
+                Ok(actual_end) => {
                     state.roll_required = false;
                     let end = state.inflight_end;
                     let crossed = state.durable.length / BS != end.length / BS;
                     let truncated = if crossed { end.truncated } else { state.durable.truncated };
                     state.durable = Position { truncated, ..end };
-                    state.segment_physical += size as u64;
+                    state.segment_physical = actual_end;
                     state.buffer.consume(size);
                     while state.delimiters.front().is_some_and(|point| point.length <= end.length) {
                         state.delimiters.pop_front();
