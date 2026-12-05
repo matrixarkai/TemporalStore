@@ -91,6 +91,11 @@ pub trait ObjectStore: Send + Sync {
         })
     }
     async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError>;
+    /// Current observed object size, not a durability receipt or retention capability.
+    /// Backends without metadata support retain their existing full-read behavior.
+    async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
+        Ok(self.get(key).await?.len() as u64)
+    }
     async fn get_range(
         &self,
         key: &str,
@@ -314,6 +319,21 @@ impl MatrixObjectHttpStore {
 
 #[async_trait]
 impl ObjectStore for MatrixObjectHttpStore {
+    async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
+        let client = self.client.clone();
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let length = client.length_or_zero(&key)?;
+            // This SDK reports both absence and an empty object as zero. Resolve that
+            // case through GET, preserving NotFound rather than inventing an empty object.
+            if length == 0 {
+                Ok::<_, ObjectStoreError>(client.get(&key)?.len() as u64)
+            } else {
+                Ok(length)
+            }
+        }).await.map_err(|error| ObjectStoreError::Io(std::io::Error::other(error)))?
+    }
+
     async fn compare_and_swap(
         &self,
         key: &str,
@@ -486,6 +506,17 @@ impl FileObjectStore {
 
 #[async_trait]
 impl ObjectStore for FileObjectStore {
+    async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
+        let path = self.resolve(key)?;
+        match tokio::fs::metadata(path).await {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(ObjectStoreError::NotFound(key.to_owned()))
+            }
+            Err(error) => Err(ObjectStoreError::Io(error)),
+        }
+    }
+
     async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
         let path = self.resolve(key)?;
         if let Some(parent) = path.parent() {
@@ -889,6 +920,13 @@ impl BlockingObjectRead for NetworkedMatrixObject {
 
 #[async_trait]
 impl ObjectStore for NetworkedMatrixObject {
+    async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
+        match self {
+            Self::Gateway(store) => store.object_length(key).await,
+            Self::Direct(store) => store.object_length(key).await,
+        }
+    }
+
     async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
         match self {
             Self::Gateway(store) => store.put(key, bytes).await,
@@ -991,6 +1029,10 @@ impl ObjectStore for NetworkedMatrixObject {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "object_store_length_tests.rs"]
+mod length_tests;
 
 #[cfg(test)]
 mod tests {
