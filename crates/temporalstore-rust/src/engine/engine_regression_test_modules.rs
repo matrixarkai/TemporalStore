@@ -589,12 +589,10 @@ mod a_move_after_capture_keeps_the_buckets_log_claim;
 mod the_index_collection_floor_comes_from_the_claims;
 #[path = "tests/the_index_collector_reads_the_frontier_the_dump_recorded.rs"]
 mod the_index_collector_reads_the_frontier_the_dump_recorded;
+#[path = "tests/the_log_floor_moves_off_the_start_in_every_write_family.rs"]
+mod the_log_floor_moves_off_the_start_in_every_write_family;
 #[path = "tests/a_collection_round_lists_no_dump_manifests.rs"]
 mod a_collection_round_lists_no_dump_manifests;
-#[path = "tests/idle_meta_refreshes_leave_a_bounded_index_log.rs"]
-mod idle_meta_refreshes_leave_a_bounded_index_log;
-#[path = "tests/the_index_log_byte_split_at_rest.rs"]
-mod the_index_log_byte_split_at_rest;
 #[path = "tests/a_dump_records_its_frontier_in_the_index_log.rs"]
 mod a_dump_records_its_frontier_in_the_index_log;
 

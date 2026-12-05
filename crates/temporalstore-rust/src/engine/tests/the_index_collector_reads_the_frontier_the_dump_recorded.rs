@@ -97,8 +97,10 @@ fn after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims(
     let (reads, passes, _) = collect(&engine);
     assert_eq!((reads, passes), (0, 1), "with nothing recorded the round must read the claims once");
 
-    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+    // The durable dump path: it publishes the checkpoint lifetime a periodic round needs, which a
+    // direct capture does not, so a round after a direct capture declines before its gate.
+    engine.write_ahead_log_store().flush(1).unwrap();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     let frontier = recorded(&engine).expect("the dump clear must record a frontier");
     assert_eq!(frontier.dirty_buckets, 0, "everything was dumped: {frontier:?}");
     assert_eq!(

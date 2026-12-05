@@ -727,10 +727,35 @@ fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
 /// A settled shard: seeded, then given enough loop rounds to dump what the seed wrote and collect
 /// what that freed. Nobody writes to it afterwards.
 fn settled(dir: &std::path::Path) -> DataNodeRuntime {
-    let runtime = seeded_keys(dir, 64);
+    settled_with(dir, 64)
+}
+
+/// The same settling, at a caller-chosen key count: seed, then round until nothing is left dirty.
+///
+/// Settling forces the dump gate open (`min_undumped_wal_records: 0`, which the gate reads as a
+/// floor of 1 record) rather than using `StorageManagerOptions::default()`'s real floors: the
+/// record trigger defaults OFF (`WAL_DUMP_RECORD_TRIGGER_OFF` = `u64::MAX`) and the byte trigger
+/// defaults to 128 MiB, so at small key counts the seeded bytes cross that floor anyway and the
+/// gate opens on its own, but at larger counts with small values (100,000 x 96 B is ~9.6 MB, well
+/// under 128 MiB) neither floor ever trips, nothing is ever dumped, and every later round still
+/// finds the same shard fully dirty. Forcing the gate for settling answers "is the shard actually
+/// idle once it has been dumped", not "does this fixture's byte total happen to clear the
+/// production floor". NOTE: `min_undumped_wal_bytes: 0` does NOT force the gate open -- the byte
+/// term is itself gated on `min_undumped_wal_bytes > 0`, so 0 disables it, same as OFF.
+fn settled_with(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
+    let runtime = seeded_keys(dir, keys);
+    // Also lifts the per-round dump cap (`0` means "every dirty bucket, uncapped" -- see
+    // `selected_dirty_bucket_count`'s own match arm): the production default caps a round at 200
+    // buckets, so 12 settle rounds could clear at most 2,400 of 100,000 -- the gate opening is not
+    // enough by itself at this scale.
+    let settle_options = StorageManagerOptions {
+        min_undumped_wal_records: 0,
+        max_dump_buckets_per_round: 0,
+        ..StorageManagerOptions::default()
+    };
     for _ in 0..12 {
         let report = runtime.run_storage_manager_once_with_report_details(
-            1, StorageManagerOptions::default(), false,
+            1, settle_options.clone(), false,
         );
         assert!(report.status.ok, "{:?}", report.status);
     }
@@ -855,9 +880,19 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
     let young = quarantined
         .storage_manager_pressure_snapshot_with_phase_details(1, &StorageManagerOptions::default(), false, false)
         .0;
+    // The quarantine's bytes are the trash files' own sizes, as the store lists them. Held to that
+    // figure rather than to "above zero", which says nothing about what the files hold.
+    let listed_bytes = quarantined
+        .engine()
+        .block_store()
+        .delayed_destroy_slab_reports()
+        .unwrap_or_default()
+        .iter()
+        .map(|report| report.physical_bytes)
+        .sum::<u64>();
     assert!(
-        young.delayed_destroy_slab_count > 0 && young.reclaimable_physical_bytes > 0,
-        "the loop snapshot does not see the quarantine: {young:?}"
+        young.delayed_destroy_slab_count > 0 && young.reclaimable_physical_bytes == listed_bytes,
+        "the loop snapshot does not see the quarantine (the trash lists {listed_bytes} bytes): {young:?}"
     );
     compare(&quarantined, "quarantined, inside the grace");
     quarantined
@@ -898,5 +933,109 @@ fn a_loop_tick_reads_its_slab_figures_from_memory() {
             runtime.engine().block_store().catalog_slab_rows(1),
             runtime.engine().block_slab_live_tallies(1)
         );
+    }
+}
+
+/// A MEASUREMENT, NOT A GUARD: what a quiet maintenance round costs, and which scans it makes.
+///
+/// A shard that has been settled and is then left alone, 200 production-mode rounds back to back.
+/// It prints the mean time per round and every scan counter that moved, per round. Run with
+/// `--ignored --nocapture`. A counter that moves on every quiet round is a walk the round makes
+/// for nothing.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn quiet_round_cost_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled(dir.path());
+    let before = crate::durability_metrics::snapshot();
+    let rounds = 200u32;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    let total = started.elapsed();
+    let after = crate::durability_metrics::snapshot();
+    println!(
+        "QUIET ROUND PROBE: {rounds} rounds in {:.1} ms, mean {:.1} us per round",
+        total.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1_000_000.0 / f64::from(rounds)
+    );
+    for (name, count) in &after {
+        let moved = count.saturating_sub(before.get(name).copied().unwrap_or(0));
+        if moved > 0 {
+            println!(
+                "QUIET ROUND PROBE: scan {name} moved {moved} over {rounds} rounds ({:.2} per round)",
+                moved as f64 / f64::from(rounds)
+            );
+        }
+    }
+}
+
+/// THE SAME PROBE, AT 100,000 KEYS: whether the quiet-round cost at scale is in the slab figures
+/// (which stay at zero scans per `quiet_round_cost_probe`) or elsewhere. Fewer rounds, because one
+/// round at this size is not free.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn quiet_round_cost_probe_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 100_000);
+    let before = crate::durability_metrics::snapshot();
+    let rounds = 20u32;
+    // VERIFYING THE FIXTURE ITSELF: is the store actually quiet, or still working a dump backlog
+    // the settling rounds' dump cap could not clear? If this is nonzero, the rounds below are
+    // measuring backlog dumping, not an idle tick.
+    let pre = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "QUIET ROUND PROBE 100K: before measured rounds, dirty_bucket_count={} undumped_wal_records={}",
+        pre.dirty_bucket_count, pre.undumped_wal_records
+    );
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    let total = started.elapsed();
+    let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "QUIET ROUND PROBE 100K: after measured rounds, dirty_bucket_count={} undumped_wal_records={}",
+        post.dirty_bucket_count, post.undumped_wal_records
+    );
+    // The per-stage timing the runtime already keeps for itself (`reclaim_wal.*` and the rest),
+    // read after the rounds above instead of threaded through the report, which carries none of
+    // it on this path.
+    for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+        if timing.rounds_executed > 0 {
+            println!(
+                "QUIET ROUND PROBE 100K: stage {name} total {} us over {} rounds ({:.2} us/round), max {} us",
+                timing.total_us,
+                timing.rounds_executed,
+                timing.total_us as f64 / timing.rounds_executed as f64,
+                timing.max_us
+            );
+        }
+    }
+    let after = crate::durability_metrics::snapshot();
+    println!(
+        "QUIET ROUND PROBE 100K: {rounds} rounds in {:.1} ms, mean {:.2} ms per round",
+        total.as_secs_f64() * 1000.0,
+        total.as_secs_f64() * 1000.0 / f64::from(rounds)
+    );
+    for (name, count) in &after {
+        let moved = count.saturating_sub(before.get(name).copied().unwrap_or(0));
+        if moved > 0 {
+            println!(
+                "QUIET ROUND PROBE 100K: scan {name} moved {moved} over {rounds} rounds ({:.2} per round)",
+                moved as f64 / f64::from(rounds)
+            );
+        }
     }
 }
