@@ -629,6 +629,40 @@ jobs:
           path: /tmp/stream-file-writers/
           if-no-files-found: warn
 
+      - name: Follower restore checks segment history and durable coordinates
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/follower-tail-restore
+          count=0
+          for test_name in \
+            durable_log::tests::follower_tail_restore_refuses_changed_layout_without_changing_its_view \
+            durable_log::tests::follower_tail_restore_preserves_segment_history_across_real_rolls \
+            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark \
+            durable_log::tests::follower_tail_restore_refuses_a_checksummed_header_that_replaces_history \
+            durable_log::tests::a_read_only_follower_reads_what_the_writer_made_durable
+          do
+            log=/tmp/follower-tail-restore/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 5 ]
+
+      - name: Retain follower tail restore controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: follower-tail-restore
+          path: /tmp/follower-tail-restore/
+          if-no-files-found: warn
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
