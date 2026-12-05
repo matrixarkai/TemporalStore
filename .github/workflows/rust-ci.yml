@@ -627,6 +627,38 @@ jobs:
           path: /tmp/container-deletion-recovery/
           if-no-files-found: warn
 
+      - name: Context recovery replaces its served base before reclaim
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          export RUST_BACKTRACE=1
+          mkdir -p /tmp/context-catalog-recovery
+          count=0
+          for test_name in \
+            engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_restored_by_replay_is_still_served_after_a_dump_a_trim_and_a_reopen \
+            engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_written_by_a_command_and_dumped_is_still_served_after_a_trim_and_a_reopen
+          do
+            log="/tmp/context-catalog-recovery/test-$count.log"
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 2 ]
+
+      - name: Retain context catalog recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-catalog-recovery
+          path: /tmp/context-catalog-recovery/
+          if-no-files-found: error
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
