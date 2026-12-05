@@ -590,6 +590,45 @@ jobs:
           path: /tmp/container-deletion-recovery/
           if-no-files-found: warn
 
+      - name: Local log streams keep independent file writers
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/stream-file-writers
+          count=0
+          for test_name in \
+            durable_log::tests::file_stream_writers_leave_the_directory_and_other_streams_free \
+            durable_log::tests::file_stream_replacement_invalidates_its_cached_descriptor_and_keeps_the_peer \
+            durable_log::tests::file_stream_seal_delete_and_missing_appends_do_not_leave_writer_slots \
+            durable_log::tests::file_stream_idle_cleanup_keeps_waiters_and_reaps_the_last_alias \
+            durable_log::tests::file_stream_append_retries_a_failed_installed_directory_barrier_before_writing \
+            durable_log::tests::records_written_and_committed_read_back_in_order_from_both_stores \
+            durable_log::tests::a_log_copied_to_another_name_and_another_store_keeps_every_id \
+            durable_log::tests::an_unfinished_record_at_the_tail_is_still_only_a_torn_tail \
+            durable_log::tests::a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment \
+            durable_log::tests::a_stale_fence_stops_the_writer_at_its_next_metadata_step
+          do
+            log=/tmp/stream-file-writers/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 10 ]
+
+      - name: Retain stream file writer controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-file-writers
+          path: /tmp/stream-file-writers/
+          if-no-files-found: warn
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
