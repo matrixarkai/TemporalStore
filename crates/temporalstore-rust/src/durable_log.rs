@@ -1788,6 +1788,12 @@ struct StreamFileWriter {
 
 type StreamFileWriterSlot = Mutex<StreamFileWriter>;
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_IDLE_FILE_WRITER_RETIRE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub struct FileSegments {
     root: PathBuf,
     /// One current segment per stream. The directory never covers file I/O.
@@ -1831,11 +1837,25 @@ impl FileSegments {
     /// All operation aliases are counted under the same directory lock. A waiter keeps its
     /// slot installed; an idle closer drops the last cached descriptor after unlocking.
     fn retire_idle_writer(&self, stream: &Path, slot: Arc<StreamFileWriterSlot>) {
+        #[cfg(test)]
+        BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
         let mut writers = self.writer.lock().expect("segment writer map poisoned");
         if writers.get(stream).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
             if Arc::strong_count(&slot) != 2 {
                 // The directory and another operation still own this slot. Release this
                 // disposable alias before a second finisher can inspect the count.
+                drop(slot);
+                return;
+            }
+            // Idleness was sampled before releasing the operation guard. A later
+            // operation may have installed a writer or left a directory barrier owed.
+            let idle = slot.try_lock().map(|writer| {
+                writer.current.is_none() && !writer.directory_dirty
+            }).unwrap_or(false);
+            if !idle {
                 drop(slot);
                 return;
             }
