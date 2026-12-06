@@ -213,6 +213,50 @@ fn file_stream_append_retries_a_failed_installed_directory_barrier_before_writin
     assert_eq!(FileSegments::new(dir.path()).read(key, 0, 12).unwrap(), b"head-durable");
 }
 
+#[test]
+fn file_stream_stale_idle_cleanup_preserves_a_later_directory_barrier() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| { cell.borrow_mut().take(); });
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(FileSegments::new(dir.path()));
+    let key = "a/segment-0000000001.dat";
+    let arrived = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook_arrived = arrived.clone();
+    let installing = files.clone();
+    let _reset = Reset;
+    BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            hook_arrived.set(true);
+            installing.directory_sync_failures.store(2, std::sync::atomic::Ordering::SeqCst);
+            let error = installing.install(&LogFence::default(), key, b"head").unwrap_err();
+            assert!(matches!(error, LogError::Io { ref detail, .. }
+                if detail == "injected stream directory sync failure"));
+            assert_eq!(installing.read(key, 0, 4).unwrap(), b"head");
+            let (_, slot) = installing.writer_slot(key).unwrap();
+            assert!(slot.lock().unwrap().directory_dirty);
+        }));
+    });
+    // The real missing append observes idle, releases its guard, then the hook
+    // performs the later failed install before this append retires its slot.
+    assert!(files.append(key, b"missing before install").is_err());
+    assert!(arrived.get(), "the actual idle retirement boundary was reached");
+    assert_eq!(files.writer.lock().unwrap().len(), 1, "pending namespace work remains owned");
+    let error = files.append(key, b"must not bypass the barrier").unwrap_err();
+    assert!(matches!(error, LogError::Io { ref detail, .. }
+        if detail == "injected stream directory sync failure"));
+    assert_eq!(files.len(key).unwrap(), 4, "failed barrier retry writes no payload");
+    assert_eq!(files.append(key, b"-durable").unwrap(), 12);
+    let (_, slot) = files.writer_slot(key).unwrap();
+    assert!(!slot.lock().unwrap().directory_dirty);
+    drop(slot);
+    drop(files);
+    assert_eq!(FileSegments::new(dir.path()).read(key, 0, 12).unwrap(), b"head-durable");
+}
+
 fn payload(i: usize) -> Vec<u8> {
     // Sizes that hit the fast path, the slow path, padding and multi-block records.
     let size = match i % 5 {

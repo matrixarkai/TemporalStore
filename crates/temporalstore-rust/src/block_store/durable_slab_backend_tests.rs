@@ -41,6 +41,164 @@ fn new_backend(logs: &Arc<DurableLogs>) -> DurableSlabBackend {
     DurableSlabBackend::new(Arc::clone(logs), SHARD, LogFence::default(), quiet())
 }
 
+#[test]
+fn a_cold_reader_does_not_publish_its_old_view_over_a_new_slab_writer() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *plants::READER_PUBLISH_GATE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
+    }
+    struct Release(Option<mpsc::SyncSender<()>>);
+    impl Release {
+        fn send(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.send();
+        }
+    }
+
+    on_both(|store, logs| {
+        let first = {
+            let seed = new_backend(&logs);
+            let id = seed.append(1, b"before the reader").unwrap();
+            seed.sync(1).unwrap();
+            id
+        };
+        let backend = Arc::new(new_backend(&logs));
+        let identity = Arc::as_ptr(&backend) as usize;
+        let (arrived, arrival) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let released = Mutex::new(released);
+        let parked = Arc::new(AtomicBool::new(false));
+        let visits = Arc::new(AtomicUsize::new(0));
+        let parked_in_hook = Arc::clone(&parked);
+        let visits_in_hook = Arc::clone(&visits);
+        *plants::READER_PUBLISH_GATE.lock().unwrap() = Some(Arc::new(move |candidate| {
+            if candidate != identity {
+                return;
+            }
+            visits_in_hook.fetch_add(1, Ordering::SeqCst);
+            parked_in_hook.store(true, Ordering::SeqCst);
+            arrived.send(()).unwrap();
+            released.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("explicit reader release");
+            parked_in_hook.store(false, Ordering::SeqCst);
+        }));
+        let _reset = Reset;
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| backend.records(1).unwrap());
+            let mut release = Release(Some(release));
+            arrival.recv_timeout(Duration::from_secs(5)).expect("the cold reader opened its storage view");
+            let second = backend.append(1, b"after the reader opened").unwrap();
+            backend.sync(1).unwrap();
+            let peer = backend.append(2, b"peer slab progresses").unwrap();
+            backend.sync(2).unwrap();
+            assert!(parked.load(Ordering::SeqCst), "{store}: both writes completed before reader publication");
+            release.send();
+            assert_eq!(reader.join().unwrap(), vec![
+                (first, b"before the reader".to_vec()),
+                (second, b"after the reader opened".to_vec()),
+            ], "{store}: the writer supersedes the already-open read-only view");
+            let third = backend.append(1, b"after reader publication").unwrap();
+            backend.sync(1).unwrap();
+            assert_eq!(backend.records(1).unwrap(), vec![
+                (first, b"before the reader".to_vec()),
+                (second, b"after the reader opened".to_vec()),
+                (third, b"after reader publication".to_vec()),
+            ], "{store}: future reads never use the superseded cached view");
+            assert_eq!(read(&backend, 2, peer, b"peer slab progresses".len() as u64).unwrap(), b"peer slab progresses");
+        });
+        assert_eq!(visits.load(Ordering::SeqCst), 1, "{store}: the actual cold reader was parked exactly once");
+    });
+}
+
+#[test]
+fn removing_a_cached_reader_releases_the_table_before_its_final_drop() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *plants::READER_DROP_GATE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
+    }
+    struct Release(Option<mpsc::SyncSender<()>>);
+    impl Release {
+        fn send(&mut self) {
+            if let Some(sender) = self.0.take() { let _ = sender.send(()); }
+        }
+    }
+    impl Drop for Release {
+        fn drop(&mut self) { self.send(); }
+    }
+
+    on_both(|store, logs| {
+        let first = {
+            let seed = new_backend(&logs);
+            let id = seed.append(1, b"read-only slab").unwrap();
+            seed.sync(1).unwrap();
+            id
+        };
+        let backend = Arc::new(new_backend(&logs));
+        assert_eq!(read(&backend, 1, first, 14).unwrap(), b"read-only slab");
+        let retired = {
+            let handles = backend.handles.lock().unwrap();
+            assert!(handles.writers.is_empty());
+            Arc::downgrade(handles.readers.get(&1).expect("the actual reader was cached"))
+        };
+        assert_eq!(retired.strong_count(), 1, "{store}: only the cache owns the reader");
+        let identity = Arc::as_ptr(&backend) as usize;
+        let (arrived, arrival) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let released = Mutex::new(released);
+        let retired_in_hook = retired.clone();
+        let _reset = Reset;
+        *plants::READER_DROP_GATE.lock().unwrap() = Some(Arc::new(move |candidate| {
+            if candidate != identity { return; }
+            assert_eq!(retired_in_hook.strong_count(), 1, "the detached reader is still owned");
+            arrived.send(()).unwrap();
+            released.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("explicit drop release");
+        }));
+        std::thread::scope(|scope| {
+            let mut release = Release(Some(release));
+            let removal = scope.spawn(|| backend.remove(1));
+            arrival.recv_timeout(Duration::from_secs(5)).expect("the real reader is detached before drop");
+            {
+                let handles = backend.handles.try_lock().expect("reader destruction does not hold the table");
+                assert!(!handles.readers.contains_key(&1));
+            }
+            let (done, completed) = mpsc::sync_channel(1);
+            let peer_backend = &backend;
+            let peer = scope.spawn(move || {
+                let id = peer_backend.append(2, b"independent slab").unwrap();
+                peer_backend.sync(2).unwrap();
+                assert_eq!(read(peer_backend, 2, id, 16).unwrap(), b"independent slab");
+                done.send(()).unwrap();
+            });
+            completed.recv_timeout(Duration::from_secs(5)).expect("a peer finishes before reader drop release");
+            assert_eq!(retired.strong_count(), 1, "{store}: progress precedes actual reader destruction");
+            release.send();
+            peer.join().unwrap();
+            removal.join().unwrap().unwrap();
+        });
+        assert!(retired.upgrade().is_none(), "{store}: the last read-only handle was destroyed");
+        assert!(!backend.exists(1), "{store}: the removed slab stays absent");
+        let reopened = new_backend(&logs);
+        assert_eq!(reopened.records(2).unwrap().into_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(),
+            vec![b"independent slab".to_vec()], "{store}: the peer survives a fresh backend");
+    });
+}
+
 /// Sizes that hit the fast path, the slow path, padding and records spanning several blocks.
 fn record(i: usize) -> Vec<u8> {
     let size = match i % 5 {
