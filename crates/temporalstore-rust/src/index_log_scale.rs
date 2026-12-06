@@ -205,8 +205,8 @@ fn what_one_index_log_append_costs_at_two_corpus_sizes() {
     // THE RESIDUAL, and it is zero.
     //
     // A tolerance would not be a measurement. Every field of the record is byte-identical between
-    // the two fixtures except `sequence`, which is a msgpack unsigned integer and therefore costs
-    // one byte up to 127, two up to 255 and three up to 65,535. Ten times the records is
+    // the two fixtures except `sequence`, which is a protobuf varint and therefore costs
+    // one byte up to 127, two up to 16,383 and three up to 2,097,151. Ten times the records is
     // therefore NOT ten times the bytes, by an amount that is computable in advance -- so compute
     // it, subtract it, and assert what is left over.
     let residual = large.bytes_written as i64
@@ -229,23 +229,13 @@ fn what_one_index_log_append_costs_at_two_corpus_sizes() {
     );
 }
 
-/// What one msgpack unsigned integer costs.
+/// What one protobuf varint costs: one byte per seven bits of the value.
 ///
-/// `rmp_serde` writes a positive fixint up to 127, a `uint8` up to 255, a `uint16` up to 65,535,
-/// and a `uint32` above that. The record's `sequence` is the only field whose value differs
-/// between the two append fixtures, so this is the whole of the difference between them.
-fn msgpack_uint_width(value: u64) -> i64 {
-    if value <= 127 {
-        1
-    } else if value <= 255 {
-        2
-    } else if value <= 65_535 {
-        3
-    } else if value <= u32::MAX as u64 {
-        5
-    } else {
-        9
-    }
+/// The record's `sequence` is the only field whose value differs between the two append fixtures,
+/// so this is the whole of the difference between them.
+fn varint_width(value: u64) -> i64 {
+    let bits = 64 - value.max(1).leading_zeros() as i64;
+    (bits + 6) / 7
 }
 
 /// Bytes the wider sequence numbers of the LARGE fixture are worth, over ten copies of the small
@@ -255,12 +245,17 @@ fn expected_sequence_width_residual(small: u64, large: u64) -> i64 {
         let mut sum = 0i64;
         let mut sequence = 1u64;
         while sequence <= n {
-            sum += msgpack_uint_width(sequence);
+            sum += varint_width(sequence);
             sequence += 1;
         }
         sum
     };
-    total(large) - (large / small) as i64 * total(small)
+    // A routing bucket of zero is not written at all (a protobuf field holding its default is
+    // omitted), which is two bytes less -- tag and value -- for each record whose bucket is zero.
+    // The fixture's bucket is the record's index modulo 64, so that count is computable too.
+    let zero_buckets = |n: u64| -> i64 { ((n + 63) / 64) as i64 };
+    let omitted = 2 * (zero_buckets(large) - (large / small) as i64 * zero_buckets(small));
+    total(large) - (large / small) as i64 * total(small) - omitted
 }
 
 /// WHAT THE LOAD-PATH FOLD HOLDS WHILE IT FOLDS.

@@ -23,6 +23,42 @@ fn summarize_cache_buckets(entries: &[CacheEntryInfo]) -> BTreeMap<u32, StorageC
     buckets
 }
 
+fn read_bucket_gauges(
+    shard: Option<&ShardState>,
+    after: Option<u32>,
+    max: usize,
+    visited: &super::shard_guard::EntriesVisited,
+) -> BucketGaugeSweep {
+    let Some(shard) = shard else {
+        return BucketGaugeSweep::default();
+    };
+    let buckets = &shard.bucket_index.bucket_map;
+    let mut sweep = BucketGaugeSweep {
+        buckets_total: buckets.len(),
+        ..BucketGaugeSweep::default()
+    };
+    let mut remaining = buckets.range_after(after);
+    for (routing_bucket, node) in remaining.by_ref().take(max) {
+        visited.add(1 + node.block_index.len() as u64);
+        sweep.gauges.push(BucketGauge {
+            routing_bucket: *routing_bucket,
+            object_count: node.object_index.object_count() as u64,
+            block_count: node.block_index.len() as u64,
+            block_bytes: node.block_index.values().map(|block| block.address.length()).sum::<u64>(),
+        });
+    }
+    sweep.next_after = if remaining.next().is_some() {
+        sweep.gauges.last().map(|gauge| gauge.routing_bucket)
+    } else {
+        None
+    };
+    sweep
+}
+
+#[cfg(test)]
+#[path = "owner_metrics_cursor_tests.rs"]
+mod owner_metrics_cursor_tests;
+
 impl TemporalEngine {
     /// A BOUNDED, RESUMABLE SWEEP OF PER-BUCKET GAUGES: at most `max` buckets after `after`, in
     /// routing order, each with how many objects and blocks it holds and how many bytes those
@@ -36,39 +72,33 @@ impl TemporalEngine {
         after: Option<u32>,
         max: usize,
     ) -> BucketGaugeSweep {
-        self.shards.with_shard(shard_id, |shard, visited| {
-            let Some(shard) = shard else {
-                return BucketGaugeSweep::default();
-            };
-            let buckets = &shard.bucket_index.bucket_map;
-            let mut sweep = BucketGaugeSweep {
-                buckets_total: buckets.len(),
-                ..BucketGaugeSweep::default()
-            };
-            let mut remaining = buckets.range_after(after);
-            for (routing_bucket, node) in remaining.by_ref().take(max) {
-                // One entry per bucket read; the bucket's own blocks are summed below and charged
-                // too, because that sum is a walk of them.
-                visited.add(1 + node.block_index.len() as u64);
-                sweep.gauges.push(BucketGauge {
-                    routing_bucket: *routing_bucket,
-                    object_count: node.object_index.object_count() as u64,
-                    block_count: node.block_index.len() as u64,
-                    block_bytes: node
-                        .block_index
-                        .values()
-                        .map(|block| block.address.length())
-                        .sum::<u64>(),
-                });
+        self.shards.with_shard(shard_id, |shard, visited| read_bucket_gauges(shard, after, max, visited))
+    }
+
+    /// The cursor belongs to the captured owner, never a reusable shard ID. Its
+    /// mutex serializes gauge scans only; commands and unrelated shards do not take it.
+    pub(crate) fn bucket_gauge_sweep_for_maintenance(&self, shard_id: ShardId, max: usize) -> BucketGaugeSweep {
+        if max == 0 {
+            return BucketGaugeSweep::default();
+        }
+        let Some(owner) = self.shards.handle(shard_id) else {
+            return BucketGaugeSweep::default();
+        };
+        let mut after = owner.lock_metrics_reap_after();
+        self.shards.with_handle_shard(&owner, |shard, visited| {
+            let sweep = read_bucket_gauges(shard, *after, max, visited);
+            if shard.is_some() {
+                *after = sweep.next_after;
             }
-            // Resume after the last bucket read, unless that was the end.
-            sweep.next_after = if remaining.next().is_some() {
-                sweep.gauges.last().map(|gauge| gauge.routing_bucket)
-            } else {
-                None
-            };
             sweep
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn metrics_reap_cursor_for_test(&self, shard_id: ShardId) -> Option<u32> {
+        let owner = self.shards.handle(shard_id)?;
+        let after = *owner.lock_metrics_reap_after();
+        after
     }
 
     /// WHAT THE SERVED HASH READ HAS SEEN OF ITS TWO SOURCES, read off the counters the read

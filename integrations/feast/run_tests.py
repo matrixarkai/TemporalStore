@@ -54,6 +54,9 @@ except Exception:
 WIRE_FLOOR = 7
 COMMAND_FLOOR_WITH_FEAST = 29
 COMMAND_FLOOR_WITHOUT_FEAST = 12
+# The command client's protobuf bodies are pinned against bytes the schema's own encoder produced.
+# Pure standard library, so the floor does not move with Feast.
+COMMAND_WIRE_FLOOR = 10
 
 # The conformance tier needs a running data node, so a skip is legitimate where
 # there is none -- this runner is standard-library-only on purpose and must not
@@ -185,6 +188,22 @@ def main() -> int:
         problems.append(
             f"command tier executed {command_executed} tests, "
             f"expected at least {command_floor}"
+        )
+
+    wire_cmd_executed, wire_cmd_failed = run_unittest_style(
+        os.path.join(HERE, "feast_temporalstore_command", "tests", "test_wire.py"),
+        "test_command_wire",
+    )
+    print(
+        f"test_command_wire: executed {wire_cmd_executed}, "
+        f"failed {wire_cmd_failed}, floor {COMMAND_WIRE_FLOOR}"
+    )
+    if wire_cmd_failed:
+        problems.append(f"{wire_cmd_failed} command wire test(s) failed")
+    if wire_cmd_executed < COMMAND_WIRE_FLOOR:
+        problems.append(
+            f"command wire tier executed {wire_cmd_executed} tests, "
+            f"expected at least {COMMAND_WIRE_FLOOR}"
         )
 
     # -- the conformance tier, which is ALLOWED to skip -----------------------

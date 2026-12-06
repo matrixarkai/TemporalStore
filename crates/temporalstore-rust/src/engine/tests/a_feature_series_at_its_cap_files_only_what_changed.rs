@@ -320,6 +320,20 @@ fn log(engine: &TemporalEngine) -> Vec<crate::wal::WriteAheadLogRecord> {
         .collect()
 }
 
+/// Every delta record of the shard's index log, with the wall-clock fields set to zero: the
+/// meta's `timestamp_ms` and each slab entry's created and updated times.
+fn index_records_without_clocks(engine: &TemporalEngine) -> Vec<crate::index_log::IndexDeltaRecord> {
+    let mut records = engine.index_log_store().read_delta_records(1, 0).unwrap();
+    for meta in records.iter_mut().filter_map(|record| record.meta.as_mut()) {
+        meta.timestamp_ms = 0;
+        for slab in &mut meta.slabs {
+            slab.created_unix_ms = None;
+            slab.updated_unix_ms = None;
+        }
+    }
+    records
+}
+
 #[test]
 fn the_old_and_the_new_filing_store_the_same() {
     crate::storage_clock::with_fixed_time(1_796_238_087_000, assert_filing_stores_match);
@@ -327,6 +341,29 @@ fn the_old_and_the_new_filing_store_the_same() {
 
 fn assert_filing_stores_match() {
     const BOUND: usize = 40;
+    const CLOCK: u64 = 1_700_000_000_000;
+    let _clock = crate::test_clock::pin_now_ms(CLOCK);
+    {
+        let _nested = crate::test_clock::pin_now_ms(CLOCK + 1);
+        assert_eq!(crate::test_clock::now_ms(), Some(CLOCK + 1));
+    }
+    assert_eq!(crate::test_clock::now_ms(), Some(CLOCK));
+    {
+        let root = tempfile::tempdir().unwrap();
+        let wal = crate::wal::LocalWriteAheadLogStore::new(root.path());
+        wal.disable_background_flush_for_test();
+        let (record, id) = wal.append_with_sync_reporting(91,
+            Command::StringSet { key: "clock-input".into(), value: vec![7; 16] }, false).unwrap();
+        assert!(record.outcomes.is_empty());
+        assert_eq!(record.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(CLOCK));
+        wal.flush(91).unwrap();
+        let bytes = wal.read_frame_at_log_id(91, id).unwrap().unwrap();
+        let stored = crate::wal::decode_wal_line(&bytes).unwrap();
+        assert!(stored.outcomes.is_empty());
+        assert_eq!(stored.command, record.command);
+        assert_eq!(stored.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(CLOCK),
+            "the command-replay wire path must retain the actual supplied clock");
+    }
     let dir_old = tempfile::tempdir().unwrap();
     let dir_new = tempfile::tempdir().unwrap();
     let old = open(dir_old.path(), BOUND);
@@ -356,12 +393,26 @@ fn assert_filing_stores_match() {
     assert_eq!(old_log.len(), new_log.len());
     assert!(old_log.len() >= 150, "the log holds {} records", old_log.len());
     let mut outcome_items = 0usize;
+    let mut elided_clocks = 0usize;
     for (n, (a, b)) in old_log.iter().zip(&new_log).enumerate() {
+        // Outcome replay uses recorded absolute effects; only command replay reads this stamp.
+        let expected = if a.outcomes.is_empty() { CLOCK } else { 0 };
+        elided_clocks += usize::from(!a.outcomes.is_empty());
+        assert_eq!(a.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(expected), "old record {n}");
+        assert_eq!(b.metadata.as_ref().map(|meta| meta.timestamp_ms), Some(expected), "new record {n}");
         assert_eq!(a.outcomes, b.outcomes, "record {n}: the outcome items differ");
         assert_eq!(a.command, b.command, "record {n}: the command differs");
         outcome_items += a.outcomes.len();
     }
     assert!(outcome_items > 400, "only {outcome_items} outcome items were compared");
+    assert!(elided_clocks > 0, "the actual outcome-only clock-elision path must run");
+    for engine in [&old, &new] {
+        let meta: Vec<_> = engine.index_log_store.read_delta_records(1, 0).unwrap()
+            .into_iter().filter_map(|record| record.meta).collect();
+        assert!(!meta.is_empty(), "the clock control must exercise real Index metadata");
+        assert!(meta.iter().all(|item| item.timestamp_ms == CLOCK),
+            "both engines must encode the same supplied metadata clock");
+    }
     // THE FILES: the index log the writes appended (every delta record, key-state blobs and
     // all) and the block slabs, byte for byte.
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
@@ -377,6 +428,15 @@ fn assert_filing_stores_match() {
             continue;
         }
         let other = &new_files[name];
+        // The index log's meta records stamp the wall clock (`MetaItem::timestamp_ms`, and the
+        // slab entries' created/updated times), so two runs differ in those bytes. A log that
+        // differs is held to the same length here and compared record by record, clocks
+        // cleared, below.
+        if name.starts_with("indexes/indexlogs/") && bytes != other {
+            assert_eq!(bytes.len(), other.len(), "{name}: the logs differ in length");
+            compared_bytes += bytes.len();
+            continue;
+        }
         let at = bytes.iter().zip(other).position(|(a, b)| a != b);
         assert!(
             at.is_none() && bytes.len() == other.len(),
@@ -387,14 +447,16 @@ fn assert_filing_stores_match() {
         compared_bytes += bytes.len();
     }
     assert!(compared_bytes > 100_000, "only {compared_bytes} bytes of files were compared");
+    let (old_records, new_records) = (index_records_without_clocks(&old), index_records_without_clocks(&new));
+    assert!(!old_records.is_empty(), "the index log decoded to no records");
+    assert_eq!(old_records, new_records, "the index logs hold different records");
     let index_log_bytes: usize = old_files
         .iter()
         .filter(|(name, _)| name.starts_with("indexes"))
         .map(|(_, bytes)| bytes.len())
         .sum();
     assert!(index_log_bytes > 50_000, "the index log held only {index_log_bytes} bytes");
-    // AND AFTER A FLUSH, the stored index image. (The flush stamps a time into the image, so a
-    // difference is reported with where it is rather than failing on the stamp alone.)
+    // The same input clock remains pinned through the full-image flush as well.
     old.flush_shard_index(1);
     new.flush_shard_index(1);
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
@@ -402,11 +464,18 @@ fn assert_filing_stores_match() {
     let differing: Vec<&String> = old_files
         .iter()
         .filter(|(name, bytes)| {
-            !name.starts_with("cache") && !name.ends_with("slab_manifest.pb") && new_files[*name] != **bytes
+            !name.starts_with("cache")
+                && !name.ends_with("slab_manifest.pb")
+                // The index log's meta records stamp the clock; it is compared decoded, below.
+                && !name.starts_with("indexes/indexlogs/")
+                && new_files[*name] != **bytes
         })
         .map(|(name, _)| name)
         .collect();
     assert!(differing.is_empty(), "after a flush these files differ: {differing:?}");
+    let (old_records, new_records) = (index_records_without_clocks(&old), index_records_without_clocks(&new));
+    assert!(!old_records.is_empty(), "the index log decoded to no records after the flush");
+    assert_eq!(old_records, new_records, "after a flush the index logs hold different records");
 }
 
 /// Every file under `root`, by path relative to it.

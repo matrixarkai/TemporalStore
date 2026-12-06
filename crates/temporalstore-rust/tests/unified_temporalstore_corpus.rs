@@ -4131,7 +4131,7 @@ fn verify_storage_cache_replacement_policy_soak(shard_id: u64) {
     );
 
     let target_block_key = string_block_cache_key(&engine, shard_id, "soak-target");
-    let evict_report = engine.apply_storage_eviction(shard_id, 1, 4, true, false);
+    let evict_report = engine.apply_storage_eviction(shard_id, 1, 4, true);
     assert_eq!(evict_report.mode, "evict_cache");
     assert!(evict_report.pressure_gate_open, "{evict_report:?}");
     assert!(
@@ -4230,13 +4230,13 @@ fn verify_storage_cache_replacement_policy_soak(shard_id: u64) {
                 .ok
         );
     }
-    let drop_report = drop_engine.apply_storage_eviction(shard_id + 1, 1, 2, true, true);
-    assert_eq!(drop_report.mode, "delete_drop");
+    let drop_report = drop_engine.apply_storage_eviction(shard_id + 1, 1, 2, true);
+    assert_eq!(drop_report.mode, "evict_cache");
     assert!(drop_report.pressure_gate_open, "{drop_report:?}");
     assert!(!drop_report.selected_victims.is_empty(), "{drop_report:?}");
-    assert!(
-        drop_report.dropped_object_count > 0,
-        "delete/drop eviction mode should drop selected cold objects: {drop_report:?}"
+    assert_eq!(
+        drop_report.dropped_object_count, 0,
+        "eviction must not delete records: {drop_report:?}"
     );
 }
 

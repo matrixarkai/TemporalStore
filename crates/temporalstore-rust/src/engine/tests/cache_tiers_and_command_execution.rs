@@ -382,7 +382,7 @@ fn cache_replacement_policy_soak() {
     });
 
     let cached_pages = engine.cache().entries_for_shard(1);
-    let evict_report = engine.apply_storage_eviction(1, 1, 4, true, false);
+    let evict_report = engine.apply_storage_eviction(1, 1, 4, true);
     assert_eq!(evict_report.mode, "evict_cache");
     assert!(evict_report.pressure_gate_open, "{evict_report:?}");
     assert!(evict_report.pressure_before > 0, "{evict_report:?}");
@@ -497,14 +497,10 @@ fn cache_replacement_policy_soak() {
                 .ok
         );
     }
-    let drop_report = drop_engine.apply_storage_eviction(7, 1, 2, true, true);
-    assert_eq!(drop_report.mode, "delete_drop");
+    let drop_report = drop_engine.apply_storage_eviction(7, 1, 2, true);
+    assert_eq!(drop_report.mode, "evict_cache");
     assert!(drop_report.pressure_gate_open, "{drop_report:?}");
     assert!(!drop_report.selected_victims.is_empty(), "{drop_report:?}");
-    assert!(
-        drop_report.dropped_object_count > 0,
-        "delete/drop eviction mode should drop selected cold objects: {drop_report:?}"
-    );
 }
 
 #[test]
@@ -1516,7 +1512,7 @@ fn eviction_ranks_victims_least_recently_used_first_like_native() {
             },
         });
     }
-    let report = engine.apply_storage_eviction(1, 0, 0, false, false);
+    let report = engine.apply_storage_eviction(1, 0, 0, false);
     assert!(
         report.selected_victims.len() >= 2,
         "expected multiple victim buckets: {report:?}"
@@ -3212,6 +3208,7 @@ fn a_capped_dump_still_reclaims() {
         ranked.sort_unstable();
         let selected = ranked.iter().take(CAP).map(|&(_, bucket)| bucket)
             .collect::<std::collections::BTreeSet<_>>();
+        let index_tail = engine.index_log_store.stats_without_rescan(1).last_sequence;
         let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
             shard_id: 1,
             min_undumped_wal_records: 0,
@@ -3221,22 +3218,27 @@ fn a_capped_dump_still_reclaims() {
         });
         assert!(report.completed && report.errors.is_empty(), "{report:?}");
         let lifecycle = report.lifecycle_report.as_ref().expect("actual dump stage");
-        let manifest = lifecycle.dump_manifest.as_ref().expect("actual durable manifest");
+        let manifest = lifecycle.dump_manifest.as_ref().expect("completed dump");
         assert_eq!(lifecycle.plan.selected_dump_buckets.iter().copied().collect::<std::collections::BTreeSet<_>>(), selected);
         assert_eq!(manifest.bucket_ids.iter().copied().collect::<std::collections::BTreeSet<_>>(), selected);
         assert_eq!(manifest.bucket_ids.len(), selected.len());
         assert!(selected.len() <= CAP);
-        assert!(engine.list_bucket_dump_manifests(1).iter().any(|stored| {
-            stored.manifest_id == manifest.manifest_id && stored.index_bytes == manifest.index_bytes
-        }), "the reported image must actually be persisted");
-
-        // A partial selection still publishes the whole index and every root it can install.
-        let image = crate::engine::decode_index_bytes(&manifest.index_bytes).unwrap();
-        assert_eq!(image.applied_wal_sequence, Some(manifest.wal_sequence));
-        assert_eq!(image.strings().len(), KEYS);
-        for (key, slot) in image.strings().iter() {
-            assert!(key.starts_with("capped-"));
-            assert!(manifest.block_slab_ids.contains(&slot.address().block_slab_id()));
+        let mut persisted = Vec::new();
+        engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+            if record.sequence > index_tail {
+                persisted.push(record);
+            }
+        }).unwrap();
+        let persisted_buckets = persisted.iter().map(|record| record.routing_bucket)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(persisted_buckets, selected, "every selected bucket must have recovery coverage");
+        assert_eq!(persisted.len(), selected.len(), "one record per selected bucket");
+        for record in &persisted {
+            assert_eq!(record.dumped_wal_sequence, manifest.wal_sequence);
+            assert_eq!(record.items.len(), 1, "one live string per selected bucket");
+            let item = &record.items[0];
+            assert!(item.object_key.starts_with("capped-"));
+            assert_eq!(engine.routing_bucket_for_key(1, &item.object_key), record.routing_bucket);
         }
         assert_eq!(engine.wal_resident_block_count(1), 0);
         assert_eq!(engine.persisted_images_wal_floor(1).unwrap(), None);
@@ -3249,13 +3251,24 @@ fn a_capped_dump_still_reclaims() {
         let wal = report.wal_reclaim_report.as_ref().expect("actual WAL reclaim stage");
         let expected_wal = expected.values().map(|&(wal, _)| wal).min()
             .unwrap_or(wal.plan.current_wal_sequence + 1);
-        let expected_index = expected.values().map(|&(_, index)| index).min()
-            .unwrap_or(wal.plan.current_index_log_sequence + 1);
+        // The frontier describes what the dump captured. Its own bucket and metadata records
+        // advance the current index tail after that capture.
+        let expected_index_frontier = expected.values().map(|&(_, index)| index - 1).min()
+            .map_or(index_tail, |frontier| frontier.min(index_tail));
         assert!(wal.plan.safe_to_reclaim && wal.applied, "{wal:?}");
         assert_eq!(wal.plan.retain_from_wal_sequence, expected_wal);
         assert_eq!(wal.plan.durable_bucket_generation_frontier_wal_sequence, expected_wal - 1);
-        assert_eq!(wal.plan.retain_from_index_log_sequence, expected_index);
-        assert_eq!(wal.plan.durable_bucket_generation_frontier_index_log_sequence, expected_index - 1);
+        // Bucket records newer than the base are still required to reopen the shard, even
+        // after their dirty claims have been retired.
+        let base = crate::engine::base_checkpoint_anchor::read(&engine.index_path(1));
+        let mut retained_index = expected_index_frontier + 1;
+        engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+            if record.dumped_wal_sequence > base {
+                retained_index = retained_index.min(record.sequence);
+            }
+        }).unwrap();
+        assert_eq!(wal.plan.retain_from_index_log_sequence, retained_index);
+        assert_eq!(wal.plan.durable_bucket_generation_frontier_index_log_sequence, expected_index_frontier);
         assert!(wal.plan.missing_bucket_generations.is_empty());
         assert_eq!((wal.plan.follower_cursor_block_count, wal.plan.raft_snapshot_block_count), (0, 0));
 
