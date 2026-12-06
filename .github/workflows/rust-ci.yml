@@ -565,6 +565,58 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Sealed WAL reader cache and budget controls
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/wal-point-reader-controls"
+          count=0
+          for selector in \
+            wal::point_readers::tests::sealed_readers_reuse_the_descriptor_without_relisting_or_reopening \
+            wal::point_readers::tests::returned_descriptors_replace_only_the_exact_stored_path \
+            wal::point_readers::tests::a_sealed_descriptor_serves_different_records_inside_its_extent \
+            wal::point_readers::tests::growing_active_segments_do_not_retain_descriptors \
+            wal::point_readers::tests::owned_reclaim_closes_descriptors_before_unlink_and_preserves_survivors \
+            wal::point_readers::tests::replaced_same_length_files_do_not_serve_cached_inode_bytes \
+            wal::point_readers::tests::deleted_sealed_files_are_not_read_through_retained_descriptors \
+            wal::point_readers::tests::stale_directory_generations_force_one_refresh_when_another_writer_rolls \
+            wal::point_readers::tests::reader_cache_keeps_shards_and_store_owners_separate \
+            wal::point_readers::tests::descriptor_count_and_retained_metadata_stay_bounded \
+            wal::point_readers::tests::represented_file_lengths_limit_delayed_external_reclaim \
+            wal::point_readers::tests::compact_directory_reuses_large_listings_without_retaining_descriptors \
+            wal::point_readers::tests::compact_directory_preserves_current_legacy_and_noncanonical_names \
+            wal::point_readers::tests::oversized_alias_metadata_stays_outside_the_directory_cache \
+            wal::point_readers::tests::compact_directory_preserves_non_utf8_root_paths \
+            wal::point_readers::budget_tests::every_aggregate_dimension_rejects_excess_and_returns_on_drop \
+            wal::point_readers::budget_tests::idle_descriptors_and_queue_capacity_are_bounded_across_owners \
+            wal::point_readers::budget_tests::represented_extents_do_not_multiply_with_shard_count \
+            wal::point_readers::budget_tests::denied_reader_bookkeeping_releases_the_new_queue_allocation \
+            wal::point_readers::budget_tests::directory_reservation_follows_last_arc_and_failed_admission_bypasses \
+            wal::point_readers::budget_tests::concurrent_reservations_cannot_overbook_the_store
+          do
+            log="$RUNNER_TEMP/wal-point-reader-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          test "$count" -eq 21
+
+      - name: Retain sealed WAL reader controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-point-reader-controls
+          path: ${{ runner.temp }}/wal-point-reader-controls/
+          if-no-files-found: error
+
       - name: Dump retained log-page checks
         timeout-minutes: 10
         run: |
