@@ -25,6 +25,26 @@ pub(super) struct ResidentStringCapture {
     pub(super) end: u32,
 }
 
+struct PreparedResidentStringPage {
+    key: std::sync::Arc<str>,
+    previous: crate::block_store::ElementEntry,
+    written: crate::block_store::ElementEntry,
+    object_id: u64,
+    routing_bucket: u32,
+}
+
+pub(super) struct PreparedResidentStringPages {
+    shard_id: ShardId,
+    handle: super::shard_state_registry::ShardStateHandle<ShardState>,
+    pages: Vec<PreparedResidentStringPage>,
+}
+
+impl PreparedResidentStringPages {
+    pub(super) fn len(&self) -> usize {
+        self.pages.len()
+    }
+}
+
 /// What a re-point frees in the resident store: the log-resident address the value had (its
 /// ticket offset and length on the log sentinel) and the routing slot it was filed under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3406,6 +3426,69 @@ impl TemporalEngine {
         self.materialize_selected_resident_blocks(shard_id, None, wanted, before_publish)
     }
 
+    pub(super) fn prepare_resident_string_pages_in_buckets(
+        &self,
+        shard_id: ShardId,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> Option<PreparedResidentStringPages> {
+        let scope = (!buckets.is_empty()).then_some(buckets);
+        let capture = self.capture_selected_resident_string_blocks(shard_id, scope, |_| true)?;
+        let mut pages = Vec::new();
+        for (key, previous, object_id) in capture.addresses {
+            let routing_bucket = super::hashing::block_routing_bucket(
+                &key, capture.start, capture.end,
+            );
+            if let Some(written) = self.copy_resident_string_page(
+                shard_id, &key, &previous, object_id, routing_bucket,
+            ) {
+                pages.push(PreparedResidentStringPage {
+                    key, previous, written, object_id, routing_bucket,
+                });
+            }
+        }
+        Some(PreparedResidentStringPages { shard_id, handle: capture.handle, pages })
+    }
+
+    /// Called only after the selected page writer's durability barrier succeeds.
+    pub(super) fn publish_prepared_resident_string_pages(
+        &self,
+        prepared: PreparedResidentStringPages,
+    ) -> usize {
+        let shard_id = prepared.shard_id;
+        let mut moved = 0;
+        for page in prepared.pages {
+            self.shards.with_handle_state_mut(&prepared.handle, |state| {
+                if let Some(shard) = state {
+                    if self.repoint_resident_string(
+                        shard_id, shard, &page.key, &page.previous, page.written,
+                        page.object_id, page.routing_bucket,
+                    ).is_some() {
+                        moved += 1;
+                    }
+                }
+            });
+        }
+        moved
+    }
+
+    fn copy_resident_string_page(
+        &self,
+        shard_id: ShardId,
+        key: &std::sync::Arc<str>,
+        address: &crate::block_store::ElementEntry,
+        object_id: u64,
+        routing_bucket: u32,
+    ) -> Option<crate::block_store::ElementEntry> {
+        let bytes = super::read_block_bytes(
+            &self.cache.for_shard(shard_id), &self.block_store, shard_id, address,
+            BlockIdentity::of(shard_id, "string", key, None), Some(routing_bucket),
+        )?;
+        super::append_value(
+            &self.cache.for_shard(shard_id), &self.block_store, shard_id, &bytes,
+            Some(object_id), None, Some(routing_bucket), false,
+        ).ok()
+    }
+
     fn materialize_selected_resident_blocks(
         &self,
         shard_id: ShardId,
@@ -3428,30 +3511,8 @@ impl TemporalEngine {
                 start_routing_bucket,
                 end_routing_bucket,
             );
-            // Read it the way a reader here would -- through the registry that still works in
-            // this process -- and write it where anyone can find it.
-            let Some(bytes) = super::read_block_bytes(
-                &self.cache.for_shard(shard_id),
-                &self.block_store,
-                shard_id,
-                &address,
-                // This loop walks `shard.strings`, whose blocks ARE their whole object. The same
-                // identity `object_id` above was derived from, now stated as one value rather than
-                // computed once for the filter and again inside the read.
-                BlockIdentity::of(shard_id, "string", &key, None),
-                Some(routing_bucket),
-            ) else {
-                continue;
-            };
-            let Ok(durable) = super::append_value(
-                &self.cache.for_shard(shard_id),
-                &self.block_store,
-                shard_id,
-                &bytes,
-                Some(object_id),
-                None,
-                Some(routing_bucket),
-                false,
+            let Some(durable) = self.copy_resident_string_page(
+                shard_id, &key, &address, object_id, routing_bucket,
             ) else {
                 continue;
             };

@@ -18,6 +18,15 @@ use super::*;
 
 const KEYS: usize = 48;
 
+struct ResetPageSyncHook;
+impl Drop for ResetPageSyncHook {
+    fn drop(&mut self) {
+        super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    }
+}
+
 fn open(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
@@ -142,6 +151,94 @@ fn completing_dump_moves_only_its_selected_string_buckets() {
         engine.apply_storage_wal_reclaim(plan);
     }
     assert!(lost(&open(dir.path())).is_empty(), "selected or retained String values did not reopen");
+}
+
+#[test]
+fn failed_page_barrier_leaves_string_addresses_and_sources_unchanged() {
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = std::sync::Arc::new(open(dir.path()));
+        write_all(&engine);
+        engine.flush_shard_index(1);
+        let before = engine.block_store.stats().bytes_written;
+        let addresses = engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            (0..KEYS).map(|item| state.string_address(&key(item)).unwrap()).collect::<Vec<_>>()
+        });
+        let _reset = ResetPageSyncHook;
+        let captured = engine.clone();
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = observed.clone();
+        super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                assert!(captured.block_store.stats().bytes_written > before);
+                assert_eq!(captured.wal_resident_block_count(1), KEYS);
+                captured.shards.with_state(1, |state| {
+                    let state = state.unwrap();
+                    for item in 0..KEYS {
+                        assert_eq!(state.string_address(&key(item)).as_ref(), Some(&addresses[item]));
+                    }
+                });
+                entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(Status::error("test_page_barrier_failed", "injected page barrier failure"))
+            }));
+        });
+        let error = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true)
+            .err().expect("the injected page barrier succeeded");
+        assert_eq!(error.message, "injected page barrier failure");
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(engine.wal_resident_block_count(1), KEYS);
+        assert!(lost(&engine).is_empty());
+    }
+    assert!(lost(&open(dir.path())).is_empty(), "failed page barrier lost original sources");
+}
+
+#[test]
+fn post_copy_overwrite_and_delete_win_before_page_installation() {
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    let check = |engine: &TemporalEngine| {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: key(0) },
+        });
+        assert!(matches!(response.response,
+            CommandResponse::Bytes { value: Some(ref bytes) } if bytes == b"newer-than-prepared-page"));
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: key(1) },
+        });
+        assert!(matches!(response.response, CommandResponse::Bytes { value: None }));
+        assert_eq!(lost(engine), vec![key(0), key(1)]);
+    };
+    {
+        let engine = std::sync::Arc::new(open(dir.path()));
+        write_all(&engine);
+        let captured = engine.clone();
+        let _reset = ResetPageSyncHook;
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = observed.clone();
+        super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(captured.wal_resident_block_count(1), KEYS,
+                    "a page address became visible before the page barrier");
+                for command in [
+                    Command::StringSet { key: key(0), value: b"newer-than-prepared-page".to_vec() },
+                    Command::CommonDelete { key: key(1) },
+                ] {
+                    let response = captured.execute(ExecuteRequest { shard_id: 1, command });
+                    assert!(response.status.ok, "{:?}", response.status);
+                }
+                entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }));
+        });
+        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+        check(&engine);
+        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+        engine.apply_storage_wal_reclaim(plan);
+    }
+    check(&open(dir.path()));
 }
 
 /// Writes, dumps and reclaims with the floor as built or planted, then reopens. Returns the keys the

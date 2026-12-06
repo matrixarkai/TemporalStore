@@ -7,6 +7,8 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static BEFORE_DUMP_STRING_PAGE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce() -> Result<(), Status>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Dump manifest listings that could not be read where the answer feeds a collection live set.
@@ -459,26 +461,35 @@ impl TemporalEngine {
         // their only copy once this manifest is published. Only a completing dump moves, and only
         // for the buckets it captures. See `materialize_resident_container_blocks_in_buckets`.
         //
-        // Strings follow the same page-writing boundary: copy only the selected buckets' resident
-        // values, retain the source-record claim, and sync the new pages before capture. The mover
-        // conditionally installs each address, so a concurrent overwrite or delete wins.
+        // Keep String page replacements detached until the page barrier succeeds. Source
+        // registrations remain live throughout copying and sync; conditional installation then
+        // rejects an intervening overwrite, deletion, or owner replacement.
         if completion.is_some() && !bulk_capture {
             #[cfg(test)]
             super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
-            let strings_moved =
-                self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets);
+            let string_pages =
+                self.prepare_resident_string_pages_in_buckets(shard_id, &selected_buckets);
+            let strings_written = string_pages.as_ref().map_or(0, |pages| pages.len());
             // A DIRTY CONTROL-STATE KEY'S SERIES IS WRITTEN HERE, not on the write path, so the image
             // below names a block for it. See `write_control_state_series_in_buckets`.
-            let moved = strings_moved
+            let moved = strings_written
                 + self.materialize_resident_container_blocks_in_buckets(shard_id, &selected_buckets)
                 + self.write_control_state_series_in_buckets(shard_id, &selected_buckets);
             // The block copies are durable before anything else runs on the dropped registrations.
             // The publication barrier below would also cover them, but the order it relies on --
             // no log reclaim between the move and the publish -- is not this function's to promise.
             if moved > 0 {
+                #[cfg(test)]
+                BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
+                    let hook = cell.borrow_mut().take();
+                    hook.map_or(Ok(()), |hook| hook())
+                })?;
                 self.block_store.sync_durable_shard(shard_id).map_err(|err| {
                     Status::error("slot_dump_failed", format!("block durability barrier failed after moving log-resident values: {err}"))
                 })?;
+            }
+            if let Some(pages) = string_pages {
+                self.publish_prepared_resident_string_pages(pages);
             }
         }
         dump_phases.enter("dump: capture checkpoint (clone under read guard)");
