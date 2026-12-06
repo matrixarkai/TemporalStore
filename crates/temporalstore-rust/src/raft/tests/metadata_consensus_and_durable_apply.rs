@@ -2849,6 +2849,40 @@ fn r3_replica_with_applied_below_commit_does_not_serve_unapplied_as_fresh() {
     );
 }
 
+#[test]
+fn point_read_fast_path_requires_an_applied_local_leader() {
+    let cluster = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    let leader = cluster.leader_id();
+    let follower = [1, 2, 3].into_iter().find(|id| *id != leader).unwrap();
+    let command = Command::StringGet { key: "k".into() };
+    cluster
+        .propose(Command::StringSet { key: "k".into(), value: b"v1".to_vec() })
+        .unwrap();
+
+    assert_eq!(
+        cluster.try_read_point_from_ready_leader(follower, command.clone()).unwrap_err(),
+        command
+    );
+    let frontier = cluster.commit_index(leader).unwrap();
+    assert!(frontier > 0);
+    cluster.set_applied_index_for_test(leader, frontier - 1).unwrap();
+    assert_eq!(
+        cluster.try_read_point_from_ready_leader(leader, command.clone()).unwrap_err(),
+        command
+    );
+
+    cluster.set_applied_index_for_test(leader, frontier).unwrap();
+    let reply = cluster.try_read_point_from_ready_leader(leader, command.clone()).unwrap();
+    assert!(reply.status.ok);
+    assert_eq!(reply.response, CommandResponse::Bytes { value: Some(b"v1".to_vec()) });
+
+    cluster.step_down_local(leader).unwrap();
+    assert_eq!(
+        cluster.try_read_point_from_ready_leader(leader, command.clone()).unwrap_err(),
+        command
+    );
+}
+
 /// R5: promotion goes through a durable per-term quorum vote round. A candidate that can only
 /// collect a minority of grants (its peers are partitioned away) cannot elect itself, so two
 /// disjoint partitions can never both promote a leader.
