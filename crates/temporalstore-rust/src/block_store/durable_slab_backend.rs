@@ -58,6 +58,7 @@ pub(crate) mod plants {
     pub(crate) static PLANT_REMOVE_DELETES_BEFORE_DROPPING_THE_WRITER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// A test holds a read-only open here, after the handle lock is released.
     pub(crate) static READER_OPEN_GATE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+    pub(crate) static READER_PUBLISH_GATE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
 
     pub(crate) fn armed(plant: &'static std::thread::LocalKey<Cell<bool>>) -> bool {
         plant.with(Cell::get)
@@ -156,29 +157,56 @@ impl DurableSlabBackend {
         drop(open);
         let mut handles = self.handles.lock().expect("slab log handles");
         // A reader opened before the writer would not see what the writer appends.
-        handles.readers.remove(&slab_id);
+        let retired_reader = handles.readers.remove(&slab_id);
         handles.known.insert(slab_id);
+        drop(handles);
+        drop(retired_reader);
         Ok(log)
     }
 
     /// The log to read the slab from: its writer if this backend writes it, else a cached read-only
     /// open. The open runs outside the handle lock; a loser of a race drops its extra handle.
     fn reader(&self, slab_id: u64) -> io::Result<Arc<DurableLog>> {
-        let slot = {
+        let (slot, cached) = {
             let handles = self.handles.lock().expect("slab log handles");
-            if let Some(log) = handles.readers.get(&slab_id) {
-                return Ok(Arc::clone(log));
-            }
-            handles.writers.get(&slab_id).cloned()
+            let slot = handles.writers.get(&slab_id).cloned();
+            let cached = if slot.is_none() { handles.readers.get(&slab_id).cloned() } else { None };
+            (slot, cached)
         };
+        if let Some(log) = cached {
+            return Ok(log);
+        }
         if let Some(slot) = slot {
             if let Some(log) = slot.lock().expect("slab writer slot").as_ref() {
                 return Ok(Arc::clone(log));
             }
         }
         let log = self.open_read_only(slab_id)?;
-        let mut handles = self.handles.lock().expect("slab log handles");
-        Ok(Arc::clone(handles.readers.entry(slab_id).or_insert(log)))
+        #[cfg(test)]
+        {
+            let gate = plants::READER_PUBLISH_GATE.lock().expect("reader publish gate").clone();
+            if let Some(gate) = gate {
+                gate(self as *const Self as usize);
+            }
+        }
+        let (slot, cached) = {
+            let mut handles = self.handles.lock().expect("slab log handles");
+            if let Some(slot) = handles.writers.get(&slab_id) {
+                (Some(Arc::clone(slot)), None)
+            } else {
+                let cached = handles.readers.entry(slab_id).or_insert_with(|| Arc::clone(&log));
+                (None, Some(Arc::clone(cached)))
+            }
+        };
+        // A writer may have appeared while the read-only open was in flight. Do not publish
+        // that older snapshot over its invalidation, or queue on its slot under the table lock.
+        if let Some(slot) = slot {
+            if let Some(writer) = slot.lock().expect("slab writer slot").as_ref() {
+                return Ok(Arc::clone(writer));
+            }
+            return Ok(log);
+        }
+        Ok(cached.expect("a reader without a writer is cached"))
     }
 
     /// A read-only open, outside the handle lock.
