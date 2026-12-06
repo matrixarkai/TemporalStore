@@ -68,6 +68,8 @@ pub mod index_log;
 pub mod ingestion;
 pub mod llm_context;
 pub mod durable_log;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod ceph_store;
 pub(crate) mod served_storage;
 pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;
