@@ -685,6 +685,46 @@ jobs:
           path: /tmp/pending-record-buffers/
           if-no-files-found: warn
 
+      - name: Object segment size probes do not fetch nonempty payloads
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/object-length-controls"
+          count=0
+          for spec in \
+            'temporalstore-snapshot object_store::length_tests::nonempty_length_uses_metadata_and_observes_growth_without_get' \
+            'temporalstore-snapshot object_store::length_tests::metadata_zero_does_not_confuse_empty_with_missing' \
+            'temporalstore-snapshot object_store::length_tests::metadata_errors_do_not_fall_back_to_payload_reads' \
+            'temporalstore-snapshot object_store::length_tests::network_wrapper_forwards_metadata_on_both_routes' \
+            'temporalstore-snapshot object_store::length_tests::file_metadata_preserves_growth_empty_missing_and_key_errors' \
+            'temporalstore-snapshot object_store::length_tests::default_length_preserves_existing_get_only_backends' \
+            'temporalstore-rust durable_log::length_tests::object_segment_length_uses_metadata_without_fetching_payload' \
+            'temporalstore-rust durable_log::length_tests::object_segment_length_does_not_turn_missing_into_empty'
+          do
+            read -r package t <<<"$spec"
+            log="$RUNNER_TEMP/object-length-controls/test-$count.log"
+            cargo test --locked --release -p "$package" --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 8 ]
+
+      - name: Retain object length controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: object-length-controls
+          path: ${{ runner.temp }}/object-length-controls/
+          if-no-files-found: error
+
       - name: Queued close preserves the captured durable cut
         timeout-minutes: 10
         run: |
