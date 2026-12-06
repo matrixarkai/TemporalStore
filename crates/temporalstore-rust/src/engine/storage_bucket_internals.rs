@@ -9281,6 +9281,17 @@ pub(super) fn reconcile_timestamped_series_membership_in_place<K, S>(
     K: Ord,
     S: super::timestamped_series::TimestampedSeries,
 {
+    reconcile_timestamped_series_membership_with_current(target, block_derived, |_, _| false);
+}
+
+fn reconcile_timestamped_series_membership_with_current<K, S>(
+    target: &mut BTreeMap<K, S>,
+    block_derived: impl IntoIterator<Item = (K, S)>,
+    keep_current: impl Fn(&K, &ElementEntry) -> bool,
+) where
+    K: Ord,
+    S: super::timestamped_series::TimestampedSeries,
+{
     for (key, block_series) in block_derived {
         match target.get_mut(&key) {
             // PRESENT IN BOTH: the persisted series keeps exactly its own timestamps -- no
@@ -9288,6 +9299,9 @@ pub(super) fn reconcile_timestamped_series_membership_in_place<K, S>(
             // refreshed from the derived view where that view has one. An overwrite, not a build.
             Some(series) => {
                 for (timestamp_ms, address) in series.points_mut() {
+                    if keep_current(&key, address) {
+                        continue;
+                    }
                     if let Some(fresh) = block_series.get(timestamp_ms) {
                         *address = fresh.clone();
                     }
@@ -9428,6 +9442,21 @@ pub(super) fn reconcile_secondary_views(
         .iter()
         .map(|entry| super::live_block_key(&entry.address))
         .collect();
+
+    // A packed log page can retain an overwritten timestamp for its other live points.
+    // Its synthetic address generation is not write order. Keep the captured point's
+    // address only when this same Feature key still files that resident page.
+    let mut live_feature_log_pages = HashMap::<
+        std::sync::Arc<str>, std::collections::HashSet<ElementEntry>,
+    >::new();
+    for entry in &entries {
+        if entry.kind == "feature"
+            && entry.address.block_slab_id() == super::HOT_BLOCK_SLAB_ID
+        {
+            live_feature_log_pages.entry(Arc::clone(&entry.object_key))
+                .or_default().insert(entry.address.clone());
+        }
+    }
 
     if entries.is_empty() {
         return;
@@ -9873,7 +9902,13 @@ pub(super) fn reconcile_secondary_views(
     // can check -- and leaving it would have read as coverage of a decode that no longer happens.
     // The reason the decode no longer happens is written at the combined container arm above.
     if saw_features {
-        reconcile_timestamped_series_membership_in_place(shard.features_mut(), features);
+        reconcile_timestamped_series_membership_with_current(
+            shard.features_mut(), features, |key, address| {
+                live_feature_log_pages.get(key).is_some_and(|pages| {
+                    pages.contains(address)
+                })
+            },
+        );
         // The feature numeric view + rollup are derived from the feature series; drop them so
         // they rebuild lazily from the series reconcile just materialized.
         super::control_rollup::feature_clear_all(shard);

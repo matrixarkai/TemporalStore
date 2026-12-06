@@ -978,10 +978,24 @@ mod tests {
         let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
         assert_eq!(manifest.version, 4);
         assert_eq!(manifest.wal_frames.len(), 2);
+        let captured_points = engine.shards.with_state(1, |state| {
+            state.unwrap().features()["series"].points()
+                .map(|(at, address)| (at, address.clone())).collect::<Vec<_>>()
+        });
         engine.install_bucket_dump_manifest(&manifest).unwrap();
+        engine.shards.with_state(1, |state| {
+            assert_eq!(state.unwrap().features()["series"].points()
+                .map(|(at, address)| (at, address.clone())).collect::<Vec<_>>(),
+                captured_points, "install keeps the captured page of each live timestamp");
+        });
         drop(engine);
         let reopened = engine_at(root.path());
         reopened.load_shard(1);
+        reopened.shards.with_state(1, |state| {
+            assert_eq!(state.unwrap().features()["series"].points()
+                .map(|(at, address)| (at, address.clone())).collect::<Vec<_>>(),
+                captured_points, "reopen cannot choose a stale packed page by generation");
+        });
         let response = reopened.execute(ExecuteRequest {
             shard_id: 1, command: Command::FeatureQuery {
                 key: "series".into(), start_ms: 0, end_ms: 999, count: None,
