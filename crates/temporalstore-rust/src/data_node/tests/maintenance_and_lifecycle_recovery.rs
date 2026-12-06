@@ -8616,6 +8616,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
     const KEYS: usize = 400;
     const ROUNDS: usize = 10;
 
+    let _physical = crate::engine::value_once_in_test(false);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -8629,7 +8630,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
     {
         let engine = runtime.engine();
         for index in 0..KEYS {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
                     key: format!("idleslabs-{index:05}"),
@@ -8637,7 +8638,12 @@ fn an_idle_shard_stops_accumulating_slabs() {
                     value: vec![b'v'; 64],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
+        let live = engine.live_block_slab_ids_all_shards();
+        assert!(!live.is_empty(), "the idle-compaction seed needs actual physical blocks");
+        assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
+            "the idle-compaction seed must not remain in the WAL");
         // Roll, then rewrite HALF: the first slab is left holed -- some live blocks, some dead --
         // which is a stale slab for a few hundred records instead of the gigabyte a natural roll
         // would need, and is a slab compaction can still do something about.
@@ -8647,14 +8653,14 @@ fn an_idle_shard_stops_accumulating_slabs() {
         // compaction to relocate off it, and the relocation hint now correctly declines the round.
         // The assertion this test exists for is unchanged; its denominator
         // (`compacted_rounds > 0`) is what stopped being reachable on the old fixture.
-        engine
+        let rolled = engine
             .block_store()
             // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
             // legacy writer would leave the writes above on the shard's still-open slab.
             .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
         for index in 0..KEYS / 2 {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
                     key: format!("idleslabs-{index:05}"),
@@ -8662,7 +8668,13 @@ fn an_idle_shard_stops_accumulating_slabs() {
                     value: vec![b'w'; 72],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
+        let live = engine.live_block_slab_ids_all_shards();
+        assert!(live.contains(&rolled.previous_block_slab_id),
+            "the sealed source must still contain live records to relocate");
+        assert!(live.contains(&rolled.new_block_slab_id),
+            "the overwritten half must occupy the successor slab");
     }
 
     let slabs_before = runtime
@@ -12543,11 +12555,12 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
     const KEYSPACE: usize = 100;
 
     // One fixture builder, called twice, so the two arms differ in the BUDGET and nothing else.
-    // Seeded the way `can_the_block_gc_garbage_floor_bind` seeds: repeated writes over a small
-    // keyspace with a maintenance round after each batch, which is what leaves behind slabs no
-    // live block points at. Block GC is OFF while seeding so those slabs accumulate instead of
-    // being taken by the same rounds that create them.
+    // Repeated physical writes over a small keyspace, with an explicit owner roll after each
+    // completed seed round. The next batch overwrites all live references on that sealed slab.
+    // This creates the supply independently of the store size threshold and Dump page policy.
+    // Block GC stays off while seeding so that the supply accumulates.
     let seeded = || {
+        let _physical = crate::engine::value_once_in_test(false);
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -12563,19 +12576,28 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
             ..StorageManagerOptions::default()
         };
         let mut written = 0usize;
-        for _ in 0..ROUNDS {
+        for round in 0..ROUNDS {
             let engine = runtime.engine();
             for index in 0..BATCH {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("budget-{:06}", (written + index) % KEYSPACE),
-                        value: vec![b'v'; 96],
+                        value: vec![b'a' + round as u8; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += BATCH;
-            runtime.run_storage_manager_once(1, seed_options.clone());
+            let report = runtime.run_storage_manager_once(1, seed_options.clone());
+            assert!(report.status.ok, "{:?}", report.status);
+            let live = engine.live_block_slab_ids_all_shards();
+            assert!(!live.is_empty(), "physical seed has no live slabs");
+            assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
+                "the budget control needs physical slabs, not log-resident values");
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the actual shard writer between overwrite batches");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
         }
         runtime
     };

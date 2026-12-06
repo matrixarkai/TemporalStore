@@ -7,6 +7,145 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DUMP_WAL_INVENTORY_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+struct DumpWalInventory {
+    entries: Vec<LiveBlockEntry>,
+    valid: bool,
+}
+
+impl DumpWalInventory {
+    fn new() -> Self {
+        Self { entries: Vec::new(), valid: true }
+    }
+
+    fn observe(&mut self, entry: LiveBlockEntry) {
+        if crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
+            self.entries.push(entry);
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.valid = false;
+        self.entries.clear();
+    }
+
+    fn finish(mut self, image: &ShardState) -> Vec<LiveBlockEntry> {
+        if !self.valid {
+            visit_live_block_entries(image, |entry| self.observe(entry));
+        }
+        #[cfg(test)]
+        DUMP_WAL_INVENTORY_WORK.with(|work| {
+            let (reused, rebuilt) = work.get();
+            work.set((reused + usize::from(self.valid), rebuilt + usize::from(!self.valid)));
+        });
+        self.entries
+    }
+}
+
+#[cfg(test)]
+pub(super) fn measure_dump_wal_inventory<T>(run: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    struct Restore((usize, usize));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DUMP_WAL_INVENTORY_WORK.with(|work| work.set(self.0));
+        }
+    }
+    let restore = Restore(DUMP_WAL_INVENTORY_WORK.with(|work| work.replace((0, 0))));
+    let result = run();
+    let work = DUMP_WAL_INVENTORY_WORK.with(std::cell::Cell::get);
+    drop(restore);
+    (result, work)
+}
+
+#[cfg(test)]
+mod wal_inventory_tests {
+    use super::*;
+
+    fn source(root: &Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: "physical".into(), value: vec![3; 64] },
+        }).status.ok);
+        for key in ["resident-a", "resident-b"] {
+            put(&engine, key);
+        }
+        engine.wal_store.flush(1).unwrap();
+        engine
+    }
+
+    fn put(engine: &TemporalEngine, key: &str) {
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![7; 64] },
+        }).status.ok);
+    }
+
+    #[test]
+    fn a_completing_dump_reuses_the_current_wal_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+        let baseline = engine.create_bucket_dump_manifest(1, []).unwrap();
+        engine.validate_bucket_dump_manifest(&baseline).unwrap();
+        assert_eq!(baseline.wal_frames.len(), 2);
+        assert!(baseline.block_slab_ids.iter().copied().any(|id| !crate::wal_record::is_wal_resident(id)));
+        let floor = engine.wal_store.block_retention_floor(1);
+        assert!(floor.is_some());
+        let writes = engine.block_store.stats().bytes_written;
+        let (dump, work) = measure_dump_wal_inventory(||
+            engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap());
+        assert_eq!(work, (1, 0));
+        assert_eq!(dump.wal_frames, baseline.wal_frames);
+        assert_eq!(dump.block_slab_ids, baseline.block_slab_ids);
+        assert_eq!(engine.wal_store.block_retention_floor(1), floor);
+        assert_eq!(engine.block_store.stats().bytes_written, writes);
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for (key, byte) in [("physical", 3), ("resident-a", 7), ("resident-b", 7)] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok, "{:?}", read.status);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![byte; 64]) });
+        }
+    }
+
+    #[test]
+    fn an_invalidated_inventory_rebuilds_from_the_current_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        let (before, _) = engine.capture_shard_checkpoint(1).unwrap();
+        let mut inventory = DumpWalInventory::new();
+        visit_live_block_entries(&before, |entry| inventory.observe(entry));
+        assert_eq!(inventory.entries.len(), 2, "physical rows must not be retained");
+        put(&engine, "resident-c");
+        engine.wal_store.flush(1).unwrap();
+        let (after, _) = engine.capture_shard_checkpoint(1).unwrap();
+        inventory.invalidate();
+        assert!(inventory.entries.is_empty());
+        let (entries, work) = measure_dump_wal_inventory(|| inventory.finish(&after));
+        assert_eq!(work, (0, 1));
+        let expected = collect_live_block_entries(&after).into_iter()
+            .filter(|entry| crate::wal_record::is_wal_resident(entry.address.block_slab_id()))
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(format!("{entries:?}"), format!("{expected:?}"));
+        let proof = engine.read_local_dump_wal_dependencies(
+            1, after.applied_wal_sequence.unwrap(), &after, &entries,
+            super::super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
+        ).unwrap().unwrap();
+        assert_eq!(proof.commitments.len(), 3);
+    }
 }
 
 /// Dump manifest listings that could not be read where the answer feeds a collection live set.
@@ -544,7 +683,8 @@ impl TemporalEngine {
         let mut lifecycle = ObjectLifecycleAccumulator::default();
         let mut legacy_deleted = ObjectLifecycleAccumulator::default();
         let mut coverage_digests = crate::engine::storage_reporting::BucketDigestBuilder::default();
-        // Consume block facts once without retaining a temporary row per field in the shard.
+        let mut wal_inventory = DumpWalInventory::new();
+        // Retain only WAL rows for the later proof, not physical rows in the shard.
         let mut observe_entry = |entry: &LiveBlockEntry| {
             let slab = entry.address.block_slab_id();
             block_slab_ids.insert(slab);
@@ -576,6 +716,7 @@ impl TemporalEngine {
             visit_live_block_entries(&dump_index_state, |entry| {
                 consume(&entry);
                 observe_entry(&entry);
+                wal_inventory.observe(entry);
             });
         });
         let mut bucket_summaries = summaries
@@ -594,6 +735,7 @@ impl TemporalEngine {
         );
         if !retirements.is_empty() {
             captured_bytes = None;
+            wal_inventory.invalidate();
         }
         // THE PER-BUCKET DUMP RECORDS, taken from the same captured state as the image: for each
         // dumped bucket, the blocks and per-key state of the keys it held dirty, and the WAL
@@ -628,6 +770,7 @@ impl TemporalEngine {
             super::storage_bucket_internals::restore_released_buckets_in_checkpoint(
                 &mut dump_index_state, shard_id,
             );
+            wal_inventory.invalidate();
         }
         // Capture first, then sync, then publish. A writer can advance the served index
         // while the barrier runs; capturing afterwards could publish data it did not cover.
@@ -732,7 +875,7 @@ impl TemporalEngine {
         let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
             // A reused bulk image was decoded before capture. A new image
             // was encoded from this completed owned state.
-            let entries = collect_live_block_entries(&dump_index_state);
+            let entries = wal_inventory.finish(&dump_index_state);
             // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
             // so there is no commitment for an installer to compare; what it owes the log is the floor,
             // which stays the lowest placement of the whole image, and a proof that what it rewrites is
