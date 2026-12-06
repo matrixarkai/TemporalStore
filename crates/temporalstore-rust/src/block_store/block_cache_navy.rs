@@ -784,11 +784,7 @@ impl RecoverableNavy {
         namespace: &str,
         key_limit: usize,
     ) -> Result<(Self, bool), CacheError> {
-        if configured_reinsertion_hits().map_err(CacheError::InvalidConfig)? != 0 {
-            return Err(CacheError::InvalidConfig(
-                "Navy hit-based reinsertion requires a temporary cache".into(),
-            ));
-        }
+        let hits = configured_reinsertion_hits().map_err(CacheError::InvalidConfig)?;
         // Caps both the in-memory inventory and the maximum escaped marker size.
         let key_limit = key_limit.min(32768);
         let directory = device.parent().ok_or_else(|| {
@@ -816,21 +812,28 @@ impl RecoverableNavy {
         if unsafe { library.get::<unsafe extern "C" fn(Handle) -> c_int>(b"ts_navy_v1_persist\0") }.is_err() {
             return Err(CacheError::InvalidConfig("Navy recovery needs a bridge with persistence support".into()));
         }
-        if region_bytes != DEFAULT_REGION_BYTES
+        if hits != 0
+            && unsafe { library.get::<OpenReinsertion>(b"ts_navy_v1_open_reinsertion\0") }.is_err()
+        {
+            return Err(CacheError::InvalidConfig(
+                "Navy hit-based reinsertion needs a bridge with reinsertion support".into(),
+            ));
+        }
+        if hits == 0 && region_bytes != DEFAULT_REGION_BYTES
             && unsafe { library.get::<OpenLayout>(b"ts_navy_v1_open_layout\0") }.is_err()
         {
             return Err(CacheError::InvalidConfig("Custom Navy regions need a bridge with layout support".into()));
         }
         let manifest = take_clean_key_manifest(&lease, namespace, device)?;
         let reopened = manifest.and_then(|manifest| {
-            let mut store = NavyStore::open_file(device, capacity, Arc::clone(&library), false, alignment, region_bytes, 0).ok()?;
+            let mut store = NavyStore::open_file(device, capacity, Arc::clone(&library), false, alignment, region_bytes, hits).ok()?;
             store.compact_keys = manifest.compact_keys;
             Some((store, manifest.keys))
         });
         let (store, keys, recovered) = match reopened {
             Some((store, keys)) => (store, keys, true),
             None => {
-                let mut store = NavyStore::open_file(device, capacity, library, true, alignment, region_bytes, 0)
+                let mut store = NavyStore::open_file(device, capacity, library, true, alignment, region_bytes, hits)
                     .map_err(std::io::Error::other)?;
                 store.compact_keys = crate::env_flag::env_bool("TS_BLOCK_CACHE_NAVY_COMPACT_KEYS", false);
                 (store, Vec::new(), false)

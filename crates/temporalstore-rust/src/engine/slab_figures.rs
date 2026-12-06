@@ -98,6 +98,21 @@ impl TemporalEngine {
     /// derived, or a slab on the shard is neither named by the tally nor pinned, which only the
     /// authoritative address walk may rule on.
     pub(crate) fn sealed_slab_live_rows(&self, shard_id: ShardId) -> Option<Vec<SlabLiveRow>> {
+        self.sealed_slab_live_rows_inner(shard_id, true)
+    }
+
+    /// The same rows for the compaction drain-set choice ONLY: a sealed slab the tally does not name
+    /// is a row with no live ref instead of a refusal. Nothing live is on it to relocate, so the
+    /// choice may skip it; if the tally is stale the worst case is a compaction missed this round,
+    /// never a lost block. This answer MUST NOT feed stale authorization or destruction: a slab the
+    /// tally omits could be stale, and only the authoritative address walk may rule on that, which
+    /// [`Self::sealed_slab_live_rows`] and [`Self::storage_slab_figures_in_memory`] still enforce by
+    /// declining. `None` only when the tally is not derived.
+    pub(crate) fn sealed_slab_live_rows_for_drain(&self, shard_id: ShardId) -> Option<Vec<SlabLiveRow>> {
+        self.sealed_slab_live_rows_inner(shard_id, false)
+    }
+
+    fn sealed_slab_live_rows_inner(&self, shard_id: ShardId, every_slab_named: bool) -> Option<Vec<SlabLiveRow>> {
         #[cfg(test)]
         if PLANT_SNAPSHOT_READS_THE_FILES.with(std::cell::Cell::get) {
             return None;
@@ -124,7 +139,8 @@ impl TemporalEngine {
             .unwrap_or_default();
         let mut rows = Vec::new();
         for row in self.block_store.catalog_slab_rows(shard_id) {
-            if row.state != BlockStoreSlabState::DelayedDestroy
+            if every_slab_named
+                && row.state != BlockStoreSlabState::DelayedDestroy
                 && (row.owned || row.unowned)
                 && row.physical_bytes > 0
                 && !live.contains_key(&row.block_slab_id)
