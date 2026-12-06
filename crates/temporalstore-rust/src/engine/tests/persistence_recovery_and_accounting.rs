@@ -694,57 +694,6 @@ fn dump_selection_prioritizes_the_least_recently_dumped_bucket_not_the_lowest_id
 }
 
 #[test]
-fn delete_drop_eviction_emits_a_wal_delete_marker_and_does_not_resurrect() {
-    // A delete_drop eviction is a logical delete and must emit a WAL tombstone + advance the
-    // replay anchor like the expiry sweep, or the deletion is unreplicated and (under bulk mode)
-    // resurrects on reload. Assert the eviction appends a CommonDelete to the WAL (observable as a
-    // WAL sequence advance) and that a reload -- which replays the WAL past the anchor -- does not
-    // bring the key back.
-    let dir = tempfile::tempdir().unwrap();
-    let blocks = dir.path().join("blocks");
-    let indexes = dir.path().join("indexes");
-    let engine =
-        TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache-a"), &blocks, &indexes);
-    engine.load_shard(1);
-    engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringSet {
-            key: "evict-me".to_string(),
-            value: b"v1".to_vec(),
-        },
-    });
-    let wal_before = engine.write_ahead_log_store().stats(1).last_sequence;
-    // memory_pressure_threshold = 0 forces the eviction to run; delete_drop = true.
-    let report = engine.apply_storage_eviction(1, 0, 1024, false, true);
-    assert!(
-        report.dropped_object_count >= 1,
-        "delete_drop eviction should have dropped the record: {report:?}"
-    );
-    let wal_after = engine.write_ahead_log_store().stats(1).last_sequence;
-    assert!(
-        wal_after > wal_before,
-        "delete_drop must emit a WAL tombstone (sequence must advance): {wal_before} -> {wal_after}"
-    );
-
-    // Reload over the same dirs: WAL replay past the anchor must NOT resurrect the deleted key.
-    let reloaded =
-        TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache-b"), &blocks, &indexes);
-    reloaded.load_shard(1);
-    assert_eq!(
-        reloaded
-            .execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet {
-                    key: "evict-me".to_string(),
-                },
-            })
-            .response,
-        CommandResponse::Bytes { value: None },
-        "a delete_drop-evicted key must stay deleted after reload, not resurrect"
-    );
-}
-
-#[test]
 fn a_compaction_that_cannot_read_a_block_leaves_the_durable_index_as_it_was() {
     truncated_slab_compaction_recovers_on_restart(true);
 }
@@ -3743,7 +3692,8 @@ fn corrupt_index_log_delta_refuses_load_rather_than_silently_skipping() {
     );
     // Corrupt an interior record (not the tail) so it is committed corruption, not a torn tail.
     // Framed the way the writer frames, so what fails is the decode rather than the envelope.
-    lines[0] = crate::log_framing::encode_record(b"corrupt-not-a-record");
+    // A delta by its container byte (protobuf codec 3, shape 1) whose body is not a message.
+    lines[0] = crate::log_framing::encode_record(&[0x31, 0xFF, 0xFF, 0xFF]);
     let mut rebuilt = Vec::new();
     for line in &lines {
         rebuilt.extend_from_slice(line);
@@ -8167,7 +8117,7 @@ fn sampled_eviction_scan_volume_does_not_grow_with_the_store() {
         }
         crate::engine::reset_live_block_scan_entries();
         // Threshold 0 so the pressure gate always admits and the selection path actually runs.
-        let report = engine.apply_storage_eviction(1, 0, 4, false, false);
+        let report = engine.apply_storage_eviction(1, 0, 4, false);
         let scanned = crate::engine::live_block_scan_entries();
         (scanned, report.selected_victims.len())
     }
@@ -19574,7 +19524,7 @@ fn eviction_releases_the_index_it_used_to_leave_resident() {
     // threshold 0 so the gate admits; dump_before_evict so the victims are dumped and cleared,
     // which is what makes them releasable; delete_drop FALSE, which is the shipped mode and the
     // one that could never shrink the index.
-    let report = engine.apply_storage_eviction(1, 0, KEYS, true, false);
+    let report = engine.apply_storage_eviction(1, 0, KEYS, true);
     assert_eq!(report.mode, "evict_cache");
     assert!(report.pressure_gate_open, "{report:?}");
     assert!(

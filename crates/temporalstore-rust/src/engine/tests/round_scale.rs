@@ -648,7 +648,7 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
         "the second-half seed failed: {:?}",
         response.status
     );
-    let released = engine.apply_storage_eviction(1, 0, 16, true, false);
+    let released = engine.apply_storage_eviction(1, 0, 16, true);
     assert!(
         released.bucket_index_buckets_released > 0,
         "the fixture must dump and release some buckets: {released:?}"

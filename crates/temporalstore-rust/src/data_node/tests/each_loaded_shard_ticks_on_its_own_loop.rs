@@ -250,3 +250,141 @@ fn a_quiet_tick_publishes_the_backlog_gauges() {
     assert_eq!(stats.storage_manager_loop_wal_bytes, bytes);
     assert!(stats.storage_manager_loop_dirty_buckets > 0, "the dirty-bucket gauge was not published");
 }
+
+/// A SHARD LOADED AFTER THE SCHEDULER STARTED GETS ITS OWN LOOP. A server does not know its shards
+/// up front, so the supervisor asks the engine on every tick. Shard 2 is loaded only once shard 1
+/// has ticked, so nothing could have been told about it. Planted fault: a supervisor that snapshots
+/// the loaded shards when it starts never ticks shard 2 and turns this red.
+#[test]
+fn a_shard_loaded_after_the_scheduler_started_gets_its_own_loop() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    tick_probe::start(None);
+    let scheduler = runtime.start_storage_manager_tick_scheduler_for_all_shards(
+        Duration::from_millis(20),
+        Duration::from_secs(600),
+        StorageManagerOptions::default(),
+    );
+    let wait_for = |shard: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while tick_probe::ticks(shard) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_for(1);
+    let first = tick_probe::ticks(1);
+    let before_load = tick_probe::ticks(2);
+    engine.load_shard(2);
+    wait_for(2);
+    let late = tick_probe::ticks(2);
+    scheduler.stop();
+    tick_probe::stop();
+    assert!(first >= 3, "CONTROL: the shard loaded at the start must tick: {first}");
+    assert_eq!(before_load, 0, "CONTROL: a shard that is not loaded must not tick");
+    assert!(late >= 3, "the shard loaded after the start ticked {late} times: no loop reached it");
+}
+
+/// A SHARD WHOSE LOG IS FENCED STOPS TICKING AND ITS PEER DOES NOT. Shard 1 is planted as fenced; its
+/// first tick ends its loop, shard 2 keeps ticking. Planted fault: no fenced check leaves shard 1
+/// ticking and turns this red.
+#[test]
+fn a_fenced_shard_stops_ticking_and_a_peer_does_not() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.load_shard(2);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    tick_probe::start(None);
+    tick_probe::fence(Some(1));
+    let scheduler = runtime.start_storage_manager_tick_scheduler_for_all_shards(
+        Duration::from_millis(20),
+        Duration::from_secs(600),
+        StorageManagerOptions::default(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tick_probe::ticks(2) < 10 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (fenced, peer) = (tick_probe::ticks(1), tick_probe::ticks(2));
+    scheduler.stop();
+    tick_probe::stop();
+    assert!(peer >= 10, "CONTROL: the peer shard must keep ticking: {peer}");
+    assert!(fenced <= 2, "the fenced shard ticked {fenced} times while its peer ticked {peer}");
+}
+
+/// A FENCED SHARD TICKS AGAIN ONCE IT IS RELOADED: the fence is gone with the old writer, and the
+/// supervisor starts a loop for a shard it sees loaded after it was unloaded.
+#[test]
+fn a_reloaded_shard_ticks_again_after_a_fence() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    tick_probe::start(None);
+    tick_probe::fence(Some(1));
+    let scheduler = runtime.start_storage_manager_tick_scheduler_for_all_shards(
+        Duration::from_millis(20),
+        Duration::from_secs(600),
+        StorageManagerOptions::default(),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    let while_fenced = tick_probe::ticks(1);
+    tick_probe::fence(None);
+    engine.unload_shard(1);
+    std::thread::sleep(Duration::from_millis(300));
+    engine.load_shard(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tick_probe::ticks(1) < while_fenced + 5 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after = tick_probe::ticks(1);
+    scheduler.stop();
+    tick_probe::stop();
+    assert!(while_fenced <= 2, "CONTROL: the fenced shard must have stopped: {while_fenced}");
+    assert!(after >= while_fenced + 5, "the reloaded shard ticked {after} times: its loop was not started again");
+}
+
+/// What one slowed tick of `shard` reports about its slowest tick, with `stage` planted to take 150 ms.
+fn slowest_tick_with_delay_in(shard: u64, stage: &'static str) -> crate::data_node::DataNodeRuntimeStats {
+    use crate::data_node::round_budget::ShardRoundState;
+    let engine = TemporalEngine::default();
+    engine.load_shard(shard);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    tick_probe::plant_stage_delay(Some((shard, stage, Duration::from_millis(150))));
+    runtime.run_storage_manager_tick(shard, &options, &mut state, period);
+    tick_probe::plant_stage_delay(None);
+    runtime.stats()
+}
+
+/// THE SLOWEST TICK NAMES THE STAGE THAT OWNED IT. A 150 ms delay planted inside the metrics reap
+/// makes that tick the slowest, and the stats name `reap_metrics` as its owner with at least the
+/// planted time, and the tick's untimed remainder is well under the delay. Planted fault: an owner
+/// taken from the first row instead of the longest turns this red.
+#[test]
+fn the_slowest_tick_names_the_stage_that_owned_it() {
+    let stats = slowest_tick_with_delay_in(11, "reap_metrics");
+    assert_eq!(stats.storage_manager_slowest_tick_owner, "reap_metrics");
+    assert!(stats.storage_manager_slowest_tick_owner_us >= 150_000, "{stats:?}");
+    assert!(stats.storage_manager_slowest_tick_us >= stats.storage_manager_slowest_tick_owner_us);
+    assert!(
+        stats.storage_manager_slowest_tick_unattributed_us < 150_000,
+        "the planted delay was not inside any timed row: {} us untimed",
+        stats.storage_manager_slowest_tick_unattributed_us
+    );
+}
+
+/// THE ONCE-A-SECOND SLAB TALLY REFRESH IS A ROW OF THE TICK, so the rows tile the tick. A delay
+/// planted inside it makes it the owner of the slowest tick and gives it a stage row of its own.
+/// Planted fault: leaving the refresh out of the timed rows names a different owner (or none) and
+/// leaves the delay in the untimed remainder, and turns this red.
+#[test]
+fn the_slab_tally_refresh_is_timed_as_a_row_of_the_tick() {
+    let stats = slowest_tick_with_delay_in(12, "slab_tally_refresh");
+    assert_eq!(stats.storage_manager_slowest_tick_owner, "slab_tally_refresh", "{stats:?}");
+    assert!(stats.storage_manager_slowest_tick_owner_us >= 150_000);
+    assert!(stats.storage_manager_slowest_tick_unattributed_us < 150_000);
+    let row = &stats.storage_manager_stage_timing["slab_tally_refresh"];
+    assert_eq!((row.rounds_executed, row.max_us >= 150_000), (1, true));
+}

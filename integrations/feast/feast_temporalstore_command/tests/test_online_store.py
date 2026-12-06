@@ -26,13 +26,11 @@ import sys
 import unittest
 from unittest import mock
 
-try:
-    import msgpack
-except ModuleNotFoundError:
-    msgpack = None  # type: ignore[assignment]
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import wire_fixtures  # noqa: E402
+from feast_temporalstore_command import _wire  # noqa: E402
 from feast_temporalstore_command.client import (  # noqa: E402
     TemporalStoreClient,
     TemporalStoreCommandError,
@@ -57,10 +55,7 @@ class RecordingClient(TemporalStoreClient):
 
     def __init__(self, answers=None):
         super().__init__()
-        self._binary_batch_supported = False
-        self._binary_write_supported = False
         self._shared_field_read_supported = False
-        self._compact_shared_field_read_supported = False
         self._shared_field_write_supported = False
         self._shared_field_ttl_write_supported = False
         self._conditional_shared_field_write_supported = False
@@ -217,18 +212,13 @@ class TimestampPrefetchPolicyTest(unittest.TestCase):
 
 
 class ClientProtocolTest(unittest.TestCase):
-    def test_set_scan_cursor_is_encoded_on_both_batch_routes(self):
+    def test_set_scan_cursor_is_encoded_in_the_batch_body(self):
         client = TemporalStoreClient()
         command = {"kind": "set_scan", "key": "tracking", "after": b"\x00\xff", "limit": 8}
         _chunk, body = next(client._encoded_batches([command], 1))
         self.assertEqual(
             decode_bytes(json.loads(body)["commands"][0]["after"]), b"\x00\xff"
         )
-        if msgpack is not None:
-            _chunk, body = next(client._binary_batches([command], 1))
-            self.assertEqual(
-                msgpack.unpackb(body, raw=False)["commands"][0]["after"], b"\x00\xff"
-            )
 
     def test_a_refusal_is_raised_with_its_code_and_not_swallowed(self):
         client = RecordingClient(
@@ -317,72 +307,16 @@ class ClientProtocolTest(unittest.TestCase):
             [len(document["commands"]) for _, document in client.sent], [5]
         )
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_binary_batch_keeps_long_values_as_bytes(self):
+    def test_batch_request_carries_values_as_base64_text(self):
         payload = bytes(range(256)) * 16
+        client = TemporalStoreClient()
+        command = {"kind": "hash_multi_set", "key": "a", "entries": [("sequence", payload)]}
+        _chunk, body = next(client._encoded_batches([command], 1))
+        name, value = json.loads(body)["commands"][0]["entries"][0]
+        self.assertEqual(name, "sequence")
+        self.assertIsInstance(value, str)
+        self.assertEqual(decode_bytes(value), payload)
 
-        class BinaryClient(TemporalStoreClient):
-            paths = []
-
-            def _request_encoded(  # type: ignore[override]
-                self, path, body, content_type="application/json"
-            ):
-                self.paths.append((path, content_type))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "responses": [
-                            ok({"kind": "values", "values": [payload, None]})
-                        ],
-                    },
-                    use_bin_type=True,
-                )
-
-        client = BinaryClient()
-        answer = client.batch_execute(
-            [{"kind": "hash_multi_get", "key": "a", "fields": ["f", "missing"]}]
-        )[0]
-        self.assertEqual(
-            client.paths, [("/batch_execute_msgpack", "application/msgpack")]
-        )
-        self.assertEqual(decode_bytes(answer["values"][0]), payload)
-        self.assertIsNone(decode_bytes(answer["values"][1]))
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_binary_batch_request_keeps_long_values_as_bytes(self):
-        payload = bytes(range(256)) * 16
-
-        class BinaryClient(TemporalStoreClient):
-            documents = []
-
-            def _request_encoded(  # type: ignore[override]
-                self, path, body, content_type="application/json"
-            ):
-                self.documents.append((path, content_type, msgpack.unpackb(body, raw=False)))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "responses": [ok({"kind": "empty"})],
-                    },
-                    use_bin_type=True,
-                )
-
-        client = BinaryClient()
-        client.batch_execute(
-            [
-                {
-                    "kind": "hash_multi_set",
-                    "key": "a",
-                    "entries": [["sequence", encode_bytes(payload)]],
-                }
-            ]
-        )
-        path, content_type, document = client.documents[0]
-        self.assertEqual(path, "/batch_execute_msgpack")
-        self.assertEqual(content_type, "application/msgpack")
-        self.assertEqual(document["commands"][0]["entries"][0][1], payload)
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_shared_field_batch_sends_the_projection_once(self):
         class SharedFieldClient(TemporalStoreClient):
             documents = []
@@ -390,16 +324,9 @@ class ClientProtocolTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.documents.append((path, content_type, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "rows": [[key.encode()] for key in document["keys"]],
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                return answer
 
         client = SharedFieldClient()
         keys = [f"entity-{index}" for index in range(5)]
@@ -408,83 +335,71 @@ class ClientProtocolTest(unittest.TestCase):
 
         self.assertEqual(len(client.documents), 1)
         path, content_type, document = client.documents[0]
-        self.assertEqual(path, "/batch_hash_multi_get_compact_msgpack")
-        self.assertEqual(content_type, "application/msgpack")
+        self.assertEqual(path, wire_fixtures.GET_ROUTE)
+        self.assertEqual(content_type, wire_fixtures.CONTENT_TYPE)
         self.assertEqual(document, {"shard_id": 1, "keys": keys, "fields": fields})
-        self.assertEqual(
-            [decode_bytes(answer[0]).decode() for answer in answers],
-            keys,
-        )
+        self.assertEqual([decode_bytes(answer[0]).decode() for answer in answers], keys)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_missing_compact_read_endpoint_uses_shared_route_once(self):
-        class PreviousSharedReadClient(TemporalStoreClient):
-            def __init__(self):
-                super().__init__()
-                self.compact_attempts = 0
-                self.paths = []
-
-            def _request_encoded(  # type: ignore[override]
-                self, path, body, content_type="application/json"
-            ):
-                document = msgpack.unpackb(body, raw=False)
-                self.paths.append(path)
-                if path == "/batch_hash_multi_get_compact_msgpack":
-                    self.compact_attempts += 1
-                    raise TemporalStoreCommandError("http_404", "not found")
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "responses": [
-                            ok({"kind": "values", "values": [key.encode()]})
-                            for key in document["keys"]
-                        ],
-                    },
-                    use_bin_type=True,
-                )
-
-        client = PreviousSharedReadClient()
-        self.assertEqual(client.batch_hash_multi_get(["a"], ["f"]), [[b"a"]])
-        self.assertEqual(client.batch_hash_multi_get(["b"], ["f"]), [[b"b"]])
-        self.assertEqual(client.compact_attempts, 1)
-        self.assertEqual(
-            client.paths,
-            [
-                "/batch_hash_multi_get_compact_msgpack",
-                "/batch_hash_multi_get_msgpack",
-                "/batch_hash_multi_get_msgpack",
-            ],
-        )
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_compact_read_surfaces_an_indexed_error(self):
+    def test_read_surfaces_an_indexed_error(self):
         class RefusedReadClient(TemporalStoreClient):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "rows": [[b"ok"], [None]],
-                        "errors": [
-                            {
-                                "index": 1,
-                                "status": {
-                                    "ok": False,
-                                    "code": "shard_unavailable",
-                                    "message": "not ready",
-                                },
-                            }
-                        ],
-                    },
-                    use_bin_type=True,
+                return wire_fixtures.get_response(
+                    [[b"ok"], [None]],
+                    errors=[
+                        {
+                            "index": 1,
+                            "status": {
+                                "ok": False,
+                                "code": "shard_unavailable",
+                                "message": "not ready",
+                            },
+                        }
+                    ],
                 )
 
         with self.assertRaises(TemporalStoreCommandError) as caught:
             RefusedReadClient().batch_hash_multi_get(["a", "b"], ["f"])
         self.assertEqual(caught.exception.code, "shard_unavailable")
+        self.assertIn("read 1", caught.exception.message)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_a_body_that_is_not_the_schema_is_a_named_error(self):
+        class GarbageClient(TemporalStoreClient):
+            def _request_encoded(  # type: ignore[override]
+                self, path, body, content_type="application/json"
+            ):
+                return b"\x0a\x7f"
+
+        with self.assertRaises(TemporalStoreCommandError) as caught:
+            GarbageClient().batch_hash_multi_get(["a"], ["f"])
+        self.assertEqual(caught.exception.code, "invalid_binary_response")
+        with self.assertRaises(TemporalStoreCommandError) as caught:
+            GarbageClient().batch_hash_multi_set(["f"], [("a", [b"v"])])
+        self.assertEqual(caught.exception.code, "invalid_binary_response")
+
+    def test_a_read_answered_with_the_wrong_row_count_is_refused(self):
+        class ShortReadClient(TemporalStoreClient):
+            def _request_encoded(  # type: ignore[override]
+                self, path, body, content_type="application/json"
+            ):
+                return wire_fixtures.get_response([[b"only"]])
+
+        with self.assertRaises(TemporalStoreCommandError) as caught:
+            ShortReadClient().batch_hash_multi_get(["a", "b"], ["f"])
+        self.assertEqual(caught.exception.code, "batch_length_mismatch")
+
+    def test_a_refused_read_carries_the_nodes_code(self):
+        class RefusingClient(TemporalStoreClient):
+            def _request_encoded(  # type: ignore[override]
+                self, path, body, content_type="application/json"
+            ):
+                return wire_fixtures.refusal("shard_not_loaded", "moved")
+
+        with self.assertRaises(TemporalStoreCommandError) as caught:
+            RefusingClient().batch_hash_multi_get(["a"], ["f"])
+        self.assertEqual(caught.exception.code, "shard_not_loaded")
+
     def test_shared_field_batches_keep_order_across_command_boundaries(self):
         client = TemporalStoreClient(max_batch_commands=2)
         keys = [f"entity-{index}" for index in range(5)]
@@ -493,82 +408,78 @@ class ClientProtocolTest(unittest.TestCase):
         batches = list(client._shared_field_read_batches(keys, fields))
 
         self.assertEqual([len(chunk) for chunk, _body in batches], [2, 2, 1])
-        documents = [msgpack.unpackb(body, raw=False) for _chunk, body in batches]
+        documents = [wire_fixtures.decode_get_request(body) for _chunk, body in batches]
         self.assertEqual(
             [key for document in documents for key in document["keys"]], keys
         )
         self.assertTrue(all(document["fields"] == fields for document in documents))
+        self.assertTrue(all(document["shard_id"] == 1 for document in documents))
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_bounded_shared_batches_encode_the_whole_request_once(self):
+    def test_bounded_shared_batches_encode_each_row_once(self):
         client = TemporalStoreClient()
         fields = ["timestamp", "feature"]
         rows = [("entity", [b"stamp", b"value"])]
         timestamp_rows = [("entity", 20, 3, [b"stamp", b"value"])]
 
         with mock.patch(
-            "feast_temporalstore_command.client.msgpack.Packer",
-            wraps=msgpack.Packer,
-        ) as packer:
-            read_batches = list(
-                client._shared_field_read_batches(["entity"], fields)
-            )
-            write_batches = list(
-                client._shared_field_write_batches(
-                    fields,
-                    rows,
-                    1024,
-                )
-            )
+            "feast_temporalstore_command.client._wire.encode_set_row",
+            wraps=_wire.encode_set_row,
+        ) as set_row, mock.patch(
+            "feast_temporalstore_command.client._wire.encode_timestamp_row",
+            wraps=_wire.encode_timestamp_row,
+        ) as timestamp_row:
+            read_batches = list(client._shared_field_read_batches(["entity"], fields))
+            write_batches = list(client._shared_field_write_batches(fields, rows, 1024))
             timestamp_batches = list(
                 client._shared_timestamp_write_batches(
-                    fields,
-                    "timestamp",
-                    timestamp_rows,
-                    1024,
+                    fields, "timestamp", timestamp_rows, 1024
                 )
             )
 
-        self.assertFalse(
-            any(call.kwargs.get("autoreset") is False for call in packer.call_args_list)
-        )
+        self.assertEqual(set_row.call_count, 1)
+        self.assertEqual(timestamp_row.call_count, 1)
         self.assertEqual(len(read_batches), 1)
         self.assertEqual(len(write_batches), 1)
         self.assertEqual(len(timestamp_batches), 1)
         self.assertEqual(
-            msgpack.unpackb(read_batches[0][1], raw=False),
+            wire_fixtures.decode_get_request(read_batches[0][1]),
             {"shard_id": 1, "keys": ["entity"], "fields": fields},
         )
         self.assertEqual(
-            msgpack.unpackb(write_batches[0][1], raw=False)["rows"],
-            [["entity", [b"stamp", b"value"]]],
+            wire_fixtures.decode_set_request(write_batches[0][1])["rows"],
+            [("entity", [b"stamp", b"value"])],
         )
         self.assertEqual(
-            msgpack.unpackb(timestamp_batches[0][1], raw=False)["rows"],
-            [["entity", 20, 3, [b"stamp", b"value"]]],
+            wire_fixtures.decode_timestamp_request(timestamp_batches[0][1])["rows"],
+            [("entity", 20, 3, [b"stamp", b"value"])],
         )
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_bounded_shared_encoder_sizes_its_initial_arena_without_changing_bytes(self):
-        client = TemporalStoreClient()
-        real_pack = msgpack.packb
-        for document, upper_bound in (({"keys": ["\u4e00" * 20], "fields": ["f"]}, 256),
-                                      ({"keys": ["entity"], "fields": ["f"]}, 1024),
-                                      ({"values": [b"v" * 300000]}, 400000)):
-            expected = real_pack(document, use_bin_type=True)
-            with self.subTest(upper_bound=upper_bound):
-                with mock.patch("feast_temporalstore_command.client.msgpack.packb", wraps=real_pack) as pack:
-                    actual = client._pack_bounded_shared_request(document, upper_bound)
-                    self.assertEqual(actual, expected)
-                    pack.assert_called_once()
-                    self.assertEqual(pack.call_args.kwargs["buf_size"], min(256 * 1024, max(256, upper_bound)))
-        with mock.patch("feast_temporalstore_command.client.msgpack.packb", wraps=real_pack) as pack:
-            self.assertIsNone(client._pack_bounded_shared_request({}, client.max_batch_request_bytes + 1))
-            pack.assert_not_called()
-        client.max_batch_request_bytes = 64
-        self.assertIsNone(client._pack_bounded_shared_request({"values": [b"v" * 100]}, 1))
+    def test_a_row_chunked_across_requests_is_still_encoded_once(self):
+        client = TemporalStoreClient(max_write_batch_commands=2)
+        rows = [(str(index), [bytes([index])]) for index in range(5)]
+        with mock.patch(
+            "feast_temporalstore_command.client._wire.encode_set_row",
+            wraps=_wire.encode_set_row,
+        ) as set_row:
+            batches = list(client._shared_field_write_batches(["f"], rows))
+        self.assertEqual(set_row.call_count, len(rows))
+        self.assertEqual([len(chunk) for chunk, _body in batches], [2, 2, 1])
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_a_bounded_body_is_only_built_when_it_can_fit(self):
+        client = TemporalStoreClient()
+        built = []
+
+        def build():
+            built.append(1)
+            return b"x" * 10
+
+        self.assertEqual(client._bounded_body(build, 100), b"x" * 10)
+        self.assertIsNone(client._bounded_body(build, client.max_batch_request_bytes + 1))
+        self.assertEqual(len(built), 1)
+        client.max_batch_request_bytes = 5
+        self.assertIsNone(client._bounded_body(build, 1))
+        self.assertEqual(len(built), 2)
+
     def test_shared_batch_fast_path_keeps_the_encoded_byte_limit(self):
         client = TemporalStoreClient(
             max_batch_commands=4,
@@ -600,7 +511,6 @@ class ClientProtocolTest(unittest.TestCase):
             [row[0] for row in rows],
         )
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_missing_shared_field_endpoint_falls_back_once(self):
         class OlderNodeClient(RecordingClient):
             attempts = 0
@@ -612,7 +522,7 @@ class ClientProtocolTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                if path == "/batch_hash_multi_get_msgpack":
+                if path == wire_fixtures.GET_ROUTE:
                     self.attempts += 1
                     raise TemporalStoreCommandError("http_404", "not found")
                 return super()._request_encoded(path, body, content_type)
@@ -625,83 +535,6 @@ class ClientProtocolTest(unittest.TestCase):
             [path for path, _document in client.sent],
             ["/batch_execute", "/batch_execute"],
         )
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_binary_batch_uses_one_streaming_packer(self):
-        client = TemporalStoreClient()
-        commands = [
-            {"kind": "hash_multi_set", "key": str(i), "entries": [["f", b"v"]]}
-            for i in range(16)
-        ]
-
-        with mock.patch(
-            "feast_temporalstore_command.client.msgpack.Packer",
-            wraps=msgpack.Packer,
-        ) as packer:
-            batches = list(client._binary_batches(commands, 6))
-
-        self.assertEqual([len(chunk) for chunk, _body in batches], [6, 6, 4])
-        streaming_packers = [
-            call for call in packer.call_args_list if call.kwargs.get("autoreset") is False
-        ]
-        self.assertEqual(len(streaming_packers), 1)
-        self.assertEqual(
-            [
-                command
-                for _chunk, body in batches
-                for command in msgpack.unpackb(body, raw=False)["commands"]
-            ],
-            commands,
-        )
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_binary_byte_limit_keeps_greedy_command_packing(self):
-        client = TemporalStoreClient(max_batch_request_bytes=180)
-        commands = [
-            {
-                "kind": "hash_multi_set",
-                "key": str(i),
-                "entries": [["sequence", b"x" * 100]],
-            }
-            for i in range(3)
-        ]
-
-        batches = list(client._binary_batches(commands, len(commands)))
-
-        self.assertEqual([len(chunk) for chunk, _body in batches], [1, 1, 1])
-        self.assertTrue(all(len(body) <= 180 for _chunk, body in batches))
-        self.assertEqual(
-            [
-                command["key"]
-                for _chunk, body in batches
-                for command in msgpack.unpackb(body, raw=False)["commands"]
-            ],
-            ["0", "1", "2"],
-        )
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_missing_binary_batch_endpoint_falls_back_once(self):
-        class OlderNodeClient(RecordingClient):
-            attempts = 0
-
-            def __init__(self):
-                super().__init__()
-                self._binary_batch_supported = None
-
-            def _request_encoded(  # type: ignore[override]
-                self, path, body, content_type="application/json"
-            ):
-                if path == "/batch_execute_msgpack":
-                    self.attempts += 1
-                    raise TemporalStoreCommandError("http_404", "not found")
-                return super()._request_encoded(path, body, content_type)
-
-        client = OlderNodeClient()
-        command = {"kind": "hash_multi_get", "key": "a", "fields": ["f"]}
-        client.batch_execute([command])
-        client.batch_execute([command])
-        self.assertEqual(client.attempts, 1)
-        self.assertEqual([path for path, _ in client.sent], ["/batch_execute", "/batch_execute"])
 
     def test_encoded_byte_limit_splits_large_feature_values(self):
         client = RecordingClient()
@@ -748,43 +581,6 @@ class ClientProtocolTest(unittest.TestCase):
         client.batch_write(commands)
         self.assertEqual(client.sent, [("/batch_write", {"shard_id": 1, "commands": commands})])
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_binary_write_request_keeps_values_as_bytes(self):
-        payload = bytes(range(256)) * 16
-
-        class BinaryWriteClient(TemporalStoreClient):
-            documents = []
-
-            def _request_encoded(  # type: ignore[override]
-                self, path, body, content_type="application/json"
-            ):
-                document = msgpack.unpackb(body, raw=False)
-                self.documents.append((path, content_type, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": len(document["commands"]),
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
-
-        client = BinaryWriteClient()
-        client.batch_write(
-            [
-                {
-                    "kind": "hash_multi_set",
-                    "key": "a",
-                    "entries": [["sequence", encode_bytes(payload)]],
-                }
-            ]
-        )
-        path, content_type, document = client.documents[0]
-        self.assertEqual(path, "/batch_write_msgpack")
-        self.assertEqual(content_type, "application/msgpack")
-        self.assertEqual(document["commands"][0]["entries"][0][1], payload)
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_shared_field_write_keeps_fields_once_and_values_binary(self):
         payload = bytes(range(256)) * 4
 
@@ -794,16 +590,9 @@ class ClientProtocolTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.documents.append((path, content_type, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": len(document["rows"]),
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                return answer
 
         client = SharedWriteClient()
         client.batch_hash_multi_set(
@@ -812,13 +601,30 @@ class ClientProtocolTest(unittest.TestCase):
         )
 
         path, content_type, document = client.documents[0]
-        self.assertEqual(path, "/batch_hash_multi_set_msgpack")
-        self.assertEqual(content_type, "application/msgpack")
+        self.assertEqual(path, wire_fixtures.SET_ROUTE)
+        self.assertEqual(content_type, wire_fixtures.CONTENT_TYPE)
         self.assertEqual(document["fields"], ["feature-a", "feature-b"])
-        self.assertEqual(document["rows"][0], ["entity-a", [payload, b"small"]])
-        self.assertEqual(document["rows"][1], ["entity-b", [b"x", payload]])
+        self.assertIsNone(document["ttl_ms"])
+        self.assertEqual(document["rows"][0], ("entity-a", [payload, b"small"]))
+        self.assertEqual(document["rows"][1], ("entity-b", [b"x", payload]))
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_a_ttl_of_zero_is_sent_and_no_ttl_is_not(self):
+        class Recording(TemporalStoreClient):
+            documents = []
+
+            def _request_encoded(  # type: ignore[override]
+                self, path, body, content_type="application/json"
+            ):
+                document, answer = wire_fixtures.acknowledge(path, body)
+                self.documents.append(document)
+                return answer
+
+        client = Recording()
+        client.batch_hash_multi_set(["f"], [("a", [b"v"])])
+        client.batch_hash_multi_set(["f"], [("a", [b"v"])], ttl_ms=0)
+        client.batch_hash_multi_set(["f"], [("a", [b"v"])], ttl_ms=1500)
+        self.assertEqual([d["ttl_ms"] for d in client.documents], [None, 0, 1500])
+
     def test_shared_field_write_batches_keep_row_order(self):
         class SharedWriteClient(TemporalStoreClient):
             documents = []
@@ -826,16 +632,9 @@ class ClientProtocolTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.documents.append(document)
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": len(document["rows"]),
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                return answer
 
         client = SharedWriteClient(max_write_batch_commands=2)
         rows = [(str(index), [bytes([index])]) for index in range(5)]
@@ -846,8 +645,9 @@ class ClientProtocolTest(unittest.TestCase):
             [row[0] for document in client.documents for row in document["rows"]],
             [str(index) for index in range(5)],
         )
+        # Every chunk names the shard and the fields; only the last carries no extra copies.
+        self.assertTrue(all(d["fields"] == ["f"] and d["shard_id"] == 1 for d in client.documents))
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_conditional_shared_write_carries_timestamp_once_per_row(self):
         class ConditionalWriteClient(TemporalStoreClient):
             documents = []
@@ -855,17 +655,8 @@ class ClientProtocolTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
-                self.documents.append((path, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": 1,
-                        "skipped": 1,
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                self.documents.append((path, wire_fixtures.decode_request(path, body)))
+                return wire_fixtures.conditional_outcome(1, 1)
 
         client = ConditionalWriteClient()
         result = client.batch_hash_timestamp_set(
@@ -880,13 +671,29 @@ class ClientProtocolTest(unittest.TestCase):
 
         self.assertEqual(result, (1, 1))
         path, document = client.documents[0]
-        self.assertEqual(path, "/batch_hash_timestamp_set_ttl_msgpack")
+        self.assertEqual(path, wire_fixtures.TIMESTAMP_ROUTE)
         self.assertEqual(document["fields"], ["ts", "feature"])
         self.assertEqual(document["timestamp_field"], "ts")
         self.assertEqual(document["ttl_ms"], 60_000)
-        self.assertEqual(document["rows"][0], ["a", 20, 3, [b"timestamp-a", b"one"]])
+        self.assertEqual(document["rows"][0], ("a", 20, 3, [b"timestamp-a", b"one"]))
+        self.assertEqual(document["rows"][1], ("b", 10, 2, [b"timestamp-b", b"two"]))
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
+    def test_a_timestamp_before_the_epoch_survives_the_wire(self):
+        class Recording(TemporalStoreClient):
+            documents = []
+
+            def _request_encoded(  # type: ignore[override]
+                self, path, body, content_type="application/json"
+            ):
+                document, answer = wire_fixtures.acknowledge(path, body)
+                self.documents.append(document)
+                return answer
+
+        client = Recording()
+        row = ("a", -86_400, -1, [b"stamp", b"v"])
+        client.batch_hash_timestamp_set(["ts", "f"], "ts", [row])
+        self.assertEqual(client.documents[0]["rows"], [row])
+
     def test_missing_conditional_write_endpoint_is_remembered(self):
         class OlderNodeClient(TemporalStoreClient):
             attempts = 0
@@ -914,23 +721,19 @@ class ClientProtocolTest(unittest.TestCase):
         )
         self.assertEqual(client.attempts, 2)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_interleaved_write_keeps_ttl_and_binary_rows(self):
         client = TemporalStoreClient()
-        client._request_encoded = mock.Mock(return_value=msgpack.packb({
-            "status": {"ok": True}, "applied": 1, "skipped": 0, "errors": []
-        }, use_bin_type=True))
+        client._request_encoded = mock.Mock(return_value=wire_fixtures.conditional_outcome(1, 0))
         rows = [("a", 20, 0, [b"timestamp", b"\x00\xffvalue"])]
         self.assertEqual(client.batch_hash_timestamp_set_interleaved(
             ["ts", "f"], "ts", rows, ttl_ms=60_000), (1, 0))
         path, raw, content_type = client._request_encoded.call_args.args
-        self.assertEqual(path, "/batch_hash_timestamp_set_interleaved_msgpack")
-        self.assertEqual(content_type, "application/msgpack")
-        document = msgpack.unpackb(raw, raw=False)
+        self.assertEqual(path, wire_fixtures.INTERLEAVED_ROUTE)
+        self.assertEqual(content_type, wire_fixtures.CONTENT_TYPE)
+        document = wire_fixtures.decode_timestamp_request(raw)
         self.assertEqual(document["ttl_ms"], 60_000)
-        self.assertEqual(document["rows"][0], ["a", 20, 0, [b"timestamp", b"\x00\xffvalue"]])
+        self.assertEqual(document["rows"][0], ("a", 20, 0, [b"timestamp", b"\x00\xffvalue"]))
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_missing_interleaved_route_falls_back_once_to_the_atomic_route(self):
         client = TemporalStoreClient()
         paths = []
@@ -938,32 +741,30 @@ class ClientProtocolTest(unittest.TestCase):
             paths.append(path)
             if "interleaved" in path:
                 raise TemporalStoreCommandError("http_404", "not found")
-            return msgpack.packb({"status": {"ok": True}, "applied": 1, "skipped": 0, "errors": []})
+            return wire_fixtures.conditional_outcome(1, 0)
         client._request_encoded = request
         rows = [("a", 20, 0, [b"timestamp", b"value"])]
         for _ in range(2):
             self.assertEqual(client.batch_hash_timestamp_set_interleaved(["ts", "f"], "ts", rows), (1, 0))
-        self.assertEqual(paths, ["/batch_hash_timestamp_set_interleaved_msgpack",
-                                "/batch_hash_timestamp_set_msgpack", "/batch_hash_timestamp_set_msgpack"])
+        self.assertEqual(paths, [wire_fixtures.INTERLEAVED_ROUTE,
+                                 wire_fixtures.TIMESTAMP_ROUTE, wire_fixtures.TIMESTAMP_ROUTE])
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_interleaved_application_errors_never_trigger_route_fallback(self):
         for code in ["http_404", "wal_commit_failed", "interleaved_write_unavailable"]:
             with self.subTest(code=code):
                 client = TemporalStoreClient()
-                client._request_encoded = mock.Mock(return_value=msgpack.packb({
-                    "status": {"ok": False, "code": code, "message": "injected"}
-                }))
+                client._request_encoded = mock.Mock(
+                    return_value=wire_fixtures.refusal(code, "injected")
+                )
                 with self.assertRaises(TemporalStoreCommandError) as error:
                     client.batch_hash_timestamp_set_interleaved(["ts"], "ts", [("a", 1, 0, [b"timestamp"])])
                 self.assertEqual(error.exception.code, code)
                 self.assertEqual(client._request_encoded.call_count, 1)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_interleaved_route_failure_after_an_acknowledged_chunk_does_not_fall_back(self):
         client = TemporalStoreClient(max_write_batch_commands=1)
         client._request_encoded = mock.Mock(side_effect=[
-            msgpack.packb({"status": {"ok": True}, "applied": 1, "skipped": 0, "errors": []}),
+            wire_fixtures.conditional_outcome(1, 0),
             TemporalStoreCommandError("http_404", "route disappeared"),
         ])
         with self.assertRaises(TemporalStoreCommandError):
@@ -971,7 +772,6 @@ class ClientProtocolTest(unittest.TestCase):
                 [("a", 1, 0, [b"timestamp"]), ("b", 1, 0, [b"timestamp"])])
         self.assertEqual(client._request_encoded.call_count, 2)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_missing_shared_field_write_endpoint_falls_back_once(self):
         class OlderNodeClient(RecordingClient):
             attempts = 0
@@ -983,7 +783,7 @@ class ClientProtocolTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                if path == "/batch_hash_multi_set_msgpack":
+                if path == wire_fixtures.SET_ROUTE:
                     self.attempts += 1
                     raise TemporalStoreCommandError("http_404", "not found")
                 return super()._request_encoded(path, body, content_type)
@@ -998,29 +798,6 @@ class ClientProtocolTest(unittest.TestCase):
             [document["commands"][0]["key"] for _path, document in client.sent],
             ["a", "b"],
         )
-
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_missing_binary_write_endpoint_falls_back_once(self):
-        class OlderNodeClient(RecordingClient):
-            attempts = 0
-
-            def __init__(self):
-                super().__init__()
-                self._binary_write_supported = None
-
-            def _request_encoded(  # type: ignore[override]
-                self, path, body, content_type="application/json"
-            ):
-                if path == "/batch_write_msgpack":
-                    self.attempts += 1
-                    raise TemporalStoreCommandError("http_404", "not found")
-                return super()._request_encoded(path, body, content_type)
-
-        client = OlderNodeClient()
-        client.batch_write([{"kind": "common_delete", "key": "a"}])
-        client.batch_write([{"kind": "common_delete", "key": "b"}])
-        self.assertEqual(client.attempts, 1)
-        self.assertEqual([path for path, _ in client.sent], ["/batch_write", "/batch_write"])
 
     def test_compact_write_surfaces_an_indexed_command_error(self):
         client = RecordingClient(
@@ -1197,8 +974,6 @@ class ClosedReadConnectionTest(unittest.TestCase):
         for operation in ("execute", "mixed", "unknown", "batch_write", "shared_write"):
             with self.subTest(operation=operation):
                 client = TemporalStoreClient()
-                client._binary_batch_supported = False
-                client._binary_write_supported = False
                 conn = self.connection(b"")
                 conn.request.side_effect = BrokenPipeError("ambiguous write")
                 write = {"kind": "feature_append", "key": "k", "points": []}
@@ -1218,47 +993,50 @@ class ClosedReadConnectionTest(unittest.TestCase):
                     self.assertEqual(conn.request.call_count, 1)
                 client.close()
 
-    @unittest.skipUnless(msgpack is not None, "msgpack is not installed")
-    def test_compact_and_shared_hash_reads_reconnect_without_changing_capabilities(self):
-        for compact in (True, False):
-            with self.subTest(compact=compact):
+    def test_shared_hash_reads_reconnect_without_changing_capabilities(self):
+        for shared in (True, False):
+            with self.subTest(shared=shared):
                 client = TemporalStoreClient()
-                client._compact_shared_field_read_supported = None if compact else False
-                envelope = ({"status": {"ok": True}, "rows": [[b"v"]], "errors": []} if compact else
-                            {"status": {"ok": True}, "responses": [ok({"kind": "values", "values": [b"v"]})]})
-                body = msgpack.packb(envelope, use_bin_type=True)
+                client._shared_field_read_supported = None if shared else False
+                body = (
+                    wire_fixtures.get_response([[b"v"]])
+                    if shared
+                    else json.dumps(
+                        {
+                            "status": {"ok": True},
+                            "responses": [ok({"kind": "values", "values": [encode_bytes(b"v")]})],
+                        }
+                    ).encode()
+                )
                 first, second = self.connection(body), self.connection(body)
                 first.request.side_effect = BrokenPipeError("closed")
                 with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
-                    self.assertEqual(client.batch_hash_multi_get(["k"], ["f"]), [[b"v"]])
+                    answer = client.batch_hash_multi_get(["k"], ["f"])
                     self.assertEqual(opened.call_count, 2)
                     self.assertEqual(first.request.call_args.args, second.request.call_args.args)
                     self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
-                self.assertIs(client._compact_shared_field_read_supported, True if compact else False)
-                if not compact:
-                    self.assertIs(client._shared_field_read_supported, True)
+                self.assertEqual(answer, [[b"v"]] if shared else [[encode_bytes(b"v")]])
+                self.assertIs(client._shared_field_read_supported, True if shared else False)
                 client.close()
 
     def test_command_batches_recover_only_when_every_command_is_known_read_only(self):
-        for binary in ((False, True) if msgpack is not None else (False,)):
-            cases = (
-                ({"kind": "feature_agg_query", "key": "k", "start_ms": 0, "end_ms": 10, "aggregator": "sum"}, 7),
-                ({"kind": "common_exists", "key": "cache-metadata"}, 1),
-            )
-            for command, value in cases:
-                with self.subTest(binary=binary, kind=command["kind"]):
-                    client = TemporalStoreClient()
-                    client._binary_batch_supported = None if binary else False
-                    expected = {"kind": "integer", "value": value}
-                    envelope = {"status": {"ok": True}, "responses": [ok(expected)]}
-                    body = msgpack.packb(envelope, use_bin_type=True) if binary else json.dumps(envelope).encode()
-                    first, second = self.connection(body), self.connection(body)
-                    first.request.side_effect = BrokenPipeError("closed")
-                    with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
-                        self.assertEqual(client.batch_execute([command]), [expected])
-                        self.assertEqual(opened.call_count, 2)
-                        self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
-                    client.close()
+        cases = (
+            ({"kind": "feature_agg_query", "key": "k", "start_ms": 0, "end_ms": 10, "aggregator": "sum"}, 7),
+            ({"kind": "common_exists", "key": "cache-metadata"}, 1),
+        )
+        for command, value in cases:
+            with self.subTest(kind=command["kind"]):
+                client = TemporalStoreClient()
+                expected = {"kind": "integer", "value": value}
+                envelope = {"status": {"ok": True}, "responses": [ok(expected)]}
+                body = json.dumps(envelope).encode()
+                first, second = self.connection(body), self.connection(body)
+                first.request.side_effect = BrokenPipeError("closed")
+                with mock.patch("http.client.HTTPConnection", side_effect=[first, second]) as opened:
+                    self.assertEqual(client.batch_execute([command]), [expected])
+                    self.assertEqual(opened.call_count, 2)
+                    self.assertIs(first.request.call_args.kwargs["body"], second.request.call_args.kwargs["body"])
+                client.close()
 
     def test_a_real_closed_keepalive_socket_is_replaced_before_the_next_read_returns(self):
         import http.server
@@ -1509,7 +1287,6 @@ class OnlineStoreTest(unittest.TestCase):
 
         return self._install(client=TimestampClient())
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_materialization_selects_interleaved_rows_unless_explicitly_disabled(self):
         class NativeClient(RecordingClient):
             def __init__(self):
@@ -1517,16 +1294,15 @@ class OnlineStoreTest(unittest.TestCase):
                 self._interleaved_conditional_write_supported = None
                 self._conditional_shared_field_write_supported = None
             def _request_encoded(self, path, body, content_type="application/json"):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.sent.append((path, document))
-                return msgpack.packb({"status": {"ok": True}, "applied": len(document["rows"]),
-                                     "skipped": 0, "errors": []})
+                return answer
         for enabled in [True, False]:
             client = self._install(client=NativeClient())
             self.config.online_store.interleave_materialization = enabled
             self.store.online_write_batch(self.config, self.view, self._timestamp_rows(20, range(1)), None)
             self.assertEqual(len(client.sent), 1)
-            expected = "/batch_hash_timestamp_set_interleaved_msgpack" if enabled else "/batch_hash_timestamp_set_msgpack"
+            expected = wire_fixtures.INTERLEAVED_ROUTE if enabled else wire_fixtures.TIMESTAMP_ROUTE
             self.assertEqual(client.sent[0][0], expected)
 
     def _timestamp_rows(self, seconds, ids=range(8), value=None):
@@ -1746,8 +1522,7 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertIn("_ts:stats", fields)
         self.assertIn("stats:trips", fields)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
-    def test_ttl_rows_use_one_packed_write(self):
+    def test_ttl_rows_use_one_shared_field_write(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
         class PackedTtlClient(RecordingClient):
@@ -1758,16 +1533,9 @@ class OnlineStoreTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.sent.append((path, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": len(document["rows"]),
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                return answer
 
         client = self._install(client=PackedTtlClient())
         self.config.online_store.skip_dedup = True
@@ -1782,7 +1550,7 @@ class OnlineStoreTest(unittest.TestCase):
 
         self.assertEqual(len(client.sent), 1)
         path, document = client.sent[0]
-        self.assertEqual(path, "/batch_hash_multi_set_ttl_msgpack")
+        self.assertEqual(path, wire_fixtures.SET_ROUTE)
         self.assertEqual(document["ttl_ms"], 90_000)
         self.assertEqual(len(document["rows"]), 3)
 
@@ -1924,7 +1692,6 @@ class OnlineStoreTest(unittest.TestCase):
         )
         self.assertEqual(client.sent[1][1]["commands"][0]["ttl_ms"], 90_000)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_default_write_uses_one_atomic_timestamp_request(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
@@ -1937,17 +1704,9 @@ class OnlineStoreTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.sent.append((path, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": len(document["rows"]),
-                        "skipped": 0,
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                return answer
 
         client = self._install(client=ConditionalRecordingClient())
         self.config.online_store.skip_dedup = False
@@ -1962,11 +1721,10 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(client.shared_reads, [])
         self.assertEqual(len(client.sent), 1)
         path, document = client.sent[0]
-        self.assertEqual(path, "/batch_hash_timestamp_set_msgpack")
+        self.assertEqual(path, wire_fixtures.TIMESTAMP_ROUTE)
         self.assertEqual(document["timestamp_field"], "_ts:stats")
         self.assertEqual(len(document["rows"]), 1)
 
-    @unittest.skipIf(msgpack is None, "MessagePack codec is not installed")
     def test_ttl_write_uses_one_atomic_timestamp_request(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
@@ -1979,17 +1737,9 @@ class OnlineStoreTest(unittest.TestCase):
             def _request_encoded(  # type: ignore[override]
                 self, path, body, content_type="application/json"
             ):
-                document = msgpack.unpackb(body, raw=False)
+                document, answer = wire_fixtures.acknowledge(path, body)
                 self.sent.append((path, document))
-                return msgpack.packb(
-                    {
-                        "status": {"ok": True, "code": "ok", "message": ""},
-                        "applied": len(document["rows"]),
-                        "skipped": 0,
-                        "errors": [],
-                    },
-                    use_bin_type=True,
-                )
+                return answer
 
         client = self._install(client=ConditionalRecordingClient())
         self.config.online_store.skip_dedup = False
@@ -2005,7 +1755,7 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(client.shared_reads, [])
         self.assertEqual(len(client.sent), 1)
         path, document = client.sent[0]
-        self.assertEqual(path, "/batch_hash_timestamp_set_ttl_msgpack")
+        self.assertEqual(path, wire_fixtures.TIMESTAMP_ROUTE)
         self.assertEqual(document["ttl_ms"], 90_000)
         self.assertEqual(len(document["rows"]), 1)
 

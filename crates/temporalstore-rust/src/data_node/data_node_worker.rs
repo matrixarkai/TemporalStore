@@ -152,7 +152,9 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                     response: CommandResponse::Empty,
                 });
             }
-            DataNodeTaskOutput::Execute(inner.engine.execute(request.clone()))
+            DataNodeTaskOutput::Execute(execute_mirrored(
+                inner, request.clone(), inner.shared_wal_sink.get(),
+            ))
         }
         TaskRequest::CheckedExecute(request) => {
             let _generation = inner.shard_generation_lock(request.shard_id)
@@ -171,7 +173,7 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                     },
                 });
             }
-            DataNodeTaskOutput::CheckedExecute(inner.engine.execute_checked(request.clone()))
+            DataNodeTaskOutput::CheckedExecute(execute_checked_mirrored(inner, request.clone()))
         }
         TaskRequest::Dump(request) => {
             if cancellation.is_requested() {

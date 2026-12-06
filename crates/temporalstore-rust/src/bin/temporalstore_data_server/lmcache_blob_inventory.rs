@@ -169,6 +169,63 @@ pub(super) fn handle(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8>) {
     })
 }
 
+pub(super) async fn handle_shared(
+    body: &[u8],
+    paths: &FileObjectStore,
+    store: &super::shared_blob::SharedBlobStore,
+) -> (u16, Vec<u8>) {
+    let request = (body.len() <= MAX_REQUEST_BYTES)
+        .then(|| parse_json::<InventoryRequest>(body).ok())
+        .flatten()
+        .filter(|request| inventory_path(paths, request).is_some());
+    let Some(request) = request else {
+        return json_response(400, &Status::error("bad_request", "invalid LMCache inventory request"));
+    };
+    let result = shared_inventory(store, request).await;
+    result.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read shared LMCache blob inventory");
+        json_response(500, &Status::error("inventory_failed", "could not read shared blob inventory"))
+    })
+}
+
+async fn shared_inventory(
+    store: &super::shared_blob::SharedBlobStore,
+    request: InventoryRequest,
+) -> io::Result<(u16, Vec<u8>)> {
+    let prefix = format!("lmcache/v2/{}/", request.namespace);
+    let Some(partition) = request.partition else {
+        let mut partitions = std::collections::BTreeSet::new();
+        for key in store.list_keys(&prefix).await? {
+            if let Some((partition, _)) = key.strip_prefix(&prefix).and_then(|suffix| suffix.split_once('/')) {
+                if hex_identifier(partition, 2) {
+                    partitions.insert(partition.to_owned());
+                }
+            }
+        }
+        return Ok(json_response(200, &serde_json::json!({ "partitions": partitions })));
+    };
+    let prefix = format!("{prefix}{partition}/");
+    let after = request.after.as_deref().unwrap_or_default();
+    let mut candidates = store.list_keys(&prefix).await?;
+    candidates.sort_unstable();
+    let mut entries = Vec::new();
+    let mut next = None;
+    for key in candidates {
+        let Some(id) = key.strip_prefix(&prefix) else { continue };
+        if id <= after || !hex_identifier(id, 64) || !id.starts_with(&partition) {
+            continue;
+        }
+        if entries.len() == INVENTORY_BATCH_LEN {
+            next = entries.last().map(|entry: &BlobEntry| entry.id.clone());
+            break;
+        }
+        if let Some(manifest) = store.open(&key).await? {
+            entries.push(BlobEntry { id: id.to_owned(), size: manifest.length, modified_ms: manifest.modified_ms });
+        }
+    }
+    Ok(json_response(200, &InventoryBatch { entries, next }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1593,7 +1593,7 @@ fn what_a_dump_then_release_recovers_on_the_shipped_routing_range() {
     );
 
     // --- THE PRODUCTION SEQUENCE: dump the dirty victims, then release them. ---
-    let _report = engine.apply_storage_eviction(1, 0, 0, true, false);
+    let _report = engine.apply_storage_eviction(1, 0, 0, true);
 
     let (bm1, lk1, dr1, whole1, keys1, buckets1, pages1, released1) = snapshot(&engine);
     let resident1 = engine.bucket_index_resident_bytes(1);
@@ -2694,7 +2694,7 @@ fn how_many_structures_hold_an_entry_for_one_object() {
              and read as a structure that costs nothing"
         );
         let before = snapshot_census(&engine);
-        let _report = engine.apply_storage_eviction(1, 0, 0, true, false);
+        let _report = engine.apply_storage_eviction(1, 0, 0, true);
         let after = snapshot_census(&engine);
         println!(
             "  --- CLEAN: dump+release over {dirty_count} dirty objects (negative = handed back) ---"
@@ -10567,7 +10567,7 @@ fn what_a_release_does_to_the_published_amplification_ratio() {
     // --- THE PRODUCTION SEQUENCE: threshold 0 so the pressure gate cannot early-return, no batch
     // --- limit, dump ON because a release refuses a dirty block, delete-drop OFF because that mode
     // --- shrinks the index by destroying data and would make any recovery figure meaningless.
-    let _report = engine.apply_storage_eviction(1, 0, 0, true, false);
+    let _report = engine.apply_storage_eviction(1, 0, 0, true);
     let released = weigh(&engine);
 
     // --- THEN READ EVERYTHING BACK. The existing arms read a 16-key SAMPLE after a release to

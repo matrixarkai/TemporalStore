@@ -323,7 +323,7 @@ fn one_round(engine: &TemporalEngine, records: usize, batch_limit: usize, dump: 
         .store(0, std::sync::atomic::Ordering::Relaxed);
     let started = std::time::Instant::now();
     // Threshold 0 so the pressure gate admits and the round actually runs.
-    let report = engine.apply_storage_eviction(1, 0, batch_limit, dump, false);
+    let report = engine.apply_storage_eviction(1, 0, batch_limit, dump);
     let round_nanos = started.elapsed().as_nanos();
     let cost = RoundCost {
         records,
@@ -470,7 +470,7 @@ fn the_eviction_fixture_holds_several_slabs_and_the_victims_are_its_oldest_block
         .iter()
         .map(|bucket| (*bucket, slabs_spanned_by(&engine, &BTreeSet::from([*bucket]))))
         .collect();
-    let report = engine.apply_storage_eviction(1, 0, BATCH, false, false);
+    let report = engine.apply_storage_eviction(1, 0, BATCH, false);
     let victims = report
         .selected_victims
         .iter()
@@ -585,8 +585,8 @@ fn eviction_runs_only_under_a_configured_memory_limit() {
             options.eviction_memory_pressure_threshold,
             options.index_resident_limit_bytes,
         ),
-        None,
-        "the periodic loop ships a memory limit, so it evicts with none configured"
+        Some(1_073_741_824),
+        "the periodic loop does not ship the default resident-index bound"
     );
     let typed = StorageManagerCycleRequest::default();
     assert_eq!(
@@ -594,8 +594,8 @@ fn eviction_runs_only_under_a_configured_memory_limit() {
             typed.eviction_memory_pressure_threshold,
             typed.index_resident_limit_bytes,
         ),
-        None,
-        "the one-shot cycle ships a memory limit ({} / {}), so it evicts with none configured",
+        Some(1_073_741_824),
+        "the one-shot cycle does not ship the default resident-index bound ({} / {})",
         typed.eviction_memory_pressure_threshold,
         typed.index_resident_limit_bytes,
     );
@@ -608,13 +608,25 @@ fn eviction_runs_only_under_a_configured_memory_limit() {
     seed_range(&engine, 0, 200);
     let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
         shard_id: FIXTURE_SHARD_ID,
+        index_resident_limit_bytes: 0,
         ..StorageManagerCycleRequest::default()
     });
     let eviction = report.eviction_report.expect("the evict stage reports even when it skips");
     assert_eq!(
         (eviction.skipped_reason.as_str(), eviction.bucket_index_buckets_released),
         ("no_memory_limit", 0),
-        "a default one-shot cycle evicted with no memory limit configured: {eviction:?}"
+        "a one-shot cycle evicted with no memory limit configured: {eviction:?}"
+    );
+    // AND UNDER THE DEFAULT BOUND a store this small is below it: the stage reads, declines, releases nothing.
+    let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+        shard_id: FIXTURE_SHARD_ID,
+        ..StorageManagerCycleRequest::default()
+    });
+    let eviction = report.eviction_report.expect("the evict stage reports even when it skips");
+    assert_eq!(
+        (eviction.skipped_reason.as_str(), eviction.bucket_index_buckets_released),
+        ("index_resident_below_bound", 0),
+        "a default one-shot cycle over a small store released buckets: {eviction:?}"
     );
 }
 

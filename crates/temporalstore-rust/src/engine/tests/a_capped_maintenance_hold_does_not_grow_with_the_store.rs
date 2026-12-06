@@ -95,25 +95,30 @@ fn largest_holds(keys: usize) -> std::collections::BTreeMap<&'static str, u64> {
     holds
 }
 
-/// A COMPACTION HOLD IS BOUNDED BY THE ROUND'S BUCKETS. A round is capped by its routing buckets
-/// and its bytes only, so a hold's entry count follows how many keys the round's buckets hold: it
-/// grows with key density, and never past the round's buckets (plus the one bucket a round can pass
-/// its cap by, since a bucket is taken whole). Checked at two densities, five times apart; half again
-/// is allowed for an uneven spread of keys over buckets. A hold over this bound took more buckets
-/// than the round's cap, or the whole shard.
+/// A COMPACTION HOLD IS BOUNDED BY THE ROUND'S BUCKETS, OBJECTS AND BYTES, AND STAYS FLAT PAST THE
+/// OBJECT CAP. A round stops on whichever of its three caps comes first, so a hold's entry count
+/// follows the smallest of: the round's buckets' keys, [`crate::engine::COMPACTION_ROUND_OBJECTS`],
+/// and its byte cap -- plus the one bucket a round can pass a cap by, since a bucket is taken whole.
+/// The object cap is what keeps the hold from growing with key density past it: LARGE packs five
+/// times the keys of SMALL into the same 1,024 buckets, so without the object cap its hold would
+/// grow about five times too. Checked at two densities, five times apart; half again is allowed for
+/// an uneven spread of keys over buckets. A hold over this bound took more buckets, objects or bytes
+/// than its round's caps, or the whole shard.
 #[test]
 fn every_compaction_hold_is_bounded_by_the_rounds_buckets() {
+    let object_cap = crate::engine::COMPACTION_ROUND_OBJECTS;
     for keys in [SMALL, LARGE] {
         let holds = largest_holds(keys);
         let per_bucket = keys.div_ceil(ROUTING_END as usize + 1);
-        let bound = ((ROUND_BUCKETS + 1) * per_bucket * 3 / 2) as u64;
+        let bucket_objects = ROUND_BUCKETS * per_bucket;
+        let bound = ((bucket_objects.min(object_cap) + per_bucket) * 3 / 2) as u64;
         for step in ["compaction_scan", "compaction_install"] {
             let largest = *holds.get(step).unwrap_or_else(|| panic!("{step} took no capped hold at {keys} keys"));
             assert!(largest > 0, "{step}: its largest hold visited nothing at {keys} keys, so this measures nothing");
             assert!(
                 largest <= bound,
                 "{step}: its largest hold visited {largest} entries at {keys} keys, over {bound} for \
-                 {ROUND_BUCKETS} buckets of about {per_bucket} keys"
+                 {ROUND_BUCKETS} buckets of about {per_bucket} keys and an object cap of {object_cap}"
             );
             println!("{step}: largest hold {largest} entries at {keys} keys (bound {bound})");
         }
@@ -190,6 +195,27 @@ fn a_round_planted_to_ignore_its_buckets_breaks_the_bound() {
     assert!(
         largest > bound,
         "PLANT: a round that ignored its buckets installed {largest} entries, within the {bound} bound"
+    );
+}
+
+/// PLANT: a round that ignores its object cap stops on its buckets and bytes only, and at the dense
+/// store its largest hold must then break the flat bound the guard above holds every round to. If it
+/// does not, the guard cannot tell a round that kept its object cap from one that did not.
+#[test]
+fn a_round_planted_to_ignore_its_objects_breaks_the_bound() {
+    let planted = &crate::engine::recovery_sweep_compact::ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT;
+    planted.with(|cell| cell.set(true));
+    let holds = std::panic::catch_unwind(|| largest_holds(LARGE));
+    planted.with(|cell| cell.set(false));
+    let holds = holds.expect("the planted pass failed");
+    let object_cap = crate::engine::COMPACTION_ROUND_OBJECTS;
+    let per_bucket = LARGE.div_ceil(ROUTING_END as usize + 1);
+    let bucket_objects = ROUND_BUCKETS * per_bucket;
+    let bound = ((bucket_objects.min(object_cap) + per_bucket) * 3 / 2) as u64;
+    let largest = *holds.get("compaction_install").expect("the install took no capped hold");
+    assert!(
+        largest > bound,
+        "PLANT: a round that ignored its objects installed {largest} entries, within the {bound} bound"
     );
 }
 
@@ -446,7 +472,7 @@ fn an_eviction_batch_releases_in_counted_holds_of_bounded_size() {
     reset_capped_steps();
     crate::snapshot_probe::reset();
     set_hold_probe(true);
-    let report = engine.apply_storage_eviction(1, 0, 40, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 40, true);
     set_hold_probe(false);
     let selected = report.selected_victims.len();
     assert!(selected > 0, "DENOMINATOR: the batch selected no victim: {report:?}");
