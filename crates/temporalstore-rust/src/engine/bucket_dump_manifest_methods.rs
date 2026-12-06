@@ -459,23 +459,14 @@ impl TemporalEngine {
         // their only copy once this manifest is published. Only a completing dump moves, and only
         // for the buckets it captures. See `materialize_resident_container_blocks_in_buckets`.
         //
-        // A LOG-RESIDENT STRING STAYS IN THE LOG. The dump writes no block for it: the image names
-        // its log address, its registration keeps the log's retention floor at its record, and the
-        // log-piece relocation (`relocate_wal_piece_values_bounded`) is what moves it into a slab,
-        // when a sealed piece is worth reclaiming. A string is one value overwritten whole, so a
-        // block written at each dump is superseded by the next write and is only more to compact.
+        // Strings follow the same page-writing boundary: copy only the selected buckets' resident
+        // values, retain the source-record claim, and sync the new pages before capture. The mover
+        // conditionally installs each address, so a concurrent overwrite or delete wins.
         if completion.is_some() && !bulk_capture {
             #[cfg(test)]
             super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
-            #[cfg(test)]
-            let strings_too = std::env::var_os("TS_PLANT_DUMP_MOVES_STRINGS").is_some();
-            #[cfg(not(test))]
-            let strings_too = false;
-            let strings_moved = if strings_too {
-                self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets)
-            } else {
-                0
-            };
+            let strings_moved =
+                self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets);
             // A DIRTY CONTROL-STATE KEY'S SERIES IS WRITTEN HERE, not on the write path, so the image
             // below names a block for it. See `write_control_state_series_in_buckets`.
             let moved = strings_moved

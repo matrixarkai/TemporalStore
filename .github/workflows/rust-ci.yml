@@ -4321,15 +4321,15 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-memo.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
-      - name: cargo test (a dump moves the container kinds and leaves strings in the log, hard gate)
+      - name: cargo test (dump pages and retained capture sources, hard gate)
         timeout-minutes: 20
         run: |
           set -o pipefail
           # A log-carried container element (hash field, set or sorted-set member, list item) leaves
           # the log only when the dump moves it into a block; otherwise every retained image that
           # names its record, or its registration, holds the log's reclaim floor for good.
-          # A log-resident string is not moved by the dump: its registration holds the floor until
-          # the log-piece relocation moves it, and every key must reopen on both sides of that.
+          # Completing dumps write String pages. Non-completing captures retain log sources and
+          # must still survive reclaim; both paths require exact reopen checks.
           # Pinned by exact name: they ran only in the advisory suite.
           for t in \
             engine::tests::a_dump_moves_every_kind_of_log_resident_block::each_container_kind_moves_out_of_the_log_and_survives_a_crash_before_the_dump \
@@ -4343,7 +4343,9 @@ jobs:
             engine::tests::the_registered_bytes_follow_every_registration::the_registered_bytes_follow_writes_overwrites_and_a_move \
             engine::tests::a_dump_leaves_strings_in_the_log::a_dump_leaves_every_string_in_the_log_and_every_key_reopens \
             engine::tests::a_dump_leaves_strings_in_the_log::a_piece_holding_a_string_the_dump_left_is_not_dropped_as_dead \
-            engine::tests::a_dump_leaves_strings_in_the_log::the_log_piece_relocation_moves_what_the_dump_left_and_every_key_reopens
+            engine::tests::a_dump_leaves_strings_in_the_log::the_log_piece_relocation_moves_what_the_dump_left_and_every_key_reopens \
+            engine::tests::a_dump_leaves_strings_in_the_log::completing_dump_writes_string_pages_and_reopens_after_reclaim \
+            engine::tests::a_dump_leaves_strings_in_the_log::completing_dump_moves_only_its_selected_string_buckets
           do
             cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-every-kind.log
             # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.

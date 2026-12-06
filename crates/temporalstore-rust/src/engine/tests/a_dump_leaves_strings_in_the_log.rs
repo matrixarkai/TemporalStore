@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A DUMP LEAVES A LOG-RESIDENT STRING IN THE LOG, AND EVERY KEY STILL REOPENS.
+//! A NON-COMPLETING CAPTURE RETAINS ITS LOG SOURCES; A COMPLETING DUMP WRITES PAGES.
 //!
-//! A string is one value overwritten whole, so the dump writes no block for it: the image it
+//! A portable capture writes no block for a string: the image it
 //! captures names the value's log address, and the value's registration keeps the log's retention
 //! floor at its record. The log-piece relocation is what moves it into a slab. So the floor must
 //! hold through a dump and a reclaim, and every key must read back after a reopen -- first while
@@ -83,9 +83,65 @@ fn lost(engine: &TemporalEngine) -> Vec<String> {
 }
 
 fn dump_and_reclaim(engine: &TemporalEngine) -> usize {
-    engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    // Exercise retained-source safety independently of the completing Dump page-writing path.
+    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    engine.clear_dumped_bucket_dirty_state(1, &manifest);
     let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
     engine.apply_storage_wal_reclaim(plan).wal_records_removed
+}
+
+#[test]
+fn completing_dump_writes_string_pages_and_reopens_after_reclaim() {
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open(dir.path());
+        write_all(&engine);
+        assert_eq!(engine.wal_resident_block_count(1), KEYS);
+        let before = engine.block_store.stats().bytes_written;
+        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+        assert_eq!(engine.wal_resident_block_count(1), 0);
+        let written = engine.block_store.stats().bytes_written;
+        assert!(written > before, "the dump wrote no physical String pages");
+        assert!(lost(&engine).is_empty());
+        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+        assert_eq!(engine.block_store.stats().bytes_written, written,
+            "an unchanged physical String was rewritten");
+        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+        assert!(engine.apply_storage_wal_reclaim(plan).wal_records_removed > 0,
+            "the completed physical image released no source records");
+    }
+    assert!(lost(&open(dir.path())).is_empty(), "physical String pages did not reopen exactly");
+}
+
+#[test]
+fn completing_dump_moves_only_its_selected_string_buckets() {
+    let _on = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open(dir.path());
+        write_all(&engine);
+        let selected = engine.routing_bucket_for_key(1, &key(0));
+        let expected = (0..KEYS).filter(|item|
+            engine.routing_bucket_for_key(1, &key(*item)) == selected).count();
+        assert!(expected > 0 && expected < KEYS);
+        let stays_resident: Vec<_> = (0..KEYS).map(|item|
+            engine.routing_bucket_for_key(1, &key(item)) != selected).collect();
+        engine.create_bucket_dump_manifest_and_clear(1, [selected], true).unwrap();
+        assert_eq!(engine.wal_resident_block_count(1), KEYS - expected);
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            for item in 0..KEYS {
+                let address = state.string_address(&key(item)).unwrap();
+                let resident = crate::wal_record::is_wal_resident(address.block_slab_id());
+                assert_eq!(resident, stays_resident[item]);
+            }
+        });
+        assert!(lost(&engine).is_empty());
+        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+        engine.apply_storage_wal_reclaim(plan);
+    }
+    assert!(lost(&open(dir.path())).is_empty(), "selected or retained String values did not reopen");
 }
 
 /// Writes, dumps and reclaims with the floor as built or planted, then reopens. Returns the keys the
