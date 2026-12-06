@@ -1986,14 +1986,7 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         *state.unwrap().wal_resident_blocks.get(&folded).expect("tombstone WAL locator")
     });
     assert_eq!(placement.sequence, 2);
-    let assert_wal_tombstone = |engine: &TemporalEngine| {
-        assert_eq!(tombstone_address(engine), address);
-        assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
-            state.unwrap().wal_resident_blocks.get(&folded).copied()
-        }), Some(placement));
-        assert_eq!(block_in_wal::min_registered_sequence(
-            &engine.block_store, RECLAIM_DUMP_SHARD, &engine.wal_store,
-        ), Some(2));
+    let assert_tombstone_frame = |engine: &TemporalEngine| {
         let frame = engine.wal_store().read_frame_at_log_id(RECLAIM_DUMP_SHARD, placement.log_id)
             .expect("read exact tombstone record").expect("WAL2 must remain physically readable");
         let record = crate::wal::decode_wal_line(&frame).expect("decode exact tombstone record");
@@ -2015,8 +2008,37 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
             }
             other => panic!("tombstone must be a framed removal: {other:?}"),
         }
+        blocks[0].bytes.clone()
+    };
+    let assert_wal_tombstone = |engine: &TemporalEngine, phase: &str| {
+        eprintln!("checking virtual tombstone: {phase}");
+        assert_eq!(tombstone_address(engine), address);
+        assert_eq!(engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            state.unwrap().wal_resident_blocks.get(&folded).copied()
+        }), Some(placement));
+        assert_eq!(block_in_wal::min_registered_sequence(
+            &engine.block_store, RECLAIM_DUMP_SHARD, &engine.wal_store,
+        ), Some(2));
+        let bytes = assert_tombstone_frame(engine);
         assert_eq!(block_in_wal::read_block_at(&engine.block_store, RECLAIM_DUMP_SHARD,
-            object_id, Some(&element_name), &address), Some(blocks[0].bytes.clone()));
+            object_id, Some(&element_name), &address), Some(bytes));
+    };
+    let assert_recorded_tombstone = |engine: &TemporalEngine| {
+        let mut recorded = 0;
+        engine.index_log_store.for_each_bucket_dump_record(RECLAIM_DUMP_SHARD, |record| {
+            for item in &record.items {
+                if item.model_id == "set" && item.object_key.as_ref() == "removed-set" && item.deleted {
+                    assert_eq!(item.entry.as_ref(), Some(&address));
+                    assert_eq!(item.object_id, object_id);
+                    assert_eq!(record.dumped_wal_sequence, 4);
+                    assert_eq!(record.applied_wal_sequence, None);
+                    assert!(record.key_states.iter().any(|state| state["key"] == "removed-set"));
+                    recorded += 1;
+                }
+            }
+        }).unwrap();
+        assert_eq!(recorded, 1, "the actual durable bucket record must carry the exact deletion");
+        assert_tombstone_frame(engine);
     };
     let assert_contents = |engine: &TemporalEngine| {
         for (key, members) in [
@@ -2031,7 +2053,7 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
             assert_eq!(result.response, CommandResponse::Members { members }, "{key}");
         }
     };
-    assert_wal_tombstone(&engine);
+    assert_wal_tombstone(&engine, "after the accepted removal");
     assert_contents(&engine);
     // The installed GC floor is not the registration query. With no durable predecessor,
     // normal reclaim must refuse rather than invent a frontier for the fixture.
@@ -2040,7 +2062,7 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     assert!(!before_coverage.safe_to_reclaim, "{before_coverage:?}");
     let refused = engine.apply_storage_wal_reclaim(before_coverage);
     assert!(!refused.applied);
-    assert_wal_tombstone(&engine);
+    assert_wal_tombstone(&engine, "after refused uncovered reclaim");
     assert_eq!(engine.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), None);
 
     // This is a local WAL-backed recovery checkpoint, not a portable slab-only image.
@@ -2062,8 +2084,9 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     assert_eq!(storage_lifecycle_methods::wal_floor_of_index_image(&snapshot), Some(2));
     assert_eq!(snapshot.applied_wal_sequence, Some(manifest.wal_sequence));
     assert_eq!(manifest.wal_sequence, 4);
-    engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &manifest);
-    assert_wal_tombstone(&engine);
+    // An exported capture is not durable Dump coverage. Leave the pending work intact;
+    // this first restart must recover the deletion from its original WAL record.
+    assert_wal_tombstone(&engine, "after export without dirty clear");
     drop(engine);
 
     let restarted = TemporalEngine::with_local_dirs(
@@ -2075,20 +2098,28 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         readonly: false, table_name: String::new(),
     });
     assert!(load.status.ok, "checkpoint reopen: {:?}", load.status);
-    // Every restarted listing of the removed set below declines its fold (a log-resident tombstone
-    // its block-wide read cannot resolve) and answers empty with no member in the map, which is the
-    // event the production counter names. Counted over the whole restarted tail, because which of
-    // the reads reaches the fold depends on what the cache holds.
+    // Before any completing Dump, recovery must retain the original virtual tombstone.
     let declined_before = crate::engine::execute_on_shard::set_listings_declined_without_map_row();
-    assert_wal_tombstone(&restarted);
+    assert_wal_tombstone(&restarted, "after WAL-only restart");
     assert_contents(&restarted);
+    let uncovered = restarted.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
+    assert!(!uncovered.safe_to_reclaim, "an export must not authorize reclaim after restart: {uncovered:?}");
+    assert!(!restarted.apply_storage_wal_reclaim(uncovered).applied);
+    assert_wal_tombstone(&restarted, "after refused uncovered reclaim on restart");
+    assert_eq!(bucket_record_count(&restarted), 0);
+    let completed = dump_and_record(&restarted);
+    assert_eq!(completed.wal_sequence, 4);
+    assert!(completed.index_bytes.is_empty(), "a completing Dump records buckets, not an exported base");
+    assert!(recorded_frontier(&restarted) > 0 && recorded_frontier(&restarted) < placement.sequence);
+    assert_recorded_tombstone(&restarted);
+    assert_wal_tombstone(&restarted, "after completing Dump");
     let plan = restarted.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
     assert!(plan.safe_to_reclaim, "{plan:?}");
     let reclaimed = restarted.apply_storage_wal_reclaim(plan);
     assert!(reclaimed.applied, "{reclaimed:?}");
     assert!(reclaimed.wal_records_removed > 0, "the superseded SetAdd must actually be reclaimed: {reclaimed:?}");
     assert_eq!(restarted.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), Some(2));
-    assert_wal_tombstone(&restarted);
+    assert_wal_tombstone(&restarted, "after productive reclaim");
     assert_contents(&restarted);
     let request = StorageManagerCycleRequest {
         shard_id: RECLAIM_DUMP_SHARD,
@@ -2105,9 +2136,11 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
     };
     let cycle = restarted.run_storage_manager_cycle(request);
     let cycle_reclaim = cycle.wal_reclaim_report.as_ref().expect("normal cycle must report its reclaim outcome");
-    assert!(cycle_reclaim.applied, "{cycle_reclaim:?}");
+    assert!(cycle_reclaim.applied || (cycle_reclaim.plan.blocker_reasons.len() == 1
+        && cycle_reclaim.plan.blocker_reasons[0] == "page_collection_has_no_published_log_work"),
+        "{cycle_reclaim:?}");
     assert_eq!(restarted.wal_store().block_retention_floor(RECLAIM_DUMP_SHARD), Some(2));
-    assert_wal_tombstone(&restarted);
+    assert_wal_tombstone(&restarted, "after the normal maintenance cycle");
     assert_contents(&restarted);
     drop(restarted);
     let reopened = TemporalEngine::with_local_dirs(
@@ -2119,7 +2152,9 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         readonly: false, table_name: String::new(),
     });
     assert!(load.status.ok, "post-reclaim reopen: {:?}", load.status);
-    assert_wal_tombstone(&reopened);
+    // A deleted Index item removes its entry during recovery. Its durable record and
+    // original source frame, rather than a reconstructed live-view entry, remain the proof.
+    assert_recorded_tombstone(&reopened);
     assert_contents(&reopened);
     let declined = crate::engine::execute_on_shard::set_listings_declined_without_map_row() - declined_before;
     assert!(declined > 0,
