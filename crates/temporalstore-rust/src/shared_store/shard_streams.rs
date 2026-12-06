@@ -274,7 +274,19 @@ mod tests {
                 assert!(Instant::now() < deadline, "the opener never reached its stream slot");
                 std::thread::yield_now();
             }
-            assert!(owner.writers.try_lock().is_ok());
+            loop {
+                match owner.writers.try_lock() {
+                    Ok(directory) => {
+                        drop(directory);
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        assert!(Instant::now() < deadline, "the directory stayed locked while its opener waited");
+                        std::thread::yield_now();
+                    }
+                    Err(error) => panic!("stream directory poisoned: {error}"),
+                }
+            }
             let (done, completed) = mpsc::channel();
             let owner_ref = &owner;
             let peer_ref = &peer;

@@ -43,6 +43,10 @@ use crate::stream_format::{
     BlockFooter, BLOCK_SIZE, FOOTER_SIZE, MAGIC, PROTO_HEADER_SIZE, VERSION,
 };
 
+#[path = "durable_log_buffer.rs"]
+mod pending_buffer;
+use pending_buffer::PendingBytes;
+
 
 
 
@@ -446,7 +450,7 @@ struct State {
     inflight_end: Position,
     /// Reserves the sole flusher while its continuation is queued on the executor.
     continuation_scheduled: Option<Position>,
-    buffer: Vec<u8>,
+    buffer: PendingBytes,
     delimiters: std::collections::VecDeque<Position>,
     /// Published together; readers retain the immutable directory without copying every entry.
     segments: Arc<[LogSegment]>,
@@ -535,7 +539,7 @@ fn open_log(
             inflight: 0,
             inflight_end: Position::default(),
             continuation_scheduled: None,
-            buffer: Vec::new(),
+            buffer: PendingBytes::default(),
             delimiters: std::collections::VecDeque::new(),
             segments: Arc::from([]),
         }),
@@ -921,7 +925,9 @@ impl Inner {
             state.inflight = size;
             state.inflight_end = end;
             let key = state.segment_key.clone();
-            let bytes = state.buffer[..size].to_vec();
+            let physical_start = state.segment_physical;
+            let bytes = state.buffer.copy_range(0, size)
+                .expect("the selected flush prefix remains buffered");
             drop(state);
             // If the append panics, the flush in flight must still end, or every waiter hangs.
             let in_flight = InflightGuard { inner: self, armed: true };
@@ -953,7 +959,18 @@ impl Inner {
                     gate();
                 }
             }
-            let result = self.append_to_storage(key, &bytes);
+            let physical_start = installed.as_ref().map_or(physical_start, |segment| segment.physical);
+            let result = match physical_start.checked_add(size as u64) {
+                Some(expected_end) => self.append_to_storage(key, &bytes).and_then(|actual_end| {
+                    if actual_end == expected_end {
+                        Ok(actual_end)
+                    } else {
+                        Err(fenced(key, format!(
+                            "append ended at {actual_end}, not the reserved physical end {expected_end}")))
+                    }
+                }),
+                None => Err(fenced(key, "the reserved physical append range overflows")),
+            };
             let mut in_flight = in_flight;
             in_flight.armed = false;
             state = self.lock();
@@ -963,14 +980,14 @@ impl Inner {
             }
             state.inflight = 0;
             match result {
-                Ok(_) => {
+                Ok(actual_end) => {
                     state.roll_required = false;
                     let end = state.inflight_end;
                     let crossed = state.durable.length / BS != end.length / BS;
                     let truncated = if crossed { end.truncated } else { state.durable.truncated };
                     state.durable = Position { truncated, ..end };
-                    state.segment_physical += size as u64;
-                    state.buffer.drain(..size);
+                    state.segment_physical = actual_end;
+                    state.buffer.consume(size);
                     while state.delimiters.front().is_some_and(|point| point.length <= end.length) {
                         state.delimiters.pop_front();
                     }
@@ -1011,6 +1028,19 @@ impl Inner {
         }
         let header = record_header(size, record_crc);
         let block_offset = (state.incoming.length % BS) as usize;
+        let framed = header.len() + size;
+        let padding = if block_offset + header.len() + FOOTER_SIZE > BLOCK_SIZE {
+            BLOCK_SIZE - block_offset
+        } else {
+            0
+        };
+        let room = if padding > 0 {
+            BLOCK_SIZE - FOOTER_SIZE
+        } else {
+            BLOCK_SIZE - FOOTER_SIZE - block_offset
+        };
+        let footers = framed.saturating_sub(room).div_ceil(BLOCK_SIZE - FOOTER_SIZE);
+        state.buffer.start_record(padding + framed + footers * FOOTER_SIZE);
         let id;
         if header.len() + size + block_offset <= BLOCK_SIZE - FOOTER_SIZE {
             id = state.incoming.length;
@@ -1044,7 +1074,7 @@ impl Inner {
         let mut block_end = block_offset;
         if block_offset + header_len + FOOTER_SIZE > BLOCK_SIZE {
             let pad = BLOCK_SIZE - block_offset - FOOTER_SIZE;
-            state.buffer.extend(std::iter::repeat_n(0_u8, pad));
+            state.buffer.append_zeros(pad);
             state.incoming.length += pad as u64;
             block_offset = BLOCK_SIZE - FOOTER_SIZE;
             id = state.incoming.length.div_ceil(BS) * BS;
@@ -1611,10 +1641,14 @@ impl DurableLog {
             } else {
                 let start = usize::try_from(id - durable)
                     .map_err(|_| corrupt(&self.inner.name, "record offset does not fit in memory"))?;
-                let available = state.buffer.get(start..)
+                let available_len = state.buffer.len().checked_sub(start)
                     .ok_or_else(|| corrupt(&self.inner.name, "buffered record offset is absent"))?;
-                let probe = &available[..available.len().min(9)];
-                let (length, _) = read_varint32(probe, 0)
+                let mut probe = [0_u8; 9];
+                let probe_len = available_len.min(probe.len());
+                if !state.buffer.copy_into(start, &mut probe[..probe_len]) {
+                    return Err(corrupt(&self.inner.name, "buffered record header is absent"));
+                }
+                let (length, _) = read_varint32(&probe[..probe_len], 0)
                     .ok_or_else(|| corrupt(&self.inner.name, "record length is incomplete"))?;
                 // This is only a copy bound. The existing reader still checks framing and CRC
                 // off-lock. Include header, every possible crossed footer, and the final block's
@@ -1625,10 +1659,12 @@ impl DurableLog {
                 let full = FULL_TAIL_SNAPSHOT_FOR_PLANT.with(std::cell::Cell::get);
                 #[cfg(not(test))]
                 let full = false;
-                let (available, tail_start) = if full { (state.buffer.as_slice(), durable) } else { (available, id) };
-                let copied = available.len().min(usize::try_from(span).unwrap_or(usize::MAX));
-                let copied = if full { available.len() } else { copied };
-                let tail = available[..copied].to_vec();
+                let (offset, available_len, tail_start) = if full {
+                    (0, state.buffer.len(), durable)
+                } else { (start, available_len, id) };
+                let copied = if full { available_len } else { available_len.min(usize::try_from(span).unwrap_or(usize::MAX)) };
+                let tail = state.buffer.copy_range(offset, copied)
+                    .ok_or_else(|| corrupt(&self.inner.name, "buffered record span is absent"))?;
                 #[cfg(test)]
                 self.inner.tail_snapshot_bytes.fetch_add(tail.len(), std::sync::atomic::Ordering::Relaxed);
                 (Arc::clone(&state.segments), tail_start + copied as u64, tail, tail_start, incoming)

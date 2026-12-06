@@ -643,6 +643,48 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Pending log records retain their payload allocations across flushes
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/pending-record-buffers
+          count=0
+          for test_name in \
+            durable_log::pending_buffer::tests::chunk_ranges_and_partial_consumption_match_the_exact_byte_queue \
+            durable_log::pending_buffer::tests::consuming_a_prefix_keeps_all_later_payload_allocations_unchanged \
+            durable_log::tests::framed_record_chunks_reserve_exactly_their_written_header_payload_and_footers \
+            durable_log::tests::stream_flushes_publish_only_the_record_delimited_prefix_in_flight \
+            durable_log::tests::stream_prefix_failure_does_not_publish_the_unwritten_suffix \
+            durable_log::tests::stream_small_records_share_one_prefix_without_changing_their_ids \
+            durable_log::tests::a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call \
+            durable_log::tests::a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another \
+            durable_log::tests::a_tail_reader_sees_the_inflight_prefix_and_later_buffer_without_waiting_for_storage \
+            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark \
+            durable_log::tests::an_append_outside_its_reserved_physical_range_never_becomes_durable \
+            durable_log::tests::rolled_append_receipts_use_the_installed_header_and_preserve_record_ids \
+            durable_log::tests::displaced_append_receipts_wake_commit_waiters_and_leave_peer_streams_free
+          do
+            log=/tmp/pending-record-buffers/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 13 ]
+
+      - name: Retain pending record buffer controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pending-record-buffers
+          path: /tmp/pending-record-buffers/
+          if-no-files-found: warn
+
       - name: Queued close preserves the captured durable cut
         timeout-minutes: 10
         run: |
