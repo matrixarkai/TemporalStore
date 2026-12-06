@@ -653,7 +653,13 @@ jobs:
           count=0
           for selector in \
             engine::bucket_dump_manifest_methods::completion_identity_tests::create_only_keeps_claims_and_current_normal_completion_clears_them \
-            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pending
+            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pending \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_before_page_generation_keeps_container_and_control_work_with_the_new_owner \
+            engine::tests::a_dump_moves_every_kind_of_log_resident_block::each_container_kind_moves_out_of_the_log_and_survives_a_crash_before_the_dump \
+            engine::tests::a_dump_moves_every_kind_of_log_resident_block::a_container_only_log_carried_workload_reclaims_its_log_after_a_dump \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::every_control_state_series_reopens_after_a_dump_a_reclaim_and_a_crash \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::a_dump_under_the_async_config_writes_its_series_without_refusing \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::a_series_block_written_into_the_log_makes_the_dump_refuse
           do
             log="$RUNNER_TEMP/dump-owner-capture-controls/$count.log"
             cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
@@ -666,7 +672,7 @@ jobs:
             test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
             count=$((count + 1))
           done
-          test "$count" -eq 2
+          test "$count" -eq 8
 
       - name: Retain admitted owner capture controls
         if: always()

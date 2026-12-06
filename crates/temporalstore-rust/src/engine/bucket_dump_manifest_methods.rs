@@ -479,8 +479,8 @@ impl TemporalEngine {
             // A DIRTY CONTROL-STATE KEY'S SERIES IS WRITTEN HERE, not on the write path, so the image
             // below names a block for it. See `write_control_state_series_in_buckets`.
             let moved = strings_moved
-                + self.materialize_resident_container_blocks_in_buckets(shard_id, &selected_buckets)
-                + self.write_control_state_series_in_buckets(shard_id, &selected_buckets);
+                + self.materialize_resident_container_blocks_for_owner_in_buckets(&owner, &selected_buckets)
+                + self.write_control_state_series_for_owner_in_buckets(&owner, &selected_buckets);
             // The block copies are durable before anything else runs on the dropped registrations.
             // The publication barrier below would also cover them, but the order it relies on --
             // no log reclaim between the move and the publish -- is not this function's to promise.
@@ -495,7 +495,7 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
         let index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
-            let publication = self.shards.with_state(shard_id, |state| {
+            let publication = self.shards.with_handle_state(&owner, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
             }).ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
             let bytes = self.export_index_bytes(shard_id)

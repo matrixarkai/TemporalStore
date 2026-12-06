@@ -285,6 +285,104 @@ fn replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pendi
     exact_value(&engine, b"replacement-before-capture");
 }
 
+#[test]
+fn replacement_before_page_generation_keeps_container_and_control_work_with_the_new_owner() {
+    const HASH_KEY: &str = "replacement-prework-hash";
+    const CONTROL_KEY: &str = "replacement-prework-control";
+    fn exact_models(engine: &TemporalEngine) {
+        let hash = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashGet { key: HASH_KEY.into(), field: "f".into() },
+        });
+        assert!(hash.status.ok, "{:?}", hash.status);
+        assert_eq!(hash.response, CommandResponse::Bytes { value: Some(b"replacement-hash".to_vec()) });
+        let control = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::ControlStateDetail {
+                key: CONTROL_KEY.into(), start_ms: 0, end_ms: u64::MAX, count: None,
+            },
+        });
+        assert!(control.status.ok, "{:?}", control.status);
+        assert_eq!(control.response, CommandResponse::FeaturePoints {
+            points: vec![crate::types::FeaturePoint { timestamp_ms: 7, value: b"9".to_vec() }],
+        });
+    }
+    struct ResetCapture;
+    impl Drop for ResetCapture {
+        fn drop(&mut self) {
+            BEFORE_DUMP_CHECKPOINT_CAPTURE.with(|cell| { cell.borrow_mut().take(); });
+        }
+    }
+    let _reset = ResetCapture;
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine_at(root.path());
+    let old = engine.shards.handle(1).unwrap();
+    let expected = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let save = expected.clone();
+    let concurrent = engine.clone();
+    let previous = old.clone();
+    BEFORE_DUMP_CHECKPOINT_CAPTURE.with(|cell| {
+        assert!(cell.borrow().is_none());
+        *cell.borrow_mut() = Some(Box::new(move || {
+            assert!(concurrent.unload_shard_with(UnloadShardRequest { shard_id: 1 }).status.ok);
+            concurrent.load_shard(1);
+            let current = concurrent.shards.handle(1).unwrap();
+            assert!(!previous.same_incarnation(&current));
+            assert!(previous.with_read(|state| state.is_none()));
+            assert!(concurrent.set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 3, async_storage: true, ..Default::default() },
+            }).ok);
+            for command in [
+                Command::HashSet { key: HASH_KEY.into(), field: "f".into(), value: b"replacement-hash".to_vec() },
+                Command::ControlStateIncrement { key: CONTROL_KEY.into(), timestamp_ms: 7, amount: 9 },
+            ] {
+                let response = concurrent.execute(ExecuteRequest { shard_id: 1, command });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+            concurrent.wal_store.flush(1).unwrap();
+            exact_models(&concurrent);
+            let snapshot = current.with_read(|state| {
+                let shard = state.unwrap();
+                let address = shard.bucket_index.hashes.get(HASH_KEY).unwrap().get("f").unwrap();
+                assert!(crate::wal_record::is_wal_resident(address.block_slab_id()),
+                    "the replacement must contain actual container work for the mover");
+                assert!(shard.control_state().contains_key(CONTROL_KEY),
+                    "the replacement must contain actual control-state series work");
+                serialize_index(shard)
+            });
+            assert!(concurrent.wal_resident_block_count(1) > 0);
+            *save.lock().unwrap() = Some((pending(&concurrent), snapshot,
+                concurrent.block_store.stats().bytes_written,
+                concurrent.index_log_store.stats_without_rescan(1).last_sequence,
+                concurrent.wal_store.stats_without_rescan(1).last_sequence));
+        }));
+    });
+    let refused = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap_err();
+    assert_eq!(refused.code, "checkpoint_unavailable");
+    let (claims, snapshot, written, index_sequence, wal_sequence) = expected.lock().unwrap().take().unwrap();
+    assert!(old.with_read(|state| state.is_none()));
+    assert_eq!(pending(&engine), claims, "the old task must retain the replacement's dirty claims");
+    assert_eq!(engine.shards.with_state(1, |state| serialize_index(state.unwrap())), snapshot,
+        "the old task must not relocate or encode the replacement's model state");
+    assert_eq!(engine.block_store.stats().bytes_written, written,
+        "a retired task must write no container or control-state page");
+    assert_eq!(engine.index_log_store.stats_without_rescan(1).last_sequence, index_sequence);
+    assert_eq!(engine.wal_store.stats_without_rescan(1).last_sequence, wal_sequence);
+    exact_models(&engine);
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    assert_lifecycle_dump_report(&manifest);
+    assert!(engine.block_store.stats().bytes_written > written,
+        "the fresh task must perform the page-generation work the retired task refused");
+    exact_models(&engine);
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    reopened.load_shard(1);
+    exact_models(&reopened);
+}
+
 const BULK_STAGE: &str = "TS_DUMP_COMPLETION_BULK_STAGE";
 const BULK_ROOT: &str = "TS_DUMP_COMPLETION_BULK_ROOT";
 const BULK_CASE: &str = "TS_DUMP_COMPLETION_BULK_CASE";

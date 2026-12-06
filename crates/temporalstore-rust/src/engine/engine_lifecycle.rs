@@ -3033,6 +3033,18 @@ impl TemporalEngine {
         shard_id: ShardId,
         buckets: &std::collections::BTreeSet<u32>,
     ) -> usize {
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        self.materialize_resident_container_blocks_for_owner_in_buckets(&handle, buckets)
+    }
+
+    pub(super) fn materialize_resident_container_blocks_for_owner_in_buckets(
+        &self,
+        handle: &shard_guard::ShardHandle,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        let shard_id = handle.shard_id();
         #[cfg(test)]
         if std::env::var_os("TS_PLANT_DUMP_MOVES_STRINGS_ONLY").is_some() {
             return 0;
@@ -3040,9 +3052,6 @@ impl TemporalEngine {
         if self.wal_resident_block_count(shard_id) == 0 {
             return 0;
         }
-        let Some(handle) = self.shards.handle(shard_id) else {
-            return 0;
-        };
         fn resident_keys<K: super::recorded_map::RecordedKind>(
             map: &super::recorded_map::RecordedMap<K>,
             wanted: &impl Fn(&str) -> bool,
@@ -3184,13 +3193,22 @@ impl TemporalEngine {
         shard_id: ShardId,
         buckets: &std::collections::BTreeSet<u32>,
     ) -> usize {
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        self.write_control_state_series_for_owner_in_buckets(&handle, buckets)
+    }
+
+    pub(super) fn write_control_state_series_for_owner_in_buckets(
+        &self,
+        handle: &shard_guard::ShardHandle,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        let shard_id = handle.shard_id();
         #[cfg(test)]
         if DUMP_SKIPS_CONTROL_STATE_SERIES.with(std::cell::Cell::get) {
             return 0;
         }
-        let Some(handle) = self.shards.handle(shard_id) else {
-            return 0;
-        };
         let cache = self.cache.for_shard(shard_id);
         handle.with_write(|state| {
             let Some(shard) = state else {
