@@ -123,6 +123,169 @@ fn parked_completion(engine: &TemporalEngine) -> (
 }
 
 #[test]
+fn counter_pages_rehydrate_after_catalog_adoption_without_an_index_base() {
+    const COUNTER: &str = "cold-catalog-counter";
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine_at(root.path());
+    assert!(engine.set_config(crate::control::SetConfigRequest {
+        shard_id: 1,
+        config: crate::control::Config { version: 3, async_storage: true, ..Default::default() },
+    }).ok);
+    let written = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::ControlStateIncrement { key: COUNTER.into(), timestamp_ms: 7, amount: 9 },
+    });
+    assert!(written.status.ok, "{:?}", written.status);
+    let base = engine.index_path(1);
+    assert!(!base.exists(), "the control must recover bucket records, not a full base image");
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    assert_lifecycle_dump_report(&manifest);
+    let address = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        assert_eq!(shard.control_state().get(COUNTER), Some(&BTreeMap::from([(7, 9)])));
+        shard.control_state_blocks().get(COUNTER).expect("the Dump wrote a counter page").address()
+    });
+    assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+    let bytes = engine.block_store.read(&address).unwrap();
+    assert_eq!(super::super::control_state_block::decode_control_state_block(&bytes).unwrap().0,
+        BTreeMap::from([(7, 9)]));
+    assert!(!base.exists());
+    drop(engine);
+    assert!(!base.exists(), "shutdown must not manufacture the missing recovery base");
+    let reopened = TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    reopened.load_shard(1);
+    reopened.shards.with_state(1, |state| {
+        assert_eq!(state.expect("cold load installed the owner").control_state().get(COUNTER),
+            Some(&BTreeMap::from([(7, 9)])));
+    });
+    let value = reopened.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::ControlStateDetail { key: COUNTER.into(), start_ms: 0, end_ms: u64::MAX, count: None },
+    });
+    assert!(value.status.ok, "{:?}", value.status);
+    assert_eq!(value.response, CommandResponse::FeaturePoints {
+        points: vec![crate::types::FeaturePoint { timestamp_ms: 7, value: b"9".to_vec() }],
+    });
+}
+
+#[test]
+fn durable_frontier_growth_credit_does_not_hold_the_owner_or_consume_a_later_write() {
+    struct ResetCreditHook;
+    impl Drop for ResetCreditHook {
+        fn drop(&mut self) {
+            BEFORE_DUMP_GROWTH_CREDIT.with(|cell| { cell.borrow_mut().take(); });
+        }
+    }
+    struct Release(Option<Sender<()>>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() { let _ = sender.send(()); }
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine_at(root.path());
+    positive_claims(&pending(&engine));
+    let original_bytes = engine.wal_store.undumped_len_since_dump(1);
+    let original_objects = engine.wal_store.undumped_objects_since_dump(1);
+    assert!(original_bytes > 0 && original_objects > 0);
+    let (arrived_tx, arrived_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let (written_tx, written_rx) = channel();
+    std::thread::scope(|scope| {
+        let mut release = Release(Some(release_tx));
+        let dumper = engine.clone();
+        let dump = scope.spawn(move || {
+            let _reset = ResetCreditHook;
+            BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
+                assert!(cell.borrow().is_none());
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    arrived_tx.send(()).unwrap();
+                    release_rx.recv_timeout(WAIT).expect("release actual growth credit");
+                }));
+            });
+            dumper.create_bucket_dump_manifest_and_clear(1, Vec::new(), true)
+        });
+        arrived_rx.recv_timeout(WAIT).expect("actual durable frontier reached growth credit");
+        assert_eq!(engine.wal_store.undumped_len_since_dump(1), original_bytes);
+        assert_eq!(engine.wal_store.undumped_objects_since_dump(1), original_objects);
+        assert!(engine.index_log_store.dumped_wal_sequence(1).unwrap().is_some());
+        let writer = engine.clone();
+        let peer = scope.spawn(move || {
+            write(&writer, b"after-credit");
+            written_tx.send((writer.wal_store.undumped_len_since_dump(1),
+                writer.wal_store.undumped_objects_since_dump(1))).unwrap();
+        });
+        let (after_bytes, after_objects) = written_rx.recv_timeout(Duration::from_secs(3))
+            .expect("same-owner write must finish before growth credit is released");
+        assert!(after_bytes > original_bytes && after_objects > original_objects);
+        assert!(pending(&engine).keys.contains(&KEY.to_owned()), "the later write must remain dirty");
+        assert!(engine.checkpoint_publications.active_publication_is_locked_for_test(1),
+            "the real publication callback remains parked");
+        release.0.take().unwrap().send(()).unwrap();
+        let manifest = dump.join().unwrap().unwrap();
+        assert_lifecycle_dump_report(&manifest);
+        peer.join().unwrap();
+        assert_eq!(engine.wal_store.undumped_len_since_dump(1), after_bytes - original_bytes);
+        assert_eq!(engine.wal_store.undumped_objects_since_dump(1), after_objects - original_objects);
+    });
+    exact_value(&engine, b"after-credit");
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    reopened.load_shard(1);
+    exact_value(&reopened, b"after-credit");
+}
+
+#[test]
+fn failed_bucket_record_append_retains_captured_growth_until_durable_retry() {
+    struct ResetAppendFailure;
+    impl Drop for ResetAppendFailure {
+        fn drop(&mut self) {
+            DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|fail| fail.set(false));
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine_at(root.path());
+    let before = pending(&engine);
+    positive_claims(&before);
+    let bytes = engine.wal_store.undumped_len_since_dump(1);
+    let objects = engine.wal_store.undumped_objects_since_dump(1);
+    assert!(bytes > 0 && objects > 0, "the failed append must owe actual captured growth");
+    let index_sequence = engine.index_log_store.stats_without_rescan(1).last_sequence;
+    let failure = {
+        let _reset = ResetAppendFailure;
+        DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|fail| assert!(!fail.replace(true)));
+        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap_err()
+    };
+    assert_eq!(failure.code, "slot_dump_failed");
+    assert!(failure.message.contains("bucket dump records could not be written: injected"),
+        "the real record-append refusal must run: {failure:?}");
+    assert_eq!(pending(&engine), before);
+    assert_eq!(engine.wal_store.undumped_len_since_dump(1), bytes);
+    assert_eq!(engine.wal_store.undumped_objects_since_dump(1), objects);
+    assert_eq!(engine.index_log_store.stats_without_rescan(1).last_sequence, index_sequence);
+    exact_value(&engine, b"before");
+
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    assert_lifecycle_dump_report(&manifest);
+    assert!(pending(&engine).keys.is_empty());
+    assert_eq!(engine.wal_store.undumped_len_since_dump(1), 0);
+    assert_eq!(engine.wal_store.undumped_objects_since_dump(1), 0);
+    assert!(engine.index_log_store.stats_without_rescan(1).last_sequence > index_sequence);
+    assert!(engine.index_log_store.dumped_wal_sequence(1).unwrap().is_some());
+    exact_value(&engine, b"before");
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    reopened.load_shard(1);
+    exact_value(&reopened, b"before");
+}
+
+#[test]
 fn create_only_keeps_claims_and_current_normal_completion_clears_them() {
     let root = tempfile::tempdir().unwrap();
     let engine = engine_at(root.path());
@@ -298,8 +461,8 @@ fn replacement_before_page_generation_keeps_container_and_control_work_with_the_
         let config = engine.configs.get(1).unwrap_or_default();
         assert!(config.feature_max_size > 0, "detail reads require a positive configured limit");
     }
-    fn exact_models(engine: &TemporalEngine) {
-        exact_counter_state(engine, "before model reads");
+    fn exact_models(engine: &TemporalEngine, phase: &str) {
+        exact_counter_state(engine, phase);
         let hash = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::HashGet { key: HASH_KEY.into(), field: "f".into() },
@@ -354,7 +517,7 @@ fn replacement_before_page_generation_keeps_container_and_control_work_with_the_
             exact_counter_state(&concurrent, "after both accepted writes, before WAL flush");
             concurrent.wal_store.flush(1).unwrap();
             exact_counter_state(&concurrent, "after WAL flush, before model reads");
-            exact_models(&concurrent);
+            exact_models(&concurrent, "replacement setup before the retired task resumes");
             let snapshot = current.with_read(|state| {
                 let shard = state.unwrap();
                 let address = shard.bucket_index.hashes.get(HASH_KEY).unwrap().get("f").unwrap();
@@ -382,18 +545,18 @@ fn replacement_before_page_generation_keeps_container_and_control_work_with_the_
         "a retired task must write no container or control-state page");
     assert_eq!(engine.index_log_store.stats_without_rescan(1).last_sequence, index_sequence);
     assert_eq!(engine.wal_store.stats_without_rescan(1).last_sequence, wal_sequence);
-    exact_models(&engine);
+    exact_models(&engine, "after retired-task refusal");
     let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
     assert_lifecycle_dump_report(&manifest);
     assert!(engine.block_store.stats().bytes_written > written,
         "the fresh task must perform the page-generation work the retired task refused");
-    exact_models(&engine);
+    exact_models(&engine, "after productive replacement Dump");
     drop(engine);
     let reopened = TemporalEngine::with_local_dirs(
         16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
     );
     reopened.load_shard(1);
-    exact_models(&reopened);
+    exact_models(&reopened, "after cold reopen");
 }
 
 const BULK_STAGE: &str = "TS_DUMP_COMPLETION_BULK_STAGE";

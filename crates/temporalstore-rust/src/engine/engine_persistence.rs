@@ -755,6 +755,16 @@ impl TemporalEngine {
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
                  Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
+        self.load_durable_index_with_prepared_catalog(shard_id, warm_cache, |_| Ok(()))
+    }
+
+    pub(super) fn load_durable_index_with_prepared_catalog(
+        &self,
+        shard_id: ShardId,
+        warm_cache: bool,
+        prepare_catalog: impl FnOnce(Option<&crate::index_log::MetaItem>) -> Result<(), Status>,
+    ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
+                 Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
         let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner)?;
         // THE BASE IMAGE IS WHERE A LOAD STARTS, and its anchor is where the log replay starts. A dump
         // makes this image durable and records a frontier no higher than its anchor, and the log is
@@ -765,6 +775,7 @@ impl TemporalEngine {
         let wal_proof = None;
         let Some((mut state, present, from_manifest)) = selected else {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
+            prepare_catalog(catalog.as_ref())?;
             return Ok((None, watermark, catalog, None));
         };
         if present {
@@ -788,6 +799,7 @@ impl TemporalEngine {
         let watermark = watermark.max(recorded);
         stash_bucket_dumped_at_load(shard_id, bucket_dumped);
         let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
+        prepare_catalog(catalog.as_ref())?;
         let mut loaded = if from_manifest {
             clear_durable_image_dirty_flags(&mut state);
             rebuild_unserialized_model_maps_from_bucket_index(&mut state);
@@ -814,14 +826,25 @@ impl TemporalEngine {
         shard_id: ShardId,
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
+        self.load_index_with_prepared_catalog(shard_id, warm_cache, |_| Ok(()))
+    }
+
+    pub(super) fn load_index_with_prepared_catalog(
+        &self,
+        shard_id: ShardId,
+        warm_cache: bool,
+        prepare_catalog: impl FnOnce(Option<&crate::index_log::MetaItem>) -> Result<(), Status>,
+    ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
         let Some((mut state, present)) = self.read_index_base(shard_id)? else {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
+            prepare_catalog(catalog.as_ref())?;
             return Ok((None, catalog));
         };
         if present {
             qualified_empty_owners::reconcile_covered_image(&mut state);
         }
         let catalog = self.fold_index_log_deltas(shard_id, &mut state, true)?;
+        prepare_catalog(catalog.as_ref())?;
         Ok((self.finish_index_load(shard_id, state, present, warm_cache), catalog))
     }
 

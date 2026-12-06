@@ -80,6 +80,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_DUMP_GROWTH_CREDIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     static FAIL_EMPTY_OWNER_AFTER_METADATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The plant for the dumped-frontier tests: the dump completes but records no frontier.
     pub(super) static SKIP_DUMPED_FRONTIER_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -846,8 +848,10 @@ impl TemporalEngine {
             {
                 return Err(std::io::Error::other("injected empty-owner publication failure after metadata"));
             }
-            if let Some(growth) = &captured_growth {
-                self.wal_store.mark_dumped_through(growth);
+            if completion.is_none() || bulk_capture {
+                if let Some(growth) = &captured_growth {
+                    self.wal_store.mark_dumped_through(growth);
+                }
             }
             Ok(metadata)
         };
@@ -903,6 +907,7 @@ impl TemporalEngine {
             let append_after_the_clear = DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(std::cell::Cell::get);
             #[cfg(not(test))]
             let append_after_the_clear = false;
+            let mut bucket_records_durable = false;
             let deferred_records = if defer_records || append_after_the_clear {
                 Some(bucket_dumps)
             } else {
@@ -912,9 +917,11 @@ impl TemporalEngine {
                         return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                     }
                     let records_appended = bucket_dumps.len();
-                    self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                    let sequences = self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                         Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                     })?;
+                    bucket_records_durable = sequences.len() == records_appended
+                        && sequences.iter().all(|sequence| *sequence > 0);
                     tracing::debug!(shard_id, records_appended, "dump: records appended before the clear");
                 }
                 None
@@ -1013,6 +1020,18 @@ impl TemporalEngine {
                     let (sequence, root) = self.index_log_store.set_dumped_frontier_for_gc(
                         shard_id, wal_sequence, frontier.index_log_sequence,
                     ).map_err(|err| std::io::Error::other(err.to_string()))?;
+                    // Both bucket records and the frontier are durable. This callback already
+                    // fences the captured owner, and runs outside the shard state guard.
+                    if !bulk_capture && bucket_records_durable {
+                        if let Some(growth) = &captured_growth {
+                            #[cfg(test)]
+                            BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
+                                let hook = cell.borrow_mut().take();
+                                if let Some(hook) = hook { hook(); }
+                            });
+                            self.wal_store.mark_dumped_through(growth);
+                        }
+                    }
                     Ok((sequence, root))
                 }).map_err(|err| Status::error("slot_dump_failed", format!(
                     "dumped frontier could not be recorded in the index log: {err}"
