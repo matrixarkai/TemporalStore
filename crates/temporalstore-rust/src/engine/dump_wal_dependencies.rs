@@ -297,9 +297,9 @@ impl TemporalEngine {
         };
         let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
         // The on-disk bucket supplies the owner's filing. Never infer it using the target range.
-        let mut filed = std::collections::BTreeMap::<(&str, &str, LiveBlockKey), u32>::new();
+        let mut filed = std::collections::BTreeMap::<(&str, &str, LiveBlockKey), (u32, usize)>::new();
         let mut named_tombstones = BTreeSet::new();
-        for entry in entries.iter().filter(|entry| is_wal_resident(entry.address.block_slab_id())) {
+        for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| is_wal_resident(entry.address.block_slab_id())) {
             let Some(owner) = entry.filed_bucket() else { return Err(bad("resident block has no filed owner")); };
             if entry.address.block_slab_id() != crate::engine::HOT_BLOCK_SLAB_ID {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
@@ -311,7 +311,7 @@ impl TemporalEngine {
                 }
                 continue;
             }
-            if filed.insert(identity, owner).is_some_and(|prior| prior != owner) {
+            if filed.insert(identity, (owner, index)).is_some_and(|(prior, _)| prior != owner) {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
         }
@@ -357,7 +357,7 @@ impl TemporalEngine {
             return Err(bad("resident live and deleted inventories disagree"));
         }
         let named: BTreeSet<_> = filed.iter()
-            .map(|((kind, _, address), owner)| (*owner, *kind, *address)).collect();
+            .map(|((kind, _, address), (owner, _))| (*owner, *kind, *address)).collect();
         if raw != named {
             return Err(bad("resident block inventory differs from named bucket rows"));
         }
@@ -419,20 +419,21 @@ impl TemporalEngine {
             |kind, key, field, address| {
                 let locator = live_block_key(address);
                 // Borrow the captured inventory's names rather than copying a key per resident row.
-                let Some(((kind, key, _), owner)) = filed.get_key_value(&(kind.as_str(), key.as_str(), locator)) else {
+                let Some(&(owner, index)) = filed.get(&(kind.as_str(), key.as_str(), locator)) else {
                     unfiled_model = true;
                     return;
                 };
-                let (kind, key) = (*kind, *key);
+                let entry = &entries[index];
+                let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
                 if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
                     if let Some(names) = selectors.remove(&(kind, key.to_owned(), locator)) {
                         for name in names {
-                            models.push((*owner, kind, key, Some(name), locator));
+                            models.push((owner, kind, key, Some(name), locator));
                         }
                     }
                     return;
                 }
-                models.push((*owner, kind, key, field.map(str::to_owned), locator));
+                models.push((owner, kind, key, field.map(str::to_owned), locator));
             },
         );
         if unfiled_model {
