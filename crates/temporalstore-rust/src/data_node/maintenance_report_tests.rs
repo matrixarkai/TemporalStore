@@ -831,7 +831,27 @@ fn the_loop_snapshot_reads_the_same_figures_as_the_plan() {
     );
     compare(&dirty, "dirty");
     let settled_dir = tempfile::tempdir().unwrap();
-    compare(&settled(settled_dir.path()), "settled");
+    let clean = settled(settled_dir.path());
+    assert!(clean.engine().write_ahead_log_store().stats_without_rescan(1).last_sequence > 0,
+        "the settled cohort must retain an actual written log");
+    let clean_pressure = clean.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, true,
+    ).0;
+    assert_eq!(clean_pressure.dirty_bucket_count, 0);
+    assert_eq!(clean_pressure.undumped_wal_records, 0,
+        "retained pages of clean owners do not become undumped after manifest pruning");
+    compare(&clean, "settled");
+    assert!(clean.engine().execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "after-settle".into(), value: vec![7; 96] },
+    }).status.ok);
+    let redirtied = clean.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, true,
+    ).0;
+    assert!(redirtied.dirty_bucket_count > 0);
+    assert_eq!(redirtied.undumped_wal_records, 1,
+        "the new dirty claim counts its own record, not clean retained pages");
+    compare(&clean, "redirtied");
 
     // QUARANTINED SLABS, young and then past the collection grace. The block-collection trigger
     // reads `reclaimable_physical_bytes`, which on a loop round is the quarantine's bytes as the
