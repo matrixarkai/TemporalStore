@@ -2038,9 +2038,8 @@ impl ObjectSegments {
         let full = self.key(key);
         let store = Arc::clone(&self.store);
         let owned = full.clone();
-        let bytes = wait(async move { store.get(&owned).await })
-            .map_err(|error| Self::object_error(&full, error))?;
-        Ok(bytes.len() as u64)
+        wait(async move { store.object_length(&owned).await })
+            .map_err(|error| Self::object_error(&full, error))
     }
 
     /// The object store keeps no per-object mode: a sealed segment is immutable because its end is
@@ -2093,3 +2092,7 @@ impl ObjectSegments {
 #[cfg(test)]
 #[path = "durable_log_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "durable_log_length_tests.rs"]
+mod length_tests;
