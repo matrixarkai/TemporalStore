@@ -8627,7 +8627,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
             max_background_queue_depth: 2,
         },
     );
-    {
+    let sealed_source = {
         let engine = runtime.engine();
         for index in 0..KEYS {
             let response = engine.execute_durable(ExecuteRequest {
@@ -8644,7 +8644,9 @@ fn an_idle_shard_stops_accumulating_slabs() {
         assert!(!live.is_empty(), "the idle-compaction seed needs actual physical blocks");
         assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
             "the idle-compaction seed must not remain in the WAL");
-        // Roll, then rewrite HALF: the first slab is left holed -- some live blocks, some dead --
+        // Roll, then rewrite three quarters: keep live records to relocate while taking the
+        // sealed slab strictly below the default 50% utility gate, not exactly onto its boundary.
+        // The first slab is left holed -- some live blocks, some dead --
         // which is a stale slab for a few hundred records instead of the gigabyte a natural roll
         // would need, and is a slab compaction can still do something about.
         //
@@ -8659,7 +8661,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
             // legacy writer would leave the writes above on the shard's still-open slab.
             .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
-        for index in 0..KEYS / 2 {
+        for index in 0..KEYS * 3 / 4 {
             let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
@@ -8674,8 +8676,9 @@ fn an_idle_shard_stops_accumulating_slabs() {
         assert!(live.contains(&rolled.previous_block_slab_id),
             "the sealed source must still contain live records to relocate");
         assert!(live.contains(&rolled.new_block_slab_id),
-            "the overwritten half must occupy the successor slab");
-    }
+            "the overwritten records must occupy the successor slab");
+        rolled.previous_block_slab_id
+    };
 
     let slabs_before = runtime
         .engine()
@@ -8684,15 +8687,29 @@ fn an_idle_shard_stops_accumulating_slabs() {
         .map(|ids| ids.len())
         .unwrap_or(0);
     let options = StorageManagerOptions::default();
+    let pick = runtime.engine().block_store().pick_reclaim_victim(
+        1, options.compaction_space_utility_threshold_basis_points,
+    );
+    assert!(pick.gate.ready, "the fixture needs an actual live-byte tally: {pick:?}");
+    assert!(pick.gate.due && pick.victim.is_some(),
+        "the fixture must select a physical victim under the shipped utility gate: {pick:?}");
+    assert_eq!(pick.victim, Some(sealed_source));
     let mut compacted_rounds = 0usize;
     for _ in 0..ROUNDS {
         let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(report.status.ok, "{:?}; executed={:?}; skipped={:?}",
+            report.status, report.executed_stages, report.skipped_stages);
         if report
             .executed_stages
             .iter()
             .any(|stage| stage == "reclaim_page_relocate")
         {
-            compacted_rounds += 1;
+            let compacted = report.compaction_report.as_ref()
+                .expect("the detailed relocation round must retain its actual compaction report");
+            assert!(compacted.status.ok, "{:?}", compacted.status);
+            if compacted.relocated_bytes > 0 && compacted.compacted_objects > 0 {
+                compacted_rounds += 1;
+            }
         }
     }
     let slabs_after = runtime
