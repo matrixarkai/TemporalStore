@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A NON-COMPLETING CAPTURE RETAINS ITS LOG SOURCES; A COMPLETING DUMP WRITES PAGES.
+//! A DUMP LEAVES A LOG-RESIDENT STRING IN THE LOG, AND EVERY KEY STILL REOPENS.
 //!
-//! A portable capture writes no block for a string: the image it
+//! A string is one value overwritten whole, so the dump writes no block for it: the image it
 //! captures names the value's log address, and the value's registration keeps the log's retention
 //! floor at its record. The log-piece relocation is what moves it into a slab. So the floor must
 //! hold through a dump and a reclaim, and every key must read back after a reopen -- first while
@@ -17,15 +17,6 @@
 use super::*;
 
 const KEYS: usize = 48;
-
-struct ResetPageSyncHook;
-impl Drop for ResetPageSyncHook {
-    fn drop(&mut self) {
-        super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
-            cell.borrow_mut().take();
-        });
-    }
-}
 
 fn open(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -92,207 +83,9 @@ fn lost(engine: &TemporalEngine) -> Vec<String> {
 }
 
 fn dump_and_reclaim(engine: &TemporalEngine) -> usize {
-    // Exercise retained-source safety independently of the completing Dump page-writing path.
-    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
     let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
     engine.apply_storage_wal_reclaim(plan).wal_records_removed
-}
-
-#[test]
-fn completing_dump_writes_string_pages_and_reopens_after_reclaim() {
-    let _on = crate::engine::value_once_in_test(true);
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let engine = open(dir.path());
-        write_all(&engine);
-        assert_eq!(engine.wal_resident_block_count(1), KEYS);
-        let before = engine.block_store.stats().bytes_written;
-        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
-        assert_eq!(engine.wal_resident_block_count(1), 0);
-        let written = engine.block_store.stats().bytes_written;
-        assert!(written > before, "the dump wrote no physical String pages");
-        assert!(lost(&engine).is_empty());
-        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
-        assert_eq!(engine.block_store.stats().bytes_written, written,
-            "an unchanged physical String was rewritten");
-        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-        assert!(engine.apply_storage_wal_reclaim(plan).wal_records_removed > 0,
-            "the completed physical image released no source records");
-    }
-    assert!(lost(&open(dir.path())).is_empty(), "physical String pages did not reopen exactly");
-}
-
-#[test]
-fn completing_dump_moves_only_its_selected_string_buckets() {
-    let _on = crate::engine::value_once_in_test(true);
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let engine = open(dir.path());
-        write_all(&engine);
-        let selected = engine.routing_bucket_for_key(1, &key(0));
-        let expected = (0..KEYS).filter(|item|
-            engine.routing_bucket_for_key(1, &key(*item)) == selected).count();
-        assert!(expected > 0 && expected < KEYS);
-        let stays_resident: Vec<_> = (0..KEYS).map(|item|
-            engine.routing_bucket_for_key(1, &key(item)) != selected).collect();
-        engine.create_bucket_dump_manifest_and_clear(1, [selected], true).unwrap();
-        assert_eq!(engine.wal_resident_block_count(1), KEYS - expected);
-        engine.shards.with_state(1, |state| {
-            let state = state.unwrap();
-            for item in 0..KEYS {
-                let address = state.string_address(&key(item)).unwrap();
-                let resident = crate::wal_record::is_wal_resident(address.block_slab_id());
-                assert_eq!(resident, stays_resident[item]);
-            }
-        });
-        assert!(lost(&engine).is_empty());
-        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-        engine.apply_storage_wal_reclaim(plan);
-    }
-    assert!(lost(&open(dir.path())).is_empty(), "selected or retained String values did not reopen");
-}
-
-#[test]
-fn failed_page_barrier_leaves_string_addresses_and_sources_unchanged() {
-    let _on = crate::engine::value_once_in_test(true);
-    let dir = tempfile::tempdir().unwrap();
-    {
-        let engine = std::sync::Arc::new(open(dir.path()));
-        write_all(&engine);
-        engine.flush_shard_index(1);
-        let before = engine.block_store.stats().bytes_written;
-        let addresses = engine.shards.with_state(1, |state| {
-            let state = state.unwrap();
-            (0..KEYS).map(|item| state.string_address(&key(item)).unwrap()).collect::<Vec<_>>()
-        });
-        let _reset = ResetPageSyncHook;
-        let captured = engine.clone();
-        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let entered = observed.clone();
-        super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(move || {
-                assert!(captured.block_store.stats().bytes_written > before);
-                assert_eq!(captured.wal_resident_block_count(1), KEYS);
-                captured.shards.with_state(1, |state| {
-                    let state = state.unwrap();
-                    for item in 0..KEYS {
-                        assert_eq!(state.string_address(&key(item)).as_ref(), Some(&addresses[item]));
-                    }
-                });
-                entered.store(true, std::sync::atomic::Ordering::SeqCst);
-                Err(Status::error("test_page_barrier_failed", "injected page barrier failure"))
-            }));
-        });
-        let error = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true)
-            .err().expect("the injected page barrier succeeded");
-        assert_eq!(error.message, "injected page barrier failure");
-        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(engine.wal_resident_block_count(1), KEYS);
-        assert!(lost(&engine).is_empty());
-    }
-    assert!(lost(&open(dir.path())).is_empty(), "failed page barrier lost original sources");
-}
-
-#[test]
-fn post_copy_overwrite_and_delete_win_before_page_installation() {
-    let _on = crate::engine::value_once_in_test(true);
-    let dir = tempfile::tempdir().unwrap();
-    let check = |engine: &TemporalEngine| {
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1, command: Command::StringGet { key: key(0) },
-        });
-        assert!(matches!(response.response,
-            CommandResponse::Bytes { value: Some(ref bytes) } if bytes == b"newer-than-prepared-page"));
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1, command: Command::StringGet { key: key(1) },
-        });
-        assert!(matches!(response.response, CommandResponse::Bytes { value: None }));
-        assert_eq!(lost(engine), vec![key(0), key(1)]);
-    };
-    {
-        let engine = std::sync::Arc::new(open(dir.path()));
-        write_all(&engine);
-        let captured = engine.clone();
-        let _reset = ResetPageSyncHook;
-        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let entered = observed.clone();
-        super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
-            *cell.borrow_mut() = Some(Box::new(move || {
-                assert_eq!(captured.wal_resident_block_count(1), KEYS,
-                    "a page address became visible before the page barrier");
-                for command in [
-                    Command::StringSet { key: key(0), value: b"newer-than-prepared-page".to_vec() },
-                    Command::CommonDelete { key: key(1) },
-                ] {
-                    let response = captured.execute(ExecuteRequest { shard_id: 1, command });
-                    assert!(response.status.ok, "{:?}", response.status);
-                }
-                entered.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            }));
-        });
-        engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
-        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
-        check(&engine);
-        let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-        engine.apply_storage_wal_reclaim(plan);
-    }
-    check(&open(dir.path()));
-}
-
-#[test]
-fn torn_operation_log_commit_cannot_install_prepared_string_pages() {
-    let _on = crate::engine::value_once_in_test(true);
-    crate::wal::with_group_write_config_for_test(true, usize::MAX, || {
-        struct ResetTornWrite;
-        impl Drop for ResetTornWrite {
-            fn drop(&mut self) {
-                crate::wal::set_torn_batch_write(-1);
-            }
-        }
-        let _torn = ResetTornWrite;
-        let _hook = ResetPageSyncHook;
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let engine = open(dir.path());
-            engine.wal_store.disable_background_flush_for_test();
-            assert!(engine.set_config(crate::control::SetConfigRequest {
-                shard_id: 1,
-                config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
-            }).ok);
-            write_all(&engine);
-            let stats = engine.wal_store.stats_without_rescan(1);
-            assert!(stats.last_flushed_sequence < stats.last_sequence,
-                "the operation log was already durable");
-            assert_eq!(engine.wal_resident_block_count(1), KEYS);
-            let before = engine.block_store.stats().bytes_written;
-            super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
-                *cell.borrow_mut() = Some(Box::new(|| {
-                    crate::wal::set_torn_batch_write(2);
-                    Ok(())
-                }));
-            });
-            let error = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true)
-                .err().expect("a torn operation-log commit installed pages");
-            assert_eq!(error.code, "slot_dump_failed");
-            assert!(error.message.contains("wal barrier failed before dump publication"));
-            assert_eq!(crate::wal::TORN_BATCH_WRITE_BYTES.load(std::sync::atomic::Ordering::SeqCst), -1,
-                "the actual WAL write fault was not consumed");
-            assert!(engine.block_store.stats().bytes_written > before);
-            assert_eq!(engine.wal_resident_block_count(1), KEYS,
-                "prepared pages were installed before both streams committed");
-            assert!(lost(&engine).is_empty());
-            crate::wal::set_torn_batch_write(-1);
-            engine.wal_store.flush(1).unwrap();
-            engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
-            assert_eq!(engine.wal_resident_block_count(1), 0);
-            assert!(lost(&engine).is_empty());
-            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
-            engine.apply_storage_wal_reclaim(plan);
-        }
-        assert!(lost(&open(dir.path())).is_empty(), "retry after torn WAL commit did not reopen");
-    });
 }
 
 /// Writes, dumps and reclaims with the floor as built or planted, then reopens. Returns the keys the

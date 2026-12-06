@@ -7,8 +7,6 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    pub(crate) static BEFORE_DUMP_STRING_PAGE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce() -> Result<(), Status>>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// Dump manifest listings that could not be read where the answer feeds a collection live set.
@@ -271,29 +269,6 @@ pub(super) fn retirement_tally_in_test() -> RetirementTally {
 }
 
 impl TemporalEngine {
-    pub(super) fn commit_dump_wal_prefix(
-        &self,
-        shard_id: ShardId,
-        sequence: u64,
-    ) -> Result<(), Status> {
-        #[cfg(test)]
-        let (skip_barrier, sync_the_tail) = (
-            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
-            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
-        );
-        #[cfg(not(test))]
-        let (skip_barrier, sync_the_tail) = (false, false);
-        if sync_the_tail {
-            self.wal_store.flush(shard_id).map(|_| ())
-        } else if skip_barrier {
-            Ok(())
-        } else {
-            self.wal_store.commit_barrier(shard_id, sequence)
-        }.map_err(|err| {
-            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
-        })
-    }
-
     /// Remove only fallback placements that the captured physical image makes redundant.
     pub(super) fn prepare_checkpoint_wal_retirements(
         &self,
@@ -484,35 +459,35 @@ impl TemporalEngine {
         // their only copy once this manifest is published. Only a completing dump moves, and only
         // for the buckets it captures. See `materialize_resident_container_blocks_in_buckets`.
         //
-        // Keep String page replacements detached until the page barrier succeeds. Source
-        // registrations remain live throughout copying and sync; conditional installation then
-        // rejects an intervening overwrite, deletion, or owner replacement.
+        // A LOG-RESIDENT STRING STAYS IN THE LOG. The dump writes no block for it: the image names
+        // its log address, its registration keeps the log's retention floor at its record, and the
+        // log-piece relocation (`relocate_wal_piece_values_bounded`) is what moves it into a slab,
+        // when a sealed piece is worth reclaiming. A string is one value overwritten whole, so a
+        // block written at each dump is superseded by the next write and is only more to compact.
         if completion.is_some() && !bulk_capture {
             #[cfg(test)]
             super::writer_stall_probe::set_phase("dump: move the dumped buckets' log-resident values");
-            let string_pages =
-                self.prepare_resident_string_pages_in_buckets(shard_id, &selected_buckets);
-            let strings_written = string_pages.as_ref().map_or(0, |pages| pages.len());
+            #[cfg(test)]
+            let strings_too = std::env::var_os("TS_PLANT_DUMP_MOVES_STRINGS").is_some();
+            #[cfg(not(test))]
+            let strings_too = false;
+            let strings_moved = if strings_too {
+                self.materialize_resident_blocks_in_buckets(shard_id, &selected_buckets)
+            } else {
+                0
+            };
             // A DIRTY CONTROL-STATE KEY'S SERIES IS WRITTEN HERE, not on the write path, so the image
             // below names a block for it. See `write_control_state_series_in_buckets`.
-            let moved = strings_written
+            let moved = strings_moved
                 + self.materialize_resident_container_blocks_in_buckets(shard_id, &selected_buckets)
                 + self.write_control_state_series_in_buckets(shard_id, &selected_buckets);
             // The block copies are durable before anything else runs on the dropped registrations.
             // The publication barrier below would also cover them, but the order it relies on --
             // no log reclaim between the move and the publish -- is not this function's to promise.
             if moved > 0 {
-                #[cfg(test)]
-                BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
-                    let hook = cell.borrow_mut().take();
-                    hook.map_or(Ok(()), |hook| hook())
-                })?;
                 self.block_store.sync_durable_shard(shard_id).map_err(|err| {
                     Status::error("slot_dump_failed", format!("block durability barrier failed after moving log-resident values: {err}"))
                 })?;
-            }
-            if let Some(pages) = string_pages {
-                self.publish_prepared_resident_string_pages(pages)?;
             }
         }
         dump_phases.enter("dump: capture checkpoint (clone under read guard)");
@@ -678,7 +653,23 @@ impl TemporalEngine {
         // after the lock is released -- so the anchor can be a record whose group write is still
         // in flight. The barrier then waits for that write and syncs nothing of its own. When
         // everything up to the anchor is already durable it returns at once.
-        self.commit_dump_wal_prefix(shard_id, image_wal_anchor.unwrap_or(0))?;
+        #[cfg(test)]
+        let (skip_barrier, sync_the_tail) = (
+            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
+            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
+        );
+        #[cfg(not(test))]
+        let (skip_barrier, sync_the_tail) = (false, false);
+        if sync_the_tail {
+            self.wal_store.flush(shard_id).map(|_| ())
+        } else if skip_barrier {
+            Ok(())
+        } else {
+            self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
+        }
+        .map_err(|err| {
+            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
+        })?;
         // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
         // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
         // every resident entry's log frame -- used to be charged to it, so a round dominated by the
@@ -745,7 +736,9 @@ impl TemporalEngine {
             // which stays the lowest placement of the whole image, and a proof that what it rewrites is
             // bound to its frames. A bucket it does not select was proven by the dump that wrote it.
             // Re-reading every resident frame of the shard on each dump was the cost of a dump round.
-            let scope = (completion.is_some() && !bulk_capture).then_some(&selected_buckets);
+            // Empty at the Dump API means every bucket, whereas an empty proof scope means none.
+            let scope = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
+                .then_some(&selected_buckets);
             let proof = self.read_local_dump_wal_dependencies_scoped(
                 shard_id,
                 wal_sequence,

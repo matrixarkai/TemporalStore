@@ -1881,4 +1881,67 @@ mod tests {
         assert!(prove(Some(&BTreeSet::from([first]))).is_ok(),
             "a scoped proof does not read a frame of a bucket it did not select");
     }
+
+    #[test]
+    fn a_whole_shard_completing_dump_keeps_log_pages_and_proves_every_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, entries, anchor, first, second) = two_bucket_log_resident_capture(root.path());
+        assert_ne!(first, second);
+        let addresses: Vec<_> = entries.iter().map(|entry| entry.address).collect();
+        assert_eq!(addresses.len(), 2);
+        assert!(addresses.iter().all(|address|
+            crate::wal_record::is_wal_resident(address.block_slab_id())));
+        let written = source.block_store.stats().bytes_written;
+        let expected = source.read_local_dump_wal_dependencies_scoped(
+            1, anchor, &state, &entries, DumpWalSource::RecoveryCapture, None,
+        ).unwrap().unwrap().commitments.clone();
+        assert_eq!(expected.len(), 2);
+        for _ in 0..2 {
+            let dump = source.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+            assert_eq!(dump.wal_frames, expected,
+                "a whole-shard Dump failed to prove both retained log pages");
+            assert_eq!(source.block_store.stats().bytes_written, written,
+                "String Dump materialized redundant physical pages");
+            assert_eq!(source.wal_resident_block_count(1), 2);
+            let actual: Vec<_> = source.shards.with_state(1, |state|
+                crate::engine::storage_bucket_internals::collect_live_block_entries(state.unwrap())
+                    .into_iter().map(|entry| entry.address).collect());
+            assert_eq!(actual, addresses);
+        }
+        drop(source);
+        let reopened = engine_at(root.path());
+        reopened.load_shard(1);
+        let keys = reopened.shards.with_state(1, |state|
+            crate::engine::storage_bucket_internals::collect_live_block_entries(state.unwrap())
+                .into_iter().map(|entry| entry.object_key.to_string()).collect::<Vec<_>>());
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+        }
+    }
+
+    #[test]
+    fn an_empty_bucket_selection_still_refuses_a_tampered_resident_frame() {
+        use std::io::{Seek, SeekFrom, Write};
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, _, _, _, _) = two_bucket_log_resident_capture(root.path());
+        let mut ids: Vec<_> = state.wal_resident_blocks.values().map(|row| row.log_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 2);
+        let physical = source.wal_store.resolve_log_id(1, ids[1]).unwrap().unwrap();
+        let path = root.path().join("indexes/wals/shard-1.wal.bin");
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(physical)).unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        file.sync_all().unwrap();
+        let error = source.create_bucket_dump_manifest_and_clear(1, [], true)
+            .err().expect("empty selection bypassed verification of the tampered frame");
+        assert_eq!(error.code, "slot_dump_invalid_wal_binding");
+        assert_eq!(source.wal_resident_block_count(1), 2);
+    }
 }
