@@ -505,7 +505,7 @@ impl TemporalEngine {
             let growth = self.wal_store.capture_dump_fence(shard_id, snapshot.applied_wal_sequence.unwrap_or(0));
             (snapshot, Some(bytes), publication, growth)
         } else {
-            let (snapshot, publication, growth) = self.capture_bucket_dump_checkpoint_with_wal_growth(shard_id)
+            let (snapshot, publication, growth) = self.capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner)
                 .ok_or_else(|| Status::error("checkpoint_unavailable",
                     "shard is unloaded or its WAL application is incomplete"))?;
             (snapshot, None, publication, growth)

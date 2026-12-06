@@ -565,6 +565,39 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Dump capture stays with its admitted shard owner
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/dump-owner-capture-controls"
+          count=0
+          for selector in \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::create_only_keeps_claims_and_current_normal_completion_clears_them \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pending
+          do
+            log="$RUNNER_TEMP/dump-owner-capture-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          test "$count" -eq 2
+
+      - name: Retain admitted owner capture controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-owner-capture-controls
+          path: ${{ runner.temp }}/dump-owner-capture-controls/
+          if-no-files-found: error
+
       - name: Sealed WAL reader cache and budget controls
         timeout-minutes: 10
         run: |

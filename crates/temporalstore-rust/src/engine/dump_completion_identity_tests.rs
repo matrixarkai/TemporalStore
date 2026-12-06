@@ -266,16 +266,22 @@ fn replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pendi
             write(&concurrent, b"replacement-before-capture");
             let before = pending(&concurrent);
             positive_claims(&before);
-            *captured_expected.lock().unwrap() = Some(before);
+            *captured_expected.lock().unwrap() = Some((before,
+                concurrent.index_log_store.stats_without_rescan(1).last_sequence));
         }));
     });
-    let report = engine.apply_storage_lifecycle(request());
-    let manifest = report.dump_manifest.expect("replacement capture must actually publish");
-    assert_lifecycle_dump_report(&manifest);
-    let before = expected.lock().unwrap().take().expect("the pre-capture seam must run");
+    let refused = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap_err();
+    assert_eq!(refused.code, "checkpoint_unavailable");
+    let (before, index_sequence) = expected.lock().unwrap().take().expect("the pre-capture seam must run");
     assert!(previous.with_read(|state| state.is_none()));
     assert_eq!(pending(&engine), before,
-        "a replacement's successful publication cannot authorize the saved old handle to clear it");
+        "a retired capture must not clear the replacement's pending work");
+    assert_eq!(engine.index_log_store.stats_without_rescan(1).last_sequence, index_sequence,
+        "a retired capture must not append records for the replacement");
+    exact_value(&engine, b"replacement-before-capture");
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    assert_lifecycle_dump_report(&manifest);
+    assert!(pending(&engine).keys.is_empty(), "a fresh task must capture and complete the replacement");
     exact_value(&engine, b"replacement-before-capture");
 }
 

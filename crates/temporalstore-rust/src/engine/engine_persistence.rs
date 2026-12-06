@@ -357,13 +357,31 @@ impl TemporalEngine {
         self.capture_shard_checkpoint_with(shard_id, ShardState::capture_for_bucket_dump_checkpoint, true)
     }
 
+    pub(super) fn capture_bucket_dump_checkpoint_for_owner_with_wal_growth(
+        &self,
+        owner: &shard_guard::ShardHandle,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
+        self.capture_shard_checkpoint_from_owner(owner, ShardState::capture_for_bucket_dump_checkpoint, true)
+    }
+
     fn capture_shard_checkpoint_with(
         &self,
         shard_id: ShardId,
         copy: fn(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
         capture_growth: bool,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
-        let (captured, anchor, publication, growth) = self.shards.with_state(shard_id, |shard| {
+        let owner = self.shards.handle(shard_id)?;
+        self.capture_shard_checkpoint_from_owner(&owner, copy, capture_growth)
+    }
+
+    fn capture_shard_checkpoint_from_owner(
+        &self,
+        owner: &shard_guard::ShardHandle,
+        copy: fn(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
+        capture_growth: bool,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
+        let shard_id = owner.shard_id();
+        let (captured, anchor, publication, growth) = self.shards.with_handle_state(owner, |shard| {
             let shard = shard?;
             let anchor = shard.checkpoint_wal_sequence()?;
             let publication = self.checkpoint_publications.capture(shard_id);
