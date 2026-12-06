@@ -508,6 +508,133 @@ fn a_read_only_follower_reads_what_the_writer_made_durable() {
 }
 
 #[test]
+fn follower_tail_restore_refuses_changed_layout_without_changing_its_view() {
+    on_both(|store, logs| {
+        let writer = logs.open_log(&LogFence::default(), "checked/", quiet()).unwrap();
+        let first = writer.append_durable(b"first").unwrap();
+        let follower = logs.open_log(&LogFence::default(), "checked/",
+            LogOptions { read_only: true, ..quiet() }).unwrap();
+        let before = follower.export_tail();
+        let second = writer.append_durable(b"second").unwrap();
+        let valid = writer.export_tail();
+        for changed in 0..4 {
+            let mut bad = valid.clone();
+            match changed {
+                0 => bad.segments.last_mut().unwrap().data_start += 1,
+                1 => bad.segments.last_mut().unwrap().start_offset += 1,
+                2 => bad.segments.last_mut().unwrap().end_offset = bad.durable_length + 1,
+                _ => bad.truncated_offset = bad.durable_length + 1,
+            }
+            assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}: {changed}");
+            assert_eq!(follower.export_tail(), before, "{store}: {changed}");
+            assert_eq!(follower.read_record(first).unwrap(), b"first", "{store}");
+            assert!(follower.read_record(second).is_err(), "{store}");
+        }
+        follower.import_tail(&valid).unwrap();
+        assert_eq!(follower.read_record(second).unwrap(), b"second", "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_preserves_segment_history_across_real_rolls() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: BLOCK_SIZE as u64, ..quiet() };
+        let writer = logs.open_log(&LogFence::default(), "rolled/", options.clone()).unwrap();
+        let first_bytes = vec![0x31; 2 * BLOCK_SIZE + 17];
+        let first = writer.append_durable(&first_bytes).unwrap();
+        let follower = logs.open_log(&LogFence::default(), "rolled/",
+            LogOptions { read_only: true, ..options }).unwrap();
+        let second_bytes = vec![0x72; 2 * BLOCK_SIZE + 19];
+        let second = writer.append_durable(&second_bytes).unwrap();
+        let next = writer.export_tail();
+        assert!(next.segments.len() >= 2, "{store}: real rollover required");
+        assert_ne!(next.segments.last().unwrap().id, follower.export_tail().segments.last().unwrap().id, "{store}");
+        let before = follower.export_tail();
+        let mut bad = next.clone();
+        bad.segments[0].data_start += 1;
+        assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
+        assert_eq!(follower.export_tail(), before, "{store}");
+        follower.import_tail(&next).unwrap();
+        assert_eq!(follower.read_record(first).unwrap(), first_bytes, "{store}");
+        assert_eq!(follower.read_record(second).unwrap(), second_bytes, "{store}");
+        let third = writer.append_durable(b"third").unwrap();
+        follower.import_tail(&writer.export_tail()).unwrap();
+        assert_eq!(follower.read_record(third).unwrap(), b"third", "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_does_not_lower_a_durable_truncation_mark() {
+    on_both(|store, logs| {
+        let writer = logs.open_log(&LogFence::default(), "truncated/", quiet()).unwrap();
+        writer.append_durable(b"prefix").unwrap();
+        writer.truncate_before(1).unwrap();
+        let bytes = vec![0x53; 2 * BLOCK_SIZE + 31];
+        let retained = writer.append_durable(&bytes).unwrap();
+        let durable = writer.export_tail();
+        assert!(durable.truncated_offset > 0, "{store}: writer committed an actual truncation");
+        let follower = logs.open_log(&LogFence::default(), "truncated/",
+            LogOptions { read_only: true, ..quiet() }).unwrap();
+        let before = follower.export_tail();
+        assert!(before.truncated_offset > 0, "{store}: actual durable truncation required");
+        assert_eq!(before.truncated_offset, durable.truncated_offset, "{store}");
+        let mut bad = writer.export_tail();
+        bad.truncated_offset = 0;
+        assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
+        assert_eq!(follower.export_tail(), before, "{store}");
+        assert_eq!(follower.read_record(retained).unwrap(), bytes, "{store}");
+        writer.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "truncated/", quiet()).unwrap();
+        assert_eq!(reopened.export_tail().truncated_offset, durable.truncated_offset, "{store}");
+        assert_eq!(reopened.read_record(retained).unwrap(), bytes, "{store}");
+        let next = reopened.append_durable(b"continued").unwrap();
+        follower.import_tail(&reopened.export_tail()).unwrap();
+        assert_eq!(follower.export_tail().truncated_offset, durable.truncated_offset, "{store}");
+        assert_eq!(follower.read_record(retained).unwrap(), bytes, "{store}");
+        assert_eq!(follower.read_record(next).unwrap(), b"continued", "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_refuses_a_checksummed_header_that_replaces_history() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: BLOCK_SIZE as u64, ..quiet() };
+        let writer = logs.open_log(&LogFence::default(), "history/", options.clone()).unwrap();
+        let bytes = vec![0x64; 2 * BLOCK_SIZE + 17];
+        let first = writer.append_durable(&bytes).unwrap();
+        writer.append_durable(&bytes).unwrap();
+        let follower = logs.open_log(&LogFence::default(), "history/",
+            LogOptions { read_only: true, ..options }).unwrap();
+        let before = follower.export_tail();
+        let last = before.segments.last().unwrap();
+        let mut header = follower.inner.lock().header.clone();
+        assert!(!header.data_blobs.is_empty(), "{store}: actual history required");
+        header.data_blobs.push(BlobInfo {
+            blob_id: last.id, start_offset: last.start_offset, blob_start_offset: last.data_start,
+            blob_end_offset: last.data_start + before.durable_length - last.start_offset,
+            end_offset: before.durable_length, truncated_offset: before.truncated_offset,
+            ..BlobInfo::default()
+        });
+        header.data_blobs[0].blob_start_offset += 1;
+        header.blob_id = last.id + 1;
+        header.blob_name = segment_name(header.blob_id).into_bytes();
+        header.start_offset = before.durable_length;
+        let name = follower.inner.key(&segment_name(header.blob_id));
+        let head = header_block(header.clone());
+        logs.storage().install(&LogFence::default(), &name, &head).unwrap();
+        // Decode the real stored header, including its valid checksum and computed header extent.
+        let (decoded, data_start) = follower.inner.read_header(&name).unwrap();
+        let mut segments: Vec<_> = decoded.data_blobs.iter().map(Inner::segment_from_info).collect();
+        segments.push(LogSegment { id: decoded.blob_id, start_offset: decoded.start_offset,
+            data_start, end_offset: before.durable_length });
+        let bad = LogTail { segments, ..before.clone() };
+        assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
+        assert_eq!(follower.export_tail(), before, "{store}");
+        assert_eq!(follower.read_record(first).unwrap(), bytes, "{store}");
+    });
+}
+
+#[test]
 fn the_flush_loop_makes_uncommitted_records_durable() {
     on_both(|store, logs| {
         let options = LogOptions { flush_interval: Some(Duration::from_millis(2)), ..LogOptions::default() };

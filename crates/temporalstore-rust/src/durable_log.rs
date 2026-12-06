@@ -1317,12 +1317,14 @@ impl RecordReader<'_> {
     }
 
     /// Read `len` payload bytes starting at `at`, skipping footers; returns the bytes and the
-    /// offset after them.
-    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64)> {
+    /// offset after them and greatest truncation mark in the checked footers.
+    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64, u64)> {
         let mut out = Vec::with_capacity(len);
+        let mut truncated = 0;
         while out.len() < len {
             if at % BS == BS - FS {
-                decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                let footer = decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                truncated = truncated.max(footer.truncated_offset);
                 at += FS;
                 continue;
             }
@@ -1331,7 +1333,7 @@ impl RecordReader<'_> {
             out.extend(self.read(at, take)?);
             at += take as u64;
         }
-        Ok((out, at))
+        Ok((out, at, truncated))
     }
 
     fn header_at(&mut self, at: u64) -> LogResult<Option<(u32, u32, u64)>> {
@@ -1358,7 +1360,7 @@ impl RecordReader<'_> {
         if body + u64::from(length) > self.limit {
             return Ok(None);
         }
-        let (payload, next) = self.read_spanning(body, length as usize)?;
+        let (payload, next, _) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
             return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
@@ -1396,7 +1398,7 @@ impl RecordReader<'_> {
             return Ok(false);
         }
         let header_bytes = self.read(at, (body - at) as usize)?;
-        let (payload, next) = self.read_spanning(body, length as usize)?;
+        let (payload, next, truncated) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
             return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
@@ -1417,6 +1419,7 @@ impl RecordReader<'_> {
             cursor += take as u64;
         }
         position.block_crc = block_crc;
+        position.truncated = position.truncated.max(truncated);
         position.length = next;
         position.sequence += 1;
         Ok(true)
@@ -1583,10 +1586,75 @@ impl DurableLog {
         if !self.inner.options.read_only {
             return Err(corrupt(&self.inner.name, "a writer does not adopt another writer's tail"));
         }
+        let last = match tail.segments.last() {
+            Some(last) => last,
+            None if tail.durable_length == 0 && tail.truncated_offset == 0 => return Ok(()),
+            None => return Err(corrupt(&self.inner.name, "a nonempty tail needs a segment")),
+        };
+        let cached = {
+            let state = self.inner.lock();
+            if tail.durable_length < state.durable.length {
+                return Ok(());
+            }
+            (state.header.blob_id == last.id).then(|| (state.header.clone(),
+                state.segments.last().map(|segment| segment.data_start).unwrap_or(0)))
+        };
+        // A new segment's header is immutable. Opening it must not hold the reader's state lock.
+        let key = self.inner.key(&segment_name(last.id));
+        let (header, data_start) = match cached {
+            Some(cached) => cached,
+            None => self.inner.read_header(&key)?,
+        };
         let mut state = self.inner.lock();
         if tail.durable_length < state.durable.length {
             return Ok(());
         }
+        if tail.truncated_offset < state.durable.truncated || tail.truncated_offset > tail.durable_length {
+            return Err(corrupt(&self.inner.name, "the imported truncation coordinate is invalid"));
+        }
+        if header.blob_id != last.id || header.blob_name.as_slice() != segment_name(last.id).as_bytes()
+            || header.start_offset != last.start_offset || data_start != last.data_start
+            || last.start_offset > tail.durable_length
+            || (last.end_offset != u64::MAX && last.end_offset != tail.durable_length)
+            || tail.segments.len() != header.data_blobs.len() + 1
+        {
+            return Err(corrupt(&self.inner.name, "the imported tail does not match its segment header"));
+        }
+        let mut previous = None;
+        for (segment, info) in tail.segments.iter().zip(&header.data_blobs) {
+            if *segment != Inner::segment_from_info(info)
+                || segment.start_offset > segment.end_offset
+                || previous.is_some_and(|(id, end)| id >= segment.id || end != segment.start_offset)
+            {
+                return Err(corrupt(&self.inner.name, "the imported segment history is inconsistent"));
+            }
+            previous = Some((segment.id, segment.end_offset));
+        }
+        if previous.is_some_and(|(id, end)| id >= last.id || end != last.start_offset) {
+            return Err(corrupt(&self.inner.name, "the imported tail is disconnected from its history"));
+        }
+        if state.header.blob_id == header.blob_id {
+            if state.header != header {
+                return Err(corrupt(&self.inner.name, "the current segment header changed"));
+            }
+        } else {
+            if header.blob_id <= state.header.blob_id
+                || header.start_record_sequence < state.header.start_record_sequence
+            {
+                return Err(corrupt(&self.inner.name, "the imported segment header regresses"));
+            }
+            let skipped = header.data_blobs.first().map_or(0, |first|
+                state.header.data_blobs.partition_point(|info| info.blob_id < first.blob_id));
+            let overlap = &state.header.data_blobs[skipped..];
+            if !header.data_blobs.starts_with(overlap) {
+                return Err(corrupt(&self.inner.name, "the imported header replaces existing history"));
+            }
+        }
+        let physical = data_start.checked_add(tail.durable_length - last.start_offset)
+            .ok_or_else(|| corrupt(&self.inner.name, "the imported segment extent overflows"))?;
+        state.header = header;
+        state.segment_key = key;
+        state.segment_physical = physical;
         state.segments = tail.segments.clone().into();
         state.durable.length = tail.durable_length;
         state.durable.truncated = tail.truncated_offset;
