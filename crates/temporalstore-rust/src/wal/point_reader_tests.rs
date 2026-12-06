@@ -34,6 +34,19 @@ fn append(store: &LocalWriteAheadLogStore, shard: ShardId, seed: u8) -> (u64, u6
     (record.sequence, log_id)
 }
 
+#[cfg(unix)]
+fn seal_by_next_append(
+    store: &LocalWriteAheadLogStore,
+    root: &Path,
+    shard: ShardId,
+    position: (u64, u64),
+    seed: u8,
+) {
+    append(store, shard, seed);
+    assert!(sealed_wal_path(root, shard, position.1).is_file(),
+        "the next append must seal the original record's actual piece");
+}
+
 fn read(
     store: &LocalWriteAheadLogStore,
     shard: ShardId,
@@ -57,6 +70,7 @@ fn sealed_readers_reuse_the_descriptor_without_relisting_or_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
     let position = append(&store, 7, 1);
+    seal_by_next_append(&store, dir.path(), 7, position, 2);
     FILE_OPENS.with(|count| count.set(0));
     WAL_SEGMENT_LISTINGS.with(|count| count.set(0));
     read(&store, 7, position, 0, 1);
@@ -77,11 +91,14 @@ fn returned_descriptors_replace_only_the_exact_stored_path() {
     let dir = tempfile::tempdir().unwrap();
     let position = {
         let store = LocalWriteAheadLogStore::new(dir.path());
-        append(&store, 7, 1)
+        let position = append(&store, 7, 1);
+        seal_by_next_append(&store, dir.path(), 7, position, 2);
+        position
     };
     let mut cache = Cache::default();
     let first = cache.take(dir.path(), 7, position.1).unwrap().unwrap();
     let second = cache.take(dir.path(), 7, position.1).unwrap().unwrap();
+    assert!(first.sealed && second.sealed, "replacement requires actual sealed readers");
     assert_eq!(first.path.as_os_str(), second.path.as_os_str());
     cache.put(first);
     cache.put(second);
@@ -146,6 +163,7 @@ fn owned_reclaim_closes_descriptors_before_unlink_and_preserves_survivors() {
     let store = LocalWriteAheadLogStore::new(dir.path());
     let first = append(&store, 7, 1);
     let second = append(&store, 7, 2);
+    seal_by_next_append(&store, dir.path(), 7, second, 3);
     read(&store, 7, first, 0, 1);
     read(&store, 7, second, 0, 2);
     assert_eq!(store.shard_writer(7).lock_inner_raw().point_readers.readers.len(), 2);
@@ -170,6 +188,7 @@ fn replaced_same_length_files_do_not_serve_cached_inode_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
     let position = append(&store, 7, 1);
+    seal_by_next_append(&store, dir.path(), 7, position, 2);
     read(&store, 7, position, 127, 1);
     let path = sealed_wal_path(dir.path(), 7, position.1);
     let mut bytes = fs::read(&path).unwrap();
@@ -190,6 +209,7 @@ fn deleted_sealed_files_are_not_read_through_retained_descriptors() {
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
     let position = append(&store, 7, 1);
+    seal_by_next_append(&store, dir.path(), 7, position, 2);
     read(&store, 7, position, 0, 1);
     fs::remove_file(sealed_wal_path(dir.path(), 7, position.1)).unwrap();
     assert!(store
@@ -211,9 +231,10 @@ fn stale_directory_generations_force_one_refresh_when_another_writer_rolls() {
     // append lock the writer holds.
     let writer = LocalWriteAheadLogStore::new(dir.path());
     let first = append(&writer, 7, 1);
+    let second = append(&writer, 7, 2);
     let store = LocalWriteAheadLogStore::new(dir.path());
     read(&store, 7, first, 0, 1);
-    let second = append(&writer, 7, 2);
+    seal_by_next_append(&writer, dir.path(), 7, second, 3);
     {
         // Simulate a filesystem whose directory timestamps did not distinguish the roll.
         let shard_writer = store.shard_writer(7);
@@ -237,6 +258,9 @@ fn reader_cache_keeps_shards_and_store_owners_separate() {
     let first_seven = append(&first, 7, 1);
     let first_eight = append(&first, 8, 2);
     let second_seven = append(&second, 7, 3);
+    seal_by_next_append(&first, a.path(), 7, first_seven, 4);
+    seal_by_next_append(&first, a.path(), 8, first_eight, 5);
+    seal_by_next_append(&second, b.path(), 7, second_seven, 6);
     for _ in 0..3 {
         read(&first, 7, first_seven, 127, 1);
         read(&first, 8, first_eight, 127, 2);
