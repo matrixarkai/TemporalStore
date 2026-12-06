@@ -205,7 +205,7 @@ pub(crate) use command_validation::{command_object_keys, is_write_command};
 pub use bucket_dump_manifest_methods::{loads_refused_on_unreadable_listing, unreadable_dump_manifest_listings};
 #[cfg(test)]
 pub(crate) use bucket_dump_manifest_methods::fail_dump_manifest_listing_for_test;
-pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
+pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS, COMPACTION_ROUND_OBJECTS};
 #[allow(unused_imports)]
 pub(crate) use recovery_sweep_compact::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]

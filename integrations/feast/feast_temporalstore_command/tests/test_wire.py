@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 MatrixArkAI
+"""``feast_temporalstore_command._wire`` against bytes the schema's own encoder produced.
+
+The hex bodies below were produced by the protobuf compiler's encoder from
+``proto/temporalstore/v1/temporalstore.proto`` and are the same bytes the data node's Rust tests
+pin (``hash_lane_wire.rs``). A field renumbered in the schema, or a field written at the wrong wire
+type here, fails one of these before it reaches a node.
+
+``wire_fixtures`` is a second, independent implementation used by the other offline tests; the
+tests here also check that the two agree, so a mistake shared by an encoder and its fixture cannot
+hide behind both being wrong the same way.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import wire_fixtures  # noqa: E402
+from feast_temporalstore_command import _wire  # noqa: E402
+
+GET_REQUEST = "0807120161120262621a0266311a026632"
+SET_REQUEST = "080312026631120266321a0e0a05726f772d3112030001ff12001a070a05726f772d322000"
+SET_REQUEST_NO_TTL = "0803120266311a060a016b120176"
+TIMESTAMP_REQUEST = (
+    "080912026631120266321a086576656e745f747320d2092a140a0272311080e2cfaa0618f403220301020322002a20"
+    "0a0272321080ddfaffffffffffff0118ffffffffffffffffff01220178220100"
+)
+GET_RESPONSE = "0a06080112026f6b120d0a050a036162630a000a020a0012020a001a1708011213120b756e617661696c61626c651a04626f6f6d"
+WRITE_OUTCOME = "0a06080112026f6b10291a130805120f12096261645f76616c75651a026e6f"
+CONDITIONAL_OUTCOME = "0a06080112026f6b100a1803"
+
+SET_ROWS = [("row-1", [b"\x00\x01\xff", b""]), ("row-2", [])]
+TIMESTAMP_ROWS = [
+    ("r1", 1_700_000_000, 500, [b"\x01\x02\x03", b""]),
+    # Before the epoch, with a negative nanosecond: both are ten-byte sign-extended varints.
+    ("r2", -86_400, -1, [b"x", b"\x00"]),
+]
+
+
+def encode_set_rows(rows):
+    return [_wire.encode_set_row(key, values) for key, values in rows]
+
+
+def encode_timestamp_rows(rows):
+    return [_wire.encode_timestamp_row(*row) for row in rows]
+
+
+class RequestEncodingTest(unittest.TestCase):
+    def test_a_read_request_is_the_schemas_encoding(self):
+        body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
+        self.assertEqual(body.hex(), GET_REQUEST)
+        self.assertEqual(
+            wire_fixtures.decode_get_request(body),
+            {"shard_id": 7, "keys": ["a", "bb"], "fields": ["f1", "f2"]},
+        )
+
+    def test_a_write_request_is_the_schemas_encoding_with_and_without_a_ttl(self):
+        # A ttl of 0 is written (the field is `optional`), a shard of 0 is not.
+        body = _wire.encode_set_request(3, ["f1", "f2"], encode_set_rows(SET_ROWS), ttl_ms=0)
+        self.assertEqual(body.hex(), SET_REQUEST)
+        self.assertEqual(
+            wire_fixtures.decode_set_request(body),
+            {"shard_id": 3, "fields": ["f1", "f2"], "rows": SET_ROWS, "ttl_ms": 0},
+        )
+        body = _wire.encode_set_request(
+            3, ["f1"], encode_set_rows([("k", [b"v"])]), ttl_ms=None
+        )
+        self.assertEqual(body.hex(), SET_REQUEST_NO_TTL)
+        self.assertIsNone(wire_fixtures.decode_set_request(body)["ttl_ms"])
+
+    def test_a_timestamp_request_is_the_schemas_encoding(self):
+        body = _wire.encode_timestamp_request(
+            9, ["f1", "f2"], "event_ts", encode_timestamp_rows(TIMESTAMP_ROWS), ttl_ms=1234
+        )
+        self.assertEqual(body.hex(), TIMESTAMP_REQUEST)
+        decoded = wire_fixtures.decode_timestamp_request(body)
+        self.assertEqual(decoded["rows"], TIMESTAMP_ROWS)
+        self.assertEqual(decoded["timestamp_field"], "event_ts")
+        self.assertEqual(decoded["ttl_ms"], 1234)
+
+    def test_the_default_shard_and_empty_text_are_left_off_the_wire(self):
+        self.assertEqual(_wire.encode_get_request(0, [], []), b"")
+        self.assertEqual(_wire.encode_set_row("", []), b"\x1a\x00")
+
+
+class ResponseDecodingTest(unittest.TestCase):
+    def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
+        decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
+        self.assertEqual(decoded["status"], {"ok": True, "code": "ok", "message": ""})
+        self.assertEqual(decoded["rows"], [[b"abc", None, b""], [None]])
+        self.assertEqual(
+            decoded["errors"],
+            [{"index": 1, "status": {"ok": False, "code": "unavailable", "message": "boom"}}],
+        )
+
+    def test_write_outcomes_decode(self):
+        write = _wire.decode_write_outcome(bytes.fromhex(WRITE_OUTCOME))
+        self.assertEqual(write["applied"], 41)
+        self.assertEqual(
+            write["errors"],
+            [{"index": 5, "status": {"ok": False, "code": "bad_value", "message": "no"}}],
+        )
+        conditional = _wire.decode_conditional_outcome(bytes.fromhex(CONDITIONAL_OUTCOME))
+        self.assertEqual((conditional["applied"], conditional["skipped"]), (10, 3))
+        self.assertEqual(conditional["errors"], [])
+
+    def test_the_fixtures_build_exactly_the_bytes_the_schema_produced(self):
+        bad = {"index": 5, "status": {"ok": False, "code": "bad_value", "message": "no"}}
+        unavailable = {
+            "index": 1, "status": {"ok": False, "code": "unavailable", "message": "boom"}
+        }
+        self.assertEqual(
+            wire_fixtures.get_response([[b"abc", None, b""], [None]], [unavailable]).hex(),
+            GET_RESPONSE,
+        )
+        self.assertEqual(wire_fixtures.write_outcome(41, [bad]).hex(), WRITE_OUTCOME)
+        self.assertEqual(wire_fixtures.conditional_outcome(10, 3).hex(), CONDITIONAL_OUTCOME)
+
+    def test_a_refusal_carries_its_code_and_reads_as_not_ok(self):
+        for decode in (
+            _wire.decode_get_response,
+            _wire.decode_write_outcome,
+            _wire.decode_conditional_outcome,
+        ):
+            with self.subTest(decode=decode.__name__):
+                status = decode(wire_fixtures.refusal("shard_not_loaded", "moved"))["status"]
+                self.assertEqual(
+                    status, {"ok": False, "code": "shard_not_loaded", "message": "moved"}
+                )
+
+    def test_unknown_fields_are_skipped_in_every_wire_type(self):
+        body = bytes.fromhex(WRITE_OUTCOME)
+        # field 15 varint, 14 fixed64, 13 fixed32, 12 length-delimited
+        body += b"\x78\x05" + b"\x71" + bytes(range(1, 9)) + b"\x6d" + bytes(range(1, 5))
+        body += b"\x62\x02hi"
+        self.assertEqual(_wire.decode_write_outcome(body)["applied"], 41)
+
+    def test_a_malformed_body_is_a_wire_error_never_another_exception(self):
+        good = bytes.fromhex(GET_RESPONSE)
+        for cut in range(len(good)):
+            try:
+                _wire.decode_get_response(good[:cut])
+            except _wire.WireError:
+                pass
+        bad_bodies = (
+            b"\x0a\x7f" + b"x",  # a length that runs past the end
+            b"\x08\x80",  # a varint with no terminator
+            b"\x08" + b"\xff" * 10 + b"\x7f",  # a varint longer than ten bytes
+            b"\x00",  # field number 0
+            b"\x0f",  # wire type 7
+            b"\x0a\x01\xff",  # a status whose inner bytes are not a message
+            b"\x08\x01",  # field 1 (status) at the wrong wire type
+        )
+        for body in bad_bodies:
+            with self.subTest(body=body.hex()):
+                with self.assertRaises(_wire.WireError):
+                    _wire.decode_get_response(body)
+
+
+if __name__ == "__main__":
+    unittest.main()

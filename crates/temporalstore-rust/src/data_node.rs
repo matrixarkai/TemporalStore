@@ -69,6 +69,7 @@ mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
 mod slow_requests;
+mod heartbeat_timeout;
 mod task_output;
 #[path = "data_node/data_node_worker.rs"]
 mod worker;
@@ -87,6 +88,7 @@ enum SharedWriteExecution {
 
 pub use lifecycle::{decode_lifecycle_snapshot_file, encode_lifecycle_snapshot_file};
 pub use round_budget::storage_manager_tick_ms;
+pub use heartbeat_timeout::{server_heartbeat_timeout_ms, DEFAULT_SERVER_HEARTBEAT_TIMEOUT_MS};
 pub use slow_requests::{
     slow_request_log_sample_count, slow_request_threshold_us, slow_request_threshold_us_in_force,
     slow_requests_total, DEFAULT_SLOW_REQUEST_LOG_SAMPLE_COUNT, DEFAULT_SLOW_REQUEST_THRESHOLD_US,
@@ -315,6 +317,18 @@ pub struct DataNodeRuntimeStats {
     /// included), one per whole round on the whole-round loop.
     #[serde(default)]
     pub storage_manager_round_runs: u64,
+    /// The slowest single TICK of the tick loop, and who owned it: the longest timed piece of that
+    /// tick (a stage or a periodic step, by its row name), that piece's time, and the part of the
+    /// tick that no row timed. Empty and zero until a tick has run. A whole-round loop does not
+    /// write these.
+    #[serde(default)]
+    pub storage_manager_slowest_tick_us: u64,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_owner: String,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_owner_us: u64,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_unattributed_us: u64,
     /// Per stage, summed over rounds: how many rounds ran it, the time in it, the longest. The
     /// per-round report carries these, and the scheduler drops the report, so a running server
     /// could not say which stage its round time went to.
@@ -2560,6 +2574,10 @@ struct MutableRuntimeStats {
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,
     storage_manager_round_runs: u64,
+    storage_manager_slowest_tick_us: u64,
+    storage_manager_slowest_tick_owner: String,
+    storage_manager_slowest_tick_owner_us: u64,
+    storage_manager_slowest_tick_unattributed_us: u64,
     storage_manager_stage_timing: std::collections::BTreeMap<String, StorageManagerStageTiming>,
     storage_manager_dump_buckets: u64,
     storage_manager_dump_logical_bytes: u64,
@@ -3369,13 +3387,13 @@ impl DataNodeRuntime {
     }
 
     /// Encode a compact shared projection without copying packed values into intermediate rows.
-    pub fn batch_hash_multi_get_compact_msgpack(
+    pub fn batch_hash_multi_get_compact_protobuf(
         &self,
         request: BatchHashMultiGetRequest,
     ) -> Vec<u8> {
         self.inner
             .engine
-            .batch_hash_multi_get_compact_msgpack(request)
+            .batch_hash_multi_get_compact_protobuf(request)
     }
 
     /// Write one shared field projection to many hashes.

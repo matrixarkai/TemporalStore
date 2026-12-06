@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use temporalstore_rust::hash_lane_wire;
 use temporalstore_rust::env_flag::env_bool;
 use temporalstore_rust::context_workflow::{
     context_pipeline_manage_report, context_workflow_state_report, default_context_model_providers,
@@ -25,7 +26,7 @@ use temporalstore_rust::data_node::{
 use temporalstore_rust::engine::reports::{StorageManagerCycleReport, StorageManagerCycleRequest};
 use temporalstore_rust::engine::TemporalEngine;
 use temporalstore_rust::http::{
-    get_bytes_with_headers, json_response, msgpack_response, parse_json, parse_msgpack, parse_msgpack_borrowed, post_json,
+    get_bytes_with_headers, json_response, parse_json, post_json,
     post_json_with_options_and_headers, serve_with_stream_handler, HttpRequest,
     HttpRequestOptions, StreamAction, StreamTransfer,
 };
@@ -41,8 +42,7 @@ use temporalstore_rust::raft::{
     RaftSnapshotPublishReport, RaftSnapshotTriggerReport, ReadIndexResponse,
 };
 use temporalstore_rust::types::{
-    BatchExecuteRequest, BatchHashMultiGetRequest, BatchHashMultiSetRequest,
-    BorrowedHashTimestampRequest, ExecuteRequest, ExecuteResponse, ReplicatedBatchExecuteRequest,
+    BatchExecuteRequest, ExecuteRequest, ExecuteResponse, ReplicatedBatchExecuteRequest,
     ReplicatedExecuteRequest, ShardId, Status,
 };
 use temporalstore_rust::{
@@ -1232,23 +1232,20 @@ fn main() {
                 Ok(req) => json_response(200, &runtime.batch_execute(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
-            ("POST", "/batch_execute_msgpack") => {
-                match parse_msgpack::<BatchExecuteRequest>(&request.body) {
-                    Ok(req) => msgpack_response(200, &runtime.batch_execute(req)),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+            ("POST", "/batch_execute_protobuf") => {
+                match hash_lane_wire::decode_batch_request(&request.body) {
+                    Ok(req) => (200, hash_lane_wire::encode_batch_response(runtime.batch_execute(req))),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_multi_get_msgpack") => {
-                match parse_msgpack::<BatchHashMultiGetRequest>(&request.body) {
+            ("POST", "/batch_hash_multi_get_protobuf") => {
+                match hash_lane_wire::decode_get_request(&request.body) {
                     Ok(req)
                         if req.keys.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.keys.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        msgpack_response(200, &runtime.batch_hash_multi_get(req))
+                        (200, runtime.batch_hash_multi_get_compact_protobuf(req))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1257,46 +1254,17 @@ fn main() {
                             "shared-field hash batch exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_multi_get_compact_msgpack") => {
-                match parse_msgpack::<BatchHashMultiGetRequest>(&request.body) {
-                    Ok(req)
-                        if req.keys.len() <= 4096
-                            && req.fields.len() <= 4096
-                            && req.keys.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
-                    {
-                        (
-                            200,
-                            runtime.batch_hash_multi_get_compact_msgpack(req),
-                        )
-                    }
-                    Ok(_) => json_response(
-                        400,
-                        &Status::error(
-                            "batch_too_large",
-                            "shared-field hash batch exceeds the expansion limit",
-                        ),
-                    ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
-                }
-            }
-            ("POST", "/batch_hash_multi_set_msgpack")
-            | ("POST", "/batch_hash_multi_set_ttl_msgpack") => {
-                match parse_msgpack::<BatchHashMultiSetRequest>(&request.body) {
+            ("POST", "/batch_hash_multi_set_protobuf") => {
+                match hash_lane_wire::decode_set_request(&request.body) {
                     Ok(req)
                         if req.rows.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.rows.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        msgpack_response(200, &runtime.batch_hash_multi_set(req))
+                        (200, hash_lane_wire::encode_write_response(&runtime.batch_hash_multi_set(req)))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1305,25 +1273,23 @@ fn main() {
                             "shared-field hash write exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_timestamp_set_msgpack")
-            | ("POST", "/batch_hash_timestamp_set_ttl_msgpack")
-            | ("POST", "/batch_hash_timestamp_set_interleaved_msgpack") => {
-                match parse_msgpack_borrowed::<BorrowedHashTimestampRequest<'_>>(&request.body) {
+            ("POST", "/batch_hash_timestamp_set_protobuf")
+            | ("POST", "/batch_hash_timestamp_set_interleaved_protobuf") => {
+                match hash_lane_wire::decode_timestamp_request(&request.body) {
                     Ok(req)
                         if req.rows.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.rows.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        let response = if request.path == "/batch_hash_timestamp_set_interleaved_msgpack" {
+                        let response = if request.path == "/batch_hash_timestamp_set_interleaved_protobuf" {
                             runtime.batch_hash_timestamp_set_borrowed_interleaved(req)
-                        } else { runtime.batch_hash_timestamp_set_borrowed(req) };
-                        msgpack_response(200, &response)
+                        } else {
+                            runtime.batch_hash_timestamp_set_borrowed(req)
+                        };
+                        (200, hash_lane_wire::encode_conditional_response(&response))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1332,19 +1298,13 @@ fn main() {
                             "conditional hash write exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_write_msgpack") => {
-                match parse_msgpack::<BatchExecuteRequest>(&request.body) {
-                    Ok(req) => msgpack_response(200, &runtime.batch_write(req)),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+            ("POST", "/batch_write_protobuf") => {
+                match hash_lane_wire::decode_batch_request(&request.body) {
+                    Ok(req) => (200, hash_lane_wire::encode_write_response(&runtime.batch_write(req))),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
             ("POST", "/batch_write") => match parse_json::<BatchExecuteRequest>(&request.body) {
