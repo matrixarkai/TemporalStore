@@ -153,6 +153,22 @@ fn idle_ticks_with_nothing_relocatable_read_no_directory() {
     assert_eq!(chosen, None, "a drain set was chosen with nothing relocatable");
 }
 
+/// THE OTHER HALF: the zero-live slab is skipped by the drain-set choice only. The strict rows and
+/// the slab figures still decline on it, so nothing here authorizes calling it stale or destroying it.
+#[test]
+fn a_zero_live_slab_is_skipped_by_the_drain_set_but_is_not_authorized_as_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with_a_dead_slab(dir.path());
+    let engine = &runtime.inner.engine;
+    let rows = engine.sealed_slab_live_rows_for_drain(1).expect("PRECONDITION: the tally is not ready for this shard");
+    assert!(rows.iter().any(|row| row.live_refs == 0), "PRECONDITION: no sealed slab shows zero live refs: {rows:?}");
+    assert!(engine.sealed_slab_live_rows(1).is_none(), "the strict rows answered for a slab the tally omits");
+    assert!(
+        engine.storage_slab_figures_in_memory(1).is_none(),
+        "the in-memory slab figures answered for a slab the tally omits, so a stale slab could be named from the tally"
+    );
+}
+
 /// PLANT: the memory answer declines, so the same ticks take the directory walk each time. Without
 /// this the guard above cannot tell a counter that sees no walk from a path that takes none.
 #[test]

@@ -118,9 +118,16 @@ pub(super) fn execute_raft_sdk_command(
     request: ExecuteRequest,
 ) -> ExecuteResponse {
     if is_raft_read_command(&request.command) {
+        let mut command = request.command;
+        if raft.read_policy.mode == DataRaftReadMode::Leader {
+            match raft.runtime.cluster().try_read_point_from_ready_leader(raft.local_node_id, command) {
+                Ok(response) => return response,
+                Err(deferred) => command = deferred,
+            }
+        }
         return match sdk_read_target(raft)
             .and_then(|(cluster, term)| {
-                cluster.read_from_replica_with_term(raft.local_node_id, request.command, term)
+                cluster.read_from_replica_with_term(raft.local_node_id, command, term)
             })
         {
             Ok(response) => response,
