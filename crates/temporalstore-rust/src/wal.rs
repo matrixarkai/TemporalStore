@@ -2623,6 +2623,25 @@ impl LocalWriteAheadLogStore {
         self.group_commit_sync(shard_id, required_sequence)
     }
 
+    /// Start ordinary loop-flusher work while another storage recipient commits.
+    /// This request certifies nothing; the caller must still join `commit_barrier`.
+    pub(crate) fn request_commit_barrier(&self, shard_id: ShardId, required_sequence: u64) -> bool {
+        if required_sequence == 0 {
+            return false;
+        }
+        let Some(writer) = self.existing_shard_writer(shard_id) else {
+            return false;
+        };
+        match writer.coordinator.state.try_lock() {
+            Ok(state) if state.durable_seq >= required_sequence => return false,
+            Ok(_) | Err(std::sync::TryLockError::WouldBlock) => (),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("wal shard sync coordinator poisoned"),
+        }
+        writer.ready.enroll();
+        self.ensure_flusher();
+        true
+    }
+
     /// Append a group of commands as ONE crash-atomic batch: N contiguously-sequenced records
     /// sharing a single `batch_id`, buffered, then made durable by a SINGLE barrier after the
     /// last record (the commit marker). Either the whole batch is durable (barrier completed) or,
@@ -18338,3 +18357,7 @@ mod writer_directory_tests {
         assert_eq!(store.flush_ready_once(), 1, "the next tick did not take the enrolled shard");
     }
 }
+
+#[cfg(test)]
+#[path = "wal/dump_commit_request_tests.rs"]
+pub(crate) mod dump_commit_request_tests;
