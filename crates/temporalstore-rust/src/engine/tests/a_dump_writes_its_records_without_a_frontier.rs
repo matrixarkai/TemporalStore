@@ -192,3 +192,94 @@ fn a_dump_planted_to_append_after_the_clear_leaves_its_buckets_clean_with_no_rec
     assert!(failed, "CONTROL: the injected append failure did not fail the dump");
     assert!(!still_dirty, "PLANT: appending after the clear must leave the bucket clean");
 }
+
+/// A dump of one hash's bucket fails to append its records; a later dump of another bucket succeeds and
+/// the log is reclaimed. Returns (fields of the failed hash that read back wrong after a reopen, log
+/// records the reclaim removed).
+fn failed_append_then_a_later_dump_and_a_trim(plant: bool) -> (usize, usize) {
+    use crate::engine::bucket_dump_manifest_methods as m;
+    let dir = tempfile::tempdir().unwrap();
+    let removed;
+    {
+        let engine = open(dir.path());
+        let put = |key: &str, entries: usize| {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::HashMultiSet {
+                    key: key.to_string(),
+                    entries: (0..entries).map(|field| (field_name(field), value(field))).collect(),
+                },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        };
+        // An early hash, dumped whole: this is the last recorded frontier, and the log below it is free.
+        put("early-hash", FIELDS);
+        engine.write_ahead_log_store().flush(SHARD).unwrap();
+        engine.create_bucket_dump_manifest_and_clear(SHARD, Vec::<u32>::new(), true).unwrap();
+        // The hash that will not be recorded, then a filler key in another bucket, both after it.
+        put("kept-hash", FIELDS);
+        let hash_bucket = engine.routing_bucket_for_key(SHARD, "kept-hash");
+        let mut filler_bucket = None;
+        for item in 0..64 {
+            let key = format!("filler-{item:03}");
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::StringSet { key: key.clone(), value: vec![b'f'; 48] },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+            let bucket = engine.routing_bucket_for_key(SHARD, &key);
+            if bucket != hash_bucket && filler_bucket.is_none() {
+                filler_bucket = Some(bucket);
+            }
+        }
+        let filler_bucket = filler_bucket.expect("every filler routed to the hash's bucket");
+        engine.write_ahead_log_store().flush(SHARD).unwrap();
+        // THE FAILED DUMP of the hash's bucket.
+        m::DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|cell| cell.set(true));
+        m::DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(|cell| cell.set(plant));
+        let failed = engine.create_bucket_dump_manifest_and_clear(SHARD, vec![hash_bucket], true);
+        m::DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|cell| cell.set(false));
+        m::DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(|cell| cell.set(false));
+        assert!(failed.is_err(), "CONTROL: the injected append failure did not fail the dump");
+        // A LATER DUMP of another bucket succeeds. Its frontier is computed over the buckets still dirty.
+        let before = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
+        engine.create_bucket_dump_manifest_and_clear(SHARD, vec![filler_bucket], true).unwrap();
+        let after = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
+        println!("RECORDED FRONTIER before {before:?} after {after:?}");
+        let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
+        removed = engine.apply_storage_wal_reclaim(plan).wal_records_removed as usize;
+    }
+    let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
+    let Ok(reopened) = reopened else {
+        return (FIELDS, removed);
+    };
+    let wrong = (0..FIELDS)
+        .filter(|field| {
+            let response = reopened.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::HashGet { key: "kept-hash".to_string(), field: field_name(*field) },
+            });
+            let got = match response.response {
+                CommandResponse::Bytes { value } if response.status.ok => value,
+                _ => None,
+            };
+            got != Some(value(*field))
+        })
+        .count();
+    (wrong, removed)
+}
+
+#[test]
+fn a_failed_record_append_followed_by_another_dump_and_a_trim_loses_nothing() {
+    let (wrong, removed) = failed_append_then_a_later_dump_and_a_trim(false);
+    println!("FAILED APPEND THEN TRIM: {wrong} of {FIELDS} fields wrong; the reclaim removed {removed} records");
+    assert!(removed > 0, "the reclaim removed no record, so a clean reopen proves nothing");
+    assert_eq!(wrong, 0, "{wrong} of {FIELDS} fields of a hash whose dump failed to record read back wrong");
+}
+
+#[test]
+fn a_dump_planted_to_append_after_the_clear_loses_the_hash_when_another_dump_and_a_trim_follow() {
+    let (wrong, removed) = failed_append_then_a_later_dump_and_a_trim(true);
+    println!("FAILED APPEND THEN TRIM, PLANT: {wrong} of {FIELDS} fields wrong; the reclaim removed {removed} records");
+    assert!(wrong > 0, "PLANT: with the append after the clear nothing was lost, so the test cannot see the loss");
+}

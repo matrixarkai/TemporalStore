@@ -1110,6 +1110,8 @@ pub(super) fn unreferenced_physical_registrations(
     shard: &super::ShardState,
     retain_live_real_frames: bool,
 ) -> Vec<RegistrationRetirement> {
+    #[cfg(test)]
+    crate::engine::compaction::ShardGuardHeldForTest::note_registry_walk();
     physical::retirements(block_store, shard_id, store, shard, retain_live_real_frames)
 }
 
@@ -1142,6 +1144,8 @@ pub(super) fn unreferenced_registrations(
     store: &LocalWriteAheadLogStore,
     retained_objects: &std::collections::HashSet<u64>,
 ) -> Vec<RegistrationRetirement> {
+    #[cfg(test)]
+    crate::engine::compaction::ShardGuardHeldForTest::note_registry_walk();
     let owner = block_store.store_id();
     let mut candidates = Vec::new();
     // Folded placement keys are hashes. Preserve a collision with any retained object.
@@ -1425,9 +1429,22 @@ fn read_logical_registration_at(
     address: &crate::block_store::ElementEntry,
 ) -> Option<Vec<u8>> {
     let (store, log_id, sequence, _, selected, _) = &**location;
-    let bytes = store.read_frame_at_log_id(shard_id, *log_id).ok()??;
+    read_block_from_checkpoint_record(store, shard_id, *log_id, *sequence, *selected, object_id, element_name, address)
+}
+
+pub(super) fn read_block_from_checkpoint_record(
+    store: &LocalWriteAheadLogStore,
+    shard_id: ShardId,
+    log_id: u64,
+    sequence: u64,
+    selected: Option<usize>,
+    object_id: u64,
+    element_name: Option<&str>,
+    address: &crate::block_store::ElementEntry,
+) -> Option<Vec<u8>> {
+    let bytes = store.read_frame_at_log_id(shard_id, log_id).ok()??;
     let record = decode_wal_line(&bytes).ok()?;
-    if record.sequence != *sequence { return None; }
+    if record.sequence != sequence { return None; }
     let bindings = outcome_block_bindings(&record.outcomes, &record.staged_blocks);
     let index = *bindings.get(&(object_id, super::live_block_key(address)))?;
     if selected.is_some_and(|selected| selected != index) { return None; }

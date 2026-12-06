@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use crate::index_log::{CatalogIndexGc, IndexPrefixCut};
 use crate::types::ShardId;
 
+static NEXT_PUBLICATION_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug)]
 struct PublicationState {
+    identity: u64,
     revision: AtomicU64,
     last_dump_time_ms: AtomicU64,
     closing: AtomicBool,
@@ -29,6 +32,24 @@ pub(super) struct PublishedCatalogPrefix {
     revision: u64,
     pub(super) authority: Arc<CatalogIndexGc>,
     pub(super) periodic_cut: Option<IndexPrefixCut>,
+}
+
+/// Declare before a publication guard, so unwind also unlocks before FD teardown.
+struct RetiredPrefix {
+    value: Option<Arc<CatalogIndexGc>>,
+    cancel: bool,
+}
+
+impl Default for RetiredPrefix {
+    fn default() -> Self { Self { value: None, cancel: true } }
+}
+
+impl Drop for RetiredPrefix {
+    fn drop(&mut self) {
+        if self.cancel {
+            if let Some(prefix) = &self.value { prefix.cancel_active_validation(); }
+        }
+    }
 }
 
 impl PublicationState {
@@ -96,12 +117,14 @@ impl DrainedPublication {
 impl ClosingPublication {
     /// Wait outside the engine shard guards. The returned token holds no mutex.
     pub(super) fn drain(self) -> DrainedPublication {
+        let mut retired = RetiredPrefix::default();
         {
             let mut active = self.state.active.lock().expect("checkpoint publication lock poisoned");
             active.open = false;
-            active.catalog_prefix = None;
             active.periodic_prefix_cut = None;
+            retired.value = active.catalog_prefix.take();
         }
+        drop(retired);
         DrainedPublication(self)
     }
 }
@@ -114,6 +137,8 @@ impl CheckpointPublications {
             .entry(shard_id)
             .or_insert_with(|| {
                 Arc::new(PublicationState {
+                    identity: NEXT_PUBLICATION_ID.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                        |id| id.checked_add(1)).expect("checkpoint identity exhausted"),
                     revision: AtomicU64::new(0),
                     last_dump_time_ms: AtomicU64::new(0),
                     closing: AtomicBool::new(false),
@@ -154,6 +179,55 @@ impl CheckpointPublications {
         self.publish_with_catalog_prefix(captured, || write().map(|value| (value, None)))
     }
 
+    /// The completing dump appended its bucket records before reaching this site.
+    /// Bind its actual durable frontier append to that same still-current owner.
+    /// A superseded caller may still record its conservative frontier through
+    /// the legacy path, but cannot register retirement authority here.
+    pub(super) fn publish_dump_frontier<T>(
+        &self, completed: &CheckpointPublication,
+        write: impl FnOnce() -> io::Result<(T, Option<CatalogIndexGc>)>,
+    ) -> io::Result<Option<T>> {
+        if !completed.is_completed_for_captured_owner() { return Ok(None); }
+        let Some(revision) = completed.revision.checked_add(1) else {
+            return Err(io::Error::other("checkpoint revision exhausted"));
+        };
+        let next = CheckpointPublication {
+            shard_id: completed.shard_id, state: Arc::clone(&completed.state), revision,
+            published_successfully: AtomicBool::new(false),
+        };
+        self.publish_with_catalog_prefix(&next, write)
+    }
+
+    /// This caller publishes no base/manifest namespace change. Keep the
+    /// previous recovery root only on success; failed capture still revokes it.
+    pub(super) fn publish_dump_capture<T>(
+        &self, captured: &CheckpointPublication, write: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let current = self.states.lock().expect("checkpoint map lock poisoned")
+            .get(&captured.shard_id).cloned();
+        if !current.as_ref().is_some_and(|state| Arc::ptr_eq(state, &captured.state)) {
+            return Ok(None);
+        }
+        let mut retired = RetiredPrefix::default();
+        let mut active = captured.state.active.lock().expect("checkpoint publication lock poisoned");
+        if !active.open || captured.state.is_closing()
+            || captured.state.revision.load(Ordering::Acquire) != captured.revision {
+            return Ok(None);
+        }
+        captured.state.advance()?;
+        retired.value = active.catalog_prefix.take();
+        let previous_cut = active.periodic_prefix_cut.take();
+        let result = write().map(|value| {
+            active.catalog_prefix = retired.value.take();
+            active.periodic_prefix_cut = previous_cut;
+            captured.published_successfully.store(true, Ordering::Release);
+            Some(value)
+        });
+        drop(active);
+        drop(retired);
+        result
+    }
+
     pub(super) fn publish_with_catalog_prefix<T>(
         &self,
         captured: &CheckpointPublication,
@@ -171,6 +245,7 @@ impl CheckpointPublications {
         {
             return Ok(None);
         }
+        let mut previous_prefix = RetiredPrefix::default();
         let mut active = captured
             .state
             .active
@@ -182,11 +257,15 @@ impl CheckpointPublications {
         // An I/O error may follow a successful rename. Invalidate older captures before
         // attempting publication, including when its final durability step fails.
         captured.state.advance()?;
-        let previous_prefix = active.catalog_prefix.take();
+        previous_prefix.value = active.catalog_prefix.take();
+        let previous_cut = active.periodic_prefix_cut;
         active.periodic_prefix_cut = None;
         let result = write().map(|(value, prefix)| {
             if let Some(mut prefix) = prefix {
-                prefix.continue_manifest_scan_from(previous_prefix.as_deref());
+                prefix.continue_manifest_scan_from(previous_prefix.value.as_deref());
+                previous_prefix.cancel = !previous_prefix.value.as_ref()
+                    .is_some_and(|previous| prefix.shares_active_validation(previous));
+                if !previous_prefix.cancel { active.periodic_prefix_cut = previous_cut; }
                 active.catalog_prefix = Some(Arc::new(prefix));
             }
             captured.published_successfully.store(true, Ordering::Release);
@@ -203,6 +282,7 @@ impl CheckpointPublications {
         write: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
         let publication = self.state(shard_id);
+        let mut retired = RetiredPrefix::default();
         let mut active = publication
             .active
             .lock()
@@ -214,9 +294,12 @@ impl CheckpointPublications {
             ));
         }
         publication.advance()?;
-        active.catalog_prefix = None;
+        retired.value = active.catalog_prefix.take();
         active.periodic_prefix_cut = None;
-        write()
+        let result = write();
+        drop(active);
+        drop(retired);
+        result
     }
 
     pub(super) fn remember_catalog_prefix(
@@ -225,6 +308,7 @@ impl CheckpointPublications {
         authority: CatalogIndexGc,
     ) -> Option<PublishedCatalogPrefix> {
         let revision = completed.revision.checked_add(1)?;
+        let mut retired = RetiredPrefix::default();
         let mut active = completed.state.active.lock().expect("checkpoint publication lock poisoned");
         if !active.open || !completed.is_completed_for_captured_owner()
             || completed.state.revision.load(Ordering::Acquire) != revision
@@ -232,8 +316,10 @@ impl CheckpointPublications {
             return None;
         }
         let authority = Arc::new(authority);
-        active.catalog_prefix = Some(Arc::clone(&authority));
+        retired.value = active.catalog_prefix.replace(Arc::clone(&authority));
         active.periodic_prefix_cut = None;
+        drop(active);
+        drop(retired);
         Some(PublishedCatalogPrefix {
             state: Arc::clone(&completed.state), revision, authority, periodic_cut: None,
         })
@@ -253,6 +339,11 @@ impl CheckpointPublications {
         Some(PublishedCatalogPrefix { state, revision, authority, periodic_cut })
     }
 
+    pub(super) fn current_image_marker(&self, shard: ShardId) -> Option<(u64, u64)> {
+        let current = self.current_catalog_prefix(shard)?;
+        current.authority.is_periodic_root().then_some((current.state.identity, current.revision))
+    }
+
     /// Activate a manifest-backed cursor only after the real periodic planner
     /// has returned a safe protected pair of frontiers.
     pub(super) fn admit_periodic_prefix(
@@ -260,7 +351,7 @@ impl CheckpointPublications {
         mut pending: PublishedCatalogPrefix,
         cut: IndexPrefixCut,
     ) -> Option<PublishedCatalogPrefix> {
-        if !pending.authority.is_manifest() {
+        if !pending.authority.is_periodic_root() {
             return None;
         }
         let mut active = pending.state.active.lock().expect("checkpoint publication lock poisoned");
@@ -284,6 +375,7 @@ impl CheckpointPublications {
         pending: &PublishedCatalogPrefix,
         adopt: impl FnOnce() -> (T, bool),
     ) -> Option<T> {
+        let mut retired = RetiredPrefix::default();
         let mut active = pending.state.active.lock().expect("checkpoint publication lock poisoned");
         if !active.open || pending.state.is_closing()
             || pending.state.revision.load(Ordering::Acquire) != pending.revision
@@ -294,10 +386,12 @@ impl CheckpointPublications {
             return None;
         }
         let (outcome, keep_pending) = adopt();
-        if !keep_pending {
-            active.catalog_prefix = None;
+        retired.value = if !keep_pending {
             active.periodic_prefix_cut = None;
-        }
+            active.catalog_prefix.take()
+        } else { None };
+        drop(active);
+        drop(retired);
         Some(outcome)
     }
 
@@ -373,6 +467,7 @@ impl CheckpointPublications {
             let hook = BEFORE_FORGET_PREFIX_DROP.with(|slot| slot.borrow_mut().take());
             if let Some(hook) = hook { hook(); }
         }
+        if let Some((Some(prefix), _)) = &retired { prefix.cancel_active_validation(); }
         drop(retired);
     }
 

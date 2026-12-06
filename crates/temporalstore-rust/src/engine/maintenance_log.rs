@@ -13,6 +13,8 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct MaintenanceDeletion {
@@ -152,11 +154,9 @@ impl TemporalEngine {
                     "injected append failure",
                 ));
             }
-            let appended = self.wal_store.append_batch_as_one_record(
+            let appended = self.wal_store.append_batch_for_group_commit(
                 shard_id,
                 std::mem::take(outcomes),
-                Vec::new(),
-                false,
             );
             note_append();
             let record = match appended {
@@ -169,11 +169,45 @@ impl TemporalEngine {
                 }
             };
             let apply_started = std::time::Instant::now();
+            // Capture before any deletion dirties the bucket. This record covers its own
+            // outcomes, not an older unknown debt already held by the same owner.
+            let prior_claims: BTreeMap<_, _> = record.outcomes.iter().map(|item| {
+                let id = item.routing_bucket;
+                let logical = shard.dirty_objects.has_bucket(id);
+                let (unknown, sequence) = shard.bucket_index.bucket_map.get(&id)
+                    .map(|bucket| {
+                        ((bucket.dirty() || logical) && bucket.first_dirty_wal_sequence == 0,
+                         bucket.first_dirty_wal_sequence)
+                    })
+                    .unwrap_or((logical, 0));
+                (id, (unknown, sequence))
+            }).collect();
             for item in &record.outcomes {
                 delete_record_exact_with_identity_batch(
                     shard, &item.object_key, Some(&mut identities),
                 );
             }
+            #[cfg(test)]
+            let claim_buckets = !MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT
+                .with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let claim_buckets = true;
+            if claim_buckets {
+                for item in &record.outcomes {
+                    let id = item.routing_bucket;
+                    storage_bucket_internals::mark_object_dirty_at_bucket(shard, &item.object_key, id);
+                    if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&id) {
+                        let (unknown, prior) = prior_claims[&id];
+                        bucket.first_dirty_wal_sequence = if unknown {
+                            0
+                        } else {
+                            [prior, bucket.first_dirty_wal_sequence, record.sequence]
+                                .into_iter().filter(|sequence| *sequence != 0).min().unwrap_or(0)
+                        };
+                    }
+                }
+            }
+            // An accepted WAL position is not an IndexLog durability receipt.
             shard.note_wal_application(record.sequence, record.sequence);
             let applied_ns = apply_started.elapsed().as_nanos() as u64;
             let applied_keys = std::mem::take(keys);

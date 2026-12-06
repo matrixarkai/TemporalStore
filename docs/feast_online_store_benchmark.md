@@ -148,7 +148,7 @@ block/index/WAL bytes along with throughput when comparing storage settings.
 BENCH_NODE=/dev/shm/feast-command-benchmark-node
 rm -rf "$BENCH_NODE"
 mkdir -p "$BENCH_NODE"/{cache,blocks,indexes,raft-wal}
-MATRIXARK_STORAGE_MANAGER_INTERVAL_MS=0 \
+MATRIXARK_STORAGE_MANAGER_TICK_MS=0 \
 TS_CACHE_DIR="$BENCH_NODE/cache" \
 TS_BLOCK_STORE_DIR="$BENCH_NODE/blocks" \
 TS_INDEX_DIR="$BENCH_NODE/indexes" \

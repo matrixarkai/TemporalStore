@@ -600,8 +600,18 @@ fn same_file_metadata(a: &StorageMetadata, b: &StorageMetadata) -> Result<bool, 
 }
 
 pub(super) fn require_open_alias(root: &Path, id: u64, token: &str, file: &StorageFile) -> Result<(), BlockStoreError> {
-    if same_file_metadata(&crate::served_storage::symlink_metadata(object(root, id, token))?, &file.metadata()?)? {
-        Ok(())
+    verified_open_alias_metadata(root, id, token, file).map(|_| ())
+}
+
+pub(super) fn verified_open_alias_metadata(
+    root: &Path,
+    id: u64,
+    token: &str,
+    file: &StorageFile,
+) -> Result<StorageMetadata, BlockStoreError> {
+    let metadata = file.metadata()?;
+    if same_file_metadata(&crate::served_storage::symlink_metadata(object(root, id, token))?, &metadata)? {
+        Ok(metadata)
     } else {
         Err(invalid("opened slab does not match its committed incarnation"))
     }
@@ -1204,13 +1214,21 @@ pub(super) fn open(
         let (a, b) = rollback(root, plan, tally)?;
         root_changed |= a;
         trash_changed |= b;
-        if let Some(row) = &plan.before_descriptor {
-            slabs.insert(plan.id, row.clone());
-        } else {
-            slabs.remove(&plan.id);
+        // An owned row goes back to its shard's meta, which the shard adopts at load.
+        match &plan.before_descriptor {
+            Some(row) if row.owner_shard_id.is_none() => {
+                slabs.insert(plan.id, row.clone());
+            }
+            _ => {
+                slabs.remove(&plan.id);
+            }
         }
     }
     catalog.pending.clear();
+    // The open holds only rows no shard owns. A slab reserved for a shard gets its row from the
+    // shard's meta when the shard adopts it, not from the store's manifest.
+    let reserved = super::owned_writer::owned_format_ids(root)?;
+    slabs.retain(|id, row| row.owner_shard_id.is_none() && !reserved.contains(id));
     let (a, b) = verify_committed(root, &catalog)?;
     root_changed |= a;
     trash_changed |= b;

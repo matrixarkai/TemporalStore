@@ -291,11 +291,11 @@ pub(super) enum ContainerBlockDecode {
 
 /// What asking a payload for one of its elements turned out to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ContainerElementRead {
+pub(super) enum ContainerElementRead<T = Vec<u8>> {
     /// No magic, so the whole payload is the value the caller asked for.
     NotFramed,
     /// The frame holds this element and this is its value.
-    Found(Vec<u8>),
+    Found(T),
     /// The frame is well formed and does NOT hold this element. Distinct from `Corrupt` on purpose:
     /// this is an answer, and a missing element is a legitimate one.
     Absent,
@@ -829,6 +829,19 @@ pub(super) fn matches_utf8_projection(bytes: &[u8], fields: &[std::sync::Arc<str
 /// `element_name` is the index's spelling, which is what every reader has in hand: the read funnel is
 /// handed the element name the address was looked up by.
 pub(super) fn select_container_element(bytes: &[u8], element_name: &str) -> ContainerElementRead {
+    match select_container_element_view(bytes, element_name) {
+        ContainerElementRead::NotFramed => ContainerElementRead::NotFramed,
+        ContainerElementRead::Found(value) => ContainerElementRead::Found(value.to_vec()),
+        ContainerElementRead::Absent => ContainerElementRead::Absent,
+        ContainerElementRead::Removed => ContainerElementRead::Removed,
+        ContainerElementRead::Corrupt(error) => ContainerElementRead::Corrupt(error),
+    }
+}
+
+pub(super) fn select_container_element_view<'a>(
+    bytes: &'a [u8],
+    element_name: &str,
+) -> ContainerElementRead<&'a [u8]> {
     let Some(header) = frame_header(bytes) else {
         return ContainerElementRead::NotFramed;
     };
@@ -889,7 +902,7 @@ pub(super) fn select_container_element(bytes: &[u8], element_name: &str) -> Cont
                     return if deleted {
                         ContainerElementRead::Removed
                     } else {
-                        ContainerElementRead::Found(value.to_vec())
+                        ContainerElementRead::Found(value)
                     };
                 }
             }

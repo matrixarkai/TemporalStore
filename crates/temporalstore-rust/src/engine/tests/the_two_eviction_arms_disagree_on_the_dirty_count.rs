@@ -132,12 +132,12 @@ fn the_two_eviction_arms_must_agree_on_what_the_dirty_count_means() {
     let sampled_dir = tempfile::tempdir().expect("tempdir");
     let sampled_engine = seeded(sampled_dir.path());
     sampled_engine.use_sampled_eviction_for_test();
-    let sampled = sampled_engine.apply_storage_eviction(SHARD, 1, 64, false, false);
+    let sampled = sampled_engine.apply_storage_eviction(SHARD, 1, 64, false);
 
     let full_dir = tempfile::tempdir().expect("tempdir");
     let full_engine = seeded(full_dir.path());
     full_engine.use_full_scan_eviction_for_test();
-    let full = full_engine.apply_storage_eviction(SHARD, 1, 64, false, false);
+    let full = full_engine.apply_storage_eviction(SHARD, 1, 64, false);
 
     // Both arms must have actually selected something, or neither says anything.
     assert!(

@@ -3,7 +3,11 @@
 
 //! BlockStore read/read_range/install_slab methods, split from block_store.rs.
 use super::*;
-use super::record::sha256_bytes;
+use super::record::{decode_block_record_view, sha256_bytes, DecodedBlockRecord};
+use bytes::Bytes;
+use std::borrow::Cow;
+
+type BatchBlockRead = Option<Result<Bytes, BlockStoreError>>;
 
 impl BlockStore {
     pub fn read(&self, address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
@@ -26,6 +30,10 @@ impl BlockStore {
         let Some(cache) = self.block_cache() else {
             return self.read(address);
         };
+        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+        if cache.has_durable_navy() {
+            return self.read_block_cached_durable(cache, shard_id, address);
+        }
         let key = block_cache::BlockCache::key(
             self.store_id(),
             shard_id,
@@ -33,16 +41,246 @@ impl BlockStore {
             address.offset(),
             address.length(),
         );
-        if let Some(record) = cache.get(&key) {
-            match self.decode_read_record(&record, address) {
+        self.read_block_with_cache_key(cache, key, address, || self.read_record(address))
+    }
+
+    fn read_block_with_cache_key(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        address: &ElementEntry,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        let record = cache.get(&key);
+        self.read_block_with_cached_record(cache, key, address, record, load)
+            .map(|decoded| decoded.payload)
+    }
+
+    fn read_block_with_cached_record(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        address: &ElementEntry,
+        record: Option<block_cache::CachedBlockRecord>,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+    ) -> Result<DecodedBlockRecord, BlockStoreError> {
+        if let Some(record) = record {
+            match self.decode_and_charge_block_record(&record, address) {
                 Ok(payload) => return Ok(payload),
                 Err(_) => cache.remove_corrupt(&key),
             }
         }
-        let record = self.read_record(address)?;
-        let payload = self.decode_read_record(&record, address)?;
+        let record = load()?;
+        let decoded = self.decode_and_charge_block_record(&record, address)?;
         cache.put(key, record);
-        Ok(payload)
+        Ok(decoded)
+    }
+
+    fn read_block_with_cached_bytes(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        address: &ElementEntry,
+        record: Option<block_cache::CachedBlockRecord>,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+    ) -> Result<DecodedBlockRecord<Bytes>, BlockStoreError> {
+        if let Some(record) = record {
+            match decode_block_record_view(&record, address) {
+                Ok(decoded) => {
+                    self.charge_decoded_record(&decoded);
+                    let payload = match decoded.payload {
+                        Cow::Borrowed(payload) => match &record {
+                            block_cache::CachedBlockRecord::Shared(record) => {
+                                Bytes::from_owner(Arc::clone(record)).slice_ref(payload)
+                            }
+                            block_cache::CachedBlockRecord::Bytes(record) => record.slice_ref(payload),
+                        }
+                        Cow::Owned(payload) => Bytes::from(payload),
+                    };
+                    return Ok(DecodedBlockRecord {
+                        payload,
+                        logical_len: decoded.logical_len,
+                        compression: decoded.compression,
+                    });
+                }
+                Err(_) => cache.remove_corrupt(&key),
+            }
+        }
+        let decoded = self.read_block_with_cached_record(cache, key, address, None, load)?;
+        Ok(DecodedBlockRecord {
+            payload: Bytes::from(decoded.payload),
+            logical_len: decoded.logical_len,
+            compression: decoded.compression,
+        })
+    }
+
+    /// Fetch physical frames in cache windows. An empty position retains the
+    /// original point-read path, including when a batch probe fails.
+    pub(crate) fn read_block_cache_batch<'a>(
+        &self,
+        shard_id: crate::types::ShardId,
+        addresses: impl Iterator<Item = Option<&'a ElementEntry>> + Clone,
+    ) -> Option<Vec<BatchBlockRead>> {
+        let cache = self.block_cache().filter(|cache| cache.supports_shared_batch())?;
+        if addresses.clone().flatten().take(2).count() < 2 {
+            return None;
+        }
+        let addresses: Vec<_> = addresses.collect();
+        let mut results = Vec::with_capacity(addresses.len());
+        results.resize_with(addresses.len(), || None);
+        let batch_size = cache.read_batch_size();
+        for (window, output) in addresses.chunks(batch_size).zip(results.chunks_mut(batch_size)) {
+            #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+            if cache.has_durable_navy() {
+                self.read_durable_navy_batch(cache, shard_id, window, output);
+                continue;
+            }
+            let entries: Vec<_> = window.iter().enumerate().filter_map(|(position, address)| {
+                address.map(|address| (position, address, block_cache::BlockCache::key(
+                    self.store_id(), shard_id, address.block_slab_id(), address.offset(), address.length(),
+                ), ()))
+            }).collect();
+            self.read_block_cache_window(cache, window, output, entries, |address, ()| {
+                self.read_record(address)
+            });
+        }
+        Some(results)
+    }
+
+    #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+    fn read_durable_navy_batch(
+        &self,
+        cache: &block_cache::BlockCache,
+        shard_id: crate::types::ShardId,
+        window: &[Option<&ElementEntry>],
+        output: &mut [BatchBlockRead],
+    ) {
+        let Ok(_admission) = cache.admit_durable_navy_read() else { return };
+        // Capturing a slab fails when its incarnation is busy. Do not fall
+        // back to a point read until all authorities in this window are gone.
+        let entries: Vec<_> = window.iter().enumerate().filter_map(|(position, address)| {
+            let address = (*address)?;
+            let (key, authority) = self.capture_durable_cache_key(shard_id, address)?;
+            Some((position, address, key, authority))
+        }).collect();
+        self.read_block_cache_window(cache, window, output, entries, |address, authority| {
+            authority.read_durable_range(self, address.offset(), address.length())
+        });
+    }
+
+    fn read_block_cache_window<T>(
+        &self,
+        cache: &block_cache::BlockCache,
+        window: &[Option<&ElementEntry>],
+        output: &mut [BatchBlockRead],
+        entries: Vec<(usize, &ElementEntry, block_cache::BlockCacheKey, T)>,
+        load: impl Fn(&ElementEntry, T) -> Result<Vec<u8>, BlockStoreError>,
+    ) {
+        let keys: Vec<_> = entries.iter().map(|(_, _, key, _)| key.clone()).collect();
+        if keys.len() < 2 {
+            return;
+        }
+        let Some(records) = cache.get_shared_batch(&keys) else { return };
+        let mut served_misses: [Option<(usize, u64, u64)>; block_cache::MAX_READ_BATCH_SIZE] =
+            [None; block_cache::MAX_READ_BATCH_SIZE];
+        for (index, ((position, address, key, source), record)) in entries.into_iter().zip(records).enumerate() {
+            let missed = record.is_none();
+            if missed {
+                // Both the cache incarnation and the address validation fields must match.
+                let previous = served_misses[..index].iter().enumerate().find_map(|(prior, entry)| {
+                    let (prior_position, logical_bytes, compressed) = (*entry)?;
+                    (window[prior_position] == Some(address) && keys[prior] == key)
+                        .then_some((prior_position, logical_bytes, compressed))
+                });
+                if let Some((prior_position, logical_bytes, compressed)) = previous {
+                    let frame = output[prior_position].as_ref().and_then(|result| result.as_ref().ok())
+                        .expect("a successful cold read has its decoded frame");
+                    output[position] = Some(Ok(frame.clone()));
+                    self.read_view.counters.add_logical(logical_bytes, compressed);
+                    continue;
+                }
+            }
+            output[position] = Some(self.read_block_with_cached_bytes(
+                cache, key, address, record, || load(address, source),
+            ).map(|decoded| {
+                if missed {
+                    served_misses[index] = Some((
+                        position, decoded.logical_len as u64,
+                        u64::from(decoded.compression == BlockRecordCompression::Zstd),
+                    ));
+                }
+                decoded.payload
+            }));
+        }
+    }
+
+    /// Experimental read path for a cache directory dedicated to this store.
+    #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+    pub(super) fn read_block_cached_durable(
+        &self,
+        cache: &block_cache::BlockCache,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        let Some((key, authority)) = self.capture_durable_cache_key(shard_id, address) else {
+            return self.read(address);
+        };
+        #[cfg(target_os = "linux")]
+        let _admission = match cache.admit_durable_navy_read() {
+            Ok(admission) => admission,
+            Err(()) => {
+                drop(authority);
+                return self.read(address);
+            }
+        };
+        self.read_block_with_cache_key(cache, key, address, || {
+            authority.read_durable_range(self, address.offset(), address.length())
+        })
+    }
+
+    #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+    fn capture_durable_cache_key(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Option<(block_cache::BlockCacheKey, read_retention::SlabReadAuthority)> {
+        let slab_id = address.block_slab_id();
+        let descriptor = (|| {
+            let catalog = self.catalog();
+            let slab = catalog.slabs.get(&slab_id)?;
+            let end = address.offset().checked_add(address.length())?;
+            if slab.state != BlockStoreSlabState::Sealed || slab.has_corruption
+                || end > slab.readable_prefix_physical_bytes
+                || slab.owner_shard_id.is_some_and(|owner| owner != shard_id)
+                || catalog.protects_writer_slab(slab_id)
+            {
+                return None;
+            }
+            let durable_namespace::Binding::Root { token } = catalog.namespace.current.get(&slab_id)? else {
+                return None;
+            };
+            // Shard adoption installs sealed rows from its catalog without rescanning
+            // their payloads. Their committed alias still identifies the exact file.
+            if slab.owner_shard_id.is_none() && slab.verified_source_mtime_unix_ms.is_none() {
+                return None;
+            }
+            Some((token.clone(), slab.physical_bytes, slab.verified_source_mtime_unix_ms))
+        })();
+        let (token, size, modified_ms) = descriptor?;
+        let (authority, opened_token, metadata) = self.capture_known_slab_read_with_metadata(slab_id).ok()?;
+        let (device, inode) = metadata.identity();
+        if token != opened_token || !metadata.is_file() || metadata.len() != size || inode == 0
+            || modified_ms.is_some_and(|expected| {
+                metadata.modified().ok().and_then(system_time_unix_ms) != Some(expected)
+            })
+        {
+            return None;
+        }
+        let key = block_cache::BlockCache::verified_durable_slab_key(
+            &token, size, (device, inode), metadata.times(), shard_id, slab_id,
+            address.offset(), address.length(),
+        );
+        Some((key, authority))
     }
 
     /// The block's record exactly as it sits in the slab: header, checksum and payload.
@@ -50,13 +288,19 @@ impl BlockStore {
         // On-demand lazy recovery: if this slab lives only in shared storage after a
         // metadata-only restore, fetch + cache it before serving the read.
         self.ensure_slab_present(address.block_slab_id())?;
-        let _incarnation = self.slab_read_guard(address.block_slab_id())?;
+        // A slab log has no namespace incarnation to guard: its reader is the log itself.
+        let _incarnation = if self.read_view.slab_log.is_some() { None } else { Some(self.slab_read_guard(address.block_slab_id())?) };
         // NO STORE LOCK ANYWHERE IN A READ. The root is fixed when the store opens and the
         // counters are atomics, so the file open, the positioned read and the decode all run
         // without the mutex that writers, rolls and collection hold -- a read no longer waits
         // behind them, and they no longer wait behind a read's disk and decompression time.
         let mut tally = BlockStoreReadTally::start();
-        let read = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_range(
+        let local = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let backend: &dyn SlabBackend = match &self.read_view.slab_log {
+            Some(durable) => &**durable,
+            None => &local,
+        };
+        let read = backend.read_range(
             address.block_slab_id(),
             address.offset(),
             address.length(),
@@ -70,7 +314,20 @@ impl BlockStore {
 
     /// A record's payload, decoded and checked against the address that named it.
     fn decode_read_record(&self, bytes: &[u8], address: &ElementEntry) -> Result<Vec<u8>, BlockStoreError> {
+        self.decode_and_charge_block_record(bytes, address).map(|decoded| decoded.payload)
+    }
+
+    fn decode_and_charge_block_record(
+        &self,
+        bytes: &[u8],
+        address: &ElementEntry,
+    ) -> Result<DecodedBlockRecord, BlockStoreError> {
         let decoded = decode_block_record(bytes, address)?;
+        self.charge_decoded_record(&decoded);
+        Ok(decoded)
+    }
+
+    fn charge_decoded_record<P>(&self, decoded: &DecodedBlockRecord<P>) {
         // `decode_block_record` just verified this payload against the CRC32C stored in the
         // record envelope, and cross-checked the record header's block id against this address.
         // It cross-checks NOTHING ELSE: the header carries no object id and no routing bucket, so
@@ -79,12 +336,10 @@ impl BlockStore {
         // added nothing here: the CRC covers corruption of these bytes, and it is the block id and
         // the stored-length check, not the CRC, that stand against an entry pointing at the wrong
         // block.
-        let bytes = decoded.payload;
         self.read_view.counters.add_logical(
             decoded.logical_len as u64,
             u64::from(decoded.compression == BlockRecordCompression::Zstd),
         );
-        Ok(bytes)
     }
 
     /// Exact logical size of a locally available framed block. The payload checksum
@@ -94,7 +349,11 @@ impl BlockStore {
         if address.length() < BLOCK_RECORD_HEADER_LEN as u64 {
             return None;
         }
-        let backend = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let local = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let backend: &dyn SlabBackend = match &self.read_view.slab_log {
+            Some(durable) => &**durable,
+            None => &local,
+        };
         let slab_id = address.block_slab_id();
         let end = address.offset().checked_add(address.length())?;
         if backend.len(slab_id).ok()? < end {
@@ -122,9 +381,14 @@ impl BlockStore {
         // On-demand lazy recovery: drive the shared-store read-through for slab-report /
         // streaming reads too, so a not-yet-fetched checkpoint slab is pulled + cached on demand.
         self.ensure_slab_present(block_slab_id)?;
-        let _incarnation = self.slab_read_guard(block_slab_id)?;
+        let _incarnation = if self.read_view.slab_log.is_some() { None } else { Some(self.slab_read_guard(block_slab_id)?) };
         let mut tally = BlockStoreReadTally::start();
-        let read = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners).read_range_at_most(
+        let local = LocalSlabBackend::with_owners(&self.read_view.root, &self.read_view.owners);
+        let backend: &dyn SlabBackend = match &self.read_view.slab_log {
+            Some(durable) => &**durable,
+            None => &local,
+        };
+        let read = backend.read_range_at_most(
             block_slab_id,
             offset,
             size,
@@ -139,6 +403,7 @@ impl BlockStore {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, BlockStoreError> {
+        self.refuse_in_slab_log_mode("reading a logical range of a slab")?;
         // On-demand lazy recovery: drive the shared-store read-through for slab-report /
         // streaming reads too, so a not-yet-fetched checkpoint slab is pulled + cached on demand.
         self.ensure_slab_present(block_slab_id)?;
@@ -169,7 +434,21 @@ impl BlockStore {
     ///
     /// No store lock is taken for any of it, because a whole-slab read under the lock would block
     /// every writer for the length of a slab.
+    /// What a slab log does not do yet: refuse, so nothing answers from a slab file that is not
+    /// there. The reads that assume a slab is one byte string come to the log through its records.
+    pub(super) fn refuse_in_slab_log_mode(&self, what: &str) -> Result<(), BlockStoreError> {
+        if self.read_view.slab_log.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("{what} is not available while slabs are kept in durable logs"),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn read_slab(&self, block_slab_id: u64) -> Result<Vec<u8>, BlockStoreError> {
+        self.refuse_in_slab_log_mode("reading a whole slab")?;
         self.ensure_slab_present(block_slab_id)?;
         let _incarnation = self.slab_read_guard(block_slab_id)?;
         let mut tally = BlockStoreReadTally::start();
@@ -263,6 +542,7 @@ impl BlockStore {
         mut retained: Option<&mut BlockStoreReadSnapshot>,
         reserved_destination: bool,
     ) -> Result<(), BlockStoreError> {
+        self.refuse_in_slab_log_mode("installing a slab file")?;
         self.check_lazy_callback_reentry(block_slab_id)?;
         let root = self.read_view.root.clone();
         let hinted = transferred_owner.unwrap_or(owned_writer::stored_slab_owner(&root, block_slab_id)?);
