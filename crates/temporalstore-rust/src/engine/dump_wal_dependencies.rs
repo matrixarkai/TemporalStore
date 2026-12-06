@@ -1962,8 +1962,10 @@ mod tests {
         file.seek(SeekFrom::Start(physical)).unwrap();
         file.write_all(&[0xff; 16]).unwrap();
         file.sync_all().unwrap();
-        let error = source.create_bucket_dump_manifest_and_clear(1, [], true)
-            .err().expect("empty selection bypassed verification of the tampered frame");
+        let (error, work) = super::super::bucket_dump_manifest_methods::measure_dump_wal_inventory(||
+            source.create_bucket_dump_manifest_and_clear(1, [], true)
+                .err().expect("empty selection bypassed verification of the tampered frame"));
+        assert_eq!(work, (1, 0), "the refused proof must use the retained inventory");
         assert_eq!(error.code, "slot_dump_invalid_wal_binding");
         assert_eq!(source.wal_resident_block_count(1), 2);
     }
