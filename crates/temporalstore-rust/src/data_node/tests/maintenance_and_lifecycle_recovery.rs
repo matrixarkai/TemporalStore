@@ -584,6 +584,23 @@ fn runtime_enforces_authorized_lifecycle_token_when_installed() {
     assert_eq!(lifecycle.transitions[0].state, "serving");
     assert_eq!(lifecycle.transitions[0].scheduler_task_id, Some(12));
     assert_eq!(lifecycle.transitions[0].scheduler_generation, Some(900));
+
+    let mut unload = SchedulerLifecycleToken {
+        task_id: 13,
+        shard_id: 7,
+        operation: "unload".to_string(),
+        load_version: 42,
+        generation: 901,
+    };
+    assert_eq!(
+        runtime.unload_rebalance_source(unload.clone()).status.code,
+        "lifecycle_token_mismatch",
+    );
+    assert_eq!(runtime.engine().get_info(7).info.unwrap().load_version, 43);
+    unload.load_version = 43;
+    assert!(runtime.unload_rebalance_source(unload.clone()).status.ok);
+    assert!(runtime.unload_rebalance_source(unload).status.ok);
+    assert!(!runtime.engine().get_info(7).status.ok);
 }
 
 #[test]

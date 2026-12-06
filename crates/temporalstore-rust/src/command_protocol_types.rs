@@ -1801,6 +1801,12 @@ pub enum Command {
     /// node that restarts and takes office keeps whatever commit point it had, and entries above
     /// it sit in the log unapplied until the next write happens to arrive.
     LeaderEstablish,
+    /// Internal Raft configuration record. The storage engine never executes it.
+    RaftVoterChange {
+        old_voters: Vec<u64>,
+        new_voters: Vec<u64>,
+        finalize: bool,
+    },
     CommonDelete {
         key: String,
     },

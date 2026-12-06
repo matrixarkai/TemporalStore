@@ -105,16 +105,26 @@ pub(super) fn unload_shard_with_inner(
     inner: &DataNodeRuntimeInner,
     request: UnloadShardRequest,
     reject_when_busy: bool,
+    expected_load_version: Option<u64>,
 ) -> UnloadShardResponse {
     let _generation = inner.shard_generation_lock(request.shard_id)
         .write()
         .expect("shard generation lock poisoned");
-    let load_version = inner
-        .engine
-        .get_info(request.shard_id)
-        .info
-        .map(|info| info.load_version)
-        .unwrap_or_default();
+    let info = inner.engine.get_info(request.shard_id).info;
+    if let Some(expected) = expected_load_version {
+        let Some(info) = info.as_ref() else {
+            return UnloadShardResponse { status: Status::ok() };
+        };
+        if info.load_version != expected || info.recovering {
+            return UnloadShardResponse {
+                status: Status::error("lifecycle_token_mismatch", "source shard generation changed"),
+            };
+        }
+        if !info.loaded {
+            return UnloadShardResponse { status: Status::ok() };
+        }
+    }
+    let load_version = info.map(|info| info.load_version).unwrap_or_default();
     if reject_when_busy && shard_has_queued_or_running_work(inner, request.shard_id) {
         let status = Status::error(
             "shard_busy",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use temporalstore_rust::client::{ClientOptions, TemporalStoreClient};
 
 #[derive(Clone)]
@@ -9,7 +10,10 @@ enum DatanodeMetadata {
         client: TemporalStoreClient,
         target: String,
     },
-    Http(String),
+    Http {
+        endpoints: Arc<[String]>,
+        preferred: Arc<AtomicUsize>,
+    },
 }
 
 /// The wait for a registration or heartbeat call to the metaserver, read once from
@@ -41,15 +45,92 @@ fn datanode_metadata(http_addr: &str) -> DatanodeMetadata {
             });
             DatanodeMetadata::Grpc { client, target }
         }
-        None => DatanodeMetadata::Http(http_addr.to_owned()),
+        None => DatanodeMetadata::http(http_addr),
     }
 }
 
 impl DatanodeMetadata {
+    fn http(addr: &str) -> Self {
+        let mut endpoints = vec![addr.to_owned()];
+        if let Ok(config) = std::env::var("TS_META_HTTP_ENDPOINTS") {
+            for endpoint in config
+                .split(',')
+                .map(str::trim)
+                .filter(|addr| !addr.is_empty())
+            {
+                if !endpoints.iter().any(|existing| existing == endpoint) {
+                    endpoints.push(endpoint.to_owned());
+                }
+            }
+        }
+        Self::Http {
+            endpoints: endpoints.into(),
+            preferred: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn http_request<Req: Serialize, Res: serde::de::DeserializeOwned>(
+        endpoints: &[String],
+        preferred: &AtomicUsize,
+        path: &str,
+        request: &Req,
+        status: impl Fn(&Res) -> &Status,
+    ) -> Result<Res, String> {
+        let first = preferred.load(Ordering::Relaxed);
+        let headers = temporalstore_rust::meta::admin_auth_header();
+        let mut last = Err("no metadata endpoint configured".to_owned());
+        for offset in 0..endpoints.len() {
+            let seed = (first + offset) % endpoints.len();
+            let index = if offset == 0 {
+                seed
+            } else {
+                let leader = temporalstore_rust::http::get_json_with_options::<
+                    temporalstore_rust::meta::MetaRaftLeaderResponse,
+                >(
+                    &endpoints[seed],
+                    "/meta/raft/leader",
+                    heartbeat_request_options(),
+                )
+                .ok();
+                leader
+                    .filter(|leader| leader.status.ok)
+                    .and_then(|leader| {
+                        endpoints
+                            .iter()
+                            .position(|endpoint| *endpoint == leader.addr)
+                    })
+                    .filter(|index| *index != first)
+                    .unwrap_or(seed)
+            };
+            last = post_json_with_options_and_headers::<_, Res>(
+                &endpoints[index],
+                path,
+                request,
+                &headers,
+                heartbeat_request_options(),
+            )
+            .map_err(|error| error.to_string());
+            if let Ok(response) = &last {
+                let status = status(response);
+                if !matches!(
+                    status.code.as_str(),
+                    "not_leader" | "leader_unavailable" | "raft_error"
+                ) {
+                    preferred.store(index, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        last
+    }
+
     fn address(&self) -> &str {
         match self {
             Self::Grpc { target, .. } => target,
-            Self::Http(addr) => addr,
+            Self::Http {
+                endpoints,
+                preferred,
+            } => &endpoints[preferred.load(Ordering::Relaxed)],
         }
     }
 
@@ -58,15 +139,17 @@ impl DatanodeMetadata {
             Self::Grpc { client, target } => client
                 .register_datanode_grpc(target, request)
                 .map_err(|error| error.to_string()),
-            Self::Http(addr) => post_json_with_options_and_headers::<_, AckResponse>(
-                addr,
+            Self::Http {
+                endpoints,
+                preferred,
+            } => Self::http_request::<_, AckResponse>(
+                endpoints,
+                preferred,
                 "/servers/register",
                 request,
-                &temporalstore_rust::meta::admin_auth_header(),
-                heartbeat_request_options(),
+                |response| &response.status,
             )
-            .map(|response| response.status)
-            .map_err(|error| error.to_string()),
+            .map(|response| response.status),
         }
     }
 
@@ -75,15 +158,17 @@ impl DatanodeMetadata {
             Self::Grpc { client, target } => client
                 .register_datanode_shard_grpc(target, request)
                 .map_err(|error| error.to_string()),
-            Self::Http(addr) => post_json_with_options_and_headers::<_, RegisterShardResponse>(
-                addr,
+            Self::Http {
+                endpoints,
+                preferred,
+            } => Self::http_request::<_, RegisterShardResponse>(
+                endpoints,
+                preferred,
                 "/register_shard",
                 request,
-                &temporalstore_rust::meta::admin_auth_header(),
-                heartbeat_request_options(),
+                |response| &response.status,
             )
-            .map(|response| response.status)
-            .map_err(|error| error.to_string()),
+            .map(|response| response.status),
         }
     }
 
@@ -95,14 +180,16 @@ impl DatanodeMetadata {
             Self::Grpc { client, target } => client
                 .datanode_heartbeat_grpc(target, request)
                 .map_err(|error| error.to_string()),
-            Self::Http(addr) => post_json_with_options_and_headers(
-                addr,
+            Self::Http {
+                endpoints,
+                preferred,
+            } => Self::http_request::<_, ServerHeartbeatResponse>(
+                endpoints,
+                preferred,
                 "/servers/heartbeat",
                 request,
-                &temporalstore_rust::meta::admin_auth_header(),
-                heartbeat_request_options(),
-            )
-            .map_err(|error| error.to_string()),
+                |response| &response.status,
+            ),
         }
     }
 }

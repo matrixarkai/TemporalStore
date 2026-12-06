@@ -48,37 +48,55 @@ fn data_raft_route(
     table: &TableMetaInfo,
     shard_id: ShardId,
 ) -> Option<(DataRaftRoute, u64)> {
-    let reporters = state.data_raft_reporters.get(&shard_id)?;
     let owning_table = table_for_shard(state, shard_id)?;
     if owning_table.info.table_id != table.table_id {
         return None;
     }
-    let mut newest = None;
+    let reporters = state.data_raft_reporters.get(&shard_id);
+    if reporters.is_none() && state.data_raft_shards.get(&shard_id) != Some(&table.table_id) {
+        return None;
+    }
+    let mut term = 0;
+    let mut newest_load = 0;
     let mut leader = None;
     let mut conflict = false;
-    for addr in reporters {
+    for addr in reporters.into_iter().flatten() {
         let Some(server) = state.servers.get(addr) else { continue };
         for shard in server.shard_states.iter().filter(|shard| {
             shard.shard_id == shard_id && shard.loaded
                 && (shard.table_name.is_empty() || shard.table_name == table.table_name)
         }) {
             let Some(role) = shard.raft_role else { continue };
-            let epoch = (shard.load_version, role.term);
-            if newest.is_none_or(|current| epoch > current) {
-                newest = Some(epoch);
+            // A load version fences requests at one replica. An older surviving
+            // replica can win a later election after a replacement is loaded.
+            if role.term > term {
+                term = role.term;
+                newest_load = 0;
                 leader = None;
                 conflict = false;
             }
-            if newest != Some(epoch) || !role.is_leader || shard.readonly
+            if role.term != term {
+                continue;
+            }
+            newest_load = newest_load.max(shard.load_version);
+            if !role.is_leader || role.is_learner || shard.readonly
                 || server.state != MetaEntityState::Normal || server.reboot_detected {
                 continue;
             }
-            conflict |= leader.is_some_and(|current| current != addr);
-            leader = Some(addr);
+            if let Some((current, load_version)) = leader {
+                conflict |= current != addr;
+                if current == addr {
+                    leader = Some((addr, shard.load_version.max(load_version)));
+                }
+            } else {
+                leader = Some((addr, shard.load_version));
+            }
         }
     }
-    let (load_version, term) = newest.unwrap_or_default();
-    let endpoint = leader.filter(|_| !conflict).map(|addr| server_endpoint(state, addr));
+    let (endpoint, load_version) = leader.filter(|_| !conflict).map_or(
+        (None, newest_load),
+        |(addr, load_version)| (Some(server_endpoint(state, addr)), load_version),
+    );
     Some((DataRaftRoute { endpoint, load_version }, term))
 }
 
@@ -147,6 +165,7 @@ pub(super) fn build_shards(
     state: &MetaState,
     table: &TableMetaInfo,
     client_location: &str,
+    require_registered_owner: bool,
 ) -> Vec<TableShard> {
     /// A server being considered for a shard, borrowed from the metadata
     /// rather than copied out of it.
@@ -249,7 +268,7 @@ pub(super) fn build_shards(
             .shards
             .get(&shard_id)
             .map(|location| location.state == MetaEntityState::Normal)
-            .unwrap_or(true);
+            .unwrap_or(!require_registered_owner);
         if !serving {
             shards.push(TableShard {
                 raft_route: None,
@@ -273,6 +292,42 @@ pub(super) fn build_shards(
             .shards
             .get(&shard_id)
             .filter(|location| owner_is_serving(state, &location.server_addr));
+        if let Some((route, term)) = data_raft_route(state, table, shard_id) {
+            let mut voters = state.data_raft_reporters.get(&shard_id).into_iter().flatten()
+                .filter_map(|addr| {
+                    let server = state.servers.get(addr)?;
+                    if server.state != MetaEntityState::Normal || server.reboot_detected
+                        || !server.shard_states.iter().any(|shard| {
+                            shard.shard_id == shard_id && shard.loaded
+                                && (shard.table_name.is_empty() || shard.table_name == table.table_name)
+                                && shard.raft_role.is_some_and(|role| role.term == term && !role.is_learner)
+                        })
+                    {
+                        return None;
+                    }
+                    let locality = if caller.is_empty() { 0 } else {
+                        caller.shared_prefix_len(&Location::parse(&server.location))
+                    };
+                    Some((addr, locality))
+                }).collect::<Vec<_>>();
+            voters.sort_by_key(|(addr, locality)| {
+                (std::cmp::Reverse(*locality), owner.is_none_or(|owner| &owner.server_addr != *addr), *addr)
+            });
+            let primary = owner.filter(|_| !voters.is_empty()).map(|location| location.server_addr.clone());
+            shards.push(TableShard {
+                shard_id,
+                start_bucket,
+                end_bucket,
+                primary_endpoint: primary.as_deref().map(|addr| server_endpoint(state, addr)),
+                load_version: primary.as_deref().map(|addr| reported_load_version(state, addr, shard_id))
+                    .unwrap_or(0),
+                primary,
+                replicas: voters.iter().map(|(addr, _)| (*addr).clone()).collect(),
+                replica_endpoints: voters.iter().map(|(addr, _)| server_endpoint(state, addr)).collect(),
+                raft_route: Some(route),
+            });
+            continue;
+        }
         if let Some(location) = owner {
             if let Some(server) = state.servers.get(&location.server_addr) {
                 placed_locations.push(Location::parse(&server.location));
@@ -424,7 +479,7 @@ pub(super) fn build_shards(
             .map(|server_addr| reported_load_version(state, server_addr, shard_id))
             .unwrap_or(0);
         shards.push(TableShard {
-            raft_route: data_raft_route(state, table, shard_id).map(|(route, _)| route),
+            raft_route: None,
             shard_id,
             start_bucket,
             end_bucket,
@@ -465,21 +520,22 @@ mod raft_route_tests {
         assert!(meta.register(RegisterShardRequest {
             shard_id: 100, server_addr: "a:1000".into(), registered_at_ms: 0,
         }).status.ok);
-        let report = |host: &str, term, is_leader| {
+        let report_loaded = |host: &str, load_version, term, is_leader, is_learner| {
             let response = meta.server_heartbeat(ServerHeartbeatRequest {
                 server_addr: format!("{host}:1000"),
                 boot_time_ms: 1, binary_version: String::new(),
                 shard_loads: Vec::new(), shard_stat_loads: Vec::new(),
                 runtime_load: Default::default(),
                 shard_states: vec![ServerShardServingState {
-                    shard_id: 100, loaded: true, load_version: 7, table_name: "model".into(),
-                    raft_role: Some(DataRaftShardRole { term, is_leader }),
+                    shard_id: 100, loaded: true, load_version, table_name: "model".into(),
+                    raft_role: Some(DataRaftShardRole { term, is_leader, is_learner }),
                     ..Default::default()
                 }],
             });
             assert!(response.status.ok);
             response.cache_budgets
         };
+        let report = |host, term, is_leader| report_loaded(host, 7, term, is_leader, false);
         let topology = |meta: &SingleNodeMeta, old_topology_version| {
             meta.get_table_topology(GetTableTopologyRequest {
                 namespace: "kvcache".into(), table_name: "model".into(),
@@ -496,6 +552,7 @@ mod raft_route_tests {
         let version = table.topology_version;
         let route = first.shards[0].raft_route.as_ref().unwrap();
         assert_eq!(route.endpoint.as_ref().unwrap().grpc_addr.as_deref(), Some("a:2000"));
+        assert_eq!(first.shards[0].replicas, ["a:1000"]);
 
         assert!(report("b", 2, false).is_empty());
         let interim = topology(&meta, version);
@@ -508,6 +565,7 @@ mod raft_route_tests {
         assert!(report("a", 1, true).is_empty());
         let current = topology(&meta, 0);
         assert_eq!(current.shards[0].primary.as_deref(), Some("a:1000"));
+        assert_eq!(current.shards[0].replicas, ["b:1000"]);
         let route = current.shards[0].raft_route.as_ref().unwrap();
         assert_eq!(route.endpoint.as_ref().unwrap().grpc_addr.as_deref(), Some("b:2000"));
         assert_eq!(route.load_version, 7);
@@ -529,8 +587,26 @@ mod raft_route_tests {
         assert_eq!(recovered, budgets);
 
         let restored = SingleNodeMeta::default();
+        let before_snapshot = topology(&meta, 0);
         assert!(restored.install_snapshot(meta.export_snapshot()).status.ok);
-        assert_eq!(topology(&restored, 0).shards, current.shards);
+        assert_eq!(topology(&restored, 0).shards, before_snapshot.shards);
+
+        assert!(report_loaded("c", 8, 2, false, true).is_empty());
+        assert_eq!(topology(&meta, 0).shards[0].replicas, ["a:1000", "b:1000"]);
+        assert!(report_loaded("c", 8, 2, false, false).is_empty());
+        let refreshed = topology(&meta, 0);
+        assert_eq!(refreshed.shards[0].replicas, ["a:1000", "b:1000", "c:1000"]);
+        let route = refreshed.shards[0].raft_route.as_ref().unwrap();
+        assert_eq!(route.endpoint.as_ref().unwrap().grpc_addr.as_deref(), Some("b:2000"));
+        assert_eq!(route.load_version, 7);
+        assert!(report_loaded("c", 8, 2, true, false).is_empty());
+        assert!(topology(&meta, 0).shards[0].raft_route.as_ref().unwrap().endpoint.is_none());
+        let next_leader = report("a", 3, true);
+        assert_eq!((next_leader[0].load_version, next_leader[0].raft_term), (7, 3));
+        let refreshed = topology(&meta, 0);
+        let route = refreshed.shards[0].raft_route.as_ref().unwrap();
+        assert_eq!(route.endpoint.as_ref().unwrap().grpc_addr.as_deref(), Some("a:2000"));
+        assert_eq!(route.load_version, 7);
 
         assert!(meta.update_table(UpdateTableRequest {
             namespace: "kvcache".into(),
@@ -545,5 +621,18 @@ mod raft_route_tests {
             }),
         }).status.ok);
         assert!(report("b", 2, true).is_empty());
+        for (node_id, host) in [(1, "a"), (2, "b"), (3, "c")] {
+            assert!(meta.register_server(RegisterServerRequest {
+                server_addr: format!("{host}:1000"), grpc_addr: Some(format!("{host}:2000")),
+                node_id, location: String::new(), binary_version: String::new(),
+                numa_nodes: Vec::new(), registered_at_ms: 0,
+            }).status.ok);
+        }
+        let withdrawn = topology(&meta, 0);
+        assert!(withdrawn.shards[0].replicas.is_empty());
+        assert!(withdrawn.shards[0].primary.is_none());
+        assert!(withdrawn.shards[0].raft_route.as_ref().unwrap().endpoint.is_none());
+        assert!(restored.install_snapshot(meta.export_snapshot()).status.ok);
+        assert_eq!(topology(&restored, 0).shards, withdrawn.shards);
     }
 }

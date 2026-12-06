@@ -444,8 +444,78 @@ fn metaserver_raft_replicates_shard_location_metadata() {
 }
 
 #[test]
+fn initial_shard_assignment_survives_leader_transfer_and_snapshot() {
+    let runtime = ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(0, 18010))
+        .unwrap();
+    let meta = runtime.cluster();
+    let node = |node_id, port| ProductionRaftNode {
+        node_id,
+        addr: format!("127.0.0.1:{port}"),
+    };
+    let mut assignment = InitialShardAssignment {
+        shard_id: 100,
+        table_id: None,
+        nodes: vec![node(11, 18011), node(10, 18010)],
+    };
+    assert_eq!(
+        runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert!(meta.add_table(AddTableRequest {
+        namespace: "feature".to_owned(),
+        table_name: "provisioning".to_owned(),
+        first_shard_id: 100,
+        shard_count: 1,
+        replica_count: 2,
+        partition_version: 0,
+        serving_options: Default::default(),
+    }).status.ok);
+    let table_id = meta.list_tables().tables[0].table_id;
+    assignment.table_id = Some(table_id + 1);
+    assert_eq!(
+        runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assignment.table_id = Some(table_id);
+    assert!(runtime.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
+    meta.transfer_leader(11).unwrap();
+    let successor = runtime.local_fixture_peer(11);
+    assignment.normalize().unwrap();
+    assert_eq!(successor.initial_shard_assignments().unwrap()[&100], assignment);
+    assert!(successor.reserve_initial_shard_assignment(assignment.clone()).unwrap().ok);
+    let mut conflict = assignment.clone();
+    conflict.nodes[1] = node(12, 18012);
+    assert_eq!(
+        successor.reserve_initial_shard_assignment(conflict).unwrap().code,
+        "bootstrap_conflict"
+    );
+    let snapshot = meta.create_snapshot().unwrap();
+    let encoded = serde_json::to_vec(&snapshot.state).unwrap();
+    let restored: MetaState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(restored.initial_shard_assignments[&100], assignment);
+    let mut different_table = assignment.clone();
+    different_table.table_id = Some(table_id + 1);
+    assert_eq!(
+        successor.publish_initial_shard_assignment(different_table, 11).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert_eq!(successor.initial_shard_assignments().unwrap()[&100], assignment);
+    assert!(meta.get(100).location.is_none());
+    assert_eq!(
+        successor.publish_initial_shard_assignment(assignment.clone(), 12).unwrap().code,
+        "bootstrap_conflict"
+    );
+    assert!(successor.publish_initial_shard_assignment(assignment, 11).unwrap().ok);
+    assert!(successor.initial_shard_assignments().unwrap().is_empty());
+    assert_eq!(meta.get(100).location.unwrap().server_addr, "127.0.0.1:18011");
+}
+
+#[test]
 fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
-    let meta = MetaRaftCluster::new([10, 11, 12]);
+    let runtime = ProductionMetaRaftRuntime::start(meta_runtime_options_for_snapshot_wiring(0, 18010))
+        .unwrap();
+    let meta = runtime.cluster();
+    assert_eq!(runtime.rebalance_scheduler_state().unwrap(), None);
     let mut scheduler = DeterministicTaskScheduler::default();
     let task = scheduler.submit(
         0,
@@ -511,10 +581,19 @@ fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
             lifecycle_token: task.lifecycle_token(),
         }],
         raft_generation: 44,
+        pending_move: None,
+        pending_load_request: None,
+        replacement_replica_id: None,
     };
 
-    meta.propose(MetaCommand::PersistSchedulerState(persisted.clone()))
-        .unwrap();
+    assert!(runtime.persist_rebalance_scheduler_state(persisted.clone()).unwrap().ok);
+    assert_eq!(runtime.rebalance_scheduler_state().unwrap().as_ref(), Some(&persisted));
+    let replay = runtime.persist_rebalance_scheduler_state(persisted.clone()).unwrap();
+    assert!(replay.ok);
+    let mut stale = persisted.clone();
+    stale.raft_generation -= 1;
+    let rejected = runtime.persist_rebalance_scheduler_state(stale).unwrap();
+    assert_eq!(rejected.code, "scheduler_generation_conflict");
     let snapshot = meta.create_snapshot().unwrap();
     assert_eq!(snapshot.state.scheduler_state.as_ref().unwrap(), &persisted);
     for node_id in [10, 11, 12] {
@@ -528,6 +607,161 @@ fn metaserver_raft_replays_scheduler_state_and_partition_set_topology() {
             snapshot.last_included_index
         );
     }
+    let mut idle = persisted.clone();
+    idle.scheduler = DeterministicTaskScheduler::default().export_snapshot();
+    idle.executions.clear();
+    idle.raft_generation += 1;
+    let idle_generation = idle.raft_generation;
+    assert!(runtime.persist_rebalance_scheduler_state(idle).unwrap().ok);
+    let plan = crate::rebalance::ShardMovePlan {
+        shard_id: 42,
+        source_replica_id: 2,
+        source_node_id: 11,
+        target_replica_id: 3,
+        target_node_id: 12,
+        load_version: 10,
+    };
+    let load = crate::control::LoadShardRequest {
+        shard_id: 42,
+        load_version: 10,
+        local_node_id: Some(12),
+        shard_uri: "file:///partitions/42".to_string(),
+        start_routing_bucket: 128,
+        end_routing_bucket: 255,
+        readonly: false,
+        table_name: "table".to_string(),
+    };
+    let stale_plan = runtime.submit_rebalance_move(
+        idle_generation - 1, plan.clone(), "127.0.0.1:18012".to_string(), load.clone(), 1300,
+    ).unwrap();
+    assert_eq!(stale_plan.code, "scheduler_generation_conflict");
+    assert!(runtime.submit_rebalance_move(idle_generation, plan.clone(), "127.0.0.1:18012".to_string(), load.clone(), 1300)
+        .unwrap().ok);
+    let queued = meta.create_snapshot().unwrap().state.scheduler_state.unwrap();
+    assert_eq!(queued.pending_move, Some(plan));
+    assert_eq!(queued.pending_load_request, Some(load));
+    assert_eq!(queued.scheduler.tasks.len(), 2);
+    assert_eq!(queued.topology.members.iter().find(|member| member.replica_id == 2)
+        .unwrap().state, ShardReplicaState::Freezing);
+    let membership_task_id = queued.scheduler.tasks[0].id;
+    let task_id = queued.scheduler.tasks[1].id;
+    assert!(meta.set_meta_change_muted(true).status.ok);
+    assert_eq!(
+        runtime.complete_rebalance_freeze_membership(queued.raft_generation, membership_task_id, 1301)
+            .unwrap().code,
+        "meta_change_muted",
+    );
+    assert_eq!(runtime.rebalance_scheduler_state().unwrap(), Some(queued.clone()));
+    assert!(meta.set_meta_change_muted(false).status.ok);
+    assert!(!runtime.complete_rebalance_target_load(queued.raft_generation, task_id, 1301)
+        .unwrap().ok);
+    assert!(runtime.complete_rebalance_freeze_membership(
+        queued.raft_generation, membership_task_id, 1302,
+    ).unwrap().ok);
+    let stale_membership = runtime.complete_rebalance_freeze_membership(
+        queued.raft_generation, membership_task_id, 1303,
+    ).unwrap();
+    assert_eq!(stale_membership.code, "scheduler_generation_conflict");
+    let load_generation = queued.raft_generation + 1;
+    let successor = runtime.local_fixture_peer(11);
+    meta.transfer_leader(11).unwrap();
+    assert!(matches!(
+        runtime.complete_rebalance_target_load(load_generation, task_id, 1304),
+        Err(RaftError::NotLeader { node_id: 10 })
+    ));
+    let resumed = successor.rebalance_scheduler_state().unwrap().unwrap();
+    assert_eq!(resumed.raft_generation, load_generation);
+    assert_eq!(resumed.scheduler.tasks[0].id, task_id);
+    assert!(successor.complete_rebalance_target_load(load_generation, task_id, 1304)
+        .unwrap().ok);
+    let repeated = successor.complete_rebalance_target_load(load_generation, task_id, 1305)
+        .unwrap();
+    assert_eq!(repeated.code, "scheduler_generation_conflict");
+    let completed = successor.rebalance_scheduler_state().unwrap().unwrap();
+    assert_eq!(completed.scheduler.tasks.len(), 2);
+    assert_eq!(completed.topology.members.iter().find(|member| member.replica_id == 2)
+        .unwrap().state, ShardReplicaState::Freezing);
+
+    assert!(meta.register(RegisterShardRequest {
+        shard_id: 42,
+        server_addr: "127.0.0.1:18011".to_string(),
+        registered_at_ms: 1305,
+    }).status.ok);
+    let membership_id = completed.scheduler.tasks[0].id;
+    assert!(successor.complete_rebalance_replacement_membership(
+        completed.raft_generation, membership_id, &[10, 12], 12, 1306,
+    ).unwrap().ok);
+    let replacement = meta.create_snapshot().unwrap();
+    assert_eq!(replacement.state.shards[&42].server_addr, "127.0.0.1:18012");
+    let cleanup = replacement.state.scheduler_state.unwrap();
+    assert_eq!(cleanup.topology.primary_replica_id, 3);
+    assert!(matches!(cleanup.scheduler.tasks[0].kind,
+        SchedulerTaskKind::RebalanceStep(RebalanceStep::UnloadSource { node_id: 11, .. })));
+    let unload_id = cleanup.scheduler.tasks[0].id;
+    let mut rotated = cleanup.clone();
+    rotated.topology.shard_id = 43;
+    rotated.topology.partition_set_id = 701;
+    rotated.scheduler.tasks.clear();
+    rotated.raft_generation += 1;
+    assert_eq!(
+        successor.persist_rebalance_scheduler_state(rotated.clone()).unwrap().code,
+        "scheduler_rotation_conflict"
+    );
+    meta.transfer_leader(12).unwrap();
+    let cleanup_leader = runtime.local_fixture_peer(12);
+    assert_eq!(cleanup_leader.rebalance_scheduler_state().unwrap(), Some(cleanup.clone()));
+    assert!(cleanup_leader.complete_rebalance_source_unload(
+        cleanup.raft_generation, unload_id, 11, 9, 1307,
+    ).unwrap().ok);
+    rotated.raft_generation += 1;
+    assert!(cleanup_leader.persist_rebalance_scheduler_state(rotated).unwrap().ok);
+    let rotated = cleanup_leader.rebalance_scheduler_state().unwrap().unwrap();
+    assert_eq!(rotated.topology.shard_id, 43);
+    assert!(rotated.scheduler.next_task_id > unload_id);
+
+    let queue_shard = |shard_id| {
+        let mut state = persisted.clone();
+        state.topology.shard_id = shard_id;
+        state.scheduler = DeterministicTaskScheduler::default().export_snapshot();
+        state.executions.clear();
+        let mut plan = queued.pending_move.clone().unwrap();
+        plan.shard_id = shard_id;
+        let mut load = queued.pending_load_request.clone().unwrap();
+        load.shard_id = shard_id;
+        state.with_queued_move(plan, "127.0.0.1:18012".to_string(), load, 1400).unwrap()
+    };
+    let first = queue_shard(44);
+    let second = queue_shard(45);
+    assert!(cleanup_leader.persist_shard_rebalance_scheduler_state(None, first.clone()).unwrap().ok);
+    assert!(cleanup_leader.persist_shard_rebalance_scheduler_state(None, second.clone()).unwrap().ok);
+    meta.transfer_leader(10).unwrap();
+    let first_generation = first.raft_generation;
+    let first = first.with_freeze_membership_applied(first.scheduler.tasks[0].id, 1401).unwrap();
+    assert_eq!(
+        runtime.persist_shard_rebalance_scheduler_state(None, first.clone()).unwrap().code,
+        "scheduler_generation_conflict"
+    );
+    assert!(runtime.persist_shard_rebalance_scheduler_state(Some(first_generation), first.clone()).unwrap().ok);
+    let expected = BTreeMap::from([(44, first), (45, second)]);
+    let mut idle_shard = rotated.clone();
+    idle_shard.topology.shard_id = 46;
+    assert!(runtime.persist_shard_rebalance_scheduler_state(None, idle_shard.clone()).unwrap().ok);
+    assert_eq!(runtime.shard_rebalance_scheduler_states(&BTreeSet::new()).unwrap(), expected);
+    let mut all_states = expected;
+    all_states.insert(46, idle_shard);
+    assert_eq!(
+        runtime.shard_rebalance_scheduler_states(&BTreeSet::from([46, 47])).unwrap(),
+        all_states,
+    );
+    let snapshot = meta.create_snapshot().unwrap();
+    let encoded = serde_json::to_vec(&snapshot.state).unwrap();
+    let decoded: MetaState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.shard_scheduler_states, all_states);
+    assert_eq!(decoded.scheduler_state, Some(rotated));
+    meta.transfer_leader(12).unwrap();
+
+    assert!(matches!(runtime.rebalance_scheduler_state(), Err(RaftError::NotLeader { node_id: 10 })));
+    assert!(matches!(runtime.persist_rebalance_scheduler_state(persisted), Err(RaftError::NotLeader { node_id: 10 })));
 }
 
 #[test]
@@ -3522,6 +3756,7 @@ fn r8_snapshot_install_with_divergent_boundary_discards_whole_log() {
                 entries: vec![r8_branch_entry(2, 5, "winning")],
                 state_image: None,
                 state_image_externalized: false,
+                membership: None,
             },
         )
         .unwrap();
@@ -3589,6 +3824,7 @@ fn r8_snapshot_install_with_matching_boundary_retains_tail() {
                 entries: vec![r8_branch_entry(2, 1, "v2")],
                 state_image: None,
                 state_image_externalized: false,
+                membership: None,
             },
         )
         .unwrap();
@@ -4461,7 +4697,7 @@ fn metaserver_raft_keeps_reported_data_leadership_after_metadata_failover() {
             loaded: true,
             load_version: 7,
             table_name: "table".into(),
-            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true }),
+            raft_role: Some(DataRaftShardRole { term: 3, is_leader: true, is_learner: false }),
             ..Default::default()
         }],
     };

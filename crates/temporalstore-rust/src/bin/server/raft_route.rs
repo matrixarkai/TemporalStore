@@ -18,19 +18,30 @@ fn data_raft_read_policy_from_env() -> DataRaftReadPolicy {
     }
 }
 
-fn parse_raft_nodes(advertised_addr: &str, local_node_id: RaftNodeId) -> Vec<ProductionRaftNode> {
+fn parse_raft_nodes(
+    advertised_addr: &str,
+    local_node_id: RaftNodeId,
+    shard_id: ShardId,
+) -> Vec<ProductionRaftNode> {
+    let parse_node = |part: &str| {
+        let (id, addr) = part.split_once('=')?;
+        Some(ProductionRaftNode {
+            node_id: id.trim().parse().ok()?,
+            addr: addr.trim().to_string(),
+        })
+    };
+    let scoped_key = format!("TS_RAFT_NODES_{shard_id}");
+    if let Ok(value) = std::env::var(&scoped_key) {
+        return value.split(',').map(|part| {
+            parse_node(part).unwrap_or_else(|| panic!("{scoped_key} requires comma-separated node=address pairs"))
+        }).collect();
+    }
     std::env::var("TS_RAFT_NODES")
         .ok()
         .map(|value| {
             value
                 .split(',')
-                .filter_map(|part| {
-                    let (id, addr) = part.split_once('=')?;
-                    Some(ProductionRaftNode {
-                        node_id: id.trim().parse().ok()?,
-                        addr: addr.trim().to_string(),
-                    })
-                })
+                .filter_map(parse_node)
                 .collect::<Vec<_>>()
         })
         .filter(|nodes| !nodes.is_empty())
@@ -42,12 +53,78 @@ fn parse_raft_nodes(advertised_addr: &str, local_node_id: RaftNodeId) -> Vec<Pro
         })
 }
 
+fn legacy_raft_peer_shard(request: &HttpRequest) -> Option<Result<ShardId, String>> {
+    #[derive(serde::Deserialize)]
+    struct PeerShard {
+        shard_id: ShardId,
+    }
+
+    if request.method != "POST"
+        || !matches!(
+            request.path.as_str(),
+            "/raft/append_entries" | "/raft/request_vote"
+                | "/raft/install_snapshot" | "/raft/install_snapshot_chunk"
+        )
+    {
+        return None;
+    }
+    if request.path == "/raft/append_entries" && temporalstore_rust::raft::is_binary_rpc(&request.body) {
+        return Some(temporalstore_rust::raft::decode_append_entries(&request.body)
+            .map(|append| append.shard_id)
+            .map_err(|error| error.to_string()));
+    }
+    Some(parse_json::<PeerShard>(&request.body)
+        .map(|peer| peer.shard_id)
+        .map_err(|error| error.to_string()))
+}
+
 fn handle_server_raft_route(
     state: &ServerRaftState,
     request: &HttpRequest,
 ) -> Option<(u16, Vec<u8>)> {
-    let response = match (request.method.as_str(), request.path.as_str()) {
+    let path = match (request.method.as_str(), request.path.strip_prefix("/raft/shards/")) {
+        (method, Some(scoped_path)) => {
+            let (shard_id, endpoint) = scoped_path.split_once('/')?;
+            let path = match (method, endpoint) {
+                ("GET", "status") => "/raft/status",
+                ("GET", "rebalance/membership") => "/raft/rebalance/membership",
+                ("POST", "append_entries") => "/raft/append_entries",
+                ("POST", "request_vote") => "/raft/request_vote",
+                ("POST", "install_snapshot") => "/raft/install_snapshot",
+                ("POST", "install_snapshot_chunk") => "/raft/install_snapshot_chunk",
+                ("POST", "control/accept_leadership") => "/raft/control/accept_leadership",
+                ("POST", "control/transfer_leader") => "/raft/control/transfer_leader",
+                _ => return None,
+            };
+            if shard_id.parse::<u64>().ok() != Some(state.raft_shard_id) {
+                return Some(json_response(
+                    409,
+                    &Status::error("wrong_shard", "request does not match the local Raft shard"),
+                ));
+            }
+            path
+        }
+        _ => request.path.as_str(),
+    };
+    let response = match (request.method.as_str(), path) {
         ("GET", "/raft/status") => json_response(200, &state.runtime.status()),
+        ("GET", "/raft/rebalance/membership") => {
+            match state.runtime.cluster().rebalance_membership_observation(state.raft_shard_id) {
+                Some((membership, term, joint)) => json_response(200, &serde_json::json!({
+                    "status": Status::ok(),
+                    "shard_id": membership.shard_id,
+                    "node_id": state.local_node_id,
+                    "leader_id": membership.leader_id,
+                    "term": term,
+                    "voters": membership.voters,
+                    "joint": joint,
+                    "bootstrap_learner": state.bootstrap_learner,
+                })),
+                None => json_response(409, &Status::error(
+                    "membership_unstable", "shard membership is not stable",
+                )),
+            }
+        }
         ("GET", "/raft/control/matrixraft_runtime_admin")
         | ("POST", "/raft/control/matrixraft_runtime_admin") => json_response(
             200,
@@ -146,6 +223,16 @@ fn handle_server_raft_route(
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             }
         }
+        ("POST", "/raft/control/transfer_leader") if request.path != path => {
+            match parse_json::<RaftControlNodeRequest>(&request.body) {
+                Ok(req) => {
+                    let status = state.runtime.transfer_leader(req.node_id)
+                        .map_or_else(|error| Status::error("raft_error", error.to_string()), |()| Status::ok());
+                    json_response(200, &status)
+                }
+                Err(error) => json_response(400, &Status::error("bad_request", error.to_string())),
+            }
+        }
         ("POST", "/raft/control/transfer_leader") => {
             match parse_json::<RaftControlNodeRequest>(&request.body) {
                 Ok(req) => {
@@ -156,6 +243,17 @@ fn handle_server_raft_route(
                         .map(|_| Status::ok())
                         .unwrap_or_else(|err| Status::error("raft_error", err.to_string()));
                     json_response(200, &RaftAdminLivenessResponse { status })
+                }
+                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            }
+        }
+        ("POST", "/raft/control/accept_leadership") if request.path != path => {
+            match parse_json::<temporalstore_rust::raft::ShardLeadershipHandoffRequest>(&request.body) {
+                Ok(req) => {
+                    let status = state.runtime.campaign_for_leadership_handoff(req)
+                        .map(|_| Status::ok())
+                        .unwrap_or_else(|err| Status::error("raft_error", err.to_string()));
+                    json_response(200, &status)
                 }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             }
@@ -429,8 +527,13 @@ fn handle_server_raft_route(
             }
             Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
         },
-        _ if request.path.starts_with("/raft/") => {
-            if let Some(peer_id) = incoming_raft_peer_id(request) {
+        _ if path.starts_with("/raft/") => {
+            let request = HttpRequest {
+                method: request.method.clone(),
+                path: path.to_string(),
+                body: request.body.clone(),
+            };
+            if let Some(peer_id) = incoming_raft_peer_id(&request) {
                 if state
                     .blocked_peers
                     .lock()
@@ -445,11 +548,7 @@ fn handle_server_raft_route(
             }
             handle_authenticated_raft_http(
                 &state.runtime.cluster(),
-                HttpRequest {
-                    method: request.method.clone(),
-                    path: request.path.clone(),
-                    body: request.body.clone(),
-                },
+                request,
                 state.runtime.peer_auth_token().unwrap_or_default(),
             )
         }

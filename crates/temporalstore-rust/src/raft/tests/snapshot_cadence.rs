@@ -814,6 +814,7 @@ fn snapshot_slab_transfer_keeps_legacy_bytes_and_rejects_damaged_owned_data() {
         external_snapshot_ref: None,
         entries: Vec::new(),
         state_image_externalized: false,
+        membership: None,
         state_image: Some(RaftSnapshotStateImage {
             index_bytes: leader.export_index_bytes(shard_id).unwrap(),
             next_block_id: blocks.next_block_id(),

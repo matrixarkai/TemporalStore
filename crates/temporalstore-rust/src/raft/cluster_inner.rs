@@ -5,6 +5,147 @@
 use super::*;
 
 impl RaftClusterInner {
+    pub(super) fn snapshot_voters_at(node: &RaftNode, index: u64) -> Option<RaftSnapshotMembership> {
+        let mut prior = node.installed_snapshot.as_ref()
+            .filter(|snapshot| snapshot.last_included_index <= index)
+            .and_then(|snapshot| snapshot.membership.clone());
+        for entry in node.log.iter().take_while(|entry| entry.index <= index) {
+            if let Command::RaftVoterChange { old_voters, new_voters, finalize } = &entry.command {
+                prior = Some(if *finalize {
+                    RaftSnapshotMembership { voters: new_voters.clone(), joint: None }
+                } else {
+                    RaftSnapshotMembership {
+                        voters: old_voters.clone(),
+                        joint: Some(JointConsensusMembership {
+                            old_voters: old_voters.clone(), new_voters: new_voters.clone(),
+                        }),
+                    }
+                });
+            }
+        }
+        prior
+    }
+
+    pub(super) fn validate_snapshot_voters(&self, membership: &RaftSnapshotMembership) -> Result<(), RaftError> {
+        let invalid = membership.voters.is_empty()
+            || membership.voters.windows(2).any(|pair| pair[0] >= pair[1])
+            || membership.voters.iter().any(|id| !self.nodes.contains_key(id))
+            || membership.joint.as_ref().is_some_and(|joint| {
+                membership.voters != joint.old_voters
+                    || joint.new_voters.iter().any(|id| !self.nodes.contains_key(id))
+                    || wal_proto::validate_voter_change(&joint.old_voters, &joint.new_voters).is_err()
+            });
+        if invalid {
+            Err(RaftError::InvalidConfig("invalid snapshot voter configuration".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn install_snapshot_voters(&mut self, membership: RaftSnapshotMembership) {
+        self.install_voter_roles(&membership.voters);
+        self.joint_membership = membership.joint;
+    }
+
+    pub(super) fn install_voter_roles(&mut self, voters: &[RaftNodeId]) {
+        for (id, node) in &mut self.nodes {
+            if voters.binary_search(id).is_ok() {
+                if node.replica_role == RaftReplicaRole::Learner {
+                    node.replica_role = RaftReplicaRole::Voter;
+                }
+            } else {
+                node.replica_role = RaftReplicaRole::Learner;
+            }
+        }
+    }
+    pub(super) fn validate_voter_change_proposal(
+        &self, command: &Command, expected_term: Option<u64>,
+    ) -> Result<(), RaftError> {
+        let Command::RaftVoterChange { old_voters, new_voters, finalize } = command else {
+            return Ok(());
+        };
+        wal_proto::validate_voter_change(old_voters, new_voters)
+            .map_err(|error| RaftError::InvalidConfig(error.to_string()))?;
+        let leader = self.nodes.get(&self.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+        if expected_term.is_some_and(|term| term != leader.current_term) {
+            return Err(RaftError::InvalidConfig("voter change term is stale".to_string()));
+        }
+        if self.local_node_id.is_some_and(|local| local != self.leader_id) {
+            return Err(RaftError::NotLeader { node_id: self.local_node_id.unwrap_or_default() });
+        }
+        let mut current = self.voting_node_ids();
+        current.sort_unstable();
+        let expected = JointConsensusMembership { old_voters: old_voters.clone(), new_voters: new_voters.clone() };
+        if current != *old_voters
+            || new_voters.iter().any(|id| !self.nodes.contains_key(id))
+            || (*finalize && (!new_voters.contains(&self.leader_id) || self.joint_membership.as_ref() != Some(&expected)))
+            || (!*finalize && self.joint_membership.is_some())
+        {
+            return Err(RaftError::InvalidConfig("voter change conflicts with current membership".to_string()));
+        }
+        if leader.log.iter().rev().take_while(|entry| entry.index > leader.commit_index)
+            .any(|entry| matches!(entry.command, Command::RaftVoterChange { .. }))
+        {
+            return Err(RaftError::JointConsensusInProgress);
+        }
+        Ok(())
+    }
+    pub(super) fn apply_committed_voter_changes(
+        &mut self,
+        node_id: RaftNodeId,
+        previous_commit: u64,
+        commit: u64,
+        leader_id: RaftNodeId,
+    ) -> Result<(), RaftError> {
+        if commit <= previous_commit {
+            return Ok(());
+        }
+        let node = self.nodes.get(&node_id).ok_or(RaftError::NodeNotFound(node_id))?;
+        let start = node.log.partition_point(|entry| entry.index <= previous_commit);
+        let mut records = node.log[start..].iter()
+            .take_while(|entry| entry.index <= commit)
+            .filter_map(|entry| match &entry.command {
+                Command::RaftVoterChange { old_voters, new_voters, finalize } =>
+                    Some((old_voters, new_voters, *finalize)),
+                _ => None,
+            }).peekable();
+        if records.peek().is_none() {
+            return Ok(());
+        }
+        let mut voters = self.voting_node_ids();
+        voters.sort_unstable();
+        let mut joint = self.joint_membership.clone();
+        let mut finalized = false;
+        for (old, new, finalize) in records {
+            wal_proto::validate_voter_change(old, new)
+                .map_err(|error| RaftError::InvalidConfig(error.to_string()))?;
+            let configuration = JointConsensusMembership {
+                old_voters: old.clone(),
+                new_voters: new.clone(),
+            };
+            if *old != voters || (finalize && !new.contains(&leader_id))
+                || new.iter().any(|id| !self.nodes.contains_key(id))
+                || (finalize && joint.as_ref() != Some(&configuration))
+                || (!finalize && joint.is_some())
+            {
+                return Err(RaftError::InvalidConfig(
+                    "committed voter change conflicts with the current configuration".to_string(),
+                ));
+            }
+            if finalize {
+                voters = new.clone();
+                joint = None;
+                finalized = true;
+            } else {
+                joint = Some(configuration);
+            }
+        }
+        if finalized {
+            self.install_voter_roles(&voters);
+        }
+        self.joint_membership = joint;
+        Ok(())
+    }
     pub(super) fn refresh_offline_timeout_states(&mut self) {
         for node in self.nodes.values_mut() {
             if node.alive {
@@ -674,6 +815,7 @@ impl RaftClusterInner {
                 continue;
             }
             node.pipeline_state.next_index = next_index;
+            node.pipeline_state.match_index = 0;
             node.pipeline_state.inflight_entries = 0;
             node.pipeline_state.inflight_bytes = 0;
             node.pipeline_state.append_queue_depth = 0;
@@ -686,7 +828,6 @@ impl RaftClusterInner {
     /// term commits by counting replicas; older entries commit with it.
     pub(super) fn maybe_advance_quorum_commit(&mut self) -> bool {
         let leader_id = self.leader_id;
-        let required = self.required_majority();
         let Some(leader) = self.nodes.get(&leader_id) else {
             return false;
         };
@@ -695,23 +836,38 @@ impl RaftClusterInner {
         }
         let current_term = leader.current_term;
         let leader_last = node_next_log_index(leader).saturating_sub(1);
-        let mut matched: Vec<u64> = Vec::new();
-        for (id, node) in &self.nodes {
-            if !node.replica_role.participates_in_quorum() {
-                continue;
-            }
-            matched.push(if *id == leader_id {
+        let matched_index = |id: RaftNodeId, node: &RaftNode| {
+            if id == leader_id {
                 leader_last
             } else {
                 node.pipeline_state.match_index
-            });
-        }
-        if matched.len() < required {
-            return false;
-        }
-        matched.sort_unstable_by(|left, right| right.cmp(left));
-        let candidate = matched[required - 1];
-        let Some(leader) = self.nodes.get(&leader_id) else {
+            }
+        };
+        let quorum_index = |mut matches: Vec<u64>, required: usize| {
+            if required == 0 || matches.len() < required {
+                return None;
+            }
+            let (_, index, _) =
+                matches.select_nth_unstable_by(required - 1, |left, right| right.cmp(left));
+            Some(*index)
+        };
+        let candidate = if let Some(joint) = &self.joint_membership {
+            let matched = |voters: &[RaftNodeId]| {
+                let indexes = voters.iter()
+                    .filter_map(|id| self.nodes.get(id).map(|node| matched_index(*id, node)))
+                    .collect();
+                quorum_index(indexes, majority(voters.len()))
+            };
+            matched(&joint.old_voters).zip(matched(&joint.new_voters))
+                .map(|(old, new)| old.min(new))
+        } else {
+            let indexes = self.nodes.iter()
+                .filter(|(_, node)| node.replica_role.participates_in_quorum())
+                .map(|(id, node)| matched_index(*id, node))
+                .collect();
+            quorum_index(indexes, self.required_majority())
+        };
+        let Some(candidate) = candidate else {
             return false;
         };
         if candidate <= leader.commit_index {
@@ -720,6 +876,11 @@ impl RaftClusterInner {
         match node_term_at_log_or_snapshot_index(leader, candidate) {
             Some(term) if term == current_term => {}
             _ => return false,
+        }
+        if self.apply_committed_voter_changes(
+            leader_id, leader.commit_index, candidate, leader_id,
+        ).is_err() {
+            return false;
         }
         let waiters = std::mem::take(&mut self.response_waiters);
         let pending = &mut self.pending_responses;
@@ -1038,6 +1199,32 @@ impl RaftClusterInner {
         self.joint_membership
             .as_ref()
             .and_then(|membership| joint_majority_failure(&self.nodes, membership))
+    }
+
+    pub(super) fn replication_quorum_progress(&self, index: u64) -> (usize, usize) {
+        let matched = |node: &RaftNode| {
+            if node.id == self.leader_id {
+                node_last_log_or_snapshot_index(node) >= index
+            } else {
+                node.pipeline_state.match_index >= index
+            }
+        };
+        if let Some(joint) = &self.joint_membership {
+            for voters in [&joint.old_voters, &joint.new_voters] {
+                let live = voters.iter()
+                    .filter_map(|id| self.nodes.get(id))
+                    .filter(|node| matched(node))
+                    .count();
+                let required = majority(voters.len());
+                if live < required {
+                    return (live, required);
+                }
+            }
+        }
+        let live = self.nodes.values()
+            .filter(|node| node.replica_role.participates_in_quorum() && matched(node))
+            .count();
+        (live, self.required_majority())
     }
 
     pub(super) fn renew_leader_lease(&mut self) {

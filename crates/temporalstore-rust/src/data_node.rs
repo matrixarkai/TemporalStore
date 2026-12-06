@@ -3037,7 +3037,21 @@ impl DataNodeRuntime {
     }
 
     pub fn unload_shard_with(&self, request: UnloadShardRequest) -> UnloadShardResponse {
-        unload_shard_with_inner(&self.inner, request, true)
+        unload_shard_with_inner(&self.inner, request, true, None)
+    }
+
+    pub fn unload_rebalance_source(&self, token: SchedulerLifecycleToken) -> UnloadShardResponse {
+        if token.operation != "unload" {
+            return UnloadShardResponse {
+                status: Status::error("lifecycle_token_mismatch", "expected an unload token"),
+            };
+        }
+        unload_shard_with_inner(
+            &self.inner,
+            UnloadShardRequest { shard_id: token.shard_id },
+            true,
+            Some(token.load_version),
+        )
     }
 
     pub fn require_lifecycle_token(&self, token: SchedulerLifecycleToken) {

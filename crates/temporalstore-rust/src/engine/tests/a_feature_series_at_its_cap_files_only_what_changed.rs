@@ -336,6 +336,10 @@ fn index_records_without_clocks(engine: &TemporalEngine) -> Vec<crate::index_log
 
 #[test]
 fn the_old_and_the_new_filing_store_the_same() {
+    crate::storage_clock::with_fixed_time(1_796_238_087_000, assert_filing_stores_match);
+}
+
+fn assert_filing_stores_match() {
     const BOUND: usize = 40;
     const CLOCK: u64 = 1_700_000_000_000;
     let _clock = crate::test_clock::pin_now_ms(CLOCK);

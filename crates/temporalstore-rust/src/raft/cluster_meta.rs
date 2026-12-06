@@ -242,7 +242,11 @@ impl MetaRaftCluster {
     /// it. Reporting `false` when the cluster cannot be read would claim
     /// changes are flowing at exactly the moment nothing can be known.
     pub fn meta_change_muted(&self) -> Option<bool> {
-        self.read_meta().ok().map(|meta| meta.is_meta_change_muted())
+        self.peek_meta_change_muted()
+    }
+
+    pub fn rebalance_placement_revision(&self) -> Option<u64> {
+        self.with_readable_meta(SingleNodeMeta::rebalance_placement_revision).flatten()
     }
 
     pub fn set_meta_change_muted(&self, muted: bool) -> AckResponse {
@@ -511,6 +515,50 @@ impl MetaRaftCluster {
         )
     }
 
+    pub fn initial_shard_table(&self, shard_id: ShardId) -> Option<crate::meta::TableMetaInfo> {
+        self.read_meta().ok()?.initial_shard_table(shard_id)
+    }
+
+    pub fn initial_shard_candidates(
+        &self,
+        pending: &BTreeSet<ShardId>,
+        after: Option<(u64, ShardId)>,
+        limit: usize,
+    ) -> Vec<(ShardId, crate::meta::TableMetaInfo)> {
+        self.read_meta().map_or_else(|_| Vec::new(), |meta| {
+            meta.initial_shard_candidates(pending, after, limit)
+        })
+    }
+
+    pub fn plan_raft_rebalance_placements(
+        &self,
+        options: crate::meta::AutoRebalanceOptions,
+    ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
+        self.plan_raft_rebalance_placements_with_projection(options, &BTreeMap::new())
+    }
+
+    pub fn plan_raft_rebalance_placements_with_projection(
+        &self,
+        options: crate::meta::AutoRebalanceOptions,
+        projected_replicas: &BTreeMap<ShardId, BTreeSet<String>>,
+    ) -> (Vec<(crate::meta::ShardReassignment, u64)>, BTreeMap<u64, String>) {
+        let Ok(meta) = self.read_meta() else {
+            return Default::default();
+        };
+        if meta.is_meta_change_muted() {
+            return Default::default();
+        }
+        let addresses = meta.rebalance_server_addresses();
+        let candidates = meta.plan_raft_placement_rebalance(options, projected_replicas).into_iter()
+            .filter_map(|plan| addresses.get(&plan.to_server).copied().map(|target| (plan, target)))
+            .collect();
+        let mut by_node = BTreeMap::new();
+        for (address, node) in addresses {
+            by_node.entry(node).or_insert(address);
+        }
+        (candidates, by_node)
+    }
+
     pub fn list_proxies(&self) -> ListProxiesResponse {
         self.read_meta().map_or_else(
             |status| ListProxiesResponse {
@@ -571,7 +619,13 @@ impl MetaRaftCluster {
                 shards: Arc::default(),
                 unchanged: false,
             },
-            |meta| meta.get_shared_table_topology(request),
+            |meta| {
+                static AUTO_PROVISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let require_registered_owner = crate::env_flag::startup_value(&AUTO_PROVISION, || {
+                    crate::env_flag::env_bool("TS_META_AUTO_PROVISION_SHARDS", false)
+                });
+                meta.get_shared_table_topology_with_routes(request, require_registered_owner)
+            },
         )
     }
 
@@ -1132,6 +1186,8 @@ impl MetaRaftCluster {
                 .map(|(id, location)| (*id, location.clone()))
                 .collect(),
             scheduler_state: None,
+            shard_scheduler_states: BTreeMap::new(),
+            initial_shard_assignments: BTreeMap::new(),
         };
         let mut inner = self.inner.write().expect("meta raft lock poisoned");
         let leader = inner

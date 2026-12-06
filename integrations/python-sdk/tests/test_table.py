@@ -620,32 +620,35 @@ class TableClientTest(unittest.TestCase):
         self.assertEqual(calls, [("old", 73, 7, "chunk"), ("new", 73, 8, "chunk")])
         self.assertEqual(metadata.table_topology.call_count, 2)
 
-    def test_missing_elected_leader_refreshes_before_normal_topology_ttl(self):
+    def test_read_survives_stale_and_missing_leader_routes(self):
+        class Unavailable(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.UNAVAILABLE
+
         metadata = Mock()
+        stale = TableTopology("kvcache", "model", 1, 73, 1, (
+            Shard(73, "old-http", (), 8, "old-grpc", uses_raft_route=True),
+        ))
         metadata.table_topology.side_effect = [
-            TableTopology("kvcache", "model", 1, 73, 1,
-                          (Shard(73, None, (), 7, uses_raft_route=True),)),
+            stale, stale,
             TableTopology("kvcache", "model", 2, 73, 1,
+                          (Shard(73, None, (), 7, uses_raft_route=True),)),
+            TableTopology("kvcache", "model", 3, 73, 1,
                           (Shard(73, "leader-http", (), 7, "leader-grpc", uses_raft_route=True),)),
         ]
-        with patch("temporalstore_sdk.table.monotonic") as clock, patch(
-            "temporalstore_sdk.table.CommandClient"
-        ) as client:
-            client.return_value.execute.return_value = commands.ExecuteResponse(
-                status=commands.Status(ok=True),
-            )
+        stopped, elected = Mock(), Mock()
+        stopped.execute.side_effect = Unavailable
+        elected.execute.return_value = commands.ExecuteResponse(status=commands.Status(ok=True))
+        with patch("temporalstore_sdk.table.sleep") as pause, patch(
+            "temporalstore_sdk.table.CommandClient", side_effect=[stopped, elected],
+        ):
             with TableClient(metadata, "kvcache", "model", topology_ttl_seconds=5) as table:
-                for now in (0, 0.1):
-                    clock.return_value = now
-                    with self.assertRaisesRegex(MetadataError, "no_grpc_primary"):
-                        table.execute(get("cached-key"))
-                self.assertEqual(metadata.table_topology.call_count, 1)
-                clock.return_value = 0.3
                 self.assertTrue(table.execute(get("cached-key")).status.ok)
-                clock.return_value = 0.6
                 self.assertTrue(table.execute(get("cached-key")).status.ok)
-                self.assertEqual(metadata.table_topology.call_count, 2)
-            client.assert_called_once_with("leader-grpc", timeout_seconds=10)
+            self.assertEqual(metadata.table_topology.call_count, 4)
+            self.assertEqual(stopped.execute.call_count, 2)
+            self.assertEqual(pause.call_count, 3)
+            self.assertEqual([call.kwargs["load_version"] for call in elected.execute.call_args_list], [7, 7])
 
     def test_reads_reach_independent_shards_before_either_replies(self):
         ready = [Event(), Event()]
@@ -721,9 +724,10 @@ class TableClientTest(unittest.TestCase):
             with TableClient(metadata, "kvcache", "model", parallel_reads=True) as table:
                 keys = [get("123456789"), get("alpha")]
                 with self.assertRaises(MetadataError) as missing:
-                    table.batch_execute(keys)
-                self.assertEqual(missing.exception.code, "no_grpc_primary")
-                client.batch_execute.assert_not_called()
+                    table.batch_execute(keys, timeout_seconds=0.1)
+                self.assertEqual(missing.exception.code, "deadline_exceeded")
+                client.batch_execute.assert_called_once()
+                client.reset_mock()
 
                 result = table.batch_execute(keys, allow_partial_reads=True)
                 self.assertTrue(result[0].status.ok)

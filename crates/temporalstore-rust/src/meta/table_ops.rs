@@ -5,7 +5,87 @@
 
 use super::*;
 
+fn permits_initial_provisioning(state: &MetaState, table: &TableMetaInfo) -> bool {
+    table.state == MetaEntityState::Normal
+        && !matches!(
+            state.namespaces.get(&table.namespace),
+            Some(MetaEntityState::Frozen | MetaEntityState::Dropped)
+        )
+}
+
 impl SingleNodeMeta {
+    pub(crate) fn can_reserve_initial_shard(&self, assignment: &crate::raft::InitialShardAssignment) -> bool {
+        self.initial_shard_table(assignment.shard_id).is_some_and(|table| {
+            assignment.table_id == Some(table.table_id)
+                && assignment.nodes.len() == table.replica_count as usize
+        })
+    }
+
+    pub(crate) fn initial_shard_table(&self, shard_id: ShardId) -> Option<TableMetaInfo> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        if state.shards.contains_key(&shard_id) {
+            return None;
+        }
+        topology_helpers::table_for_shard(&state, shard_id)
+            .filter(|table| permits_initial_provisioning(&state, &table.info))
+            .map(|table| table.info.clone())
+    }
+
+    pub(crate) fn initial_shard_candidates(
+        &self,
+        pending: &BTreeSet<ShardId>,
+        after: Option<(u64, ShardId)>,
+        limit: usize,
+    ) -> Vec<(ShardId, TableMetaInfo)> {
+        let state = self.inner.read().expect("meta lock poisoned");
+        let mut candidates = Vec::new();
+        if limit == 0 {
+            return candidates;
+        }
+        let mut after = after;
+        for table in state.tables.values() {
+            let info = &table.info;
+            let mut first = info.first_shard_id.max(1);
+            if let Some((table_id, shard_id)) = after {
+                if info.table_id != table_id {
+                    continue;
+                }
+                after = None;
+                let Some(next) = shard_id.checked_add(1) else {
+                    continue;
+                };
+                first = first.max(next);
+            }
+            if !permits_initial_provisioning(&state, info) {
+                continue;
+            }
+            let Some(last_offset) = info.shard_count.checked_sub(1) else {
+                continue;
+            };
+            let last = info.first_shard_id.saturating_add(last_offset);
+            if first > last {
+                continue;
+            }
+            // Advance through registered shards once per table instead of
+            // looking up every ID in the tree during each provisioning round.
+            let mut registered = state.shards.range(first..=last).map(|(&id, _)| id).peekable();
+            for id in first..=last {
+                if registered.next_if_eq(&id).is_some() || pending.contains(&id) {
+                    continue;
+                }
+                if topology_helpers::table_for_shard(&state, id)
+                    .is_some_and(|owner| owner.info.table_id == info.table_id)
+                {
+                    candidates.push((id, info.clone()));
+                    if candidates.len() == limit {
+                        return candidates;
+                    }
+                }
+            }
+        }
+        candidates
+    }
+
     pub fn add_table(&self, request: AddTableRequest) -> AckResponse {
         if let Some(status) = self.meta_change_refusal() {
             return AckResponse { status };

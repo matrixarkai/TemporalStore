@@ -1270,6 +1270,7 @@ fn install_snapshot_clears_stale_vote_on_term_raise() {
                 }],
                 state_image: None,
                 state_image_externalized: false,
+                membership: None,
             },
         )
         .unwrap();
@@ -2224,6 +2225,7 @@ fn local_replica_cache_policy_survives_snapshot_install_and_recovery() {
             [1],
             config.clone(),
             Some((1, factory.clone())),
+            Some(1),
         )
         .unwrap();
         target.set_local_node_id(1);

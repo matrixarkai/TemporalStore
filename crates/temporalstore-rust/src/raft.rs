@@ -148,6 +148,14 @@ pub struct RaftSnapshot {
     /// whole image into every record that followed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub state_image_externalized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<RaftSnapshotMembership>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RaftSnapshotMembership {
+    pub voters: Vec<RaftNodeId>,
+    pub joint: Option<JointConsensusMembership>,
 }
 
 /// S2: an opaque engine STATE IMAGE — the exported served index plus every referenced block slab —
@@ -1620,6 +1628,8 @@ pub struct InstallSnapshotChunkRequest {
     pub chunk_index: u64,
     pub chunk_count: u64,
     pub entries: Vec<RaftLogEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<RaftSnapshotMembership>,
     /// S2: opaque engine state image, carried on chunk 0 of an image-based snapshot (whose
     /// `entries` are empty, so it is a single chunk). Default `None` keeps entry-carrying chunks
     /// and older peers byte-identical.
@@ -2029,8 +2039,9 @@ where
 
 #[derive(Debug, Clone)]
 pub struct HttpRaftTransport {
-    peers: BTreeMap<RaftNodeId, String>,
+    peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
     options: HttpRequestOptions,
+    shard_id: Option<ShardId>,
     /// Whether replicated batches go out in the binary encoding.
     ///
     /// True everywhere: a receiver sniffs the body and accepts either, so this is the sender's
@@ -2041,19 +2052,32 @@ pub struct HttpRaftTransport {
 
 impl HttpRaftTransport {
     pub fn new(peers: BTreeMap<RaftNodeId, String>) -> Self {
+        Self::with_options(peers, HttpRequestOptions::default())
+    }
+
+    pub fn with_options(peers: BTreeMap<RaftNodeId, String>, options: HttpRequestOptions) -> Self {
+        Self::with_shared_peers(Arc::new(arc_swap::ArcSwap::from_pointee(peers)), options)
+    }
+
+    fn with_shared_peers(
+        peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
+        options: HttpRequestOptions,
+    ) -> Self {
         Self {
             peers,
-            options: HttpRequestOptions::default(),
+            options,
+            shard_id: None,
             binary_replication: true,
         }
     }
 
-    pub fn with_options(peers: BTreeMap<RaftNodeId, String>, options: HttpRequestOptions) -> Self {
-        Self {
-            peers,
-            options,
-            binary_replication: true,
-        }
+    fn scoped_to_shard(mut self, shard_id: Option<ShardId>) -> Self {
+        self.shard_id = shard_id;
+        self
+    }
+
+    fn rpc_path(&self, legacy: &'static str) -> std::borrow::Cow<'static, str> {
+        scoped_raft_rpc_path(self.shard_id, legacy)
     }
 
     /// Send append-entries as JSON, for the test that keeps the receiver's JSON branch covered.
@@ -2062,11 +2086,22 @@ impl HttpRaftTransport {
         self.binary_replication = false;
     }
 
-    fn peer_addr(&self, node_id: RaftNodeId) -> Result<&str, RaftError> {
+    fn peer_addr(&self, node_id: RaftNodeId) -> Result<String, RaftError> {
         self.peers
+            .load()
             .get(&node_id)
-            .map(String::as_str)
+            .cloned()
             .ok_or(RaftError::NodeNotFound(node_id))
+    }
+}
+
+fn scoped_raft_rpc_path(
+    shard_id: Option<ShardId>,
+    legacy: &'static str,
+) -> std::borrow::Cow<'static, str> {
+    match shard_id {
+        Some(shard_id) => format!("/raft/shards/{shard_id}{}", &legacy["/raft".len()..]).into(),
+        None => legacy.into(),
     }
 }
 
@@ -2075,7 +2110,8 @@ impl RaftTransport for HttpRaftTransport {
         &self,
         request: AppendEntriesRequest,
     ) -> Result<AppendEntriesResponse, RaftError> {
-        let addr = self.peer_addr(request.target_id)?.to_string();
+        let addr = self.peer_addr(request.target_id)?;
+        let path = self.rpc_path("/raft/append_entries");
         if self.binary_replication {
             let body = wal_proto::encode_append_entries(&request)
                 .map_err(|err| RaftError::Transport(err.to_string()))?;
@@ -2084,7 +2120,7 @@ impl RaftTransport for HttpRaftTransport {
             let raw = crate::http::request_bytes_with_options(
                 &addr,
                 "POST",
-                "/raft/append_entries",
+                &path,
                 &body,
                 "application/x-protobuf",
                 self.options,
@@ -2095,7 +2131,7 @@ impl RaftTransport for HttpRaftTransport {
         }
         Ok(post_json_with_options(
             &addr,
-            "/raft/append_entries",
+            &path,
             &request,
             self.options,
         )
@@ -2104,8 +2140,8 @@ impl RaftTransport for HttpRaftTransport {
 
     fn request_vote(&self, request: VoteRequest) -> Result<VoteResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
-            "/raft/request_vote",
+            &self.peer_addr(request.target_id)?,
+            &self.rpc_path("/raft/request_vote"),
             &request,
             self.options,
         )
@@ -2117,8 +2153,8 @@ impl RaftTransport for HttpRaftTransport {
         request: InstallSnapshotRequest,
     ) -> Result<InstallSnapshotResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
-            "/raft/install_snapshot",
+            &self.peer_addr(request.target_id)?,
+            &self.rpc_path("/raft/install_snapshot"),
             &request,
             self.options,
         )
@@ -2130,8 +2166,8 @@ impl RaftTransport for HttpRaftTransport {
         request: InstallSnapshotChunkRequest,
     ) -> Result<InstallSnapshotChunkResponse, RaftError> {
         Ok(post_json_with_options(
-            self.peer_addr(request.target_id)?,
-            "/raft/install_snapshot_chunk",
+            &self.peer_addr(request.target_id)?,
+            &self.rpc_path("/raft/install_snapshot_chunk"),
             &request,
             self.options,
         )
@@ -2319,6 +2355,13 @@ pub struct DistributedRaftReadRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RaftControlLeadershipRequest {
     pub node_id: RaftNodeId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShardLeadershipHandoffRequest {
+    pub node_id: RaftNodeId,
+    pub leader_id: RaftNodeId,
+    pub term: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3704,12 +3747,30 @@ pub struct JointConsensusMembership {
     pub new_voters: Vec<RaftNodeId>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRebalancePeerRequest {
+    pub shard_id: ShardId,
+    pub peer: ProductionRaftNode,
+    pub expected_voters: Vec<RaftNodeId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebalanceVoterChangeRequest {
+    pub shard_id: ShardId,
+    pub leader_id: RaftNodeId,
+    pub term: u64,
+    pub old_voters: Vec<RaftNodeId>,
+    pub new_voters: Vec<RaftNodeId>,
+    pub finalize: bool,
+}
+
 #[derive(Debug)]
 struct PendingSnapshotChunks {
     shard_id: ShardId,
     last_included_term: u64,
     last_included_index: u64,
     chunks: Vec<Option<Vec<RaftLogEntry>>>,
+    membership: Option<RaftSnapshotMembership>,
     // S2: opaque engine state image reassembled from the chunk stream (carried on chunk 0 of an
     // image-based snapshot). `None` for the classic entry-carrying stream.
     state_image: Option<RaftSnapshotStateImage>,
@@ -4482,7 +4543,7 @@ impl RaftCluster {
         node_ids: impl IntoIterator<Item = RaftNodeId>,
         config: RaftConfig,
     ) -> Result<Self, RaftError> {
-        Self::restore_single_shard_with_factory(root, shard_id, node_ids, config, None)
+        Self::restore_single_shard_with_factory(root, shard_id, node_ids, config, None, None)
     }
 
     fn restore_single_shard_with_factory(
@@ -4491,6 +4552,7 @@ impl RaftCluster {
         node_ids: impl IntoIterator<Item = RaftNodeId>,
         config: RaftConfig,
         local_factory: Option<(RaftNodeId, ReplicaEngineFactory)>,
+        local_node_id: Option<RaftNodeId>,
     ) -> Result<Self, RaftError> {
         config
             .validate()
@@ -4502,6 +4564,7 @@ impl RaftCluster {
         let mut latest_external_snapshot_ref = None;
         let mut read_safety_state = RaftReadSafetyRuntimeState::default();
         let mut membership_evidence = RaftMembershipRuntimeEvidence::default();
+        let mut local_membership = None;
         for node_id in node_ids {
             let factory = local_factory
                 .as_ref()
@@ -4513,6 +4576,9 @@ impl RaftCluster {
             let mut node = if let Some(record) = record {
                 validate_raft_apply_snapshot_fence(&record)?;
                 validate_raft_storage_apply_fence(&record)?;
+                if local_node_id == Some(node_id) {
+                    local_membership = Some((record.membership.clone(), record.joint_membership.clone()));
+                }
                 let mut node = new_node_with_factory(
                     node_id,
                     if record.membership.leader_id == node_id {
@@ -4560,6 +4626,29 @@ impl RaftCluster {
                 node.role = RaftRole::Leader;
             }
             nodes.insert(node_id, node);
+        }
+        if let Some((membership, joint)) = local_membership {
+            if membership.voters.iter().any(|id| !nodes.contains_key(id))
+                || joint.as_ref().is_some_and(|joint| {
+                    joint.old_voters.iter().chain(&joint.new_voters).any(|id| !nodes.contains_key(id))
+                })
+            {
+                return Err(RaftError::InvalidConfig(
+                    "configured peers omit a voter from the durable membership".to_string(),
+                ));
+            }
+            leader_id = Some(membership.leader_id);
+            joint_membership = joint;
+            for (id, node) in &mut nodes {
+                node.role = RaftRole::Follower;
+                if membership.voters.contains(id) {
+                    if node.replica_role == RaftReplicaRole::Learner {
+                        node.replica_role = RaftReplicaRole::Voter;
+                    }
+                } else {
+                    node.replica_role = RaftReplicaRole::Learner;
+                }
+            }
         }
         let leader_id = leader_id
             .or_else(|| nodes.keys().next().copied())
@@ -4866,7 +4955,7 @@ impl RaftCluster {
         };
         let mut last_response = CommandResponse::Empty;
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let result = self.propose_distributed_one(chunk, transport, None);
+            let result = self.propose_distributed_one(chunk, transport, None, None);
             // Earlier chunks may have committed. The entire command can be
             // retried only when the first chunk was rejected before append.
             last_response = if index == 0 {
@@ -4899,6 +4988,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
     ) -> Result<CommandResponse, RaftError>
     where
         T: RaftTransport + Clone + Send + 'static,
@@ -4914,7 +5004,7 @@ impl RaftCluster {
             (inner.follower_pipeline, inner.pipeline_concurrent_propose)
         };
         if pipeline && concurrent {
-            return self.propose_pipelined_concurrent(command, transport, reclaim_fence);
+            return self.propose_pipelined_concurrent(command, transport, reclaim_fence, expected_term);
         }
         // P2: serialize proposes into the log in order. Concurrent proposers otherwise append
         // under the write lock (sequential indices) but release it before the async network phase,
@@ -4943,9 +5033,9 @@ impl RaftCluster {
         // and barrier-join below are what propose_pipelined leaves for its caller, exactly as
         // the fan-out body does.
         let outcome = if pipeline {
-            self.propose_pipelined(command, transport, reclaim_fence, &mut entry_barrier)
+            self.propose_pipelined(command, transport, reclaim_fence, expected_term, &mut entry_barrier)
         } else {
-            self.propose_distributed_one_locked(command, transport, reclaim_fence, &mut entry_barrier)
+            self.propose_distributed_one_locked(command, transport, reclaim_fence, expected_term, &mut entry_barrier)
         };
         // Write what the deferral owes while the propose lock still orders it. Records carry the
         // log, so an older record landing after a newer one would regress the log on recovery --
@@ -5017,6 +5107,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
     ) -> Result<CommandResponse, RaftError>
     where
         T: RaftTransport + Clone + Send + 'static,
@@ -5025,6 +5116,7 @@ impl RaftCluster {
         let (entry_index, staged) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5140,6 +5232,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
         entry_barrier: &mut Option<thread::JoinHandle<Result<(), RaftError>>>,
     ) -> Result<CommandResponse, RaftError>
     where
@@ -5149,6 +5242,7 @@ impl RaftCluster {
         let entry_index = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5261,6 +5355,7 @@ impl RaftCluster {
         command: Command,
         transport: &T,
         reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
         entry_barrier: &mut Option<thread::JoinHandle<Result<(), RaftError>>>,
     ) -> Result<CommandResponse, RaftError>
     where
@@ -5269,6 +5364,7 @@ impl RaftCluster {
         let (entry, leader_id, target_ids, required, deployed) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
+            inner.validate_voter_change_proposal(&command, expected_term)?;
             if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
                 return Ok(CommandResponse::Integer { value: 0 });
             }
@@ -5403,7 +5499,18 @@ impl RaftCluster {
         };
         let replication_deadline =
             Instant::now() + Duration::from_millis(replication_deadline_ms);
-        while replicated < required {
+        let joint = self.joint_membership();
+        let quorum_reached = |replicated: usize, acknowledged: &[RaftNodeId]| {
+            joint.as_ref().map_or(replicated >= required, |joint| {
+                [&joint.old_voters, &joint.new_voters].into_iter().all(|voters| {
+                    let matches = voters.iter().filter(|id| {
+                        **id == leader_id || acknowledged.contains(id)
+                    }).count();
+                    matches >= majority(voters.len())
+                })
+            })
+        };
+        while !quorum_reached(replicated, &successful_targets) {
             let remaining = replication_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -5466,7 +5573,7 @@ impl RaftCluster {
         }
         failed_targets.extend(fallback_targets);
         let timer_active = deployed && self.commit_timers.load(Ordering::Acquire) > 0;
-        if replicated < required
+        if !quorum_reached(replicated, &successful_targets)
             && timer_active
             && self.proposal_log_is_uncompacted(leader_id, entry.term)?
         {
@@ -5474,14 +5581,15 @@ impl RaftCluster {
             // prefix gets an AppendEntries retry from its updated next index. The
             // timer handles unreachable peers and any remaining replication lag.
             for target_id in rejected_targets {
-                if replicated >= required || Instant::now() >= replication_deadline {
+                if quorum_reached(replicated, &successful_targets) || Instant::now() >= replication_deadline {
                     break;
                 }
                 if self.retry_retained_proposal(target_id, leader_id, &entry, transport)? {
                     replicated += 1;
+                    successful_targets.push(target_id);
                 }
             }
-        } else if replicated < required {
+        } else if !quorum_reached(replicated, &successful_targets) {
             for target_id in failed_targets {
                 if transport
                     .install_snapshot(self.build_install_snapshot_request(target_id)?)
@@ -5555,11 +5663,25 @@ impl RaftCluster {
             if inner.leader_id != leader_id {
                 return Err(RaftError::NotLeader { node_id: leader_id });
             }
+            if let Some(joint) = &inner.joint_membership {
+                for voters in [&joint.old_voters, &joint.new_voters] {
+                    let live = voters.iter().filter(|id| {
+                        **id == leader_id || successful_targets.contains(id)
+                    }).count();
+                    let required = majority(voters.len());
+                    if live < required {
+                        return Err(RaftError::NoMajority { live, required });
+                    }
+                }
+            }
             let leader = inner
                 .nodes
-                .get_mut(&leader_id)
+                .get(&leader_id)
                 .filter(|node| node.role == RaftRole::Leader && node.current_term == entry.term)
                 .ok_or(RaftError::NotLeader { node_id: leader_id })?;
+            let previous_commit = leader.commit_index;
+            inner.apply_committed_voter_changes(leader_id, previous_commit, entry.index, leader_id)?;
+            let leader = inner.nodes.get_mut(&leader_id).expect("leader already validated");
             leader.commit_index = leader.commit_index.max(entry.index);
             let response = if leader.replica_role.can_serve_data() {
                 apply_committed(leader).unwrap_or(CommandResponse::Empty)
@@ -6413,7 +6535,7 @@ fn apply_committed_recording(
             batch.push((
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             ));
@@ -6472,7 +6594,7 @@ fn apply_committed(node: &mut RaftNode) -> Option<CommandResponse> {
             batch.push((
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             ));
@@ -6489,6 +6611,13 @@ fn apply_committed(node: &mut RaftNode) -> Option<CommandResponse> {
         }
     }
     last_response
+}
+
+fn storage_apply_command(command: &Command) -> Command {
+    match command {
+        Command::RaftVoterChange { .. } => Command::LeaderEstablish,
+        _ => command.clone(),
+    }
 }
 
 /// Build the engine a snapshot installs, WITHOUT touching the node it is destined for.
@@ -6531,7 +6660,7 @@ fn rebuild_snapshot_engine_in(snapshot: &RaftSnapshot, engine: TemporalEngine) -
             engine.execute_raft_apply_at(
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             );
@@ -8173,12 +8302,57 @@ fn push_raft_metric(out: &mut String, name: &str, labels: &[(&str, String)], val
     out.push('\n');
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialShardAssignment {
+    pub shard_id: ShardId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_id: Option<u64>,
+    pub nodes: Vec<ProductionRaftNode>,
+}
+
+impl InitialShardAssignment {
+    pub fn normalize(&mut self) -> Result<(), &'static str> {
+        self.nodes.sort_unstable_by_key(|node| node.node_id);
+        let mut ids = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        if self.shard_id == 0 || self.nodes.is_empty() || !self.nodes.iter().all(|node| {
+            node.node_id != 0
+                && ids.insert(node.node_id)
+                && addresses.insert(&node.addr)
+                && node.addr.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port != 0)
+                })
+        }) {
+            return Err("invalid shard voter assignment");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MetaCommand {
     PutShardLocation(ShardLocation),
     RemoveShard(ShardId),
     ApplyMutation(MetaMutation),
     PersistSchedulerState(RaftPersistedSchedulerState),
+    ReserveInitialShardAssignment(InitialShardAssignment),
+    PublishInitialShardAssignment {
+        assignment: InitialShardAssignment,
+        leader_id: RaftNodeId,
+    },
+    PersistShardSchedulerState {
+        expected_generation: Option<u64>,
+        state: RaftPersistedSchedulerState,
+    },
+    CommitRebalanceReplacement {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shard_id: Option<ShardId>,
+        generation: u64,
+        task_id: u64,
+        voters: Vec<RaftNodeId>,
+        data_leader_id: RaftNodeId,
+        now_ms: u64,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -8186,6 +8360,10 @@ pub struct MetaState {
     pub shards: BTreeMap<ShardId, ShardLocation>,
     #[serde(default)]
     pub scheduler_state: Option<RaftPersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_scheduler_states: BTreeMap<ShardId, RaftPersistedSchedulerState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial_shard_assignments: BTreeMap<ShardId, InitialShardAssignment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8339,7 +8517,31 @@ fn apply_meta_committed(node: &mut MetaRaftNode) -> Option<Status> {
 }
 
 impl MetaState {
+    fn selected_shard_scheduler_states(
+        &self,
+        candidates: &BTreeSet<ShardId>,
+    ) -> BTreeMap<ShardId, RaftPersistedSchedulerState> {
+        self.shard_scheduler_states.iter()
+            .filter(|(id, state)| {
+                candidates.contains(id) || state.pending_move.is_some() || !state.scheduler.tasks.is_empty()
+            })
+            .map(|(&id, state)| (id, state.clone()))
+            .collect()
+    }
+
     fn apply(&mut self, meta: &SingleNodeMeta, command: &MetaCommand, leader_time_ms: u64) -> Status {
+        if matches!(
+            command,
+            MetaCommand::PersistSchedulerState(_)
+                | MetaCommand::PersistShardSchedulerState { .. }
+                | MetaCommand::ReserveInitialShardAssignment(_)
+                | MetaCommand::PublishInitialShardAssignment { .. }
+                | MetaCommand::CommitRebalanceReplacement { .. }
+        )
+            && meta.is_meta_change_muted()
+        {
+            return SingleNodeMeta::muted_status();
+        }
         match command {
             MetaCommand::PutShardLocation(location) => {
                 self.shards.insert(location.shard_id, location.clone());
@@ -8403,19 +8605,178 @@ impl MetaState {
                             .map(|(&id, location)| (id, location.clone()))
                             .collect();
                         self.scheduler_state = None;
+                        self.shard_scheduler_states.clear();
                     }
                     _ => {}
                 }
                 status
             }
+            MetaCommand::CommitRebalanceReplacement {
+                shard_id, generation, task_id, voters, data_leader_id, now_ms,
+            } => {
+                let current = match shard_id {
+                    Some(shard_id) => self.shard_scheduler_states.get(shard_id),
+                    None => self.scheduler_state.as_ref(),
+                };
+                let Some(current) = current else {
+                    return Status::error("scheduler_not_initialized", "partition-set topology is missing");
+                };
+                if current.raft_generation != *generation {
+                    return Status::error("scheduler_generation_conflict", "replacement membership acknowledgement is stale");
+                }
+                let next = match current.with_replacement_membership_committed(
+                    *task_id, voters, *data_leader_id, *now_ms,
+                ) {
+                    Ok(next) => next,
+                    Err(error) => return Status::error("scheduler_membership_rejected", error.to_string()),
+                };
+                let status = Self::publish_rebalance_route(
+                    &mut self.shards, meta, &current.topology, &next.topology, *data_leader_id,
+                );
+                if !status.ok {
+                    return status;
+                }
+                match shard_id {
+                    Some(shard_id) => {
+                        self.shard_scheduler_states.insert(*shard_id, next);
+                    }
+                    None => self.scheduler_state = Some(next),
+                }
+                Status::ok()
+            }
+            MetaCommand::ReserveInitialShardAssignment(assignment) => {
+                let mut assignment = assignment.clone();
+                if let Err(error) = assignment.normalize() {
+                    return Status::error("bad_request", error);
+                }
+                if !meta.can_reserve_initial_shard(&assignment) {
+                    return Status::error("bootstrap_conflict", "shard is no longer eligible for provisioning");
+                }
+                if let Some(current) = self.initial_shard_assignments.get(&assignment.shard_id) {
+                    return if current == &assignment {
+                        Status::ok()
+                    } else {
+                        Status::error("bootstrap_conflict", "shard already has a voter assignment")
+                    };
+                }
+                self.initial_shard_assignments.insert(assignment.shard_id, assignment);
+                Status::ok()
+            }
+            MetaCommand::PublishInitialShardAssignment { assignment, leader_id } => {
+                let shard_id = assignment.shard_id;
+                let Some(leader) = assignment.nodes.iter().find(|node| node.node_id == *leader_id) else {
+                    return Status::error("bootstrap_conflict", "shard leader is outside the initial voter group");
+                };
+                if self.initial_shard_assignments.get(&shard_id) != Some(assignment)
+                    || !meta.can_reserve_initial_shard(assignment)
+                {
+                    return Status::error("bootstrap_conflict", "shard reservation cannot be published");
+                }
+                let status = self.apply(meta, &MetaCommand::ApplyMutation(MetaMutation::RegisterShard(
+                    RegisterShardRequest {
+                        shard_id,
+                        server_addr: leader.addr.clone(),
+                        registered_at_ms: leader_time_ms,
+                    },
+                )), leader_time_ms);
+                if status.ok {
+                    self.initial_shard_assignments.remove(&shard_id);
+                }
+                status
+            }
+            MetaCommand::PersistShardSchedulerState { expected_generation, state } => {
+                if let Err(error) = state.validate() {
+                    return Status::error("scheduler_state_rejected", error.to_string());
+                }
+                let shard_id = state.topology.shard_id;
+                if self.scheduler_state.as_ref().is_some_and(|legacy| {
+                    legacy.topology.shard_id == shard_id
+                        && (legacy.pending_move.is_some() || !legacy.scheduler.tasks.is_empty())
+                }) {
+                    return Status::error("scheduler_move_rejected", "shard has a legacy move in flight");
+                }
+                let current = self.shard_scheduler_states.get(&shard_id);
+                if current == Some(state) {
+                    return Status::ok();
+                }
+                if current.map(|current| current.raft_generation) != *expected_generation
+                    || expected_generation.is_some_and(|generation| {
+                        generation.checked_add(1) != Some(state.raft_generation)
+                    })
+                {
+                    return Status::error("scheduler_generation_conflict", "shard scheduler generation changed");
+                }
+                self.shard_scheduler_states.insert(shard_id, state.clone());
+                Status::ok()
+            }
             MetaCommand::PersistSchedulerState(state) => match state.validate() {
                 Ok(()) => {
+                    if self.shard_scheduler_states.contains_key(&state.topology.shard_id) {
+                        return Status::error(
+                            "scheduler_move_rejected",
+                            "shard has a dedicated scheduler",
+                        );
+                    }
+                    if self.scheduler_state.as_ref().is_some_and(|current| {
+                        state.topology.shard_id != current.topology.shard_id
+                            && (!current.scheduler.tasks.is_empty()
+                                || current.pending_move.is_some()
+                                || current.raft_generation.checked_add(1) != Some(state.raft_generation)
+                                || state.scheduler.next_task_id < current.scheduler.next_task_id)
+                    }) {
+                        return Status::error(
+                            "scheduler_rotation_conflict",
+                            "partition rotation requires idle scheduler state and the next generation",
+                        );
+                    }
+                    if self.scheduler_state.as_ref().is_some_and(|current| {
+                        state.raft_generation <= current.raft_generation && state != current
+                    }) {
+                        return Status::error(
+                            "scheduler_generation_conflict",
+                            "scheduler state must advance the committed generation",
+                        );
+                    }
                     self.scheduler_state = Some(state.clone());
                     Status::ok()
                 }
                 Err(err) => Status::error("scheduler_state_rejected", err.to_string()),
             },
         }
+    }
+    fn publish_rebalance_route(
+        shards: &mut BTreeMap<ShardId, ShardLocation>,
+        meta: &SingleNodeMeta,
+        current: &crate::rebalance::PartitionSetTopology,
+        next: &crate::rebalance::PartitionSetTopology,
+        data_leader_id: RaftNodeId,
+    ) -> Status {
+        let shard_id = next.shard_id;
+        let Some(leader_addr) = next.member_addr(data_leader_id) else {
+            return Status::error("scheduler_membership_rejected", "data leader address is missing");
+        };
+        let Some(location) = meta.get(shard_id).location else {
+            return Status::error("rebalance_route_conflict", "shard no longer has a route");
+        };
+        if location.state != crate::meta::MetaEntityState::Normal
+            || !current.members.iter().any(|member| {
+                member.server_addr == location.server_addr
+                    && current.active_replica_ids.contains(&member.replica_id)
+            })
+        {
+            return Status::error("rebalance_route_conflict", "shard route changed during rebalance");
+        }
+        if location.server_addr != leader_addr {
+            let status = meta.reassign_shard_with_reason(shard_id, leader_addr, "rebalance").status;
+            if !status.ok {
+                return status;
+            }
+        }
+        shards.insert(shard_id, ShardLocation {
+            server_addr: leader_addr.to_string(),
+            ..location
+        });
+        Status::ok()
     }
 }
 

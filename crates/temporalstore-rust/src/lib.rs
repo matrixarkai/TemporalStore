@@ -58,6 +58,7 @@ pub mod metaserver_files;
 pub mod metaserver_files_proto;
 pub mod e2e;
 pub mod durability_metrics;
+mod storage_clock;
 pub mod flush_gate;
 pub mod memory_trim;
 pub mod engine;

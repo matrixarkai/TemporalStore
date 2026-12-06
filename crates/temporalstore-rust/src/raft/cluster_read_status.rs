@@ -52,10 +52,17 @@ impl RaftCluster {
         node_id: RaftNodeId,
         command: Command,
     ) -> Result<crate::types::ExecuteResponse, RaftError> {
-        let (shard_id, engine) = {
-            let inner = self.inner.read().expect("raft cluster lock poisoned");
-            (inner.shard_id, readable_replica(&inner, node_id)?.engine.clone())
-        };
+        self.read_from_replica_with_term(node_id, command, None)
+    }
+
+    /// Acquire the engine only if a primary read still owns the term that authorized it.
+    pub fn read_from_replica_with_term(
+        &self,
+        node_id: RaftNodeId,
+        command: Command,
+        leader_term: Option<u64>,
+    ) -> Result<crate::types::ExecuteResponse, RaftError> {
+        let (shard_id, engine) = self.replica_read_engine(node_id, leader_term)?;
         Ok(engine.execute(ExecuteRequest { shard_id, command }))
     }
 
@@ -103,17 +110,39 @@ impl RaftCluster {
         node_id: RaftNodeId,
         commands: Vec<Command>,
     ) -> Result<Vec<crate::types::ExecuteResponse>, RaftError> {
+        self.read_batch_from_replica_with_term(node_id, commands, None)
+    }
+
+    pub fn read_batch_from_replica_with_term(
+        &self,
+        node_id: RaftNodeId,
+        commands: Vec<Command>,
+        leader_term: Option<u64>,
+    ) -> Result<Vec<crate::types::ExecuteResponse>, RaftError> {
         if commands.iter().any(crate::engine::is_write_command) {
             return Err(RaftError::WriteInReplicaReadBatch);
         }
-        let (shard_id, engine) = {
-            let inner = self.inner.read().expect("raft cluster lock poisoned");
-            (inner.shard_id, readable_replica(&inner, node_id)?.engine.clone())
-        };
+        let (shard_id, engine) = self.replica_read_engine(node_id, leader_term)?;
         Ok(commands
             .into_iter()
             .map(|command| engine.execute(ExecuteRequest { shard_id, command }))
             .collect())
+    }
+
+    fn replica_read_engine(
+        &self,
+        node_id: RaftNodeId,
+        leader_term: Option<u64>,
+    ) -> Result<(ShardId, TemporalEngine), RaftError> {
+        let inner = self.inner.read().expect("raft cluster lock poisoned");
+        if let Some(term) = leader_term {
+            if inner.leader_id != node_id || !inner.nodes.get(&node_id).is_some_and(|node| {
+                node.role == RaftRole::Leader && node.current_term == term
+            }) {
+                return Err(RaftError::NotLeader { node_id });
+            }
+        }
+        Ok((inner.shard_id, readable_replica(&inner, node_id)?.engine.clone()))
     }
 
     pub fn leader_id(&self) -> RaftNodeId {

@@ -746,21 +746,39 @@ pub struct GrpcPrimaryRoute {
 struct CachedGrpcPrimaryRoute {
     route: GrpcPrimaryRoute,
     channel: std::sync::OnceLock<tonic::transport::Channel>,
+    read_streams: [tokio::sync::Mutex<Option<protobuf_transport::PointReadStream>>; 4],
+    read_stream_unsupported: std::sync::atomic::AtomicBool,
 }
 
 impl CachedGrpcPrimaryRoute {
     fn new(route: GrpcPrimaryRoute) -> Self {
-        Self { route, channel: std::sync::OnceLock::new() }
+        Self {
+            route,
+            channel: std::sync::OnceLock::new(),
+            read_streams: Default::default(),
+            read_stream_unsupported: Default::default(),
+        }
     }
 }
 
 #[derive(Debug)]
 struct CachedGrpcTableRoutes {
     first_shard_id: ShardId,
+    encoded_group_base: Option<ShardId>,
     shard_count: u64,
     topology_version: u64,
     refreshed_at: Option<Instant>,
     shards: HashMap<ShardId, Arc<CachedGrpcPrimaryRoute>>,
+    raft_shards: std::collections::HashSet<ShardId>,
+}
+
+impl CachedGrpcTableRoutes {
+    fn shard_for_key(&self, key: &str, fallback: ShardId) -> ShardId {
+        if let Some(base) = self.encoded_group_base {
+            return base + ((bucket_id_for_key(key) % self.shard_count) << 24);
+        }
+        shard_id_for_key(key, self.first_shard_id, self.shard_count, fallback)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1217,6 +1235,12 @@ impl TemporalStoreTable {
 
     pub fn shard_id_for_key(&self, key: &str) -> ShardId {
         let options = self.table_options();
+        if options.first_shard_id >= (1 << 40) {
+            let routes = self.client.inner.grpc_routes.read().expect("gRPC route cache lock poisoned");
+            if let Some(table) = routes.get(&self.combined_name).filter(|table| table.encoded_group_base.is_some()) {
+                return table.shard_for_key(key, self.shard_id);
+            }
+        }
         shard_id_for_key(
             key,
             options.first_shard_id,
@@ -1253,7 +1277,7 @@ impl TemporalStoreTable {
             .read()
             .expect("gRPC route cache lock poisoned");
         let table = tables.get(&self.combined_name)?;
-        let shard_id = shard_id_for_key(key, table.first_shard_id, table.shard_count, self.shard_id);
+        let shard_id = table.shard_for_key(key, self.shard_id);
         let route = table.shards.get(&shard_id);
         let route_ttl = self.client.inner.options.route_cache_ttl_ms;
         let ttl = Duration::from_millis(if route.is_some() {
@@ -1267,6 +1291,14 @@ impl TemporalStoreTable {
         Some(route.cloned().ok_or_else(|| {
             ClientError::Status(format!("shard {shard_id} has no gRPC primary"))
         }))
+    }
+
+    fn uses_raft_grpc_route(&self, key: &str) -> bool {
+        let tables = self.client.inner.grpc_routes.read().expect("gRPC route cache lock poisoned");
+        tables.get(&self.combined_name).is_some_and(|table| {
+            let shard_id = table.shard_for_key(key, self.shard_id);
+            table.raft_shards.contains(&shard_id)
+        })
     }
 
     pub fn options(&self) -> TableOptions {
@@ -1574,7 +1606,8 @@ impl TemporalStoreTable {
         if write {
             self.refresh_table_topology_before_write_if_due()?;
         }
-        let shard_id = self.shard_id_for_command(&command);
+        let grpc = self.client.inner.options.meta_grpc_target.is_some();
+        let http_shard = (!grpc).then(|| self.shard_id_for_command(&command));
         let table_options = self.table_options();
         if command_is_dropped(&command, table_options.drop_percent) {
             return Ok(ExecuteResponse {
@@ -1582,15 +1615,12 @@ impl TemporalStoreTable {
                 response: CommandResponse::Empty,
             });
         }
-        let grpc = self.client.inner.options.meta_grpc_target.is_some();
         let force_primary = write || table_options.pin_primary;
         let retry_budget_attempts = retry_attempts_for(&table_options, write);
         let mut attempt = 0;
         let mut topology_refresh_used = false;
         let response = loop {
-            let current = if grpc {
-                self.execute_native_grpc(&command)?
-            } else {
+            let current = if let Some(shard_id) = http_shard {
                 self.client.execute_routed_with_http_and_policy(
                     ExecuteRequest {
                         shard_id,
@@ -1606,6 +1636,8 @@ impl TemporalStoreTable {
                         Some(table_options.preferred_location.as_str())
                     },
                 )?
+            } else {
+                self.execute_native_grpc(&command)?
             };
             let decision = classify_retry_decision(
                 &current.status,

@@ -318,6 +318,11 @@ impl RaftCluster {
         // well ahead of ours, and without this it rejects every append forever while we stay
         // leader at the old term, so it can never rejoin.
         let local_leader_id = inner.leader_id;
+        if inner.nodes.get(&local_leader_id).is_some_and(|leader| {
+            response.term < leader.current_term
+        }) {
+            return Ok(());
+        }
         let confirmed_commit = sent_commit.and_then(|(term, commit)| {
             (response.success
                 && response.term == term
@@ -496,7 +501,7 @@ impl RaftCluster {
         let reorder_window_size = inner.config.reorder_window_size;
         let max_apply_batch_bytes = inner.config.max_apply_batch_bytes;
         let max_inflights_apply_task = inner.config.max_inflights_apply_task.max(1);
-        let (term, matched_index) = {
+        let (term, matched_index, previous_commit, next_commit) = {
             let node = inner
                 .nodes
                 .get_mut(&target_id)
@@ -640,7 +645,6 @@ impl RaftCluster {
                 return Ok(response);
             }
             node.role = RaftRole::Follower;
-            let before_reorder_depth = node.pipeline_state.reorder_queue_depth;
             // Raft Figure 2: commitIndex = min(leaderCommit, index of the last NEW entry
             // in THIS AppendEntries) -- NOT the whole-log tail. A divergent UNCOMMITTED
             // suffix that sits beyond this batch (e.g. an entry from a failed prior-term
@@ -661,9 +665,14 @@ impl RaftCluster {
                     append_entry(node, entry);
                 }
             }
-            node.commit_index = node
-                .commit_index
-                .max(leader_commit.min(last_new_entry_index));
+            let next_commit = node.commit_index.max(leader_commit.min(last_new_entry_index));
+            (node.current_term, last_new_entry_index, node.commit_index, next_commit)
+        };
+        inner.apply_committed_voter_changes(target_id, previous_commit, next_commit, leader_id)?;
+        {
+            let node = inner.nodes.get_mut(&target_id).expect("append target already resolved");
+            node.commit_index = next_commit;
+            let before_reorder_depth = node.pipeline_state.reorder_queue_depth;
             // Only the prefix named by this request was checked against the leader.
             if node.replica_role.can_serve_data() {
                 node.pipeline_state.apply_inflight_tasks =
@@ -705,8 +714,7 @@ impl RaftCluster {
                 .pipeline_state
                 .pre_vote_rejections
                 .saturating_add(u64::from(received_entries == 0 && received_bytes == 0));
-            (node.current_term, last_new_entry_index)
-        };
+        }
         inner.leader_id = leader_id;
         // Proof of life from the leader. A follower's timer loop diffs this to decide
         // whether the leader has gone quiet and it should stand for election.
@@ -820,11 +828,15 @@ impl RaftCluster {
                 reject_reason: Some("candidate_not_voter".to_string()),
             });
         }
+        let target_in_joint_quorum = inner.joint_membership.as_ref().is_some_and(|joint| {
+            joint.old_voters.contains(&request.target_id)
+                || joint.new_voters.contains(&request.target_id)
+        });
         let node = inner
             .nodes
             .get_mut(&request.target_id)
             .ok_or(RaftError::NodeNotFound(request.target_id))?;
-        if !node.replica_role.participates_in_quorum() {
+        if !node.replica_role.participates_in_quorum() && !target_in_joint_quorum {
             node.pipeline_state.election_rejections =
                 node.pipeline_state.election_rejections.saturating_add(1);
             return Ok(VoteResponse {

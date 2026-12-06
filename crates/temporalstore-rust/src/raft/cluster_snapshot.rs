@@ -332,6 +332,7 @@ impl RaftCluster {
                 chunk_index: 0,
                 chunk_count: 1,
                 entries: Vec::new(),
+                membership: snapshot.membership,
                 state_image,
             });
             return Ok(chunks);
@@ -349,6 +350,7 @@ impl RaftCluster {
                 chunk_index: chunk_index as u64,
                 chunk_count: chunk_count as u64,
                 entries: entries.to_vec(),
+                membership: snapshot.membership.clone(),
                 state_image: None,
             });
         }
@@ -421,12 +423,14 @@ impl RaftCluster {
                 last_included_term: request.last_included_term,
                 last_included_index: request.last_included_index,
                 chunks: vec![None; request.chunk_count as usize],
+                membership: request.membership.clone(),
                 state_image: None,
             });
         if pending.shard_id != request.shard_id
             || pending.last_included_term != request.last_included_term
             || pending.last_included_index != request.last_included_index
             || pending.chunks.len() != request.chunk_count as usize
+            || pending.membership != request.membership
         {
             if let Some(node) = inner.nodes.get_mut(&request.target_id) {
                 node.pipeline_state.snapshot_retry_count =
@@ -514,6 +518,7 @@ impl RaftCluster {
                 entries,
                 state_image,
                 state_image_externalized: false,
+                membership: pending.membership,
             },
         );
         {
@@ -617,6 +622,7 @@ impl RaftCluster {
             entries,
             state_image: None,
             state_image_externalized: false,
+            membership: RaftClusterInner::snapshot_voters_at(leader, leader.commit_index),
         })
     }
 
@@ -651,12 +657,14 @@ impl RaftCluster {
                 .filter(|node| node.alive && node.role == RaftRole::Leader)
                 .ok_or(RaftError::LeaderUnavailable)?;
             if leader.applied_index == watermark {
-                return Ok(Some(state_image_snapshot_at(
+                let mut snapshot = state_image_snapshot_at(
                     inner.shard_id,
                     leader,
                     watermark,
                     image,
-                )));
+                );
+                snapshot.membership = RaftClusterInner::snapshot_voters_at(leader, watermark);
+                return Ok(Some(snapshot));
             }
             // Something applied while the build ran, so the image may straddle two states.
             // Drop it and capture again from the newer watermark.
@@ -673,7 +681,9 @@ impl RaftCluster {
             return Ok(None);
         }
         let image = build_state_image(&leader.engine, inner.shard_id)?;
-        Ok(Some(state_image_snapshot_at(inner.shard_id, leader, leader.applied_index, image)))
+        let mut snapshot = state_image_snapshot_at(inner.shard_id, leader, leader.applied_index, image);
+        snapshot.membership = RaftClusterInner::snapshot_voters_at(leader, leader.applied_index);
+        Ok(Some(snapshot))
     }
 
     /// Test hook: how many indexes a node's applied SET holds, and whether one specific index
@@ -821,6 +831,7 @@ impl RaftCluster {
             entries: Vec::new(),
             state_image: Some(image),
             state_image_externalized: false,
+            membership: None,
         };
         #[cfg(test)]
         self.perform_armed_follower_window_interleaving(node_id, watermark);
@@ -839,6 +850,7 @@ impl RaftCluster {
         }
         snapshot.last_included_term =
             node_term_at_log_or_snapshot_index(node, watermark).unwrap_or(node.current_term);
+        snapshot.membership = RaftClusterInner::snapshot_voters_at(node, watermark);
         publish_snapshot_state(node, snapshot, rebuilt);
         inner.persist_configured_wal()?;
         Ok(Some(RaftSnapshotTriggerReport {
@@ -1318,6 +1330,10 @@ impl RaftCluster {
             });
         }
         let external_snapshot_ref = snapshot.external_snapshot_ref.clone();
+        let membership = snapshot.membership.clone().filter(|_| inner.local_node_id == Some(node_id));
+        if let Some(membership) = &membership {
+            inner.validate_snapshot_voters(membership)?;
+        }
         {
             let node = inner
                 .nodes
@@ -1367,6 +1383,9 @@ impl RaftCluster {
             node.applied_index = snapshot.last_included_index;
             node.max_applied_index = node.max_applied_index.max(snapshot.last_included_index);
             node.installed_snapshot = Some(snapshot);
+        }
+        if let Some(membership) = membership {
+            inner.install_snapshot_voters(membership);
         }
         if let Some(snapshot_ref) = external_snapshot_ref {
             inner.latest_external_snapshot_ref = Some(snapshot_ref);
@@ -1642,7 +1661,7 @@ fn build_installed_engine(
             engine.execute_raft_apply_at(
                 ExecuteRequest {
                     shard_id: entry.shard_id,
-                    command: entry.command.clone(),
+                    command: storage_apply_command(&entry.command),
                 },
                 Some(entry.leader_time_ms),
             );
@@ -1788,5 +1807,6 @@ fn state_image_snapshot_at(
         entries: Vec::new(),
         state_image: Some(image),
         state_image_externalized: false,
+        membership: None,
     }
 }

@@ -9109,10 +9109,7 @@ fn current_time_ms() -> u64 {
         }
         if let Some(clock) = crate::test_clock::now_ms() { return clock; }
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default()
+    crate::storage_clock::unix_ms()
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {

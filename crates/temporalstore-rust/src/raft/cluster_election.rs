@@ -5,6 +5,17 @@
 use super::*;
 
 impl RaftCluster {
+    pub(super) fn voter_quorum_reached(&self, acknowledgements: &BTreeSet<RaftNodeId>) -> bool {
+        let inner = self.inner.read().expect("raft cluster lock poisoned");
+        let quorum = |voters: &[RaftNodeId]| {
+            voters.iter().filter(|id| acknowledgements.contains(id)).count() >= majority(voters.len())
+        };
+        if let Some(joint) = &inner.joint_membership {
+            quorum(&joint.old_voters) && quorum(&joint.new_voters)
+        } else {
+            quorum(&inner.voting_node_ids())
+        }
+    }
     /// Monotonic counter of AppendEntries accepted from a leader. A follower that sees
     /// it stall for an election timeout concludes the leader is gone.
     pub fn leader_contact_epoch(&self) -> u64 {
@@ -106,7 +117,25 @@ impl RaftCluster {
     }
 
     pub fn prepare_campaign(&self, candidate_id: RaftNodeId) -> Result<VoteRequest, RaftError> {
+        self.prepare_campaign_at_term(candidate_id, None)
+    }
+
+    pub(super) fn prepare_campaign_at_term(
+        &self,
+        candidate_id: RaftNodeId,
+        handoff: Option<(RaftNodeId, u64)>,
+    ) -> Result<VoteRequest, RaftError> {
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
+        if let Some((leader_id, term)) = handoff {
+            // A follower can learn a higher term before it learns the new leader.
+            // Validate its own term under the lock that records the campaign.
+            if inner.leader_id != leader_id
+                || !inner.nodes.get(&leader_id).is_some_and(|leader| leader.current_term == term)
+                || !inner.nodes.get(&candidate_id).is_some_and(|candidate| candidate.current_term == term)
+            {
+                return Err(RaftError::InvalidConfig("stale leadership handoff".to_owned()));
+            }
+        }
         if inner.config.prohibits_election {
             return Err(RaftError::ElectionProhibited);
         }

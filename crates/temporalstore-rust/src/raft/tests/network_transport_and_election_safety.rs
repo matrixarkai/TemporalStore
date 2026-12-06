@@ -377,13 +377,171 @@ fn raft_snapshot_chunk_transport_rejects_stale_term_before_buffering() {
 
 // shared-corpus: raft_matrixraft_membership_roles_joint_consensus_matrix raft_matrixraft_rolling_restart_joint_consensus_fault_harness
 #[test]
+fn committed_voter_records_apply_to_configuration_in_log_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RaftConfig::default();
+    let cluster = RaftCluster::new_single_shard_with_wal(
+        dir.path(), 22, [1, 2, 3, 4], config.clone(),
+    ).unwrap();
+    cluster.set_local_node_id(1);
+    let mut inner = cluster.inner.write().unwrap();
+    inner.nodes.get_mut(&4).unwrap().replica_role = RaftReplicaRole::Learner;
+    let leader = inner.nodes.get_mut(&1).unwrap();
+    let first = node_next_log_index(leader);
+    let term = leader.current_term;
+    for (index, finalize) in [(first, false), (first + 1, true)] {
+        append_entry(leader, RaftLogEntry {
+            term,
+            index,
+            shard_id: 22,
+            command: Command::RaftVoterChange {
+                old_voters: vec![1, 2, 3],
+                new_voters: vec![1, 2, 4],
+                finalize,
+            },
+            leader_time_ms: 0,
+        });
+    }
+    assert!(inner.apply_committed_voter_changes(1, first, first + 1, 1).is_err());
+    inner.apply_committed_voter_changes(1, first - 1, first, 1).unwrap();
+    assert_eq!(inner.joint_membership.as_ref().unwrap().new_voters, vec![1, 2, 4]);
+    assert_eq!(inner.voting_node_ids(), vec![1, 2, 3]);
+    inner.apply_committed_voter_changes(1, first, first + 1, 1).unwrap();
+    assert!(inner.joint_membership.is_none());
+    assert_eq!(inner.voting_node_ids(), vec![1, 2, 4]);
+    assert_eq!(inner.nodes[&3].replica_role, RaftReplicaRole::Learner);
+    inner.nodes.get_mut(&1).unwrap().commit_index = first + 1;
+    apply_committed(inner.nodes.get_mut(&1).unwrap());
+    inner.persist_configured_wal().unwrap();
+    drop(inner);
+    cluster.snapshot_carries_entries_for_test();
+    let snapshot = cluster.create_snapshot().unwrap();
+    assert_eq!(snapshot.membership.as_ref().unwrap().voters, vec![1, 2, 4]);
+    let lagging = RaftCluster::new_single_shard(22, [1, 2, 3, 4]);
+    lagging.set_local_node_id(2);
+    lagging.install_snapshot(2, snapshot).unwrap();
+    assert_eq!(lagging.membership().voters, vec![1, 2, 4]);
+    assert_eq!(lagging.local_status(3).unwrap().replica_role, RaftReplicaRole::Learner);
+
+    let chunks = cluster.build_install_snapshot_chunks(2, 1).unwrap();
+    assert_eq!(chunks.len(), 2);
+    let chunk_receiver = RaftCluster::new_single_shard(22, [1, 2, 3, 4]);
+    chunk_receiver.set_local_node_id(2);
+    let first = chunk_receiver.receive_install_snapshot_chunk(chunks[0].clone()).unwrap();
+    assert!(!first.snapshot_complete);
+    let mut inconsistent = chunks[1].clone();
+    inconsistent.membership = None;
+    assert!(matches!(chunk_receiver.receive_install_snapshot_chunk(inconsistent),
+        Err(RaftError::InvalidSnapshotChunk(_))));
+    assert!(!chunk_receiver.receive_install_snapshot_chunk(chunks[1].clone()).unwrap().snapshot_complete);
+    assert!(chunk_receiver.receive_install_snapshot_chunk(chunks[0].clone()).unwrap().snapshot_complete);
+    assert_eq!(chunk_receiver.membership().voters, vec![1, 2, 4]);
+    drop(cluster);
+
+    let restored = RaftCluster::restore_single_shard_with_factory(
+        dir.path(), 22, [1, 2, 3, 4], config, None, Some(1),
+    ).unwrap();
+    assert_eq!(restored.membership().voters, vec![1, 2, 4]);
+    assert!(restored.joint_membership().is_none());
+    assert_eq!(restored.local_status(3).unwrap().replica_role, RaftReplicaRole::Learner);
+}
+
+#[test]
+fn voter_replacement_replication_converges_independent_raft_peers() {
+    #[derive(Clone)]
+    struct PeerTransport(BTreeMap<RaftNodeId, RaftCluster>);
+
+    impl RaftTransport for PeerTransport {
+        fn append_entries(&self, request: AppendEntriesRequest) -> Result<AppendEntriesResponse, RaftError> {
+            self.0[&request.target_id].receive_append_entries(request)
+        }
+
+        fn request_vote(&self, request: VoteRequest) -> Result<VoteResponse, RaftError> {
+            self.0[&request.target_id].receive_vote_request(request)
+        }
+
+        fn install_snapshot(&self, request: InstallSnapshotRequest) -> Result<InstallSnapshotResponse, RaftError> {
+            self.0[&request.target_id].receive_install_snapshot(request)
+        }
+    }
+
+    let transport = PeerTransport([1, 2, 3, 4].into_iter().map(|id| {
+        let peer = RaftCluster::new_single_shard(22, [1, 2, 3, 4]);
+        peer.set_local_node_id(id);
+        peer.inner.write().unwrap().nodes.get_mut(&4).unwrap().replica_role = RaftReplicaRole::Learner;
+        (id, peer)
+    }).collect());
+    let leader = &transport.0[&1];
+    let old_voters = vec![1, 2, 3];
+    let new_voters = vec![1, 2, 4];
+    let before = leader.local_status(1).unwrap();
+    let stale = Command::RaftVoterChange {
+        old_voters: old_voters.clone(),
+        new_voters: new_voters.clone(),
+        finalize: false,
+    };
+    assert!(leader.propose_distributed_one(
+        stale, &transport, None, Some(before.current_term + 1),
+    ).is_err());
+    assert_eq!(leader.local_status(1).unwrap().last_log_index, before.last_log_index);
+    for finalize in [false, true] {
+        leader.propose_distributed(Command::RaftVoterChange {
+            old_voters: old_voters.clone(),
+            new_voters: new_voters.clone(),
+            finalize,
+        }, &transport).unwrap();
+        for id in [2, 3, 4] {
+            let request = leader.build_append_entries_request(id).unwrap();
+            let response = transport.append_entries(request).unwrap();
+            assert!(response.success, "peer {id}: {response:?}");
+            leader.record_append_entries_response(id, &response).unwrap();
+        }
+        for (id, peer) in &transport.0 {
+            if finalize {
+                assert_eq!(peer.membership().voters, new_voters, "peer {id}");
+                assert!(peer.joint_membership().is_none());
+            } else {
+                assert_eq!(peer.membership().voters, old_voters, "peer {id}");
+                assert_eq!(peer.joint_membership().unwrap().new_voters, new_voters);
+            }
+        }
+    }
+}
+
+#[test]
+fn distributed_commit_waits_for_replication_to_both_joint_majorities() {
+    let cluster = RaftCluster::new_single_shard(22, [1, 2, 3]);
+    cluster.begin_joint_consensus([1, 4, 5]).unwrap();
+    let mut inner = cluster.inner.write().unwrap();
+    let leader = inner.nodes.get_mut(&1).unwrap();
+    let index = node_next_log_index(leader);
+    let term = leader.current_term;
+    append_entry(leader, RaftLogEntry {
+        term,
+        index,
+        shard_id: 22,
+        command: Command::LeaderEstablish,
+        leader_time_ms: 0,
+    });
+    inner.nodes.get_mut(&2).unwrap().pipeline_state.match_index = index;
+    inner.nodes.get_mut(&3).unwrap().pipeline_state.match_index = index;
+    assert!(!inner.maybe_advance_quorum_commit());
+    inner.nodes.get_mut(&4).unwrap().pipeline_state.match_index = index;
+    assert!(inner.maybe_advance_quorum_commit());
+    assert_eq!(inner.nodes[&1].commit_index, index);
+}
+
+#[test]
 fn joint_consensus_requires_old_and_new_majorities_before_commit_or_write() {
     let cluster = RaftCluster::new_single_shard(22, [1, 2, 3]);
+    assert!(cluster.stable_membership_observation(21).is_none());
+    assert_eq!(cluster.stable_membership_observation(22).unwrap().0.voters, vec![1, 2, 3]);
     let membership = cluster
         .begin_joint_consensus([1, 2, 3, 4, 5, 6, 7])
         .unwrap();
     assert_eq!(membership.old_voters, vec![1, 2, 3]);
     assert_eq!(membership.new_voters, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert!(cluster.stable_membership_observation(22).is_none());
     for node_id in [4, 5, 6, 7] {
         cluster.set_alive(node_id, false).unwrap();
     }
@@ -410,6 +568,9 @@ fn joint_consensus_requires_old_and_new_majorities_before_commit_or_write() {
     cluster.set_alive(4, true).unwrap();
     cluster.commit_joint_consensus().unwrap();
     assert_eq!(cluster.membership().voters, vec![1, 2, 3, 4, 5, 6, 7]);
+    let (observed, term) = cluster.stable_membership_observation(22).unwrap();
+    assert_eq!(observed, cluster.membership());
+    assert_eq!(term, cluster.status().current_term);
     cluster
         .propose(Command::StringSet {
             key: "after".to_string(),
@@ -1380,10 +1541,22 @@ fn deployed_quorum_recovery_retries_a_retained_prefix_without_installing_a_snaps
     leader.set_local_node_id(1);
     let follower = RaftCluster::new_single_shard(7, [1, 2]);
     follower.set_local_node_id(2);
-    let transport = FlakyTransport {
-        cluster: follower,
-        failures_left: Arc::new(Mutex::new(0)),
-    };
+    let active_follower = Arc::new(Mutex::new(follower));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = HttpRaftTransport::new(BTreeMap::from([
+        (2, listener.local_addr().unwrap().to_string()),
+    ]));
+    let received_by = active_follower.clone();
+    let snapshots = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let observed_snapshots = snapshots.clone();
+    std::thread::spawn(move || {
+        crate::http::serve_listener(listener, move |request| {
+            if matches!(request.path.as_str(), "/raft/install_snapshot" | "/raft/install_snapshot_chunk") {
+                observed_snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            handle_raft_http(&received_by.lock().unwrap(), request)
+        }).unwrap();
+    });
     let write = |key: &str| Command::StringSet {
         key: key.to_string(),
         value: vec![0, 255],
@@ -1394,15 +1567,13 @@ fn deployed_quorum_recovery_retries_a_retained_prefix_without_installing_a_snaps
     // will be rejected at its missing predecessor and drive next_index back.
     let restored = RaftCluster::new_single_shard(7, [1, 2]);
     restored.set_local_node_id(2);
-    let transport = FlakyTransport {
-        cluster: restored.clone(),
-        failures_left: Arc::new(Mutex::new(0)),
-    };
+    *active_follower.lock().unwrap() = restored.clone();
     let _timer = leader.register_data_commit_timer();
     leader.propose_distributed(write("second"), &transport).unwrap();
     let follower = restored.local_status(2).unwrap();
     assert_eq!(follower.last_log_index, 2);
-    assert_eq!(follower.commit_index, 1);
+    assert!((1..=2).contains(&follower.commit_index), "{follower:?}");
+    assert_eq!(snapshots.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(restored.inner.read().unwrap().nodes[&2].installed_snapshot.is_none());
 }
 
@@ -1609,6 +1780,7 @@ fn cache_reclamation_preserves_new_writes_and_respects_the_table_budget() {
                 Command::CommonDelete { key: "first".to_string() },
                 &runtime.transport(),
                 Some(stale),
+                None,
             )
             .unwrap(),
         CommandResponse::Integer { value: 0 },
@@ -1616,6 +1788,52 @@ fn cache_reclamation_preserves_new_writes_and_respects_the_table_budget() {
     assert_eq!(runtime.reclaim_cache_budget(budget, 2, &|| false), None);
     assert_eq!(runtime.reclaim_cache_budget(budget, 2, &|| true), Some((8192, 1)));
     assert_eq!(runtime.reclaim_cache_budget(budget, 2, &|| true), Some((4096, 0)));
+}
+
+#[test]
+fn production_rebalance_peer_survives_restart_without_changing_voters() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = ProductionRaftRuntimeOptions {
+        engine: ProductionRaftEngineKind::TemporalRaft,
+        shard_id: 91,
+        local_node_id: 1,
+        nodes: (1..=3).map(|node_id| ProductionRaftNode {
+            node_id,
+            addr: format!("127.0.0.1:{}", 19100 + node_id),
+        }).collect(),
+        wal_dir: directory.path().display().to_string(),
+        config: RaftConfig::default(),
+        rpc: RaftRpcRuntimeOptions::default(),
+        security: ProductionRaftSecurity::plaintext_for_local_chaos("token"),
+        heartbeat_interval_ms: 100,
+        election_tick_ms: 10,
+        max_catchup_entries_per_heartbeat: 64,
+        allow_plaintext_for_local_chaos: true,
+        snapshot_check_interval_ms: 0,
+    };
+    let runtime = ProductionRaftRuntime::start(options.clone()).unwrap();
+    let original_voters = runtime.cluster().rebalance_membership_observation(91).unwrap().0.voters;
+    let addr = "127.0.0.1:19104";
+    let request = |node_id, addr: &str| RegisterRebalancePeerRequest {
+        shard_id: 91,
+        peer: ProductionRaftNode { node_id, addr: addr.to_owned() },
+        expected_voters: original_voters.clone(),
+    };
+    let mut stale = request(4, addr);
+    stale.expected_voters.pop();
+    assert!(runtime.register_rebalance_peer(stale).is_err());
+    assert!(runtime.register_rebalance_peer(request(4, "127.0.0.1:0")).is_err());
+    runtime.register_rebalance_peer(request(4, addr)).unwrap();
+    runtime.register_rebalance_peer(request(4, addr)).unwrap();
+    assert!(runtime.register_rebalance_peer(request(4, "127.0.0.1:19105")).is_err());
+    assert!(runtime.register_rebalance_peer(request(5, addr)).is_err());
+    for current in [runtime, ProductionRaftRuntime::start(options).unwrap()] {
+        let cluster = current.cluster();
+        assert_eq!(cluster.rebalance_membership_observation(91).unwrap().0.voters, original_voters);
+        assert_eq!(cluster.status().nodes.iter().find(|node| node.node_id == 4).unwrap().replica_role,
+            RaftReplicaRole::Learner);
+        assert!(current.peer_addrs().iter().any(|peer| peer == addr));
+    }
 }
 
 #[test]

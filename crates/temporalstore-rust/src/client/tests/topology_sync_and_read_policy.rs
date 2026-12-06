@@ -7,6 +7,56 @@ use super::*;
 use super::helpers::*;
 
 #[test]
+fn grpc_primary_uses_the_advertised_encoded_group_across_refresh() {
+    use crate::meta::{DataRaftRoute, MetaEntityState, TableMetaInfo, TableShard};
+    use crate::partition_id::PartitionId;
+
+    let client = TemporalStoreClient::new("127.0.0.1:17003");
+    let table = client.open_table("ns", "units", TableOptions::default());
+    let topology = TableMetaInfo {
+        table_id: 7,
+        namespace: "ns".into(),
+        table_name: "units".into(),
+        state: MetaEntityState::Normal,
+        topology_version: 3,
+        first_shard_id: 1,
+        shard_count: 2,
+        replica_count: 3,
+        partition_version: 0,
+        serving_options: Default::default(),
+    };
+    let shards = [0, 1].map(|partition| {
+        let shard_id = PartitionId::new(7, partition, 3, 0).unwrap().id();
+        TableShard {
+            shard_id,
+            start_bucket: 0,
+            end_bucket: 0,
+            primary: None,
+            replicas: Vec::new(),
+            primary_endpoint: None,
+            replica_endpoints: Vec::new(),
+            load_version: 0,
+            raft_route: Some(DataRaftRoute {
+                endpoint: Some(ServerEndpoint {
+                    server_addr: format!("node-{partition}"),
+                    grpc_addr: Some(format!("node-{partition}:9000")),
+                    location: String::new(),
+                }),
+                load_version: 9,
+            }),
+        }
+    });
+    client.update_grpc_routes("ns/units", &topology, &shards, false);
+    client.update_grpc_routes("ns/units", &topology, &[], true);
+    for key in ["alpha", "beta", "gamma", "delta"] {
+        let index = (bucket_id_for_key(key) % 2) as usize;
+        let primary = table.resolve_grpc_primary(key).unwrap();
+        assert_eq!(primary.shard_id, shards[index].shard_id);
+        assert_eq!(primary.address, format!("node-{index}:9000"));
+    }
+}
+
+#[test]
 fn grpc_primary_follows_raft_leadership_and_ignores_stale_topology() {
     use crate::meta::{DataRaftRoute, MetaEntityState, TableMetaInfo, TableShard};
 

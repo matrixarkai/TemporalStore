@@ -907,10 +907,17 @@ message WalStorageApplyFence {
 // The modelled arms exist because they carry the bulk of the bytes: their payloads are byte
 // strings, which a text encoding inflates roughly threefold. Every other command uses
 // `verbatim`, which holds exactly the bytes the previous encoding produced.
+message WalRaftVoterChange {
+  repeated uint64 old_voters = 1;
+  repeated uint64 new_voters = 2;
+  bool finalize = 3;
+}
+
 message WalCommand {
   oneof kind {
     StringSet string_set = 1;
     HashSet hash_set = 2;
+    WalRaftVoterChange raft_voter_change = 3;
     // Every command the two arms above do not carry field by field, in the SDK's own protobuf
     // encoding (a `Command` message).
     bytes sdk_command = 99;
@@ -983,6 +990,12 @@ message WalInstalledSnapshot {
   // True when the image lives in its own file beside the log rather than inside this record.
   bool state_image_externalized = 8;
   uint32 format_version = 9;
+  WalSnapshotMembership membership = 10;
+}
+
+message WalSnapshotMembership {
+  repeated uint64 voters = 1;
+  WalJointMembership joint = 2;
 }
 
 message WalPipelineState {
@@ -2695,6 +2708,7 @@ message MfMetaSnapshot {
   map<string, uint64> frozen_since_ms = 15;
   repeated MfTopologyChangeEvent topology_events = 16;
   MfReservedNames reserved_names = 17;
+  map<uint64, uint64> data_raft_shards = 18;
 }
 
 message MfTaskSchedulerSnapshot {
@@ -3084,6 +3098,7 @@ message MfShardCanonicalStorageStats {
 message MfDataRaftShardRole {
   uint64 term = 1;
   bool is_leader = 2;
+  bool is_learner = 3;
 }
 
 message MfMembershipUpdateTaskPlan {
