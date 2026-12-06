@@ -297,14 +297,14 @@ impl TemporalEngine {
         };
         let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
         // The on-disk bucket supplies the owner's filing. Never infer it using the target range.
-        let mut filed = std::collections::BTreeMap::new();
+        let mut filed = std::collections::BTreeMap::<(&str, &str, LiveBlockKey), u32>::new();
         let mut named_tombstones = BTreeSet::new();
         for entry in entries.iter().filter(|entry| is_wal_resident(entry.address.block_slab_id())) {
             let Some(owner) = entry.filed_bucket() else { return Err(bad("resident block has no filed owner")); };
             if entry.address.block_slab_id() != crate::engine::HOT_BLOCK_SLAB_ID {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
-            let identity = (entry.kind.as_str().to_owned(), entry.object_key.to_string(), live_block_key(&entry.address));
+            let identity = (entry.kind.as_str(), entry.object_key.as_ref(), live_block_key(&entry.address));
             if entry.deleted {
                 if !named_tombstones.insert((owner, identity)) {
                     return Err(bad("duplicate named resident tombstone"));
@@ -341,7 +341,7 @@ impl TemporalEngine {
                     {
                         return Err(bad("resident tombstone disagrees with its model, address or deletion state"));
                     }
-                    raw_tombstones.insert((*owner, (kind.to_owned(), row.object_key.to_string(), address)));
+                    raw_tombstones.insert((*owner, (kind, row.object_key.as_ref(), address)));
                     if retain_tombstones {
                         tombstone_blocks.push((*owner, kind, row, address));
                     }
@@ -357,7 +357,7 @@ impl TemporalEngine {
             return Err(bad("resident live and deleted inventories disagree"));
         }
         let named: BTreeSet<_> = filed.iter()
-            .map(|((kind, _, address), owner)| (*owner, kind.as_str(), *address)).collect();
+            .map(|((kind, _, address), owner)| (*owner, *kind, *address)).collect();
         if raw != named {
             return Err(bad("resident block inventory differs from named bucket rows"));
         }
@@ -412,23 +412,32 @@ impl TemporalEngine {
             }
         }
         let mut models = Vec::new();
+        let mut unfiled_model = false;
         crate::engine::storage_bucket_internals::visit_model_live_blocks(
             restored, ModelWalkTally::WholeShardEntries,
             |_, address| is_wal_resident(address.block_slab_id()),
             |kind, key, field, address| {
-                let key = key.as_str();
                 let locator = live_block_key(address);
-                if matches!(kind.as_str(), "hash" | "set" | "zset" | "list" | "feature") {
-                    if let Some(names) = selectors.remove(&(kind.as_str(), key.to_owned(), locator)) {
+                // Borrow the captured inventory's names rather than copying a key per resident row.
+                let Some(((kind, key, _), owner)) = filed.get_key_value(&(kind.as_str(), key.as_str(), locator)) else {
+                    unfiled_model = true;
+                    return;
+                };
+                let (kind, key) = (*kind, *key);
+                if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
+                    if let Some(names) = selectors.remove(&(kind, key.to_owned(), locator)) {
                         for name in names {
-                            models.push((kind.as_str().to_owned(), key.to_owned(), Some(name), locator));
+                            models.push((*owner, kind, key, Some(name), locator));
                         }
                     }
                     return;
                 }
-                models.push((kind.as_str().to_owned(), key.to_owned(), field.map(str::to_owned), locator));
+                models.push((*owner, kind, key, field.map(str::to_owned), locator));
             },
         );
+        if unfiled_model {
+            return Err(bad("dump contains an unsupported or inconsistent resident binding"));
+        }
         if !selectors.is_empty() {
             return Err(bad("resident model selectors are outside the block inventory"));
         }
@@ -436,9 +445,8 @@ impl TemporalEngine {
         let mut expected_placements = BTreeSet::new();
         let mut requirements = std::collections::BTreeMap::<u64, Vec<_>>::new();
         let mut floor = u64::MAX;
-        for (kind, key, field, locator) in models {
-            let Some(&owner) = filed.get(&(kind.clone(), key.clone(), locator)) else { return Err(bad("dump contains an unsupported or inconsistent resident binding")); };
-            let object = stable_block_object_id(shard_id, &kind, &key);
+        for (owner, kind, key, field, locator) in models {
+            let object = stable_block_object_id(shard_id, kind, key);
             let registration = if kind == "feature" { None } else { field.as_deref() };
             let folded = block_in_wal::wal_resident_key(object, registration);
             let logical = restored.wal_resident_blocks.get(&folded);
@@ -460,7 +468,7 @@ impl TemporalEngine {
             if placement.sequence == 0 || placement.sequence > anchor {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
-            found.insert((kind.clone(), key.clone(), locator));
+            found.insert((kind, key, locator));
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
                 requirements.entry(placement.log_id).or_default().push(
@@ -493,7 +501,7 @@ impl TemporalEngine {
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
                 requirements.entry(placement.log_id).or_default().push((
-                    placement.sequence, owner, object, kind.to_owned(), key.to_owned(),
+                    placement.sequence, owner, object, kind, key,
                     Some(field.to_owned()), locator, true,
                 ));
             }
@@ -586,7 +594,7 @@ impl TemporalEngine {
                         let matches = outcomes.at(locator).filter(|item| {
                             item.deleted && item.meta && item.object_id == *object
                                 && item.routing_bucket == outcome_bucket
-                                && item.kind.as_str() == kind.as_str()
+                                && item.kind.as_str() == *kind
                                 && item.object_key == *key
                                 && item.element_name.as_deref() == Some(name)
                         }).count();
@@ -598,13 +606,13 @@ impl TemporalEngine {
                         }
                         continue;
                     }
-                    let packed = if kind == "hash" && block.element_name.is_none() {
+                    let packed = if *kind == "hash" && block.element_name.is_none() {
                         Some(packed_hashes.entry(*row).or_insert_with(|| packed_hash_selectors(block))
                             .as_ref().ok_or_else(|| bad("invalid packed Hash field inventory"))?)
                     } else {
                         None
                     };
-                    let matches_field = if kind == "feature" {
+                    let matches_field = if *kind == "feature" {
                         let timestamps = feature_points.entry(*row).or_insert_with(|| {
                             let super::state::PackedFeatureBlockDecode::Packed(points) =
                                 super::packed_blocks::decode_feature_block_strict(&block.bytes)
@@ -629,7 +637,7 @@ impl TemporalEngine {
                             &record, block, kind, field.as_deref(),
                         ),
                     }};
-                    let score = if kind == "zset" {
+                    let score = if *kind == "zset" {
                         let name = field.as_ref().ok_or_else(|| bad("missing resident Zset member"))?;
                         Some(zset_scores.get(&(*object, *locator, name.clone()))
                             .ok_or_else(|| bad("missing resident Zset score"))?)
@@ -638,10 +646,10 @@ impl TemporalEngine {
                     };
                     let mut matching_items = outcomes.at(locator).filter(|item| {
                         !item.deleted && !item.meta && item.object_id == *object
-                            && item.routing_bucket == *owner && item.kind.as_str() == kind.as_str()
+                            && item.routing_bucket == *owner && item.kind.as_str() == *kind
                             && item.object_key == *key
                             && score.is_none_or(|score| item.value.as_deref() == Some(score.as_slice()))
-                            && (kind != "feature" || item.element_name.is_some())
+                            && (*kind != "feature" || item.element_name.is_some())
                             && item.element_name.as_deref().is_none_or(|name| {
                                 match packed {
                                     Some((first, _)) => first == name,
@@ -661,7 +669,7 @@ impl TemporalEngine {
                     // only that semantically identical historical pair. An
                     // outcome claiming the same address or list position
                     // cannot hide by disagreeing on one filtered attribute.
-                    let uniquely_bound = if kind == "list" {
+                    let uniquely_bound = if *kind == "list" {
                         // Every outcome at the address, plus every List outcome naming the same
                         // position elsewhere: the union, so none is counted twice.
                         let candidates = outcomes.at(locator).count()
@@ -1943,5 +1951,50 @@ mod tests {
             .err().expect("empty selection bypassed verification of the tampered frame");
         assert_eq!(error.code, "slot_dump_invalid_wal_binding");
         assert_eq!(source.wal_resident_block_count(1), 2);
+    }
+
+    #[cfg(feature = "alloc-probe")]
+    #[test]
+    fn resident_inventory_validation_borrows_captured_owner_names() {
+        const COUNT: usize = 512;
+        let root = tempfile::tempdir().unwrap();
+        let source = engine_at(root.path());
+        source.load_shard(1);
+        source.wal_store.disable_background_flush_for_test();
+        assert!(source.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        for item in 0..COUNT {
+            let key = format!("resident-{item:04}-{}", "k".repeat(4096));
+            assert!(source.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringSet { key, value: vec![7; 64] },
+            }).status.ok);
+        }
+        source.wal_store.flush(1).unwrap();
+        let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
+        let state = crate::engine::decode_index_bytes(crate::engine::installable_image(&manifest).unwrap()).unwrap();
+        let entries = crate::engine::storage_bucket_internals::collect_live_block_entries(&state);
+        assert_eq!(entries.len(), COUNT);
+        assert!(entries.iter().all(|entry| crate::wal_record::is_wal_resident(entry.address.block_slab_id())));
+        let names_bytes: usize = entries.iter().map(|entry| entry.object_key.len()).sum();
+        let no_frames = BTreeSet::new();
+        let before = source.wal_store.stats_without_rescan(1);
+        let probe = crate::alloc_probe::ThreadAllocationProbe::start();
+        let proof = source.read_local_dump_wal_dependencies_scoped(
+            1, manifest.wal_sequence, &state, &entries, DumpWalSource::RecoveryCapture, Some(&no_frames),
+        ).unwrap().unwrap();
+        let (_, borrowed_bytes) = probe.stop_with_bytes();
+        assert!(proof.commitments.is_empty());
+        assert!(proof.floor().is_some());
+        let after = source.wal_store.stats_without_rescan(1);
+        assert_eq!(after.reads, before.reads, "inventory accounting unexpectedly read frame payloads");
+        let control = crate::alloc_probe::ThreadAllocationProbe::start();
+        let owned: Vec<String> = entries.iter().map(|entry| entry.object_key.to_string()).collect();
+        std::hint::black_box(&owned);
+        let (_, owned_bytes) = control.stop_with_bytes();
+        assert!(owned_bytes >= names_bytes as u64, "the owned-name control allocated no key bytes");
+        assert!(borrowed_bytes < names_bytes as u64,
+            "inventory validation copied a key corpus: {borrowed_bytes} >= {names_bytes}");
+        assert_eq!(owned.len(), COUNT);
     }
 }
