@@ -27,7 +27,6 @@ pub(super) struct CacheLib {
     device_writes: unsafe extern "C" fn(Handle) -> u64,
     #[cfg(test)]
     flush_nvm: Option<unsafe extern "C" fn(Handle) -> bool>,
-    #[cfg(test)]
     device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
     _library: Library,
     _dir: tempfile::TempDir,
@@ -79,7 +78,6 @@ impl CacheLib {
         let flush_nvm = unsafe { library.get(b"ts_cachelib_v1_flush_nvm\0") }
             .ok()
             .map(|symbol| *symbol);
-        #[cfg(test)]
         let device_bytes = unsafe { library.get(b"ts_cachelib_v1_device_bytes\0") }
             .ok()
             .map(|symbol| *symbol);
@@ -113,7 +111,6 @@ impl CacheLib {
             device_writes,
             #[cfg(test)]
             flush_nvm,
-            #[cfg(test)]
             device_bytes,
             _library: library,
             _dir: dir,
@@ -178,7 +175,6 @@ impl CacheLib {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn device_bytes(&self) -> Option<(f64, f64)> {
         let poll = self.device_bytes?;
         let (mut read, mut written) = (0.0, 0.0);
