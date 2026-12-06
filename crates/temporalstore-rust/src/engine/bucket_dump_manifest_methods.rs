@@ -271,6 +271,29 @@ pub(super) fn retirement_tally_in_test() -> RetirementTally {
 }
 
 impl TemporalEngine {
+    pub(super) fn commit_dump_wal_prefix(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Result<(), Status> {
+        #[cfg(test)]
+        let (skip_barrier, sync_the_tail) = (
+            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
+            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
+        );
+        #[cfg(not(test))]
+        let (skip_barrier, sync_the_tail) = (false, false);
+        if sync_the_tail {
+            self.wal_store.flush(shard_id).map(|_| ())
+        } else if skip_barrier {
+            Ok(())
+        } else {
+            self.wal_store.commit_barrier(shard_id, sequence)
+        }.map_err(|err| {
+            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
+        })
+    }
+
     /// Remove only fallback placements that the captured physical image makes redundant.
     pub(super) fn prepare_checkpoint_wal_retirements(
         &self,
@@ -489,7 +512,7 @@ impl TemporalEngine {
                 })?;
             }
             if let Some(pages) = string_pages {
-                self.publish_prepared_resident_string_pages(pages);
+                self.publish_prepared_resident_string_pages(pages)?;
             }
         }
         dump_phases.enter("dump: capture checkpoint (clone under read guard)");
@@ -655,23 +678,7 @@ impl TemporalEngine {
         // after the lock is released -- so the anchor can be a record whose group write is still
         // in flight. The barrier then waits for that write and syncs nothing of its own. When
         // everything up to the anchor is already durable it returns at once.
-        #[cfg(test)]
-        let (skip_barrier, sync_the_tail) = (
-            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
-            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
-        );
-        #[cfg(not(test))]
-        let (skip_barrier, sync_the_tail) = (false, false);
-        if sync_the_tail {
-            self.wal_store.flush(shard_id).map(|_| ())
-        } else if skip_barrier {
-            Ok(())
-        } else {
-            self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
-        }
-        .map_err(|err| {
-            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
-        })?;
+        self.commit_dump_wal_prefix(shard_id, image_wal_anchor.unwrap_or(0))?;
         // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
         // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
         // every resident entry's log frame -- used to be charged to it, so a round dominated by the

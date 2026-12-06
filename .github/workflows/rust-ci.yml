@@ -577,7 +577,8 @@ jobs:
             engine::tests::a_dump_leaves_strings_in_the_log::completing_dump_writes_string_pages_and_reopens_after_reclaim \
             engine::tests::a_dump_leaves_strings_in_the_log::completing_dump_moves_only_its_selected_string_buckets \
             engine::tests::a_dump_leaves_strings_in_the_log::failed_page_barrier_leaves_string_addresses_and_sources_unchanged \
-            engine::tests::a_dump_leaves_strings_in_the_log::post_copy_overwrite_and_delete_win_before_page_installation
+            engine::tests::a_dump_leaves_strings_in_the_log::post_copy_overwrite_and_delete_win_before_page_installation \
+            engine::tests::a_dump_leaves_strings_in_the_log::torn_operation_log_commit_cannot_install_prepared_string_pages
           do
             log="$RUNNER_TEMP/dump-page-commit-controls/test-$count.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
@@ -590,7 +591,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             count=$((count + 1))
           done
-          [ "$count" = 4 ]
+          [ "$count" = 5 ]
 
       - name: Retain Dump page commit checks
         if: always()

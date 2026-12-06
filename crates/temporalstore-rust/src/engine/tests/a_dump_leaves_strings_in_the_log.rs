@@ -241,6 +241,60 @@ fn post_copy_overwrite_and_delete_win_before_page_installation() {
     check(&open(dir.path()));
 }
 
+#[test]
+fn torn_operation_log_commit_cannot_install_prepared_string_pages() {
+    let _on = crate::engine::value_once_in_test(true);
+    crate::wal::with_group_write_config_for_test(true, usize::MAX, || {
+        struct ResetTornWrite;
+        impl Drop for ResetTornWrite {
+            fn drop(&mut self) {
+                crate::wal::set_torn_batch_write(-1);
+            }
+        }
+        let _torn = ResetTornWrite;
+        let _hook = ResetPageSyncHook;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open(dir.path());
+            engine.wal_store.disable_background_flush_for_test();
+            assert!(engine.set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+            }).ok);
+            write_all(&engine);
+            let stats = engine.wal_store.stats_without_rescan(1);
+            assert!(stats.last_flushed_sequence < stats.last_sequence,
+                "the operation log was already durable");
+            assert_eq!(engine.wal_resident_block_count(1), KEYS);
+            let before = engine.block_store.stats().bytes_written;
+            super::super::bucket_dump_manifest_methods::BEFORE_DUMP_STRING_PAGE_SYNC.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(|| {
+                    crate::wal::set_torn_batch_write(2);
+                    Ok(())
+                }));
+            });
+            let error = engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true)
+                .err().expect("a torn operation-log commit installed pages");
+            assert_eq!(error.code, "slot_dump_failed");
+            assert!(error.message.contains("wal barrier failed before dump publication"));
+            assert_eq!(crate::wal::TORN_BATCH_WRITE_BYTES.load(std::sync::atomic::Ordering::SeqCst), -1,
+                "the actual WAL write fault was not consumed");
+            assert!(engine.block_store.stats().bytes_written > before);
+            assert_eq!(engine.wal_resident_block_count(1), KEYS,
+                "prepared pages were installed before both streams committed");
+            assert!(lost(&engine).is_empty());
+            crate::wal::set_torn_batch_write(-1);
+            engine.wal_store.flush(1).unwrap();
+            engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+            assert_eq!(engine.wal_resident_block_count(1), 0);
+            assert!(lost(&engine).is_empty());
+            let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+            engine.apply_storage_wal_reclaim(plan);
+        }
+        assert!(lost(&open(dir.path())).is_empty(), "retry after torn WAL commit did not reopen");
+    });
+}
+
 /// Writes, dumps and reclaims with the floor as built or planted, then reopens. Returns the keys the
 /// reopen lost.
 fn run(plant: bool) -> Vec<String> {

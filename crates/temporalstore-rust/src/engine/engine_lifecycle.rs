@@ -23,6 +23,7 @@ pub(super) struct ResidentStringCapture {
     pub(super) addresses: Vec<(std::sync::Arc<str>, crate::block_store::ElementEntry, u64)>,
     pub(super) start: u32,
     pub(super) end: u32,
+    wal_sequence: Option<u64>,
 }
 
 struct PreparedResidentStringPage {
@@ -35,6 +36,7 @@ struct PreparedResidentStringPage {
 
 pub(super) struct PreparedResidentStringPages {
     shard_id: ShardId,
+    wal_sequence: u64,
     handle: super::shard_state_registry::ShardStateHandle<ShardState>,
     pages: Vec<PreparedResidentStringPage>,
 }
@@ -3292,7 +3294,7 @@ impl TemporalEngine {
         wanted: impl Fn(u64) -> bool,
     ) -> Option<ResidentStringCapture> {
         let handle = self.shards.handle(shard_id)?;
-        let (resident, start, end) = handle.with_read(|state| {
+        let (resident, start, end, wal_sequence) = handle.with_read(|state| {
             let shard = state?;
             let (start, end) = shard.routing_range();
             let mut resident = Vec::new();
@@ -3314,7 +3316,7 @@ impl TemporalEngine {
                     }
                 }
             }
-            Some((resident, start, end))
+            Some((resident, start, end, shard.checkpoint_wal_sequence()))
         })?;
         // Hash and select outside the guard. The captured address still fences publication.
         let mut addresses = Vec::new();
@@ -3324,7 +3326,7 @@ impl TemporalEngine {
                 addresses.push((key, address, object_id));
             }
         }
-        Some(ResidentStringCapture { handle, addresses, start, end })
+        Some(ResidentStringCapture { handle, addresses, start, end, wal_sequence })
     }
 
     /// MOVE THE LIVE VALUES OF ONE SEALED LOG PIECE INTO SLABS, so the piece holds nothing a reader
@@ -3433,6 +3435,7 @@ impl TemporalEngine {
     ) -> Option<PreparedResidentStringPages> {
         let scope = (!buckets.is_empty()).then_some(buckets);
         let capture = self.capture_selected_resident_string_blocks(shard_id, scope, |_| true)?;
+        let wal_sequence = capture.wal_sequence?;
         let mut pages = Vec::new();
         for (key, previous, object_id) in capture.addresses {
             let routing_bucket = super::hashing::block_routing_bucket(
@@ -3446,15 +3449,19 @@ impl TemporalEngine {
                 });
             }
         }
-        Some(PreparedResidentStringPages { shard_id, handle: capture.handle, pages })
+        Some(PreparedResidentStringPages { shard_id, wal_sequence, handle: capture.handle, pages })
     }
 
-    /// Called only after the selected page writer's durability barrier succeeds.
+    /// Join the captured operation-log prefix after the page barrier, before installing addresses.
     pub(super) fn publish_prepared_resident_string_pages(
         &self,
         prepared: PreparedResidentStringPages,
-    ) -> usize {
+    ) -> Result<usize, Status> {
         let shard_id = prepared.shard_id;
+        if prepared.pages.is_empty() {
+            return Ok(0);
+        }
+        self.commit_dump_wal_prefix(shard_id, prepared.wal_sequence)?;
         let mut moved = 0;
         for page in prepared.pages {
             self.shards.with_handle_state_mut(&prepared.handle, |state| {
@@ -3468,7 +3475,7 @@ impl TemporalEngine {
                 }
             });
         }
-        moved
+        Ok(moved)
     }
 
     fn copy_resident_string_page(
@@ -3500,6 +3507,7 @@ impl TemporalEngine {
         // rewritten under the bucket the shard is actually loaded on.
         let Some(ResidentStringCapture {
             handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
+            ..
         }) = self.capture_selected_resident_string_blocks(shard_id, scope, wanted)
         else {
             return 0;
