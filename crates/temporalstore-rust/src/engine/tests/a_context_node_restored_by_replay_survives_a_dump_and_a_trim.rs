@@ -136,6 +136,12 @@ fn run(restart_before_the_dump: bool) -> Option<crate::types::ContextNode> {
         let mut engine = open(dir.path());
         write_node(&engine);
         engine.write_ahead_log_store().flush(SHARD).unwrap();
+        let (source_records, truncated) = engine.wal_store()
+            .scan_decoded(SHARD, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(source_records.len(), 1, "the node must have one actual source record");
+        let source_sequence = source_records[0].1.sequence;
+        assert!(source_sequence > 0);
         if restart_before_the_dump {
             // THE NODE IS NOW IN THE LOG AND NOWHERE ELSE: no dump has run, so a reopen restores it
             // by replay alone.
@@ -160,9 +166,40 @@ fn run(restart_before_the_dump: bool) -> Option<crate::types::ContextNode> {
         );
         let (resident, indexed) = resident_and_indexed(&engine);
         println!("AFTER THE DUMP: resident row={resident} bucket-index block entry={indexed}");
+        assert!(resident && indexed, "the dump must retain both served and filed node views");
+
+        if restart_before_the_dump {
+            // Recovery persisted an older served base. The newer bucket image cannot
+            // release a carrier still named by that independently recoverable base.
+            assert_eq!(crate::engine::base_checkpoint_anchor::checked_wal_floor(
+                &engine.index_path(SHARD)).unwrap(), Some(source_sequence));
+            let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
+            let blocked = engine.apply_storage_wal_reclaim(plan);
+            assert_eq!(blocked.wal_records_removed, 0,
+                "the old served base must keep its original carrier: {blocked:?}");
+            let (retained, truncated) = engine.wal_store()
+                .scan_decoded(SHARD, 0, u64::MAX, u64::MAX).unwrap();
+            assert!(!truncated);
+            assert_eq!(retained.iter().find(|(_, record)| record.sequence == source_sequence),
+                source_records.first(), "the exact source record must survive refusal");
+            assert_eq!(served_node(&engine), Some(the_node()));
+        }
+        // Replace the actual served base, not merely a bucket image. This real
+        // catalog publication makes the old node carrier redundant for recovery.
+        assert!(engine.dump_index_catalog(SHARD), "the replacement catalog must complete");
+        assert!(crate::engine::base_checkpoint_anchor::checked_wal_floor(
+            &engine.index_path(SHARD)).unwrap().is_none_or(|floor| floor > source_sequence),
+            "the replacement base must no longer name the node's source record");
 
         let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
-        removed = engine.apply_storage_wal_reclaim(plan).wal_records_removed as usize;
+        let report = engine.apply_storage_wal_reclaim(plan);
+        removed = report.wal_records_removed as usize;
+        assert!(removed > 0, "the actual source record must be reclaimed: {report:?}");
+        let (remaining, truncated) = engine.wal_store()
+            .scan_decoded(SHARD, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert!(remaining.iter().all(|(_, record)| record.sequence > source_sequence),
+            "a successful final read must not come from the original node record");
     }
     println!("the reclaim removed {removed} log records (restart before the dump: {restart_before_the_dump})");
     assert!(removed > 0, "the reclaim removed no record, so a clean reopen proves nothing");
