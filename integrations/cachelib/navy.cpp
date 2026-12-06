@@ -60,9 +60,6 @@ navy::AbstractCache* ts_navy_v1_open_reinsertion(
     }
     config.blockCache().setRegionSize(regionSize);
     if (hitsThreshold != 0) {
-      if (!fresh) {
-        throw std::invalid_argument("Navy hit-based reinsertion requires a fresh cache");
-      }
       config.blockCache().enableHitsBasedReinsertion(hitsThreshold);
     }
     if (const char* value = std::getenv("TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH")) {
