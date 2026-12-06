@@ -37,9 +37,7 @@ class _LoopSession:
 
 
 class AsyncReadTransport:
-    ROUTES = frozenset({
-        "/batch_hash_multi_get_compact_msgpack", "/batch_hash_multi_get_msgpack",
-    })
+    ROUTES = frozenset({"/batch_hash_multi_get_protobuf"})
 
     def __init__(self, host: str, port: int, timeout_seconds: float,
                  max_connections: int = 32, max_requests: int = 256,
@@ -144,7 +142,7 @@ class AsyncReadTransport:
             for attempt in range(2):
                 try:
                     async with entry.session.post(path, data=body,
-                        headers={"Content-Type": "application/msgpack", "Accept-Encoding": "identity"},
+                        headers={"Content-Type": "application/x-protobuf", "Accept-Encoding": "identity"},
                         allow_redirects=False) as response:
                         payload = await response.read()
                         if response.status != 200:
