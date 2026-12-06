@@ -62,12 +62,14 @@ mod dirty_tracking;
 mod borrowed_hash_rows;
 mod shard_lifecycle;
 mod task_execution;
+mod stage_lock_measurements;
 mod runtime_reports;
 mod runtime_storage;
 mod stage_io_probe;
 mod compaction_stage;
 mod round_budget;
 mod slow_requests;
+mod heartbeat_timeout;
 mod task_output;
 #[path = "data_node/data_node_worker.rs"]
 mod worker;
@@ -86,6 +88,7 @@ enum SharedWriteExecution {
 
 pub use lifecycle::{decode_lifecycle_snapshot_file, encode_lifecycle_snapshot_file};
 pub use round_budget::storage_manager_tick_ms;
+pub use heartbeat_timeout::{server_heartbeat_timeout_ms, DEFAULT_SERVER_HEARTBEAT_TIMEOUT_MS};
 pub use slow_requests::{
     slow_request_log_sample_count, slow_request_threshold_us, slow_request_threshold_us_in_force,
     slow_requests_total, DEFAULT_SLOW_REQUEST_LOG_SAMPLE_COUNT, DEFAULT_SLOW_REQUEST_THRESHOLD_US,
@@ -216,16 +219,6 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_compact_runs: u64,
     #[serde(default)]
     pub storage_manager_index_gc_runs: u64,
-    /// Dumps the reclaim_wal stage took only because a dirty bucket named no write-ahead log
-    /// claim: a bucket re-filed by the periodic value move, which writes no log record and so
-    /// never reaches the byte or record gate on its own.
-    #[serde(default)]
-    pub storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
-    /// Dumps the reclaim_wal stage wrote because the index log outgrew max(1 MiB, the last
-    /// image) while the write-ahead log's byte gate was still closed. Capped like every dump
-    /// that stage writes.
-    #[serde(default)]
-    pub storage_manager_wal_stage_dumps_forced_by_index_log: u64,
     /// Superseded dump manifests the reclaim_wal stage removed, right after one of its dumps.
     #[serde(default)]
     pub storage_manager_wal_stage_manifests_pruned: u64,
@@ -236,10 +229,6 @@ pub struct DataNodeRuntimeStats {
     /// compaction pass lock held and skipped instead of waiting for it.
     #[serde(default)]
     pub storage_manager_wal_stage_manifest_work_skipped_busy: u64,
-    /// Gauge, as of the last round: index-log bytes past max(1 MiB, the last image), the length at
-    /// which a dump is forced. Zero while the log is under it.
-    #[serde(default)]
-    pub storage_manager_index_log_bytes_over_floor: u64,
     /// Buckets with no write-ahead log claim (claim 0) that the reclaim_wal stage's dumps took.
     #[serde(default)]
     pub storage_manager_dump_unclaimed_buckets: u64,
@@ -248,6 +237,27 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_dump_unclaimed_buckets_last_round: u64,
     #[serde(default)]
     pub storage_manager_evict_runs: u64,
+    /// Buckets the evict stage released, summed over every round that ran it.
+    #[serde(default)]
+    pub storage_manager_evict_buckets_released: u64,
+    /// Blocks those releases dropped from memory.
+    #[serde(default)]
+    pub storage_manager_evict_blocks_released: u64,
+    /// Victim buckets a release refused (dirty, mixed owners and so on).
+    #[serde(default)]
+    pub storage_manager_evict_release_refused: u64,
+    /// Victim buckets the stage took, one object per bucket, whether or not their release went through.
+    #[serde(default)]
+    pub storage_manager_evict_objects: u64,
+    /// Gauge: the resident-index bound the last round that ran the stage was held to (0 when none).
+    #[serde(default)]
+    pub storage_manager_evict_limit_bytes_last: u64,
+    /// Records the evict stage deleted. Relieving memory releases blocks and deletes nothing, so this stays 0.
+    #[serde(default)]
+    pub storage_manager_evict_dropped_objects: u64,
+    /// Gauge: the shard's resident bucket index bytes after the last round that ran the evict stage.
+    #[serde(default)]
+    pub storage_manager_evict_resident_bytes_last: u64,
     /// Dumps that failed and were left for a later round. `dump_runs` counts the ones that
     /// completed, so a node whose dump keeps failing showed no dumps and no error.
     #[serde(default)]
@@ -303,6 +313,22 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_round_us_total: u64,
     #[serde(default)]
     pub storage_manager_round_us_max: u64,
+    /// Rounds counted in the two figures above: one per tick on the tick loop (an idle tick
+    /// included), one per whole round on the whole-round loop.
+    #[serde(default)]
+    pub storage_manager_round_runs: u64,
+    /// The slowest single TICK of the tick loop, and who owned it: the longest timed piece of that
+    /// tick (a stage or a periodic step, by its row name), that piece's time, and the part of the
+    /// tick that no row timed. Empty and zero until a tick has run. A whole-round loop does not
+    /// write these.
+    #[serde(default)]
+    pub storage_manager_slowest_tick_us: u64,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_owner: String,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_owner_us: u64,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_unattributed_us: u64,
     /// Per stage, summed over rounds: how many rounds ran it, the time in it, the longest. The
     /// per-round report carries these, and the scheduler drops the report, so a running server
     /// could not say which stage its round time went to.
@@ -528,14 +554,6 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
         stats.storage_manager_index_gc_runs,
     );
     metrics.insert(
-        "storage_manager_wal_stage_dump_forced_unclaimed_dirty_count".to_string(),
-        stats.storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty,
-    );
-    metrics.insert(
-        "storage_manager_wal_stage_dump_forced_index_log_count".to_string(),
-        stats.storage_manager_wal_stage_dumps_forced_by_index_log,
-    );
-    metrics.insert(
         "storage_manager_wal_stage_manifests_pruned_count".to_string(),
         stats.storage_manager_wal_stage_manifests_pruned,
     );
@@ -546,10 +564,6 @@ fn data_node_storage_lifecycle_metrics(stats: &DataNodeRuntimeStats) -> BTreeMap
     metrics.insert(
         "storage_manager_wal_stage_manifest_work_skipped_busy_count".to_string(),
         stats.storage_manager_wal_stage_manifest_work_skipped_busy,
-    );
-    metrics.insert(
-        "storage_manager_index_log_bytes_over_floor".to_string(),
-        stats.storage_manager_index_log_bytes_over_floor,
     );
     metrics.insert(
         "storage_manager_dump_unclaimed_bucket_count".to_string(),
@@ -1873,7 +1887,7 @@ pub struct StorageManagerPressureDecision {
 pub struct StorageMetricsReapReport {
     /// Durability barriers taken, by the call site that took them.
     #[serde(default)]
-    pub durability_barriers: std::collections::BTreeMap<String, u64>,
+    pub durability_barriers: std::collections::BTreeMap<std::borrow::Cow<'static, str>, u64>,
     #[serde(default)]
     pub durability_barriers_total: u64,
     /// This shard's write-ahead log counters at the moment of the reap.
@@ -2439,9 +2453,6 @@ struct DataNodeRuntimeInner {
     /// that has nothing to free still counts as having run the stage, so the stage list keeps
     /// saying maintenance is alive; one that is not reclaimable stays skipped, as it always was.
     quiet_wal_reclaim: Mutex<HashMap<ShardId, (runtime_storage::QuietWalReclaimKey, bool)>>,
-    /// Where each shard's per-bucket gauge sweep left off. Live-path state, never persisted: a
-    /// restart starts the sweep from the first bucket.
-    reap_cursors: Mutex<HashMap<ShardId, Option<u32>>>,
     /// Where each shard's whole-round merge scan left off, so a round resumes instead of starting
     /// over at the first bucket. Live-path state, never persisted.
     merge_scan_cursors: Mutex<HashMap<ShardId, crate::engine::MergeScanCursor>>,
@@ -2535,15 +2546,19 @@ struct MutableRuntimeStats {
     storage_manager_reclaim_block_runs: u64,
     storage_manager_compact_runs: u64,
     storage_manager_index_gc_runs: u64,
-    storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: u64,
-    storage_manager_wal_stage_dumps_forced_by_index_log: u64,
     storage_manager_wal_stage_manifests_pruned: u64,
     storage_manager_wal_stage_installs_rolled_forward: u64,
     storage_manager_wal_stage_manifest_work_skipped_busy: u64,
-    storage_manager_index_log_bytes_over_floor: u64,
     storage_manager_dump_unclaimed_buckets: u64,
     storage_manager_dump_unclaimed_buckets_last_round: u64,
     storage_manager_evict_runs: u64,
+    storage_manager_evict_buckets_released: u64,
+    storage_manager_evict_blocks_released: u64,
+    storage_manager_evict_release_refused: u64,
+    storage_manager_evict_objects: u64,
+    storage_manager_evict_limit_bytes_last: u64,
+    storage_manager_evict_dropped_objects: u64,
+    storage_manager_evict_resident_bytes_last: u64,
     storage_manager_failed_rounds: u64,
     storage_manager_stage_skips: u64,
     storage_manager_stage_skip_reasons: std::collections::BTreeMap<String, u64>,
@@ -2558,6 +2573,11 @@ struct MutableRuntimeStats {
     storage_manager_retention_owners_configured: u64,
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,
+    storage_manager_round_runs: u64,
+    storage_manager_slowest_tick_us: u64,
+    storage_manager_slowest_tick_owner: String,
+    storage_manager_slowest_tick_owner_us: u64,
+    storage_manager_slowest_tick_unattributed_us: u64,
     storage_manager_stage_timing: std::collections::BTreeMap<String, StorageManagerStageTiming>,
     storage_manager_dump_buckets: u64,
     storage_manager_dump_logical_bytes: u64,
@@ -2826,7 +2846,6 @@ impl DataNodeRuntime {
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             shared_wal_order: std::array::from_fn(|_| Mutex::new(())),
             quiet_wal_reclaim: Mutex::default(),
-            reap_cursors: Mutex::default(),
             merge_scan_cursors: Mutex::default(),
             lifecycle_tokens: Mutex::default(),
             lifecycle_persistence: Mutex::new(lifecycle_persistence_report_for_path(
@@ -2985,7 +3004,6 @@ impl DataNodeRuntime {
             shard_generation_locks: std::array::from_fn(|_| RwLock::new(())),
             shared_wal_order: std::array::from_fn(|_| Mutex::new(())),
             quiet_wal_reclaim: Mutex::default(),
-            reap_cursors: Mutex::default(),
             merge_scan_cursors: Mutex::default(),
             lifecycle_tokens: Mutex::default(),
             lifecycle_persistence: Mutex::new(lifecycle_persistence_report_for_path(
@@ -3369,13 +3387,13 @@ impl DataNodeRuntime {
     }
 
     /// Encode a compact shared projection without copying packed values into intermediate rows.
-    pub fn batch_hash_multi_get_compact_msgpack(
+    pub fn batch_hash_multi_get_compact_protobuf(
         &self,
         request: BatchHashMultiGetRequest,
     ) -> Vec<u8> {
         self.inner
             .engine
-            .batch_hash_multi_get_compact_msgpack(request)
+            .batch_hash_multi_get_compact_protobuf(request)
     }
 
     /// Write one shared field projection to many hashes.

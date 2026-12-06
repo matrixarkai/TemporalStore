@@ -15,6 +15,7 @@ const CACHED: &[&str] = &[
     "TS_WAL_SEGMENT_BYTES",
     "TS_SLOW_REQUEST_THRESHOLD_US",
     "TS_LOG_SAMPLE_COUNT",
+    "TS_SERVER_HEARTBEAT_TIMEOUT_MS",
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

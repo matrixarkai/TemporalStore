@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use temporalstore_rust::hash_lane_wire;
 use temporalstore_rust::env_flag::env_bool;
 use temporalstore_rust::context_workflow::{
     context_pipeline_manage_report, context_workflow_state_report, default_context_model_providers,
@@ -25,7 +26,7 @@ use temporalstore_rust::data_node::{
 use temporalstore_rust::engine::reports::{StorageManagerCycleReport, StorageManagerCycleRequest};
 use temporalstore_rust::engine::TemporalEngine;
 use temporalstore_rust::http::{
-    get_bytes_with_headers, json_response, msgpack_response, parse_json, parse_msgpack, parse_msgpack_borrowed, post_json,
+    get_bytes_with_headers, json_response, parse_json, post_json,
     post_json_with_options_and_headers, serve_with_stream_handler, HttpRequest,
     HttpRequestOptions, StreamAction, StreamTransfer,
 };
@@ -41,8 +42,7 @@ use temporalstore_rust::raft::{
     RaftSnapshotPublishReport, RaftSnapshotTriggerReport, ReadIndexResponse,
 };
 use temporalstore_rust::types::{
-    BatchExecuteRequest, BatchHashMultiGetRequest, BatchHashMultiSetRequest,
-    BorrowedHashTimestampRequest, ExecuteRequest, ExecuteResponse, ReplicatedBatchExecuteRequest,
+    BatchExecuteRequest, ExecuteRequest, ExecuteResponse, ReplicatedBatchExecuteRequest,
     ReplicatedExecuteRequest, ShardId, Status,
 };
 use temporalstore_rust::{
@@ -116,6 +116,10 @@ mod shared_blob;
 mod navy_shutdown;
 
 fn main() {
+    // Off unless asked for: the probe records every shard-lock hold by call site.
+    if std::env::var("TS_HOLD_PROBE").as_deref() == Ok("1") {
+        temporalstore_rust::engine::shard_guard::set_hold_probe(true);
+    }
     let navy_recovery_requested = env_bool("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED", false);
     // Block termination signals before spawning any workers so they inherit the mask.
     #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
@@ -456,23 +460,11 @@ fn main() {
     // avoided this by spawning a reclaim thread of its own, which is why it had not been felt
     // here.
     //
-    // MATRIXARK_STORAGE_MANAGER_INTERVAL_MS is the on/off switch for this maintenance: zero
-    // disables it and any other value enables it. Its value (30000 unless set) is only the period
-    // handed to the loop, and with the tick loop below no stage reads that period: every heavy
-    // stage is called on every tick and decides from its own counters whether it has work. How
-    // often the loop runs is the TICK, not this interval.
-    //
-    // Zero disables it, for a deployment whose control plane drives maintenance itself.
-    let storage_manager_interval_ms = std::env::var("MATRIXARK_STORAGE_MANAGER_INTERVAL_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(30_000);
-    //
-    // MATRIXARK_STORAGE_MANAGER_TICK_MS sets the short TICK (30 ms unless set) that does the
-    // cheap work and then every heavy stage that has work, in stage order, sleeping a full tick
-    // after each tick. Every stage is called on every tick and answers from its own gate, read
-    // from counters. 0 runs the whole-round loop once per interval instead, which is a far slower
-    // cadence, so the effective tick is printed in the startup line below.
+    // MATRIXARK_STORAGE_MANAGER_TICK_MS is the one switch for this maintenance: the length of the
+    // short TICK, 30 ms unless set. Every tick does the cheap work and then calls every stage in
+    // the round's order, sleeping a full tick after it, and each stage answers from its own
+    // counters whether it has work. How often the loop runs is the tick. Zero turns the
+    // maintenance off, for a deployment whose control plane drives it itself.
     let storage_manager_tick_ms = temporalstore_rust::data_node::storage_manager_tick_ms(
         std::env::var("MATRIXARK_STORAGE_MANAGER_TICK_MS")
             .ok()
@@ -493,26 +485,18 @@ fn main() {
             .unwrap_or(temporalstore_rust::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES),
         ..temporalstore_rust::data_node::StorageManagerOptions::default()
     };
-    let _storage_manager_scheduler = (storage_manager_interval_ms > 0).then(|| {
+    let _storage_manager_scheduler = (storage_manager_tick_ms > 0).then(|| {
         eprintln!(
-            "matrixark_storage_manager_scheduler interval_ms={storage_manager_interval_ms} \
-             tick_ms={storage_manager_tick_ms} \
+            "matrixark_storage_manager_scheduler tick_ms={storage_manager_tick_ms} \
              phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc \
              evict_enabled={} index_resident_limit_bytes={}",
             storage_manager_options.enable_evict, storage_manager_options.index_resident_limit_bytes
         );
-        if storage_manager_tick_ms == 0 {
-            runtime.start_storage_manager_scheduler_for_all_shards(
-                std::time::Duration::from_millis(storage_manager_interval_ms),
-                storage_manager_options.clone(),
-            )
-        } else {
-            runtime.start_storage_manager_tick_scheduler_for_all_shards(
-                std::time::Duration::from_millis(storage_manager_tick_ms),
-                std::time::Duration::from_millis(storage_manager_interval_ms),
-                storage_manager_options.clone(),
-            )
-        }
+        runtime.start_storage_manager_tick_scheduler_for_all_shards(
+            std::time::Duration::from_millis(storage_manager_tick_ms),
+            std::time::Duration::from_secs(30),
+            storage_manager_options.clone(),
+        )
     });
 
     // Async embedding drainer (gated by MATRIXARK_EMBED_DRAINER, default off).
@@ -964,6 +948,9 @@ fn main() {
                 }
                 (200, metrics.into_bytes())
             }
+            ("GET", "/server/lock_holds") => {
+                (200, temporalstore_rust::engine::shard_guard::hold_report_json().into_bytes())
+            }
             ("GET", "/server/info") => json_response(200, &engine.loaded_shard_stats()),
             ("GET", "/server/runtime_stats") => json_response(200, &runtime.stats()),
             ("GET", "/server/preflight") => json_response(200, &runtime.preflight_report()),
@@ -1245,23 +1232,20 @@ fn main() {
                 Ok(req) => json_response(200, &runtime.batch_execute(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
-            ("POST", "/batch_execute_msgpack") => {
-                match parse_msgpack::<BatchExecuteRequest>(&request.body) {
-                    Ok(req) => msgpack_response(200, &runtime.batch_execute(req)),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+            ("POST", "/batch_execute_protobuf") => {
+                match hash_lane_wire::decode_batch_request(&request.body) {
+                    Ok(req) => (200, hash_lane_wire::encode_batch_response(runtime.batch_execute(req))),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_multi_get_msgpack") => {
-                match parse_msgpack::<BatchHashMultiGetRequest>(&request.body) {
+            ("POST", "/batch_hash_multi_get_protobuf") => {
+                match hash_lane_wire::decode_get_request(&request.body) {
                     Ok(req)
                         if req.keys.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.keys.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        msgpack_response(200, &runtime.batch_hash_multi_get(req))
+                        (200, runtime.batch_hash_multi_get_compact_protobuf(req))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1270,46 +1254,17 @@ fn main() {
                             "shared-field hash batch exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_multi_get_compact_msgpack") => {
-                match parse_msgpack::<BatchHashMultiGetRequest>(&request.body) {
-                    Ok(req)
-                        if req.keys.len() <= 4096
-                            && req.fields.len() <= 4096
-                            && req.keys.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
-                    {
-                        (
-                            200,
-                            runtime.batch_hash_multi_get_compact_msgpack(req),
-                        )
-                    }
-                    Ok(_) => json_response(
-                        400,
-                        &Status::error(
-                            "batch_too_large",
-                            "shared-field hash batch exceeds the expansion limit",
-                        ),
-                    ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
-                }
-            }
-            ("POST", "/batch_hash_multi_set_msgpack")
-            | ("POST", "/batch_hash_multi_set_ttl_msgpack") => {
-                match parse_msgpack::<BatchHashMultiSetRequest>(&request.body) {
+            ("POST", "/batch_hash_multi_set_protobuf") => {
+                match hash_lane_wire::decode_set_request(&request.body) {
                     Ok(req)
                         if req.rows.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.rows.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        msgpack_response(200, &runtime.batch_hash_multi_set(req))
+                        (200, hash_lane_wire::encode_write_response(&runtime.batch_hash_multi_set(req)))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1318,25 +1273,23 @@ fn main() {
                             "shared-field hash write exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_timestamp_set_msgpack")
-            | ("POST", "/batch_hash_timestamp_set_ttl_msgpack")
-            | ("POST", "/batch_hash_timestamp_set_interleaved_msgpack") => {
-                match parse_msgpack_borrowed::<BorrowedHashTimestampRequest<'_>>(&request.body) {
+            ("POST", "/batch_hash_timestamp_set_protobuf")
+            | ("POST", "/batch_hash_timestamp_set_interleaved_protobuf") => {
+                match hash_lane_wire::decode_timestamp_request(&request.body) {
                     Ok(req)
                         if req.rows.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.rows.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        let response = if request.path == "/batch_hash_timestamp_set_interleaved_msgpack" {
+                        let response = if request.path == "/batch_hash_timestamp_set_interleaved_protobuf" {
                             runtime.batch_hash_timestamp_set_borrowed_interleaved(req)
-                        } else { runtime.batch_hash_timestamp_set_borrowed(req) };
-                        msgpack_response(200, &response)
+                        } else {
+                            runtime.batch_hash_timestamp_set_borrowed(req)
+                        };
+                        (200, hash_lane_wire::encode_conditional_response(&response))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1345,19 +1298,13 @@ fn main() {
                             "conditional hash write exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_write_msgpack") => {
-                match parse_msgpack::<BatchExecuteRequest>(&request.body) {
-                    Ok(req) => msgpack_response(200, &runtime.batch_write(req)),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+            ("POST", "/batch_write_protobuf") => {
+                match hash_lane_wire::decode_batch_request(&request.body) {
+                    Ok(req) => (200, hash_lane_wire::encode_write_response(&runtime.batch_write(req))),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
             ("POST", "/batch_write") => match parse_json::<BatchExecuteRequest>(&request.body) {
@@ -3197,6 +3144,8 @@ fn block_store_dir_from_env() -> String {
 fn block_store_options_from_env() -> BlockStoreOptions {
     let defaults = BlockStoreOptions::default();
     BlockStoreOptions {
+        // Not read from the environment yet: the slab log mode covers the legacy writer only.
+        slab_log: false,
         compression_enabled: temporalstore_rust::env_flag::env_bool_first(
             &["TS_BLOCK_STORE_COMPRESSION_ENABLED"],
             defaults.compression_enabled,

@@ -1277,10 +1277,20 @@ impl TemporalEngine {
 
         #[cfg(test)]
         restore_phase_probe::begin();
-        let (loaded, replay_watermark, catalog, _wal_proof) = if wal_single_barrier() {
+        // Payload-backed views can only read their pages after this catalog is adopted.
+        // Prepare it from the same validated fold, before reconstructing the detached state.
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+            let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
+            self.block_store.adopt_shard_slabs(request.shard_id, slabs).map(|_| ()).map_err(|error| {
+                Status::error("slab_catalog_refused", format!(
+                    "shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id,
+                ))
+            })
+        };
+        let (loaded, replay_watermark, _catalog, _wal_proof) = if wal_single_barrier() {
             // Only the selected durable image sets the replay frontier. Ordinary unsynced
             // deltas cannot advance it; the same scan recovers relocations and slab metadata.
-            match self.load_durable_index_with_catalog(request.shard_id, self.eager_cache_warm()) {
+            match self.load_durable_index_with_prepared_catalog(request.shard_id, self.eager_cache_warm(), prepare_catalog) {
                 Ok(loaded) => loaded,
                 Err(status) => return LoadShardResponse { status },
             }
@@ -1291,7 +1301,7 @@ impl TemporalEngine {
             // Fold-aware load: a corrupt served-index delta log is fatal here. Silently
             // folding a holed delta prefix would advance the anchor past a removal/eviction
             // recorded only in the delta -> silent loss. Refuse the load instead.
-            let (loaded, catalog) = match self.load_index_checked_with_catalog(request.shard_id, self.eager_cache_warm()) {
+            let (loaded, catalog) = match self.load_index_with_prepared_catalog(request.shard_id, self.eager_cache_warm(), prepare_catalog) {
                 Ok(loaded) => loaded,
                 Err(status) => return LoadShardResponse { status },
             };
@@ -1319,27 +1329,6 @@ impl TemporalEngine {
         restore_phase_probe::mark("manifest_and_base_index");
         #[cfg(test)]
         LAST_REPLAY_WATERMARK.store(replay_watermark, std::sync::atomic::Ordering::SeqCst);
-        // MANIFEST-CONFORMANCE FOLD recovery (gate on only): seed the slab catalog from the folded
-        // slab-catalog anchor recovered from the index-log. This is applied AFTER the block
-        // store already reconciled its catalog from the durable blocks on open, so it only
-        // RESTORES the catalog fields a pure disk scan cannot infer (exact lifecycle state,
-        // creation/update timestamps, logical byte count, block-id range) and installs slabs for
-        // reclaimed slabs with no live file. It never deletes a reconciled slab and never lowers
-        // physical bytes below the slab's real size, so it cannot lose durable state -- it is a
-        // metadata refinement over the lossless disk-derived catalog, making the per-write
-        // slab-manifest file unnecessary as the catalog's source of truth.
-        // Every load adopts, with no meta as well: the store's open brings in no shard's slabs or
-        // writer, so this is where the shard's come in, and a slab reserved for the shard that
-        // its meta does not list refuses the load.
-        let meta_slabs = catalog.map(|meta| meta.slabs).unwrap_or_default();
-        if let Err(error) = self.block_store.adopt_shard_slabs(request.shard_id, &meta_slabs) {
-            return LoadShardResponse {
-                status: Status::error(
-                    "slab_catalog_refused",
-                    format!("shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id),
-                ),
-            };
-        }
         let fresh_source = loaded.is_none()
             && replay_watermark == 0
             && !routing_range_stamp::store_has_on_disk_state(&self.index_dir, request.shard_id)
@@ -3033,6 +3022,18 @@ impl TemporalEngine {
         shard_id: ShardId,
         buckets: &std::collections::BTreeSet<u32>,
     ) -> usize {
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        self.materialize_resident_container_blocks_for_owner_in_buckets(&handle, buckets)
+    }
+
+    pub(super) fn materialize_resident_container_blocks_for_owner_in_buckets(
+        &self,
+        handle: &shard_guard::ShardHandle,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        let shard_id = handle.shard_id();
         #[cfg(test)]
         if std::env::var_os("TS_PLANT_DUMP_MOVES_STRINGS_ONLY").is_some() {
             return 0;
@@ -3040,9 +3041,6 @@ impl TemporalEngine {
         if self.wal_resident_block_count(shard_id) == 0 {
             return 0;
         }
-        let Some(handle) = self.shards.handle(shard_id) else {
-            return 0;
-        };
         fn resident_keys<K: super::recorded_map::RecordedKind>(
             map: &super::recorded_map::RecordedMap<K>,
             wanted: &impl Fn(&str) -> bool,
@@ -3184,13 +3182,22 @@ impl TemporalEngine {
         shard_id: ShardId,
         buckets: &std::collections::BTreeSet<u32>,
     ) -> usize {
+        let Some(handle) = self.shards.handle(shard_id) else {
+            return 0;
+        };
+        self.write_control_state_series_for_owner_in_buckets(&handle, buckets)
+    }
+
+    pub(super) fn write_control_state_series_for_owner_in_buckets(
+        &self,
+        handle: &shard_guard::ShardHandle,
+        buckets: &std::collections::BTreeSet<u32>,
+    ) -> usize {
+        let shard_id = handle.shard_id();
         #[cfg(test)]
         if DUMP_SKIPS_CONTROL_STATE_SERIES.with(std::cell::Cell::get) {
             return 0;
         }
-        let Some(handle) = self.shards.handle(shard_id) else {
-            return 0;
-        };
         let cache = self.cache.for_shard(shard_id);
         handle.with_write(|state| {
             let Some(shard) = state else {
@@ -3506,6 +3513,8 @@ impl TemporalEngine {
         if shard.string_address(key).as_ref() != Some(previous) {
             return None;
         }
+        let unknown_before = shard.bucket_index.bucket_map.get(&routing_bucket)
+            .is_some_and(|bucket| bucket.dirty() && bucket.first_dirty_wal_sequence == 0);
         // THE RECORD THE VALUE CAME FROM, read before its registration goes: the bucket this
         // re-files claims it below.
         let moved_from = shard
@@ -3547,7 +3556,8 @@ impl TemporalEngine {
         // bucket still names, so a bucket whose claim is newer than it (a write dirtied the bucket
         // after that dump) would let the log be trimmed past the record before a dump captures the
         // new address, and a reload would find the value nowhere.
-        if let Some(sequence) = moved_from.filter(|_| !moved_claim_left_unknown()) {
+        // Moving one value cannot qualify unrelated debt already held by this bucket.
+        if let Some(sequence) = moved_from.filter(|_| !unknown_before && !moved_claim_left_unknown()) {
             if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&routing_bucket) {
                 let claim = bucket.first_dirty_wal_sequence;
                 if bucket.dirty() && (claim == 0 || (claim > sequence && !moved_claim_keeps_a_later_one())) {

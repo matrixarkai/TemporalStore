@@ -1502,10 +1502,10 @@ struct GroupCommitState {
     inflight: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct GroupCommitCoordinator {
     // Serializes staged buffered appends for this stream without blocking durability or retention.
-    buffered_append: Mutex<()>,
+    buffered_append: crate::engine::shard_guard::DiagnosticMutex<()>,
     state: Mutex<GroupCommitState>,
     // No barrier or append-lock wait under this mutex. The active rename
     // holds it only while publishing the new file name.
@@ -1518,6 +1518,21 @@ struct GroupCommitCoordinator {
     // tests run in parallel.
     #[cfg(test)]
     adaptive_delay_us_for_test: std::sync::atomic::AtomicU64,
+}
+
+impl Default for GroupCommitCoordinator {
+    fn default() -> Self {
+        Self {
+            buffered_append: crate::engine::shard_guard::DiagnosticMutex::new(
+                (), crate::engine::shard_guard::ShardLockSite::WalBufferedAdmission),
+            state: Mutex::default(),
+            read_retention: Mutex::default(),
+            pending: AtomicUsize::default(),
+            wake: std::sync::Condvar::new(),
+            #[cfg(test)]
+            adaptive_delay_us_for_test: std::sync::atomic::AtomicU64::default(),
+        }
+    }
 }
 
 struct PendingGroupCommit<'a>(&'a AtomicUsize);
@@ -1585,7 +1600,7 @@ impl ReadyEnrollment {
 
 #[derive(Debug)]
 struct ShardWriter {
-    inner: Mutex<WriteAheadLogInner>,
+    inner: crate::engine::shard_guard::DiagnosticMutex<WriteAheadLogInner>,
     ready: ReadyEnrollment,
     coordinator: Arc<GroupCommitCoordinator>,
 }
@@ -1602,13 +1617,14 @@ impl ShardWriter {
         let ready = ReadyEnrollment { shard_id, enrolled: Arc::default(), queue: ready_queue };
         Self {
             ready: ready.clone(),
-            inner: Mutex::new(WriteAheadLogInner {
+            inner: crate::engine::shard_guard::DiagnosticMutex::new(WriteAheadLogInner {
                 shard_id,
                 ready,
                 root: root.to_path_buf(),
                 active_path_by_shard: HashMap::new(),
                 append_lock_by_shard: HashMap::new(),
                 encode_scratch: Vec::new(),
+                encoding_priority: None,
                 point_reads,
                 point_read_counts: Arc::default(),
                 point_readers: point_readers::Cache::with_budget(reader_budget),
@@ -1644,7 +1660,7 @@ impl ShardWriter {
                 pending_total: 0,
                 group_writes: 0,
                 group_records: 0,
-            }),
+            }, crate::engine::shard_guard::ShardLockSite::WalWriter),
             coordinator: Arc::default(),
         }
     }
@@ -1656,7 +1672,7 @@ impl ShardWriter {
     /// the lock through here and the buffer is written first. A failure is logged and the bytes
     /// stay buffered: the writers waiting on them fail at their own barrier, and the append paths
     /// refuse to write past them.
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, WriteAheadLogInner> {
+    fn lock_inner(&self) -> crate::engine::shard_guard::DiagnosticMutexGuard<'_, WriteAheadLogInner> {
         let mut inner = self.lock_inner_raw();
         if inner.pending_total > 0 {
             let shard_id = inner.shard_id;
@@ -1676,12 +1692,83 @@ impl ShardWriter {
 
     /// The lock without the flush: only for the group-commit append, the barrier that does its own
     /// flush, and accessors that read nothing but in-memory counters.
-    fn lock_inner_raw(&self) -> std::sync::MutexGuard<'_, WriteAheadLogInner> {
+    fn lock_inner_raw(&self) -> crate::engine::shard_guard::DiagnosticMutexGuard<'_, WriteAheadLogInner> {
         self.inner.lock().expect("write-ahead log lock poisoned")
     }
 
+    fn lock_append_inner_raw(&self) -> AppendTurn<'_> {
+        let mut inner = self.lock_inner_raw();
+        let admission = if inner.encoding_priority.is_some() {
+            drop(inner);
+            #[cfg(test)]
+            {
+                let hook = BEFORE_ENCODING_PRIORITY_WAIT.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook { hook(); }
+            }
+            let admission = self.coordinator.buffered_append.lock().expect("WAL buffered append poisoned");
+            inner = self.lock_inner_raw();
+            Some(admission)
+        } else { None };
+        AppendTurn { inner, _admission: admission }
+    }
+
+    fn lock_append_inner(&self) -> AppendTurn<'_> {
+        let mut inner = self.lock_append_inner_raw();
+        if inner.pending_total > 0 {
+            let shard_id = inner.shard_id;
+            if let Err(err) = flush_pending_locked(&mut inner, shard_id) {
+                tracing::error!(shard_id, error = %err, "WAL batch write failed");
+            }
+        }
+        inner
+    }
 
 }
+
+struct AppendTurn<'a> {
+    // Release the physical writer before handing admission to another appender.
+    inner: crate::engine::shard_guard::DiagnosticMutexGuard<'a, WriteAheadLogInner>,
+    _admission: Option<crate::engine::shard_guard::DiagnosticMutexGuard<'a, ()>>,
+}
+
+impl std::ops::Deref for AppendTurn<'_> {
+    type Target = WriteAheadLogInner;
+    fn deref(&self) -> &Self::Target { &self.inner }
+}
+
+impl std::ops::DerefMut for AppendTurn<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.inner }
+}
+
+struct EncodingPriority<'a> {
+    writer: &'a ShardWriter,
+    ticket: Option<Arc<()>>,
+}
+
+impl EncodingPriority<'_> {
+    fn request(&mut self, inner: &mut WriteAheadLogInner) {
+        let ticket = self.ticket.get_or_insert_with(|| Arc::new(()));
+        inner.encoding_priority = Some(Arc::clone(ticket));
+    }
+
+    fn release(&mut self, inner: &mut WriteAheadLogInner) {
+        if let Some(ticket) = self.ticket.take() {
+            if inner.encoding_priority.as_ref().is_some_and(|held| Arc::ptr_eq(held, &ticket)) {
+                inner.encoding_priority = None;
+            }
+        }
+    }
+}
+
+impl Drop for EncodingPriority<'_> {
+    fn drop(&mut self) {
+        if self.ticket.is_none() { return; }
+        let writer = self.writer;
+        let mut inner = writer.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.release(&mut inner);
+    }
+}
+
 #[derive(Debug)]
 struct WriteAheadLogInner {
     // Keyed fields retain the existing generation/rollback algorithms, but contain
@@ -1713,6 +1800,8 @@ struct WriteAheadLogInner {
     /// whole record again every time -- four kilobytes an append at a four-kilobyte value. Kept
     /// here so its capacity survives; a steady workload stops allocating for it entirely.
     encode_scratch: Vec<u8>,
+    // Only a repeatedly overtaken buffered encoder requests this per-stream turn.
+    encoding_priority: Option<Arc<()>>,
     point_reads: Arc<point_reads::State>,
     point_read_counts: Arc<point_reads::Counts>,
     point_readers: point_readers::Cache,
@@ -1868,6 +1957,10 @@ fn wal_group_write_enabled() -> bool {
 /// of leaving it for the next commit. 512 KiB, the size at which a full batch is
 /// written without waiting for the timer.
 fn wal_group_flush_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = GROUP_FLUSH_BYTES_OVERRIDE.with(std::cell::Cell::get) {
+        return bytes;
+    }
     static FLUSH_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     crate::env_flag::startup_value(&FLUSH_BYTES, || {
         std::env::var("TS_WAL_GROUP_FLUSH_BYTES")
@@ -1898,9 +1991,31 @@ fn wal_group_loop_interval() -> std::time::Duration {
 #[cfg(test)]
 thread_local! {
     static GROUP_WRITE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static GROUP_FLUSH_BYTES_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SELECTED_FLUSH_TAIL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SELECTED_FLUSH_BEFORE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_GROUP_COMMIT_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_group_write_config_for_test<R>(
+    buffered: bool,
+    flush_bytes: usize,
+    run: impl FnOnce() -> R,
+) -> R {
+    assert!(flush_bytes > 0);
+    struct Restore(Option<bool>, Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GROUP_WRITE_OVERRIDE.with(|mode| mode.set(self.0));
+            GROUP_FLUSH_BYTES_OVERRIDE.with(|bytes| bytes.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        GROUP_WRITE_OVERRIDE.with(|mode| mode.replace(Some(buffered))),
+        GROUP_FLUSH_BYTES_OVERRIDE.with(|bytes| bytes.replace(Some(flush_bytes))),
+    );
+    run()
 }
 
 /// Test hook: forces the loop flusher's tick (ms); tests that inject write failures park the
@@ -2027,6 +2142,11 @@ impl LocalWriteAheadLogStore {
         self.inner.background_flush_disabled.store(true, AtomicOrdering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn background_flush_started_for_test(&self) -> bool {
+        self.flusher_started.load(AtomicOrdering::Acquire)
+    }
+
     /// Whether an append resolves its sequence from the warm in-process cache.
     ///
     /// On, and settable off only by a test. Off, the live client-write append path calls
@@ -2141,7 +2261,7 @@ impl LocalWriteAheadLogStore {
         let next_sequence;
         let log_id;
         {
-            let mut inner = writer.lock_inner();
+            let mut inner = writer.lock_append_inner();
             // Acquiring the append lock creates the directory the first time it opens the lock
             // file; doing it again on every append was a syscall to learn something unchanged.
             let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -2246,10 +2366,7 @@ impl LocalWriteAheadLogStore {
         if !wal_group_write_enabled() {
             return self.append_for_group_commit_unbuffered(shard_id, command, outcomes, staged_blocks);
         }
-        let writer = self.shard_writer(shard_id);
-        let coordinator = writer.coordinator.clone();
-        let append = coordinator.buffered_append.lock().expect("WAL buffered append poisoned");
-        let mut rec = WriteAheadLogRecord {
+        let rec = WriteAheadLogRecord {
             shard_id,
             sequence: 0,
             metadata: Some(WriteAheadLogRecordMetadata::single_command(&command)),
@@ -2257,6 +2374,32 @@ impl LocalWriteAheadLogStore {
             staged_blocks,
             outcomes,
         };
+        self.append_buffered_record_with_location(rec)
+    }
+
+    /// Retains one exact outcome batch before returning its logical receipt.
+    /// This does not acknowledge durability; the caller must dispatch or await its barrier.
+    pub(crate) fn append_batch_for_group_commit(
+        &self,
+        shard_id: ShardId,
+        outcomes: Vec<WalOutcomeItem>,
+    ) -> Result<WriteAheadLogRecord, WriteAheadLogError> {
+        if !wal_group_write_enabled() {
+            return self.append_batch_as_one_record(shard_id, outcomes, Vec::new(), false);
+        }
+        self.append_buffered_record_with_location(outcome_batch_record(shard_id, 0, outcomes, Vec::new()))
+            .map(|(record, _)| record)
+    }
+
+    fn append_buffered_record_with_location(
+        &self,
+        mut rec: WriteAheadLogRecord,
+    ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        let shard_id = rec.shard_id;
+        let writer = self.shard_writer(shard_id);
+        let coordinator = writer.coordinator.clone();
+        let append = coordinator.buffered_append.lock().expect("WAL buffered append poisoned");
+        let mut priority = EncodingPriority { writer: &writer, ticket: None };
         let mut inner = writer.lock_inner_raw();
         let mut frame = std::mem::take(&mut inner.encode_scratch);
         let warm = buffered_append_position(&inner, shard_id);
@@ -2287,32 +2430,53 @@ impl LocalWriteAheadLogStore {
                 && inner.gc_epoch_by_shard.get(&shard_id).copied() == generation;
         }
         if !encoded {
-            // Cold or invalidated capture. Reconcile using the existing owner path while
-            // serializing publication with other writers that do not use this scratch.
-            let last = match buffered_append_position(&inner, shard_id) {
-                Some((last, _)) => last,
-                None => {
-                    _append_lock = Some(WalAppendLock::acquire(&mut inner, shard_id)?);
-                    let known_len = ensure_active_wal_segment_len(&mut inner, shard_id)?;
-                    let (last, _) = resolve_last_sequence_for_append_known(
-                        &mut inner, shard_id, self.flat_append(), known_len,
-                    )?;
-                    inner.last_sequence_by_shard.insert(shard_id, last);
-                    #[cfg(all(test, unix))]
-                    AFTER_COLD_WAL_RECONCILE.with(|slot| {
-                        if let Some(check) = slot.borrow_mut().take() {
-                            check();
-                        }
-                    });
-                    last
+            // Reconcile cold state under its writer, but encode only after releasing it.
+            // Raw appenders may overtake this capture; retry against their actual tail.
+            let mut recaptures = usize::from(warm.is_some());
+            loop {
+                if recaptures >= 2 { priority.request(&mut inner); }
+                let last = match buffered_append_position(&inner, shard_id) {
+                    Some((last, _)) => last,
+                    None => {
+                        _append_lock = Some(WalAppendLock::acquire(&mut inner, shard_id)?);
+                        let known_len = ensure_active_wal_segment_len(&mut inner, shard_id)?;
+                        let (last, _) = resolve_last_sequence_for_append_known(
+                            &mut inner, shard_id, self.flat_append(), known_len,
+                        )?;
+                        inner.last_sequence_by_shard.insert(shard_id, last);
+                        #[cfg(all(test, unix))]
+                        AFTER_COLD_WAL_RECONCILE.with(|slot| {
+                            if let Some(check) = slot.borrow_mut().take() {
+                                check();
+                            }
+                        });
+                        last
+                    }
+                };
+                let generation = inner.gc_epoch_by_shard.get(&shard_id).copied();
+                rec.sequence = last.saturating_add(1);
+                drop(inner);
+                #[cfg(test)]
+                {
+                    let check = BEFORE_COLD_WAL_FRAME.with(|slot| slot.borrow_mut().take());
+                    if let Some(check) = check { check(); }
                 }
-            };
-            rec.sequence = last.saturating_add(1);
-            #[cfg(test)]
-            shard_writer_phase("encode", shard_id);
-            if let Err(error) = encode_buffered_record(&rec, &mut frame) {
-                recycle_encode_scratch(&mut inner, frame);
-                return Err(error);
+                #[cfg(test)]
+                shard_writer_phase("encode", shard_id);
+                let result = encode_buffered_record(&rec, &mut frame);
+                inner = writer.lock_inner_raw();
+                if let Err(error) = result {
+                    recycle_encode_scratch(&mut inner, frame);
+                    return Err(error);
+                }
+                if inner.append_lock_by_shard.contains_key(&shard_id)
+                    && inner.verified_len_by_shard.contains_key(&shard_id)
+                    && inner.last_sequence_by_shard.get(&shard_id).copied() == Some(last)
+                    && inner.gc_epoch_by_shard.get(&shard_id).copied() == generation
+                {
+                    break;
+                }
+                recaptures += 1;
             }
         }
         let seq = rec.sequence;
@@ -2323,11 +2487,29 @@ impl LocalWriteAheadLogStore {
             recycle_encode_scratch(&mut inner, frame);
             return Err(error);
         }
+        let flush_threshold = wal_group_flush_bytes();
+        // Retry an already-full failed batch BEFORE admitting another record. An ordinary
+        // threshold failure retains at most the old sub-threshold batch plus one new frame.
+        if inner.pending_by_shard.get(&shard_id)
+            .is_some_and(|pending| pending.bytes.len() >= flush_threshold)
+        {
+            if let Err(error) = flush_pending_locked(&mut inner, shard_id) {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error);
+            }
+        }
+        // A receipt cannot fail its base lookup after bytes have already been admitted.
+        let buffered_base = match cached_wal_base(&mut inner, shard_id) {
+            Ok(base) => base,
+            Err(error) => {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error);
+            }
+        };
         let buffered = buffer_record_locked(&mut inner, &rec, &frame);
         recycle_encode_scratch(&mut inner, frame);
-        drop(append);
-        let offset = match buffered? {
-            Some(offset) => offset,
+        let (offset, admitted) = match buffered? {
+            Some(offset) => (offset, true),
             None => {
                 // The record crosses a block boundary, where a footer has to be written at a
                 // computed offset: rare (once per block), so it takes the unbuffered path
@@ -2335,12 +2517,13 @@ impl LocalWriteAheadLogStore {
                 flush_pending_locked(&mut inner, shard_id)?;
                 let report = append_record_locked(&mut inner, &rec, false, None)?;
                 inner.verified_len_by_shard.insert(shard_id, report.persistent_bytes);
-                report.offset
+                (report.offset, false)
             }
         };
         inner.stats.last_sequence = seq;
         inner.last_sequence_by_shard.insert(shard_id, seq);
-        let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
+        let (base, header_len) = if admitted { buffered_base }
+            else { cached_wal_base(&mut inner, shard_id)? };
         let log_id = base.saturating_add(offset.saturating_sub(header_len));
         // Size trigger: a batch that has grown past the threshold is written by the appender that
         // grew it. It writes only; the fdatasync stays with the barrier. A full piece is rolled by
@@ -2349,8 +2532,25 @@ impl LocalWriteAheadLogStore {
             .pending_by_shard
             .get(&shard_id)
             .map_or(0, |pending| pending.bytes.len());
-        if buffered >= wal_group_flush_bytes() {
-            flush_pending_locked(&mut inner, shard_id)?;
+        let threshold_error = if buffered >= flush_threshold {
+            if admitted {
+                // Admission already retained these exact bytes and enrolled their retry. A
+                // failed size-trigger write is not a failed admission or a durable receipt.
+                flush_pending_locked(&mut inner, shard_id).err()
+            } else {
+                flush_pending_locked(&mut inner, shard_id)?;
+                None
+            }
+        } else { None };
+        priority.release(&mut inner);
+        drop(_append_lock);
+        drop(inner);
+        drop(append);
+        if let Some(error) = threshold_error {
+            #[cfg(test)]
+            shard_writer_phase("threshold_flush_error", shard_id);
+            tracing::warn!(shard_id, sequence = seq, error = %error,
+                "admitted WAL record retained after threshold flush failed; durability still pending");
         }
         Ok((rec, log_id))
     }
@@ -2363,7 +2563,7 @@ impl LocalWriteAheadLogStore {
         staged_blocks: Vec<StagedBlock>,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
+        let mut inner = writer.lock_append_inner();
         // Acquiring the append lock creates the directory the first time it opens the lock
         // file; doing it again on every append was a syscall to learn something unchanged.
         let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -2423,6 +2623,25 @@ impl LocalWriteAheadLogStore {
         self.group_commit_sync(shard_id, required_sequence)
     }
 
+    /// Start ordinary loop-flusher work while another storage recipient commits.
+    /// This request certifies nothing; the caller must still join `commit_barrier`.
+    pub(crate) fn request_commit_barrier(&self, shard_id: ShardId, required_sequence: u64) -> bool {
+        if required_sequence == 0 {
+            return false;
+        }
+        let Some(writer) = self.existing_shard_writer(shard_id) else {
+            return false;
+        };
+        match writer.coordinator.state.try_lock() {
+            Ok(state) if state.durable_seq >= required_sequence => return false,
+            Ok(_) | Err(std::sync::TryLockError::WouldBlock) => (),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("wal shard sync coordinator poisoned"),
+        }
+        writer.ready.enroll();
+        self.ensure_flusher();
+        true
+    }
+
     /// Append a group of commands as ONE crash-atomic batch: N contiguously-sequenced records
     /// sharing a single `batch_id`, buffered, then made durable by a SINGLE barrier after the
     /// last record (the commit marker). Either the whole batch is durable (barrier completed) or,
@@ -2468,7 +2687,7 @@ impl LocalWriteAheadLogStore {
         sync: bool,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
+        let mut inner = writer.lock_append_inner();
         let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
         // Start a piece if a crash left none, exactly as every other append entry point does.
         // Without it the record creates the file with no base header, so it reads as starting at
@@ -2486,20 +2705,7 @@ impl LocalWriteAheadLogStore {
         // The batch is one record, so it is never split either way.
         roll_before_append(&mut inner, shard_id)?;
         let seq = last_sequence.saturating_add(1);
-        let record = WriteAheadLogRecord {
-            shard_id,
-            sequence: seq,
-            // No command: the items say what the batch did. No batch id, size or index either --
-            // one record needs none of them to be recovered as a unit.
-            command: None,
-            metadata: Some(WriteAheadLogRecordMetadata::single_command(
-                &Command::StringGet {
-                    key: String::new(),
-                },
-            )),
-            staged_blocks,
-            outcomes,
-        };
+        let record = outcome_batch_record(shard_id, seq, outcomes, staged_blocks);
         let report = append_record_locked(&mut inner, &record, sync, None)?;
         inner.stats.last_sequence = report.current_sequence;
         inner.last_sequence_by_shard.insert(shard_id, seq);
@@ -2566,7 +2772,7 @@ impl LocalWriteAheadLogStore {
         let last_sequence;
         let mut batch_end: Option<u64> = None;
         {
-            let mut inner = writer.lock_inner();
+            let mut inner = writer.lock_append_inner();
             // Acquiring the append lock creates the directory the first time it opens the lock
             // file; doing it again on every append was a syscall to learn something unchanged.
             let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -3012,9 +3218,10 @@ impl LocalWriteAheadLogStore {
     /// written durable on its next tick, and return at once.
     ///
     /// A record appended with `sync = false` is in the file immediately but is synced only by a
-    /// later barrier, and a direct append does not enroll its shard with the loop flusher. This
-    /// enrolls it, so the tick's visit sees `last_sequence > durable_seq` and syncs the tail with
-    /// no later write needed. A shard with nothing unsynced costs the tick one idle visit.
+    /// later barrier; a retained group batch can still be in memory. A direct append does not
+    /// enroll its shard with the loop flusher. This enrolls either kind: the tick drains retained
+    /// bytes before syncing the exact written prefix, without requiring another client write.
+    /// A shard with nothing unsynced costs the tick one idle visit.
     pub(crate) fn request_background_flush(&self, shard_id: ShardId) {
         self.ensure_flusher();
         self.mark_ready(shard_id);
@@ -3365,7 +3572,7 @@ impl LocalWriteAheadLogStore {
         record: WriteAheadLogRecord,
     ) -> Result<WriteAheadLogAppendReport, WriteAheadLogError> {
         let writer = self.shard_writer(record.shard_id);
-        let mut inner = writer.lock_inner_raw();
+        let mut inner = writer.lock_append_inner_raw();
         WalAppendLock::acquire(&mut inner, record.shard_id)?;
         flush_pending_locked(&mut inner, record.shard_id)?;
         // Start a piece if a crash left none, before anything reads where the log ends. Replay
@@ -4588,7 +4795,7 @@ impl LocalWriteAheadLogStore {
         };
         let mut tally = WalReadTally::start();
         let (plan, source) = {
-            let mut inner = writer.lock_inner_raw();
+            let mut inner = writer.lock_append_inner_raw();
             #[cfg(test)]
             shard_writer_phase("reclaim_plan", shard_id);
             WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -4718,7 +4925,7 @@ impl LocalWriteAheadLogStore {
         temp.sync_all()?;
         gc_phase("scanned");
 
-        let mut inner = writer.lock_inner_raw();
+        let mut inner = writer.lock_append_inner_raw();
         #[cfg(test)]
         shard_writer_phase("reclaim_publish", shard_id);
         flush_pending_locked(&mut inner, shard_id)?;
@@ -5147,6 +5354,14 @@ impl LocalWriteAheadLogStore {
         let writer = self.shard_writer(shard_id);
         let inner = writer.lock_inner();
         wal_all_segment_bytes(&inner.root, shard_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accepted_append_totals_for_test(&self, shard_id: ShardId) -> Option<(u64, u64)> {
+        let writer = self.existing_shard_writer(shard_id)?;
+        let inner = writer.lock_inner_raw();
+        Some((*inner.last_sequence_by_shard.get(&shard_id)?,
+            inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0)))
     }
 
     pub fn raw_stats(&self, shard_id: ShardId) -> WriteAheadLogStats {
@@ -7408,6 +7623,10 @@ fn append_record_locked(
 thread_local! {
     static BEFORE_WARM_WAL_FRAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_COLD_WAL_FRAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_ENCODING_PRIORITY_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(all(test, unix))]
@@ -7427,6 +7646,25 @@ fn buffered_append_position(inner: &WriteAheadLogInner, shard_id: ShardId) -> Op
         inner.last_sequence_by_shard.get(&shard_id).copied()?,
         inner.gc_epoch_by_shard.get(&shard_id).copied(),
     ))
+}
+
+fn outcome_batch_record(
+    shard_id: ShardId,
+    sequence: u64,
+    outcomes: Vec<WalOutcomeItem>,
+    staged_blocks: Vec<StagedBlock>,
+) -> WriteAheadLogRecord {
+    // The existing one-record outcome shape, independent of command-retention settings.
+    WriteAheadLogRecord {
+        shard_id,
+        sequence,
+        command: None,
+        metadata: Some(WriteAheadLogRecordMetadata::single_command(
+            &Command::StringGet { key: String::new() },
+        )),
+        staged_blocks,
+        outcomes,
+    }
 }
 
 fn encode_buffered_record(record: &WriteAheadLogRecord, bytes: &mut Vec<u8>) -> Result<(), WriteAheadLogError> {
@@ -8869,6 +9107,7 @@ fn current_time_ms() -> u64 {
         if pinned != 0 {
             return pinned;
         }
+        if let Some(clock) = crate::test_clock::now_ms() { return clock; }
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -16647,6 +16886,132 @@ mod selected_flush_tests {
         Command::StringSet { key: "key".into(), value: vec![value; 32] }
     }
 
+    fn deletion_outcome(key: &str) -> WalOutcomeItem {
+        WalOutcomeItem {
+            object_id: 7, routing_bucket: 1, kind: "record".into(), object_key: key.into(),
+            element_name: None, address: None, value: None, ttl: None, deleted: true, meta: true,
+        }
+    }
+
+    #[test]
+    fn a_buffered_outcome_batch_keeps_the_old_wire_shape_without_an_immediate_payload_write() {
+        let _case = ReplacementCase::new();
+        let _buffered = BufferedMode::new();
+        struct RestoreRecordClock(u64);
+        impl Drop for RestoreRecordClock {
+            fn drop(&mut self) {
+                set_test_record_clock_ms((self.0 != 0).then_some(self.0));
+            }
+        }
+        let _clock = RestoreRecordClock(TEST_RECORD_CLOCK_MS.load(std::sync::atomic::Ordering::SeqCst));
+        let timestamp = 1_800_000_000_123;
+        set_test_record_clock_ms(Some(timestamp));
+        let root = tempfile::tempdir().unwrap();
+        let prior_root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            let prior = LocalWriteAheadLogStore::new(prior_root.path());
+            store.disable_background_flush_for_test();
+            prior.disable_background_flush_for_test();
+            store.append_with_sync(1, command(1), true).unwrap();
+            prior.append_with_sync(1, command(1), true).unwrap();
+            let writes = store.raw_stats(1).writes;
+            assert!(writes > 0);
+            let record = store.append_batch_for_group_commit(1, vec![deletion_outcome("gone")]).unwrap();
+            let old = prior.append_batch_as_one_record(1, vec![deletion_outcome("gone")], vec![], false).unwrap();
+            assert_eq!(record.sequence, 2);
+            assert_eq!(record.metadata.as_ref().unwrap().timestamp_ms, timestamp);
+            assert_eq!(old.metadata.as_ref().unwrap().timestamp_ms, timestamp);
+            assert!(record.command.is_none() && record.staged_blocks.is_empty());
+            assert!(record.outcomes[0].deleted && record.outcomes[0].meta);
+            assert_eq!(encode_wal_payload(&record).unwrap(), encode_wal_payload(&old).unwrap());
+            assert_eq!(store.raw_stats(1).writes, writes, "small warm batches should remain admitted in memory");
+            let owner = store.shard_writer(1);
+            assert!(owner.lock_inner_raw().pending_total > 0);
+            assert!(store.ready_contains_for_test(1));
+            store.commit_barrier(1, record.sequence).unwrap();
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let (records, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].1.sequence, 2);
+        assert!(records[1].1.command.is_none());
+        assert_eq!(records[1].1.outcomes[0].object_key, "gone");
+        assert!(records[1].1.outcomes[0].deleted);
+    }
+
+    #[test]
+    fn a_buffered_outcome_batch_retains_its_exact_deletion_after_torn_threshold_failure() {
+        let _case = ReplacementCase::new();
+        let _buffered = BufferedMode::new();
+        struct Threshold(Option<usize>);
+        impl Drop for Threshold {
+            fn drop(&mut self) {
+                GROUP_FLUSH_BYTES_OVERRIDE.with(|limit| limit.set(self.0));
+            }
+        }
+        let _threshold = Threshold(GROUP_FLUSH_BYTES_OVERRIDE.with(|limit| limit.replace(Some(1))));
+        let root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.disable_background_flush_for_test();
+            set_torn_batch_write(2);
+            let first = store.append_batch_for_group_commit(1, vec![deletion_outcome("first")]).unwrap();
+            assert_eq!(first.sequence, 1);
+            let owner = store.shard_writer(1);
+            let bytes = owner.lock_inner_raw().pending_by_shard[&1].bytes.clone();
+            assert!(bytes.len() > 2);
+            assert_eq!(owner.lock_inner_raw().durable_sequence_by_shard.get(&1).copied().unwrap_or(0), 0);
+            set_torn_batch_write(2);
+            assert!(store.commit_barrier(1, 1).is_err());
+            set_torn_batch_write(2);
+            assert!(store.append_batch_for_group_commit(1, vec![deletion_outcome("second")]).is_err());
+            {
+                let inner = owner.lock_inner_raw();
+                assert_eq!(inner.pending_by_shard[&1].bytes, bytes);
+                assert_eq!(inner.last_sequence_by_shard[&1], 1);
+            }
+            set_torn_batch_write(-1);
+            assert_eq!(store.flush_ready_once(), 1);
+            assert_eq!(owner.lock_inner_raw().pending_total, 0);
+            assert!(owner.coordinator.state.lock().unwrap().durable_seq >= 1);
+            let second = store.append_batch_for_group_commit(1, vec![deletion_outcome("second")]).unwrap();
+            assert_eq!(second.sequence, 2);
+            store.commit_barrier(1, 2).unwrap();
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let (records, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(records.len(), 2);
+        for (i, key) in ["first", "second"].iter().enumerate() {
+            assert_eq!(records[i].1.sequence, i as u64 + 1);
+            assert!(records[i].1.command.is_none());
+            assert_eq!(records[i].1.outcomes[0].object_key, *key);
+            assert!(records[i].1.outcomes[0].deleted && records[i].1.outcomes[0].meta);
+        }
+    }
+
+    #[test]
+    fn disabling_group_writes_keeps_outcome_batches_on_the_existing_unbuffered_path() {
+        let _case = ReplacementCase::new();
+        let _buffered = BufferedMode::new();
+        GROUP_WRITE_OVERRIDE.with(|mode| mode.set(Some(false)));
+        let root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.disable_background_flush_for_test();
+            let record = store.append_batch_for_group_commit(1, vec![deletion_outcome("unbuffered")]).unwrap();
+            assert_eq!(record.sequence, 1);
+            assert!(record.command.is_none());
+            assert!(store.raw_stats(1).writes > 0);
+            assert_eq!(store.shard_writer(1).lock_inner_raw().pending_total, 0);
+            store.flush(1).unwrap();
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1]);
+    }
+
     #[test]
     fn warm_flush_uses_verified_record_end_without_a_tail_walk() {
         let root = tempfile::tempdir().unwrap();
@@ -17082,15 +17447,20 @@ mod selected_flush_tests {
             assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
         };
         let during_adoption = run_child.clone();
+        let during_encoding = run_child.clone();
         let store = LocalWriteAheadLogStore::new(root.path());
         AFTER_COLD_WAL_RECONCILE.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || during_adoption("refused")));
+        });
+        BEFORE_COLD_WAL_FRAME.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || during_encoding("refused")));
         });
         let previous = GROUP_WRITE_OVERRIDE.with(|mode| mode.replace(Some(true)));
         let result = store.append_for_group_commit(1, command(1), vec![], vec![]);
         GROUP_WRITE_OVERRIDE.with(|mode| mode.set(previous));
         assert_eq!(result.unwrap().sequence, 1);
         AFTER_COLD_WAL_RECONCILE.with(|slot| assert!(slot.borrow().is_none()));
+        BEFORE_COLD_WAL_FRAME.with(|slot| assert!(slot.borrow().is_none()));
         assert_eq!(store.flush(1).unwrap().last_sequence, 1);
         drop(store);
         run_child("admitted");
@@ -17143,6 +17513,429 @@ mod selected_flush_tests {
         assert!(!truncated);
         assert_eq!(peer_rows.len(), 1);
         assert_eq!(peer_rows[0].1.sequence, 1);
+    }
+
+    #[test]
+    fn cold_buffer_encoding_allows_same_stream_and_peer_progress_before_admission() {
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        let worker = store.clone();
+        let (arrived, parked) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            let _case = ReplacementCase::new();
+            let _buffered = BufferedMode::new();
+            BEFORE_COLD_WAL_FRAME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    arrived.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                }));
+            });
+            worker.append_for_group_commit(1, command(2), vec![], vec![]).unwrap().sequence
+        });
+        parked.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let peer = store.clone();
+        let (done, completed) = std::sync::mpsc::channel();
+        let progressing = std::thread::spawn(move || {
+            let _case = ReplacementCase::new();
+            assert_eq!(peer.append_with_sync(1, command(1), false).unwrap().sequence, 1);
+            assert_eq!(peer.append_with_sync(2, command(9), true).unwrap().sequence, 1);
+            done.send(()).unwrap();
+        });
+        let progress = completed.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = release.send(());
+        progressing.join().unwrap();
+        progress.expect("same-stream raw append and peer durable append waited for cold encoding");
+        assert_eq!(writing.join().unwrap(), 2);
+        store.flush(1).unwrap();
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let (rows, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].1.sequence, rows[1].1.sequence), (1, 2));
+        assert_eq!(rows[0].1.command, Some(command(1)));
+        assert_eq!(rows[1].1.command, Some(command(2)));
+        let (peer_rows, peer_truncated) = reopened.scan_decoded(2, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!peer_truncated);
+        assert_eq!(peer_rows.len(), 1);
+        assert_eq!(peer_rows[0].1.command, Some(command(9)));
+    }
+
+    #[test]
+    fn cold_buffer_encoding_revalidates_a_real_roll_and_preserves_all_records() {
+        let _case = ReplacementCase::new();
+        let _buffered = BufferedMode::new();
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        let mover = store.clone();
+        BEFORE_COLD_WAL_FRAME.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                set_wal_segment_bytes_for_test(Some(1));
+                assert_eq!(mover.append_with_sync(1, command(1), false).unwrap().sequence, 1);
+                assert_eq!(mover.append_with_sync(1, command(2), false).unwrap().sequence, 2);
+                assert!(!mover.sealed_wal_pieces(1).is_empty());
+                set_wal_segment_bytes_for_test(Some(0));
+            }));
+        });
+        let record = store.append_for_group_commit(1, command(3), vec![], vec![]).unwrap();
+        BEFORE_COLD_WAL_FRAME.with(|slot| assert!(slot.borrow().is_none()));
+        assert_eq!(record.sequence, 3);
+        store.commit_barrier(1, 3).unwrap();
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let (rows, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 3);
+        for (index, (_, record)) in rows.iter().enumerate() {
+            assert_eq!(record.sequence, index as u64 + 1);
+            assert_eq!(record.command, Some(command(index as u8 + 1)));
+        }
+    }
+
+    fn pause_cold_encodes(
+        count: Arc<AtomicUsize>,
+        arrived: std::sync::mpsc::Sender<usize>,
+        resume: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    ) {
+        BEFORE_COLD_WAL_FRAME.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let attempt = count.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                arrived.send(attempt).unwrap();
+                resume.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                if attempt < 3 { pause_cold_encodes(count, arrived, resume); }
+            }));
+        });
+    }
+
+    #[test]
+    fn actual_buffered_and_raw_appends_report_their_physical_writer_and_admission_guards() {
+        use crate::engine::shard_guard::{measure_shard_locks, ShardLockSite};
+        let _case = ReplacementCase::new();
+        let _buffered = BufferedMode::new();
+        let root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.disable_background_flush_for_test();
+            let owner = store.shard_writer(1);
+            BEFORE_COLD_WAL_FRAME.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert!(owner.inner.try_lock().is_ok(), "encoding retained the measured writer");
+                }));
+            });
+            let (sequence, buffered) = measure_shard_locks(|| {
+                store.append_for_group_commit(1, command(1), vec![], vec![]).unwrap().sequence
+            });
+            assert_eq!(sequence, 1);
+            BEFORE_COLD_WAL_FRAME.with(|slot| assert!(slot.borrow().is_none()));
+            assert_eq!(buffered.times(ShardLockSite::WalBufferedAdmission, true).acquired, 1);
+            let writer = buffered.times(ShardLockSite::WalWriter, true);
+            assert!(writer.acquired >= 3);
+            assert_eq!(writer.acquired, writer.hold_buckets.iter().sum::<u64>());
+            let (sequence, raw) = measure_shard_locks(|| {
+                store.append_with_sync(1, command(2), false).unwrap().sequence
+            });
+            assert_eq!(sequence, 2);
+            assert!(raw.times(ShardLockSite::WalWriter, true).acquired > 0);
+            assert_eq!(raw.times(ShardLockSite::WalBufferedAdmission, true).acquired, 0);
+            store.flush(1).unwrap();
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_held_physical_writer_reports_same_stream_wait_without_blocking_peer_progress() {
+        use crate::engine::shard_guard::{measure_shard_locks, ShardLockSite};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.disable_background_flush_for_test();
+            assert_eq!(store.append_with_sync(1, command(1), true).unwrap().sequence, 1);
+            let owner = store.shard_writer(1);
+            std::thread::scope(|scope| {
+                let held = owner.inner.lock().unwrap();
+                let worker = store.clone();
+                let writer = owner.clone();
+                let (arrived, waiting) = mpsc::channel();
+                let (done, completed) = mpsc::channel();
+                let task = scope.spawn(move || {
+                    let _case = ReplacementCase::new();
+                    let measured = measure_shard_locks(|| {
+                        assert!(matches!(writer.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                        arrived.send(()).unwrap();
+                        worker.append_with_sync(1, command(2), false).unwrap().sequence
+                    });
+                    done.send(()).unwrap();
+                    measured
+                });
+                waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_eq!(store.append_with_sync(2, command(9), true).unwrap().sequence, 1);
+                assert!(matches!(completed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                drop(held);
+                completed.recv_timeout(Duration::from_secs(3)).unwrap();
+                let (sequence, report) = task.join().unwrap();
+                assert_eq!(sequence, 2);
+                let times = report.times(ShardLockSite::WalWriter, true);
+                assert!(times.acquired > 0 && times.wait_total_ns > 0);
+                assert_eq!(times.would_block, 1);
+                assert_eq!(times.acquired, times.hold_buckets.iter().sum::<u64>());
+                assert_eq!(report.times(ShardLockSite::WalBufferedAdmission, true).acquired, 0);
+            });
+            store.flush(1).unwrap();
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1, 2]);
+        let (peer, truncated) = reopened.scan_decoded(2, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(peer.len(), 1);
+        assert_eq!(peer[0].1.command, Some(command(9)));
+    }
+
+    #[test]
+    fn two_overtakes_give_the_buffered_encoder_a_turn_without_holding_the_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.disable_background_flush_for_test();
+            let count = Arc::new(AtomicUsize::new(0));
+            let (arrived, entered) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = store.clone();
+                let attempts = count.clone();
+                let encoder = scope.spawn(move || {
+                    let _case = ReplacementCase::new();
+                    let _buffered = BufferedMode::new();
+                    pause_cold_encodes(attempts, arrived, Arc::new(Mutex::new(resume)));
+                    worker.append_for_group_commit(1, command(3), vec![], vec![]).unwrap().sequence
+                });
+                for value in 1..=2 {
+                    assert_eq!(entered.recv_timeout(Duration::from_secs(3)).unwrap(), value);
+                    assert_eq!(store.append_with_sync(1, command(value as u8), false).unwrap().sequence, value as u64);
+                    release.send(()).unwrap();
+                }
+                assert_eq!(entered.recv_timeout(Duration::from_secs(3)).unwrap(), 3);
+                let owner = store.shard_writer(1);
+                {
+                    let inner = owner.inner.try_lock().expect("cold encoder retained its writer");
+                    assert!(inner.encoding_priority.is_some());
+                    assert_eq!(inner.last_sequence_by_shard[&1], 2);
+                }
+                let (waiting, waited) = mpsc::channel();
+                let (done, completed) = mpsc::channel();
+                let raw_store = store.clone();
+                let raw = scope.spawn(move || {
+                    BEFORE_ENCODING_PRIORITY_WAIT.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || waiting.send(()).unwrap()));
+                    });
+                    let sequence = raw_store.append_with_sync(1, command(4), false).unwrap().sequence;
+                    done.send(sequence).unwrap();
+                });
+                waited.recv_timeout(Duration::from_secs(3)).expect("raw appender never honored encoder priority");
+                assert!(matches!(completed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert!(owner.inner.try_lock().is_ok(), "priority wait retained the writer");
+                assert_eq!(store.append_with_sync(2, command(9), true).unwrap().sequence, 1);
+                assert_eq!(count.load(AtomicOrdering::SeqCst), 3);
+                release.send(()).unwrap();
+                assert_eq!(encoder.join().unwrap(), 3);
+                assert_eq!(completed.recv_timeout(Duration::from_secs(3)).unwrap(), 4);
+                raw.join().unwrap();
+                assert!(owner.lock_inner_raw().encoding_priority.is_none());
+            });
+            store.commit_barrier(1, 4).unwrap();
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let (rows, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 4);
+        for (index, (_, record)) in rows.iter().enumerate() {
+            assert_eq!(record.sequence, index as u64 + 1);
+            assert_eq!(record.command, Some(command(index as u8 + 1)));
+        }
+        let (peer, truncated) = reopened.scan_decoded(2, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(peer.len(), 1);
+        assert_eq!(peer[0].1.command, Some(command(9)));
+    }
+
+    #[test]
+    fn every_raw_append_form_and_reclaim_plan_honor_an_existing_encoder_turn() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for variant in 0..6 {
+            let _case = ReplacementCase::new();
+            let root = tempfile::tempdir().unwrap();
+            let expected_last = {
+                let store = LocalWriteAheadLogStore::new(root.path());
+                store.disable_background_flush_for_test();
+                assert_eq!(store.append_with_sync(1, command(1), true).unwrap().sequence, 1);
+                let owner = store.shard_writer(1);
+                let (waiting, waited) = mpsc::channel();
+                let (done, completed) = mpsc::channel();
+                let last = std::thread::scope(|scope| {
+                    let admission = owner.coordinator.buffered_append.lock().unwrap();
+                    let mut priority = EncodingPriority { writer: &owner, ticket: None };
+                    priority.request(&mut owner.lock_inner_raw());
+                    let worker = store.clone();
+                    let raw = scope.spawn(move || {
+                        let _case = ReplacementCase::new();
+                        let _buffered = BufferedMode::new();
+                        BEFORE_ENCODING_PRIORITY_WAIT.with(|slot| {
+                            *slot.borrow_mut() = Some(Box::new(move || waiting.send(()).unwrap()));
+                        });
+                        let sequence = match variant {
+                            0 => worker.append_with_sync(1, command(2), false).unwrap().sequence,
+                            1 => {
+                                GROUP_WRITE_OVERRIDE.with(|mode| mode.set(Some(false)));
+                                worker.append_for_group_commit(1, command(2), vec![], vec![]).unwrap().sequence
+                            }
+                            2 => worker.append_batch_as_one_record_at(1, vec![], vec![], false).unwrap().0.sequence,
+                            3 => worker.append_batch_atomic(1, vec![command(2), command(3)], false).unwrap().last().unwrap().sequence,
+                            4 => worker.append_replayed_record(WriteAheadLogRecord {
+                                shard_id: 1, sequence: 2, command: Some(command(2)),
+                                metadata: Some(WriteAheadLogRecordMetadata::single_command(&command(2))),
+                                staged_blocks: vec![], outcomes: vec![],
+                            }).unwrap().current_sequence,
+                            5 => {
+                                worker.gc_before_sequence_unchecked(1, 1).unwrap();
+                                worker.cached_last_sequence(1)
+                            }
+                            _ => unreachable!(),
+                        };
+                        done.send(sequence).unwrap();
+                    });
+                    waited.recv_timeout(Duration::from_secs(3)).expect("mutator did not take the priority-aware door");
+                    assert!(matches!(completed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                    assert!(owner.inner.try_lock().is_ok());
+                    assert_eq!(store.append_with_sync(2, command(9), true).unwrap().sequence, 1);
+                    priority.release(&mut owner.lock_inner_raw());
+                    drop(admission);
+                    let last = completed.recv_timeout(Duration::from_secs(3)).unwrap();
+                    raw.join().unwrap();
+                    last
+                });
+                assert_eq!(last, if variant == 3 { 3 } else if variant == 5 { 1 } else { 2 });
+                store.flush(1).unwrap();
+                last
+            };
+            let reopened = LocalWriteAheadLogStore::new(root.path());
+            assert_eq!(reopened_sequences(&reopened), (1..=expected_last).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn encoder_priority_cleanup_does_not_clear_a_replacement_ticket() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        let owner = store.shard_writer(1);
+        let mut older = EncodingPriority { writer: &owner, ticket: None };
+        let mut newer = EncodingPriority { writer: &owner, ticket: None };
+        {
+            let mut inner = owner.lock_inner_raw();
+            older.request(&mut inner);
+            newer.request(&mut inner);
+            older.release(&mut inner);
+            assert!(inner.encoding_priority.as_ref().is_some_and(|ticket| Arc::ptr_eq(ticket, newer.ticket.as_ref().unwrap())));
+        }
+        drop(older);
+        assert!(owner.lock_inner_raw().encoding_priority.is_some());
+        drop(newer);
+        assert!(owner.lock_inner_raw().encoding_priority.is_none());
+    }
+
+    #[test]
+    fn active_reclaim_rechecks_encoder_priority_after_its_detached_copy() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _case = ReplacementCase::new();
+        let root = tempfile::tempdir().unwrap();
+        {
+            let store = LocalWriteAheadLogStore::new(root.path());
+            store.disable_background_flush_for_test();
+            for value in 1..=4 { store.append_with_sync(1, command(value), false).unwrap(); }
+            store.flush(1).unwrap();
+            let (copied, seen_copy) = mpsc::channel();
+            let (resume_copy, resume) = mpsc::channel();
+            let (waiting, waited) = mpsc::channel();
+            let (done, completed) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let collector = store.clone();
+                let reclaim = scope.spawn(move || {
+                    let _case = ReplacementCase::new();
+                    BEFORE_ENCODING_PRIORITY_WAIT.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || waiting.send(()).unwrap()));
+                    });
+                    GC_PHASE_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move |phase| {
+                            if phase == "scanned" {
+                                copied.send(()).unwrap();
+                                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                            }
+                        }));
+                    });
+                    let report = collector.gc_before_sequence_unchecked(1, 2).unwrap();
+                    GC_PHASE_HOOK.with(|slot| *slot.borrow_mut() = None);
+                    done.send(report.records_removed).unwrap();
+                });
+                seen_copy.recv_timeout(Duration::from_secs(3)).expect("reclaim did not finish its real copy");
+                let owner = store.shard_writer(1);
+                let admission = owner.coordinator.buffered_append.lock().unwrap();
+                let mut priority = EncodingPriority { writer: &owner, ticket: None };
+                priority.request(&mut owner.lock_inner_raw());
+                resume_copy.send(()).unwrap();
+                waited.recv_timeout(Duration::from_secs(3)).expect("reclaim publication bypassed the encoder turn");
+                assert!(matches!(completed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert!(owner.inner.try_lock().is_ok());
+                assert_eq!(store.append_with_sync(2, command(9), true).unwrap().sequence, 1);
+                priority.release(&mut owner.lock_inner_raw());
+                drop(admission);
+                assert_eq!(completed.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+                reclaim.join().unwrap();
+            });
+        }
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        let (rows, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        assert_eq!(rows.len(), 3);
+        for (index, (_, record)) in rows.iter().enumerate() {
+            assert_eq!(record.sequence, index as u64 + 2);
+            assert_eq!(record.command, Some(command(index as u8 + 2)));
+        }
+    }
+
+    #[test]
+    fn unwinding_an_encoder_turn_releases_its_request_before_poisoning_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(root.path());
+        store.disable_background_flush_for_test();
+        let owner = store.shard_writer(1);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _admission = owner.coordinator.buffered_append.lock().unwrap();
+            let mut priority = EncodingPriority { writer: &owner, ticket: None };
+            priority.request(&mut owner.lock_inner_raw());
+            panic!("encoder aborted outside the writer");
+        }));
+        assert!(failed.is_err());
+        assert!(owner.lock_inner_raw().encoding_priority.is_none());
+        assert!(matches!(owner.coordinator.buffered_append.try_lock(),
+            Err(std::sync::TryLockError::Poisoned(_))));
+        // Raw admission was usable before this change despite buffered admission poison.
+        // An abandoned priority must not strand it on that poisoned gate.
+        assert_eq!(store.append_with_sync(1, command(1), false).unwrap().sequence, 1);
+        assert_eq!(store.append_with_sync(2, command(9), true).unwrap().sequence, 1);
+        store.flush(1).unwrap();
+        drop(owner);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(root.path());
+        assert_eq!(reopened_sequences(&reopened), vec![1]);
     }
 
     #[test]
@@ -17564,3 +18357,7 @@ mod writer_directory_tests {
         assert_eq!(store.flush_ready_once(), 1, "the next tick did not take the enrolled shard");
     }
 }
+
+#[cfg(test)]
+#[path = "wal/dump_commit_request_tests.rs"]
+pub(crate) mod dump_commit_request_tests;

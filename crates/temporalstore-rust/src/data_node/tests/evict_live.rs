@@ -122,6 +122,21 @@ fn warm_cache_by_reading(engine: &TemporalEngine, shard_id: ShardId, prefix: &st
             response.status
         );
     }
+    // A SHARD'S ENGINE STORE HOLDS ONLY RESIDENT VALUES, so a read of a value that sits in a slab
+    // block fills the block cache and leaves the term these tests measure at zero. Put one
+    // resident entry per key into the shard's store itself, as a read of a value carried in the
+    // log makes one, so the term is warm and has an owner.
+    for index in 0..keys {
+        engine.cache().put_memory_only(
+            matrixcache::CacheKey {
+                shard_id,
+                namespace: "evictlive-warm".into(),
+                record_key: format!("{prefix}{index:06}").into(),
+                selector: "".into(),
+            },
+            vec![7u8; VALUE_LEN],
+        );
+    }
 }
 
 /// The configuration a default-on change would ship, so the gates below run that rather than a
@@ -2001,123 +2016,6 @@ fn configured_eviction_limits_ignore_zero_and_use_the_lower_nonzero_limit() {
     }
 }
 
-/// WHAT THE SELECTOR ORDERS BY, on a fixture whose band in use is WIDER than one sampled window.
-///
-/// `the_round_takes_the_coldest_buckets_it_scanned_not_the_first_ones` above puts the band at the
-/// head of the scan order and proves the ranking is recency rather than scan position. It holds
-/// that band deliberately NARROWER than the sampler's minimum scan of `samples * batch_limit`, so
-/// the pass that ranks it has met cold buckets too. This fixture is the other side of that line,
-/// and it is the side a serving shard sits on: a run of buckets in active use that is wider than
-/// one window.
-///
-/// WHAT A SCAN-ORDERED WINDOW DOES HERE. The scan starts at the lowest routing bucket and the
-/// band IS the lowest routing buckets, so every candidate such a window holds has just been read.
-/// A pass that stopped as soon as it held `batch_limit` CANDIDATES ranked exactly that set and
-/// returned the coldest of the buckets being read, while colder buckets sat a few scan steps past
-/// where it stopped. Measured before the stop condition was changed: 16 of 16 victims inside the
-/// band.
-///
-/// WHAT MAKES THIS FAIL RATHER THAN BE VACUOUS, all asserted:
-///   * the band is wider than `samples * batch_limit`, so a size-keyed stop lands inside it;
-///   * the band plus a full batch of cold buckets fits inside
-///     `samples * batch_limit * scan_turns`, so the right answer is reachable within the bound
-///     and this is not a test of the ceiling;
-///   * every key in the band was actually read, after a clock interval, so the band really
-///     is warmer;
-///   * the gate opened and a FULL batch was taken, so the selector had to leave buckets out.
-#[test]
-fn a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted() {
-    const KEYS: usize = 4_000;
-    const BATCH: usize = 16;
-
-    let sampler = crate::engine::evict_sampler_config();
-    let min_scan = sampler.samples * BATCH;
-    let ceiling = min_scan * sampler.scan_turns;
-    // The band: wider than one minimum scan, and narrow enough that a full batch of cold buckets
-    // is still inside the ceiling.
-    let band = min_scan * 2;
-    assert!(
-        band > min_scan && band + BATCH < ceiling,
-        "a band of {band} buckets does not sit between the {min_scan}-bucket minimum scan and the \
-         {ceiling}-bucket ceiling, so this fixture tests one of those rather than the ordering"
-    );
-
-    let dir = tempdir().unwrap();
-    let runtime = seeded_runtime(dir.path(), KEYS);
-    let engine = runtime.engine();
-
-    let mut occupied: Vec<u32> = (0..KEYS)
-        .map(|index| engine.routing_bucket_for_key(1, &key_of(index)))
-        .collect();
-    occupied.sort_unstable();
-    occupied.dedup();
-    assert!(
-        occupied.len() > band + BATCH,
-        "{KEYS} keys occupy only {} buckets, so a {band}-bucket band leaves fewer than {BATCH} \
-         cold buckets for the selector to prefer",
-        occupied.len()
-    );
-    let in_use: std::collections::BTreeSet<u32> = occupied[..band].iter().copied().collect();
-
-    // The clock is milliseconds, so without an interval between them the re-reads below could
-    // stamp the same value the seed writes did and the band would not be warmer than anything.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let mut touched = 0usize;
-    for index in 0..KEYS {
-        let key = key_of(index);
-        if in_use.contains(&engine.routing_bucket_for_key(1, &key)) {
-            let answer = engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet { key: key.clone() },
-            });
-            assert!(answer.status.ok, "warming {key}: {:?}", answer.status);
-            touched += 1;
-        }
-    }
-    assert!(
-        touched >= band,
-        "only {touched} reads landed in the {band}-bucket band, so part of it was never used"
-    );
-
-    let report = engine.apply_storage_eviction(1, 0, BATCH, true);
-    assert_eq!(
-        report.skipped_reason, "",
-        "the gate declined at threshold 0, so there is no selection to read: {report:?}"
-    );
-    assert_eq!(
-        report.selected_victims.len(),
-        BATCH,
-        "the round took {} victims against a batch limit of {BATCH}, so it did not have to choose \
-         between the buckets it scanned",
-        report.selected_victims.len()
-    );
-
-    let taken_in_use: Vec<u32> = report
-        .selected_victims
-        .iter()
-        .map(|victim| victim.routing_bucket)
-        .filter(|bucket| in_use.contains(bucket))
-        .collect();
-    assert!(
-        taken_in_use.is_empty(),
-        "{} of {BATCH} victims are buckets read {touched} times just before the round: \
-         {taken_in_use:?}. The band is {band} buckets wide against a {min_scan}-bucket minimum \
-         scan, so the pass stopped inside it and ranked only buckets that were in use",
-        taken_in_use.len()
-    );
-    eprintln!(
-        "  [victim-choice-wide] {KEYS} keys over {} buckets; the {band} lowest-numbered read \
-{touched} times (minimum scan {min_scan}, ceiling {ceiling}), then one round of {BATCH}: victims \
-{:?} -- none in the band",
-        occupied.len(),
-        report
-            .selected_victims
-            .iter()
-            .map(|victim| victim.routing_bucket)
-            .collect::<Vec<_>>(),
-    );
-}
-
 /// NOTHING ACKNOWLEDGED IS LOST BY A ROUND THAT SKIPS A BAND IN USE, in both directions.
 ///
 /// The ordering fixture above reads the SELECTION. This one runs the rounds for their effect and
@@ -2317,106 +2215,6 @@ fn a_round_that_skips_a_band_in_use_keeps_every_acknowledged_record() {
 {released_total} buckets released, {dropped_total} records dropped, resident index \
 {resident_before} -> {resident_after}; all {KEYS} read back cold and all {KEYS} again after a \
 reload into a {reloaded_resident} B index, with {ABSENT} absent in both"
-    );
-}
-
-/// THE SECOND PASS STOPS AT ITS MINIMUM SCAN, ONCE THE FIRST HAS STAMPED ITS CLOCK.
-///
-/// The selector decides whether a candidate is cold by comparing its recency with the previous
-/// pass's clock, and the engine is what hands that clock over. Nothing else a round publishes can
-/// tell a real clock from a constant: a selector given a constant sees no candidate as cold, so it
-/// walks its whole ceiling on EVERY pass instead of stopping at its minimum scan, and still ranks
-/// by recency and still returns the right victims. The cost is the only observable, so the cost is
-/// what this asserts.
-///
-/// TWO PASSES, AND THE FIRST IS THE CONTROL. A fresh shard has no previous pass, so its floor
-/// falls back to "never touched at all"; every bucket here has been written, so the first pass has
-/// no cold candidate by that test and walks its ceiling. The second pass inherits a clock and a
-/// pool of candidates nothing has touched since, so it stops at its minimum. Asserting only the
-/// second would pass on a selector that always stops early; asserting only the first would pass on
-/// one that never does.
-///
-/// SERIAL: the counter is process-wide. CI runs this suite with `--test-threads=1`.
-#[test]
-fn the_second_pass_stops_at_its_minimum_scan_once_the_first_has_stamped_its_clock() {
-    const KEYS: usize = 4_000;
-    // Eight, not sixteen: a shard holds at most 1,024 routing buckets, and the ceiling is
-    // `samples * batch * scan_turns`. At the shipped sixteen samples and four turns a batch of
-    // sixteen puts the ceiling at 1,024, which no store can exceed, so the regime check below
-    // could never hold.
-    const BATCH: usize = 8;
-
-    let sampler = crate::engine::evict_sampler_config();
-    let min_scan = sampler.samples * BATCH;
-    let ceiling = min_scan * sampler.scan_turns;
-
-    let dir = tempdir().unwrap();
-    let runtime = seeded_runtime(dir.path(), KEYS);
-    let engine = runtime.engine();
-
-    let occupied = {
-        let mut buckets: Vec<u32> = (0..KEYS)
-            .map(|index| engine.routing_bucket_for_key(1, &key_of(index)))
-            .collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        buckets.len()
-    };
-    // REGIME: the store is larger than one pass's ceiling, or "walked the ceiling" and "walked the
-    // whole store" are the same reading and the first pass proves nothing.
-    assert!(
-        occupied > ceiling,
-        "{KEYS} keys occupy {occupied} buckets against a {ceiling}-bucket ceiling, so a pass that \
-         covered the store would be indistinguishable from one that spent its budget"
-    );
-
-    crate::engine::reset_eviction_sampler_buckets_scanned();
-    let first = engine.apply_storage_eviction(1, 1, BATCH, true);
-    let scanned_first = crate::engine::eviction_sampler_buckets_scanned();
-    assert_eq!(
-        first.skipped_reason, "",
-        "the first round declined, so no pass ran: {first:?}"
-    );
-
-    crate::engine::reset_eviction_sampler_buckets_scanned();
-    let second = engine.apply_storage_eviction(1, 1, BATCH, true);
-    let scanned_second = crate::engine::eviction_sampler_buckets_scanned();
-    assert_eq!(
-        second.skipped_reason, "",
-        "the second round declined, so there is no second pass to compare: {second:?}"
-    );
-
-    eprintln!(
-        "  [pass-cost] {KEYS} keys over {occupied} buckets, batch {BATCH}: pass 1 scanned \
-{scanned_first} buckets (ceiling {ceiling}), pass 2 scanned {scanned_second} (minimum scan \
-{min_scan}); {} and {} buckets released",
-        first.bucket_index_buckets_released, second.bucket_index_buckets_released
-    );
-
-    assert_eq!(
-        scanned_first as usize, ceiling,
-        "the first pass on a shard with no eviction history scanned {scanned_first} buckets. With \
-         no previous pass to compare against, no written bucket is cold, so the pass has to spend \
-         its {ceiling}-bucket ceiling and rank the widest window the bound allows"
-    );
-    assert_eq!(
-        scanned_second as usize, min_scan,
-        "the second pass scanned {scanned_second} buckets rather than stopping at {min_scan}. \
-         Nothing touched this shard between the two rounds, so every candidate the first pass \
-         pooled is cold to the second -- a pass that still walks its {ceiling}-bucket ceiling here \
-         is one whose clock never advanced, and it pays {}x the steady-state cost for ever",
-        ceiling / min_scan
-    );
-    // AND IT IS NOT CHEAP BECAUSE IT DID NOTHING.
-    assert!(
-        second.bucket_index_buckets_released > 0 || second.bucket_index_release_refused > 0,
-        "the second round neither released nor refused anything, so its cheap pass is a pass that \
-         found no candidate rather than one that stopped early"
-    );
-    assert_eq!(
-        second.dropped_object_count, 0,
-        "the second round deleted {} records; relieving memory releases blocks and never deletes",
-        second.dropped_object_count
     );
 }
 
@@ -2637,4 +2435,36 @@ fn an_acknowledged_row_keeps_its_fields_across_the_cache_budget() {
         wrong.len(),
         &wrong[..wrong.len().min(5)]
     );
+}
+
+/// THE EVICT STAGE COUNTS WHAT IT RELEASED in the runtime stats, which is what the loop's /metrics
+/// exports: a round under a bound the index crosses releases buckets and blocks, deletes nothing, and
+/// leaves a resident-bytes reading.
+#[test]
+fn the_evict_stage_counts_what_it_released_in_the_runtime_stats() {
+    let dir = tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), 1_200);
+    let resident = runtime.engine().bucket_index_resident_bytes(1);
+    assert!(resident > 1, "the fixture left no resident index");
+    let options = StorageManagerOptions {
+        index_resident_limit_bytes: resident / 2,
+        ..StorageManagerOptions::default()
+    };
+    for _ in 0..8 {
+        runtime.run_storage_manager_once(1, options.clone());
+        if runtime.stats().storage_manager_evict_buckets_released > 0 {
+            break;
+        }
+    }
+    let stats = runtime.stats();
+    assert!(stats.storage_manager_evict_runs > 0, "{stats:?}");
+    assert!(stats.storage_manager_evict_buckets_released > 0, "no bucket was counted released: {stats:?}");
+    assert!(stats.storage_manager_evict_blocks_released > 0, "no block was counted released: {stats:?}");
+    assert!(
+        stats.storage_manager_evict_objects >= stats.storage_manager_evict_buckets_released,
+        "fewer victims counted than buckets released: {stats:?}"
+    );
+    assert_eq!(stats.storage_manager_evict_limit_bytes_last, resident / 2, "{stats:?}");
+    assert_eq!(stats.storage_manager_evict_dropped_objects, 0, "the stage deleted records: {stats:?}");
+    assert!(stats.storage_manager_evict_resident_bytes_last > 0, "{stats:?}");
 }

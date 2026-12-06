@@ -2527,12 +2527,20 @@ fn crash_recovery_report_marks_stale_slab_density_after_overwrite() {
 
 #[test]
 // shared-corpus: storage_cache_refill storage_matrixraft_cache_refill_pressure;
-fn cold_index_block_address_reads_from_disk_cache_or_block_store_and_refills_memory() {
+fn a_cold_slab_block_read_fills_the_block_cache_and_the_next_read_skips_the_store() {
     let root = tempfile::tempdir().unwrap();
     let cache_dir = root.path().join("cache");
     let block_dir = root.path().join("blocks");
     let index_dir = root.path().join("index");
     let engine = TemporalEngine::with_local_dirs(128, &cache_dir, &block_dir, &index_dir);
+    // A SLAB BLOCK IS CACHED BY THE BLOCK CACHE, NOT BY THE ENGINE CACHE. The engine cache refills
+    // only a block carried in the log (`refills_engine_cache`); a client read of a slab block goes
+    // through `BlockStore::read_block_cached`, which fills the block cache the store has attached
+    // and does nothing when none is attached. The engine built here attaches none by default, so
+    // this test attaches one and asserts against ITS counters. The engine cache's own `puts` for a
+    // slab block is zero by design and is not asserted.
+    let block_cache = crate::block_store::block_cache::BlockCache::for_test(&root.path().join("block-cache"));
+    assert!(engine.block_store().attach_block_cache(block_cache.clone()));
     engine.load_shard(1);
 
     assert!(
@@ -2548,79 +2556,40 @@ fn cold_index_block_address_reads_from_disk_cache_or_block_store_and_refills_mem
             .ok
     );
 
-    let block_key = engine.shards.with_state(1, |shard| {
+    engine.shards.with_state(1, |shard| {
         let shard = shard.expect("loaded shard");
         let address = shard.string_address("cold-key").expect("indexed block address");
+        // The premise of everything below: the value is in a slab, not carried in the log.
         assert_ne!(address.block_slab_id(), HOT_BLOCK_SLAB_ID);
-        // THE SAME DERIVATION THE READ PATH USES: the block cache key's slot is the KEY's bucket
-        // over the range the shard is stamped with, not a field on the address.
-        let (start, end) = shard.routing_range();
-        CacheKey::page_with_slot(
-            1,
-            address.block_slab_id(),
-            address.offset(),
-            address.length(),
-            Some(block_routing_bucket("cold-key", start, end)),
-        )
     });
 
-    let first = engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringGet {
-            key: "cold-key".to_string(),
-        },
-    });
-    assert_eq!(
-        first.response,
-        CommandResponse::Bytes {
-            value: Some(b"cold-value".to_vec())
-        }
-    );
+    let get = |engine: &TemporalEngine| {
+        engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet {
+                key: "cold-key".to_string(),
+            },
+        })
+    };
+    let expected = CommandResponse::Bytes {
+        value: Some(b"cold-value".to_vec()),
+    };
+
+    // First read: a miss in the block cache, one read of the store, one fill.
+    assert_eq!(get(&engine).response, expected);
     assert_eq!(engine.block_store().stats().reads, 1);
-    // ONE KEY PER POINT READ, NOT TWO. These were `>= 2` because a string get looked up and filled
-    // both the command response under `CacheKey::string` and the block frame under
-    // `CacheKey::page_with_slot`. The response copy is no longer cached -- it was memory-only with
-    // a single reader, while the frame is the tiered, persistent copy this test goes on to exercise
-    // -- so one miss and one put is the floor now.
-    //
-    // Every assertion below about that tier is unchanged and still passes, which is the point:
-    // `get_memory(&block_key)` holds the frame, and the read after `clear_memory_for_test` is
-    // served from disk with no block-store read.
-    assert!(engine.cache().stats().misses >= 1);
-    assert!(engine.cache().stats().puts >= 1);
-    assert_eq!(
-        engine.cache().get_memory(&block_key),
-        Some(b"cold-value".to_vec())
-    );
+    let after_first = block_cache.stats();
+    assert!(after_first.lookups >= 1, "the read never consulted the block cache");
+    assert_eq!(after_first.hits, 0);
+    assert!(after_first.fills >= 1, "the miss was not filled into the block cache");
 
-    // THIS INVALIDATION IS NOW A NO-OP and is kept deliberately: nothing caches
-    // `CacheKey::string` for a string any more, so there is nothing under it to invalidate. The
-    // step that does the work here is `clear_memory_for_test` below. Removing it belongs to a sweep
-    // of every site that invalidates that key, not to this change, where dropping one by hand risks
-    // missing another.
-    let _ = engine.cache().invalidate(&CacheKey::string(1, "cold-key"));
-    engine.cache().clear_memory_for_test();
-    assert_eq!(engine.cache().get_memory(&block_key), None);
-    let reads_before_disk_cache = engine.block_store().stats().reads;
-    let disk_cache_read = engine.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringGet {
-            key: "cold-key".to_string(),
-        },
-    });
-    assert_eq!(
-        disk_cache_read.response,
-        CommandResponse::Bytes {
-            value: Some(b"cold-value".to_vec())
-        }
-    );
-    assert_eq!(engine.block_store().stats().reads, reads_before_disk_cache);
-    assert!(engine.cache().stats().disk_hits >= 1);
-    assert_eq!(
-        engine.cache().get_memory(&block_key),
-        Some(b"cold-value".to_vec())
-    );
+    // Second read: answered by the block cache, so the store is not read again.
+    let reads_before_second = engine.block_store().stats().reads;
+    assert_eq!(get(&engine).response, expected);
+    assert_eq!(engine.block_store().stats().reads, reads_before_second);
+    assert!(block_cache.stats().hits > after_first.hits, "the second read did not hit the block cache");
 
+    // A restart with a fresh engine cache and no block cache reads the block from the store.
     let cold_restart = TemporalEngine::with_local_dirs(
         128,
         root.path().join("fresh-cache"),
@@ -2628,22 +2597,8 @@ fn cold_index_block_address_reads_from_disk_cache_or_block_store_and_refills_mem
         &index_dir,
     );
     cold_restart.load_shard(1);
-    let restart_read = cold_restart.execute(ExecuteRequest {
-        shard_id: 1,
-        command: Command::StringGet {
-            key: "cold-key".to_string(),
-        },
-    });
-    assert_eq!(
-        restart_read.response,
-        CommandResponse::Bytes {
-            value: Some(b"cold-value".to_vec())
-        }
-    );
+    assert_eq!(get(&cold_restart).response, expected);
     assert_eq!(cold_restart.block_store().stats().reads, 1);
-    // One key per point read here too -- see the note on the first read above.
-    assert!(cold_restart.cache().stats().misses >= 1);
-    assert!(cold_restart.cache().stats().puts >= 1);
 }
 
 #[test]

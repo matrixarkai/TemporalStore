@@ -47,8 +47,16 @@ mod quarantine_scan_tests;
 mod quarantine_probe_tests;
 pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
 mod slab_ids;
+mod slab_log_fence;
 mod catalog_rows;
+pub(crate) use catalog_rows::{delayed_destroy_bytes_unknown, delayed_destroy_totals};
 mod slab_backend;
+mod durable_slab_backend;
+mod slab_log_reclaim;
+#[cfg(test)]
+mod durable_slab_mode_tests;
+#[cfg(all(test, unix))]
+mod slab_log_crash_tests;
 mod slab_live_stats;
 pub use slab_live_stats::{SlabLive, SlabLiveStats, SLAB_LIVE_RING_SLOTS};
 pub use slab_backend::block_store_file_read_counts;
@@ -1165,6 +1173,13 @@ pub struct BlockStoreOptions {
     pub compression_min_bytes: usize,
     #[serde(default = "default_block_record_compression_level")]
     pub compression_level: i32,
+    /// Keep the legacy writer's slabs in durable logs instead of slab files. Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub slab_log: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The payload is BORROWED. A caller already holds the encoded block -- it keeps it for the
@@ -1188,6 +1203,7 @@ impl Default for BlockStoreOptions {
             compression_enabled: default_block_record_compression_enabled(),
             compression_min_bytes: default_block_record_compression_min_bytes(),
             compression_level: default_block_record_compression_level(),
+            slab_log: false,
         }
     }
 }
@@ -1695,6 +1711,8 @@ pub struct LazyCheckpointSlab {
     pub last_block_id: Option<u64>,
     pub created_unix_ms: Option<u64>,
     pub updated_unix_ms: Option<u64>,
+    /// The shard the restore imports the slab for. `None` leaves it unowned until a fetch names one.
+    pub owner_shard_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2089,6 +2107,8 @@ struct ReadView {
     /// The catalog's owner index, so a reader holding only a slab id can name the slab's shard
     /// without the catalog lock.
     owners: Arc<OwnerIndex>,
+    /// The slabs as durable logs, when the store was opened with `slab_log`.
+    slab_log: Option<Arc<durable_slab_backend::DurableSlabBackend>>,
 }
 
 #[derive(Debug, Default)]
@@ -2174,6 +2194,9 @@ struct BlockStoreInner {
     write_offset: u64,
     next_block_id: u64,
     slabs: SlabCatalog,
+    /// The shard a lazy checkpoint restore imported each not-yet-fetched slab for. In memory only:
+    /// a restart rebuilds it when the lazy sources are reattached. Read by `slab_descriptors` alone.
+    lazy_import_owners: BTreeMap<u64, u64>,
     /// Slab installs since the manifest was last written out. Writing it costs the whole manifest,
     /// so it is written every so often rather than every install; the load rebuilds from the slabs
     /// when what it reads does not match them.
@@ -2450,6 +2473,51 @@ fn live_set_names_a_quarantined_slab(
     })
 }
 
+/// Where a store with its slabs in logs resumes writing: the last slab that was being written, else one
+/// past the highest slab it has. `None` for a store with no slab rows yet. Slabs an owned writer holds
+/// are not the legacy writer's and do not count.
+fn slab_log_cursor_of(rows: &[(u64, Option<u64>, BlockStoreSlabState)]) -> Option<u64> {
+    let shared = || rows.iter().filter(|(_, owner, _)| owner.is_none());
+    shared()
+        .filter(|(_, _, state)| *state == BlockStoreSlabState::Active)
+        .map(|(id, _, _)| *id)
+        .max()
+        .or_else(|| shared().map(|(id, _, _)| *id).max().map(|id| id.saturating_add(1)))
+}
+
+fn slab_log_cursor(slabs: &SlabCatalog) -> Option<u64> {
+    let rows: Vec<(u64, Option<u64>, BlockStoreSlabState)> =
+        slabs.values().map(|slab| (slab.block_slab_id, slab.owner_shard_id, slab.state)).collect();
+    slab_log_cursor_of(&rows)
+}
+
+/// Test-only: the open ignores the catalog and keeps the cursor it guessed from files, as it did before
+/// the cursor came from the rows.
+#[cfg(test)]
+pub(crate) static PLANT_SLAB_LOG_CURSOR_STAYS_AT_THE_FILE_GUESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+fn slab_log_cursor_is_planted() -> bool {
+    PLANT_SLAB_LOG_CURSOR_STAYS_AT_THE_FILE_GUESS.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(test))]
+fn slab_log_cursor_is_planted() -> bool {
+    false
+}
+
+/// Test-only: the open of a log store reconciles its slab rows against slab files, as a file store does.
+#[cfg(test)]
+pub(crate) static PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+fn slab_log_open_is_planted() -> bool {
+    PLANT_SLAB_LOG_OPEN_RECONCILES_AGAINST_FILES.load(std::sync::atomic::Ordering::SeqCst)
+}
+#[cfg(not(test))]
+fn slab_log_open_is_planted() -> bool {
+    false
+}
+
 fn latest_sealed_legacy_slab_with(
     slabs: &SlabCatalog,
     mut is_file: impl FnMut(u64) -> bool,
@@ -2516,7 +2584,10 @@ impl BlockStore {
         // counter here used to mean reading every block header in every slab to work out one
         // integer -- on a live-store copy, the bulk of a steady-state open.
         let next_block_id = 0;
-        let reconciled = if namespace_error.is_none() && root_is_dir {
+        // A log store has no slab files, so the walk that gives up every row whose file is absent
+        // would give up all of them. Its rows are the record of what exists, and are kept as read.
+        let reconcile_rows_against_files = !options.slab_log || slab_log_open_is_planted();
+        let reconciled = if namespace_error.is_none() && root_is_dir && reconcile_rows_against_files {
             slab_manifest::reconcile_with_identity(&root, &mut slabs, &namespace)
         } else { Ok(Default::default()) };
         let (reconciled, mut recovery_error) = match reconciled {
@@ -2600,6 +2671,13 @@ impl BlockStore {
                 }
             }
         }
+        // A store that keeps its slabs in logs has no slab files to say where the writer stopped, so the
+        // cursor above is a guess from files and lands on slab 0. The catalog rows say where it was.
+        let block_slab_id = if options.slab_log && !slab_log_cursor_is_planted() {
+            slab_log_cursor(&slabs).unwrap_or(block_slab_id)
+        } else {
+            block_slab_id
+        };
         let mut write_offset = slab_path_of(&root, None, block_slab_id)
             .metadata()
             .map(|metadata| metadata.len())
@@ -2667,6 +2745,29 @@ impl BlockStore {
                 owned_recovery_error = Some(error.to_string());
             }
         }
+        // SLAB LOG MODE is for a store with no slab files: files and logs are never mixed.
+        let slab_log = if options.slab_log {
+            if !on_disk_slab_ids.is_empty() {
+                identity_error.get_or_insert_with(|| "the slab log mode needs a store with no slab files".to_string());
+                None
+            } else {
+                let opened = crate::durable_log::DurableLogs::open(&format!("file://{}", root.join("slab-logs").display()));
+                match opened {
+                    Ok(logs) => Some(Arc::new(durable_slab_backend::DurableSlabBackend::new(
+                        Arc::new(logs),
+                        0,
+                        crate::durable_log::LogFence::default(),
+                        crate::durable_log::LogOptions { flush_interval: None, ..crate::durable_log::LogOptions::default() },
+                    ))),
+                    Err(error) => {
+                        identity_error.get_or_insert_with(|| error.to_string());
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let identity = BlockStoreIdentity::new();
         let read_view = Arc::new(ReadView {
             root: root.clone(),
@@ -2676,6 +2777,7 @@ impl BlockStore {
             slab_live: Arc::new(SlabLiveStats::default()),
             block_cache: std::sync::OnceLock::new(),
             owners: slabs.owner_index(),
+            slab_log,
         });
         let owned_directory = Arc::new(owned_writer::OwnedWriterDirectory::new(
             options, owned_recovery_error, unadopted_owners,
@@ -2710,6 +2812,7 @@ impl BlockStore {
                 write_offset,
                 next_block_id,
                 slabs,
+                lazy_import_owners: BTreeMap::new(),
                 slab_manifest_reconciled_on_open,
                 slabs_skipped_reinspection_on_open,
                 open_file_bytes_read,
@@ -2953,7 +3056,12 @@ impl BlockStore {
             // `reserve_lazy_checkpoint_range` then seals; that stale empty descriptor must be
             // overwritten with the checkpoint's real slab metadata, not skipped) a complete
             // SEALED descriptor so accounting is correct before any fetch.
-            let descriptor = BlockStoreSlabDescriptor {
+            // THE DESCRIPTOR STAYS UNOWNED INSIDE THE STORE. Its owner index, reclaim gates, victim pick,
+            // slab paths and manifest all read this field, and a slab with no file yet must not enter any
+            // of them as the shard's own. The importing shard is kept beside it (`lazy_import_owners`)
+            // and shown by `slab_descriptors`, which is where ownership is reported.
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut descriptor = BlockStoreSlabDescriptor {
                 stored_slab_id: slab.block_slab_id,
                 block_slab_id: slab.block_slab_id,
                 owner_shard_id: None,
@@ -2971,6 +3079,16 @@ impl BlockStore {
                 first_error: None,
             };
             if inner.slabs.protected(slab.block_slab_id) { continue; }
+            if let Some(owner) = slab.owner_shard_id {
+                inner.lazy_import_owners.insert(slab.block_slab_id, owner);
+            }
+            // Planted: the owner goes into the descriptor itself, which puts an unfetched slab in the
+            // shard's owned set (`an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim`
+            // must fail).
+            #[cfg(test)]
+            if std::env::var_os("TS_PLANT_LAZY_OWNER_IN_DESCRIPTOR").is_some() {
+                descriptor.owner_shard_id = slab.owner_shard_id;
+            }
             if inner.slabs.get(&slab.block_slab_id).as_deref() != Some(&descriptor) {
                 inner.note_quarantine_scan_change();
                 inner.delayed_destroy_earliest_unix_ms = None;
@@ -3459,6 +3577,15 @@ impl BlockStore {
         allow_destroy: bool,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
         let mut live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
+        if self.read_view.slab_log.is_some() {
+            return self.run_delayed_destroy_round_in_logs(
+                min_age_ms,
+                live_block_slab_ids,
+                selected_block_slab_ids,
+                max_slabs_per_round,
+                allow_destroy,
+            );
+        }
         self.retry_namespace_debt()?;
         let mut inner = self.catalog();
         inner.check_owned_recovery()?;
@@ -3711,6 +3838,10 @@ impl BlockStore {
         if !purged.is_empty() || !restored.is_empty() {
             let batch = self.prepare_namespace(plans, &mut tickets)?;
             own_changes = (batch.plans.len() as u64).checked_mul(2).expect("namespace epoch count overflow");
+            #[cfg(test)]
+            if !purged.is_empty() {
+                crate::snapshot_probe::note_first_slab_destroy();
+            }
             for ticket in &tickets { batch.execute(self, ticket)?; }
             #[cfg(test)]
             quarantine_scan::notify(quarantine_scan::ScanPoint::BeforeSync);
@@ -3974,6 +4105,7 @@ impl BlockStore {
     }
 
     fn slab_block_counts_where(&self, sealed_only: bool) -> Result<Vec<(u64, u64, u64)>, BlockStoreError> {
+        self.refuse_in_slab_log_mode("counting the blocks of a slab")?;
         self.catalog().check_owned_recovery()?;
         let root = self
             .inner
@@ -4236,10 +4368,16 @@ fn roll_slab_inner(
     let root = inner.root.clone();
     let previous_file = inner.active_append_file.take();
     let previous_block_slab_id = inner.block_slab_id;
+    let durable = inner.store().read_view.slab_log.clone();
     // The outgoing slab may hold relaxed (un-fsynced) bulk appends; make them
     // durable before we seal and stop writing to it.
     let next_from_disk = inner.unlocked(|| {
         drop(previous_file);
+        if let Some(backend) = durable.as_ref() {
+            // A slab log: commit the outgoing log; there is no directory to list for the next id.
+            backend.sync(previous_block_slab_id)?;
+            return Ok(0);
+        }
         crate::served_storage::create_dir_all(&root)?;
         let prev_path = slab_path_of(&root, None, previous_block_slab_id);
         match crate::served_storage::open_append_existing(&prev_path) {
@@ -4270,9 +4408,15 @@ fn roll_slab_inner(
     set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Active);
     let provisional = inner.slabs.writer_lease(next).expect("reserved legacy slab lease");
     let store = inner.store();
-    let created = inner.unlocked(|| Ok(store.create_legacy_root(next)))?;
-    if created.is_err() { set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Sealed); }
-    created?;
+    if let Some(backend) = durable.as_ref() {
+        // No slab file and no namespace root for a log: the backend learns the id, and the rows
+        // are filled in below, since no namespace commit writes them.
+        backend.adopt([next]);
+    } else {
+        let created = inner.unlocked(|| Ok(store.create_legacy_root(next)))?;
+        if created.is_err() { set_slab_state(&mut inner.slabs, next, BlockStoreSlabState::Sealed); }
+        created?;
+    }
     drop(provisional);
     inner.block_slab_id = next;
     inner.write_offset = 0;
@@ -4309,6 +4453,9 @@ fn roll_slab_inner(
     let block_slab_id = inner.block_slab_id;
     if inner.slabs.get(&block_slab_id).is_none() {
         inner.slabs.insert(block_slab_id, new_slab, retired);
+    }
+    if durable.is_some() {
+        inner.persist_slab_manifest_counted()?;
     }
     Ok(BlockStoreRollReport {
         previous_block_slab_id,
@@ -5412,7 +5559,6 @@ mod tests {
         "dumped_slot_count",
         "expired_slot_object_scan_debt",
         "extent_id",
-        "fanout_segment_count",
         "interrupted_slot_dump_installs",
         "page",
         "page_address_count",
@@ -5431,7 +5577,6 @@ mod tests {
         "sealed_segment_count",
         "sealed_storage_zones",
         "segment",
-        "segment_count",
         "segment_id",
         "segment_open_count",
         "segment_sealed_count",
@@ -5439,7 +5584,6 @@ mod tests {
         "selected_slots",
         "slot",
         "slot_dump_manifest",
-        "slot_dump_manifest_id",
         "slot_id",
         "slot_index",
         "slot_index_entry_count",
@@ -5477,6 +5621,9 @@ const RETIRED_NAMES: &[&str] = &[
         "band_manifest_reconciled_on_open",
         "band_manifest_writes",
         "band_state_transition_count",
+        "fanout_segment_count",
+        "segment_count",
+        "slot_dump_manifest_id",
         "block_segment_target_bytes",
         "block_store_segment_api_ready",
         "block_store_zones",
@@ -7679,17 +7826,19 @@ const RETIRED_NAMES: &[&str] = &[
     }
 
     #[test]
-    fn block_address_without_checksum_keeps_legacy_read_compatibility() {
+    fn bytes_without_a_block_record_header_are_refused_so_a_zeroed_slab_cannot_read_back_clean() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let legacy_address = ElementEntry::from_parts(0, 0, b"alteredblock".len() as u64, None, None);
-        fs::write(
-            slab_path(dir.path(), legacy_address.block_slab_id()),
-            b"alteredblock",
-        )
-        .unwrap();
+        let address = ElementEntry::from_parts(0, 0, b"alteredblock".len() as u64, None, None);
+        // The bytes are installed through the store, so the slab's incarnation is published and
+        // the only thing standing between them and a clean read is the record header.
+        store.install_slab(address.block_slab_id(), b"alteredblock").unwrap();
 
-        assert_eq!(store.read(&legacy_address).unwrap(), b"alteredblock");
+        let err = store.read(&address).unwrap_err();
+        assert!(
+            matches!(err, BlockStoreError::CorruptBlockEnvelope { .. }),
+            "bytes that do not start with the block record magic must be refused, got {err:?}"
+        );
     }
 
     #[test]
@@ -8683,10 +8832,12 @@ const RETIRED_NAMES: &[&str] = &[
         let (idle_fsyncs, idle_rewrote, idle) = arm(u64::MAX, Vec::new());
         // THE DENOMINATOR: the round really did walk the quarantine. A round that found an empty
         // directory would satisfy everything below for the wrong reason.
+        // Sixteen files sit in quarantine, and one of them names the writer's own active slab,
+        // which a purge never touches, so fifteen are examined.
         assert_eq!(
             idle.retained_too_young_block_slab_ids.len(),
-            16,
-            "the idle round must have examined all sixteen quarantined slabs: {idle:?}"
+            15,
+            "the idle round must have examined the fifteen purgeable quarantined slabs: {idle:?}"
         );
         assert_eq!(idle.processed_block_slabs, 0, "and charged its budget for none: {idle:?}");
         assert!(idle.purged_block_slab_ids.is_empty(), "{idle:?}");
@@ -8708,8 +8859,8 @@ const RETIRED_NAMES: &[&str] = &[
         let (busy_fsyncs, _, busy) = arm(0, Vec::new());
         assert_eq!(
             busy.purged_block_slab_ids.len(),
-            16,
-            "the control round must really have destroyed the quarantine: {busy:?}"
+            15,
+            "the control round must really have destroyed the fifteen purgeable slabs: {busy:?}"
         );
         assert!(
             busy_fsyncs >= 3,
@@ -10322,9 +10473,18 @@ const RETIRED_NAMES: &[&str] = &[
             slabs,
             "every slab is in quarantine"
         );
+        // Counted as files in the store root: a file written straight there is not bound to a
+        // slab identity, so the store's own listing does not show it.
+        let occupied_files = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("block_segment_") && name.ends_with(".seg")
+            })
+            .count() as u64;
         assert_eq!(
-            store.slab_ids().unwrap().len() as u64,
-            blocked,
+            occupied_files, blocked,
             "and exactly the blocked ids are already occupied in the store"
         );
 

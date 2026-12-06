@@ -12,8 +12,19 @@ use thiserror::Error;
 
 mod background_flush;
 mod catalog_prefix_gc;
+mod active_validation;
+#[path = "index_log/pressure_continuation.rs"]
+mod pressure_continuation;
+pub(crate) use pressure_continuation::PressureStep;
+#[cfg(test)]
+pub(crate) use pressure_continuation::BEFORE_PRESSURE_READ;
+mod recovery_publication;
 mod live_share;
 mod storage;
+#[cfg(test)]
+mod published_handles_tests;
+#[cfg(test)]
+mod cold_meta_tests;
 pub(crate) use live_share::{live_share, AppendedItemTotals, LiveShare};
 pub(crate) use storage::truncation_mark_path;
 use storage::{read_truncation_mark, write_truncation_mark};
@@ -25,6 +36,11 @@ use storage::{
 };
 pub use storage::{serve_index_log_from_object_store, stop_serving_index_log};
 pub(crate) use catalog_prefix_gc::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
+pub(crate) use active_validation::{ActiveValidationStep, PreparedActiveValidation};
+#[cfg(test)]
+pub(crate) use active_validation::{BEFORE_ACTIVE_SCAN, BEFORE_ACTIVE_FD_DROP, BEFORE_SURVIVOR_BARRIER};
+#[cfg(test)]
+pub(crate) use recovery_publication::{BEFORE_RECOVERY_METADATA_ADOPTION, take_recovery_metadata_adoptions_for_test};
 #[cfg(test)]
 pub(crate) use catalog_prefix_gc::{take_prefix_work_for_test, BEFORE_PREFIX_SCAN};
 
@@ -98,6 +114,35 @@ pub(crate) mod probe {
     /// Counted where the bytes are written, not from `retained.len()`: a change that builds the
     /// retained list correctly and then writes something else leaves the list untouched.
     pub(crate) static SWEEP_FRAMES_COPIED: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        pub(crate) static KEEP_SWEEP_PAYLOADS_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static SWEEP_PAYLOAD_BYTES_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Logical raw-frame bytes held by this collector, not allocator capacity or process RSS.
+    pub(crate) struct SweepPayloads {
+        kept: Vec<Vec<u8>>,
+        kept_bytes: usize,
+        plant: bool,
+    }
+
+    impl SweepPayloads {
+        pub(crate) fn new() -> Self {
+            SWEEP_PAYLOAD_BYTES_PEAK.with(|peak| peak.set(0));
+            Self { kept: Vec::new(), kept_bytes: 0, plant: KEEP_SWEEP_PAYLOADS_FOR_PLANT.with(std::cell::Cell::get) }
+        }
+
+        pub(crate) fn observe(&self, bytes: usize) {
+            SWEEP_PAYLOAD_BYTES_PEAK.with(|peak| peak.set(peak.get().max(self.kept_bytes + bytes)));
+        }
+
+        pub(crate) fn keep_for_plant(&mut self, payload: Vec<u8>) {
+            if self.plant {
+                self.kept_bytes += payload.len();
+                self.kept.push(payload);
+            }
+        }
+    }
     /// How many times a shard's truncation mark moved.
     pub(crate) static TRUNCATION_MARK_MOVES: AtomicU64 = AtomicU64::new(0);
     /// The sequences a sweep removed from the piece being written, in the order it decided them.
@@ -357,6 +402,19 @@ pub enum IndexLogError {
     /// envelope already passed -- the bytes arrived intact and this build cannot read them.
     #[error("index-log record encoding error: {0}")]
     Encoding(String),
+    /// A bucket dump record whose sequence does not exceed the one read before it: a repeated or
+    /// reordered record, or pieces read out of order. Records are written in strictly increasing
+    /// sequence, so this is a discontinuity in the log. A jump UPWARD is healthy (the checkpoint
+    /// sweep keeps an interior subset of the piece being written) and is never reported.
+    #[error("index-log sequence jump in shard {shard_id}: record {found} follows record {previous} in piece {piece}; the sequence repeats or runs backwards at this discontinuity")]
+    SequenceJump { shard_id: ShardId, previous: u64, found: u64, piece: String },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the bucket dump reader does not check that sequences increase, as before the check.
+    pub(crate) static INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Marks an index-log payload as a binary container rather than JSON.
@@ -383,36 +441,15 @@ fn index_container_parts(byte: u8) -> (u8, u8) {
     (byte >> 4, byte & 0x0f)
 }
 
-/// Payload codec: msgpack, struct-as-map.
-pub(crate) const INDEX_LOG_CODEC_MSGPACK: u8 = 1;
-
-/// Which record shape a payload holds.
+/// Which record shape a payload holds. The container byte says, so the reader never guesses.
 ///
-/// Two shapes share this log: a whole-index record and a delta. While each row was a map the
-/// reader could tell them apart by the names inside, and could read one as the other by matching
-/// what it recognised. Rows carry no names, and a map is not proof of shape either -- a whole-index
-/// record embeds a `serde_json::Value`, which is a map whatever the rows around it are. So the
-/// container says which it holds instead of the reader guessing.
-///
-/// WHOLE is RETIRED: nothing writes it and no reader of the log skips it. The byte stays reserved so
-/// the value 0 is never given another meaning, and tests that need a payload under an unassigned
-/// shape still name it.
+/// WHOLE is RETIRED: nothing writes it and no reader of the log skips it. The value stays reserved so
+/// 0 is never given another meaning, and tests that need a payload under an unassigned shape still
+/// name it.
 pub(crate) const INDEX_LOG_SHAPE_WHOLE: u8 = 0;
 pub(crate) const INDEX_LOG_SHAPE_DELTA: u8 = 1;
 
 /// The compaction anchor: which index a log position describes, without embedding it.
-///
-/// It used to be written as JSON, with the digest spelled out as 64 hex characters -- the only
-/// thing in this log that was not binary, and the reason the reader had to keep a JSON path at
-/// all. Its first two elements are the shard and the sequence, which is what the tail scan reads
-/// and all it reads.
-///
-/// AND THE DIGEST IS NOW ACTUALLY RAW BYTES, which this note claimed before it was true. It carried
-/// `bytes_serde` -- the JSON base64 codec -- on a msgpack path, so the 32 bytes were written as 46:
-/// 44 base64 characters and a length prefix, against 34 for a `bin` string. Measured by
-/// `what_the_durable_byte_encodings_cost` and corrected by pointing the field at
-/// `bytes_serde::binary`. An anchor written the old way still loads, because the decoder was always
-/// the same visitor and it accepts all three spellings.
 pub(crate) const INDEX_LOG_SHAPE_ANCHOR: u8 = 2;
 
 /// A bucket dump: what one dump wrote for ONE routing bucket -- the blocks and per-key state of the
@@ -425,12 +462,8 @@ pub(crate) const INDEX_LOG_SHAPE_ANCHOR: u8 = 2;
 /// sequence, and a bucket dump must never advance a whole-shard anchor.
 pub(crate) const INDEX_LOG_SHAPE_BUCKET_DUMP: u8 = 3;
 
-/// The record behind [`INDEX_LOG_SHAPE_BUCKET_DUMP`], positional.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "K: crate::engine::key_state_wire::KeyStateBlob",
-    deserialize = "K: crate::engine::key_state_wire::KeyStateBlob"
-))]
+/// The record behind [`INDEX_LOG_SHAPE_BUCKET_DUMP`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct BucketDumpRecord<K = serde_json::Value> {
     pub shard_id: ShardId,
     pub sequence: u64,
@@ -439,7 +472,6 @@ pub struct BucketDumpRecord<K = serde_json::Value> {
     /// Always `None`; see [`INDEX_LOG_SHAPE_BUCKET_DUMP`].
     pub applied_wal_sequence: Option<u64>,
     pub items: Vec<IndexItem>,
-    #[serde(with = "crate::engine::key_state_wire::blobs")]
     pub key_states: Vec<K>,
 }
 
@@ -453,256 +485,189 @@ pub struct BucketDump {
 }
 
 /// What an anchor says: the index it identifies, by digest and length.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexAnchorRecord {
     pub shard_id: ShardId,
     pub sequence: u64,
-    #[serde(with = "crate::bytes_serde::binary")]
     pub index_sha256: Vec<u8>,
     pub index_len: u64,
 }
 
-/// Payload codec: msgpack, struct-as-map, zstd-compressed.
+/// Payload codec: the protobuf schema in [`crate::index_log_wire`], uncompressed.
 ///
-/// The index log is the largest durable tier on an ingest-heavy store and almost all of it
-/// is text: object keys repeated thousands of times and ids written as decimal digits.
-/// Measured on a one-box log of 14.4 MB: 24.8% of the bytes were long decimal ids and the
-/// six most repeated key strings were another 20%, and the whole file compressed 11.1x.
-///
-/// Reading this codec is unconditional. The writer is opt-in and
-/// can be disabled explicitly. A binary without codec support refuses it as unknown rather
-/// than misreading it; disabling future compression does not rewrite existing records.
-pub(crate) const INDEX_LOG_CODEC_MSGPACK_ZSTD: u8 = 2;
-
-/// Payload codec: the protobuf schema of the design being followed, in its superset form
-/// ([`crate::index_log_wire`]), for the DELTA shape only.
-///
-/// READER FIRST, AS EVERY CODEC HERE HAS BEEN. Reading it is unconditional; WRITING it is gated by
-/// [`index_log_protobuf_enabled`], off by default -- the same shape codec 2 uses, and for the same
-/// reason. A store can therefore be rolled forward to a build that reads it before any build is
-/// asked to emit it, and a build older than this one refuses the id as an unknown codec rather than
-/// misreading it, which is what the container byte is for.
-///
-/// (This said "nothing in this build writes it" after the writer had landed.
-/// `encode_delta_protobuf_into` is reached from the delta append whenever that flag is on, so the
-/// sentence described the build it was written for and not this one.)
-///
-/// Decoded by converting to the record and then taking the same msgpack path every other codec
-/// ends in, so a reader of any type that reads a delta record reads this one, and there is exactly
-/// one place the record's meaning is decided.
+/// THE ONLY CODEC FAMILY THIS LOG HAS. Codecs 1 and 2 (positional MessagePack, plain and
+/// zstd-compressed) are gone and their numbers are not reused: a payload under either is refused as
+/// an unknown codec by name rather than being read as something else.
 pub(crate) const INDEX_LOG_CODEC_PROTOBUF: u8 = 3;
 
-/// The single place an index-log record becomes payload bytes.
+/// Payload codec: the same protobuf message, zstd-compressed.
 ///
-/// Both append paths go through here so the whole-index record and the delta record cannot
-/// drift into different shapes -- the reader tells them apart by their fields, which only
-/// works while both are encoded the same way.
-/// Compression remains opt-in; its level and minimum record size are configurable.
-///
-/// Reading codec 2 is unconditional; only writing it is gated, so a store can be rolled
-/// forward and back without a migration.
+/// The index log is the largest durable tier on an ingest-heavy store and almost all of it is text:
+/// object keys repeated thousands of times and ids written as decimal digits. Measured on a one-box
+/// log of 14.4 MB the whole file compressed 11.1x. The writer is opt-in
+/// ([`compression_policy::CompressionPolicy`]); reading is unconditional.
+pub(crate) const INDEX_LOG_CODEC_PROTOBUF_ZSTD: u8 = 4;
+
 fn index_log_compression_policy() -> compression_policy::CompressionPolicy {
     compression_policy::CompressionPolicy::from_env()
 }
 
-/// Whether new DELTA records are written in the protobuf codec. OFF by default.
-///
-/// Reading codec 3 is unconditional ([`decode_index_payload`]); only writing it is gated, exactly as
-/// compression is, so a store can be rolled forward and back without a migration. Only the delta
-/// append reads this: the whole-index and anchor records stay as they are, and a log may hold a
-/// mixture.
-///
-/// IT COSTS SPACE, so this exists to emit the followed schema and not to save bytes: measured on a
-/// delta record carrying eight block items, this codec is 595 bytes against 550 for the positional
-/// msgpack it replaces -- about 8% more -- because a tag costs a byte per present field and a
-/// position costs nothing. The measurement and that reasoning are recorded at the positional
-/// encoder below. Turning this on is a deliberate size cost, not a tuning knob.
-pub(crate) fn index_log_protobuf_enabled() -> bool {
-    #[cfg(test)]
-    if PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.get()) {
-        return true;
+/// A record this log can write: it says which shape it is and becomes protobuf bytes.
+pub(crate) trait IndexEncode {
+    const SHAPE: u8;
+    fn encode_body(&self) -> Result<Vec<u8>, String>;
+}
+
+/// A record this log can read back from the body of a payload.
+pub(crate) trait IndexDecode: Sized {
+    /// The shapes this type reads. A payload under another shape is refused by name.
+    const SHAPES: &'static [u8];
+    fn decode_body(body: &[u8]) -> Result<Self, String>;
+}
+
+impl<K: crate::engine::key_state_wire::KeyStateBlob> IndexEncode for IndexDeltaRecord<K> {
+    const SHAPE: u8 = INDEX_LOG_SHAPE_DELTA;
+    fn encode_body(&self) -> Result<Vec<u8>, String> {
+        crate::index_log_wire::encode_delta_record(self)
     }
-    matches!(
-        std::env::var("TS_INDEX_LOG_PROTOBUF_ENABLED")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
 }
 
-/// A test's way to turn the protobuf writer on for ITS OWN THREAD, without touching the process
-/// environment that every other test in the binary shares. `append_delta` runs on the caller's
-/// thread, so a thread-local reaches exactly the appends the test makes.
-#[cfg(test)]
-thread_local! {
-    pub(crate) static PROTOBUF_WRITER_ON_THIS_THREAD: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+impl IndexDecode for IndexDeltaRecord {
+    const SHAPES: &'static [u8] = &[INDEX_LOG_SHAPE_DELTA];
+    fn decode_body(body: &[u8]) -> Result<Self, String> {
+        crate::index_log_wire::decode_delta_record(body)
+    }
 }
 
-/// One delta record as protobuf payload bytes: the container byte for codec 3, then the message.
-fn encode_delta_protobuf_into<K: crate::engine::key_state_wire::KeyStateBlob>(
-    record: &IndexDeltaRecord<K>,
-    out: &mut Vec<u8>,
-) -> Result<(), IndexLogError> {
-    out.clear();
-    out.push(index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA));
-    out.extend_from_slice(
-        &crate::index_log_wire::encode_delta_record(record).map_err(IndexLogError::Encoding)?,
-    );
-    Ok(())
+impl<K: crate::engine::key_state_wire::KeyStateBlob> IndexEncode for BucketDumpRecord<K> {
+    const SHAPE: u8 = INDEX_LOG_SHAPE_BUCKET_DUMP;
+    fn encode_body(&self) -> Result<Vec<u8>, String> {
+        crate::index_log_wire::encode_bucket_dump(self)
+    }
 }
 
-/// The same encoding, into a buffer the caller owns and reuses.
+impl IndexDecode for BucketDumpRecord {
+    const SHAPES: &'static [u8] = &[INDEX_LOG_SHAPE_BUCKET_DUMP];
+    fn decode_body(body: &[u8]) -> Result<Self, String> {
+        crate::index_log_wire::decode_bucket_dump(body)
+    }
+}
+
+impl IndexEncode for IndexAnchorRecord {
+    const SHAPE: u8 = INDEX_LOG_SHAPE_ANCHOR;
+    fn encode_body(&self) -> Result<Vec<u8>, String> {
+        Ok(crate::index_log_wire::encode_anchor(self))
+    }
+}
+
+impl IndexDecode for IndexAnchorRecord {
+    const SHAPES: &'static [u8] = &[INDEX_LOG_SHAPE_ANCHOR];
+    fn decode_body(body: &[u8]) -> Result<Self, String> {
+        crate::index_log_wire::decode_anchor(body)
+    }
+}
+
+/// The shard, the sequence and the WAL position of a record, whichever shape it is.
 ///
-/// [`encode_index_payload`] built the record in one vector and then copied the whole thing into a
-/// second one so that a single container byte could go in front of it -- a full copy of every
-/// record appended, thrown away immediately. Measured on a one-item delta record, that encode was
-/// 5.99 allocations and 211 bytes per record, against 80.98 bytes of record.
+/// Both shapes carry the same three at the same field numbers, so this reads either without
+/// materialising the items or the blobs of a delta record: the sweep and the tail scan want a
+/// sequence and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexRecordHead {
+    pub(crate) shard_id: ShardId,
+    pub(crate) sequence: u64,
+    pub(crate) applied_wal_sequence: Option<u64>,
+}
+
+impl IndexDecode for IndexRecordHead {
+    const SHAPES: &'static [u8] = &[
+        INDEX_LOG_SHAPE_DELTA,
+        INDEX_LOG_SHAPE_ANCHOR,
+        INDEX_LOG_SHAPE_BUCKET_DUMP,
+    ];
+    fn decode_body(body: &[u8]) -> Result<Self, String> {
+        let head = crate::index_log_wire::decode_head(body)?;
+        Ok(IndexRecordHead {
+            shard_id: head.shard_id as ShardId,
+            sequence: head.sequence,
+            applied_wal_sequence: head.wal_sequence,
+        })
+    }
+}
+
+/// One record as payload bytes, into a buffer the caller owns and reuses: the container byte, then
+/// the message, compressed when the policy asks and it helps.
 ///
-/// The container byte goes in FIRST here and the serializer writes after it, so there is no second
-/// buffer and nothing to copy. The buffer is CLEARED and not appended to, keeping its capacity,
-/// which is what takes the growth out of a steady stream of appends: the write-ahead log's
-/// `encode_scratch` is the same arrangement for the same reason.
-///
-/// The BYTES ARE UNCHANGED, and that is the binding constraint on this function: it writes the
-/// same container byte, the same msgpack, and the same compressed form under the same two
-/// conditions. `the_two_index_payload_encoders_agree_byte_for_byte` holds the two against each
-/// other over every record shape this log writes.
-pub(crate) fn encode_index_payload_into<T: serde::Serialize>(
+/// The buffer is CLEARED and not appended to, keeping its capacity, which is what takes the growth
+/// out of a steady stream of appends. On a failure it comes back EMPTY, never half a record, so a
+/// caller that ignores the error and reuses the buffer cannot frame a torn payload.
+pub(crate) fn encode_index_payload_into<T: IndexEncode>(
     record: &T,
-    shape: u8,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexLogError> {
     out.clear();
-    out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK, shape));
-    let mut serializer = rmp_serde::Serializer::new(&mut *out);
-    if let Err(error) = serde::Serialize::serialize(record, &mut serializer) {
-        // REFUSED, NOT WRITTEN AS JSON. This used to fall through to `serde_json::to_writer`, on
-        // the stated ground that "an encode failure must not cost the record ... the reader still
-        // takes it". The reader does NOT: `decode_index_payload` reads the first byte as a
-        // container byte, a JSON record starts with `{` (0x7B), which is codec 7, and codec 7 is
-        // refused by name. So the fallback wrote a record this build cannot read back, framed
-        // and checksummed like a good one, and the loss surfaced at the next load rather than at
-        // the append that caused it. An error here is the append failing where it happened.
-        //
-        // The buffer comes back EMPTY, never half a record, so a caller that ignores the error
-        // and reuses the buffer cannot frame a torn payload.
-        out.clear();
-        return Err(IndexLogError::Encoding(format!(
-            "index-log record could not be packed: {error}"
-        )));
-    }
-    // `out` is the container byte plus the packed record, so the packed length -- the number the
-    // two conditions below are written in terms of -- is one less than it.
-    let packed_len = out.len() - 1;
-    let compression = index_log_compression_policy();
-    if compression.should_compress(packed_len) {
-        if let Ok(squeezed) = zstd::stream::encode_all(&out[1..], compression.level()) {
-            // Only when it actually helps, and the comparison is between the PACKED forms,
-            // exactly as it was: both shapes carry one container byte, so comparing `squeezed`
-            // against `packed_len` and comparing the two whole payloads are the same test.
-            if squeezed.len() < packed_len {
-                out.clear();
-                out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK_ZSTD, shape));
-                out.extend_from_slice(&squeezed);
-            }
+    let body = match record.encode_body() {
+        Ok(body) => body,
+        Err(error) => {
+            return Err(IndexLogError::Encoding(format!(
+                "index-log record could not be packed: {error}"
+            )));
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn encode_index_payload<T: serde::Serialize>(
-    record: &T,
-    shape: u8,
-) -> Result<Vec<u8>, IndexLogError> {
-    // Struct-as-ARRAY: positional, with no field name written anywhere. `Serializer::new`
-    // without `.with_struct_map()` is the compact form, and the rest of this comment only makes
-    // sense that way -- `IndexRecordHead` takes the FIRST TWO VALUES of a record and ignores
-    // whatever follows, which is a thing you can only do to an array.
-    //
-    // (This said "struct-as-MAP, not struct-as-array" while doing the opposite. On a durable
-    // format that is not a typo: a reader who believes records are self-describing maps will
-    // reorder or insert a field, and every record ever written then decodes into the wrong
-    // fields with no error anywhere.)
-    //
-    // What makes positional safe is that nothing is ever skipped: every record writes every
-    // field, so a position always means the same thing. That is the rule to keep. Adding a
-    // field means adding it at the END and never reordering what precedes it.
-    //
-    // It is also why this encoding is SMALLER than the tagged alternative rather than larger.
-    // Measured on a delta record carrying eight block items: 550 bytes here against 595 as
-    // protobuf, because a tag costs a byte per present field and a position costs nothing.
-    let mut packed = Vec::new();
-    // Values in field order, for the record as well as for the rows inside it: nothing written
-    // here spells a field name.
-    let mut serializer = rmp_serde::Serializer::new(&mut packed);
-    if let Err(error) = serde::Serialize::serialize(record, &mut serializer) {
-        // REFUSED, NOT WRITTEN AS JSON. See `encode_index_payload_into`: the JSON this used to
-        // return carries no container byte, and `decode_index_payload` refuses it as codec 7.
-        return Err(IndexLogError::Encoding(format!(
-            "index-log record could not be packed: {error}"
-        )));
-    }
+    };
     let compression = index_log_compression_policy();
-    if compression.should_compress(packed.len()) {
-        if let Ok(squeezed) = zstd::stream::encode_all(packed.as_slice(), compression.level()) {
+    if compression.should_compress(body.len()) {
+        if let Ok(squeezed) = zstd::stream::encode_all(body.as_slice(), compression.level()) {
             // Only when it actually helps: a record that does not compress would otherwise pay
             // the frame overhead for nothing.
-            if squeezed.len() < packed.len() {
-                let mut out = Vec::with_capacity(squeezed.len() + 1);
-                out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK_ZSTD, shape));
+            if squeezed.len() < body.len() {
+                out.push(index_container_byte(INDEX_LOG_CODEC_PROTOBUF_ZSTD, T::SHAPE));
                 out.extend_from_slice(&squeezed);
-                return Ok(out);
+                return Ok(());
             }
         }
     }
-    let mut out = Vec::with_capacity(packed.len() + 1);
-    out.push(index_container_byte(INDEX_LOG_CODEC_MSGPACK, shape));
-    out.extend_from_slice(&packed);
+    out.push(index_container_byte(INDEX_LOG_CODEC_PROTOBUF, T::SHAPE));
+    out.extend_from_slice(&body);
+    Ok(())
+}
+
+pub(crate) fn encode_index_payload<T: IndexEncode>(record: &T) -> Result<Vec<u8>, IndexLogError> {
+    let mut out = Vec::new();
+    encode_index_payload_into(record, &mut out)?;
     Ok(out)
 }
 
 /// The single place index-log payload bytes become a record, whatever wrote them.
 ///
-/// Every decode site goes through here. The previous attempt at a binary served index failed
-/// because its decoders were scattered and could not move together; this file has four decode
-/// sites and they move as one.
-pub(crate) fn decode_index_payload<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T, IndexLogError> {
+/// REFUSED BY NAME: an unknown codec, and a payload whose shape is not one the requested type
+/// reads. A refusal never degrades into reading the bytes as something else.
+pub(crate) fn decode_index_payload<T: IndexDecode>(payload: &[u8]) -> Result<T, IndexLogError> {
     let Some((container, body)) = payload.split_first() else {
         return Err(IndexLogError::Encoding(
             "index-log record has no container byte".to_string(),
         ));
     };
     let (codec, shape) = index_container_parts(*container);
-    match codec {
-        INDEX_LOG_CODEC_PROTOBUF => {
-            if shape != INDEX_LOG_SHAPE_DELTA {
-                return Err(IndexLogError::Encoding(format!(
-                    "the protobuf codec carries delta records only, not shape {shape}"
-                )));
-            }
-            let record = crate::index_log_wire::decode_delta_record(body)
-                .map_err(IndexLogError::Encoding)?;
-            let mut packed = Vec::new();
-            serde::Serialize::serialize(&record, &mut rmp_serde::Serializer::new(&mut packed))
-                .map_err(|error| IndexLogError::Encoding(error.to_string()))?;
-            rmp_serde::from_slice(&packed)
-                .map_err(|error| IndexLogError::Encoding(error.to_string()))
-        }
-        INDEX_LOG_CODEC_MSGPACK => rmp_serde::from_slice(body)
-            .map_err(|error| IndexLogError::Encoding(error.to_string())),
-        INDEX_LOG_CODEC_MSGPACK_ZSTD => {
-            let plain = zstd::stream::decode_all(body)
-                .map_err(|error| IndexLogError::Encoding(error.to_string()))?;
-            rmp_serde::from_slice(&plain)
-                .map_err(|error| IndexLogError::Encoding(error.to_string()))
-        }
-        other => Err(IndexLogError::Encoding(format!(
-            "unknown index-log payload codec {other}"
-        ))),
+    if !T::SHAPES.contains(&shape) {
+        return Err(IndexLogError::Encoding(format!(
+            "an index-log payload under shape {shape} is not one of the shapes this record reads"
+        )));
     }
+    let plain;
+    let body = match codec {
+        INDEX_LOG_CODEC_PROTOBUF => body,
+        INDEX_LOG_CODEC_PROTOBUF_ZSTD => {
+            plain = zstd::stream::decode_all(body)
+                .map_err(|error| IndexLogError::Encoding(error.to_string()))?;
+            plain.as_slice()
+        }
+        other => {
+            return Err(IndexLogError::Encoding(format!(
+                "unknown index-log payload codec {other}"
+            )));
+        }
+    };
+    T::decode_body(body).map_err(IndexLogError::Encoding)
 }
 
 impl From<crate::log_framing::FramingError> for IndexLogError {
@@ -711,31 +676,15 @@ impl From<crate::log_framing::FramingError> for IndexLogError {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct IndexLogRecord {
-    #[serde(rename = "s")]
-    pub shard_id: ShardId,
-    #[serde(rename = "q")]
-    pub sequence: u64,
-    // Default so a delta-record line (which carries `items`/`meta` but no `index`) still
-    // parses as an IndexLogRecord for the sequence-tail scan (`last_sequence_at`), which
-    // only reads `.sequence`. Whole-index records always carry `index`.
-    #[serde(default)]
-    pub index: serde_json::Value,
-}
-
 /// Kind of a single delta item in the append-only served-index log. A write emits a
 /// bounded set of these (the blocks/objects it touched), so the log grows by O(delta)
 /// per write instead of O(store). Follows the on-disk item taxonomy: a block item is a
 /// concrete block-index entry change, an OBJECT item is an object-level change (e.g. a
 /// TTL-only or whole-object tombstone), and a META item carries the compaction anchor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexItemKind {
-    #[serde(rename = "block")]
     Block,
-    #[serde(rename = "object")]
     Object,
-    #[serde(rename = "meta")]
     Meta,
 }
 
@@ -751,17 +700,9 @@ impl Default for IndexItemKind {
 /// `object_id`/`page_id` mirror the durable block metadata so replay reconstructs the same
 /// `BlockIndex` the whole-index serialization would have produced. `deleted` is a
 /// tombstone: replaying it removes the entry.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(from = "IndexItemRow")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexItem {
-    #[serde(
-        rename = "k",
-        default,
-        serialize_with = "item_kind_as_number",
-        deserialize_with = "item_kind_either_shape"
-    )]
     pub kind: IndexItemKind,
-    #[serde(rename = "rb", default)]
     pub routing_bucket: u32,
     /// The block handle. A `String` in this struct, a NUMBER on the wire whenever it holds one.
     ///
@@ -780,25 +721,11 @@ pub struct IndexItem {
     /// than degrading -- and the sentence outlived the sequencing it described. On a durable
     /// format a stale claim about what is on the wire is the kind that gets acted on: the same
     /// file's encoder comment claimed struct-as-map while calling the array form.)
-    #[serde(
-        rename = "pk",
-        default,
-        deserialize_with = "block_ref_key_either_shape",
-        serialize_with = "block_ref_key_as_number_when_it_is_one",
-    )]
     pub block_ref_key: String,
     /// SHARED WITH THE RESIDENT ENTRY, which holds this same text as an `Arc<str>`. A
     /// `String` spends a capacity word on a value that is never grown in place.
-    #[serde(rename = "ok", default)]
     pub object_key: std::sync::Arc<str>,
-    #[serde(
-        rename = "mi",
-        default,
-        serialize_with = "model_id_as_number_when_it_is_known",
-        deserialize_with = "model_id_either_shape"
-    )]
     pub model_id: String,
-    #[serde(rename = "oi", default)]
     pub object_id: u64,
     /// WHERE THE ELEMENT LIVES -- the SHARED payload, the same struct the resident model map
     /// holds as its level-2 value.
@@ -859,76 +786,8 @@ pub struct IndexItem {
     /// worse than having no sentence: it is the shape that has misdirected decisions in this file
     /// before, which is why the wrong version is quoted rather than quietly replaced -- and the
     /// correction's own conclusion is restated above rather than deleted, for the same reason.
-    #[serde(skip)]
     pub entry: Option<ElementEntry>,
-    #[serde(rename = "d", default)]
     pub deleted: bool,
-}
-
-/// THE TWELVE SLOTS, EXACTLY AS THEY HAVE ALWAYS BEEN, for reading only.
-///
-/// [`IndexItem`] rides `serde(from)` over this, which is the pattern [`BlockAddress`] already uses
-/// for its own wire struct. Two things fall out of it, and both are the reason it is shaped this
-/// way rather than hand-written:
-///
-///   * BOTH SHAPES KEEP WORKING FOR FREE. The derived `Deserialize` accepts a positional row and a
-///     named map, which is what the aliases below are for. Only the two msgpack paths exist today
-///     and the map arm is DEFENSIVE -- there is no live JSON consumer of this row -- but a codec
-///     that handles only the shape currently exercised is the kind of thing that breaks in silence
-///     later, and the aliases are evidence a named shape was once read.
-///   * THE CROSS-CHECK HAS SOMEWHERE TO STAND. The three derived slots are read here and compared
-///     against the address in [`IndexItem::from`], rather than being dropped.
-#[derive(Debug, Clone, Deserialize)]
-// THE NAMED ARM REFUSES AN UNKNOWN KEY, AND IT HAS TO, because of what came off this struct.
-//
-// A derived `Deserialize` IGNORES a key it has no field for. The element-name slot is gone from
-// this struct and from the row, so without this a stored row written as a MAP by a binary that
-// still had the field would decode with its `"c"` silently thrown away -- a store that loads and
-// then cannot be dumped, with no error anywhere, which is the one outcome this file refuses
-// everywhere else. The POSITIONAL arm is refused by arity in [`IndexItemRow`]; this is the same
-// refusal for the shape an arity cannot see.
-//
-// IT IS SAFE TO BE STRICT HERE AND IT WOULD NOT BE ON THE RECORD. This row's named arm is
-// READ-ONLY LEGACY -- `IndexItem::serialize` is hand-written and only ever emits a sequence, so no
-// writer in this crate produces a map -- and the row's slots have never GROWN. [`IndexDeltaRecord`]
-// is the opposite case: its slots have grown at its tail, an older record really is short there,
-// and it must stay tolerant. So the strictness goes on the row and nowhere else.
-#[serde(deny_unknown_fields)]
-struct IndexItemWire {
-    #[serde(
-        rename = "k",
-        default,
-        deserialize_with = "item_kind_either_shape"
-    )]
-    kind: IndexItemKind,
-    #[serde(rename = "rb", default)]
-    routing_bucket: u32,
-    #[serde(
-        rename = "pk",
-        default,
-        deserialize_with = "block_ref_key_either_shape",
-    )]
-    block_ref_key: String,
-    #[serde(rename = "ok", default)]
-    object_key: std::sync::Arc<str>,
-    #[serde(
-        rename = "mi",
-        default,
-        deserialize_with = "model_id_either_shape"
-    )]
-    model_id: String,
-    #[serde(rename = "oi", default)]
-    object_id: u64,
-    #[serde(rename = "pi", default)]
-    block_id: u64,
-    #[serde(rename = "a", default)]
-    address: Option<ElementEntry>,
-    #[serde(rename = "sz", default)]
-    size: u64,
-    #[serde(rename = "il", default)]
-    in_log: bool,
-    #[serde(rename = "d", default)]
-    deleted: bool,
 }
 
 // THE DROPPED-NAME COUNTER IS GONE BECAUSE A DROP IS NO LONGER POSSIBLE, and that is the whole
@@ -940,232 +799,6 @@ struct IndexItemWire {
 // [`IndexItemWire`]. A refusal needs no detector, so the counter, its reader and its reset come
 // off with the thing they were watching. `DERIVED_SLOT_DISAGREEMENTS` below STAYS: its subject is
 // a row that still decodes.
-
-/// How many stored rows disagreed with their own address about a derived slot.
-///
-/// A DETECTOR, NOT A REFUSAL. Today a row carrying `sz` that disagrees with `address.length()` is
-/// accepted in silence -- `restore_size_repeat` only fills the slot when it is zero, so a
-/// disagreeing non-zero value is simply kept. Turning that into a decode error would refuse rows
-/// that load today, which is a bigger change than this is allowed to be. So the disagreement is
-/// COUNTED where it was previously invisible, and the count is what a test can assert on.
-static DERIVED_SLOT_DISAGREEMENTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// How many derived slots have disagreed with their address since the last reset.
-pub fn derived_slot_disagreements() -> usize {
-    DERIVED_SLOT_DISAGREEMENTS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Reset the disagreement count, so a test measures its own rows and not another test's.
-pub fn reset_derived_slot_disagreements() {
-    DERIVED_SLOT_DISAGREEMENTS.store(0, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// How many positional slots a stored index-log row carries.
-///
-/// ONE PLACE, because [`IndexItem`]'s serializer writes this many and [`IndexItemRow`] refuses a
-/// row that does not carry this many. Two spellings of one arity is how a reader comes to refuse
-/// what the writer beside it just wrote.
-///
-/// ELEVEN, NOT TWELVE, SINCE THE ELEMENT-NAME SLOT CAME OFF. Slot 5 held the element name and
-/// then, for one step, a CONSTANT NIL -- kept so that every stored row would still decode while
-/// nothing read the value. A slot written on every row forever to say nothing is the dead weight a
-/// pre-release format is allowed to shed, so the slot is gone and the arity moved with it.
-///
-/// WHAT THAT COSTS IS STATED WHERE IT IS PAID: a stored TWELVE-slot row is now REFUSED, by this
-/// constant, in a message naming both arities. `engine::SHARD_INDEX_FORMAT_VERSION` moved to 13 in
-/// the same step so a store written by a twelve-slot binary is rebuilt rather than read -- but the
-/// stamp is NOT what refuses the row, because it guards the NAMED served index and this log has no
-/// version of its own. The arity check below is.
-const INDEX_ITEM_SLOTS: usize = 11;
-
-/// THE ARITY GATE ON THE POSITIONAL ROW: a row SHORT AT ITS TAIL is refused here.
-///
-/// # THE DEFECT THIS CLOSES
-///
-/// Every slot of [`IndexItemWire`] carries `#[serde(default)]`. The NAMED map arm needs that and
-/// the POSITIONAL arm must not have it: serde's derived `visit_seq` fills a slot the array never
-/// reached with `Default`, so an eleven-slot row loaded as a twelve-slot one whose last slot said
-/// `false`. The last slot is `deleted`. A stored TOMBSTONE therefore decoded as a LIVE row and
-/// the object it had removed came back, with no error anywhere -- which is the one outcome this
-/// log's replay exists to prevent. The slot before it drops `in_log`, the one before that drops
-/// the whole `address`, and each is the same failure wearing another field's name.
-///
-/// # WHY AN ARITY MAY BE CHECKED AT ALL
-///
-/// Because no legitimately-written row is ever short. The positional row landed carrying twelve
-/// slots and `IndexItem::serialize` has written `INDEX_ITEM_SLOTS` of them unconditionally ever
-/// since: there is no `skip_serializing_if` anywhere on the row, and no older writer emitted
-/// fewer.
-///
-/// THAT IS NOT TRUE ONE LEVEL OUT, and the difference is the whole reason this gate is on the
-/// ROW and not on the record. [`IndexDeltaRecord`] has GROWN slots at its tail -- `upsert` says
-/// "every record written before this field existed", and `shared_object_key` says "appended at
-/// the END, which is the only safe place to add to a positional record" -- so records written by
-/// an older binary really are short and must keep loading. The record's arity is not checked and
-/// must not be.
-///
-/// # WHAT WAS ALREADY REFUSED, AND WHAT WAS NOT
-///
-/// `rmp_serde` compares the array header against the slots the visitor consumed and refuses what
-/// is LEFT OVER -- "array had incorrect length, expected 12" -- so a row longer than this build
-/// reads has always been refused. Nothing looked at the other side. This makes the two sides
-/// symmetric, and that is the whole of the change.
-///
-/// # REFUSED, NOT PADDED
-///
-/// Substituting a safe value for an absent slot is the same defect with better manners: the row
-/// did not say `false`, and a reader that invents an answer cannot be told from one that read a
-/// real one.
-///
-/// # IT IS AN `Encoding` ERROR AND NOT `Corruption`, DELIBERATELY
-///
-/// A short row cannot be torn bytes. The msgpack array header states the arity BEFORE the
-/// elements, so losing bytes off the end leaves the header still claiming twelve and the decode
-/// already fails on the marker it cannot read -- and `log_framing::next_frame` refuses a torn
-/// tail earlier still, returning `Ok(None)` when fewer bytes are present than the frame declares
-/// and `Err` when a complete record's CRC32C disagrees. So a WELL-FORMED eleven-slot array can
-/// only have been written by something that writes eleven, which is a question about shape, and
-/// [`IndexLogError::Encoding`] is defined as exactly that -- a malformed payload, "distinct from
-/// `Corruption` because the framing envelope already passed". `decode_index_payload` already
-/// maps every serde failure there, so the class follows from where the check lives rather than
-/// from a special case that could drift away from it.
-///
-/// # WHERE IT DOES NOT REACH
-///
-/// Slot 8 is the address, which is ITSELF a positional array of five
-/// (`block_store::BlockAddressWire`). This gate checks the ROW's arity, not the address's: an
-/// address sub-array short at its tail still loads with `generation` absent, and that field's own
-/// documentation says its PRESENCE is a meaning. Same class, one struct down, not closed here.
-struct IndexItemRow(IndexItemWire);
-
-impl From<IndexItemRow> for IndexItem {
-    fn from(row: IndexItemRow) -> Self {
-        IndexItem::from(row.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for IndexItemRow {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        /// Refuses to report exhaustion, so a derived `visit_seq` cannot default a slot the array
-        /// never reached. The arity check below catches a short row first on every format that
-        /// states an array's length up front -- msgpack does, and msgpack is the only shape this
-        /// log is written in -- and this is what holds when one does not.
-        struct EverySlotPresent<A>(A);
-
-        impl<'de, A> serde::de::SeqAccess<'de> for EverySlotPresent<A>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            type Error = A::Error;
-
-            fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
-            where
-                T: serde::de::DeserializeSeed<'de>,
-            {
-                match self.0.next_element_seed(seed)? {
-                    Some(value) => Ok(Some(value)),
-                    None => Err(<A::Error as serde::de::Error>::custom(format!(
-                        "index-log row ran out of positional slots before all \
-                         {INDEX_ITEM_SLOTS} were read; a missing tail slot reads back as its \
-                         default, which turns a stored tombstone into a live row"
-                    ))),
-                }
-            }
-
-            fn size_hint(&self) -> Option<usize> {
-                self.0.size_hint()
-            }
-        }
-
-        struct EitherShape;
-
-        impl<'de> serde::de::Visitor<'de> for EitherShape {
-            type Value = IndexItemRow;
-
-            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(
-                    out,
-                    "an index-log row: {INDEX_ITEM_SLOTS} positional slots, or a named map"
-                )
-            }
-
-            /// THE POSITIONAL ARM, WHICH IS THE ONE THAT IS STRICT.
-            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                if let Some(slots) = seq.size_hint() {
-                    if slots != INDEX_ITEM_SLOTS {
-                        return Err(<A::Error as serde::de::Error>::custom(format!(
-                            "index-log row carries {slots} positional slots, not \
-                             {INDEX_ITEM_SLOTS}: a missing tail slot reads back as its default, \
-                             which turns a stored tombstone into a live row"
-                        )));
-                    }
-                }
-                <IndexItemWire as serde::Deserialize>::deserialize(
-                    serde::de::value::SeqAccessDeserializer::new(EverySlotPresent(seq)),
-                )
-                .map(IndexItemRow)
-            }
-
-            /// THE NAMED ARM, WHICH STAYS TOLERANT ON PURPOSE. A map has no tail to be short at:
-            /// an absent key is an absent key wherever it sits, the aliases on [`IndexItemWire`]
-            /// are evidence this shape was once read, and the compatibility arms in this file
-            /// build their fixtures this way. Nothing here changes for it.
-            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                <IndexItemWire as serde::Deserialize>::deserialize(
-                    serde::de::value::MapAccessDeserializer::new(map),
-                )
-                .map(IndexItemRow)
-            }
-        }
-
-        deserializer.deserialize_any(EitherShape)
-    }
-}
-
-impl From<IndexItemWire> for IndexItem {
-    fn from(wire: IndexItemWire) -> Self {
-        // THE CROSS-CHECK. Each of the three derived slots is compared against the address that
-        // defines it. `size` is checked only when the row carried a value: a zero is the STRIP
-        // SENTINEL -- the encoder writes it when the size equals the address length -- and not a
-        // disagreement.
-        if let Some(address) = wire.address.as_ref() {
-            let mut disagreed = 0usize;
-            if wire.size != 0 && wire.size != address.length() {
-                disagreed += 1;
-            }
-            if wire.block_id != address.block_id().unwrap_or_default() {
-                disagreed += 1;
-            }
-            if wire.in_log != address.block_id().is_none() {
-                disagreed += 1;
-            }
-            if disagreed > 0 {
-                DERIVED_SLOT_DISAGREEMENTS
-                    .fetch_add(disagreed, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        Self {
-            kind: wire.kind,
-            routing_bucket: wire.routing_bucket,
-            block_ref_key: wire.block_ref_key,
-            object_key: wire.object_key,
-            model_id: wire.model_id,
-            object_id: wire.object_id,
-            entry: wire.address,
-            deleted: wire.deleted,
-        }
-    }
-}
 
 /// One per changed block per write, and transient -- it lives for the length of an append.
 /// Pinned because it is the widest thing built per block anywhere in the engine.
@@ -1217,20 +850,6 @@ const _: () = assert!(std::mem::size_of::<IndexItem>() == 104);
 // discriminant in the pointer's niche.
 const _: () = assert!(std::mem::size_of::<IndexItem>() != 103);
 const _: () = assert!(std::mem::size_of::<IndexItem>() != 105);
-
-/// A field whose value is its default says nothing, and every field here carries
-/// `#[serde(default)]` -- so a reader that meets an absent one fills in the same value it would
-/// have read. That is what makes omitting them safe in a single step, with no ordering between
-/// writers and readers: unlike a renamed field or a changed type, an absent field with a default
-/// is exactly what an older reader already handles.
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-/// See [`is_false`].
-fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
-}
 
 /// Accept a block handle written either as text or as a number.
 ///
@@ -1461,88 +1080,6 @@ impl IndexItem {
     }
 }
 
-/// The model names this log writes as a number instead of as themselves.
-///
-/// A page header in this design spells the model as an integer; ours spelled it as its name, on
-/// every item -- "string" and "hash" written out again for every block a shard has ever indexed,
-/// measured at 7 bytes of a 176-byte item.
-///
-/// APPEND ONLY, and never reordered. The position IS what goes on disk, so moving a name changes
-/// what an already-written log says. A name that is not in this table is written as itself, so the
-/// table never has to be complete and a new model costs nothing until it is added here.
-/// The item kind, as a number.
-///
-/// The item taxonomy this follows is an enum -- an integer on the wire. Ours was three words,
-/// `"page"`, `"object"` and `"meta"`, written once per item, and the block kind was nearly every
-/// item a shard writes. The word is now spelled `"block"` wherever the enum is serialized
-/// directly; this encoding writes the number either way, and the inverse below reads both words.
-///
-/// The numbers are fixed by this function and its inverse; a kind added later takes the next one
-/// and must never take another kind's. A name is still read, so a log written before this decodes
-/// unchanged.
-fn item_kind_as_number<S>(value: &IndexItemKind, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_u64(match value {
-        IndexItemKind::Block => 0,
-        IndexItemKind::Object => 1,
-        IndexItemKind::Meta => 2,
-    })
-}
-
-fn item_kind_either_shape<'de, D>(deserializer: D) -> Result<IndexItemKind, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct EitherShape;
-
-    impl serde::de::Visitor<'_> for EitherShape {
-        type Value = IndexItemKind;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("an item kind, as its name or as its number")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<IndexItemKind, E> {
-            match value {
-                // THE ONLY SPELLING of the block kind. The enum's own serde `rename` does not reach
-                // this visitor: the row writes the kind through `item_kind_as_number` and reads it
-                // back here. The retired `page` spelling is not accepted by either decoder.
-                "block" => Ok(IndexItemKind::Block),
-                "object" => Ok(IndexItemKind::Object),
-                "meta" => Ok(IndexItemKind::Meta),
-                other => Err(E::custom(format!("unknown item kind {other}"))),
-            }
-        }
-
-        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<IndexItemKind, E> {
-            self.visit_str(&value)
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<IndexItemKind, E> {
-            match value {
-                0 => Ok(IndexItemKind::Block),
-                1 => Ok(IndexItemKind::Object),
-                2 => Ok(IndexItemKind::Meta),
-                // Refused rather than defaulted: a kind this cannot name would otherwise arrive as
-                // a block item, and a block item names an address that an object or meta item does
-                // not have.
-                other => Err(E::custom(format!("unknown item kind number {other}"))),
-            }
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<IndexItemKind, E> {
-            if value < 0 {
-                return Err(E::custom(format!("negative item kind {value}")));
-            }
-            self.visit_u64(value as u64)
-        }
-    }
-
-    deserializer.deserialize_any(EitherShape)
-}
-
 /// Does this payload SAY it is a record the delta fold has nothing to do with?
 ///
 /// One shape qualifies: the ANCHOR, which every engine caller of `append_index_bytes` writes. An
@@ -1571,188 +1108,6 @@ pub(crate) fn index_payload_shape(payload: &[u8]) -> Option<u8> {
         // garbage is REPORTED rather than skipped, because a sweep that quietly skips what it
         // cannot read turns committed corruption into silent data loss.
         None => None,
-    }
-}
-
-/// The first two values of a record, whatever the rest of it holds.
-///
-/// Two record shapes share this log and the sweep reads one as the other: it wants a sequence and
-/// nothing else, and a delta record also parses as a whole index record with its delta fields
-/// dropped. A map allowed that, matching by name and defaulting what was absent. A row cannot: a
-/// reader built for three values refuses a row of six.
-///
-/// Both shapes begin with the same two values, so this takes those by position and ignores
-/// whatever follows. It reads a map too, so a record written before rows still answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IndexRecordHead {
-    pub(crate) shard_id: ShardId,
-    pub(crate) sequence: u64,
-    pub(crate) applied_wal_sequence: Option<u64>,
-}
-
-impl<'de> serde::Deserialize<'de> for IndexRecordHead {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct Head;
-
-        impl<'de> serde::de::Visitor<'de> for Head {
-            type Value = IndexRecordHead;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("an index-log record, as a row or as a map")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<IndexRecordHead, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                use serde::de::Error as _;
-                let shard_id: ShardId = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("record has no shard"))?;
-                let sequence: u64 = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("record has no sequence"))?;
-                // Position two is the payload -- rows, or a whole index. A whole-index record
-                // ends there; a delta carries its meta and then its applied sequence.
-                let _payload: Option<serde::de::IgnoredAny> = seq.next_element()?;
-                // Position three is the meta item on a delta record; a whole-index record ends
-                // before it. It is skipped rather than read: reading it as the applied sequence
-                // is a five-field struct answering a question about a number.
-                let _meta: Option<serde::de::IgnoredAny> = seq.next_element()?;
-                let applied_wal_sequence: Option<u64> =
-                    seq.next_element::<Option<u64>>()?.flatten();
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(IndexRecordHead {
-                    shard_id,
-                    sequence,
-                    applied_wal_sequence,
-                })
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<IndexRecordHead, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                use serde::de::Error as _;
-                let mut shard_id = None;
-                let mut sequence = None;
-                let mut applied = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "s" | "shard_id" => shard_id = Some(map.next_value()?),
-                        "q" | "sequence" => sequence = Some(map.next_value()?),
-                        "aw" | "applied_wal_sequence" => applied = map.next_value()?,
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(IndexRecordHead {
-                    shard_id: shard_id.ok_or_else(|| A::Error::custom("record has no shard"))?,
-                    sequence: sequence.ok_or_else(|| A::Error::custom("record has no sequence"))?,
-                    applied_wal_sequence: applied,
-                })
-            }
-        }
-
-        deserializer.deserialize_any(Head)
-    }
-}
-
-/// A row, not a map: the values in field order, with the order fixed here.
-///
-/// Every row in this log has the same shape, so the shape does not belong in the row. As a map,
-/// each row carried its own field names -- measured at about 25 bytes of a 126-byte record, the
-/// largest single line item left in it. A protobuf design pays a tag for this; a self-describing
-/// one pays a name; a row pays nothing and is read by position.
-///
-/// The record AROUND the rows stays a map on purpose. Two record shapes share this log and one is
-/// read as the other -- a delta container is decoded as a whole index record by the sweep -- which
-/// works because a map matches by name and a missing field defaults. Positions cannot do that, so
-/// only the rows are positional.
-///
-/// The derived `Deserialize` takes either shape, so rows written before this still decode; the
-/// order below must match the field order of the struct and must not be reordered.
-impl serde::Serialize for IndexItem {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeSeq as _;
-
-        struct Kind<'a>(&'a IndexItemKind);
-        impl serde::Serialize for Kind<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                item_kind_as_number(self.0, s)
-            }
-        }
-        struct Handle<'a>(&'a str);
-        impl serde::Serialize for Handle<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                block_ref_key_as_number_when_it_is_one(self.0, s)
-            }
-        }
-        struct Model<'a>(&'a str);
-        impl serde::Serialize for Model<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                model_id_as_number_when_it_is_known(self.0, s)
-            }
-        }
-
-        let mut row = serializer.serialize_seq(Some(INDEX_ITEM_SLOTS))?;
-        row.serialize_element(&Kind(&self.kind))?;
-        row.serialize_element(&self.routing_bucket)?;
-        row.serialize_element(&Handle(&self.block_ref_key))?;
-        row.serialize_element(&self.object_key)?;
-        row.serialize_element(&Model(&self.model_id))?;
-        // SLOT 5 IS GONE, AND THAT IS A STORED-FORMAT CHANGE RATHER THAN A CHANGE OF VALUE.
-        //
-        // It held the element name, and then a constant nil for one step -- the slot kept so every
-        // stored row would still decode while nothing read what it carried. The note that stood
-        // here recorded the measurement that made keeping it the only option at the time, and that
-        // measurement still holds as a statement about compatibility: a stored twelve-slot row read
-        // by an eleven-field struct is refused ("wrong msgpack marker FixStr(2)" when the slot
-        // holds a name, "invalid type: unit value, expected u64" when it holds nil), and an
-        // eleven-slot row read by a twelve-field struct is refused too. BOTH DIRECTIONS BREAK,
-        // which is exactly why this is spent as a format change and not smuggled in as a
-        // compatible one.
-        //
-        // WHAT PAYS FOR IT: nothing is deployed, so there are no rows written by an older binary
-        // that have to keep loading, and a slot written on every row to say nothing is dead weight.
-        // What is NOT being done is the dangerous half -- no field something READS to reconstruct
-        // state comes off here. `IndexItem` had already stopped carrying this one, the fold has no
-        // field to set, and the rule above `strip_block_ref_key_repeat` settled who reads the
-        // reconstruction: nothing does.
-        //
-        // AND THE REFUSAL IS THE DELIVERABLE, NOT THE SAVING. A stored twelve-slot row is refused
-        // BY NAME in both decode arms -- by arity in `IndexItemRow`, in a message naming twelve and
-        // eleven, and by `deny_unknown_fields` for the named shape -- so it cannot be half-applied.
-        //
-        // THE SAVING IS ONE BYTE A ROW, MEASURED: the hoisted common row went 30 B to 29 B in
-        // `tests::the_hoisted_row_is_twenty_nine_bytes_and_the_kind_spelling_is_not_a_confound`,
-        // which is the baseline every row figure in this file is quoted against. One byte is what a
-        // msgpack nil costs, and the slot carried nothing else -- so the figure is also the whole
-        // of it, on every row of every kind. Not quoted from arithmetic: that arm reddened at 30
-        // against a measured 29, which is how the number was taken.
-        row.serialize_element(&self.object_id)?;
-        // THE THREE DERIVED SLOTS, computed here because here is where they are written.
-        //
-        // `sz` IS THE STRIP SENTINEL AND ALWAYS ZERO NOW, which is what keeps the stored bytes
-        // identical. `strip_size_repeat` already wrote zero whenever the size equalled
-        // `address.length()`, and with the field gone that equality is no longer representable --
-        // so the harvest it banked is now unconditional rather than conditional. Writing the real
-        // length here instead would have undone a 4 B/row saving with every row still decoding
-        // and nothing failing.
-        let address = self.entry.as_ref();
-        row.serialize_element(&address.and_then(ElementEntry::block_id).unwrap_or_default())?;
-        row.serialize_element(&address)?;
-        row.serialize_element(&0u64)?;
-        row.serialize_element(&address.map(|a| a.block_id().is_none()).unwrap_or(false))?;
-        row.serialize_element(&self.deleted)?;
-        row.end()
     }
 }
 
@@ -1805,95 +1160,29 @@ pub(crate) const MODEL_ID_NUMBERS: &[&str] = &[
     "list",
 ];
 
-fn model_id_as_number_when_it_is_known<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match MODEL_ID_NUMBERS.iter().position(|name| *name == value) {
-        Some(index) => serializer.serialize_u64(index as u64),
-        None => serializer.serialize_str(value),
-    }
-}
-
 /// What the model slot costs for one spelling, priced THROUGH the adapter the row writes it with.
 ///
 /// Exists so the guard on the two spelling lists can carry a byte figure rather than a correctness
 /// claim alone, and so that figure cannot drift from the encoder: pricing this slot any other way
 /// -- encoding the `&str` directly, say -- prices a row nobody emits.
-/// What NUMBER the model slot actually carries for one spelling, read back THROUGH the adapter
-/// that writes it.
-///
-/// The sibling of [`model_id_slot_bytes`] and for the same reason: pricing or pinning this slot any
-/// other way pins a row nobody emits. This one returns the VALUE rather than the width, because the
-/// hazard here is not size -- it is that the number written is `MODEL_ID_NUMBERS`' POSITION and not
-/// the registry's `report_code()`, and those two agree on nothing. `None` means the spelling was
+/// What NUMBER the model slot actually carries for one spelling, read back THROUGH the wire
+/// conversion that writes it. It is `MODEL_ID_NUMBERS`' POSITION plus one (zero is "not written"),
+/// and NOT the registry's `report_code()`; the two agree on nothing. `None` means the spelling was
 /// written as itself, which is what an unlisted model does.
 #[cfg(test)]
 pub(crate) fn model_id_slot_number(model: &str) -> Option<u64> {
-    struct Model<'a>(&'a str);
-    impl serde::Serialize for Model<'_> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            model_id_as_number_when_it_is_known(self.0, s)
-        }
-    }
-    let value: serde_json::Value =
-        serde_json::to_value(Model(model)).expect("encode the model slot");
-    value.as_u64()
-}
-
-#[cfg(test)]
-pub(crate) fn model_id_slot_bytes(model: &str) -> usize {
-    struct Model<'a>(&'a str);
-    impl serde::Serialize for Model<'_> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            model_id_as_number_when_it_is_known(self.0, s)
-        }
-    }
-    rmp_serde::to_vec(&Model(model))
-        .expect("encode the model slot")
-        .len()
-}
-
-fn model_id_either_shape<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct EitherShape;
-
-    impl serde::de::Visitor<'_> for EitherShape {
-        type Value = String;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a model, as its name or as its number")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> {
-            Ok(value)
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<String, E> {
-            // A number this table cannot name is refused rather than guessed. Answering the wrong
-            // model would file a block under a model that did not write it, which reads as missing
-            // data for one model and foreign data for another.
-            MODEL_ID_NUMBERS
-                .get(value as usize)
-                .map(|name| (*name).to_string())
-                .ok_or_else(|| E::custom(format!("unknown model number {value}")))
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<String, E> {
-            if value < 0 {
-                return Err(E::custom(format!("negative model number {value}")));
-            }
-            self.visit_u64(value as u64)
-        }
-    }
-
-    deserializer.deserialize_any(EitherShape)
+    let item = IndexItem {
+        kind: IndexItemKind::Block,
+        routing_bucket: 0,
+        block_ref_key: String::new(),
+        object_key: std::sync::Arc::from(""),
+        model_id: model.to_string(),
+        object_id: 0,
+        entry: None,
+        deleted: false,
+    };
+    let wire = crate::index_log_wire::ProtoIndexItem::from_item(&item);
+    (wire.model_id != 0).then_some(u64::from(wire.model_id))
 }
 
 /// One empty `Arc<str>`, shared, for blanking a key the record has hoisted.
@@ -1907,56 +1196,12 @@ fn empty_object_key() -> std::sync::Arc<str> {
     EMPTY.get_or_init(|| std::sync::Arc::from("")).clone()
 }
 
-fn block_ref_key_as_number_when_it_is_one<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match value.parse::<u64>() {
-        Ok(number) => serializer.serialize_u64(number),
-        Err(_) => serializer.serialize_str(value),
-    }
-}
-
-fn block_ref_key_either_shape<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct EitherShape;
-
-    impl serde::de::Visitor<'_> for EitherShape {
-        type Value = String;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-            formatter.write_str("a block handle, as a string or an unsigned integer")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> {
-            Ok(value)
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<String, E> {
-            Ok(value.to_string())
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<String, E> {
-            Ok(value.to_string())
-        }
-    }
-
-    deserializer.deserialize_any(EitherShape)
-}
-
 /// Slab lifecycle state folded into the index-log MetaItem. 1:1 with
 /// `block_store::BlockStoreSlabState` and with the on-disk slab-state encoding
 /// (INIT/CREATED/FROZEN/RECYCLED): Active==CREATED, Sealed==FROZEN, DelayedDestroy/Purged
 /// cover the RECYCLED grace. Serialized snake_case so it round-trips with the slab manifest's
 /// own state enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlabCatalogState {
     Active,
     Sealed,
@@ -1971,27 +1216,20 @@ pub enum SlabCatalogState {
 /// first_error*) are intentionally ABSENT: they are recomputed on load by scanning the slab
 /// (`inspect_slab`, driven by `rebuild_slab_manifest_at` / reconcile-on-open), exactly as the
 /// are not persisted. So this is the lossless durable projection of a slab.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlabCatalogEntry {
     pub block_slab_id: u64,
     pub state: SlabCatalogState,
     pub physical_bytes: u64,
-    #[serde(default)]
     pub logical_bytes: u64,
-    #[serde(default)]
     pub created_unix_ms: Option<u64>,
-    #[serde(default)]
     pub updated_unix_ms: Option<u64>,
-    #[serde(rename = "first_block_id", default)]
     pub first_block_id: Option<u64>,
-    #[serde(rename = "last_block_id", default)]
     pub last_block_id: Option<u64>,
-    #[serde(default)]
     pub version: u64,
     /// The shard that owns this slab, or `None` for a slab no shard owns (the shared legacy
     /// writer's, checkpoint and imported slabs). A shard's meta lists its own slabs and the
     /// unowned ones, never another shard's.
-    #[serde(default)]
     pub owner_shard_id: Option<u64>,
 }
 
@@ -2011,17 +1249,12 @@ const _: () = assert!(std::mem::size_of::<SlabCatalogEntry>() == 120);
 /// with the gate off it is always empty and (via `skip_serializing_if`) not serialized, so an
 /// anchor record is byte-identical to the pre-fold record. Anchors without `zones`
 /// deserialize to an empty catalog and replay unchanged.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetaItem {
-    #[serde(default)]
     pub version: u64,
-    #[serde(default)]
     pub start_wal_sequence: u64,
-    #[serde(default)]
     pub timestamp_ms: u64,
-    #[serde(rename = "zones", default)]
     pub slabs: Vec<SlabCatalogEntry>,
-    #[serde(default)]
     pub slab_version: u64,
     /// THE DUMPED LOG ID: every WAL record at or below this is reflected in blocks and index
     /// records a dump made durable, so recovery and the WAL reclaim need nothing below it. Set
@@ -2030,13 +1263,11 @@ pub struct MetaItem {
     /// Kept apart from `start_wal_sequence` because that field already means something else here:
     /// the catalog dump writes it as the base image's anchor, which is the WAL TAIL at capture,
     /// and buckets still dirty at that moment own records below it.
-    #[serde(default)]
     pub dumped_wal_sequence: u64,
     /// The same frontier in index-log sequences: every index record at or below it describes
     /// state a dump made durable. Native has no such figure, because its index log holds only
     /// dumped state; ours also takes a record per write, and a still-dirty bucket's records must
     /// outlive the collection. 0 = no dump recorded.
-    #[serde(default)]
     pub dumped_index_sequence: u64,
 }
 
@@ -2153,26 +1384,17 @@ impl serde::Serialize for KeyState {
 /// a compaction anchor (META). Written one JSON line per record to the same append-only
 /// log file as `IndexLogRecord`; the two are distinguished on read by the presence of the
 /// `items`/`meta` fields, so legacy whole-index records replay untouched.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(bound(
-    serialize = "K: crate::engine::key_state_wire::KeyStateBlob",
-    deserialize = "K: crate::engine::key_state_wire::KeyStateBlob"
-))]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexDeltaRecord<K = serde_json::Value> {
-    #[serde(rename = "s")]
     pub shard_id: ShardId,
-    #[serde(rename = "q")]
     pub sequence: u64,
-    #[serde(default)]
     pub items: Vec<IndexItem>,
-    #[serde(default)]
     pub meta: Option<MetaItem>,
     /// The WAL sequence this write reflected (the served-index anchor at append time). On
     /// load, deltas with a sequence at or below the base snapshot's anchor are already
     /// folded into the base and are skipped; folding the rest advances the reconstructed
     /// anchor so WAL replay re-executes only the uncaptured tail (never relocating the
     /// blocks the deltas already pin at their original addresses).
-    #[serde(rename = "aw", default)]
     pub applied_wal_sequence: Option<u64>,
     /// A legacy true flag means items are the exact blocks the write produced: replay replaces
     /// each item's (kind, object, element name) predecessor and inserts, WITHOUT the covered-key
@@ -2182,7 +1404,6 @@ pub struct IndexDeltaRecord<K = serde_json::Value> {
     /// every append O(store): a batch touching the grow-with-the-store index hashes logged
     /// every block of each of them, every time. Keyed mode replaces only its named keys,
     /// then applies the remaining block updates in the same framed record.
-    #[serde(rename = "u", default)]
     pub upsert: IndexDeltaApplyMode,
     /// Opaque per-touched-key state blobs (one protobuf message per key, see
     /// `engine::key_state_wire`) carrying the
@@ -2192,7 +1413,6 @@ pub struct IndexDeltaRecord<K = serde_json::Value> {
     /// nodes). Opaque here so the index-log layer stays decoupled from `ShardState`; the
     /// engine builds and applies them. Replaying these on load pins the exact membership a
     /// write produced, so reconstruction from physical blocks cannot resurrect evicted data.
-    #[serde(rename = "ks", default, with = "crate::engine::key_state_wire::blobs")]
     pub key_states: Vec<K>,
     /// The one object key every item carries, when at least two items carry the same one.
     ///
@@ -2235,7 +1455,6 @@ pub struct IndexDeltaRecord<K = serde_json::Value> {
     /// here. So the rule is a property of the field, not of the version: HOIST ONLY WHEN THE
     /// SENTINEL IS OUTSIDE THE FIELD'S LEGAL DOMAIN, and when it is not, the field stays on the
     /// item however much it repeats.
-    #[serde(rename = "sk", default)]
     pub shared_object_key: Option<String>,
     /// A RELOCATION RECORD: where each of `items` WAS. `relocated_from[i]` is the same block as
     /// `items[i]` (same kind, object, routing bucket) carrying its OLD address; `items[i]` carries the
@@ -2252,14 +1471,12 @@ pub struct IndexDeltaRecord<K = serde_json::Value> {
     ///
     /// Appended at the END, the only safe place to add to a positional record; `default` makes every
     /// record written before it read as "not a relocation".
-    #[serde(rename = "rf", default)]
     pub relocated_from: Vec<IndexItem>,
     /// The container ELEMENT each relocated block belongs to, one per `relocated_from`, in the same
     /// order: the hash field, the set or zset member's element name, the list position's element name;
     /// empty for a string. An index entry names a BLOCK, not an element, and the container maps that
     /// recovery reads back are keyed by element, so the fold cannot find the element whose address
     /// moved without it. Empty for every record that is not a relocation.
-    #[serde(rename = "re", default)]
     pub relocated_elements: Vec<String>,
 }
 
@@ -2635,7 +1852,7 @@ pub(crate) fn read_index_log_piece_for_test(
     Ok(bytes)
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLogStats {
     pub writes: u64,
     pub reads: u64,
@@ -2654,7 +1871,6 @@ pub struct IndexLogStats {
     /// Beside `bytes_read`, which is the same work measured the other way. Both are what makes a
     /// claim about what a round COSTS checkable without a clock: a guard that asserts a bound on
     /// milliseconds asserts something about the machine, and this box cannot hold one still.
-    #[serde(default)]
     pub records_read: u64,
     pub last_sequence: u64,
 }
@@ -2666,7 +1882,7 @@ pub struct IndexLogStats {
 /// stopped being -- the cost moved from the collector to the thing that decides whether to
 /// collect. Every one of these numbers except the last two is arithmetic on piece NAMES plus the
 /// one piece being written.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLogGateSummary {
     pub shard_id: ShardId,
     /// The retain floor the counts below were taken against.
@@ -2681,7 +1897,6 @@ pub struct IndexLogGateSummary {
     /// the share of its records below the floor, which is exact for a piece wholly below the
     /// floor and for one wholly above it, and an even-spread estimate for the one the floor
     /// falls inside. For the piece being written it is the sum of the frames actually decoded.
-    #[serde(default)]
     pub removable_bytes: u64,
     /// Files the log is in, the one being written included. This is what the gate now costs.
     pub pieces: usize,
@@ -2694,29 +1909,24 @@ pub struct IndexLogGateSummary {
     pub records_decoded: usize,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IndexLogGcReport {
     pub shard_id: ShardId,
     pub retain_from_sequence: u64,
-    #[serde(default)]
     pub max_entries_per_round: usize,
     pub records_before: usize,
     pub records_after: usize,
     pub records_removed: usize,
-    #[serde(default)]
     pub removable_records_before_budget: usize,
-    #[serde(default)]
     pub budget_exhausted: bool,
     pub bytes_before: u64,
     pub bytes_after: u64,
     /// On-disk bytes the sweep found reclaimable, whether or not it rewrote the log for them.
-    #[serde(default)]
     pub reclaimable_bytes: u64,
     /// The sweep read the log, decided what was reclaimable, and did NOT rewrite it -- because
     /// nothing was reclaimable, or too little was to be worth the barrier. Distinguishes a log
     /// that had nothing to give from one that was rewritten and gave nothing, which otherwise
     /// look identical: both report zero records removed and the same bytes before and after.
-    #[serde(default)]
     pub rewrite_skipped: bool,
     /// Bytes the round COPIED: what it wrote into the replacement for the piece being written.
     ///
@@ -2724,13 +1934,10 @@ pub struct IndexLogGcReport {
     /// this number was the size of everything it KEPT, and a round that removed less copied
     /// more. Earlier pieces are now unlinked instead, and nothing in them is read or copied, so
     /// this is bounded by the piece being written however deep the log is.
-    #[serde(default)]
     pub bytes_copied: u64,
     /// Whole pieces of the log this round unlinked.
-    #[serde(default)]
     pub dropped_segments: usize,
     /// What those pieces held on disk.
-    #[serde(default)]
     pub dropped_segment_bytes: u64,
 }
 
@@ -2744,12 +1951,16 @@ pub struct LocalIndexLogStore {
 #[derive(Debug, Default)]
 struct IndexStreams {
     // Handles are stable. Release the registry guard before using a writer.
-    handles: std::sync::RwLock<BTreeMap<ShardId, IndexStreamHandle>>,
+    handles: crate::engine::shard_table::ShardTable<Arc<IndexStreamHandle>>,
+    active_validation_files: Arc<AtomicUsize>,
+    active_rewrite_bytes: Arc<AtomicUsize>,
+    active_rewrite_cleanup_failed: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
 struct IndexStreamHandle {
     writer: Arc<Mutex<IndexLogInner>>,
+    validation_in_flight: AtomicBool,
     counters: Arc<IndexStreamCounters>,
     flush: Arc<std::sync::OnceLock<Arc<background_flush::StreamFlush>>>,
     /// The shard's current index meta. `None` until seeded from the log's last meta record.
@@ -2759,11 +1970,18 @@ struct IndexStreamHandle {
     /// record from anything but this cache would drop the fields the other writers own. Taken
     /// BEFORE the stream lock and never while holding it.
     meta: Arc<Mutex<Option<MetaItem>>>,
-    /// `(index-log sequence, dumped WAL sequence)` of the bucket dump records not yet known to be
-    /// under the base, oldest first: what the index-log collector must keep. Seeded by the load's
-    /// fold and extended by every append; pruned against the base's anchor when read. A leaf lock:
-    /// nothing else is taken while it is held.
-    bucket_dumps: Arc<Mutex<Vec<(u64, u64)>>>,
+    /// `(routing bucket, index-log sequence, dumped WAL sequence)` of the bucket dump records not
+    /// yet known to be under the base, oldest first: what the index-log collector must keep. Seeded
+    /// by the load's fold and extended by every append; pruned against the base's anchor when read.
+    /// A leaf lock: nothing else is taken while it is held. It may be taken while the stream lock is
+    /// held (the compare-and-append does), never the other way round.
+    bucket_dumps: Arc<Mutex<Vec<(u32, u64, u64)>>>,
+}
+
+#[derive(Clone, Copy)]
+enum GcCaptureCut {
+    Catalog(u64),
+    BucketFrontier { wal: u64, index: u64 },
 }
 
 #[derive(Debug)]
@@ -2803,9 +2021,9 @@ struct SealedPieceFact {
 /// up to date as pieces are sealed and unlinked, so the gate reads them instead of adding them up.
 ///
 /// The totals are RUNNING, not cached: every push and pop adjusts them, the way an append-time
-/// counter is kept, and there is no walk for them to go stale against. `ends` holds the cumulative
-/// (records, bytes) through each piece, counted from when the ledger was built; `base` is the
-/// cumulative value before the front piece, so a prefix sum is a subtraction and a pop is O(1).
+/// counter is kept, and there is no walk for them to go stale against. `ends` holds cumulative
+/// record spans. Mutable byte totals use a fixed-depth ordinal sum tree: replacing an interior
+/// piece updates at most 65 nodes, never every later cumulative end. No file or payload lives there.
 ///
 /// `irregular` counts what would make that prefix arithmetic wrong: a piece whose name does not
 /// parse, and each neighbouring pair whose spans are not in order. While it is zero, every piece
@@ -2815,10 +2033,52 @@ struct SealedPieceFact {
 #[derive(Debug, Default)]
 struct SealedLedger {
     facts: VecDeque<SealedPieceFact>,
-    ends: VecDeque<(u64, u64)>,
-    base: (u64, u64),
+    ends: VecDeque<u64>,
+    base: u64,
+    first_ordinal: u64,
+    byte_totals: PieceBytes,
     named: usize,
     irregular: usize,
+}
+
+/// Owner-local metadata only. A point update and prefix query have fixed depth,
+/// and removing the front also prunes its empty branch (no retired ordinal leak).
+#[derive(Debug, Default)]
+struct PieceBytes(Option<Box<PieceByteNode>>);
+
+#[derive(Debug, Default)]
+struct PieceByteNode {
+    total: u128,
+    children: [Option<Box<PieceByteNode>>; 2],
+}
+
+impl PieceBytes {
+    fn set(&mut self, ordinal: u64, bytes: u64) {
+        fn write(slot: &mut Option<Box<PieceByteNode>>, bits: u32, key: u64, bytes: u64) {
+            if slot.is_none() && bytes == 0 { return; }
+            let node = slot.get_or_insert_with(Default::default);
+            if bits == 0 { node.total = u128::from(bytes); }
+            else {
+                let side = ((key >> (bits - 1)) & 1) as usize;
+                write(&mut node.children[side], bits - 1, key, bytes);
+                node.total = node.children.iter().flatten().map(|child| child.total).sum();
+            }
+            if node.total == 0 { *slot = None; }
+        }
+        write(&mut self.0, 64, ordinal, bytes);
+    }
+
+    fn before(&self, exclusive: u64) -> u64 {
+        let mut node = self.0.as_deref();
+        let mut total = 0u128;
+        for bit in (0..64).rev() {
+            let Some(held) = node else { break; };
+            let side = ((exclusive >> bit) & 1) as usize;
+            if side == 1 { total += held.children[0].as_ref().map_or(0, |child| child.total); }
+            node = held.children[side].as_deref();
+        }
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
 }
 
 impl SealedLedger {
@@ -2833,10 +2093,10 @@ impl SealedLedger {
 
     fn push_back(&mut self, fact: SealedPieceFact) {
         let before = self.ends.back().copied().unwrap_or(self.base);
-        self.ends.push_back((
-            before.0.saturating_add(Self::held_records(&fact)),
-            before.1.saturating_add(fact.bytes),
-        ));
+        self.ends.push_back(before.saturating_add(Self::held_records(&fact)));
+        let ordinal = self.first_ordinal.checked_add(self.facts.len() as u64).expect("sealed ordinal exhausted");
+        assert!(ordinal < u64::MAX, "sealed ordinal exhausted");
+        self.byte_totals.set(ordinal, fact.bytes);
         if fact.span.is_some() {
             self.named += 1;
         } else {
@@ -2853,6 +2113,8 @@ impl SealedLedger {
     fn pop_front(&mut self) -> Option<SealedPieceFact> {
         let fact = self.facts.pop_front()?;
         self.base = self.ends.pop_front().expect("one cumulative end per sealed piece");
+        self.byte_totals.set(self.first_ordinal, 0);
+        self.first_ordinal = self.first_ordinal.checked_add(1).expect("sealed ordinal exhausted");
         if fact.span.is_some() {
             self.named -= 1;
         } else {
@@ -2878,6 +2140,28 @@ impl SealedLedger {
         self.facts.front()
     }
 
+    fn containing(&self, sequence: u64) -> Option<&SealedPieceFact> {
+        if self.irregular != 0 { return None; }
+        let index = self.facts.partition_point(|fact| fact.span.expect("regular ledger").end <= sequence);
+        self.facts.get(index).filter(|fact| fact.span.is_some_and(|span| span.start <= sequence))
+    }
+
+    fn at_or_after(&self, sequence: u64) -> Option<&SealedPieceFact> {
+        if self.irregular != 0 { return None; }
+        let index = self.facts.partition_point(|fact| fact.span.expect("regular ledger").end <= sequence);
+        self.facts.get(index)
+    }
+
+    fn replace_piece_bytes(&mut self, sequence: u64, path: &Path, old: u64, new: u64) -> bool {
+        if self.irregular != 0 || new > old { return false; }
+        let index = self.facts.partition_point(|fact| fact.span.expect("regular ledger").end <= sequence);
+        let Some(piece) = self.facts.get_mut(index) else { return false; };
+        if piece.path != path || piece.bytes != old || !piece.span.is_some_and(|span| span.start <= sequence) { return false; }
+        self.byte_totals.set(self.first_ordinal + index as u64, new);
+        piece.bytes = new;
+        true
+    }
+
     fn iter(&self) -> std::collections::vec_deque::Iter<'_, SealedPieceFact> {
         self.facts.iter()
     }
@@ -2889,7 +2173,7 @@ impl SealedLedger {
     /// Cumulative (records, bytes) of the first `count` pieces.
     fn prefix(&self, count: usize) -> (u64, u64) {
         let end = if count == 0 { self.base } else { self.ends[count - 1] };
-        (end.0 - self.base.0, end.1 - self.base.1)
+        (end - self.base, self.byte_totals.before(self.first_ordinal + count as u64))
     }
 
     /// On-disk bytes of every sealed piece.
@@ -2975,6 +2259,14 @@ struct IndexLogInner {
     active_span_by_shard: HashMap<ShardId, ActiveIndexSegment>,
     // Append-maintained sequence/frame ends, never record payloads.
     active_gate_records_by_shard: HashMap<ShardId, ActiveIndexGateRecords>,
+    /// Changes whenever this writer invalidates the mutable piece, including failed renames.
+    active_piece_epoch: Arc<()>,
+    recovery_epoch: Arc<()>,
+    recovery_mutations: Arc<AtomicUsize>,
+    // Weak metadata handoff only: the cursor owns its files and never owns this writer.
+    validation_source: std::sync::Weak<Mutex<active_validation::SourceLocation>>,
+    // Last physically written frame, not the sequence assigned to queued records.
+    active_written_tip: Option<(PathBuf, u64, u64)>,
     /// The piece being written: its path and on-disk length, MAINTAINED rather than asked of the
     /// filesystem. Set from one `stat` the first time it is needed after the stream opens or the
     /// piece is replaced (roll, rewrite), then advanced by every append. See `active_piece_len`.
@@ -3039,6 +2331,10 @@ struct IndexLogInner {
     /// Batches whose write failed, already encoded, in order. They are written again, whole and
     /// before anything newer, so a transient error costs a delay and never a hole.
     stuck: Vec<StuckBatch>,
+    /// A batch has been taken out of `queued` and is being encoded without this lock. Anything that
+    /// needs the log complete waits on `flight` until it is written, and never writes around it.
+    flushing: bool,
+    flight: Arc<std::sync::Condvar>,
 }
 
 /// The largest scratch buffer worth keeping between appends.
@@ -3125,8 +2421,21 @@ impl IndexLogInner {
         inventory: &IndexGcInventory,
         covered: impl FnMut(&Path, IndexSegmentSpan) -> bool,
     ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
-        let shard_id = self.shard_id;
         let result = inventory.unlink_prefix(covered, |path| storage::remove(path), sync_index_gc_parent);
+        self.note_sealed_prefix_removed(inventory, result)
+    }
+
+    /// Bring the sealed ledger up to date with an unlink of `inventory`'s prefix, which may have
+    /// run without this lock. The ledger is drained only when it still lists exactly the pieces
+    /// the inventory captured; anything else -- a piece sealed meanwhile, an unlink that failed --
+    /// drops it, and the next reader rebuilds it from one listing.
+    fn note_sealed_prefix_removed(
+        &mut self,
+        inventory: &IndexGcInventory,
+        result: Result<IndexGcRemovedPrefix, IndexLogError>,
+    ) -> Result<IndexGcRemovedPrefix, IndexLogError> {
+        self.recovery_epoch = Arc::new(());
+        let shard_id = self.shard_id;
         if let Some(ledger) = self.sealed_ledger_by_shard.get_mut(&shard_id) {
             match &result {
                 Ok(removed) if removed.directory_synced
@@ -3248,6 +2557,15 @@ impl IndexLogInner {
     }
 
     fn invalidate_active_piece(&mut self) {
+        self.recovery_epoch = Arc::new(());
+        if let Some(source) = self.validation_source.upgrade() {
+            let mut source = source.lock().expect("Index validation location poisoned");
+            if matches!(&*source, active_validation::SourceLocation::Active { .. }) {
+                *source = active_validation::SourceLocation::Stale;
+            }
+        }
+        self.active_piece_epoch = Arc::new(());
+        self.active_written_tip = None;
         self.file_durability = None;
         self.active_span_by_shard.remove(&self.shard_id);
         self.active_gate_records_by_shard.remove(&self.shard_id);
@@ -3259,6 +2577,9 @@ impl IndexLogInner {
     ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
         self.check_append_fence()?;
         let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span);
+        if let Ok(Some(sealed)) = &result {
+            self.note_validation_seal(path, length, *sealed);
+        }
         if !matches!(&result, Ok(None)) {
             // A failed parent sync can follow a successful rename. Invalidate
             // before releasing the writer, including on the error path.
@@ -3268,6 +2589,18 @@ impl IndexLogInner {
             self.sealed_ledger_by_shard.remove(&self.shard_id);
         }
         result
+    }
+
+    fn note_validation_seal(&self, path: &Path, length: u64, span: IndexSegmentSpan) {
+        if let Some(source) = self.validation_source.upgrade() {
+            let mut source = source.lock().expect("Index validation location poisoned");
+            if matches!(&*source, active_validation::SourceLocation::Active { path: held, epoch }
+                if held == path && Arc::ptr_eq(epoch, &self.active_piece_epoch)) {
+                *source = active_validation::SourceLocation::Sealed {
+                    path: sealed_index_log_path(&self.root, self.shard_id, span), span, end: length,
+                };
+            }
+        }
     }
 
     fn check_append_fence(&self) -> Result<(), IndexLogError> {
@@ -3514,7 +2847,7 @@ impl LocalIndexLogStore {
     pub(crate) fn commit_queued(&self, shard_id: ShardId) -> Result<(), IndexLogError> {
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         let (active, _) = active_index_log(&inner.root, shard_id);
         if active.exists() {
             storage::open_append(&active)?.sync_data().map_err(IndexLogError::Io)?;
@@ -3681,11 +3014,9 @@ impl LocalIndexLogStore {
         }
     }
 
-    fn stream(&self, shard_id: ShardId) -> Arc<Mutex<IndexLogInner>> {
-        if let Some(writer) = self.streams.handles.read().expect("index stream registry poisoned")
-            .get(&shard_id).map(|handle| Arc::clone(&handle.writer))
-        {
-            return writer;
+    fn handle(&self, shard_id: ShardId) -> Arc<IndexStreamHandle> {
+        if let Some(handle) = self.streams.handles.get(shard_id) {
+            return handle;
         }
         let mut handles = self.streams.handles.write().expect("index stream registry poisoned");
         let handle = handles.entry(shard_id).or_insert_with(|| {
@@ -3702,6 +3033,11 @@ impl LocalIndexLogStore {
                 last_sequence_by_shard: HashMap::new(),
                 active_span_by_shard: HashMap::new(),
                 active_gate_records_by_shard: HashMap::new(),
+                active_piece_epoch: Arc::new(()),
+                recovery_epoch: Arc::new(()),
+                recovery_mutations: Arc::default(),
+                validation_source: Default::default(),
+                active_written_tip: None,
                 active_len_by_shard: HashMap::new(),
                 sealed_ledger_by_shard: HashMap::new(),
                 catalog_prefix_cursor: None,
@@ -3716,33 +3052,37 @@ impl LocalIndexLogStore {
                 queued: Vec::new(),
                 queued_pending: PendingIndexRecords { root: Arc::clone(&self.root), count: 0 },
                 stuck: Vec::new(),
+                flushing: false,
+                flight: Arc::new(std::sync::Condvar::new()),
             }));
-            IndexStreamHandle {
+            Arc::new(IndexStreamHandle {
                 writer,
+                validation_in_flight: AtomicBool::new(false),
                 counters,
                 flush,
                 meta: Arc::new(Mutex::new(None)),
                 bucket_dumps: Arc::new(Mutex::new(Vec::new())),
-            }
+            })
         });
-        Arc::clone(&handle.writer)
+        Arc::clone(handle)
+    }
+
+    fn stream(&self, shard_id: ShardId) -> Arc<Mutex<IndexLogInner>> {
+        Arc::clone(&self.handle(shard_id).writer)
     }
 
     fn meta_slot(&self, shard_id: ShardId) -> Arc<Mutex<Option<MetaItem>>> {
-        let _ = self.stream(shard_id);
-        Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
-            .get(&shard_id).expect("stream registered above").meta)
+        Arc::clone(&self.handle(shard_id).meta)
     }
 
-    fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u64, u64)>>> {
-        let _ = self.stream(shard_id);
-        Arc::clone(&self.streams.handles.read().expect("index stream registry poisoned")
-            .get(&shard_id).expect("stream registered above").bucket_dumps)
+    fn bucket_dump_slot(&self, shard_id: ShardId) -> Arc<Mutex<Vec<(u32, u64, u64)>>> {
+        Arc::clone(&self.handle(shard_id).bucket_dumps)
     }
 
     /// Replace what the store knows of the shard's bucket dump records above its base: the load's
-    /// fold calls this with every record it folded.
-    pub fn note_bucket_dumps_above_base(&self, shard_id: ShardId, records: Vec<(u64, u64)>) {
+    /// fold calls this with every record it folded, as (routing bucket, index-log sequence, dumped
+    /// WAL sequence).
+    pub fn note_bucket_dumps_above_base(&self, shard_id: ShardId, records: Vec<(u32, u64, u64)>) {
         *self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned") = records;
     }
 
@@ -3752,24 +3092,87 @@ impl LocalIndexLogStore {
         !self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").is_empty()
     }
 
+    /// The shard's truncation mark: every record below it is gone from the log. Read under the
+    /// stream lock and released BEFORE the ledger lock is taken, the order an append takes them in
+    /// reversed would deadlock.
+    fn truncation_mark_for_ledger(&self, shard_id: ShardId) -> u64 {
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        inner.truncated_before(shard_id)
+    }
+
     /// The index-log sequence of the oldest bucket dump record above a base at `base_anchor`: the
     /// load needs it and every record after it, so the collector must keep them. Records at or
     /// below the anchor are in the base and are forgotten here.
     pub fn first_bucket_dump_above(&self, shard_id: ShardId, base_anchor: u64) -> Option<u64> {
+        let mark = self.truncation_mark_for_ledger(shard_id);
         let slot = self.bucket_dump_slot(shard_id);
         let mut noted = slot.lock().expect("bucket dump list poisoned");
-        noted.retain(|(_, dumped_wal_sequence)| *dumped_wal_sequence > base_anchor);
-        noted.iter().map(|(sequence, _)| *sequence).min()
+        // A record below the collector's truncation mark is gone from the log: forget it.
+        noted.retain(|(_, sequence, dumped_wal_sequence)| *dumped_wal_sequence > base_anchor && *sequence >= mark);
+        noted.iter().map(|(_, sequence, _)| *sequence).min()
+    }
+
+    /// For each bucket with a noted record above the base, that bucket's OLDEST such record, as
+    /// (routing bucket, index-log sequence); oldest first, at most `limit`. These are the records
+    /// pinning the log prefix, and the buckets a re-dump would release it by.
+    pub fn oldest_noted_bucket_records(
+        &self,
+        shard_id: ShardId,
+        limit: usize,
+        base_anchor: u64,
+    ) -> Vec<(u32, u64)> {
+        let mark = self.truncation_mark_for_ledger(shard_id);
+        let slot = self.bucket_dump_slot(shard_id);
+        let mut noted = slot.lock().expect("bucket dump list poisoned");
+        noted.retain(|(_, sequence, _)| *sequence >= mark);
+        let mut oldest: BTreeMap<u32, u64> = BTreeMap::new();
+        for (routing_bucket, sequence, dumped_wal_sequence) in noted.iter() {
+            if *dumped_wal_sequence <= base_anchor {
+                continue;
+            }
+            let entry = oldest.entry(*routing_bucket).or_insert(*sequence);
+            *entry = (*entry).min(*sequence);
+        }
+        let mut rows: Vec<(u32, u64)> = oldest.into_iter().collect();
+        rows.sort_by_key(|(routing_bucket, sequence)| (*sequence, *routing_bucket));
+        rows.truncate(limit);
+        rows
+    }
+
+    /// The highest noted record sequence of one bucket, or `None` when none is noted.
+    pub fn latest_noted_bucket_record(&self, shard_id: ShardId, routing_bucket: u32) -> Option<u64> {
+        let slot = self.bucket_dump_slot(shard_id);
+        let noted = slot.lock().expect("bucket dump list poisoned");
+        noted
+            .iter()
+            .filter(|(bucket, _, _)| *bucket == routing_bucket)
+            .map(|(_, sequence, _)| *sequence)
+            .max()
+    }
+
+    /// Forget one bucket's noted records at or below `sequence`: a newer record of the bucket
+    /// supersedes them, so the collector no longer has to keep what they pinned.
+    pub fn forget_bucket_records_through(&self, shard_id: ShardId, routing_bucket: u32, sequence: u64) {
+        let slot = self.bucket_dump_slot(shard_id);
+        slot.lock()
+            .expect("bucket dump list poisoned")
+            .retain(|(bucket, noted_sequence, _)| *bucket != routing_bucket || *noted_sequence > sequence);
     }
 
     /// The last meta record in the shard's log, whatever it carries.
-    fn latest_meta_in_log(&self, shard_id: ShardId) -> Result<Option<MetaItem>, IndexLogError> {
+    fn latest_meta_in_log(
+        &self, shard_id: ShardId,
+        _serialized: &std::sync::MutexGuard<'_, Option<MetaItem>>,
+    ) -> Result<Option<MetaItem>, IndexLogError> {
         let mut latest = None;
-        self.for_each_delta_record(shard_id, 0, |record| {
+        // All Meta producers retain this shard's metadata serialization guard.
+        // Content appends may proceed while the fixed descriptor is decoded.
+        self.walk_delta_records(shard_id, 0, 0, IndexReadMode::MetadataSnapshot, |record| {
             if let Some(meta) = record.meta {
                 latest = Some(meta);
             }
-        })?;
+        }, None)?;
         Ok(latest)
     }
 
@@ -3800,23 +3203,45 @@ impl LocalIndexLogStore {
         durable: bool,
         change: impl FnOnce(&mut MetaItem),
     ) -> Result<(MetaItem, u64), IndexLogError> {
+        self.on_meta_update_with_capture(shard_id, durable, change, false)
+            .map(|(meta, sequence, _)| (meta, sequence))
+    }
+
+    fn on_meta_update_with_capture(
+        &self, shard_id: ShardId, durable: bool, change: impl FnOnce(&mut MetaItem),
+        capture_frontier: bool,
+    ) -> Result<(MetaItem, u64, Option<CatalogIndexGc>), IndexLogError> {
         let slot = self.meta_slot(shard_id);
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let mut meta = match cached.as_ref() {
             Some(meta) => meta.clone(),
-            None => self.latest_meta_in_log(shard_id)?.unwrap_or_default(),
+            None => self.latest_meta_in_log(shard_id, &cached)?.unwrap_or_default(),
         };
         change(&mut meta);
         meta.version += 1;
         meta.timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
-        let sequence = self.append_delta_inner(
+        #[cfg(test)]
+        if let Some(clock) = crate::test_clock::now_ms() { meta.timestamp_ms = clock; }
+        let mut authority = None;
+        let capture = capture_frontier.then_some((GcCaptureCut::BucketFrontier {
+            wal: meta.dumped_wal_sequence, index: meta.dumped_index_sequence,
+        }, &mut authority));
+        let appended = self.append_delta_inner(
             shard_id, Vec::new(), Vec::new(), None, Some(meta.clone()), false.into(), durable,
-            Relocation::default(), None, None,
-        )?;
+            Relocation::default(), None, capture,
+        );
+        let sequence = match appended {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                let retired = cached.take();
+                drop(cached); drop(retired);
+                return Err(error);
+            }
+        };
         *cached = Some(meta.clone());
-        Ok((meta, sequence))
+        Ok((meta, sequence, authority))
     }
 
     /// THE DUMPED LOG ID, set by the storage manager once a dump's blocks are durable:
@@ -3839,6 +3264,16 @@ impl LocalIndexLogStore {
             meta.dumped_index_sequence = index_sequence;
         })?;
         Ok(sequence)
+    }
+
+    pub(crate) fn set_dumped_frontier_for_gc(
+        &self, shard: ShardId, wal: u64, index: u64,
+    ) -> Result<(u64, Option<CatalogIndexGc>), IndexLogError> {
+        let (_, sequence, authority) = self.on_meta_update_with_capture(shard, true, |meta| {
+            meta.dumped_wal_sequence = wal;
+            meta.dumped_index_sequence = index;
+        }, true)?;
+        Ok((sequence, authority))
     }
 
     /// THE SHARD'S SLABS, recorded as one meta record: replaces the slab list, bumps
@@ -3877,7 +3312,7 @@ impl LocalIndexLogStore {
         let slot = self.meta_slot(shard_id);
         let mut cached = slot.lock().expect("index meta lock poisoned");
         if cached.is_none() {
-            *cached = Some(self.latest_meta_in_log(shard_id)?.unwrap_or_default());
+            *cached = Some(self.latest_meta_in_log(shard_id, &cached)?.unwrap_or_default());
         }
         Ok(cached.as_ref()
             .filter(|meta| meta.dumped_wal_sequence > 0)
@@ -3919,7 +3354,7 @@ impl LocalIndexLogStore {
         );
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         inner.ensure_root()?;
         let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -3980,10 +3415,7 @@ impl LocalIndexLogStore {
             index_sha256: digest,
             index_len: index_len as u64,
         };
-        let bytes = crate::log_framing::encode_record(&encode_index_payload(
-            &anchor,
-            INDEX_LOG_SHAPE_ANCHOR,
-        )?);
+        let bytes = crate::log_framing::encode_record(&encode_index_payload(&anchor)?);
         // Under the single-barrier default the WAL covers this checkpoint's
         // deferred sync. The legacy mode waits before publishing the anchor.
         inner.write_active_frames(
@@ -4020,7 +3452,46 @@ impl LocalIndexLogStore {
         }
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        // Queued records are written first, with the lock handed back to us; the ledger is then
+        // extended while the stream lock is still held, so the compare-and-append below never
+        // sees a record that is in the log and not yet in the ledger.
+        inner = flush_queued_ok(&stream, inner)?;
+        self.append_bucket_dumps_locked(shard_id, &mut inner, dumps)
+    }
+
+    /// The same append for ONE bucket's record, only if no newer record of that bucket is noted
+    /// than the one the caller built it against: `expected_latest` is
+    /// [`Self::latest_noted_bucket_record`] as it stood when the caller captured the state. The
+    /// compare, the append and the ledger extension happen under the stream lock, which every
+    /// appender of bucket records takes, so no record of the bucket can land between them.
+    /// Returns the new record's sequence, or `None` when a newer record exists (nothing is
+    /// written) or when the log is not recording (bulk ingest).
+    pub fn append_bucket_dump_if_latest(
+        &self,
+        shard_id: ShardId,
+        dump: BucketDump,
+        expected_latest: Option<u64>,
+    ) -> Result<Option<u64>, IndexLogError> {
+        if bulk_ingest_mode() || !indexlog_enabled() {
+            return Ok(None);
+        }
+        let routing_bucket = dump.routing_bucket;
+        let stream = self.stream(shard_id);
+        let mut inner = stream.lock().expect("index log lock poisoned");
+        inner = flush_queued_ok(&stream, inner)?;
+        if self.latest_noted_bucket_record(shard_id, routing_bucket) != expected_latest {
+            return Ok(None);
+        }
+        let sequences = self.append_bucket_dumps_locked(shard_id, &mut inner, vec![dump])?;
+        Ok(sequences.last().copied())
+    }
+
+    fn append_bucket_dumps_locked(
+        &self,
+        shard_id: ShardId,
+        inner: &mut IndexLogInner,
+        dumps: Vec<BucketDump>,
+    ) -> Result<Vec<u64>, IndexLogError> {
         inner.ensure_root()?;
         let mut last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
@@ -4035,7 +3506,7 @@ impl LocalIndexLogStore {
         let mut noted = Vec::with_capacity(count);
         for (position, dump) in dumps.into_iter().enumerate() {
             let (mut active, active_len) = active_index_log(&inner.root, shard_id);
-            let cached_span = active_span_at(&inner, shard_id, &active, active_len);
+            let cached_span = active_span_at(&*inner, shard_id, &active, active_len);
             let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
             let rolled = sealed.is_some();
             if let Some(span) = sealed {
@@ -4044,6 +3515,7 @@ impl LocalIndexLogStore {
             }
             let next_sequence = last_sequence.saturating_add(1);
             let record_dumped_wal_sequence = dump.dumped_wal_sequence;
+            let record_routing_bucket = dump.routing_bucket;
             let record = BucketDumpRecord {
                 shard_id,
                 sequence: next_sequence,
@@ -4053,10 +3525,7 @@ impl LocalIndexLogStore {
                 items: dump.items,
                 key_states: dump.key_states,
             };
-            let bytes = crate::log_framing::encode_record(&encode_index_payload(
-                &record,
-                INDEX_LOG_SHAPE_BUCKET_DUMP,
-            )?);
+            let bytes = crate::log_framing::encode_record(&encode_index_payload(&record)?);
             // ONE durability barrier, on the last record: it covers every frame before it in
             // the same file, and a roll seals the earlier piece before the next one opens.
             let durable = position + 1 == count;
@@ -4072,7 +3541,7 @@ impl LocalIndexLogStore {
                 .note(bytes.len() as u64, record.items.len() as u64);
             inner.last_sequence_by_shard.insert(shard_id, next_sequence);
             note_active_append(
-                &mut inner,
+                &mut *inner,
                 shard_id,
                 &active,
                 if rolled { 0 } else { active_len },
@@ -4083,9 +3552,8 @@ impl LocalIndexLogStore {
             );
             last_sequence = next_sequence;
             sequences.push(next_sequence);
-            noted.push((next_sequence, record_dumped_wal_sequence));
+            noted.push((record_routing_bucket, next_sequence, record_dumped_wal_sequence));
         }
-        drop(inner);
         self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").extend(noted);
         Ok(sequences)
     }
@@ -4099,12 +3567,24 @@ impl LocalIndexLogStore {
     ) -> Result<(), IndexLogError> {
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         let truncated_before = inner.truncated_before(shard_id);
         let mut tally = IndexLogReadTally::start();
+        // The last bucket dump sequence accepted, carried ACROSS pieces. Sequences only ever
+        // increase in log order, so a record that does not exceed it was repeated or reordered.
+        // A larger jump is healthy and is not looked at.
+        let mut last_sequence = 0_u64;
+        #[cfg(test)]
+        let check_off = INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let check_off = false;
         for path in index_log_segment_paths(&inner.root, shard_id) {
-            if sealed_index_log_span(&path, shard_id).is_some_and(|span| span.end <= truncated_before) {
-                continue;
+            if let Some(span) = sealed_index_log_span(&path, shard_id) {
+                if span.end <= truncated_before {
+                    // From the NAME, as the delta walk does: the next piece starts above it.
+                    last_sequence = last_sequence.max(span.end.saturating_sub(1));
+                    continue;
+                }
             }
             if !storage::exists(&path) {
                 continue;
@@ -4119,6 +3599,15 @@ impl LocalIndexLogStore {
                 if record.sequence < truncated_before {
                     continue;
                 }
+                if !check_off && record.sequence <= last_sequence {
+                    return Err(IndexLogError::SequenceJump {
+                        shard_id,
+                        previous: last_sequence,
+                        found: record.sequence,
+                        piece: path.display().to_string(),
+                    });
+                }
+                last_sequence = record.sequence;
                 take(record);
             }
         }
@@ -4191,18 +3680,29 @@ impl LocalIndexLogStore {
         // disabled-log return below is inside the class so a store with the log off reports a
         // measured zero rather than an absent one.
         crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::IndexLogDelta, || {
-            self.append_delta_inner(
+            // Explicit metadata appends share the same order as all other Meta
+            // producers. A recovery projection must not overwrite a newer one.
+            let upsert = upsert.into();
+            let proposed = meta.clone();
+            let slot = meta.as_ref().map(|_| self.meta_slot(shard_id));
+            let mut cached = slot.as_ref().map(|slot| slot.lock().expect("index meta lock poisoned"));
+            let result = self.append_delta_inner(
                 shard_id,
                 items,
                 key_states,
                 applied_wal_sequence,
                 meta,
-                upsert.into(),
+                upsert,
                 durable,
                 Relocation::default(),
                 None,
                 None,
-            )
+            );
+            let retired = cached.as_mut().map(|cached|
+                std::mem::replace(&mut **cached, if result.is_ok() { proposed } else { None }));
+            drop(cached);
+            drop(retired);
+            result
         })
     }
 
@@ -4220,7 +3720,7 @@ impl LocalIndexLogStore {
         let mut cached = slot.lock().expect("index meta lock poisoned");
         let current = match cached.as_ref() {
             Some(current) => current.clone(),
-            None => self.latest_meta_in_log(shard_id)?.unwrap_or_default(),
+            None => self.latest_meta_in_log(shard_id, &cached)?.unwrap_or_default(),
         };
         let mut meta = meta;
         meta.dumped_wal_sequence = current.dumped_wal_sequence;
@@ -4228,11 +3728,19 @@ impl LocalIndexLogStore {
         let anchor = meta.start_wal_sequence;
         let appended = meta.clone();
         let mut authority = None;
-        let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((captured_through, &mut authority));
-        let sequence = self.append_delta_inner(
+        let capture = (anchor > 0 && !meta.slabs.is_empty()).then_some((GcCaptureCut::Catalog(captured_through), &mut authority));
+        let written = self.append_delta_inner(
             shard_id, Vec::new(), Vec::new(), Some(anchor), Some(meta), false.into(), true,
             Relocation::default(), None, capture,
-        )?;
+        );
+        let sequence = match written {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                let retired = cached.take();
+                drop(cached); drop(retired);
+                return Err(error);
+            }
+        };
         *cached = Some(appended);
         Ok((sequence, authority))
     }
@@ -4315,7 +3823,7 @@ impl LocalIndexLogStore {
         durable: bool,
         relocation: Relocation,
         expiry_wal: Option<&crate::wal::LocalWriteAheadLogStore>,
-        catalog_gc: Option<(u64, &mut Option<CatalogIndexGc>)>,
+        catalog_gc: Option<(GcCaptureCut, &mut Option<CatalogIndexGc>)>,
     ) -> Result<u64, IndexLogError> {
         if bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(0);
@@ -4360,7 +3868,7 @@ impl LocalIndexLogStore {
         }
         // This record is written now, so whatever is still queued goes first and the log stays in
         // sequence order.
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         // Seal the piece being written if this record would take it past the rolling threshold,
         // so reclaim has whole pieces to unlink instead of a file to rewrite. The check is a
         // stat; the piece is walked only when the in-memory span is unavailable, never to
@@ -4416,11 +3924,7 @@ impl LocalIndexLogStore {
         // allocate from nothing: not a correctness bug, but exactly the cost this removes,
         // reappearing after the first transient write error and never going away.
         let written = (|payload: &mut Vec<u8>, bytes: &mut Vec<u8>| -> Result<StorageFile, IndexLogError> {
-            if index_log_protobuf_enabled() {
-                encode_delta_protobuf_into(&record, payload)?;
-            } else {
-                encode_index_payload_into(&record, INDEX_LOG_SHAPE_DELTA, payload)?;
-            }
+            encode_index_payload_into(&record, payload)?;
             crate::log_framing::encode_record_into(payload, bytes);
             inner.write_active_frames(&active, if rolled { 0 } else { active_len }, bytes, false)
         })(&mut payload, &mut bytes);
@@ -4465,11 +3969,21 @@ impl LocalIndexLogStore {
             let ticket = active.gate.register_write();
             (active, ticket)
         });
-        let catalog_origin = catalog_gc.as_ref().and_then(|(captured_through, _)| {
-            CatalogIndexGc::capture(
-                &self.streams, shard_id, &file, record.applied_wal_sequence?,
-                next_sequence, *captured_through,
-            )
+        let catalog_origin = catalog_gc.as_ref().and_then(|(request, _)| {
+            match *request {
+                GcCaptureCut::Catalog(through) => CatalogIndexGc::capture(
+                    &self.streams, shard_id, &file, record.applied_wal_sequence?, next_sequence, through,
+                ),
+                GcCaptureCut::BucketFrontier { wal, index } => {
+                    if !record.meta.as_ref().is_some_and(|meta|
+                        meta.dumped_wal_sequence == wal && meta.dumped_index_sequence == index) { return None; }
+                    CatalogIndexGc::recorded_frontier(
+                        &self.streams, shard_id, &file, &active, &inner.active_piece_epoch,
+                        next_sequence, wal, index,
+                        (if rolled { 0 } else { active_len }).saturating_add(written_len),
+                    )
+                }
+            }
         });
         drop(inner);
         if let Some((active, ticket)) = barrier {
@@ -4599,7 +4113,7 @@ impl LocalIndexLogStore {
         base_anchor: u64,
         take: impl FnMut(IndexDeltaRecord),
     ) -> Result<(), IndexLogError> {
-        self.walk_delta_records(shard_id, retain_after_sequence, base_anchor, IndexReadMode::Locked, take)
+        self.walk_delta_records(shard_id, retain_after_sequence, base_anchor, IndexReadMode::Locked, take, None)
             .map(|_| ())
     }
 
@@ -4613,7 +4127,7 @@ impl LocalIndexLogStore {
             if is_relocation_record(&record) {
                 take(record);
             }
-        })
+        }, None)
     }
 
     pub(crate) fn recover_delta_records(
@@ -4622,15 +4136,19 @@ impl LocalIndexLogStore {
         mut take: impl FnMut(&IndexDeltaRecord),
     ) -> Result<Option<MetaItem>, IndexLogError> {
         let mut latest = None;
+        let mut latest_meta = None;
+        let mut publication = None;
         // Catalog metadata can precede the base anchor, so read the retained prefix once.
         self.walk_delta_records(shard_id, 0, 0, IndexReadMode::CapturedPrefix, |record| {
             take(&record);
             if let Some(meta) = record.meta {
+                latest_meta = Some(meta.clone());
                 if !meta.slabs.is_empty() {
                     latest = Some(meta);
                 }
             }
-        })?;
+        }, Some(&mut publication))?;
+        if let Some(publication) = publication { publication.publish(latest_meta); }
         Ok(latest)
     }
 
@@ -4641,13 +4159,20 @@ impl LocalIndexLogStore {
         base_anchor: u64,
         mode: IndexReadMode,
         mut take: impl FnMut(IndexDeltaRecord),
+        recovery_target: Option<&mut Option<recovery_publication::Publication>>,
     ) -> Result<CapturedRelocations, IndexLogError> {
         let capture_relocations = mode != IndexReadMode::Locked;
-        let stream = self.stream(shard_id);
+        let handle = self.handle(shard_id);
+        let stream = Arc::clone(&handle.writer);
+        let mut tally = IndexLogReadTally::start();
+        let mut active_tally = IndexLogReadTally::start();
+        // Declared before the writer: retained descriptors/metadata drop after
+        // its guard on every early error, not only the success path.
+        let mut recovery = None;
+        let mut active_capture = None;
         let mut inner = if capture_relocations {
-            let mut inner = stream.lock().expect("index log lock poisoned");
-            flush_queued_locked(&mut inner)?;
-            inner
+            let inner = stream.lock().expect("index log lock poisoned");
+            flush_queued_ok(&stream, inner)?
         } else {
             let inner = lock_stream_flushed(&stream);
             inner.check_append_fence()?;
@@ -4658,7 +4183,7 @@ impl LocalIndexLogStore {
                 Some(sequence) => *sequence,
                 None => last_sequence_at(&inner.root, shard_id)?,
             }
-        } else if mode == IndexReadMode::CapturedPrefix {
+        } else if matches!(mode, IndexReadMode::CapturedPrefix | IndexReadMode::MetadataSnapshot) {
             // Restore owns the byte prefix, not a GC certificate. Discovering the last
             // sequence here would read a cold active piece twice before replay can begin.
             u64::MAX
@@ -4679,16 +4204,24 @@ impl LocalIndexLogStore {
         // below is what refuses a holed delta stream, and per-piece it would stop seeing a hole
         // that falls on a boundary -- which is the only new place a hole can appear.
         let mut last_sequence = 0_u64;
-        let paths = index_log_segment_paths(&inner.root, shard_id);
+        let paths = if mode == IndexReadMode::CapturedPrefix && recovery_target.is_some() {
+            let (capture, paths) = recovery_publication::Capture::begin(&inner, Arc::clone(&handle), truncated_before)?;
+            recovery = Some(capture);
+            paths
+        } else { index_log_segment_paths(&inner.root, shard_id) };
         // Retain the mutable piece before yielding. Sealed pieces can be opened one at a time;
         // a missing sealed piece aborts capture instead of certifying an incomplete prefix.
-        let mut tally = IndexLogReadTally::start();
-        let mut active_tally = IndexLogReadTally::start();
         let active_path = if capture_relocations { paths.last().cloned() } else { None };
-        let mut active_capture = if let Some(path) = active_path.as_ref().filter(|path| storage::exists(&path)) {
-            let file = open_index_log_read(path, &mut active_tally)?;
-            let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
-            Some((file, identity))
+        active_capture = if let Some(path) = active_path.as_ref() {
+            match open_index_log_read(path, &mut active_tally) {
+                Ok(file) => {
+                    let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
+                    if let Some(recovery) = &mut recovery { recovery.active_opened(&identity); }
+                    Some((file, identity))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
         } else { None };
         for path in paths {
             // From the NAME, before the `exists` probe and before the open, so a declined piece
@@ -4708,6 +4241,11 @@ impl LocalIndexLogStore {
                     // somehow ran backwards must not turn a load that succeeds today into one
                     // that fails.
                     last_sequence = last_sequence.max(span.end.saturating_sub(1));
+                    if let Some(recovery) = &mut recovery {
+                        drop(inner);
+                        recovery.skip(&path, span);
+                        inner = stream.lock().expect("index log lock poisoned");
+                    }
                     continue;
                 }
             }
@@ -4725,14 +4263,22 @@ impl LocalIndexLogStore {
             let prefix_bytes = identity.as_ref().map_or(u64::MAX, |identity| identity.len);
             let mut reader = BufReader::new(file.take(prefix_bytes));
             let mut reflection = PieceReflection::default();
+            let mut consumed = 0u64;
             // The open handle owns a fixed prefix. Decode and model folding need no append lock.
             let held_log = if capture_relocations { drop(inner); None } else { Some(inner) };
+            #[cfg(test)]
+            if mode == IndexReadMode::MetadataSnapshot {
+                let hook = BEFORE_COLD_META_READ.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook { hook(); }
+            }
             // Read by FRAME, not by line. A record's payload may be binary, and a binary payload
             // may contain 0x0A -- a reader splitting on newlines would cut such a record in half
             // and, being `lines()`, would also demand it be valid UTF-8. `read_frame` takes the
             // length the frame declares instead, and reads text-framed and legacy unframed
             // records unchanged. Streaming keeps memory bounded by the largest record.
-            while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader)? {
+            while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
+                consumed = consumed.saturating_add(frame_bytes as u64);
+                if let Some(recovery) = &mut recovery { recovery.frame(&path, frame_bytes, &payload); }
                 // Before the `continue` below, not after it: a frame this walk passes over is
                 // still a frame this walk read off the disk, and that is what the probe counts.
                 #[cfg(test)]
@@ -4755,6 +4301,7 @@ impl LocalIndexLogStore {
                     continue;
                 }
                 let mut record: IndexDeltaRecord = decode_index_payload(payload)?;
+                if let Some(recovery) = &mut recovery { recovery.delta(&path, &record); }
                 if capture_relocations {
                     if record.sequence > through_sequence {
                         return Err(IndexLogError::Corruption(
@@ -4802,9 +4349,11 @@ impl LocalIndexLogStore {
                 }
                 // Enforce delta sequence-continuity: sequences are assigned strictly
                 // monotonically across ALL appended records (whole-index and delta share one
-                // counter), reclaim only ever removes a leading prefix, and pieces are read in
-                // log order -- so each record's sequence must be strictly greater than the
-                // previous one, boundaries included. A drop below or a duplicate means a lost /
+                // counter), the checkpoint sweep rewrites the piece being written and leaves
+                // holes between the records it keeps, so sequences above the truncation mark are
+                // strictly increasing but NOT contiguous. Pieces are read in log order -- so each
+                // record's sequence must be strictly greater than the previous one, boundaries
+                // included. A jump upward is healthy; only a repeat or a step back is refused. A drop below or a duplicate means a lost /
                 // reordered / corrupted record, or pieces read out of order; refuse rather than
                 // fold a holed delta stream.
                 if record.sequence <= last_sequence {
@@ -4832,10 +4381,13 @@ impl LocalIndexLogStore {
                     take(record);
                 }
             }
-            if let Some(identity) = identity {
+            if mode == IndexReadMode::MetadataSnapshot && consumed != prefix_bytes {
+                return Err(IndexLogError::Corruption("incomplete captured Index metadata frame".into()));
+            }
+            if let Some(identity) = identity.as_ref() {
                 let after = CapturedPieceIdentity::of(&reader.get_ref().get_ref().metadata()?)?;
                 let span = sealed_index_log_span(&path, shard_id);
-                let unchanged = if span.is_some() { identity == after }
+                let unchanged = if span.is_some() { identity == &after }
                     else { identity.permits_append(&after) };
                 if !unchanged {
                     return Err(IndexLogError::Corruption(
@@ -4844,19 +4396,26 @@ impl LocalIndexLogStore {
                 }
                 if let Some(span) = span.filter(|_| mode == IndexReadMode::CheckpointCapture) {
                     captured.pieces.push(CapturedRelocationPiece {
-                        path,
+                        path: path.clone(),
                         span,
-                        identity,
+                        identity: identity.clone(),
                         reflection,
                     });
                 }
             }
+            let file = reader.into_inner().into_inner();
+            if let (Some(recovery), Some(identity)) = (&mut recovery, identity.as_ref()) {
+                recovery.piece_finished(&path, consumed, identity, file);
+            } else { drop(file); }
             inner = match held_log {
                 Some(inner) => inner,
                 None => stream.lock().expect("index log lock poisoned"),
             };
         }
         drop(inner);
+        if let (Some(target), Some(recovery)) = (recovery_target, recovery) {
+            *target = recovery.finish();
+        }
         Ok(captured)
     }
 
@@ -5074,8 +4633,32 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         retain_from_sequence: u64,
     ) -> IndexLogGateSummary {
+        self.gate_summary_impl(shard_id, retain_from_sequence, true)
+    }
+
+    /// Periodic preparation measures the published physical extent, not queued work.
+    /// Pending writes remain the ordinary flusher's responsibility.
+    pub(crate) fn gate_summary_unflushed(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+    ) -> IndexLogGateSummary {
+        self.gate_summary_impl(shard_id, retain_from_sequence, false)
+    }
+
+    fn gate_summary_impl(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+        flush: bool,
+    ) -> IndexLogGateSummary {
         let stream = self.stream(shard_id);
-        let mut inner = lock_stream_flushed(&stream);
+        let mut retired_cache;
+        let mut inner = if flush {
+            lock_stream_flushed(&stream)
+        } else {
+            stream.lock().expect("index log lock poisoned")
+        };
         if inner.failed_append.is_some() {
             return IndexLogGateSummary { shard_id, retain_from_sequence, ..Default::default() };
         }
@@ -5129,9 +4712,21 @@ impl LocalIndexLogStore {
                 below.removable_records = below.removable_records.saturating_add(truncated);
                 below.removable_bytes = below.removable_bytes.saturating_add(truncated_bytes);
             } else {
-                inner.active_gate_records_by_shard.remove(&shard_id);
+                retired_cache = inner.active_gate_records_by_shard.remove(&shard_id);
                 if let Ok(file) = open_index_log_read(&active, &mut tally) {
-                    let mut reader = BufReader::new(file);
+                    let epoch = Arc::clone(&inner.active_piece_epoch);
+                    let identity = file.metadata().ok()
+                        .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok());
+                    // The gate is a snapshot of the published extent. Decode without the
+                    // writer; late appends belong to the next snapshot, not this scan.
+                    drop(inner);
+                    drop(retired_cache.take());
+                    #[cfg(test)]
+                    {
+                        let hook = GATE_CAPTURED.with(|cell| cell.borrow_mut().take());
+                        if let Some(hook) = hook { hook(); }
+                    }
+                    let mut reader = BufReader::new(file.take(active_len));
                     let mut gate_records = Vec::new();
                     let mut cacheable = true;
                     let mut consumed = 0_u64;
@@ -5181,13 +4776,41 @@ impl LocalIndexLogStore {
                             gate_records.clear();
                         }
                     }
-                    if cacheable && consumed == active_len {
+                    let file = reader.into_inner().into_inner();
+                    let after = file.metadata().ok()
+                        .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok());
+                    let visible = storage::metadata(&active).ok()
+                        .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok());
+                    drop(file);
+                    inner = stream.lock().expect("index log lock poisoned");
+                    // Pressure metadata grants no retirement authority. Still never publish a
+                    // cold cache over a replacement, a late append, or a different prefix mark.
+                    let unchanged = identity.as_ref().is_some_and(|before| {
+                        before.len == active_len && after.as_ref() == Some(before)
+                            && visible.as_ref() == Some(before)
+                    }) && Arc::ptr_eq(&epoch, &inner.active_piece_epoch)
+                        && inner.failed_append.is_none()
+                        && inner.truncated_before(shard_id) == truncated_before
+                        && inner.active_len_by_shard.get(&shard_id).is_none_or(|(path, len)| {
+                            path == &active && *len == active_len
+                        });
+                    let mut unused_records = Some(gate_records);
+                    let displaced = if cacheable && consumed == active_len && unchanged {
                         inner.active_gate_records_by_shard.insert(shard_id, ActiveIndexGateRecords {
                             path: active.clone(),
                             len: consumed,
-                            records: gate_records,
-                        });
-                    }
+                            records: unused_records.take().expect("decoded gate records"),
+                        })
+                    } else { None };
+                    let counters = Arc::clone(&inner.counters);
+                    drop(inner);
+                    drop(displaced);
+                    drop(unused_records);
+                    take_off_truncated(&mut summary, &below);
+                    counters.scans.fetch_add(1, AtomicOrdering::Relaxed);
+                    counters.bytes_read.fetch_add(summary.bytes_decoded, AtomicOrdering::Relaxed);
+                    counters.records_read.fetch_add(summary.records_decoded as u64, AtomicOrdering::Relaxed);
+                    return summary;
                 }
             }
         }
@@ -5359,37 +4982,58 @@ impl LocalIndexLogStore {
         &self,
         shard_id: ShardId,
         retain_from_sequence: u64,
-        // The bound applies to the REWRITE of the piece being written, which is the only part of
-        // a round that copies anything. Whole earlier pieces are unlinked, and that is not work a
-        // round needs protecting from: a stat and an unlink each, whatever they hold.
-        //
-        // It used to bound the whole round, and bounding the whole round cost MORE: the round
-        // rewrote what it retained, so removing fewer records meant copying more of them --
-        // 40,000 records were 357 ms in one unlimited round against 492 ms limited to 200. That
-        // inversion is what the pieces remove; see
-        // `reclaim_costs_what_it_removes_not_what_it_keeps`.
+        // This caps active records removed, not scanned records, sealed paths, or elapsed time.
+        // The active piece is fully validated before its prefix mark can advance; it is not
+        // rewritten. Whole covered sealed pieces are handled separately below.
         max_entries_per_round: usize,
     ) -> Result<IndexLogGcReport, IndexLogError> {
         #[cfg(test)]
         probe::SWEEP_ENTRIES_BUDGETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Taken here and held to the end of the function -- past the walk, past the rewrite,
-        // past the barrier and the rename. It is the same lock `append_index_bytes` takes, so for as
-        // long as a sweep runs the shard's index log accepts no record. What bounds that hold is
-        // therefore what bounds the sweep, and `max_entries_per_round` is not it: see the note
-        // on the parameter above.
+        // The append lock covers queue draining and active-file capture, then ledger/mark
+        // publication. Listing, unlinking and the bounded FD read run between those holds.
+        // Queue writes, capture metadata/open and truncation-mark persistence still perform I/O
+        // under this lock; releasing those boundaries requires a separate publication change.
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
-        // AFTER the guard, so it drops BEFORE it: the release reading is taken while the lock is
-        // still held. `a_sweep_holds_the_lock_every_append_needs` reads the two.
+        // AFTER the guard and dropped before the lock is released: the two readings bracket the
+        // first hold. `a_sweep_lets_appends_through_while_it_unlinks_and_reads` reads the rest.
         #[cfg(test)]
-        let _lock_span = probe::SweepLockSpan::new();
-        storage::create_dir_all(&inner.root)?;
+        let lock_span = probe::SweepLockSpan::new();
+        inner = flush_queued_ok(&stream, inner)?;
+        let _recovery_change = recovery_publication::Mutation::begin(&mut inner);
         let root = inner.root.clone();
-        // Capture sealed names and sizes once under the stream writer. Use the same
-        // inventory for unlink and reporting. Only the active file can change below.
+        let path = index_log_path(&root, shard_id);
+        repair_index_gc_active_tail(&inner, shard_id, &path)?;
+        let truncated_before = inner.truncated_before(shard_id);
+        let mut tally = IndexLogReadTally::start();
+        // The PUBLISHED end of the piece being written, where the log keeps one for this very
+        // piece; the file's length otherwise. A batch being written is in the file but not yet
+        // published, and the read below must stop at what is published. Never past the file.
+        let published_end = inner
+            .active_len_by_shard
+            .get(&shard_id)
+            .filter(|(published_path, _)| *published_path == path)
+            .map(|(_, len)| *len);
+        let active = match storage::metadata(&path) {
+            Ok(metadata) => {
+                let end = published_end.map_or(metadata.len(), |len| len.min(metadata.len()));
+                Some((open_index_log_read(&path, &mut tally)?, end))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(test)]
+        drop(lock_span);
+        let held = release_unless_planted(inner);
+        #[cfg(test)]
+        run_between_sweep_locks_hook();
+
+        storage::create_dir_all(&root)?;
+        // Sealed names and sizes, captured once and used for the unlink and the report. A piece
+        // sealed after this listing is simply not in it, and the ledger update below notices.
         let inventory = IndexGcInventory::capture(&root, shard_id);
         let Some(bytes_before) = inventory.bytes_before() else {
+            let mut inner = held.unwrap_or_else(|| stream.lock().expect("index log lock poisoned"));
             inner.sealed_ledger_by_shard.remove(&shard_id);
             return Ok(IndexLogGcReport {
                 shard_id,
@@ -5398,23 +5042,27 @@ impl LocalIndexLogStore {
                 ..IndexLogGcReport::default()
             });
         };
-        let path = &inventory.active;
-        let IndexGcRemovedPrefix {
-            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
-        } = inner.reclaim_sealed_prefix(&inventory, |_, span| span.end <= retain_from_sequence)?;
-
-        repair_index_gc_active_tail(&inner, shard_id, path)?;
-        let truncated_before = inner.truncated_before(shard_id);
+        let unlinked = inventory.unlink_prefix(
+            |_, span| span.end <= retain_from_sequence,
+            |piece| match storage::remove(piece) {
+                // Another sweep got there first: the piece is gone either way.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+            sync_index_gc_parent,
+        );
         let mut records_before = 0usize;
         let mut removed_this_round = 0usize;
         let mut removable_records_before_budget = 0usize;
-        let mut retained = Vec::new();
+        let mut retained_records = 0usize;
+        #[cfg(test)]
+        let mut payloads = probe::SweepPayloads::new();
         let mut reclaimable_bytes = 0u64;
         let mut last_removed: Option<u64> = None;
-        if storage::exists(&path) {
-            let mut tally = IndexLogReadTally::start();
-            // By frame, not by line: see the fold path above.
-            let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
+        if let Some((file, active_len)) = active {
+            // By frame, not by line: see the fold path above. Only as far as the length the lock
+            // saw, through the handle opened under it.
+            let mut reader = BufReader::new(std::io::Read::take(file, active_len));
             while let Some((frame_bytes, payload)) = crate::log_framing::read_frame(&mut reader)? {
                 if payload.iter().all(|byte| byte.is_ascii_whitespace()) {
                     continue;
@@ -5422,10 +5070,10 @@ impl LocalIndexLogStore {
                 records_before += 1;
                 #[cfg(test)]
                 probe::SWEEP_FRAMES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Preserve the exact on-disk payload for retained records so a delta record is
-                // not silently re-encoded as a whole-index record (which would drop its
-                // items/meta). Decode verifies the integrity envelope; the retained raw payload
-                // is re-framed on write-out below.
+                #[cfg(test)]
+                payloads.observe(payload.len());
+                // Decode still verifies the integrity envelope. The original bytes remain in
+                // the active file: this path advances a mark and never rewrites retained data.
                 let record: IndexRecordHead = decode_index_payload(&payload)?;
                 // Already truncated by an earlier round: not in the log, so not counted again.
                 if record.sequence < truncated_before {
@@ -5438,10 +5086,12 @@ impl LocalIndexLogStore {
                 }
                 // Truncation is a prefix: once one record is kept, every later one is kept too.
                 if record.sequence >= retain_from_sequence
-                    || !retained.is_empty()
+                    || retained_records > 0
                     || (max_entries_per_round > 0 && removed_this_round >= max_entries_per_round)
                 {
-                    retained.push(payload);
+                    retained_records += 1;
+                    #[cfg(test)]
+                    payloads.keep_for_plant(payload);
                 } else {
                     removed_this_round = removed_this_round.saturating_add(1);
                     reclaimable_bytes = reclaimable_bytes.saturating_add(frame_bytes as u64);
@@ -5459,21 +5109,28 @@ impl LocalIndexLogStore {
         // it was asked for, which can lie past the tail. Nothing is copied and no barrier is taken.
         let bytes_copied = 0u64;
         let rewrite_skipped = true;
+        // The second hold: the ledger and the mark, both state an append reads.
+        let mut inner = held.unwrap_or_else(|| stream.lock().expect("index log lock poisoned"));
+        let IndexGcRemovedPrefix {
+            segments: dropped_segments, bytes: dropped_segment_bytes, records: dropped_records, ..
+        } = inner.note_sealed_prefix_removed(&inventory, unlinked)?;
         if let Some(last_removed) = last_removed {
             inner.truncate_before(shard_id, last_removed.saturating_add(1))?;
         }
+        let truncated_active = truncated_active_bytes(&inner, shard_id, &path, truncated_before);
+        drop(inner);
         // The log's length is what is still in it: the bytes this round truncated are not.
         let bytes_after = inventory
             .bytes_after(dropped_segment_bytes)
             .saturating_sub(reclaimable_bytes)
-            .saturating_sub(truncated_active_bytes(&inner, shard_id, path, truncated_before));
-        let removed_from_active = records_before.saturating_sub(retained.len());
+            .saturating_sub(truncated_active);
+        let removed_from_active = records_before.saturating_sub(retained_records);
         Ok(IndexLogGcReport {
             shard_id,
             retain_from_sequence,
             max_entries_per_round,
             records_before: dropped_records.saturating_add(records_before),
-            records_after: retained.len(),
+            records_after: retained_records,
             records_removed: dropped_records.saturating_add(removed_from_active),
             removable_records_before_budget: dropped_records
                 .saturating_add(removable_records_before_budget),
@@ -5567,7 +5224,7 @@ impl LocalIndexLogStore {
         // same reason: this is the lock `append_index_bytes` takes.
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
-        flush_queued_locked(&mut inner)?;
+        inner = flush_queued_ok(&stream, inner)?;
         #[cfg(test)]
         let _lock_span = probe::SweepLockSpan::new();
         storage::create_dir_all(&inner.root)?;
@@ -6015,6 +5672,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_PENDING_INDEX_ENCODE: std::cell::RefCell<Option<IndexTestPause>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_COLD_META_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// PLANT: keep the stream lock while a batch is encoded, as every flush did before the encode
+    /// moved out of it. The held-lock test must turn red with this on.
+    static ENCODE_UNDER_THE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PLANT: keep the stream lock while the batch is written, as every flush did before the write
+    /// moved out of it. The held-lock test for the write must turn red with this on.
+    static WRITE_UNDER_THE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Park a flush just before its unlocked file write.
+    static BEFORE_INDEX_BATCH_WRITE: std::cell::RefCell<Option<IndexTestPause>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -6053,10 +5721,42 @@ pub(crate) fn flusher_in_test(on: bool) -> impl Drop {
     Restore(FLUSHER_IN_TEST.with(|cell| cell.replace(on)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: the sweep keeps its first hold of the append lock across the listing, the unlinks
+    /// and the read, as it did when one hold covered the whole round.
+    /// `a_sweep_lets_appends_through_while_it_unlinks_and_reads` must fail with it on.
+    pub(crate) static SWEEP_HOLDS_ITS_LOCK_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Run by the sweep between its two holds of the append lock, on the sweeping thread.
+    pub(crate) static BETWEEN_SWEEP_LOCKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_between_sweep_locks_hook() {
+    if let Some(hook) = BETWEEN_SWEEP_LOCKS.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Release the sweep's first hold of the append lock -- unless the test plant says to keep it.
+fn release_unless_planted(
+    guard: std::sync::MutexGuard<'_, IndexLogInner>,
+) -> Option<std::sync::MutexGuard<'_, IndexLogInner>> {
+    #[cfg(test)]
+    if SWEEP_HOLDS_ITS_LOCK_FOR_PLANT.with(std::cell::Cell::get) {
+        return Some(guard);
+    }
+    drop(guard);
+    None
+}
+
 /// Flush the selected stream before observing its log.
 fn lock_stream_flushed(stream: &Mutex<IndexLogInner>) -> std::sync::MutexGuard<'_, IndexLogInner> {
-    let mut inner = stream.lock().expect("index log lock poisoned");
-    if let Err(error) = flush_queued_locked(&mut inner) {
+    let inner = stream.lock().expect("index log lock poisoned");
+    let (inner, result) = flush_queued(stream, inner);
+    if let Err(error) = result {
         tracing::error!(shard_id = inner.shard_id, %error, "index log batch write failed");
     }
     inner
@@ -6065,10 +5765,10 @@ fn lock_stream_flushed(stream: &Mutex<IndexLogInner>) -> std::sync::MutexGuard<'
 impl LocalIndexLogStore {
     /// Number a record and queue it. Returns the sequence it will be written under.
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_delta(
+    fn enqueue_delta<'a>(
         &self,
-        stream: &Arc<Mutex<IndexLogInner>>,
-        mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
+        stream: &'a Arc<Mutex<IndexLogInner>>,
+        mut inner: std::sync::MutexGuard<'a, IndexLogInner>,
         shard_id: ShardId,
         next_sequence: u64,
         items: Vec<IndexItem>,
@@ -6079,7 +5779,7 @@ impl LocalIndexLogStore {
         prepare_expiry: bool,
     ) -> Result<u64, IndexLogError> {
         if !inner.queued_pending.try_add() {
-            flush_queued_locked(&mut inner)?;
+            inner = flush_queued_ok(stream, inner)?;
             if !inner.queued_pending.try_add() {
                 return Err(IndexLogError::Io(std::io::Error::other("the index log queue is full")));
             }
@@ -6132,7 +5832,7 @@ impl Drop for IndexLogInner {
     /// orderly stop has no reason to.
     fn drop(&mut self) {
         if self.failed_append.is_some() || !self.queued.is_empty() || !self.stuck.is_empty() {
-            let _ = flush_queued_locked(self);
+            let _ = flush_queued_exclusive(self);
         }
     }
 }
@@ -6156,40 +5856,31 @@ fn frame_expiry_delta(record: IndexDeltaRecord<KeyState>) -> Result<PendingDelta
 }
 
 fn encode_pending_delta(record: &IndexDeltaRecord<KeyState>, payload: &mut Vec<u8>) -> Result<(), IndexLogError> {
-    if index_log_protobuf_enabled() {
-        encode_delta_protobuf_into(record, payload)
-    } else {
-        encode_index_payload_into(record, INDEX_LOG_SHAPE_DELTA, payload)
-    }
+    encode_index_payload_into(record, payload)
 }
 
-/// Retry older frames before writing this stream's newly admitted records.
-fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
-    inner.repair_failed_append()?;
-    while !inner.stuck.is_empty() {
-        let batch = inner.stuck.remove(0);
-        if let Err(err) = write_frames_locked(inner, batch.shard_id, &batch.bytes, &batch.frames) {
-            inner.stuck.insert(0, batch);
-            return Err(err);
-        }
-    }
-    if inner.queued.is_empty() {
-        return Ok(());
-    }
-    let records = std::mem::take(&mut inner.queued);
-    let mut pending = inner.queued_pending.take();
-    debug_assert_eq!(records.len(), pending.count);
-    #[cfg(test)]
-    if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
-        let _ = arrived.send(());
-        let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
-    }
-    let shard_id = inner.shard_id;
+/// One batch after encoding: the bytes to write, what each frame is, and what the scratch
+/// buffers grew to.
+struct EncodedBatch {
+    bytes: Vec<u8>,
+    frames: Vec<FrameMeta>,
+    first_error: Option<IndexLogError>,
+    payload: Vec<u8>,
+    frame: Vec<u8>,
+}
+
+/// Encode and frame a batch taken out of a stream's queue. Touches no stream state, so it runs
+/// with or without the stream lock.
+fn encode_batch(
+    shard_id: ShardId,
+    records: Vec<PendingDelta>,
+    pending: &mut PendingIndexRecords,
+    mut payload: Vec<u8>,
+    mut frame: Vec<u8>,
+) -> EncodedBatch {
     let mut first_error: Option<IndexLogError> = None;
     let mut bytes: Vec<u8> = Vec::new();
     let mut frames: Vec<FrameMeta> = Vec::with_capacity(records.len());
-    let mut payload = std::mem::take(&mut inner.encode_scratch);
-    let mut frame = std::mem::take(&mut inner.frame_scratch);
     for queued in records {
         let record = match queued {
             PendingDelta::Deferred(queued) => queued.prepare(),
@@ -6234,6 +5925,17 @@ fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
     if frame.capacity() > MAX_INDEX_ENCODE_SCRATCH_BYTES {
         frame = Vec::new();
     }
+    EncodedBatch { bytes, frames, first_error, payload, frame }
+}
+
+/// Write an encoded batch under the stream lock, or keep it as a stuck batch if the write fails.
+fn write_encoded_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    encoded: EncodedBatch,
+    pending: PendingIndexRecords,
+) -> Result<(), IndexLogError> {
+    let EncodedBatch { bytes, frames, mut first_error, payload, frame } = encoded;
     inner.encode_scratch = payload;
     inner.frame_scratch = frame;
     if frames.is_empty() {
@@ -6251,23 +5953,191 @@ fn flush_queued_locked(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
     first_error.map_or(Ok(()), Err)
 }
 
-/// One write of a batch of framed records onto the end of a shard's active piece.
+/// Retry older frames before writing this stream's newly admitted records, with the stream lock
+/// held throughout. For a stream nobody else can reach (its last handle is going away).
+fn flush_queued_exclusive(inner: &mut IndexLogInner) -> Result<(), IndexLogError> {
+    inner.repair_failed_append()?;
+    while !inner.stuck.is_empty() {
+        let batch = inner.stuck.remove(0);
+        if let Err(err) = write_frames_locked(inner, batch.shard_id, &batch.bytes, &batch.frames) {
+            inner.stuck.insert(0, batch);
+            return Err(err);
+        }
+    }
+    if inner.queued.is_empty() {
+        return Ok(());
+    }
+    let records = std::mem::take(&mut inner.queued);
+    let mut pending = inner.queued_pending.take();
+    debug_assert_eq!(records.len(), pending.count);
+    let shard_id = inner.shard_id;
+    let payload = std::mem::take(&mut inner.encode_scratch);
+    let frame = std::mem::take(&mut inner.frame_scratch);
+    let encoded = encode_batch(shard_id, records, &mut pending, payload, frame);
+    write_encoded_locked(inner, shard_id, encoded, pending)
+}
+
+/// Ends a flush in flight if its encoding unwinds, so nothing waits on it forever. The batch is
+/// lost, as a record that cannot be encoded is: the WAL holds the writes it describes.
+struct FlushFlag<'a> {
+    stream: &'a Mutex<IndexLogInner>,
+    armed: bool,
+}
+
+impl Drop for FlushFlag<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut inner = self.stream.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.flushing = false;
+            inner.flight.notify_all();
+        }
+    }
+}
+
+fn encode_under_the_lock_in_test() -> bool {
+    #[cfg(test)]
+    {
+        ENCODE_UNDER_THE_LOCK.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Retry older frames before writing this stream's newly admitted records, and hand the stream
+/// lock back.
 ///
-/// The piece is resolved and rolled ONCE for the batch, as it was once per record. A failed write
-/// cuts the piece back to where it started before returning, so the retry writes the same bytes
-/// over the same place and never leaves a torn record in front of a whole one.
-fn write_frames_locked(
-    inner: &mut IndexLogInner,
-    shard_id: ShardId,
-    bytes: &[u8],
-    frames: &[FrameMeta],
-) -> Result<(), IndexLogError> {
+/// ONE FLUSH IS IN FLIGHT PER STREAM, AND ITS ENCODING RUNS WITHOUT THE STREAM LOCK. The flusher
+/// takes the queued records and marks the flush in flight under the lock, releases it for the
+/// encode and framing (the CPU part of a batch), and relocks to write and publish. A writer
+/// that only queues a record takes the lock, numbers and queues, and returns. Anything that needs
+/// the log complete before it reads or writes waits here for a flush in flight and then flushes
+/// what is queued itself, so a reader never sees neither the queue nor the file and a batch is
+/// never written behind a newer one. The write itself still runs under the lock.
+fn flush_queued<'a>(
+    stream: &'a Mutex<IndexLogInner>,
+    mut inner: std::sync::MutexGuard<'a, IndexLogInner>,
+) -> (std::sync::MutexGuard<'a, IndexLogInner>, Result<(), IndexLogError>) {
+    if inner.flushing {
+        let flight = Arc::clone(&inner.flight);
+        while inner.flushing {
+            inner = flight.wait(inner).expect("index log lock poisoned");
+        }
+    }
+    if let Err(err) = inner.repair_failed_append() {
+        return (inner, Err(err));
+    }
+    while !inner.stuck.is_empty() {
+        let batch = inner.stuck.remove(0);
+        if let Err(err) = write_frames_locked(&mut inner, batch.shard_id, &batch.bytes, &batch.frames) {
+            inner.stuck.insert(0, batch);
+            return (inner, Err(err));
+        }
+    }
+    if inner.queued.is_empty() {
+        return (inner, Ok(()));
+    }
+    let records = std::mem::take(&mut inner.queued);
+    let mut pending = inner.queued_pending.take();
+    debug_assert_eq!(records.len(), pending.count);
+    let shard_id = inner.shard_id;
+    let payload = std::mem::take(&mut inner.encode_scratch);
+    let frame = std::mem::take(&mut inner.frame_scratch);
+    inner.flushing = true;
+    let mut flag = FlushFlag { stream, armed: true };
+    let held = if encode_under_the_lock_in_test() {
+        Some(inner)
+    } else {
+        drop(inner);
+        None
+    };
+    #[cfg(test)]
+    if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
+        let _ = arrived.send(());
+        let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+    }
+    let encoded = encode_batch(shard_id, records, &mut pending, payload, frame);
+    let mut inner = match held {
+        Some(inner) => inner,
+        None => stream.lock().expect("index log lock poisoned"),
+    };
+    let EncodedBatch { bytes, frames, mut first_error, payload, frame } = encoded;
+    inner.encode_scratch = payload;
+    inner.frame_scratch = frame;
+    let result = if frames.is_empty() {
+        first_error.map_or(Ok(()), Err)
+    } else {
+        match prepare_batch_locked(&mut inner, shard_id) {
+            Err(err) => {
+                inner.stuck.push(StuckBatch { shard_id, bytes, frames, _pending: pending });
+                first_error.get_or_insert(err);
+            }
+            Ok(target) => {
+                // The file write runs without the lock too; the flush stays in flight until the
+                // batch is published, so nothing observes the log between the two.
+                let held = if write_under_the_lock_in_test() {
+                    Some(inner)
+                } else {
+                    drop(inner);
+                    None
+                };
+                #[cfg(test)]
+                if let Some((arrived, resume)) = BEFORE_INDEX_BATCH_WRITE.with(|slot| slot.borrow_mut().take()) {
+                    let _ = arrived.send(());
+                    let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+                }
+                let written = write_batch_io(&target.active, target.base_len, &bytes);
+                inner = match held {
+                    Some(inner) => inner,
+                    None => stream.lock().expect("index log lock poisoned"),
+                };
+                if let Err(err) = finish_batch_locked(&mut inner, shard_id, &target, &bytes, &frames, written) {
+                    inner.stuck.push(StuckBatch { shard_id, bytes, frames, _pending: pending });
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    };
+    flag.armed = false;
+    inner.flushing = false;
+    inner.flight.notify_all();
+    (inner, result)
+}
+
+/// [`flush_queued`] for the callers that want the guard back only on success.
+fn flush_queued_ok<'a>(
+    stream: &'a Mutex<IndexLogInner>,
+    inner: std::sync::MutexGuard<'a, IndexLogInner>,
+) -> Result<std::sync::MutexGuard<'a, IndexLogInner>, IndexLogError> {
+    let (inner, result) = flush_queued(stream, inner);
+    result.map(|()| inner)
+}
+
+/// Where a batch goes: the active piece, resolved (and rolled if it was full) under the stream lock.
+struct BatchTarget {
+    active: PathBuf,
+    base_len: u64,
+}
+
+/// A batch write that failed. `unresolved` is set when the write could not be cut back, and then
+/// the stream must refuse further appends until it is.
+struct BatchWriteFailure {
+    error: IndexLogError,
+    unresolved: Option<FailedIndexAppend>,
+}
+
+/// First part of a batch write, under the stream lock: resolve the active piece and roll it once
+/// for the whole batch, as it was once per record.
+fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<BatchTarget, IndexLogError> {
     #[cfg(test)]
     if FAIL_NEXT_FRAME_WRITE.with(|cell| cell.replace(false)) {
         return Err(IndexLogError::Io(std::io::Error::other(
             "injected: the batch write failed",
         )));
     }
+    inner.check_append_fence()?;
     inner.ensure_root()?;
     let (mut active, active_len) = active_index_log(&inner.root, shard_id);
     let cached_span = active_span_at(inner, shard_id, &active, active_len);
@@ -6281,13 +6151,68 @@ fn write_frames_locked(
         active = active_index_log(&inner.root, shard_id).0;
     }
     let base_len = if rolled { 0 } else { active_len };
-    inner.write_active_frames(&active, base_len, bytes, false)?;
-    let mut previous_len = base_len;
+    Ok(BatchTarget { active, base_len })
+}
+
+/// The file write of a batch. Touches no stream state, so it runs with or without the stream lock.
+///
+/// A failed write cuts the piece back to where it started before returning, so the retry writes the
+/// same bytes over the same place and never leaves a torn record in front of a whole one.
+fn write_batch_io(path: &Path, base_len: u64, bytes: &[u8]) -> Result<StorageFile, BatchWriteFailure> {
+    let mut file = storage::open_append(path)
+        .map_err(|error| BatchWriteFailure { error: error.into(), unresolved: None })?;
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(cut) = FAIL_PARTIAL_FRAME_WRITE.with(|cell| cell.take()) {
+            file.write_all(&bytes[..cut.min(bytes.len())])?;
+            return Err(std::io::Error::other("injected: the write stopped part-way"));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        let failed = FailedIndexAppend {
+            path: path.to_path_buf(),
+            file,
+            prefix_end: base_len,
+            attempted_end: base_len.saturating_add(bytes.len() as u64),
+        };
+        if let Err(rollback) = failed.rollback() {
+            let error = std::io::Error::new(
+                rollback.kind(),
+                format!("Index write failed: {error}; rollback failed: {rollback}"),
+            );
+            return Err(BatchWriteFailure { error: error.into(), unresolved: Some(failed) });
+        }
+        return Err(BatchWriteFailure { error: error.into(), unresolved: None });
+    }
+    Ok(file)
+}
+
+/// Last part of a batch write, under the stream lock: keep an unresolved tail, or publish what was
+/// written (the active length, the gate's records, the counters).
+fn finish_batch_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    target: &BatchTarget,
+    bytes: &[u8],
+    frames: &[FrameMeta],
+    written: Result<StorageFile, BatchWriteFailure>,
+) -> Result<(), IndexLogError> {
+    if let Err(failure) = written {
+        if let Some(failed) = failure.unresolved {
+            inner.failed_append = Some(failed);
+        }
+        return Err(failure.error);
+    }
+    let active = &target.active;
+    let mut previous_len = target.base_len;
     for frame in frames {
         note_active_append(
             inner,
             shard_id,
-            &active,
+            active,
             previous_len,
             frame.len,
             frame.sequence,
@@ -6306,6 +6231,30 @@ fn write_frames_locked(
     #[cfg(test)]
     probe::APPENDS_COMPLETED.fetch_add(frames.len() as u64, std::sync::atomic::Ordering::SeqCst);
     Ok(())
+}
+
+/// One write of a batch of framed records onto the end of a shard's active piece, with the stream
+/// lock held throughout: the retry of a stuck batch, and a stream nobody else can reach.
+fn write_frames_locked(
+    inner: &mut IndexLogInner,
+    shard_id: ShardId,
+    bytes: &[u8],
+    frames: &[FrameMeta],
+) -> Result<(), IndexLogError> {
+    let target = prepare_batch_locked(inner, shard_id)?;
+    let written = write_batch_io(&target.active, target.base_len, bytes);
+    finish_batch_locked(inner, shard_id, &target, bytes, frames, written)
+}
+
+fn write_under_the_lock_in_test() -> bool {
+    #[cfg(test)]
+    {
+        WRITE_UNDER_THE_LOCK.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 impl Default for LocalIndexLogStore {
@@ -6551,11 +6500,13 @@ pub fn set_index_log_segment_bytes_for_test(threshold: Option<u64>) {
 enum IndexReadMode {
     Locked,
     CapturedPrefix,
+    MetadataSnapshot,
     CheckpointCapture,
 }
 
 /// Only the checkpoint that consumed this capture may use it after durable publication.
 /// The sequence is not a load cursor and is never sufficient on its own to reclaim a piece.
+#[derive(Debug)]
 pub(crate) struct CapturedRelocations {
     store: usize,
     shard_id: ShardId,
@@ -6582,6 +6533,7 @@ impl CapturedRelocations {
     }
 }
 
+#[derive(Debug)]
 struct CapturedRelocationPiece {
     path: PathBuf,
     span: IndexSegmentSpan,
@@ -6589,7 +6541,7 @@ struct CapturedRelocationPiece {
     reflection: PieceReflection,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PieceReflection {
     max_wal: u64,
     unanchored_content: bool,
@@ -6627,6 +6579,16 @@ struct ActiveIndexSegment {
 // At most 64 KiB of sequence/frame-end metadata per active shard log. Larger or
 // irregular pieces keep the scanning path rather than growing an unbounded side index.
 const MAX_ACTIVE_GATE_RECORDS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static GATE_CAPTURED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[path = "index_log/detached_gate_tests.rs"]
+mod detached_gate_tests;
 
 #[derive(Debug)]
 struct ActiveIndexGateRecords {
@@ -6748,6 +6710,7 @@ fn note_active_append(
     applied_wal_sequence: Option<u64>,
     carries_content: bool,
 ) {
+    inner.active_written_tip = Some((path.to_path_buf(), previous_len.saturating_add(written_len), sequence));
     note_active_gate_append(inner, shard_id, path, previous_len, written_len, sequence);
     inner
         .active_len_by_shard
@@ -6954,6 +6917,14 @@ fn roll_index_log_segment_at(
         return Ok(None);
     };
 
+    seal_index_log_segment_at(root, shard_id, path, span)?;
+    Ok(Some(span))
+}
+
+fn seal_index_log_segment_at(
+    root: &Path, shard_id: ShardId, path: &Path, span: IndexSegmentSpan,
+) -> Result<(), IndexLogError> {
+
     // Make the piece durable BEFORE sealing it. Index-log appends defer their fsync under the
     // single-barrier default, so the piece can hold bytes no barrier has covered -- and the next
     // barrier opens the piece being written, which after this rename is a different file. Sealing
@@ -6970,7 +6941,7 @@ fn roll_index_log_segment_at(
     let sealed = sealed_index_log_path(root, shard_id, span);
     storage::rename(path, &sealed)?;
     sync_parent_dir(&sealed)?;
-    Ok(Some(span))
+    Ok(())
 }
 
 struct IndexGcSealedPiece {
@@ -7154,8 +7125,8 @@ mod tests {
     /// then returns Some(11) rather than Some(12).
     #[test]
     fn a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept() {
-        // (index-log sequence, dumped WAL sequence)
-        const NOTED: [(u64, u64); 3] = [(10, 99), (11, 100), (12, 101)];
+        // (routing bucket, index-log sequence, dumped WAL sequence)
+        const NOTED: [(u32, u64, u64); 3] = [(0, 10, 99), (0, 11, 100), (0, 12, 101)];
         // (base anchor, the oldest record the collector must keep)
         let cases = [
             (98, Some(10)),  // all three are above a base this old
@@ -7176,75 +7147,6 @@ mod tests {
                  above it as recovery state"
             );
         }
-    }
-
-    /// The splicing appender and the parsing one must produce the SAME record bytes.
-    ///
-    /// The engine's index-log appends were routed to the splicing path to stop re-parsing and
-    /// re-encoding a multi-megabyte index on every append. That is only safe while the two
-    /// produce identical bytes, which holds because `IndexLogRecord` declares its fields in
-    /// exactly the order the splice writes them. This test fails if either side drifts.
-    /// An anchor is constant-size and the whole-index record it replaced embedded the index. This
-    /// pins that difference against a whole-index record built here, since nothing writes one now.
-    #[test]
-    fn the_anchor_appender_writes_far_less_than_the_embedding_one() {
-        let anchor_dir = tempfile::tempdir().unwrap();
-        let anchoring = LocalIndexLogStore::new(anchor_dir.path());
-        // An index big enough that copying it is obviously different from naming it.
-        let mut index = br#"{"index_format_version":3,"strings":{"#.to_vec();
-        for i in 0..500 {
-            if i > 0 {
-                index.push(b',');
-            }
-            index.extend_from_slice(format!("\"k{i:04}\":{{\"page_slab_id\":{i}}}").as_bytes());
-        }
-        index.extend_from_slice(b"}}");
-
-        let mut served_index = fixture_index("large");
-        served_index.resize(index.len(), 0);
-        anchoring.append_index_bytes(11, &served_index).unwrap();
-        // The whole-index record, built here: nothing in the store writes one any more, but the
-        // comparison this test pins is the size of an anchor against the size of the record it
-        // replaced.
-        let whole_index_record = IndexLogRecord {
-            shard_id: 11,
-            sequence: 1,
-            index: serde_json::from_slice(&index).unwrap(),
-        };
-        let embed_bytes = crate::log_framing::encode_record(
-            &encode_index_payload(&whole_index_record, INDEX_LOG_SHAPE_WHOLE).unwrap(),
-        );
-
-        let anchor_bytes = std::fs::read(index_log_path(anchor_dir.path(), 11)).unwrap();
-        assert!(
-            anchor_bytes.len() < 250,
-            "the anchor record should be constant-size (got {})",
-            anchor_bytes.len()
-        );
-        // That the embedding appender carries the index was asserted by BYTE COUNT, which
-        // was an assumption about the encoding rather than about the record: the container
-        // spells a 500-key index in fewer bytes than its JSON does, so the comparison broke
-        // while the property it meant to check still held. Decode the record and look.
-        let embed_payload = crate::log_framing::next_frame(&embed_bytes)
-            .unwrap()
-            .expect("the embedding record is one whole frame")
-            .1;
-        let embedded: IndexLogRecord = decode_index_payload(embed_payload).unwrap();
-        assert_eq!(
-            embedded
-                .index
-                .get("strings")
-                .and_then(|strings| strings.as_object())
-                .map(|strings| strings.len()),
-            Some(500),
-            "the embedding appender still carries the whole index"
-        );
-        assert!(
-            embed_bytes.len() > anchor_bytes.len() * 20,
-            "anchoring must be dramatically smaller than embedding ({} vs {})",
-            anchor_bytes.len(),
-            embed_bytes.len()
-        );
     }
 
     use super::*;
@@ -7773,23 +7675,15 @@ mod tests {
     /// a torn tail. Framed the way the writer frames, so what fails is the DECODE -- which is
     /// the thing these tests are about. A raw text splice would fail the frame check instead,
     /// and would stop being a record at all once records stopped being lines.
+    /// A well-framed record that claims to be a delta (protobuf codec, delta shape) and is not one:
+    /// the walk must REPORT it. Bytes that name some other shape would be skipped as that shape.
     fn undecodable_record() -> Vec<u8> {
-        crate::log_framing::encode_record(b"corrupt-not-a-record")
+        crate::log_framing::encode_record(&[
+            index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA),
+            0xFF, 0xFF, 0xFF,
+        ])
     }
 
-    /// Encode the way the writer did BEFORE rows: a map, with absent fields left out.
-    ///
-    /// The decoder still takes this shape, and these tests are what keeps that true. A row cannot
-    /// express a partial item -- that is the point of a row -- so a test about what happens to an
-    /// absent field has to write the shape that could leave one out.
-    fn encode_as_map<T: serde::Serialize>(record: &T, shape: u8) -> Vec<u8> {
-        let mut packed = Vec::new();
-        let mut serializer = rmp_serde::Serializer::new(&mut packed).with_struct_map();
-        serde::Serialize::serialize(record, &mut serializer).expect("map encode");
-        let mut out = vec![index_container_byte(INDEX_LOG_CODEC_MSGPACK, shape)];
-        out.extend_from_slice(&packed);
-        out
-    }
 
     fn block_item(bucket: u32, key: &str, deleted: bool) -> IndexItem {
         IndexItem {
@@ -7921,78 +7815,7 @@ mod tests {
         );
     }
 
-    /// A delta record written with a long field name is not read as the same record.
-    ///
-    /// The record-level names are short, and the long spellings (`shard_id`, `sequence`,
-    /// `applied_wal_sequence`, `upsert`, `key_states`) are not accepted: the first release carries
-    /// no installed base. `items` and `meta` are NOT short names; whole-index and delta records are
-    /// told apart on read by the presence of those two keys. Each long name is swapped in alone for
-    /// its short name against the control that the unmodified document loads, so one alias coming
-    /// back is caught and not only all of them.
-    #[test]
-    fn a_delta_record_with_a_long_field_name_is_not_read_as_the_same_record() {
-        // A blob is a protobuf message, which JSON spells as a list of numbers: `[10, 3, 109, 58, 48]`
-        // is the message naming the key `m:0`.
-        let current = r#"{"s":7,"q":3,"items":[],"aw":11,"u":true,"ks":[[10,3,109,58,48]]}"#;
-        let original: IndexDeltaRecord =
-            serde_json::from_str(current).expect("the control, in the written names, must load");
-        assert_eq!(original.shard_id, 7);
-        assert_eq!(original.sequence, 3);
-        assert_eq!(original.applied_wal_sequence, Some(11));
-        assert_eq!(original.upsert.legacy_upsert(), Some(true));
-        assert_eq!(original.key_states.len(), 1);
-        for (short, long) in [
-            ("s", "shard_id"),
-            ("q", "sequence"),
-            ("aw", "applied_wal_sequence"),
-            ("u", "upsert"),
-            ("ks", "key_states"),
-        ] {
-            let swapped = current.replacen(&format!("\"{short}\":"), &format!("\"{long}\":"), 1);
-            assert_ne!(swapped, current, "the swap of `{short}` did not take");
-            let loaded = serde_json::from_str::<IndexDeltaRecord>(&swapped);
-            assert!(
-                loaded.as_ref().map_or(true, |record| {
-                    (
-                        record.shard_id,
-                        record.sequence,
-                        record.applied_wal_sequence,
-                        record.upsert.legacy_upsert(),
-                        record.key_states.len(),
-                    ) != (7, 3, Some(11), Some(true), 1)
-                }),
-                "a delta record with `{short}` spelled `{long}` loaded as the same record: the alias is back"
-            );
-        }
-    }
 
-    #[test]
-    fn a_delta_record_still_announces_itself_by_its_items_key() {
-        // The property the discriminator depends on: a written delta record carries a literal
-        // `items` key, which is how a reader tells it from a whole-index line.
-        let record: IndexDeltaRecord = IndexDeltaRecord {
-            shard_id: 7,
-            sequence: 1,
-            items: vec![block_item(1, "a", false)],
-            meta: None,
-            applied_wal_sequence: Some(2),
-            upsert: true.into(),
-            key_states: Vec::new(),
-            shared_object_key: None,
-            relocated_from: Vec::new(),
-            relocated_elements: Vec::new(),
-        };
-        let encoded = serde_json::to_string(&record).unwrap();
-        assert!(encoded.contains("\"items\""), "the discriminator must survive: {encoded}");
-        // And the long record-level spellings are gone from the written form.
-        for gone in ["shard_id", "applied_wal_sequence", "key_states"] {
-            assert!(!encoded.contains(gone), "{gone} should not be written any more");
-        }
-        // Not vacuous: it still round-trips with its values.
-        let back: IndexDeltaRecord = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(back.shard_id, 7);
-        assert_eq!(back.applied_wal_sequence, Some(2));
-    }
 
     #[test]
     fn malformed_keyed_mode_in_complete_frame_is_not_skipped_or_truncated() {
@@ -8000,10 +7823,17 @@ mod tests {
         let store = LocalIndexLogStore::new(dir.path());
         store.append_delta(7, vec![block_item(1, "a", false)], Vec::new(), Some(1), None, true, true).unwrap();
         drop(store);
-        let malformed = serde_json::json!({
-            "s": 7, "q": 2, "items": [], "u": {"replace_keys": []}
-        });
-        let payload = encode_as_map(&malformed, INDEX_LOG_SHAPE_DELTA);
+        // Keys to replace AND a plain upsert is not a mode this log writes.
+        let malformed = crate::index_log_wire::ProtoIndexLog {
+            version: crate::index_log_wire::INDEX_LOG_WIRE_VERSION,
+            sequence: 2,
+            shard_id: 7,
+            upsert: true,
+            replace_keys: vec!["a".to_string()],
+            ..Default::default()
+        };
+        let mut payload = vec![index_container_byte(INDEX_LOG_CODEC_PROTOBUF, INDEX_LOG_SHAPE_DELTA)];
+        payload.extend_from_slice(&prost::Message::encode_to_vec(&malformed));
         let path = index_log_path(dir.path(), 7);
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&crate::log_framing::encode_record(&payload)).unwrap();
@@ -8185,7 +8015,7 @@ mod tests {
 
         // THE CONTROL: what was here before, verbatim.
         let before = uncommented(
-            "pub(crate) const INDEX_LOG_SHAPE_WHOLE: u8 = 0;\npub fn append_json(\n    &self,\n) {\n    encode_index_payload(&record, INDEX_LOG_SHAPE_WHOLE)?;\n}\nmatches!(index_payload_shape(payload), Some(INDEX_LOG_SHAPE_WHOLE) | Some(INDEX_LOG_SHAPE_ANCHOR))\n",
+            "pub(crate) const INDEX_LOG_SHAPE_WHOLE: u8 = 0;\npub fn append_json(\n    &self,\n) {\n    encode_index_payload(&record)?;\n}\nmatches!(index_payload_shape(payload), Some(INDEX_LOG_SHAPE_WHOLE) | Some(INDEX_LOG_SHAPE_ANCHOR))\n",
         );
         assert!(
             before.contains("fn append_json") && before.matches("INDEX_LOG_SHAPE_WHOLE").count() > 1,
@@ -8531,7 +8361,7 @@ mod tests {
             }
             assert!(is_relocation_record(&records[position.min(records.len() - 1)]));
             let bytes: Vec<u8> = records.iter().flat_map(|record| {
-                crate::log_framing::encode_record(&encode_index_payload(record, INDEX_LOG_SHAPE_DELTA).unwrap())
+                crate::log_framing::encode_record(&encode_index_payload(record).unwrap())
             }).collect();
             let source = index_log_segment_paths(dir.path(), 7)[0].clone();
             fs::write(&source, &bytes).unwrap();
@@ -9845,117 +9675,8 @@ mod tests {
         }
     }
 
-    /// AN INDEX ITEM SPELLED WITH A RETIRED NAME IS NOT READ AS THE SAME ITEM.
-    ///
-    /// The first release carries no installed base, so the long names an older log used
-    /// (`routing_slot`, `page_ref_key`) and the retired kind token `page` are not accepted. Each
-    /// is swapped in alone for the short name the writer produces, against a control that the
-    /// unmodified item loads with those values populated.
-    #[test]
-    fn an_index_item_spelled_with_a_retired_name_is_not_read_as_the_same_item() {
-        const CURRENT: &str = r#"{"k":"block","rb":545210715,"pk":"string:m:0::0:0:126:0:0","ok":"m:0","mi":"string","oi":122110326161599232,"pi":4242,"sz":126,"il":false,"d":false}"#;
-        let original: IndexItem = serde_json::from_str(CURRENT).expect("the control loads");
-        assert_eq!(original.routing_bucket, 545210715);
-        assert_eq!(original.block_ref_key, "string:m:0::0:0:126:0:0");
-        assert_eq!(original.kind, IndexItemKind::Block);
 
-        let by_slot = CURRENT.replace("\"rb\":", "\"routing_slot\":");
-        assert_ne!(by_slot, CURRENT, "the swap of `rb` did not take");
-        let loaded = serde_json::from_str::<IndexItem>(&by_slot);
-        assert!(
-            loaded.as_ref().map_or(true, |item| item.routing_bucket != 545210715),
-            "`routing_slot` was read as the routing bucket: the retired name is accepted"
-        );
 
-        let by_page_key = CURRENT.replace("\"pk\":", "\"page_ref_key\":");
-        assert_ne!(by_page_key, CURRENT, "the swap of `pk` did not take");
-        let loaded = serde_json::from_str::<IndexItem>(&by_page_key);
-        assert!(
-            loaded.as_ref().map_or(true, |item| item.block_ref_key != original.block_ref_key),
-            "`page_ref_key` was read as the block ref key: the retired name is accepted"
-        );
-
-        let by_page_kind = CURRENT.replace("\"k\":\"block\"", "\"k\":\"page\"");
-        assert_ne!(by_page_kind, CURRENT, "the swap of the kind token did not take");
-        assert!(
-            serde_json::from_str::<IndexItem>(&by_page_kind).is_err(),
-            "the retired kind token `page` was read: the retired name is accepted"
-        );
-    }
-
-    #[test]
-    fn an_index_item_costs_far_less_than_its_field_names_used_to() {
-        // Field names were 65.3% of a measured 859-byte index-log record: they are written once
-        // per item, forever, and cost more than the addresses they label.
-        let item = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 545210715,
-            block_ref_key: "string:m:0::0:0:126:0:0".to_string(),
-            object_key: "m:0".into(),
-            model_id: "string".to_string(),
-            object_id: 122110326161599232,
-            // ADDRESS-LESS BY DESIGN: this fixture measures a floor, so it stays at
-            // the floor. An address would take the row from one nil to a six-slot
-            // array -- bigger, not smaller -- and the size it stated was never
-            // restored, because there was no address to derive it from.
-            entry: None,
-            deleted: false,
-        };
-        let encoded = serde_json::to_string(&item).unwrap();
-        // Not vacuous: the item must still carry its values, so assert the payload is present
-        // before asserting the envelope is small.
-        assert!(encoded.contains("545210715"));
-        assert!(encoded.contains("m:0"));
-        assert!(encoded.contains("122110326161599232"));
-        // The long spellings must be gone from the WRITTEN form.
-        for gone in ["routing_slot", "page_ref_key", "object_key", "model_id", "object_id"] {
-            assert!(!encoded.contains(gone), "{gone} should not be written any more");
-        }
-        assert!(
-            encoded.len() < 150,
-            "expected a compact item, got {} bytes: {encoded}",
-            encoded.len()
-        );
-    }
-
-    #[test]
-    fn meta_item_without_zones_serializes_byte_identically_to_pre_fold() {
-        // Pre-fold compatibility invariant: an anchor whose `slabs` is empty must serialize with
-        // NO `zones` key and NO
-        // `slab_version` beyond what a pre-fold MetaItem produced. `slab_version` defaults to 0
-        // and is not skipped, so it appears; assert the value carries only the legacy three
-        // fields plus a zero slab_version and no zones array.
-        let meta = MetaItem {
-            version: 7,
-            start_wal_sequence: 11,
-            timestamp_ms: 22,
-            ..MetaItem::default()
-        };
-        let value = serde_json::to_value(&meta).unwrap();
-        let object = value.as_object().unwrap();
-        // Every field is written now, empty or not: a row is read by position, so a field that
-        // disappears when it is empty moves every field behind it. An empty slab list costs one
-        // byte and keeps the position of everything after it.
-        assert_eq!(
-            object.get("zones").expect("the slab list is always written"),
-            &serde_json::json!([]),
-            "an empty slab list is written, not skipped"
-        );
-        assert_eq!(object.get("version").unwrap(), 7);
-        assert_eq!(object.get("start_wal_sequence").unwrap(), 11);
-        assert_eq!(object.get("timestamp_ms").unwrap(), 22);
-        // Present, not skipped, and spelled the new way. The `unwrap` IS the presence
-        // check: a key that stopped being written fails here rather than reading as an
-        // absent zero, which is the shape that lets a renamed key pass unnoticed.
-        assert_eq!(object.get("slab_version").unwrap(), 0);
-        assert!(
-            object.get("zone_version").is_none(),
-            "the retired spelling is a read alias now, not something written"
-        );
-        // And it round-trips.
-        let back: MetaItem = serde_json::from_value(value).unwrap();
-        assert_eq!(back, meta);
-    }
 
     #[test]
     fn meta_item_slab_catalog_round_trips_through_the_delta_log() {
@@ -10110,17 +9831,6 @@ mod tests {
         let mut seen = 0;
         assert!(store.recover_delta_records(7, |_| seen += 1).is_err());
         assert_eq!(seen, 1, "the valid prefix must be encountered before corruption");
-    }
-
-    #[test]
-    fn restore_prefix_recovers_the_protobuf_catalog() {
-        struct WriterReset(bool);
-        impl Drop for WriterReset {
-            fn drop(&mut self) { PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(self.0)); }
-        }
-        let previous = PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.replace(true));
-        let _reset = WriterReset(previous);
-        restore_prefix_folds_records_and_catalog_once();
     }
 
     #[test]
@@ -10285,122 +9995,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_single_item_keeps_its_key_without_growing_the_record() {
-        let item = block_item(1, "ctx:event:41", false);
-        let mut blanked = item.clone();
-        blanked.object_key = empty_object_key();
 
-        let record = |item, shared_object_key| IndexDeltaRecord::<serde_json::Value> {
-            shard_id: 11,
-            sequence: 1,
-            items: vec![item],
-            meta: None,
-            applied_wal_sequence: Some(1),
-            upsert: true.into(),
-            key_states: Vec::new(),
-            shared_object_key,
-            relocated_from: Vec::new(),
-            relocated_elements: Vec::new(),
-        };
-        let inline = encode_index_payload(&record(item.clone(), None), INDEX_LOG_SHAPE_DELTA).unwrap();
-        let moved = encode_index_payload(
-            &record(blanked, Some(item.object_key.to_string())),
-            INDEX_LOG_SHAPE_DELTA,
-        )
-        .unwrap();
-        assert_eq!(
-            inline.len(),
-            moved.len(),
-            "moving a lone key must not be described as byte compression",
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalIndexLogStore::new(dir.path());
-        store
-            .append_delta(11, vec![item], Vec::new(), Some(1), None, false, true)
-            .unwrap();
-        let records = store.read_delta_records(11, 0).unwrap();
-        assert_eq!(records.len(), 1);
-        assert!(
-            records[0].shared_object_key.is_none(),
-            "a lone item must keep its existing shared key allocation",
-        );
-        assert_eq!(records[0].items[0].object_key.as_ref(), "ctx:event:41");
-    }
-
-    /// What hoisting the key is worth, on a record shaped like a timestamped write.
-    #[test]
-    fn hoisting_a_shared_object_key_shrinks_the_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalIndexLogStore::new(dir.path());
-        let items: Vec<IndexItem> = (0..32)
-            .map(|index| IndexItem {
-                kind: IndexItemKind::Block,
-                routing_bucket: 1024,
-                block_ref_key: String::new(),
-                object_key: "ctx:event:41:tenant-7".into(),
-                model_id: "feature".to_string(),
-                // THE ROWS ARE IDENTICAL NOW, AND THAT IS HONEST FOR THIS FIXTURE. They were
-                // distinguished only by an element name, which no row can carry. This arm measures a
-                // per-row FLOOR -- address-less, handle-less, by design -- so a run of identical
-                // rows is the floor it is about rather than a weakened case.
-                object_id: 0,
-                // ADDRESS-LESS BY DESIGN: this fixture measures a floor, so it stays at
-                // the floor. An address would take the row from one nil to a six-slot
-                // array -- bigger, not smaller -- and the size it stated was never
-                // restored, because there was no address to derive it from.
-                entry: None,
-                deleted: false,
-            })
-            .collect();
-
-        let mut hoisted = items.clone();
-        let shared = hoisted[0].object_key.clone();
-        for item in hoisted.iter_mut() {
-            item.object_key = empty_object_key();
-        }
-        let before = encode_index_payload(
-            &IndexDeltaRecord::<serde_json::Value> {
-                shard_id: 11,
-                sequence: 1,
-                items,
-                meta: None,
-                applied_wal_sequence: Some(1),
-                upsert: true.into(),
-                key_states: Vec::new(),
-                shared_object_key: None,
-                relocated_from: Vec::new(),
-                relocated_elements: Vec::new(),
-            },
-            INDEX_LOG_SHAPE_DELTA,
-        )
-        .unwrap()
-        .len();
-        let after = encode_index_payload(
-            &IndexDeltaRecord::<serde_json::Value> {
-                shard_id: 11,
-                sequence: 1,
-                items: hoisted,
-                meta: None,
-                applied_wal_sequence: Some(1),
-                upsert: true.into(),
-                key_states: Vec::new(),
-                shared_object_key: Some(shared.to_string()),
-                relocated_from: Vec::new(),
-                relocated_elements: Vec::new(),
-            },
-            INDEX_LOG_SHAPE_DELTA,
-        )
-        .unwrap()
-        .len();
-        eprintln!(
-            "\n  32 items sharing one object key: {before} B -> {after} B ({:.1}% smaller)\n",
-            100.0 * (before - after) as f64 / before as f64
-        );
-        assert!(after < before, "hoisting must shrink the record: {before} -> {after}");
-        let _ = &store;
-    }
 
     #[test]
     fn should_dump_index_catalog_fires_only_past_the_gap() {
@@ -11221,174 +10816,8 @@ mod tests {
         assert_eq!(records.len() as u64, appends, "every append must survive");
     }
 
-    /// What a binary index-log record would actually save, measured on the record the log
-    /// really writes rather than a hand-made one.
-    ///
-    /// The line below is copied verbatim from a 100k-record ingest, so the shape, the string
-    /// lengths and the integer magnitudes are the ones that occur -- parsing it here also
-    /// keeps the current code honest about loading what it wrote. Name shortening has already
-    /// taken this record from 962.8 to 365.5 bytes across four rounds and is asymptotic: what
-    /// is left is the JSON itself -- quotes, braces, commas, and integers spelled in decimal.
-    #[test]
-    fn what_is_left_to_gain_from_a_binary_index_record() {
-        // One block item plus a key-state blob: the common delta the ingest path appends.
-        let line = r#"{"s":1,"q":1,"items":[{"k":"block","rb":545210715,
-            "pk":"string:m:0::0:0:126:0:0","ok":"m:0","mi":"string",
-            "oi":122110326161599232,"pi":0,
-            "a":{"a":0,"l":126,"pi":0,"oi":122110326161599232,
-                 "rs":545210715,"g":0,"b":0},
-            "sz":126,"il":false,"d":false}],
-            "aw":1,"u":true,
-            "ks":[[10,10,115,116,114,105,110,103,58,109,58,48]]}"#;
-        let record: IndexDeltaRecord =
-            serde_json::from_str(line).expect("the record the log writes must still load");
 
-        let json = serde_json::to_vec(&record).unwrap();
-        let today = crate::log_framing::encode_line(&json);
 
-        // struct-as-MAP, matching the served-index container: the array form is positional,
-        // and positional mis-reads a struct that skipped an absent optional -- and the GC's
-        // anchor probe deserializes two fields by NAME out of an arbitrary record, which a
-        // positional encoding makes impossible.
-        let mut packed = Vec::new();
-        let mut serializer = rmp_serde::Serializer::new(&mut packed).with_struct_map();
-        serde::Serialize::serialize(&record, &mut serializer).unwrap();
-        let framed_packed = crate::log_framing::encode_line(&packed);
-
-        let zstd_json = zstd::stream::encode_all(json.as_slice(), 3).unwrap();
-        let zstd_packed = zstd::stream::encode_all(packed.as_slice(), 3).unwrap();
-
-        println!("  framing            {:>5} B", today.len() - json.len());
-        println!("  json (today)       {:>5} B framed {:>5} B", json.len(), today.len());
-        println!(
-            "  msgpack named      {:>5} B framed {:>5} B  ({:.2}x)",
-            packed.len(),
-            framed_packed.len(),
-            today.len() as f64 / framed_packed.len() as f64
-        );
-        println!("  zstd(json)         {:>5} B", zstd_json.len());
-        println!("  zstd(msgpack)      {:>5} B", zstd_packed.len());
-
-        // The round trip has to be exact, or the saving is not a saving.
-        let back: IndexDeltaRecord = rmp_serde::from_slice(&packed).unwrap();
-        assert_eq!(back, record, "msgpack must round-trip the record exactly");
-
-        // And the GC's probe must still find its two fields by name in the binary form,
-        // because GC retains raw payloads and never re-encodes them.
-        #[derive(serde::Deserialize)]
-        struct AnchorProbe {
-            #[serde(rename = "q")]
-            sequence: u64,
-            #[serde(rename = "aw", default)]
-            applied_wal_sequence: Option<u64>,
-        }
-        let probe: AnchorProbe = rmp_serde::from_slice(&packed).unwrap();
-        assert_eq!(probe.sequence, record.sequence);
-        assert_eq!(probe.applied_wal_sequence, record.applied_wal_sequence);
-
-        // Pin the direction, not a brittle exact size: binary must actually be smaller, and
-        // the assertion is paired with a nonzero check so it cannot pass by measuring nothing.
-        assert!(packed.len() > 0, "measured nothing");
-        assert!(
-            packed.len() < json.len(),
-            "binary {} B is not smaller than json {} B",
-            packed.len(),
-            json.len()
-        );
-    }
-
-    /// The decoder sniffs, so one file may hold both shapes -- which is exactly what a log
-    /// written across a rollout looks like. Nothing records which shape a line is; if the
-    /// sniff were wrong this is where it would show.
-    #[test]
-    fn one_log_file_can_hold_both_shapes() {
-        let json_record: IndexDeltaRecord = IndexDeltaRecord {
-            shard_id: 1,
-            sequence: 1,
-            items: vec![block_item(1, "a", false)],
-            meta: None,
-            applied_wal_sequence: Some(1),
-            upsert: false.into(),
-            key_states: Vec::new(),
-            shared_object_key: None,
-            relocated_from: Vec::new(),
-            relocated_elements: Vec::new(),
-        };
-        let binary_record = IndexDeltaRecord {
-            sequence: 2,
-            items: vec![block_item(2, "b", false)],
-            ..json_record.clone()
-        };
-
-        let mut whole_packed = Vec::new();
-        let mut whole_ser = rmp_serde::Serializer::new(&mut whole_packed).with_struct_map();
-        serde::Serialize::serialize(&json_record, &mut whole_ser).unwrap();
-        let mut json_payload =
-            vec![index_container_byte(INDEX_LOG_CODEC_MSGPACK, INDEX_LOG_SHAPE_WHOLE)];
-        json_payload.extend_from_slice(&whole_packed);
-        let mut packed = Vec::new();
-        let mut ser = rmp_serde::Serializer::new(&mut packed).with_struct_map();
-        serde::Serialize::serialize(&binary_record, &mut ser).unwrap();
-        let mut binary_payload =
-            vec![index_container_byte(INDEX_LOG_CODEC_MSGPACK, INDEX_LOG_SHAPE_DELTA)];
-        binary_payload.extend_from_slice(&packed);
-
-        // Framing is independent of the payload shape, so both frame and verify the same way.
-        for payload in [&json_payload, &binary_payload] {
-            let framed = crate::log_framing::encode_line(payload);
-            let back = crate::log_framing::decode_line(&framed[..framed.len() - 1]).unwrap();
-            assert_eq!(back, payload.as_slice(), "framing must not care about the shape");
-        }
-
-        let a: IndexDeltaRecord = decode_index_payload(&json_payload).unwrap();
-        let b: IndexDeltaRecord = decode_index_payload(&binary_payload).unwrap();
-        assert_eq!(a.sequence, 1);
-        assert_eq!(b.sequence, 2);
-        assert_eq!(b.items[0].block_ref_key, "b");
-    }
-
-    /// GC retains the raw payload of a record it keeps, never re-encoding it -- a delta record
-    /// also parses as an IndexLogRecord, so re-serializing would drop its items. A binary
-    /// payload has to survive that path byte-for-byte too.
-    #[test]
-    fn the_anchor_probe_reads_a_binary_record_without_decoding_the_rest() {
-        #[derive(serde::Deserialize)]
-        struct AnchorProbe {
-            #[serde(rename = "q")]
-            sequence: u64,
-            #[serde(rename = "aw", default)]
-            applied_wal_sequence: Option<u64>,
-        }
-
-        let record: IndexDeltaRecord = IndexDeltaRecord {
-            shard_id: 4,
-            sequence: 77,
-            items: vec![block_item(5, "c", false)],
-            meta: None,
-            applied_wal_sequence: Some(31),
-            upsert: true.into(),
-            key_states: Vec::new(),
-            shared_object_key: None,
-            relocated_from: Vec::new(),
-            relocated_elements: Vec::new(),
-        };
-        let mut packed = Vec::new();
-        let mut ser = rmp_serde::Serializer::new(&mut packed).with_struct_map();
-        serde::Serialize::serialize(&record, &mut ser).unwrap();
-        let mut payload =
-            vec![index_container_byte(INDEX_LOG_CODEC_MSGPACK, INDEX_LOG_SHAPE_DELTA)];
-        payload.extend_from_slice(&packed);
-
-        let probe: AnchorProbe = decode_index_payload(&payload).unwrap();
-        assert_eq!(probe.sequence, 77);
-        assert_eq!(probe.applied_wal_sequence, Some(31));
-
-        // And the bytes GC would retain are the bytes it was given.
-        let retained = payload.clone();
-        let again: AnchorProbe = decode_index_payload(&retained).unwrap();
-        assert_eq!(again.sequence, 77);
-        assert_eq!(retained, payload, "GC must retain the payload untouched");
-    }
 
     /// A container written by a newer binary is refused with a clear error rather than
     /// mis-parsed. Silently mis-reading a durable record is the failure worth preventing.
@@ -11409,413 +10838,10 @@ mod tests {
         assert!(matches!(result, Err(IndexLogError::Encoding(_))));
     }
 
-    /// A RECORD THE BINARY ENCODER CANNOT PACK IS AN ERROR, NOT A JSON RECORD NO READER TAKES.
-    ///
-    /// Both encoders used to fall through to JSON when msgpack refused a record, on the stated
-    /// ground that the reader still takes it. This pins that it does not: a bare JSON record
-    /// starts with `{`, which `decode_index_payload` reads as codec 7, and refuses by name. A
-    /// record written that way was framed and checksummed like any other and only failed at the
-    /// next load.
-    ///
-    /// No record type in this tree fails to pack (they all derive `Serialize`), so the failure is
-    /// MADE: `Refuses` serialises fine to a human-readable format and errors on a binary one, which
-    /// is exactly the shape of failure the fallback existed for. It is the only way to drive the
-    /// arm, and the control is the same value through a human-readable serializer succeeding.
-    #[test]
-    fn a_record_the_binary_encoder_cannot_pack_is_refused_not_written_as_unreadable_json() {
-        struct Refuses;
-        impl serde::Serialize for Refuses {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                if serializer.is_human_readable() {
-                    serializer.serialize_str("fine as text")
-                } else {
-                    Err(serde::ser::Error::custom("refused by a binary serializer"))
-                }
-            }
-        }
 
-        // CONTROL: the value is serialisable, so the refusals below are the BINARY encoder's.
-        assert!(serde_json::to_vec(&Refuses).is_ok());
 
-        // ---- the buffer-reusing encoder: an error, and the buffer left EMPTY.
-        let mut out = vec![0xAA; 16];
-        let err = encode_index_payload_into(&Refuses, INDEX_LOG_SHAPE_DELTA, &mut out)
-            .expect_err("a record msgpack refuses was written anyway");
-        assert!(matches!(err, IndexLogError::Encoding(_)), "{err:?}");
-        assert!(out.is_empty(), "a half-written payload was left in the buffer: {out:?}");
 
-        // ---- the allocating encoder.
-        let err = encode_index_payload(&Refuses, INDEX_LOG_SHAPE_DELTA)
-            .expect_err("a record msgpack refuses was written anyway");
-        assert!(matches!(err, IndexLogError::Encoding(_)), "{err:?}");
 
-        // ---- WHY an error beats the fallback: JSON of a record is not readable by this build.
-        let a_record = IndexLogRecord {
-            shard_id: 1,
-            sequence: 2,
-            index: serde_json::Value::Null,
-        };
-        let bare_record = serde_json::to_vec(&a_record).unwrap();
-        assert_eq!(
-            bare_record[0], b'{',
-            "a JSON record starts with the byte the container reads as codec 7"
-        );
-        let refused: Result<IndexLogRecord, _> = decode_index_payload(&bare_record);
-        match refused {
-            Err(IndexLogError::Encoding(message)) => assert!(
-                message.contains('7'),
-                "the reader should refuse a bare JSON record as codec 7: {message}"
-            ),
-            other => panic!("a bare JSON record was read back, so the fallback was safe: {other:?}"),
-        }
-
-        // ---- CONTROL: a record that packs still encodes, in both encoders, with a container byte.
-        let ok = a_record;
-        let mut buffer = Vec::new();
-        encode_index_payload_into(&ok, INDEX_LOG_SHAPE_DELTA, &mut buffer).unwrap();
-        assert_eq!(index_container_parts(buffer[0]), (INDEX_LOG_CODEC_MSGPACK, INDEX_LOG_SHAPE_DELTA));
-        let allocated = encode_index_payload(&ok, INDEX_LOG_SHAPE_DELTA).unwrap();
-        assert_eq!(buffer, allocated);
-    }
-
-    /// NO JSON ENCODE ARM IS LEFT IN THE TWO INDEX-LOG PAYLOAD ENCODERS.
-    ///
-    /// The test above drives the failure; this sees an arm nobody reaches YET. It reads each
-    /// function's own code with comment lines removed, anchored on its declaration up to the next
-    /// function, and its POSITIVE CONTROL is the log's own record reader of legacy lines in this
-    /// file, which calls `serde_json`: a scan that could not see a `serde_json` call at all would
-    /// pass over any encoder.
-    #[test]
-    fn no_json_encode_arm_is_left_in_the_index_log_payload_encoders() {
-        let source = include_str!("index_log.rs");
-        fn body(source: &'static str, from: &str, to: &str) -> String {
-            let start = source
-                .find(from)
-                .unwrap_or_else(|| panic!("no declaration {from}"));
-            let rest = &source[start..];
-            let end = rest[from.len()..]
-                .find(to)
-                .unwrap_or_else(|| panic!("no declaration {to} after {from}"))
-                + from.len();
-            rest[..end]
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        let into = body(
-            source,
-            "pub(crate) fn encode_index_payload_into<",
-            "pub(crate) fn encode_index_payload<",
-        );
-        let alloc = body(
-            source,
-            "pub(crate) fn encode_index_payload<",
-            "pub(crate) fn decode_index_payload<",
-        );
-        for (name, code) in [("encode_index_payload_into", &into), ("encode_index_payload", &alloc)] {
-            assert!(code.len() > 300, "{name}: the scan found almost nothing");
-            assert!(
-                code.contains("rmp_serde::Serializer"),
-                "{name} is not the msgpack encoder this scan thinks it is"
-            );
-            assert!(
-                !code.contains("serde_json"),
-                "{name} still reaches for serde_json: a JSON encode arm survives, and the reader \
-                 refuses what it writes"
-            );
-        }
-        // The control: this file's struct definitions name `serde_json::Value`, so the scan's
-        // notion of "contains serde_json" is demonstrably able to fire on code in this file.
-        let record_def = body(
-            source,
-            "pub struct IndexLogRecord {",
-            "pub enum IndexItemKind {",
-        );
-        assert!(
-            record_def.contains("serde_json::Value"),
-            "the control no longer sees a serde_json use, so this scan could pass over an encoder"
-        );
-    }
-
-    /// An item that omits its default-valued fields still decodes, with those defaults.
-    ///
-    /// This is what makes omitting them safe in ONE step, with no ordering between writers and
-    /// readers. A renamed field or a changed type breaks an old reader -- it meets a name it does
-    /// not know, or a type it refuses. An ABSENT field with `#[serde(default)]` is a case every
-    /// reader already handles, including ones deployed long before this.
-    ///
-    /// So the property to pin is that the fields really do carry defaults, and that a record
-    /// written without them comes back saying the same thing.
-    #[test]
-    fn an_item_missing_its_default_fields_still_decodes() {
-        // A record from a writer that omits everything default-valued.
-        #[derive(serde::Serialize)]
-        struct Sparse {
-            #[serde(rename = "k")]
-            kind: IndexItemKind,
-            #[serde(rename = "rb")]
-            routing_bucket: u32,
-            #[serde(rename = "pk")]
-            block_ref_key: String,
-            #[serde(rename = "ok")]
-            object_key: String,
-            #[serde(rename = "mi")]
-            model_id: String,
-            #[serde(rename = "oi")]
-            object_id: u64,
-        }
-
-        let sparse = Sparse {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: "17665223918442101733".to_string(),
-            object_key: "tenant/7/object/000000123".to_string(),
-            model_id: "string".to_string(),
-            object_id: 12_345,
-        };
-        let encoded = encode_as_map(&sparse, INDEX_LOG_SHAPE_DELTA);
-        let decoded: IndexItem =
-            decode_index_payload(&encoded).expect("an item missing defaults must decode");
-
-        // THE THREE DERIVED SLOTS ARE READ AT THE WIRE, because they are no longer fields.
-        // Their defaults are the subject of this half, and the wire row is where a default
-        // actually lands -- asserting them after the conversion would assert a derivation
-        // instead of the stored value.
-        let sparse_wire: IndexItemWire =
-            decode_index_payload(&encoded).expect("the sparse row must decode as a wire row");
-        assert!(!sparse_wire.in_log, "in_log must default to false when absent");
-        assert_eq!(sparse_wire.block_id, 0, "page_id must default to zero when absent");
-        assert_eq!(sparse_wire.size, 0, "size must default to zero when absent");
-
-        assert!(!decoded.deleted, "deleted must default to false when absent");
-        assert!(
-            decoded.entry.is_none(),
-            "a row that wrote no address has no payload"
-        );
-        assert_eq!(decoded.routing_bucket, 8539, "what WAS written must survive");
-        assert_eq!(decoded.object_key.as_ref(), "tenant/7/object/000000123");
-
-        // And a full item still round-trips: skipping is about what is written, not what is meant.
-        let full = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: "17665223918442101733".to_string(),
-            object_key: "tenant/7/object/000000123".into(),
-            model_id: "string".to_string(),
-            object_id: 12_345,
-            // AN ADDRESS, DELIBERATELY. This half's subject is that a NON-DEFAULT value in each
-            // slot is still written, and the three derived slots only carry non-defaults when
-            // there is an address to derive them from. A length of 4096 and a block id of 7 make
-            // `sz` and `pi` non-default; `il` is then false, because a row holding a block id is
-            // not log-resident. The fixture used to state `block_id: 7` and `in_log: true`
-            // together, which the derivation says cannot both be true.
-            entry: Some(crate::block_store::ElementEntry::from_parts(
-                42, 1_048_576, 4096, Some(7), None,
-            )),
-            deleted: true,
-        };
-        let round_tripped: IndexItem = decode_index_payload(
-            &encode_index_payload(&full, INDEX_LOG_SHAPE_DELTA).expect("encode"),
-        )
-        .expect("decode");
-        // READ AT THE WIRE, for the same reason as the sparse half: these are slots now.
-        let full_wire: IndexItemWire = decode_index_payload(
-            &encode_index_payload(&full, INDEX_LOG_SHAPE_DELTA).expect("encode"),
-        )
-        .expect("decode");
-        assert_eq!(full_wire.block_id, 7, "a set page_id must still be written");
-        assert!(
-            !full_wire.in_log,
-            "a row holding a block id is not log-resident, so this slot is written false"
-        );
-        // `sz` IS THE STRIP SENTINEL. The size equals the address length by construction now, so
-        // the encoder always writes zero here and the reader derives 4096 back from the address.
-        // That is the harvest the conditional strip used to take only when the two agreed.
-        assert_eq!(0, full_wire.size, "the size slot carries the strip sentinel");
-        assert_eq!(
-            4096,
-            round_tripped
-                .entry
-                .as_ref()
-                .expect("the payload survives")
-                .length(),
-            "and the length comes back from the address"
-        );
-        assert!(round_tripped.deleted, "a true deleted must still be written");
-    }
-
-    /// A block handle reads whether it was written as a number or as text.
-    ///
-    /// The handle is a `u64` everywhere but the log, where it is stringified -- 20 bytes of a
-    /// 161-byte item. Moving the writer to the number cannot come first: msgpack refuses a type it
-    /// was not expecting rather than degrading, so a reader that only knows the string shape fails
-    /// outright on a log the new writer produced.
-    ///
-    /// This pins the half that lands first. Readers take both; the writer still emits text.
-    #[test]
-    fn a_block_handle_reads_as_a_number_or_a_string() {
-        // The same field names the item uses, with the handle as a NUMBER -- what a future writer
-        // would produce.
-        #[derive(serde::Serialize)]
-        struct NumericHandle {
-            #[serde(rename = "k")]
-            kind: IndexItemKind,
-            #[serde(rename = "rb")]
-            routing_bucket: u32,
-            #[serde(rename = "pk")]
-            block_ref_key: u64,
-            #[serde(rename = "ok")]
-            object_key: String,
-            #[serde(rename = "mi")]
-            model_id: String,
-            #[serde(rename = "oi")]
-            object_id: u64,
-            #[serde(rename = "pi")]
-            block_id: u64,
-            #[serde(rename = "sz")]
-            size: u64,
-            #[serde(rename = "il")]
-            in_log: bool,
-            #[serde(rename = "d")]
-            deleted: bool,
-        }
-
-        let handle = 17_665_223_918_442_101_733u64;
-        let numeric = NumericHandle {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: handle,
-            object_key: "tenant/7/object/000000123".to_string(),
-            model_id: "string".to_string(),
-            object_id: 12_345,
-            block_id: 7,
-            size: 4096,
-            in_log: false,
-            deleted: false,
-        };
-        let as_number = encode_as_map(&numeric, INDEX_LOG_SHAPE_DELTA);
-        let decoded: IndexItem =
-            decode_index_payload(&as_number).expect("a numeric handle must decode");
-        assert_eq!(
-            decoded.block_ref_key,
-            handle.to_string(),
-            "a handle written as a number must come back as the same handle"
-        );
-        assert_eq!(decoded.routing_bucket, 8539, "the rest of the item must survive too");
-
-        // The text shape still reads, and is still what gets written.
-        let textual = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: handle.to_string(),
-            object_key: "tenant/7/object/000000123".into(),
-            model_id: "string".to_string(),
-            object_id: 12_345,
-            // ADDRESS-LESS BY DESIGN: this fixture measures a floor, so it stays at
-            // the floor. An address would take the row from one nil to a six-slot
-            // array -- bigger, not smaller -- and the size it stated was never
-            // restored, because there was no address to derive it from.
-            entry: None,
-            deleted: false,
-        };
-        let as_text = encode_as_map(&textual, INDEX_LOG_SHAPE_DELTA);
-        let round_tripped: IndexItem = decode_index_payload(&as_text).expect("text must decode");
-        assert_eq!(round_tripped.block_ref_key, handle.to_string());
-
-        // The writer now emits the number, so `as_text` above is ALSO numeric and the two are no
-        // longer a text-vs-number comparison -- they are two different structs. `NumericHandle`
-        // is a hand-rolled mirror that does not skip its false bools, where `IndexItem` does, so
-        // it comes out SEVEN BYTES LARGER despite carrying the same handle. Comparing them was
-        // only ever meaningful while the text penalty outweighed that difference.
-        //
-        // Compare like with like instead: the same item, with a handle that parses as a number
-        // and one of the same length that does not.
-        let mut unparseable = textual.clone();
-        unparseable.block_ref_key = format!("x{}", &handle.to_string()[1..]);
-        assert_eq!(
-            unparseable.block_ref_key.len(),
-            handle.to_string().len(),
-            "the two handles must be the same length or the comparison measures the length"
-        );
-        let as_forced_text =
-            encode_as_map(&unparseable, INDEX_LOG_SHAPE_DELTA);
-        assert!(
-            as_forced_text.len() > as_text.len(),
-            "a handle that parses should be written as a number and be smaller: text {} vs number {}",
-            as_forced_text.len(),
-            as_text.len()
-        );
-        println!(
-            "  HANDLE same item, 20-char handle: as text {} B, as a number {} B (saves {} B a record)",
-            as_forced_text.len(),
-            as_text.len(),
-            as_forced_text.len() - as_text.len()
-        );
-        println!(
-            "  HANDLE text {} B vs number {} B ({} B a record if the writer ever moves)",
-            as_text.len(),
-            as_number.len(),
-            as_text.len().saturating_sub(as_number.len())
-        );
-    }
-
-    /// Stripping the address repeats and putting them back returns the item that went in.
-    ///
-    /// The shape that decides this is the third one: an address whose object id DIFFERS from the
-    /// item's. Stripping must leave it alone, or the restore would overwrite a real value with the
-    /// item's -- silently pointing an index entry at the wrong object. The fourth covers an address
-    /// that never had one, where restore fills from the item, which is what the WAL does too.
-    #[test]
-    fn the_address_repeats_round_trip() {
-        let object_id = 12_345_678_901_234_567u64;
-        let bucket = 8539u32;
-        let build = |address: Option<crate::block_store::ElementEntry>| IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: bucket,
-            block_ref_key: 17_665_223_918_442_101_733u64.to_string(),
-            object_key: "tenant/7/object/000000123".into(),
-            model_id: "string".to_string(),
-            object_id,
-            deleted: false,
-            // The address arrives as the closure's parameter, so it becomes the payload directly
-            // and the `None` case in the table below still builds an address-less row. The three
-            // slots stated here were this address's own derivation.
-            entry: address,
-        };
-        let cases = [
-            ("no address", None),
-            ("address repeats both", Some(crate::block_store::ElementEntry::from_parts(
-                42, 1_048_576, 4096, Some(7), Some(object_id), ))),
-            ("address holds a DIFFERENT object", Some(crate::block_store::ElementEntry::from_parts(
-                42, 0, 0, None, Some(object_id + 1), ))),
-            ("address holds neither", Some(crate::block_store::ElementEntry::from_parts(
-                42, 0, 0, None, None, ))),
-        ];
-
-        for (label, address) in cases {
-            let original = build(address);
-            let mut stripped = original.clone();
-            stripped.strip_address_repeats();
-
-            let payload = encode_index_payload(&stripped, INDEX_LOG_SHAPE_DELTA).expect("encode");
-            let mut back: IndexItem = decode_index_payload(&payload).expect("decode");
-            back.restore_address_repeats();
-
-            match label {
-                // NEITHER IS RESTORED ANY MORE, and there is nothing left to restore: an address
-                // has nowhere to put a routing bucket and nowhere to put an object id. The item's
-                // own fields are the only copy on the wire, which is what the stripping was
-                // arranging for, and `derived_object_id` turns the terms back into the id.
-                "address holds neither" => {
-                    assert!(back.entry.is_some(), "{label}: address survives");
-                    assert_eq!(back.object_id, object_id, "{label}: the item carries the id");
-                    assert_eq!(back.routing_bucket, bucket, "{label}");
-                }
-                _ => assert_eq!(back, original, "{label} did not round-trip"),
-            }
-        }
-    }
 
 
     /// THE TWELVE STORED SLOTS DID NOT MOVE, ASSERTED AS SLOTS AND NOT AS A DIGEST.
@@ -11873,465 +10899,9 @@ mod tests {
     const A_STORED_ROW_THAT_NAMES_ITS_ELEMENT: &str =
         "9c00cd215ba0ac756e67617465642f6861736801a26630000795cf0000002a00100000cd100007c00700c2c2";
 
-    /// A STORED TWELVE-SLOT ROW IS REFUSED, BY NAME, AND THE ELEVEN-SLOT SHAPE LOADS.
-    ///
-    /// # WHAT THIS ARM USED TO SAY, AND WHY ITS SUBJECT INVERTED
-    ///
-    /// It was `a_stored_row_naming_its_element_decodes_and_its_name_is_still_readable`, and it
-    /// asserted the opposite of what is asserted below: that the twelve-slot golden DECODES, that
-    /// the wire row recovers `"f0"` out of slot 5, and that the handle the reader rebuilds from it
-    /// is the page-named spelling. Every one of those was true while the row carried a slot nothing
-    /// read. The slot is gone, the row is eleven slots, and a stored twelve-slot row is now refused
-    /// -- so the arm keeps its fixture and inverts its claim. Kept as one test rather than split
-    /// into "the old one is deleted" and "a new one is added", because the thing worth reading here
-    /// is which way round the statement goes.
-    ///
-    /// # WHAT IT PINS
-    ///
-    ///   1. THE BYTES, UNCHANGED. Twelve slots, slot 5 is `"f0"`, slot 2 is empty. Facts about a
-    ///      stored row, stable forever -- and 3 is what makes 2 load-bearing: the composite handle
-    ///      was stripped, so slot 5 was the element name's ONLY home on a stored row.
-    ///   2. THE REFUSAL, IN BOTH DECODE ARMS AND BY NAME. `IndexItem` and `IndexItemWire` both
-    ///      refuse, the message names BOTH arities, and it is the ARITY that is complained about
-    ///      rather than a type -- a refusal for the wrong reason is not a passing control, and
-    ///      "wrong msgpack marker" would be the decoder tripping over the shift rather than the gate
-    ///      talking.
-    ///   3. NOT HALF-APPLIED. Asserted as `is_err()` on the whole decode, which is the only way a
-    ///      twelve-slot row cannot become an item with a slot invented or dropped.
-    ///   4. THE CONTROL, WHICH IS WHAT STOPS THIS PASSING FOR THE WRONG REASON. The same stored row
-    ///      with slot 5 EXCISED decodes, and decodes as the row it is -- object key, model, address
-    ///      and tombstone flag all intact. A decoder that refused everything would satisfy 2 and 3
-    ///      and fail here.
-    ///   5. AND THE EXCISED FIXTURE IS WHAT THIS BINARY WRITES, byte for byte. That is the
-    ///      load-bearing check on the fixture itself: it says the eleven-slot row below is the
-    ///      production shape and not an arrangement of this test's own, so ten of its eleven slots
-    ///      are still bytes a build stored.
-    #[test]
-    fn a_stored_twelve_slot_row_is_refused_by_arity_and_the_eleven_slot_shape_loads() {
-        let bytes =
-            hex::decode(A_STORED_ROW_THAT_NAMES_ITS_ELEMENT).expect("the golden is valid hex");
-        // A TRUNCATED PASTE IS THE ONE WAY A BYTE LITERAL GOES WRONG IN SILENCE.
-        assert_eq!(
-            44,
-            bytes.len(),
-            "the golden is {} B, not the 44 B that were captured -- the literal has been edited",
-            bytes.len()
-        );
 
-        // (1) READ OFF THE BYTES, as a generic value, so the assertions name POSITIONS and no
-        // struct re-imposes the mapping under test. These three are facts about a stored row and
-        // do not move with this change.
-        let row: serde_json::Value =
-            rmp_serde::from_slice(&bytes).expect("the golden decodes as a generic value");
-        let slots = match &row {
-            serde_json::Value::Array(slots) => slots,
-            other => panic!("the golden is not an array, it is {other:?} -- the log is POSITIONAL"),
-        };
-        assert_eq!(12, slots.len(), "the golden holds {} slots, not 12", slots.len());
-        assert_eq!(
-            Some("f0"),
-            slots[5].as_str(),
-            "slot 5 of the stored row is {:?}, not the element name this fixture exists to hold",
-            slots[5]
-        );
-        assert_eq!(
-            Some(""),
-            slots[2].as_str(),
-            "slot 2 is {:?}; the whole point of this golden is that the composite handle was \
-             cleared, so the element name is not also spelled there",
-            slots[2]
-        );
-        println!("[golden] 12 slots, slot5={:?}, slot2={:?}", slots[5], slots[2]);
 
-        // (2) AND (3) THE REFUSAL, ON THE PATH A LOAD TAKES. `IndexItem` rides
-        // `serde(from = "IndexItemRow")`, so the arity gate is on this decode and nowhere else.
-        let refused = rmp_serde::from_slice::<IndexItem>(&bytes);
-        match &refused {
-            Err(error) => println!("[refused] IndexItem: {error}"),
-            Ok(item) => println!("[refused] IndexItem: ACCEPTED, deleted={}", item.deleted),
-        }
-        let message = refused
-            .expect_err(
-                "a stored TWELVE-slot row decoded into an IndexItem. The row is eleven slots now, \
-                 so accepting a twelve-slot one means a slot was dropped or invented in silence -- \
-                 a store that loads and then cannot be dumped, with no error anywhere",
-            )
-            .to_string();
-        assert!(
-            message.contains("positional slots"),
-            "the row was refused, but not on its ARITY: {message}. A refusal for an unintended \
-             reason is not a passing control -- a shifted slot also fails as a type mismatch, and \
-             THAT failure would survive the arity gate being deleted"
-        );
-        assert!(
-            message.contains("12") && message.contains("11"),
-            "the refusal does not name BOTH arities: {message}. Naming only one leaves whoever \
-             reads a load failure to guess which shape the store is in"
-        );
 
-        // AND THE OTHER ARM, WHICH REFUSES FOR A DIFFERENT REASON AND IS ASSERTED SEPARATELY.
-        // `IndexItemWire` is deserialized by the DERIVE, so it never reaches `IndexItemRow`'s gate:
-        // what refuses it is `rmp_serde` comparing the array header against the slots the visitor
-        // consumed and rejecting the LEFTOVER. Two mechanisms, so two assertions -- folding them
-        // into one loop over a shared message check is how a test comes to assert that both arms
-        // share a gate they do not.
-        let wire = rmp_serde::from_slice::<IndexItemWire>(&bytes);
-        match &wire {
-            Err(error) => println!("[refused] IndexItemWire: {error}"),
-            Ok(_) => println!("[refused] IndexItemWire: ACCEPTED"),
-        }
-        assert!(
-            wire.is_err(),
-            "the wire row accepted twelve slots into eleven fields. rmp_serde refuses a leftover \
-             element, so this means the struct still has a field for the slot"
-        );
-
-        // (4) THE CONTROL: the same stored row, with the slot this step removes EXCISED.
-        let current = the_golden_without_its_element_name();
-        assert_eq!(
-            41,
-            current.len(),
-            "excising a two-character fixstr drops 3 bytes of 44; this is {} B",
-            current.len()
-        );
-        let item: IndexItem = rmp_serde::from_slice(&current)
-            .expect("the eleven-slot shape of the same stored row must load");
-        assert_eq!(
-            "ungated/hash", &*item.object_key,
-            "the eleven-slot row decoded as some other row, so the slots did not simply close up"
-        );
-        assert_eq!("hash", item.model_id, "the model spelling moved with the excision");
-        assert_eq!(8539, item.routing_bucket, "the routing bucket moved with the excision");
-        let address = item.entry.as_ref().expect("the eleven-slot row carries its address");
-        assert_eq!(Some(7), address.block_id(), "the address lost its block id");
-        assert!(!item.deleted, "the captured row is a live row and must stay one");
-        assert!(
-            item.block_ref_key.is_empty(),
-            "slot 2 is the stripped handle and must still arrive empty"
-        );
-
-        // (5) AND IT IS WHAT THE WRITER EMITS. This is what makes the fixture above production
-        // shape rather than this test's own arrangement.
-        let rewritten = rmp_serde::to_vec(&item).expect("re-encode the decoded row");
-        assert_eq!(
-            current,
-            rewritten,
-            "the eleven-slot fixture is not what this binary writes for the row it decodes to. \
-             Excising slot 5 from the stored bytes is supposed to BE the format change, so a \
-             difference here means the writer and this fixture disagree about the current shape"
-        );
-        println!("[current] 11 slots, {} B, byte-identical to what the writer emits", current.len());
-    }
-
-    #[test]
-    fn the_eleven_stored_slots_are_in_order_and_the_three_derived_ones_carry_their_derivation() {
-        let address =
-            crate::block_store::ElementEntry::from_parts(42, 1_048_576, 4096, Some(7), None);
-        let item = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: "17665223918442101733".to_string(),
-            object_key: "tenant/7/object/000000123".into(),
-            model_id: "string".to_string(),
-            object_id: 12_345,
-            entry: Some(address.clone()),
-            deleted: false,
-        };
-
-        // THE POSITIONAL SHAPE. Decoded as a generic value so the ASSERTIONS name positions,
-        // not fields -- a struct would re-impose the very mapping under test.
-        let bytes = rmp_serde::to_vec(&item).expect("encode the row positionally");
-        let row: serde_json::Value =
-            rmp_serde::from_slice(&bytes).expect("the row decodes as a generic value");
-        let slots = match &row {
-            serde_json::Value::Array(slots) => slots,
-            other => panic!("the row is not an array, it is {other:?} -- the log is POSITIONAL"),
-        };
-        assert_eq!(
-            11,
-            slots.len(),
-            "the row has {} slots, not 11. The index log is positional and carries no version, \
-             and the format stamp cannot help because it guards the NAMED served index. A slot \
-             leaving or arriving in the MIDDLE stops stored rows decoding -- by slot typing, not \
-             by any length check -- and one leaving the TAIL used to be worse, because \
-             `serde(default)` filled it in and the row then decoded wrongly in silence. \
-             `IndexItemRow` refuses a row that does not carry INDEX_ITEM_SLOTS slots, so the \
-             tail is loud too; this count is what the writer must keep emitting. ELEVEN since the \
-             element-name slot came off; a twelve here means it has come back.",
-            slots.len(),
-        );
-
-        let u = |at: usize| -> u64 {
-            slots[at].as_u64().unwrap_or_else(|| {
-                panic!("slot {at} is {:?}, which is not an unsigned number", slots[at])
-            })
-        };
-
-        // EVERY DERIVED SLOT MOVED DOWN ONE, WHICH IS WHAT TAKING A SLOT OUT OF THE MIDDLE
-        // MEANS. The positions below were 7, 9, 10 and 11 while the element-name slot sat at 5.
-        // Spelled out rather than left to the reader, because an off-by-one here would assert the
-        // neighbouring slot's derivation and still pass on a row where both happen to be zero.
-        //
-        // Slot 6 is the block id, and it is the ADDRESS'S block id.
-        assert_eq!(
-            address.block_id().unwrap_or_default(),
-            u(6),
-            "slot 6 must carry the address's block id",
-        );
-        // Slot 8 is the size, and it is the STRIP SENTINEL -- always zero, because the size is
-        // derived from the address and so cannot differ from its length.
-        assert_eq!(0, u(8), "slot 8 must carry the strip sentinel");
-        // Slot 9 is the log-resident flag, derived from whether the address names a block.
-        assert_eq!(
-            Some(address.block_id().is_none()),
-            slots[9].as_bool(),
-            "slot 9 must carry `block_id().is_none()`",
-        );
-        // And slot 10 is the tombstone, which is still a field.
-        assert_eq!(Some(false), slots[10].as_bool(), "slot 10 must carry `deleted`");
-
-        // SLOT 5 IS THE OBJECT ID NOW, AND THAT IS THE TRIPWIRE. It held the element name, then a
-        // constant nil, and now the slot is gone and its successor has moved into position 5. A
-        // STRING here means an element name has come back to the row; a NIL here means the
-        // constant-nil slot has come back. Asserting the type of the value that is supposed to be
-        // in the vacated position catches both, which a `slots[5].is_null()` pin could not -- that
-        // pin passed on exactly the shape this step removes.
-        assert_eq!(
-            Some(item.object_id),
-            slots[5].as_u64(),
-            "slot 5 carries {:?}, not the object id that moved into the vacated position. A \
-             string means the element name is back; a nil means the dead slot is back",
-            slots[5]
-        );
-        println!("[slots] 11 positional slots, with 6/8/9 carrying their derivation");
-
-        // AND THE NAMED SHAPE IS NOT THIS ROW'S TO WRITE, which is worth saying because it
-        // looks like an omission. `IndexItem`'s `Serialize` is hand-written and always calls
-        // `serialize_seq(Some(INDEX_ITEM_SLOTS))`, so it ignores `with_struct_map()` -- an item encoded
-        // "as a map" still comes out a sequence. The row is therefore only ever WRITTEN
-        // positionally, and the named shape exists only on the READ side, for rows an older
-        // binary wrote through a derived `Serialize`. Order and arity are what this test holds.
-        let as_map = encode_as_map(&item, INDEX_LOG_SHAPE_DELTA);
-        let still_a_sequence: Result<std::collections::BTreeMap<String, serde_json::Value>, _> =
-            decode_index_payload(&as_map);
-        assert!(
-            still_a_sequence.is_err(),
-            "an item encoded through the map writer came out as a map. Its `Serialize` is \
-             hand-written positional, so this would mean the eleven slots are no longer written \
-             by position -- which is a stored-format change on a log that has no version to \
-             guard it.",
-        );
-        println!("[slots] and the row is written positionally even through the map writer");
-    }
-
-    /// A SIZE CANNOT DISAGREE WITH ITS ADDRESS, AND A STORED DISAGREEMENT IS COUNTED.
-    ///
-    /// # WHAT THIS TEST USED TO SAY, AND WHY ITS SUBJECT IS GONE
-    ///
-    /// It used to say the size strip is CONDITIONAL, and that the condition was the entire
-    /// content of it: `restore_size_repeat` can only put back `address.length`, so a size
-    /// stripped while it was something else is not recoverable -- the reader invents
-    /// `address.length` and cannot tell it did. Its doc recorded that mutation testing found
-    /// exactly that, and that dropping the equality check left the whole index-log and
-    /// block-store suite green.
-    ///
-    /// The size is no longer a field. It is derived from the address wherever it is written, so
-    /// a size that disagrees is not something this crate can construct -- the mutation that test
-    /// was written to kill is now the design.
-    ///
-    /// WHAT MAKES THAT A STRENGTHENING RATHER THAN A DELETED GUARD is the other thing the old
-    /// doc established: every item the engine writes sets `size` to `address.length`, at BOTH
-    /// production construction sites. So the condition protected a case no producer produces,
-    /// and removing the field turns "unproduced" into "unrepresentable". Without that sentence
-    /// the two would be indistinguishable.
-    ///
-    /// # SO THE PURPOSE IS INHERITED, NOT DROPPED
-    ///
-    /// The old test's real worry was a STORED row whose size disagrees, because the reader
-    /// cannot tell. That row is still possible -- an older or foreign writer could have produced
-    /// one -- and the conversion from [`IndexItemWire`] now COUNTS it instead of accepting it in
-    /// silence. Counted and not refused, deliberately: `restore_size_repeat` accepted such a row
-    /// before, so erroring would refuse rows that load today, which is a separate decision with
-    /// its own blast radius.
-    ///
-    /// Driven through a planted MAP row, because the in-memory type can no longer express the
-    /// disagreement. That is a codec-level drive rather than a weakened assertion.
-    #[test]
-    fn a_size_cannot_disagree_with_the_address_and_a_stored_disagreement_is_counted() {
-        let address = crate::block_store::ElementEntry::from_parts(7, 4096, 832, Some(3), None);
-        assert_eq!(832, address.length(), "VACUITY: the fixture address states its length");
-
-        let item = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 1024,
-            block_ref_key: "k".to_string(),
-            object_key: "tenant/1/object/9".into(),
-            model_id: "feature".to_string(),
-            object_id: 0,
-            entry: Some(address.clone()),
-            deleted: false,
-        };
-
-        // ONE: the encoder always writes the strip sentinel, because the size cannot differ from
-        // the length it is derived from. The harvest the conditional strip took only when the two
-        // agreed is now unconditional.
-        let encoded = encode_index_payload(&item, INDEX_LOG_SHAPE_DELTA).expect("encode");
-        let wire: IndexItemWire = decode_index_payload(&encoded).expect("decode as a wire row");
-        assert_eq!(
-            0, wire.size,
-            "the size slot must carry the strip sentinel for every row that has an address",
-        );
-
-        // TWO: and nothing is lost -- the length comes back from the address.
-        let back: IndexItem = decode_index_payload(&encoded).expect("decode");
-        assert_eq!(
-            832,
-            back.entry.as_ref().expect("the payload survives").length(),
-            "the length must come back from the address the row carries",
-        );
-
-        // THREE: a STORED row that disagrees is COUNTED. Planted as a map, because the in-memory
-        // type cannot hold a disagreeing size any more.
-        #[derive(serde::Serialize)]
-        struct PlantedRow {
-            #[serde(rename = "a")]
-            address: Option<crate::block_store::ElementEntry>,
-            #[serde(rename = "sz")]
-            size: u64,
-        }
-        reset_derived_slot_disagreements();
-        assert_eq!(
-            0,
-            derived_slot_disagreements(),
-            "VACUITY: the counter must start at zero or the increment below proves nothing",
-        );
-        let planted = encode_as_map(
-            &PlantedRow { address: Some(address.clone()), size: 999 },
-            INDEX_LOG_SHAPE_DELTA,
-        );
-        assert_ne!(999, address.length(), "the planted case only exists while these differ");
-        let _decoded: IndexItem =
-            decode_index_payload(&planted).expect("a disagreeing row still decodes");
-        assert!(
-            derived_slot_disagreements() >= 1,
-            "a stored size that disagrees with its address was accepted in silence; the counter \
-             is the only thing that now notices what the conditional strip used to protect",
-        );
-        println!(
-            "[derived-slots] a planted stored disagreement was counted: {}",
-            derived_slot_disagreements()
-        );
-    }
-
-    /// A NAMED STORED ROW THAT NAMES ITS ELEMENT IS REFUSED, NOT SILENTLY IGNORED.
-    ///
-    /// # WHAT THIS ARM USED TO BE, AND WHY THE SUBJECT INVERTED
-    ///
-    /// `a_stored_element_name_is_counted_when_it_is_dropped_and_a_nil_slot_is_not`. The element
-    /// name was still READ off a stored row and then dropped, because `IndexItem` had no field for
-    /// it, and `STORED_ELEMENT_NAMES_DROPPED` existed so the drop was not invisible. Its three
-    /// conversions of a named row and two of a nil row counted to exactly 3, and that count was the
-    /// whole test.
-    ///
-    /// THE SLOT IS GONE NOW AND SO IS THE COUNTER. A detector for a silent drop is only worth
-    /// having while the drop is possible; what replaces it is a REFUSAL, and this arm drives the
-    /// half of that refusal an arity check cannot see.
-    ///
-    /// # THE DEFECT IT CLOSES, WHICH IS A SERDE DEFAULT AND NOT A MISTAKE ANYONE MADE
-    ///
-    /// A derived `Deserialize` IGNORES a key it has no field for. The positional arm is refused by
-    /// arity in [`IndexItemRow`] -- twelve slots against eleven, named in the message -- but a MAP
-    /// has no arity. Without `deny_unknown_fields` on [`IndexItemWire`], a stored row written as a
-    /// named map by a binary that still had the field would decode with its `"c"` thrown away and
-    /// nothing anywhere would say so: an index that loads and then cannot be dumped. So the
-    /// strictness is declared on the struct, and this is what proves it fires.
-    ///
-    /// # THE CONTROLS, WHICH ARE WHAT MAKE THE REFUSAL MEAN WHAT IT SAYS
-    ///
-    ///   * THE SAME MAP WITHOUT THE KEY MUST LOAD, and must load as the row it is. A struct that
-    ///     refused every map would satisfy the subject and fail here, and that is the failure mode
-    ///     a blanket `deny_unknown_fields` could actually have: the named arm is the one the
-    ///     compatibility arms in this file build their fixtures through.
-    ///   * THE REFUSAL MUST NAME THE KEY. "unknown field" alone would be satisfied by a typo in
-    ///     the fixture; the message has to say which key, or this arm cannot tell a closed door
-    ///     from a misspelled one.
-    ///   * AND THE TWO PLANTED ROWS MUST DIFFER, or the control is the subject.
-    #[test]
-    fn a_named_stored_row_that_names_its_element_is_refused_rather_than_ignored() {
-        // Planted as a MAP, because no writer left in this binary can build a row that names an
-        // element -- the field it would have come from is gone, and so is the slot.
-        #[derive(serde::Serialize)]
-        struct PlantedRow {
-            #[serde(rename = "ok")]
-            object_key: std::sync::Arc<str>,
-            #[serde(rename = "mi")]
-            model_id: String,
-            #[serde(rename = "c", skip_serializing_if = "Option::is_none")]
-            element_name: Option<std::sync::Arc<str>>,
-        }
-        let plant = |named: Option<&str>| {
-            encode_as_map(
-                &PlantedRow {
-                    object_key: "tenant/1/object/9".into(),
-                    model_id: "feature".to_string(),
-                    element_name: named.map(std::sync::Arc::from),
-                },
-                INDEX_LOG_SHAPE_DELTA,
-            )
-        };
-        let names_the_element = plant(Some("f0"));
-        let names_nothing = plant(None);
-        assert_ne!(
-            names_the_element, names_nothing,
-            "the two planted rows are the same bytes, so the control is the subject"
-        );
-
-        // THE CONTROL FIRST, so a blanket refusal is ruled out before the refusal is read as a
-        // gate. Both halves: it decodes, AND it decodes as the row that was planted.
-        let tolerated: IndexItem = decode_index_payload(&names_nothing)
-            .expect("a named row carrying no element name must still load -- that tolerance is \
-                     what the aliases on IndexItemWire are for, and the compatibility arms in \
-                     this file build their fixtures through it");
-        assert_eq!(
-            "tenant/1/object/9", &*tolerated.object_key,
-            "the tolerated row decoded as something else, so this control says nothing"
-        );
-        assert_eq!("feature", tolerated.model_id, "the tolerated row lost its model spelling");
-        println!("[named] a map with no element name still loads");
-
-        // THE SUBJECT, ON BOTH DECODE TYPES, because `IndexItem` rides `serde(from)` over the wire
-        // row and `deny_unknown_fields` sits on the wire row -- so the refusal has to be shown
-        // arriving at the type a load actually asks for, not only at the one that declares it.
-        for what in ["IndexItem", "IndexItemWire"] {
-            let message = match what {
-                "IndexItem" => decode_index_payload::<IndexItem>(&names_the_element)
-                    .err()
-                    .map(|error| error.to_string()),
-                _ => decode_index_payload::<IndexItemWire>(&names_the_element)
-                    .err()
-                    .map(|error| error.to_string()),
-            };
-            let Some(message) = message else {
-                panic!(
-                    "a named stored row carrying an element name decoded into {what} with the key \
-                     THROWN AWAY. A serde derive ignores an unknown key, so this is the silent \
-                     drop `deny_unknown_fields` exists to stop: the store loads and then cannot be \
-                     dumped, with no error anywhere"
-                );
-            };
-            println!("[named] {what} refused: {message}");
-            assert!(
-                message.contains("unknown field"),
-                "{what} refused the row, but not as an unknown field: {message}. A refusal for an \
-                 unintended reason is not a passing control"
-            );
-            assert!(
-                message.contains("`c`"),
-                "the refusal does not name the key it refused: {message}. Without the key named, \
-                 a misspelled fixture is indistinguishable from the gate firing"
-            );
-        }
-    }
 
     /// `budget_exhausted` is a claim about what is LEFT OVER, and the boundary is the claim.
     ///
@@ -12390,1017 +10960,20 @@ flag exists to say",
         );
     }
 
-    /// What the address repeats costs, per index item.
-    ///
-    /// `BlockAddress` carries `object_id` and `routing_bucket`, and the item carries both again as
-    /// its own fields. For a block belonging to one object they hold the same value, so the pair is
-    /// written twice per item. The WAL side already strips that on its way to protobuf --
-    /// `item_to_proto` drops the address's object id when it repeats the item's, and says why --
-    /// and this measures whether the index log is paying what the WAL stopped paying.
-    #[test]
-    #[ignore]
-    fn what_the_address_repeats_costs() {
-        let object_id = 12_345_678_901_234_567u64;
-        let bucket = 8539u32;
-        let item = |address: Option<crate::block_store::ElementEntry>| IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: bucket,
-            block_ref_key: 17_665_223_918_442_101_733u64.to_string(),
-            object_key: "tenant/7/object/000000123".into(),
-            model_id: "string".to_string(),
-            object_id,
-            deleted: false,
-            // The address arrives as the closure's parameter, so it becomes the payload directly
-            // and the `None` case in the table below still builds an address-less row. The three
-            // slots stated here were this address's own derivation.
-            entry: address,
-        };
-
-        // As written today: the address repeats the item's object id and routing bucket.
-        let repeats = item(Some(crate::block_store::ElementEntry::from_parts(
-            42, 1_048_576, 4096, Some(7), Some(object_id),
-        )));
-        // The same address with the two the item already states left out.
-        let deduped = item(Some(crate::block_store::ElementEntry::from_parts(
-            42, 1_048_576, 4096, Some(7), None,
-        )));
-
-        let a = encode_index_payload(&repeats, INDEX_LOG_SHAPE_DELTA).expect("encode").len();
-        let b = encode_index_payload(&deduped, INDEX_LOG_SHAPE_DELTA).expect("encode").len();
-        println!(
-            "  REPEATS item {a} B with the repeats, {b} B without -- {} B, {:.1}% of the item",
-            a - b,
-            100.0 * (a - b) as f64 / a as f64,
-        );
-        assert!(a >= b, "dropping fields cannot make it larger");
-    }
-
-    /// What an index-log item is actually made of, field by field.
-    ///
-    /// The whole record measures 233 bytes on a real ingest. Before proposing to narrow anything,
-    /// find out which field is paying for it -- a guess about which one dominates is how the last
-    /// three measurements in this area went wrong.
-    ///
-    /// Measured by encoding the item, then encoding it again with one field cleared, and taking
-    /// the difference. That prices each field in the SHAPE THE LOG ACTUALLY WRITES rather than in
-    /// the size of the Rust type.
-    #[test]
-    #[ignore]
-    fn what_an_index_item_is_made_of() {
-        let full = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: 17_665_223_918_442_101_733u64.to_string(),
-            object_key: "tenant/7/object/000000123".into(),
-            model_id: "string".to_string(),
-            object_id: 12_345_678_901_234_567u64,
-            // The three slots this used to state were its own derivation; the codec
-            // computes them where they are written.
-            entry: Some(crate::block_store::ElementEntry::from_parts(
-                42, 1_048_576, 4096, Some(7), Some(12_345_678_901_234_567),
-            )),
-            deleted: false,
-        };
-
-        let whole = encode_index_payload(&full, INDEX_LOG_SHAPE_DELTA).expect("encode").len();
-        let price = |label: &str, mut cleared: IndexItem| {
-            let without = encode_index_payload(&cleared, INDEX_LOG_SHAPE_DELTA).expect("encode").len();
-            let _ = &mut cleared;
-            println!(
-                "    ITEMFIELD {label:<14} {:>4} B ({:>4.1}% of {whole})",
-                whole.saturating_sub(without),
-                100.0 * whole.saturating_sub(without) as f64 / whole as f64
-            );
-        };
-
-        println!("  ITEM whole record {whole} B");
-        price("address", IndexItem { entry: None, ..full.clone() });
-        price("object_key", IndexItem { object_key: empty_object_key(), ..full.clone() });
-        price("page_ref_key", IndexItem { block_ref_key: String::new(), ..full.clone() });
-        price("model_id", IndexItem { model_id: String::new(), ..full.clone() });
-        price("object_id", IndexItem { object_id: 0, ..full.clone() });
-
-        assert!(whole > 0, "the probe must encode something");
-    }
-
-    /// WHAT EVERY BYTE OF AN INDEX ITEM IS SPENT ON, AS ARITHMETIC RATHER THAN AS A LITERAL.
-    ///
-    /// Two reconstructions, and each one is a SUM THAT HAS TO CLOSE. Neither restates a width:
-    /// the literals stay where they belong -- at the declaration, as a `const` assertion, and in
-    /// `engine::tests::per_item_byte_budget` -- and this says WHY each number is the number it is,
-    /// so a field that moves fails here with the group it moved out of.
-    ///
-    ///   * RESIDENT. The declared fields in TWO GROUPS -- the eight-aligned ones, and the tail the
-    ///     aligner rounds up -- plus the proof that each field is really in the group this test
-    ///     puts it in. A decomposition that only adds up is satisfied by a field counted in the
-    ///     wrong group and a compensating error elsewhere; asserting each member's own alignment
-    ///     is what makes the split a statement rather than a coincidence.
-    ///
-    ///   * WIRE. A msgpack array is a header followed by its elements CONCATENATED, so the twelve
-    ///     slot encodings sum to the row EXACTLY, and the test asserts they do. Each slot is
-    ///     priced by encoding its own value through the same adapter the row's `Serialize` uses.
-    ///
-    /// WHY NOT THE DIFFERENCE METHOD, AND THE SIZE OF THE ERROR IT MAKES.
-    /// `what_an_index_item_is_made_of` above clears one field and subtracts. Under a POSITIONAL
-    /// encoding that does not price the slot: clearing a field writes `nil` or an empty string in
-    /// the slot it already had, so the difference is value-minus-placeholder and the slot itself --
-    /// which is what a format break would have to remove -- is never priced at all. Run both and
-    /// the gap is exactly that placeholder: the difference probe prices the address slot at 15 B
-    /// where it is 16, one byte of `nil` short, and prices `model_id` at 0 B for a slot that costs
-    /// 1 -- a field it reports as free. The two probes answer different questions and the
-    /// difference one reads like this one, which is the whole reason for saying so here.
-    ///
-    /// AND THE RESIDENT NUMBER IS NOT A PER-CORPUS COST, which is the thing most likely to be read
-    /// off this test wrongly. This struct is per CHANGED BLOCK PER APPEND and transient: it is
-    /// built, stripped, encoded and dropped inside one append, so what it costs at any moment is
-    /// bounded by the BATCH, not by the store. `engine::tests::per_item_byte_budget`'s own corpus
-    /// ranking is the evidence -- it measures eight structures at two corpus sizes and this one is
-    /// not among them, because there is no corpus count to measure. The durable per-item cost of an
-    /// index item is the WIRE row below, and that is the number a footprint argument wants.
-    #[test]
-    fn what_every_byte_of_an_index_item_is_spent_on() {
-        use std::mem::{align_of, size_of};
-
-        // ------------------------------------------------------------------
-        // RESIDENT
-        // ------------------------------------------------------------------
-        let align = align_of::<IndexItem>();
-        assert_eq!(8, align, "the groups below are an eight-aligned split");
-
-        // Each member of the first group must actually BE eight-aligned, or it does not belong
-        // to it and the split is a fiction that happens to add up.
-        for (name, member) in [
-            ("String", align_of::<String>()),
-            ("Option<String>", align_of::<Option<String>>()),
-            ("Arc<str>", align_of::<std::sync::Arc<str>>()),
-            (
-                "Option<Arc<str>>",
-                align_of::<Option<std::sync::Arc<str>>>(),
-            ),
-            (
-                "Option<ElementEntry>",
-                align_of::<Option<crate::block_store::ElementEntry>>(),
-            ),
-            ("u64", align_of::<u64>()),
-        ] {
-            assert_eq!(
-                align, member,
-                "{name} is counted in the eight-aligned group and is {member}-aligned",
-            );
-        }
-        for (name, member) in [
-            ("u32", align_of::<u32>()),
-            ("IndexItemKind", align_of::<IndexItemKind>()),
-            ("bool", align_of::<bool>()),
-        ] {
-            assert!(
-                member < align,
-                "{name} is counted in the rounded tail and is {member}-aligned, which puts it in \
-                 the other group",
-            );
-        }
-
-        //   block_ref_key, model_id             : String                (2 x 24)
-        //   object_key                          : Arc<str>              (16, a thin pointer and a
-        //                                          length, shared with the resident entry)
-        //   address                             : Option<BlockAddress>  (24: a 16-byte address
-        //                                          with no niche, so the discriminant costs a word)
-        //   object_id                           : u64                   (1 x 8)
-        //
-        // TWO WORDS LEFT THIS GROUP. `block_id` and `size` were derivations of the address --
-        // `address.block_id()` and `address.length()` -- so they are computed where they are
-        // written instead of stored beside it. The payload that replaced the address is the same
-        // width: `Option<ElementEntry>` is 24, exactly what `Option<BlockAddress>` was.
-        // TWO WORDS LEFT THIS GROUP, AND THE PRICE IS THE DISTANCE. The element name was an
-        // `Option<Arc<str>>`, and `Arc<str>` is a FAT pointer, so the option cost two whole words
-        // with its discriminant in the pointer's niche. 112 -> 96, which with the 8-byte tail is
-        // the struct's 104. The TERM IS REMOVED rather than the total adjusted, so the sum is
-        // still reconstructed from the types and still fails naming the group a field left.
-        let eight_aligned = 2 * size_of::<String>()
-            + size_of::<std::sync::Arc<str>>()
-            + size_of::<Option<crate::block_store::ElementEntry>>()
-            + size_of::<u64>();
-        //   routing_bucket : u32            (4)
-        //   kind           : IndexItemKind  (1, a three-variant enum with no payload)
-        //   deleted        : bool           (1)
-        //
-        // `in_log` left this group with the other two: it was `address.block_id().is_none()`.
-        let tail = size_of::<u32>() + size_of::<IndexItemKind>() + size_of::<bool>();
-        let rounded_tail = (tail + align - 1) / align * align;
-
-        println!("=== IndexItem, resident ===");
-        println!("  eight-aligned group {eight_aligned:>4} B");
-        println!("  tail                {tail:>4} B -> {rounded_tail} rounded");
-        println!("  total               {:>4} B", size_of::<IndexItem>());
-
-        assert_eq!(
-            96, eight_aligned,
-            "the eight-aligned group is {eight_aligned} B, not 96 -- a field entered or left it",
-        );
-        // THE STEP IS ASSERTED AS A DISTANCE, not left as two numbers in a comment. This group was
-        // 112 while the row named its element, and the sixteen bytes that left are exactly what an
-        // `Option<Arc<str>>` costs -- so the identity below holds only while THAT is the width that
-        // left. A later change taking something else out of this group breaks it rather than
-        // quietly inheriting the number.
-        assert_eq!(
-            112,
-            eight_aligned + size_of::<Option<std::sync::Arc<str>>>(),
-            "the group plus the element name's own width is {}, not the 112 it was before the name \
-             came off -- so 96 was not reached by removing an `Option<Arc<str>>`",
-            eight_aligned + size_of::<Option<std::sync::Arc<str>>>(),
-        );
-        assert_eq!(6, tail, "the tail is {tail} B of field, not 6");
-        assert_eq!(8, rounded_tail, "the tail rounds to {rounded_tail}, not 8");
-        assert_eq!(
-            eight_aligned + rounded_tail,
-            size_of::<IndexItem>(),
-            "the groups add to {} and the struct is {} -- the field list here has drifted from \
-             the declaration",
-            eight_aligned + rounded_tail,
-            size_of::<IndexItem>(),
-        );
-
-        // THE TWO SPARE BYTES, AND THEY ARE THE WHOLE VERDICT ON NARROWING THIS STRUCT.
-        //
-        // The tail holds 6 bytes of field in the 8 the aligner gives it -- it was 7 before
-        // `in_log` left. So: a field of up to TWO BYTES added to the tail is FREE, and EVERY
-        // narrowing of a tail field is worth EXACTLY ZERO -- `routing_bucket` at 16 bits leaves a
-        // 4-byte tail that rounds straight back to 8, and deleting `kind` and `deleted` outright
-        // leaves 4 and still rounds to 8. Shedding eight bytes means taking a WHOLE WORD out of
-        // the eight-aligned group, or emptying the tail completely -- all three of its fields,
-        // for one word.
-        assert_eq!(
-            2,
-            rounded_tail - tail,
-            "the tail has {} spare bytes, not 2; the narrowing verdict above is derived from \
-             there being exactly two, which is what `in_log` leaving the tail bought",
-            rounded_tail - tail,
-        );
-
-        // ------------------------------------------------------------------
-        // WIRE
-        // ------------------------------------------------------------------
-        // The adapters the row's `Serialize` wraps three of its slots in. Re-declared here rather
-        // than shared, because the point is to price what the row writes: if either copy drifts,
-        // the closing assertion below stops summing to the row.
-        struct Kind<'a>(&'a IndexItemKind);
-        impl serde::Serialize for Kind<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                item_kind_as_number(self.0, s)
-            }
-        }
-        struct Handle<'a>(&'a str);
-        impl serde::Serialize for Handle<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                block_ref_key_as_number_when_it_is_one(self.0, s)
-            }
-        }
-        struct Model<'a>(&'a str);
-        impl serde::Serialize for Model<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                model_id_as_number_when_it_is_known(self.0, s)
-            }
-        }
-        fn one<T: serde::Serialize>(value: &T) -> usize {
-            rmp_serde::to_vec(value).expect("encode one slot").len()
-        }
-
-        let shard: ShardId = 7;
-        let address = crate::block_store::ElementEntry::from_parts(42, 1_048_576, 4096, Some(7), None);
-        let object_key = "tenant/7/object/000000123".to_string();
-        let model_id = "string".to_string();
-        let mut item = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: block_ref_key_from_parts(
-                &model_id,
-                &object_key,
-                None,
-                address.block_slab_id(),
-                address.offset(),
-                address.length(),
-                address.block_id().unwrap_or_default(),
-                address.generation().unwrap_or_default(),
-            ),
-            object_key: object_key.clone().into(),
-            model_id: model_id.clone(),
-            object_id: crate::engine::hashing::stable_block_object_id(shard, &model_id, &object_key),
-            // The three slots this used to state were its own derivation; the codec
-            // computes them where they are written.
-            entry: Some(address.clone()),
-            deleted: false,
-        };
-
-        // THE THREE DERIVED SLOTS, as the serializer computes them. Defined once so both
-        // tables and the sentinel assertion price the same expressions the encoder uses.
-        fn slot_block_id(item: &IndexItem) -> u64 {
-            item.entry
-                .as_ref()
-                .and_then(|entry| entry.block_id())
-                .unwrap_or_default()
-        }
-        fn slot_address(item: &IndexItem) -> Option<&crate::block_store::ElementEntry> {
-            item.entry.as_ref()
-        }
-        fn slot_in_log(item: &IndexItem) -> bool {
-            item.entry
-                .as_ref()
-                .map(|entry| entry.log_resident())
-                .unwrap_or(false)
-        }
-        fn slot_size_written(_item: &IndexItem) -> u64 {
-            0
-        }
-
-        // THE UNSTRIPPED ROW FIRST, so each strip is priced against the row that carries it.
-        let before: Vec<(&str, usize)> = vec![
-            ("kind", one(&Kind(&item.kind))),
-            ("routing_bucket", one(&item.routing_bucket)),
-            ("block handle", one(&Handle(&item.block_ref_key))),
-            ("object_key", one(&item.object_key)),
-            ("model", one(&Model(&item.model_id))),
-            // THE ELEMENT-NAME SLOT IS NOT PRICED BECAUSE IT IS NOT WRITTEN. It stood here at
-            // position 5, priced as the constant nil the encoder put in it -- one byte on every
-            // row of every kind, which is exactly what this table is for showing. The slot is gone
-            // and the row is eleven slots, so the line comes out: a table that priced a slot the
-            // writer does not emit would not sum to the row, and the closing assertions below are
-            // what would catch that.
-            ("object_id", one(&item.object_id)),
-            // THE THREE DERIVED SLOTS, priced as the SERIALIZER writes them. They are no longer
-            // fields, but all eleven slots are still on the wire, so this stays a measurement of
-            // the row rather than of the struct. `size` is the strip sentinel and so always zero.
-            ("block_id", one(&slot_block_id(&item))),
-            ("address", one(&slot_address(&item))),
-            ("size", one(&0u64)),
-            ("in_log", one(&slot_in_log(&item))),
-            ("deleted", one(&item.deleted)),
-        ];
-        let unstripped = rmp_serde::to_vec(&item).expect("encode the row").len();
-
-        // POSITIVE CONTROLS. Each strip has to actually FIRE on this row, or the "after" column
-        // below is the cost of a writer that gave up, which reads identically to a cheap one.
-        item.strip_block_ref_key_repeat();
-        assert!(
-            item.block_ref_key.is_empty(),
-            "the composite-handle strip did not fire, so this row is not the shape the writer emits",
-        );
-        item.strip_size_repeat();
-        // THE SENTINEL IS UNCONDITIONAL. The size is derived from the address, so it cannot
-        // differ from the length and the encoder always writes zero. What used to be a
-        // conditional that had to be shown firing is now a property of the type.
-        assert_eq!(
-            0,
-            slot_size_written(&item),
-            "the size slot must carry the strip sentinel",
-        );
-        item.strip_address_repeats();
-        item.strip_object_id_repeat(shard);
-        assert_eq!(0, item.object_id, "the object-id strip did not fire");
-
-        let after: Vec<(&str, usize)> = vec![
-            ("kind", one(&Kind(&item.kind))),
-            ("routing_bucket", one(&item.routing_bucket)),
-            ("block handle", one(&Handle(&item.block_ref_key))),
-            ("object_key", one(&item.object_key)),
-            ("model", one(&Model(&item.model_id))),
-            // THE ELEMENT-NAME SLOT IS NOT PRICED BECAUSE IT IS NOT WRITTEN. It stood here at
-            // position 5, priced as the constant nil the encoder put in it -- one byte on every
-            // row of every kind, which is exactly what this table is for showing. The slot is gone
-            // and the row is eleven slots, so the line comes out: a table that priced a slot the
-            // writer does not emit would not sum to the row, and the closing assertions below are
-            // what would catch that.
-            ("object_id", one(&item.object_id)),
-            // THE THREE DERIVED SLOTS, priced as the SERIALIZER writes them. They are no longer
-            // fields, but all eleven slots are still on the wire, so this stays a measurement of
-            // the row rather than of the struct. `size` is the strip sentinel and so always zero.
-            ("block_id", one(&slot_block_id(&item))),
-            ("address", one(&slot_address(&item))),
-            ("size", one(&0u64)),
-            ("in_log", one(&slot_in_log(&item))),
-            ("deleted", one(&item.deleted)),
-        ];
-        let stripped = rmp_serde::to_vec(&item).expect("encode the row").len();
-
-        // An eleven-element array is one header byte (`0x9b`, fixarray) and then the elements.
-        const ARRAY_HEADER: usize = 1;
-        let sum_before: usize = before.iter().map(|slot| slot.1).sum();
-        let sum_after: usize = after.iter().map(|slot| slot.1).sum();
-
-        println!("=== IndexItem, on the wire: 11 positional slots ===");
-        println!("  {:<16} {:>9} {:>9}", "slot", "written", "stripped");
-        for (index, (name, bytes)) in before.iter().enumerate() {
-            println!("  {name:<16} {bytes:>9} {:>9}", after[index].1);
-        }
-        println!("  {:<16} {ARRAY_HEADER:>9} {ARRAY_HEADER:>9}", "array header");
-        println!(
-            "  {:<16} {:>9} {:>9}",
-            "ROW",
-            ARRAY_HEADER + sum_before,
-            ARRAY_HEADER + sum_after
-        );
-
-        // THE CLOSING ASSERTIONS. These are what make the table a decomposition: if any slot were
-        // priced through the wrong adapter, or a slot were missing from the list, the sum would
-        // not be the row.
-        assert_eq!(
-            ARRAY_HEADER + sum_before,
-            unstripped,
-            "the eleven slot sizes sum to {} and the written row is {unstripped} B",
-            ARRAY_HEADER + sum_before,
-        );
-        assert_eq!(
-            ARRAY_HEADER + sum_after,
-            stripped,
-            "the eleven slot sizes sum to {} and the stripped row is {stripped} B",
-            ARRAY_HEADER + sum_after,
-        );
-        assert_eq!(
-            INDEX_ITEM_SLOTS,
-            before.len(),
-            "the row writes {INDEX_ITEM_SLOTS} slots; this table prices {}",
-            before.len(),
-        );
-        assert!(
-            stripped < unstripped,
-            "the strips are supposed to make the row SMALLER: {unstripped} -> {stripped}",
-        );
-    }
-
-    /// WHAT AN INDEX ITEM COSTS PER APPEND, AT THREE BATCH SIZES.
-    ///
-    /// The row is not the whole story and the record is not the row: a delta record carries an
-    /// envelope -- shard, sequence, meta, the key states, the hoisted object key -- that a batch
-    /// of one pays in full and a batch of thirty-two divides. So the per-item figure is the
-    /// MARGINAL one, read off the slope between batch sizes, and a single batch size cannot tell
-    /// an envelope from an item.
-    ///
-    /// THREE SIZES AND NOT TWO, because two points fit any line. The slope between 1 and 8 and
-    /// the slope between 8 and 32 have to agree, or the thing being measured is not per-item.
-    #[test]
-    fn what_an_index_item_costs_per_append_at_three_batch_sizes() {
-        let shard: ShardId = 7;
-        let mut measured: Vec<(usize, usize)> = Vec::new();
-        for count in [1usize, 8, 32] {
-            let items: Vec<IndexItem> = (0..count)
-                .map(|index| {
-                    let object_key = format!("tenant/7/object/{index:09}");
-                    let model_id = "string".to_string();
-                    let address = crate::block_store::ElementEntry::from_parts(
-                        42,
-                        1_048_576 + index as u64 * 4096,
-                        4096,
-                        Some(index as u64),
-                        None,
-                    );
-                    let mut item = IndexItem {
-                        kind: IndexItemKind::Block,
-                        routing_bucket: 8539,
-                        block_ref_key: block_ref_key_from_parts(
-                            &model_id,
-                            &object_key,
-                            None,
-                            address.block_slab_id(),
-                            address.offset(),
-                            address.length(),
-                            address.block_id().unwrap_or_default(),
-                            address.generation().unwrap_or_default(),
-                        ),
-                        object_key: object_key.clone().into(),
-                        model_id: model_id.clone(),
-                        object_id: crate::engine::hashing::stable_block_object_id(
-                            shard, &model_id, &object_key,
-                        ),
-                        // The three slots this used to state were its own derivation; the codec
-                        // computes them where they are written.
-                        entry: Some(address.clone()),
-                        deleted: false,
-                    };
-                    item.strip_block_ref_key_repeat();
-                    item.strip_size_repeat();
-                    item.strip_address_repeats();
-                    item.strip_object_id_repeat(shard);
-                    assert!(
-                        item.block_ref_key.is_empty(),
-                        "the handle strip must fire, or this measures an unstripped writer",
-                    );
-                    item
-                })
-                .collect();
-            let record: IndexDeltaRecord = IndexDeltaRecord {
-                shard_id: shard,
-                sequence: 1,
-                items,
-                meta: None,
-                applied_wal_sequence: Some(1),
-                upsert: true.into(),
-                key_states: Vec::new(),
-                shared_object_key: None,
-                relocated_from: Vec::new(),
-                relocated_elements: Vec::new(),
-            };
-            // The payload WITHOUT compression, so the figure is the record's own shape rather
-            // than zstd's opinion of this fixture's repetitiveness.
-            let bytes = rmp_serde::to_vec(&record).expect("encode the record").len();
-            measured.push((count, bytes));
-        }
-
-        println!("=== a delta record, by batch size ===");
-        for (count, bytes) in &measured {
-            println!(
-                "  {count:>3} items {bytes:>6} B  ({:>6.1} B/item all-in)",
-                *bytes as f64 / *count as f64
-            );
-        }
-        let (small, small_bytes) = measured[0];
-        let (mid, mid_bytes) = measured[1];
-        let (large, large_bytes) = measured[2];
-        let slope_low = (mid_bytes - small_bytes) as f64 / (mid - small) as f64;
-        let slope_high = (large_bytes - mid_bytes) as f64 / (large - mid) as f64;
-        println!("  marginal {slope_low:.2} B/item over 1..8, {slope_high:.2} B/item over 8..32");
-
-        assert!(
-            (slope_low - slope_high).abs() < 4.0,
-            "the two slopes are {slope_low:.2} and {slope_high:.2} B/item -- a per-item cost has \
-             one slope, so something here scales with the record and not with the items",
-        );
-        assert!(
-            slope_high > 0.0,
-            "a record carrying more items must be larger",
-        );
-    }
-
-    /// WHAT THE REMAINING NARROWING MECHANISMS ARE WORTH ON A DELTA ROW, MEASURED.
-    ///
-    /// `what_every_byte_of_an_index_item_is_spent_on` prices the row a writer emits for items
-    /// that each name a DIFFERENT object: 119 B unstripped, 55 B stripped. That is the worst
-    /// case and not the common one. A write that touches several blocks almost always touches
-    /// several blocks OF ONE OBJECT, and then a sixth harvest fires that the per-slot table
-    /// cannot show, because it lives on the RECORD and not on the item: the writer hoists the
-    /// object key to `IndexDeltaRecord::shared_object_key` and blanks every copy. The object key
-    /// is 26 of those 55 bytes, so the common row is a different number and this measures it.
-    ///
-    /// Then each mechanism still on the table is priced as a MEASURED re-encode of that row,
-    /// not as arithmetic over the slot widths. The widths do not predict the encoding: this is
-    /// msgpack, which writes the smallest form of a VALUE and is indifferent to the Rust type
-    /// the value came out of. That single fact kills the first candidate outright, and only a
-    /// measurement shows it -- an arithmetic argument from `size_of` would have predicted a win.
-    ///
-    /// WHAT EACH VERDICT COSTS, AND WHICH ARE SLOT-PRESERVING. The row is a positional array
-    /// with no field name written anywhere, so a mechanism that changes the NUMBER of slots
-    /// shortens the array and every already-written row stops decoding. That is a format break
-    /// and a stamp. A mechanism that keeps the arity and writes a cheaper value into one slot is
-    /// not: an old row carries the dear value and restores as a no-op. So the two classes are
-    /// priced separately and the cheap-looking one is usually the one that breaks the format.
-    ///
-    /// AND ONE SLOT-REMOVING MECHANISM HAS NOW BEEN SPENT, which is why this doc no longer says
-    /// "twelve". The element-name slot came off -- twelve slots to eleven -- and it cost exactly
-    /// what this paragraph predicts: every already-written row stops decoding, a refusal naming
-    /// both arities, and `engine::SHARD_INDEX_FORMAT_VERSION` at 13. The verdicts below are
-    /// unchanged in kind; only the arity they are measured against moved.
-    #[test]
-    fn what_the_remaining_index_item_mechanisms_are_worth() {
-        let shard: ShardId = 7;
-        let model_id = "string".to_string();
-        let object_key = "tenant/7/object/000000123".to_string();
-
-        // Eight blocks of ONE object -- the shape the hoist was built for.
-        let build = || -> Vec<IndexItem> {
-            (0..8u64)
-                .map(|index| {
-                    let address = crate::block_store::ElementEntry::from_parts(
-                        42,
-                        1_048_576 + index * 4096,
-                        4096,
-                        Some(index),
-                        None,
-                    );
-                    let mut item = IndexItem {
-                        kind: IndexItemKind::Block,
-                        routing_bucket: 8539,
-                        block_ref_key: block_ref_key_from_parts(
-                            &model_id,
-                            &object_key,
-                            None,
-                            address.block_slab_id(),
-                            address.offset(),
-                            address.length(),
-                            address.block_id().unwrap_or_default(),
-                            address.generation().unwrap_or_default(),
-                        ),
-                        object_key: object_key.clone().into(),
-                        model_id: model_id.clone(),
-                        object_id: crate::engine::hashing::stable_block_object_id(
-                            shard, &model_id, &object_key,
-                        ),
-                        // The three slots this used to state were its own derivation; the codec
-                        // computes them where they are written.
-                        entry: Some(address.clone()),
-                        deleted: false,
-                    };
-                    // The writer's order, which is load-bearing: the handle strip DERIVES from
-                    // `object_key`, so blanking the key before it runs makes it decline.
-                    item.strip_block_ref_key_repeat();
-                    item.strip_size_repeat();
-                    item.strip_address_repeats();
-                    item.strip_object_id_repeat(shard);
-                    item
-                })
-                .collect()
-        };
-
-        let row = |item: &IndexItem| rmp_serde::to_vec(item).expect("encode a row").len();
-
-        // POSITIVE CONTROLS on the four item strips. Without these the "common row" below is
-        // the cost of a writer that gave up, which reads identically to a cheap one.
-        let distinct = build();
-        assert!(
-            distinct[0].block_ref_key.is_empty(),
-            "the composite-handle strip did not fire",
-        );
-        // THE SENTINEL IS UNCONDITIONAL, so there is no conditional left to show firing: the
-        // size is derived from the address and the encoder always writes zero.
-        assert!(
-            distinct[0].entry.is_some(),
-            "the row carries a payload, so its size slot is the sentinel by construction",
-        );
-        assert_eq!(0, distinct[0].object_id, "the object-id strip did not fire");
-        let unhoisted = row(&distinct[0]);
-
-        // THE SIXTH HARVEST, the one that does not appear in a per-slot table of the item.
-        let mut hoisted = build();
-        let shared = match hoisted.split_first() {
-            Some((first, rest)) if rest.iter().all(|i| i.object_key == first.object_key) => {
-                Some(first.object_key.clone())
-            }
-            _ => None,
-        };
-        assert!(
-            shared.is_some(),
-            "eight blocks of one object must hoist, or this measures the wrong case",
-        );
-        for item in hoisted.iter_mut() {
-            item.object_key = empty_object_key();
-        }
-        let common = row(&hoisted[0]);
-
-        println!("=== a delta row, by case ===");
-        println!("  distinct objects   {unhoisted:>4} B");
-        println!("  one object, hoisted{common:>5} B   <- the common case");
-
-        assert!(
-            common < unhoisted,
-            "hoisting the key must shrink the row: {unhoisted} -> {common}",
-        );
-
-        // ------------------------------------------------------------------
-        // The mechanisms, each measured against the COMMON row.
-        // ------------------------------------------------------------------
-        let mut priced: Vec<(&str, usize, &str)> = Vec::new();
-
-        // (1) NARROWING A FIELD'S TYPE. Priced by giving the field a value that a sixteen-bit
-        // field could hold and re-encoding. If the encoding cared about the declared width this
-        // would move; it does not, because the value is already written in its smallest form.
-        let mut narrowed = hoisted[0].clone();
-        narrowed.routing_bucket = 8539; // already fits sixteen bits
-        assert_eq!(
-            common,
-            row(&narrowed),
-            "a value that fits sixteen bits already encodes as its smallest form, so declaring \
-             the field u16 cannot move the row",
-        );
-        priced.push(("narrow routing_bucket to u16", 0, "slot-preserving"));
-
-        // (2) PACKING kind, in_log AND deleted INTO ONE SLOT. Priced by measuring the three
-        // slots the row writes today against the one byte a bitfield would write. This is the
-        // candidate that looks cheap and is not: it takes the array from eleven slots to nine.
-        //
-        // THROUGH THE ADAPTER THE ROW ACTUALLY USES. `kind` is not written as a Rust enum --
-        // it goes through `item_kind_as_number`, and encoding the enum directly writes its
-        // variant NAME instead. The first version of this test did exactly that and the
-        // mechanism looked like a 6-byte win at 20% of the row, which is the cost of a slot
-        // nobody emits. The control below is that adapter pricing at one byte.
-        struct Kind<'a>(&'a IndexItemKind);
-        impl serde::Serialize for Kind<'_> {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                item_kind_as_number(self.0, s)
-            }
-        }
-        let kind_slot = rmp_serde::to_vec(&Kind(&hoisted[0].kind)).expect("k").len();
-        assert_eq!(
-            1, kind_slot,
-            "the row writes `kind` as a number in one byte; this priced it at {kind_slot}, so it \
-             is not going through the adapter the row uses",
-        );
-        // THE `il` SLOT IS DERIVED NOW, so it is priced as the serializer writes it rather
-        // than read off a field.
-        let hoisted_in_log = hoisted[0]
-            .entry
-            .as_ref()
-            .map(|entry| entry.log_resident())
-            .unwrap_or(false);
-        let three_slots = kind_slot
-            + rmp_serde::to_vec(&hoisted_in_log).expect("l").len()
-            + rmp_serde::to_vec(&hoisted[0].deleted).expect("d").len();
-        let one_slot = rmp_serde::to_vec(&0u8).expect("packed").len();
-        priced.push((
-            "pack kind + in_log + deleted",
-            three_slots - one_slot,
-            "SLOT-REMOVING: eleven slots become nine, every written row stops decoding",
-        ));
-
-        // (3) HOISTING routing_bucket TO THE RECORD, the way the object key already is. The
-        // item keeps its slot and the writer puts a zero in it, so this is slot-preserving: an
-        // old row carries a real bucket and the restore, keyed on the RECORD field being
-        // present rather than on the item's zero, leaves it alone. No sentinel is spent, which
-        // matters because a zero IS a legal routing bucket.
-        let mut bucket_hoisted = hoisted[0].clone();
-        bucket_hoisted.routing_bucket = 0;
-        priced.push((
-            "hoist routing_bucket to the record",
-            common - row(&bucket_hoisted),
-            "slot-preserving; needs the record to carry it",
-        ));
-
-        println!("=== mechanisms, against a {common} B common row ===");
-        for (name, saving, note) in &priced {
-            println!(
-                "  {name:<34} {saving:>2} B  {:>5.1}%  {note}",
-                *saving as f64 / common as f64 * 100.0
-            );
-        }
-
-        // ------------------------------------------------------------------
-        // THE VERDICTS, as assertions so a change that makes one of them wrong fails here.
-        // ------------------------------------------------------------------
-
-        // Narrowing is worth nothing on the wire, and `what_every_byte_of_an_index_item_is_spent_on`
-        // has already shown it is worth nothing resident -- the tail holds 7 bytes of field in
-        // the 8 the aligner gives it, so every narrowing of a tail field rounds straight back.
-        assert_eq!(
-            0, priced[0].1,
-            "narrowing is supposed to be worth zero on the wire; it measured {} B",
-            priced[0].1,
-        );
-
-        // The bitfield is worth two bytes and costs the format. Stated as a bound rather than an
-        // equality: what matters is that it is small, not that it is exactly two.
-        assert!(
-            priced[1].1 <= 3,
-            "packing three one-byte slots into one cannot save more than 2 B; it measured {}",
-            priced[1].1,
-        );
-
-        // The hoist is the only one of the three that is both non-zero and slot-preserving.
-        assert!(
-            priced[2].1 > 0,
-            "hoisting the bucket must save something, or there is nothing to propose",
-        );
-        assert!(
-            priced[2].1 >= priced[0].1,
-            "the hoist is the surviving candidate and must beat the refuted one",
-        );
-
-        // AND THE ONE MECHANISM THAT IS NOT PRICED HERE, BECAUSE IT IS A CORRECTNESS BUG.
-        //
-        // Reading `size == 0` as a tombstone, and dropping the `deleted` flag, is unavailable in
-        // this encoding for a reason that has nothing to do with how many bytes it would save:
-        // `size == 0` IS ALREADY TAKEN. `strip_size_repeat` zeroes the field whenever it equals
-        // the address's length and `restore_size_repeat` reads that zero as "take the length
-        // from the address" -- so a zero size is what a LIVE row looks like after stripping,
-        // which is nearly every row. The assertion below is that collision, stated.
-        //
-        // The second collision is independent of the strip and is the one that loses data: a
-        // block that legitimately holds zero bytes has an address whose length is zero, so it
-        // restores to a zero size and would be read as a tombstone -- and a tombstone REMOVES
-        // the entry on replay. An empty value is a supported command shape, not a hypothetical;
-        // the WAL's own round-trip fixtures carry a case named for it.
-        let live = hoisted[0].clone();
-        assert_eq!(
-            4096,
-            live.entry
-                .as_ref()
-                .expect("a live row carries a payload")
-                .length(),
-            "a live row's length comes back from the address, which is what makes a zero size \
-             slot mean 'derivable' rather than 'deleted'",
-        );
-        // AND THE PROPERTY IS NOW TRIVIALLY TRUE RATHER THAN MERELY OBSERVED. The size slot is
-        // the sentinel for every row that has an address, so a zero there can only ever mean
-        // derivable -- it cannot also mean deleted, because it no longer varies at all.
-        assert!(
-            !hoisted[0].deleted,
-            "this row is live, and its zero size slot is the sentinel every live row carries",
-        );
-        assert!(
-            !hoisted[0].deleted,
-            "the row the assertion above is about must be a LIVE one for it to say anything",
-        );
-    }
-
-    /// THE HOISTED ELEMENT_NAMELESS ROW IS THIRTY BYTES, AND THE KIND SPELLING IS NOT A CONFOUND.
-    ///
-    /// # WHAT THIS ARM MEASURED, AND WHY THAT HALF IS DELETED RATHER THAN LEFT RED
-    ///
-    /// It was `what_a_container_elements_row_costs`, and it priced an element name on a delta row
-    /// at three name lengths -- 1, 16 and 64, the last crossing msgpack's fixstr boundary. All
-    /// three arms and all three verdicts are DELETED, because a row cannot carry an element name
-    /// any more: `IndexItem` has no such field and the encoder writes a constant nil into slot 5.
-    ///
-    /// THE RESULT IS WRITTEN HERE RATHER THAN LEFT AS A DELETION, because a deletion leaves a
-    /// reviewer nothing to read. What the three verdicts claimed was: a name is not free on any
-    /// arm; it is paid PER ROW at its own length plus a header, so between `length` and
-    /// `length + 2`; and at 64 characters the name alone outweighed the entire 30-byte
-    /// nameless row. The post-change measurement is that a 1-character name left the row at
-    /// 30 B against a 30 B control -- a delta of ZERO, which is what reddened the first verdict.
-    ///
-    /// AND THE 30 IS 29 NOW, WHICH IS A SECOND STEP AND NOT A RE-GOLDENING. The slot that held the
-    /// constant nil came off the row entirely -- `INDEX_ITEM_SLOTS` went twelve to eleven -- and a
-    /// msgpack nil is one byte, so the hoisted row is one byte shorter and nothing else about it
-    /// moved. The reason is written here because a baseline whose number changes without one is
-    /// exactly how a stale figure comes to be read as a measured one: the pin below is the thing
-    /// every row figure in this campaign is quoted against, so it has to say WHY it moved.
-    ///
-    /// THE PRE-CHANGE FIGURES ARE NOT QUOTED, AND THAT IS DELIBERATE. The arm was not re-run on
-    /// the base in this session, so the only numbers in hand are the BOUNDS its own assertions
-    /// stated, not measurements. Writing 2, 17 and 66 here because the bounds imply them would be
-    /// arithmetic wearing a measurement's clothes.
-    ///
-    /// # AND THE COST DID NOT VANISH, IT MOVED -- WHICH IS THE ACCOUNTING THAT MATTERS
-    ///
-    /// Zero per ROW is not zero. A container element's name is carried once per touched element in
-    /// the delta record's own `key_states` blobs, under `engine::CARRIED_CONTAINER_FIELDS`, beside
-    /// the address. So the charge moved from one copy per BLOCK ENTRY to one copy per TOUCHED
-    /// ELEMENT per record, and anyone pricing it has to price it there. This arm does not measure
-    /// that, and says so rather than leaving a zero to be read as a saving.
-    ///
-    /// # WHAT SURVIVES, AND IT IS THE TWO CONTROLS
-    ///
-    /// The 30-byte pin and the kind-spelling control are unaffected by the removal -- both rows
-    /// were already nameless -- and both catch a real failure: a fixture that stopped
-    /// hoisting, or a strip that stopped firing, moves them. They are kept and the arm is renamed
-    /// to what it now does.
-    ///
-    /// EVERY ROW FIGURE THIS CAMPAIGN PUBLISHED WAS MEASURED ON A ROW WITH `element_name: None`.
-    /// 119 B unstripped and 55 B stripped come from `what_every_byte_of_an_index_item_is_spent_on`;
-    /// the hoisted common row comes from `what_the_remaining_index_item_mechanisms_are_worth`
-    /// directly above. All three fixtures build a `string` record, and a string record's block
-    /// names no element inside its object because there is no element -- those rows are
-    /// ELEMENT_NAMELESS.
-    ///
-    /// A CONTAINER ROW IS NOT. A hash field, a set member and a zset member each carry the
-    /// element's own name in the `element_name` slot, at the length of that name, ONCE PER ROW. So
-    /// the conclusion that was drawn from those figures -- that the identity still on a row is
-    /// down to a couple of bytes, so sharing it would buy nothing -- is a true statement about
-    /// the rows that were measured and says nothing at all about the rows that carry an element
-    /// name. This prices that difference.
-    ///
-    /// WHY THE CONTROL IS ASSERTED AND NOT MERELY PRINTED. A fixture that quietly stopped
-    /// hoisting, or a strip that stopped firing, moves every arm here in the same direction, and
-    /// three deltas against a moved baseline still read as plausible. So the nameless row is
-    /// built on this same fixture and asserted equal to the figure the campaign's own rows were
-    /// taken against, and the three arms are reported as deltas FROM it.
-    ///
-    /// AND THE KIND NAME IS ELIMINATED AS A CONFOUND IN THE SAME BREATH. The campaign's rows say
-    /// `string` in the model slot and a container row says `hash`, which is a different number of
-    /// characters -- so a second control re-measures the nameless row under `hash` and
-    /// asserts the two agree. They do, because both spellings go through
-    /// `model_id_as_number_when_it_is_known` and both are known; without this arm the element
-    /// deltas below would silently carry the model slot's difference as well.
-    #[test]
-    fn the_hoisted_row_is_twenty_nine_bytes_and_the_kind_spelling_is_not_a_confound() {
-        let shard: ShardId = 7;
-        let object_key = "tenant/7/object/000000123".to_string();
-
-        // The eight-blocks-of-one-object fixture of the mechanism pricing above, verbatim apart
-        // from the two things being varied: the model spelling and the element name.
-        // THE ELEMENT-NAME PARAMETER IS GONE, NOT RENAMED TO `_element_name`. It could no longer
-        // reach the row, so keeping it would have made the three arms below encode the SAME row
-        // three times and compare it with itself -- a fixture parameter that varies nothing, which
-        // is how an arm reads as a tree fact while asserting only its own setup. A caller that
-        // tries to name an element is now a compile error instead.
-        let row_of = |model: &str| -> usize {
-            let model_id = model.to_string();
-            let mut items: Vec<IndexItem> = (0..8u64)
-                .map(|index| {
-                    let address = crate::block_store::ElementEntry::from_parts(
-                        42,
-                        1_048_576 + index * 4096,
-                        4096,
-                        Some(index),
-                        None,
-                    );
-                    let mut item = IndexItem {
-                        kind: IndexItemKind::Block,
-                        routing_bucket: 8539,
-                        // `None`, NOT THE LOOP'S OWN NAME. The strip clears the stored handle
-                        // only on an exact match against a derivation that passes `None`, so
-                        // naming the element here would make it DECLINE and this fixture would
-                        // price a row carrying a whole composite key -- a shape no writer
-                        // produces.
-                        block_ref_key: block_ref_key_from_parts(
-                            &model_id,
-                            &object_key,
-                            None,
-                            address.block_slab_id(),
-                            address.offset(),
-                            address.length(),
-                            address.block_id().unwrap_or_default(),
-                            address.generation().unwrap_or_default(),
-                        ),
-                        object_key: object_key.clone().into(),
-                        model_id: model_id.clone(),
-                        object_id: crate::engine::hashing::stable_block_object_id(
-                            shard, &model_id, &object_key,
-                        ),
-                        // The three slots this used to state were its own derivation; the codec
-                        // computes them where they are written.
-                        entry: Some(address.clone()),
-                        deleted: false,
-                    };
-                    // The writer's order. The handle strip DERIVES from `object_key` AND from
-                    // `element_name`, so it fires for an element row exactly as it does for a
-                    // nameless one -- which is the only reason these arms are comparable.
-                    item.strip_block_ref_key_repeat();
-                    item.strip_size_repeat();
-                    item.strip_address_repeats();
-                    item.strip_object_id_repeat(shard);
-                    item
-                })
-                .collect();
-
-            // POSITIVE CONTROLS ON EVERY ARM, not once on the baseline. A row left unstripped is
-            // the cost of a writer that gave up, and it reads identically to an expensive element.
-            assert!(
-                items[0].block_ref_key.is_empty(),
-                "the composite-handle strip did not fire for model {model}",
-            );
-            assert!(
-                items[0].entry.is_some(),
-                "model {model} must carry a payload, so its size slot is the sentinel by \
-                 construction",
-            );
-            assert_eq!(
-                0, items[0].object_id,
-                "the object-id strip did not fire for model {model}",
-            );
-
-            // The record-level hoist, which is what makes this the COMMON row rather than the
-            // worst case. Checked before it is applied, so a fixture that stopped sharing the
-            // object key fails here instead of measuring a case nobody emits.
-            assert!(
-                items.iter().all(|i| i.object_key == items[0].object_key),
-                "eight blocks of one object must hoist, or this measures the wrong case",
-            );
-            for item in items.iter_mut() {
-                item.object_key = empty_object_key();
-            }
-
-            rmp_serde::to_vec(&items[0]).expect("encode a row").len()
-        };
-
-        // THE CONTROL: the nameless hoisted row every published figure in this campaign was
-        // measured against. 29, NOT 30, SINCE THE ELEMENT-NAME SLOT CAME OFF -- one byte of
-        // msgpack nil, written on every row of every kind, and now not written at all.
-        const CONTROL_ROW_BYTES: usize = 29;
-        let control = row_of("string");
-        assert_eq!(
-            CONTROL_ROW_BYTES, control,
-            "the nameless hoisted row measured {control} B, not the {CONTROL_ROW_BYTES} B \
-             the campaign's row figures were taken against. The fixture, the strips or the \
-             encoding has moved, and every delta below would be against the wrong baseline",
-        );
-
-        // THE SECOND CONTROL: the kind name is not what the deltas below are measuring.
-        let control_hash = row_of("hash");
-        assert_eq!(
-            control, control_hash,
-            "a nameless row costs {control} B under `string` and {control_hash} B under \
-             `hash`, so the model slot differs between the campaign's fixture and a container's \
-             and the element deltas below would carry that difference too",
-        );
-
-        println!("=== the hoisted nameless row ===");
-        println!("  string  {control} B");
-        println!("  hash    {control_hash} B");
-        println!(
-            "  the three element-name arms that stood here are deleted: a row cannot carry an \
-             element name, and their result is recorded in this arm's doc"
-        );
-    }
 
 
 
-    /// Append a binary-framed record carrying a msgpack payload, after whatever is already in
+
+
+
+
+
+
+    /// Append a binary-framed record carrying a protobuf payload, after whatever is already in
     /// the log. Returns the path so a test can measure the file.
     #[cfg(test)]
     fn append_binary_framed(dir: &std::path::Path, record: &IndexDeltaRecord) -> PathBuf {
-        let mut packed = Vec::new();
-        let mut serializer = rmp_serde::Serializer::new(&mut packed).with_struct_map();
-        serde::Serialize::serialize(record, &mut serializer).unwrap();
-        let mut payload =
-            vec![index_container_byte(INDEX_LOG_CODEC_MSGPACK, INDEX_LOG_SHAPE_DELTA)];
-        payload.extend_from_slice(&packed);
-
+        let payload = encode_index_payload(record).unwrap();
         let path = index_log_path(dir, record.shard_id);
         let mut file = OpenOptions::new().create(true).append(true).open(&path).unwrap();
         file.write_all(&crate::log_framing::encode_frame(&payload)).unwrap();
@@ -13562,71 +11135,6 @@ flag exists to say",
         );
     }
 
-    /// THE WRITER, WHEN ASKED: the same appends in the two codecs read back as the same records.
-    ///
-    /// Two stores get identical `append_delta` calls, one with the protobuf writer on for this
-    /// thread. The control is the file itself: every delta in the first store carries codec 3 and
-    /// none in the second does, so a pass cannot be two stores that both took the same path.
-    #[test]
-    fn the_protobuf_writer_reads_back_as_the_same_records_as_the_default_writer() {
-        let calls = |dir: &std::path::Path| {
-            let store = LocalIndexLogStore::new(dir);
-            for (position, key) in ["alpha", "beta", "gamma", "delta"].into_iter().enumerate() {
-                store
-                    .append_delta(
-                        9,
-                        vec![block_item(position as u32 + 1, key, position % 2 == 1)],
-                        vec![serde_json::json!({"key": key, "expires_at_ms": position as u64}).into()],
-                        Some(position as u64 + 10),
-                        None,
-                        position % 2 == 0,
-                        true,
-                    )
-                    .unwrap();
-            }
-            // A multi-item record that shares one object key, so the hoist is exercised.
-            store
-                .append_delta(
-                    9,
-                    vec![block_item(7, "shared", false), block_item(8, "shared", false)],
-                    Vec::new(),
-                    Some(99),
-                    None,
-                    true,
-                    true,
-                )
-                .unwrap();
-            store.read_delta_records(9, 0).unwrap()
-        };
-        let default_dir = tempfile::tempdir().unwrap();
-        let default_records = calls(default_dir.path());
-
-        let proto_dir = tempfile::tempdir().unwrap();
-        PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(true));
-        let proto_records = calls(proto_dir.path());
-        PROTOBUF_WRITER_ON_THIS_THREAD.with(|flag| flag.set(false));
-
-        assert_eq!(default_records.len(), 5);
-        assert_eq!(proto_records, default_records);
-
-        let codecs = |dir: &std::path::Path| {
-            let bytes = std::fs::read(index_log_path(dir, 9)).unwrap();
-            let mut reader = std::io::BufReader::new(bytes.as_slice());
-            let mut seen = Vec::new();
-            while let Some((_, payload)) = crate::log_framing::read_frame(&mut reader).unwrap() {
-                seen.push(index_container_parts(payload[0]).0);
-            }
-            seen
-        };
-        assert_eq!(codecs(proto_dir.path()), vec![INDEX_LOG_CODEC_PROTOBUF; 5]);
-        assert!(codecs(default_dir.path()).iter().all(|codec| *codec != INDEX_LOG_CODEC_PROTOBUF));
-        // A fresh store on the protobuf log appends the next sequence: the tail scan reads it.
-        let reopened = LocalIndexLogStore::new(proto_dir.path());
-        let next = reopened
-            .append_delta(9, vec![block_item(1, "after", false)], Vec::new(), Some(100), None, true, true)
-            .unwrap();
-        assert_eq!(next, 6);
-    }
 
     /// The protobuf codec is for deltas: any other shape is refused rather than guessed at.
     #[test]
@@ -13775,49 +11283,6 @@ flag exists to say",
     }
 
 
-    /// End to end: what the store writes now is a container in a binary frame, and it reads
-    /// back. The unit tests above encode and decode by hand; this one goes through the append
-    /// path, the file, and the fold -- which is where a mismatch between writer and reader
-    /// would actually show up.
-    #[test]
-    fn a_record_written_now_is_a_container_and_still_folds() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = LocalIndexLogStore::new(dir.path());
-        store
-            .append_delta(9, vec![block_item(1, "a", false)], Vec::new(), Some(1), None, true, true)
-            .unwrap();
-        store
-            .append_delta(9, vec![block_item(2, "b", false)], Vec::new(), Some(2), None, true, true)
-            .unwrap();
-        drop(store);
-
-        let path = index_log_path(dir.path(), 9);
-        let raw = std::fs::read(&path).unwrap();
-        assert_eq!(
-            raw.first(),
-            Some(&crate::log_framing::FRAME_MAGIC_V3),
-            "the record carries the binary frame"
-        );
-        assert!(
-            raw.iter().any(|byte| {
-                let (codec, shape) = index_container_parts(*byte);
-                (codec == INDEX_LOG_CODEC_MSGPACK || codec == INDEX_LOG_CODEC_MSGPACK_ZSTD)
-                    && (shape == INDEX_LOG_SHAPE_WHOLE || shape == INDEX_LOG_SHAPE_DELTA)
-            }),
-            "the payload carries a container byte"
-        );
-        assert!(
-            !raw.starts_with(b"#tsf2 "),
-            "nothing should still be writing the text frame"
-        );
-
-        let reopened = LocalIndexLogStore::new(dir.path());
-        let records = reopened.read_delta_records(9, 0).unwrap();
-        assert_eq!(records.len(), 2, "both records fold back: {records:?}");
-        assert_eq!(records[0].items[0].block_ref_key, "a");
-        assert_eq!(records[1].items[0].block_ref_key, "b");
-        assert_eq!(records[1].applied_wal_sequence, Some(2));
-    }
 
 
     /// GC decodes EVERY record as an IndexLogRecord -- including delta records, of which it
@@ -14490,313 +11955,5 @@ flag exists to say",
         ]
     };
 
-    /// A STORED ROW SHORT AT ITS TAIL IS REFUSED, SO A TOMBSTONE CANNOT COME BACK LIVE.
-    ///
-    /// # THE DEFECT
-    ///
-    /// The index-log row is a POSITIONAL msgpack array of `INDEX_ITEM_SLOTS` and every slot of
-    /// `IndexItemWire` carries `#[serde(default)]`. serde's derived `visit_seq` fills a slot the
-    /// array never reached with `Default`, so a row one slot short decoded as a full one whose last
-    /// slot said `false` -- and the last slot is `deleted`. A stored tombstone read back as a LIVE
-    /// row, which resurrects the object it had removed, with no error anywhere.
-    ///
-    /// # WHY IT IS DRIVEN FROM CAPTURED BYTES
-    ///
-    /// Because the shape under test is what a WRITER put on disk, and nothing in this crate can be
-    /// asked to write a short row -- `IndexItem::serialize` writes `INDEX_ITEM_SLOTS`
-    /// unconditionally. Encoding a row with this binary and chopping it would test this binary's
-    /// output against itself; these bytes came off a build that stored them.
-    ///
-    /// THE ARITY MOVED AND THE PROVENANCE DID NOT. The row is eleven slots now, and the fixture is
-    /// the captured twelve-slot golden with its element-name slot EXCISED -- the one edit this
-    /// format change makes -- so ten of its eleven slots are still stored bytes. The excision is
-    /// checked against what the writer emits in
-    /// `a_stored_twelve_slot_row_is_refused_by_arity_and_the_eleven_slot_shape_loads`, which is
-    /// what keeps "captured" from quietly becoming "arranged".
-    ///
-    /// # THE CLASS, NOT ONE FIELD
-    ///
-    /// Four arities are driven, each one slot shorter than the last. Ten loses `deleted` (a
-    /// tombstone goes live), nine also loses `in_log`, eight also loses the size sentinel, and
-    /// seven loses the whole ADDRESS -- an entry that named a block reads back naming none. Every
-    /// one of those defaults is a lie the row never told.
-    ///
-    /// # AND THE SIDE THAT WAS ALREADY REFUSED
-    ///
-    /// Asserted too, because a change that made the short side loud by making the long side quiet
-    /// would look identical from the short side alone.
-    #[test]
-    fn a_stored_row_short_at_its_tail_is_refused_and_a_tombstone_stays_dead() {
-        // THE CURRENT SHAPE, FROM STORED BYTES: the captured row with its element-name slot
-        // excised. The helper asserts the golden's own length and header, so an edited literal
-        // fails there.
-        let stored = the_golden_without_its_element_name();
-        assert_eq!(
-            41,
-            stored.len(),
-            "the current-shape fixture is {} B; excising a two-character fixstr takes 44 to 41",
-            stored.len(),
-        );
 
-        // POSITIVE CONTROL ON THE INSTRUMENT: the sound row still decodes, and it decodes as the
-        // row it is. A refusal that also refused this would be a broken decoder, not a gate.
-        let sound: IndexItem = rmp_serde::from_slice(&stored)
-            .expect("the eleven-slot row must decode -- it is the shape the writer emits");
-        assert_eq!(
-            "ungated/hash",
-            &*sound.object_key,
-            "the fixture decoded as some other row",
-        );
-        assert!(sound.entry.is_some(), "the fixture carries an address");
-        assert!(!sound.deleted, "the captured row is a live row");
-
-        // THE OFFSET TABLE IS CHECKED, NOT TRUSTED. Every prefix must decode as an array whose
-        // elements ARE the full row's leading elements, which is what makes "short at the tail"
-        // mean an element boundary rather than an arbitrary byte. This also checks the DERIVED
-        // table: `ELEVEN_SLOT_ENDS` is `SLOT_ENDS` with the excised slot's width taken out of
-        // every offset past it, and an arithmetic slip there would land off a boundary here.
-        let full = match rmp_serde::from_slice::<serde_json::Value>(&stored) {
-            Ok(serde_json::Value::Array(slots)) => slots,
-            other => panic!("the fixture is not an array: {other:?} -- the log is POSITIONAL"),
-        };
-        assert_eq!(
-            INDEX_ITEM_SLOTS,
-            full.len(),
-            "the fixture holds {} slots, not {INDEX_ITEM_SLOTS}",
-            full.len()
-        );
-        for slots in 1..=INDEX_ITEM_SLOTS {
-            let prefix = leading_slots_of(&stored, &ELEVEN_SLOT_ENDS, slots);
-            let decoded = match rmp_serde::from_slice::<serde_json::Value>(&prefix) {
-                Ok(serde_json::Value::Array(values)) => values,
-                other => panic!("the {slots}-slot prefix is not a well-formed array: {other:?}"),
-            };
-            assert_eq!(
-                full[..slots],
-                decoded[..],
-                "ELEVEN_SLOT_ENDS[{}] does not land on an element boundary of the fixture",
-                slots - 1,
-            );
-        }
-
-        // THE TOMBSTONE THIS IS ABOUT. The captured row is live, so its last slot is flipped from
-        // msgpack false to msgpack true -- a one-byte change at an element boundary the loop above
-        // just proved, producing exactly the bytes the writer emits for a removal.
-        let mut tombstone = stored.clone();
-        let last = ELEVEN_SLOT_ENDS[ELEVEN_SLOT_ENDS.len() - 1] - 1;
-        assert_eq!(40, last, "the last slot of an eleven-slot fixture does not start at byte 40");
-        assert_eq!(0xc2, tombstone[last], "the last slot of the fixture is not msgpack false");
-        tombstone[last] = 0xc3;
-        let dead: IndexItem = rmp_serde::from_slice(&tombstone)
-            .expect("the tombstone variant must be a decodable eleven-slot row");
-        assert!(
-            dead.deleted,
-            "the flip did not land on `deleted`, so nothing below is about a tombstone",
-        );
-
-        // THE DEFECT, ON THE TOMBSTONE. One slot short: the row never said anything about
-        // `deleted`, and before the arity was checked it read back as `false`.
-        let one_short = INDEX_ITEM_SLOTS - 1;
-        let short = leading_slots_of(&tombstone, &ELEVEN_SLOT_ENDS, one_short);
-        assert_eq!(40, short.len(), "dropping one slot of msgpack true drops exactly one byte");
-        // It is WELL-FORMED msgpack -- so a refusal below is the arity gate talking, not a parser
-        // running off the end of the buffer.
-        let decoded = match rmp_serde::from_slice::<serde_json::Value>(&short) {
-            Ok(serde_json::Value::Array(values)) => values,
-            other => panic!("the {one_short}-slot row is not well-formed msgpack: {other:?}"),
-        };
-        assert_eq!(
-            one_short,
-            decoded.len(),
-            "the short row holds {} slots",
-            decoded.len()
-        );
-
-        let refused = rmp_serde::from_slice::<IndexItem>(&short);
-        match &refused {
-            Err(error) => println!("[short] {one_short} slots refused: {error}"),
-            Ok(item) => println!("[short] {one_short} slots ACCEPTED, deleted={}", item.deleted),
-        }
-        assert!(
-            refused.is_err(),
-            "a {one_short}-slot row decoded into an IndexItem whose `deleted` is {:?}; the row \
-             never said so, and a tombstone read as live resurrects the object it removed",
-            refused.as_ref().map(|item| item.deleted).ok(),
-        );
-        let message = refused.unwrap_err().to_string();
-        assert!(
-            message.contains("positional slots"),
-            "the refusal does not say the arity was what was wrong: {message}",
-        );
-
-        // THE CLASS. Each shorter arity drops one more trailing slot, and each of those defaults
-        // is a value the row never carried.
-        for (slots, what_would_be_lost) in [
-            (10usize, "deleted -- a tombstone reads live"),
-            (9, "in_log -- an entry reads as not log-resident"),
-            (8, "the size sentinel"),
-            (7, "the whole address -- an entry reads as naming no block"),
-        ] {
-            let candidate = leading_slots_of(&tombstone, &ELEVEN_SLOT_ENDS, slots);
-            assert!(
-                rmp_serde::from_slice::<serde_json::Value>(&candidate).is_ok(),
-                "the {slots}-slot row is not well-formed msgpack, so it tests the wrong thing",
-            );
-            let outcome = rmp_serde::from_slice::<IndexItem>(&candidate);
-            println!(
-                "[class] {slots} slots -> {}",
-                if outcome.is_err() { "refused" } else { "ACCEPTED" }
-            );
-            assert!(
-                outcome.is_err(),
-                "a {slots}-slot row was accepted, losing {what_would_be_lost}",
-            );
-        }
-
-        // THE LONG SIDE, so a change cannot trade one for the other. TWELVE IS THE RETIRED
-        // SHAPE and gets its own arm -- `a_stored_twelve_slot_row_is_refused_by_arity_and_the
-        // _eleven_slot_shape_loads`, over the unexcised golden -- so what is driven here is one
-        // slot longer than that again, which nothing has ever written.
-        let mut longer = vec![0x9du8];
-        longer.extend_from_slice(&tombstone[1..]);
-        longer.push(0xc0);
-        longer.push(0xc0);
-        assert!(
-            rmp_serde::from_slice::<IndexItem>(&longer).is_err(),
-            "a thirteen-slot row must still be refused -- the arity gate reads the header first",
-        );
-        // And a BYTE-truncated row, whose header still claims the full arity, was never the
-        // defect: it fails as malformed msgpack. Asserted so the two failures are not confused
-        // for each other, here or in a later reading of this file.
-        assert!(
-            rmp_serde::from_slice::<IndexItem>(&tombstone[..tombstone.len() - 1]).is_err(),
-            "a byte-truncated row must fail as malformed msgpack",
-        );
-
-        // THE TOLERANT PATH, UNTOUCHED. The NAMED shape is deliberately missing-key tolerant and
-        // the compatibility arms in this file depend on it. A map has no tail to be short at.
-        let named = serde_json::json!({
-            "k": "block",
-            "rb": 8539,
-            "ok": "ungated/hash",
-            "mi": "hash",
-        });
-        let packed = rmp_serde::to_vec_named(&named).expect("pack the named shape");
-        let tolerated: IndexItem = rmp_serde::from_slice(&packed)
-            .expect("a named row with no `d` key must keep loading -- that tolerance is on purpose");
-        assert!(!tolerated.deleted, "the named arm fills an absent `d` with its default, as before");
-        println!("[named] a map with four of {INDEX_ITEM_SLOTS} keys still loads");
-    }
-
-    /// A RECORD CARRYING A SHORT ROW IS REFUSED AS AN `Encoding` ERROR, NOT AS `Corruption`.
-    ///
-    /// # WHY THE CLASS IS THIS ONE
-    ///
-    /// `Corruption` is defined in this file as a record that failed its per-record integrity
-    /// envelope -- the framing length or digest -- or that broke delta sequence continuity. A
-    /// short row fails none of those: the frame's length matched and its CRC32C matched, so the
-    /// bytes arrived exactly as they were written. `Encoding` is defined as a malformed payload
-    /// behind an envelope that already passed, which is what this is. It also cannot be torn
-    /// bytes: a msgpack array states its arity before its elements, so byte loss leaves a header
-    /// claiming the full arity, and `log_framing::next_frame` stops at a torn tail before the row
-    /// decoder is reached at all.
-    ///
-    /// # DRIVEN THROUGH `decode_index_payload`
-    ///
-    /// Because that is where the class is decided, and a test asserting it anywhere else would be
-    /// asserting its own arrangement. The short row is SPLICED into a record this binary wrote,
-    /// so the envelope around it is a real one.
-    #[test]
-    fn a_record_carrying_a_short_row_is_refused_as_an_encoding_error() {
-        let shard: ShardId = 1;
-        let address = crate::block_store::ElementEntry::from_parts(42, 1_048_576, 4096, Some(7), None);
-        let item = IndexItem {
-            kind: IndexItemKind::Block,
-            routing_bucket: 8539,
-            block_ref_key: String::new(),
-            object_key: "ungated/hash".into(),
-            model_id: "hash".to_string(),
-            object_id: 0,
-            entry: Some(address),
-            deleted: true,
-        };
-        let row = rmp_serde::to_vec(&item).expect("encode the row");
-        assert_eq!(
-            0x90 | INDEX_ITEM_SLOTS as u8,
-            row[0],
-            "the writer no longer emits a {INDEX_ITEM_SLOTS}-element fixarray"
-        );
-        assert_eq!(
-            0xc3,
-            row[row.len() - 1],
-            "the last slot of a tombstone row is not msgpack true, so the drop below is not `deleted`",
-        );
-        let mut short_row = vec![0x90 | (INDEX_ITEM_SLOTS - 1) as u8];
-        short_row.extend_from_slice(&row[1..row.len() - 1]);
-
-        let record: IndexDeltaRecord = IndexDeltaRecord {
-            shard_id: shard,
-            sequence: 1,
-            items: vec![item],
-            meta: None,
-            applied_wal_sequence: Some(1),
-            upsert: true.into(),
-            key_states: Vec::new(),
-            shared_object_key: None,
-            relocated_from: Vec::new(),
-            relocated_elements: Vec::new(),
-        };
-        let payload = encode_index_payload(&record, INDEX_LOG_SHAPE_DELTA).expect("encode");
-
-        // POSITIVE CONTROL: the record decodes and the tombstone is a tombstone.
-        let sound: IndexDeltaRecord =
-            decode_index_payload(&payload).expect("the unspliced record must decode");
-        assert_eq!(1, sound.items.len(), "the control record carries one item");
-        assert!(sound.items[0].deleted, "the control item must be a tombstone");
-
-        // THE SPLICE. The row's bytes appear verbatim inside the record, exactly once.
-        let at = payload
-            .windows(row.len())
-            .position(|window| window == row.as_slice())
-            .expect("the row bytes are not in the record, so this splices nothing");
-        assert_eq!(
-            1,
-            payload.windows(row.len()).filter(|w| *w == row.as_slice()).count(),
-            "the row bytes occur more than once, so the splice is ambiguous",
-        );
-        let mut spliced = Vec::with_capacity(payload.len() - 1);
-        spliced.extend_from_slice(&payload[..at]);
-        spliced.extend_from_slice(&short_row);
-        spliced.extend_from_slice(&payload[at + row.len()..]);
-        assert_eq!(
-            payload.len() - 1,
-            spliced.len(),
-            "the splice did not drop exactly one byte",
-        );
-
-        let outcome = decode_index_payload::<IndexDeltaRecord>(&spliced);
-        match &outcome {
-            Err(error) => println!("[record] refused: {error}"),
-            Ok(decoded) => println!(
-                "[record] ACCEPTED with deleted={:?}",
-                decoded.items.first().map(|item| item.deleted),
-            ),
-        }
-        match outcome {
-            Err(IndexLogError::Encoding(message)) => {
-                assert!(
-                    message.contains("positional slots"),
-                    "the refusal does not name the arity: {message}",
-                );
-            }
-            Err(other) => panic!(
-                "a short row must be an Encoding error -- the framing envelope passed and the \
-                 bytes arrived intact -- and it came back as {other:?}",
-            ),
-            Ok(decoded) => panic!(
-                "a record whose row lost its last slot decoded, with deleted={:?}",
-                decoded.items.first().map(|item| item.deleted),
-            ),
-        }
-    }
 }

@@ -49,13 +49,24 @@ impl BlockStore {
         ids.iter().filter_map(|&id| inner.slabs.get(&id).map(|slab| (id, slab.clone()))).collect()
     }
 
+    /// Every slab the catalog holds. A sealed slab a lazy checkpoint restore imported and nothing has
+    /// fetched yet is reported as owned by the importing shard: that is whose slab it is, and the
+    /// catalog itself keeps it unowned until the fetch names the owner, so nothing that selects slabs
+    /// for reclaim, tally or placement reads this attribution.
     pub fn slab_descriptors(&self) -> Vec<BlockStoreSlabDescriptor> {
-        self.inner
-            .lock()
-            .expect("block store lock poisoned")
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner
             .slabs
             .values()
-            .map(|slab| slab.clone())
+            .map(|slab| {
+                let mut descriptor: BlockStoreSlabDescriptor = slab.clone();
+                if descriptor.owner_shard_id.is_none() && descriptor.state == BlockStoreSlabState::Sealed {
+                    if let Some(owner) = inner.lazy_import_owners.get(&descriptor.block_slab_id) {
+                        descriptor.owner_shard_id = Some(*owner);
+                    }
+                }
+                descriptor
+            })
             .collect()
     }
 
@@ -414,6 +425,10 @@ impl BlockStore {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
             for id in self.bound_slab_ids_at(&root)? {
+                // This report inspects slab files; slabs kept in durable logs have none to inspect.
+                if self.read_view.slab_log.is_some() {
+                    break;
+                }
                 // A slab with no row belongs to a shard that has not adopted it yet.
                 if !slabs.contains_key(&id) {
                     continue;

@@ -170,3 +170,49 @@ fn a_moved_value_that_keeps_a_later_claim_leaves_the_log_free_to_pass_its_source
         "PLANT: with a later claim kept the bucket must claim after the source record: {claim} vs {source}"
     );
 }
+
+#[test]
+fn a_string_move_preserves_a_bucket_that_was_already_dirty_with_an_unknown_claim() {
+    let _value_once = crate::engine::value_once_in_test(true);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let (first, second) = two_keys_in_one_bucket(&engine);
+    set(&engine, &first, b'a');
+    set(&engine, &second, b'b');
+    engine.write_ahead_log_store().flush(SHARD).unwrap();
+    let bucket = engine.routing_bucket_for_key(SHARD, &first);
+    assert_eq!(engine.routing_bucket_for_key(SHARD, &second), bucket);
+    assert!(engine.registration_count_for_test(SHARD) >= 2);
+    // Legacy or unqualified recovery debt is deliberately introduced, not inferred from a move.
+    engine.shards.with_state_mut(SHARD, |state| {
+        let mut node = state.unwrap().bucket_index.bucket_map.get_mut(&bucket).unwrap();
+        assert!(node.dirty() && node.first_dirty_wal_sequence > 0);
+        node.first_dirty_wal_sequence = 0;
+    });
+    let moved = engine.materialize_periodic_resident_blocks(SHARD, 0);
+    assert!(moved >= 2, "CONTROL: both actual log-resident strings must move");
+    engine.shards.with_state(SHARD, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
+        assert!(node.dirty());
+        assert_eq!(node.first_dirty_wal_sequence, 0, "one moved record qualified unrelated unknown debt");
+    });
+    assert!(engine.has_dirty_bucket_without_wal_claim(SHARD));
+    let plan = engine.storage_wal_reclaim_plan(SHARD, Vec::new(), Vec::new());
+    assert!(!plan.safe_to_reclaim);
+    assert_eq!(engine.apply_storage_wal_reclaim(plan).wal_records_removed, 0);
+    let check = |engine: &TemporalEngine| {
+        for (key, byte) in [(&first, b'a'), (&second, b'b')] {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD, command: Command::StringGet { key: key.clone() },
+            });
+            assert!(response.status.ok);
+            assert!(matches!(&response.response,
+                crate::types::CommandResponse::Bytes { value: Some(value) }
+                    if value.as_slice() == vec![byte; 128].as_slice()), "{response:?}");
+        }
+    };
+    check(&engine);
+    drop(engine);
+    let reopened = open(dir.path());
+    check(&reopened);
+}

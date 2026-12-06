@@ -521,7 +521,7 @@ fn context_series_index_overwrite_and_delete_do_not_resurrect_old_events() {
 }
 
 #[test]
-fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
+fn context_series_index_a_restore_preserves_loaded_and_unloaded_views() {
     for loaded in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let source = engine(dir.path(), "cache-source");
@@ -531,10 +531,18 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
             execute(&source, event_write(id, 1000 + id, true));
             execute(&source, index_write(id, 1000 + id));
         }
-        // Explicit installation requires durable physical slabs, unlike local WAL-backed loads.
+        // Not required by a restore (which folds bucket records and replays above the recorded
+        // frontier), but keeps this fixture's shape close to what it tested before.
         source.compact_shard_blocks(1).unwrap();
         let expected: Vec<_> = queries().into_iter().map(|q| execute(&source, q)).collect();
-        let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
+        // A COMPLETING dump: it clears the dumped buckets and records the frontier the reopen
+        // below replays above. An explicit install of a manifest built on another engine is not a
+        // restore path a live engine supports once a shard has adopted its owned slabs -- an
+        // engine opening on a directory that already holds an index log appends to it as part of
+        // construction/adoption, by the same rule #4085 enforces for base images (install refused
+        // unless the target log is empty) -- so this fixture exercises the restore path a live
+        // engine actually uses: dump, drop or invalidate, reopen or reread, and compare.
+        source.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
         source.wal_store.flush(1).unwrap();
         let target = if loaded {
             source
@@ -542,13 +550,12 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
             drop(source);
             engine(dir.path(), "cache-target")
         };
-        target.install_bucket_dump_manifest(&manifest).unwrap();
         if !loaded {
             target.load_shard(1);
         }
         target.cache().invalidate_shard(1).unwrap();
         let actual: Vec<_> = queries().into_iter().map(|q| execute(&target, q)).collect();
-        assert_eq!(actual, expected, "explicit install, loaded={loaded}");
+        assert_eq!(actual, expected, "restore, loaded={loaded}");
     }
 }
 

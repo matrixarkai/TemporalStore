@@ -221,6 +221,11 @@ pub struct ProtoIndexLog {
     /// The container element each relocated block belongs to, one per `relocated_from`.
     #[prost(string, repeated, tag = "25")]
     pub relocated_elements: Vec<String>,
+    /// The keys a KEYED record replaces whole, before it applies its items as upserts. Empty on
+    /// every other record, and then `upsert` is the whole apply mode. A record that carries both
+    /// keys and `upsert = true` is refused: keyed mode is its own mode, not a flavour of upsert.
+    #[prost(string, repeated, tag = "26")]
+    pub replace_keys: Vec<String>,
 }
 
 fn kind_to_number(kind: IndexItemKind) -> u32 {
@@ -426,8 +431,10 @@ impl ProtoMetaItem {
 
 impl ProtoIndexLog {
     pub fn from_record<K: crate::engine::key_state_wire::KeyStateBlob>(record: &IndexDeltaRecord<K>) -> Result<Self, String> {
-        let upsert = record.upsert.legacy_upsert()
-            .ok_or("legacy protobuf index codec cannot encode keyed snapshots")?;
+        let (upsert, replace_keys) = match record.upsert.replacement_keys() {
+            Some(keys) => (false, keys.to_vec()),
+            None => (record.upsert.legacy_upsert().unwrap_or(false), Vec::new()),
+        };
         let mut key_states = Vec::with_capacity(record.key_states.len());
         for state in &record.key_states {
             key_states.push(state.to_blob()?);
@@ -444,11 +451,18 @@ impl ProtoIndexLog {
             key_states,
             relocated_from: record.relocated_from.iter().map(ProtoIndexItem::from_item).collect(),
             relocated_elements: record.relocated_elements.clone(),
+            replace_keys,
             ..ProtoIndexLog::default()
         })
     }
 
     pub fn into_record(self) -> Result<IndexDeltaRecord, String> {
+        if self.version != INDEX_LOG_WIRE_VERSION {
+            return Err(format!(
+                "an index-log record carries wire version {}, this build reads {INDEX_LOG_WIRE_VERSION}",
+                self.version
+            ));
+        }
         let mut items = Vec::with_capacity(self.items.len());
         for item in self.items {
             items.push(item.into_item()?);
@@ -461,6 +475,14 @@ impl ProtoIndexLog {
         for item in self.relocated_from {
             relocated_from.push(item.into_item()?);
         }
+        let upsert = if self.replace_keys.is_empty() {
+            crate::index_log::IndexDeltaApplyMode::from(self.upsert)
+        } else if self.upsert {
+            return Err("an index-log record names keys to replace and is also a plain upsert".to_string());
+        } else {
+            crate::index_log::IndexDeltaApplyMode::keyed_snapshots(self.replace_keys)
+                .ok_or("a keyed index-log record names no keys")?
+        };
         Ok(IndexDeltaRecord {
             shard_id: self.shard_id as ShardId,
             sequence: self.sequence,
@@ -468,7 +490,7 @@ impl ProtoIndexLog {
             meta: self.meta_item.map(ProtoMetaItem::into_meta).transpose()?,
             applied_wal_sequence: self.wal_sequence,
             key_states,
-            upsert: self.upsert.into(),
+            upsert,
             shared_object_key: self.shared_object_key,
             relocated_from,
             relocated_elements: self.relocated_elements,
@@ -486,6 +508,156 @@ pub fn decode_delta_record(bytes: &[u8]) -> Result<IndexDeltaRecord, String> {
     ProtoIndexLog::decode(bytes)
         .map_err(|error| error.to_string())?
         .into_record()
+}
+
+/// A bucket dump: what one dump wrote for ONE routing bucket.
+///
+/// It shares the record's `version` (1), `items` (4), `sequence` (7), `shard_id` (20) and
+/// `key_states` (23) at the same numbers, so the head reader reads it like the other shapes. It
+/// writes no `wal_sequence` (8): a bucket dump must never advance a whole-shard anchor.
+#[derive(Clone, PartialEq, Message)]
+pub struct ProtoBucketDump {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(message, repeated, tag = "4")]
+    pub items: Vec<ProtoIndexItem>,
+    #[prost(uint64, tag = "7")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "20")]
+    pub shard_id: u64,
+    #[prost(bytes = "vec", repeated, tag = "23")]
+    pub key_states: Vec<Vec<u8>>,
+    #[prost(uint64, tag = "40")]
+    pub routing_bucket: u64,
+    #[prost(uint64, tag = "41")]
+    pub dumped_wal_sequence: u64,
+}
+
+/// The bucket dump as protobuf bytes.
+pub fn encode_bucket_dump<K: crate::engine::key_state_wire::KeyStateBlob>(
+    record: &crate::index_log::BucketDumpRecord<K>,
+) -> Result<Vec<u8>, String> {
+    let mut key_states = Vec::with_capacity(record.key_states.len());
+    for state in &record.key_states {
+        key_states.push(state.to_blob()?);
+    }
+    Ok(ProtoBucketDump {
+        version: INDEX_LOG_WIRE_VERSION,
+        items: record.items.iter().map(ProtoIndexItem::from_item).collect(),
+        sequence: record.sequence,
+        shard_id: record.shard_id as u64,
+        key_states,
+        routing_bucket: u64::from(record.routing_bucket),
+        dumped_wal_sequence: record.dumped_wal_sequence,
+    }
+    .encode_to_vec())
+}
+
+/// The bucket dump from protobuf bytes.
+pub fn decode_bucket_dump(bytes: &[u8]) -> Result<crate::index_log::BucketDumpRecord, String> {
+    let wire = ProtoBucketDump::decode(bytes).map_err(|error| error.to_string())?;
+    if wire.version != INDEX_LOG_WIRE_VERSION {
+        return Err(format!(
+            "an index-log bucket dump carries wire version {}, this build reads {INDEX_LOG_WIRE_VERSION}",
+            wire.version
+        ));
+    }
+    let routing_bucket = u32::try_from(wire.routing_bucket)
+        .map_err(|_| "a bucket dump names a routing bucket wider than 32 bits".to_string())?;
+    let mut items = Vec::with_capacity(wire.items.len());
+    for item in wire.items {
+        items.push(item.into_item()?);
+    }
+    let mut key_states = Vec::with_capacity(wire.key_states.len());
+    for state in &wire.key_states {
+        key_states.push(crate::engine::key_state_wire::decode_blob(state)?);
+    }
+    Ok(crate::index_log::BucketDumpRecord {
+        shard_id: wire.shard_id as ShardId,
+        sequence: wire.sequence,
+        routing_bucket,
+        dumped_wal_sequence: wire.dumped_wal_sequence,
+        applied_wal_sequence: None,
+        items,
+        key_states,
+    })
+}
+
+/// The compaction anchor: which index a log position describes, by digest and length.
+///
+/// It shares the record's `version` (1), `sequence` (7) and `shard_id` (20), at the same numbers,
+/// so the one reader that wants only the shard and the sequence ([`ProtoIndexHead`]) reads either
+/// message without knowing which it holds.
+#[derive(Clone, PartialEq, Message)]
+pub struct ProtoIndexAnchor {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(uint64, tag = "7")]
+    pub sequence: u64,
+    #[prost(uint64, tag = "20")]
+    pub shard_id: u64,
+    #[prost(bytes = "vec", tag = "30")]
+    pub index_sha256: Vec<u8>,
+    #[prost(uint64, tag = "31")]
+    pub index_len: u64,
+}
+
+/// What the sweep and the tail scan read of a record: its shard, its sequence and the WAL position
+/// it reflected, whichever of the two messages it is. A field this does not number is skipped, so
+/// the items and the blobs of a delta record are never materialised for it.
+#[derive(Clone, PartialEq, Message)]
+pub struct ProtoIndexHead {
+    #[prost(uint32, tag = "1")]
+    pub version: u32,
+    #[prost(uint64, tag = "7")]
+    pub sequence: u64,
+    #[prost(uint64, optional, tag = "8")]
+    pub wal_sequence: Option<u64>,
+    #[prost(uint64, tag = "20")]
+    pub shard_id: u64,
+}
+
+/// The shard, sequence and WAL position of either record shape, REFUSING a body that does not carry
+/// this schema's version. An empty or foreign body decodes as a message of all defaults and would
+/// otherwise read as shard 0, sequence 0.
+pub fn decode_head(bytes: &[u8]) -> Result<ProtoIndexHead, String> {
+    let head = ProtoIndexHead::decode(bytes).map_err(|error| error.to_string())?;
+    if head.version != INDEX_LOG_WIRE_VERSION {
+        return Err(format!(
+            "an index-log record carries wire version {}, this build reads {INDEX_LOG_WIRE_VERSION}",
+            head.version
+        ));
+    }
+    Ok(head)
+}
+
+/// The anchor as protobuf bytes.
+pub fn encode_anchor(anchor: &crate::index_log::IndexAnchorRecord) -> Vec<u8> {
+    ProtoIndexAnchor {
+        version: INDEX_LOG_WIRE_VERSION,
+        sequence: anchor.sequence,
+        shard_id: anchor.shard_id as u64,
+        index_sha256: anchor.index_sha256.clone(),
+        index_len: anchor.index_len,
+    }
+    .encode_to_vec()
+}
+
+/// The anchor from protobuf bytes.
+pub fn decode_anchor(bytes: &[u8]) -> Result<crate::index_log::IndexAnchorRecord, String> {
+    let wire = ProtoIndexAnchor::decode(bytes).map_err(|error| error.to_string())?;
+    if wire.version != INDEX_LOG_WIRE_VERSION {
+        return Err(format!(
+            "an index-log anchor carries wire version {}, this build reads {INDEX_LOG_WIRE_VERSION}",
+            wire.version
+        ));
+    }
+    Ok(crate::index_log::IndexAnchorRecord {
+        shard_id: wire.shard_id as ShardId,
+        sequence: wire.sequence,
+        index_sha256: wire.index_sha256,
+        index_len: wire.index_len,
+    })
 }
 
 #[cfg(test)]

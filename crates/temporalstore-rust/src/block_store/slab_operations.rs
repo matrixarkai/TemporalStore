@@ -1140,6 +1140,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let id = 40_000;
+        store.install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: 4096, logical_bytes: 4096, owner_shard_id: Some(7),
+            ..Default::default()
+        }]).unwrap();
+        assert!(!slab_path(root.path(), id).exists(), "the slab must not be fetched for this test");
+        let listed = store.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == id)
+            .expect("the lazy slab is listed");
+        assert_eq!(listed.state, BlockStoreSlabState::Sealed);
+        assert_eq!(listed.owner_shard_id, Some(7), "an imported slab is reported as the importing shard's");
+        // Nothing that selects slabs reads that attribution before the fetch.
+        assert!(
+            !store.shard_slab_ids(7).contains(&id),
+            "an unfetched lazy slab entered the shard's owned set: {:?}", store.shard_slab_ids(7)
+        );
+        let pick = store.pick_reclaim_victim(7, 10_000);
+        assert_eq!(pick.victim, None, "an unfetched lazy slab was picked for reclaim: {pick:?}");
+        assert_eq!(pick.gate.logical_bytes, 0, "an unfetched lazy slab was counted in the shard's gate: {pick:?}");
+    }
+
+    #[test]
+    fn a_lazy_slab_joins_the_shards_owned_set_once_it_is_fetched() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let (address, bytes) = owned_source_bytes(root.path(), 7, b"fetched payload");
+        let id = address.block_slab_id();
+        store.install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: bytes.len() as u64, logical_bytes: bytes.len() as u64,
+            owner_shard_id: Some(7), ..Default::default()
+        }]).unwrap();
+        assert!(!store.shard_slab_ids(7).contains(&id), "an unfetched lazy slab is not yet the shard's own");
+        store.attach_shared_slab_source(Arc::new(TestProvider {
+            bytes, owner: Some(7), ready: None, release: None,
+        }));
+        store.ensure_slab_present(id).unwrap();
+        assert!(
+            store.shard_slab_ids(7).contains(&id),
+            "a fetched lazy slab must join the shard's owned set, or lazy restore exempts it from reclaim for good: {:?}",
+            store.shard_slab_ids(7)
+        );
+        let listed = store.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == id).unwrap();
+        assert_eq!(listed.owner_shard_id, Some(7));
+    }
+
+    #[test]
     fn a_known_lazy_descriptor_still_attempts_checked_capture_without_fetching() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());
@@ -1151,15 +1199,9 @@ mod tests {
         assert!(!store.has_shared_slab_source());
         assert_eq!(store.catalog().slabs.get(&id).unwrap().state, BlockStoreSlabState::Sealed);
         let owner = store.slab_operations.owner(id);
-        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = reached.clone();
-        HOOK.with(|slot| *slot.borrow_mut() = Some(("before_owner_wait", Box::new(move |captured| {
-            assert_eq!(captured, id);
-            observed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }))));
+        // A capture is a read guard and never waits for the slab's owner, so it is refused at
+        // once: the slab has no published root incarnation to read.
         let result = store.capture_slab_read(id);
-        HOOK.with(|slot| { slot.borrow_mut().take(); });
-        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(result, Err(BlockStoreError::SlabReadUnavailable { .. })));
         assert!(Arc::ptr_eq(&owner, &store.slab_operations.owner(id)));
         assert!(store.catalog().read_pins.is_empty());
@@ -1177,28 +1219,13 @@ mod tests {
         assert_ne!(store.current_block_slab_id(), id);
         assert!(matches!(store.catalog().namespace.current.get(&id),
             Some(durable_namespace::Binding::Root { .. })));
-        let observer = store.clone();
-        let (entered, ready) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        let capture = std::thread::spawn(move || {
-            HOOK.with(|slot| *slot.borrow_mut() = Some(("before_owner_wait", Box::new(move |captured| {
-                assert_eq!(captured, id);
-                entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(15)).unwrap();
-            }))));
-            observer.capture_slab_read(id)
-        });
-        if let Err(error) = ready.recv_timeout(Duration::from_secs(5)) {
-            let _ = release.send(());
-            let _ = capture.join();
-            panic!("capture did not reach ticket admission: {error}");
-        }
+        // A capture never waits for the slab's owner, so the failed replacement runs first and the
+        // capture that follows meets its uncertain outcome and must be refused, not certified.
         ERROR.with(|slot| slot.set(Some("install_directory_sync")));
         let replacement = store.install_slab(id, b"replacement root bytes");
         ERROR.with(|slot| slot.set(None));
         let bytes = std::fs::read(slab_path(root.path(), id));
-        release.send(()).unwrap();
-        let result = capture.join().unwrap();
+        let result = store.capture_slab_read(id);
         assert!(replacement.is_err());
         assert_eq!(bytes.unwrap(), b"replacement root bytes");
         assert!(matches!(result, Err(BlockStoreError::SlabReadUnavailable { .. })));

@@ -85,20 +85,22 @@ impl DataNodeRuntime {
             storage_manager_reclaim_block_runs: stats.storage_manager_reclaim_block_runs,
             storage_manager_compact_runs: stats.storage_manager_compact_runs,
             storage_manager_index_gc_runs: stats.storage_manager_index_gc_runs,
-            storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty: stats
-                .storage_manager_wal_stage_dumps_forced_by_unclaimed_dirty,
-            storage_manager_wal_stage_dumps_forced_by_index_log: stats
-                .storage_manager_wal_stage_dumps_forced_by_index_log,
             storage_manager_wal_stage_manifests_pruned: stats.storage_manager_wal_stage_manifests_pruned,
             storage_manager_wal_stage_installs_rolled_forward: stats
                 .storage_manager_wal_stage_installs_rolled_forward,
             storage_manager_wal_stage_manifest_work_skipped_busy: stats
                 .storage_manager_wal_stage_manifest_work_skipped_busy,
-            storage_manager_index_log_bytes_over_floor: stats.storage_manager_index_log_bytes_over_floor,
             storage_manager_dump_unclaimed_buckets: stats.storage_manager_dump_unclaimed_buckets,
             storage_manager_dump_unclaimed_buckets_last_round: stats
                 .storage_manager_dump_unclaimed_buckets_last_round,
             storage_manager_evict_runs: stats.storage_manager_evict_runs,
+            storage_manager_evict_buckets_released: stats.storage_manager_evict_buckets_released,
+            storage_manager_evict_blocks_released: stats.storage_manager_evict_blocks_released,
+            storage_manager_evict_release_refused: stats.storage_manager_evict_release_refused,
+            storage_manager_evict_objects: stats.storage_manager_evict_objects,
+            storage_manager_evict_limit_bytes_last: stats.storage_manager_evict_limit_bytes_last,
+            storage_manager_evict_dropped_objects: stats.storage_manager_evict_dropped_objects,
+            storage_manager_evict_resident_bytes_last: stats.storage_manager_evict_resident_bytes_last,
             storage_dump_failures: self.inner.engine.storage_dump_failures(),
             storage_manager_failed_rounds: stats.storage_manager_failed_rounds,
             storage_manager_stage_skips: stats.storage_manager_stage_skips,
@@ -115,6 +117,12 @@ impl DataNodeRuntime {
                 .storage_manager_retention_owners_configured,
             storage_manager_round_us_total: stats.storage_manager_round_us_total,
             storage_manager_round_us_max: stats.storage_manager_round_us_max,
+            storage_manager_round_runs: stats.storage_manager_round_runs,
+            storage_manager_slowest_tick_us: stats.storage_manager_slowest_tick_us,
+            storage_manager_slowest_tick_owner: stats.storage_manager_slowest_tick_owner.clone(),
+            storage_manager_slowest_tick_owner_us: stats.storage_manager_slowest_tick_owner_us,
+            storage_manager_slowest_tick_unattributed_us: stats
+                .storage_manager_slowest_tick_unattributed_us,
             storage_manager_stage_timing: stats.storage_manager_stage_timing.clone(),
             expiry_sweep_failures: self.inner.engine.expiry_sweep_failures(),
             storage_manager_dump_buckets: stats.storage_manager_dump_buckets,

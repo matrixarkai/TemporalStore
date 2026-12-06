@@ -38,8 +38,8 @@ fn request(keys: Vec<String>, fields: &[&str]) -> BatchHashMultiGetRequest {
 }
 
 fn read(engine: &TemporalEngine, fields: &[&str]) -> Vec<Option<Vec<u8>>> {
-    let body = engine.batch_hash_multi_get_compact_msgpack(request(vec!["row".into()], fields));
-    let mut response: BatchHashMultiGetResponse = rmp_serde::from_slice(&body).unwrap();
+    let body = engine.batch_hash_multi_get_compact_protobuf(request(vec!["row".into()], fields));
+    let mut response: BatchHashMultiGetResponse = crate::hash_lane_wire::decode_get_response(&body).unwrap();
     assert!(response.status.ok, "{:?}", response.status);
     assert!(response.errors.is_empty());
     assert_eq!(response.rows.len(), 1);
@@ -70,22 +70,22 @@ fn timestamp_projection_reuses_seeded_fields_and_has_a_frame_fetch_control() {
     }
     let req = request(keys.clone(), &["timestamp"]);
     reset_counts();
-    let hot = engine.batch_hash_multi_get_compact_msgpack(req.clone());
+    let hot = engine.batch_hash_multi_get_compact_protobuf(req.clone());
     assert_eq!(counts(), (32, 0));
-    let response: BatchHashMultiGetResponse = rmp_serde::from_slice(&hot).unwrap();
+    let response: BatchHashMultiGetResponse = crate::hash_lane_wire::decode_get_response(&hot).unwrap();
     assert!(response.status.ok && response.errors.is_empty());
     assert_eq!(response.rows.len(), 32);
     assert!(response.rows.iter().all(|row| row.0 == vec![Some(timestamp.clone())]));
 
     reset_counts();
-    assert_eq!(engine.batch_hash_multi_get_compact_msgpack(req.clone()), hot);
+    assert_eq!(engine.batch_hash_multi_get_compact_protobuf(req.clone()), hot);
     assert_eq!(counts(), (32, 0), "inline bytes survive primary payload-cache eviction");
     engine.shards.with_state_mut(1, |state| {
         let hashes = &mut state.unwrap().bucket_index.hashes;
         *hashes = hashes.clone();
     });
     reset_counts();
-    let control = engine.batch_hash_multi_get_compact_msgpack(req);
+    let control = engine.batch_hash_multi_get_compact_protobuf(req);
     assert_eq!(counts(), (0, 32));
     assert_eq!(hot, control, "cache reuse must preserve exact response bytes");
 }

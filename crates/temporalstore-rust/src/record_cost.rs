@@ -561,8 +561,7 @@ fn where_the_index_log_delta_appends_allocations_go() {
             .iter()
             .map(|record| {
                 crate::index_log::encode_index_payload(
-                    record,
-                    crate::index_log::INDEX_LOG_SHAPE_DELTA,
+                    record
                 )
                 .unwrap()
             })
@@ -583,8 +582,7 @@ fn where_the_index_log_delta_appends_allocations_go() {
         for record in records.iter() {
             std::hint::black_box(
                 crate::index_log::encode_index_payload(
-                    record,
-                    crate::index_log::INDEX_LOG_SHAPE_DELTA,
+                    record
                 )
                 .unwrap(),
             );
@@ -598,7 +596,6 @@ fn where_the_index_log_delta_appends_allocations_go() {
         for record in records.iter() {
             crate::index_log::encode_index_payload_into(
                 record,
-                crate::index_log::INDEX_LOG_SHAPE_DELTA,
                 &mut scratch,
             )
             .unwrap();
@@ -1093,18 +1090,11 @@ fn the_two_index_payload_encoders_agree_byte_for_byte() {
     let mut compared = 0usize;
     let mut compressed_shapes = 0usize;
     for (label, record) in shapes.iter() {
-        for shape in [
-            crate::index_log::INDEX_LOG_SHAPE_DELTA,
-            crate::index_log::INDEX_LOG_SHAPE_WHOLE,
-        ] {
-            let fresh = crate::index_log::encode_index_payload(record, shape).expect("encode");
+        {
+            let fresh = crate::index_log::encode_index_payload(record).expect("encode");
             let mut reused = Vec::new();
-            crate::index_log::encode_index_payload_into(record, shape, &mut reused)
-                .expect("encode");
-            assert_eq!(
-                fresh, reused,
-                "{label}: the two encoders disagree at shape {shape}"
-            );
+            crate::index_log::encode_index_payload_into(record, &mut reused).expect("encode");
+            assert_eq!(fresh, reused, "{label}: the two encoders disagree");
             if fresh.len() > 256 {
                 compressed_shapes += 1;
             }
@@ -1115,18 +1105,16 @@ fn the_two_index_payload_encoders_agree_byte_for_byte() {
         let mut reused = Vec::new();
         crate::index_log::encode_index_payload_into(
             &one_delta_record(7),
-            crate::index_log::INDEX_LOG_SHAPE_DELTA,
             &mut reused,
         )
         .expect("encode");
         crate::index_log::encode_index_payload_into(
             record,
-            crate::index_log::INDEX_LOG_SHAPE_DELTA,
             &mut reused,
         )
         .expect("encode");
         let fresh =
-            crate::index_log::encode_index_payload(record, crate::index_log::INDEX_LOG_SHAPE_DELTA)
+            crate::index_log::encode_index_payload(record)
                 .expect("encode");
         assert_eq!(
             fresh, reused,
@@ -1135,7 +1123,7 @@ fn the_two_index_payload_encoders_agree_byte_for_byte() {
         compared += 1;
     }
     assert!(
-        compared >= 24,
+        compared >= 16,
         "only {compared} comparisons were made; a guard that compares nothing passes"
     );
     assert!(
@@ -1151,22 +1139,16 @@ fn the_encoder_comparison_reports_a_difference_when_one_is_injected() {
     let record = one_delta_record(3);
     let mut altered = record.clone();
     altered.sequence += 1;
-    let a = crate::index_log::encode_index_payload(&record, crate::index_log::INDEX_LOG_SHAPE_DELTA)
+    let a = crate::index_log::encode_index_payload(&record)
         .expect("encode");
     let b =
-        crate::index_log::encode_index_payload(&altered, crate::index_log::INDEX_LOG_SHAPE_DELTA)
+        crate::index_log::encode_index_payload(&altered)
             .expect("encode");
     assert_ne!(
         a, b,
         "two different records encoded to the same bytes, so the equality test above is comparing \
          nothing"
     );
-    // And the shape byte must reach the output, or the two-shape loop above is one comparison
-    // repeated.
-    let whole =
-        crate::index_log::encode_index_payload(&record, crate::index_log::INDEX_LOG_SHAPE_WHOLE)
-            .expect("encode");
-    assert_ne!(a, whole, "the record shape did not reach the container byte");
 }
 
 /// Record shapes the index log actually writes, including ones past the compression floor.
@@ -1591,118 +1573,6 @@ fn what_a_record_is_made_of_in_absolute_bytes() {
     );
 }
 
-/// A NARROWER FIELD SAVES NOTHING ON DISK, BECAUSE BOTH ENCODINGS ARE VALUE-LENGTH.
-///
-/// The obvious reading of "what integer widths do these fields need" is that a `u64` holding a
-/// small number is wasting seven bytes on every record. It is not: msgpack writes the smallest
-/// form the VALUE fits in and protobuf writes a varint, so the declared Rust width reaches the
-/// file nowhere. Narrowing a field is therefore priced at ZERO bytes saved -- and it is not free,
-/// because every write site then needs a checked conversion or it is a silent truncation.
-///
-/// Measured here rather than asserted, because it is the premise the whole width question rests
-/// on and it is the kind of premise that is believed instead of checked.
-#[test]
-fn a_narrower_record_field_would_save_nothing_because_the_encoding_is_value_length() {
-    let encode = |record: &crate::index_log::IndexDeltaRecord| -> usize {
-        crate::index_log::encode_index_payload(record, crate::index_log::INDEX_LOG_SHAPE_DELTA)
-            .expect("encode")
-            .len()
-    };
-
-    // `routing_bucket` is declared `u32` and `object_id` is declared `u64`. Move each from a
-    // value that fits in one msgpack byte to the same larger value, and the record grows by the
-    // same amount -- so the cost is the value, not the type.
-    let base = one_delta_record(1);
-    let mut small = base.clone();
-    small.items[0].routing_bucket = 7;
-    small.items[0].object_id = 7;
-    let mut wide_bucket = small.clone();
-    wide_bucket.items[0].routing_bucket = 70_000;
-    let mut wide_object = small.clone();
-    wide_object.items[0].object_id = 70_000;
-    let baseline = encode(&small);
-    assert_eq!(
-        encode(&wide_bucket) - baseline,
-        encode(&wide_object) - baseline,
-        "a u32 field and a u64 field holding the SAME value cost different numbers of bytes, \
-         which would mean the declared width does reach the file"
-    );
-    assert!(
-        encode(&wide_bucket) > baseline,
-        "raising the value did not grow the record, so this comparison is measuring nothing"
-    );
-
-    // And the same field at the top of its range costs what the value costs, not what the type
-    // allows: a `u64` holding 7 is not eight bytes.
-    let mut full = small.clone();
-    full.items[0].object_id = u64::MAX;
-    assert!(
-        encode(&full) - baseline >= 8,
-        "a full-range object id cost {} extra bytes; a u64 at its maximum needs at least eight",
-        encode(&full) - baseline
-    );
-
-    // THE ONE FIELD A NARROWING WOULD BREAK OUTRIGHT. `object_id` is produced by
-    // `stable_block_object_id`, an FNV-1a 64-bit hash of (shard, kind, key), so it uses the whole
-    // range by construction. The element name was a fourth term until #2019; dropping it changed what
-    // the number MEANS -- an object rather than one of its blocks -- and not its range. Narrowing it to `u32` is not a tighter field, it is
-    // a hash collision between two different objects -- and the index entry for one of them then
-    // replays onto the other.
-    let a = crate::engine::hashing::stable_block_object_id(7, "string", "tenant/1/a");
-    let b = crate::engine::hashing::stable_block_object_id(7, "string", "tenant/1/b");
-    assert_ne!(a, b, "two keys hashed to the same object id");
-    assert!(
-        a > u64::from(u32::MAX) || b > u64::from(u32::MAX),
-        "neither sample object id needs more than 32 bits, so this sample says nothing about the \
-         producer's range"
-    );
-
-    // THE SENTINELS USED TO RULE THE SLAB ID OUT TOO, AND NO LONGER DO -- THEY MOVED.
-    //
-    // This half of the guard used to read: a block that lives in the log rather than in a slab
-    // is marked by a slab id at the very top of the SIXTY-FOUR bit range, `is_wal_resident` asks
-    // whether the id IS one of those two, and neither survives `as u32` -- so the slab id cannot
-    // be narrowed. Every step of that was true. The conclusion was not, because it asked whether
-    // the sentinels survive a narrowing instead of asking where the sentinels have to live, and
-    // a sentinel is a RESERVED VALUE rather than a large number. Both now sit at the top of the
-    // 32-bit range, the slab id is 32 bits inside the address word, and the two halves of an
-    // address are one `u64` instead of two.
-    //
-    // What the guard holds now is the property that replaced it: the sentinels are reserved
-    // ABOVE every slab id a store can mint, and they round-trip through the address word
-    // unchanged. A sentinel that drifted into the addressable range would be a real slab's id,
-    // and a read for a log-resident block would go to that slab for bytes never written there --
-    // the same failure the old spelling was protecting against, caught at its actual cause.
-    assert_eq!(crate::engine::HOT_BLOCK_SLAB_ID, u32::MAX as u64);
-    assert_eq!(crate::wal_record::WAL_LOG_SLAB_ID, (u32::MAX as u64) - 1);
-    for sentinel in [
-        crate::engine::HOT_BLOCK_SLAB_ID,
-        crate::wal_record::WAL_LOG_SLAB_ID,
-    ] {
-        assert!(
-            crate::wal_record::is_wal_resident(sentinel),
-            "the sentinel is not recognised to begin with, so this says nothing"
-        );
-        assert!(
-            sentinel > crate::block_store::MAX_ADDRESSABLE_BLOCK_SLAB_ID,
-            "sentinel {sentinel} is inside the range a store mints slab ids from, so a real slab \
-             would be read as log-resident"
-        );
-        let round_tripped = u64::from(crate::block_store::extract_block_slab_id(
-            crate::block_store::make_block_address_word(sentinel as u32, 12_345),
-        ));
-        assert_eq!(
-            round_tripped, sentinel,
-            "the sentinel did not survive the address word, so a log-resident block stops being \
-             recognisable as one"
-        );
-        assert!(
-            crate::wal_record::is_wal_resident(round_tripped),
-            "a sentinel that went through the address word is no longer recognised as \
-             log-resident"
-        );
-    }
-}
 
 /// THE COUNTER IS PROCESS-WIDE, SO SOMETHING ELSE ALLOCATING WOULD LAND IN THESE FIGURES.
 ///

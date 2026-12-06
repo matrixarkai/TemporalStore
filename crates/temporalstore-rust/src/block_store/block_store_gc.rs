@@ -8,13 +8,13 @@ use super::*;
 /// The per-slab live figures a reader consults: the table the shard indexes keep on their
 /// mutation path when every loaded shard is attached to it, else the last published snapshot.
 #[derive(Clone)]
-enum LiveTally {
+pub(super) enum LiveTally {
     Kept(Arc<SlabLiveStats>),
     Published(Arc<BTreeMap<u64, BlockStoreSlabLive>>),
 }
 
 impl LiveTally {
-    fn get(&self, block_slab_id: u64) -> Option<BlockStoreSlabLive> {
+    pub(super) fn get(&self, block_slab_id: u64) -> Option<BlockStoreSlabLive> {
         match self {
             LiveTally::Kept(stats) => stats.get(block_slab_id).map(|live| BlockStoreSlabLive {
                 live_block_refs: live.block_refs,
@@ -33,7 +33,7 @@ impl BlockStore {
 
     /// What a reader of live bytes should consult. The kept table wins whenever it is ready;
     /// `None` means no figure at all, which every reader treats as unknown.
-    fn live_tally(&self, inner: &BlockStoreInner) -> Option<LiveTally> {
+    pub(super) fn live_tally(&self, inner: &BlockStoreInner) -> Option<LiveTally> {
         if self.read_view.slab_live.is_ready() {
             return Some(LiveTally::Kept(Arc::clone(&self.read_view.slab_live)));
         }
@@ -111,7 +111,7 @@ impl BlockStore {
             .slabs
             .iter()
             .filter(|(id, slab)| !inner.protects_writer_slab(**id) && !set_aside(&slab.state))
-            .fold(0_u64, |sum, (_, slab)| sum.saturating_add(slab.logical_bytes));
+            .fold(0_u64, |sum, (_, slab)| sum.saturating_add(stored_record_bytes(&slab)));
         match self.live_tally(&inner) {
             // O(slabs in the catalog), one atomic read apiece; no shard guard.
             Some(tally @ LiveTally::Kept(_)) => {
@@ -132,6 +132,42 @@ impl BlockStore {
             }
             None => evaluate_reclaim_gate(0, logical, false, threshold_basis_points),
         }
+    }
+
+    /// THE GATE ONE SHARD'S SLAB COLLECTION ASKS: its own sealed slabs, as
+    /// [`Self::pick_reclaim_victim`] weighs them, so one shard's dead space never makes another
+    /// shard's tick build a round. Slabs with no owner (a store written before slabs had owners)
+    /// belong to no shard, so a separate gate over the unowned sealed slabs alone is asked too, and
+    /// whichever is due answers: those slabs are still collected, by any shard's round.
+    pub fn shard_reclaim_gate(&self, shard_id: u64, threshold_basis_points: u64) -> ReclaimGate {
+        // Planted: the store-wide gate answers for every shard
+        // (`one_shards_dead_space_does_not_make_another_shards_tick_build_a_round` must fail).
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_SLAB_GATE_IS_STORE_WIDE").is_some() {
+            return self.reclaim_gate(threshold_basis_points);
+        }
+        let own = self.pick_reclaim_victim(shard_id, threshold_basis_points).gate;
+        if own.due && own.logical_bytes > 0 {
+            return own;
+        }
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        let tally = self.live_tally(&inner);
+        let (mut live, mut logical) = (0_u64, 0_u64);
+        for (id, slab) in inner.slabs.iter() {
+            if slab.owner_shard_id.is_some()
+                || slab.state != BlockStoreSlabState::Sealed
+                || inner.protects_writer_slab(*id)
+            {
+                continue;
+            }
+            let bytes = stored_record_bytes(&slab);
+            logical = logical.saturating_add(bytes);
+            live = live.saturating_add(
+                tally.as_ref().and_then(|tally| tally.get(*id)).map_or(0, |live| live.live_bytes).min(bytes),
+            );
+        }
+        let unowned = evaluate_reclaim_gate(live, logical, tally.is_some(), threshold_basis_points);
+        if unowned.due && unowned.logical_bytes > 0 { unowned } else { own }
     }
 
     /// THE NEXT SLAB TO EMPTY, for one shard, and the gate that decides whether to empty any.
@@ -157,7 +193,7 @@ impl BlockStore {
             if descriptor.state != BlockStoreSlabState::Sealed {
                 continue;
             }
-            let logical = descriptor.logical_bytes;
+            let logical = stored_record_bytes(&descriptor);
             drop(descriptor);
             let live = tally
                 .as_ref()
@@ -277,7 +313,7 @@ impl BlockStore {
             let logical_bytes = inner
                 .slabs
                 .get(&block_slab_id)
-                .map(|slab| slab.logical_bytes)
+                .map(|slab| stored_record_bytes(&slab))
                 .filter(|bytes| *bytes > 0)
                 .unwrap_or(physical_bytes);
             let live = published.as_ref().and_then(|tally| tally.get(block_slab_id)).unwrap_or_default();
@@ -657,7 +693,7 @@ impl BlockStore {
                 let (total_bytes, used_bytes) = match published_live.as_ref() {
                     Some(published) => {
                         let logical_bytes = slab
-                            .map(|slab| slab.logical_bytes)
+                            .map(|slab| stored_record_bytes(&slab))
                             .filter(|logical| *logical > 0)
                             .unwrap_or(bytes);
                         let live_bytes = published
@@ -741,6 +777,14 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
+        if self.read_view.slab_log.is_some() {
+            return self.gc_slabs_in_logs(
+                retain_from_block_slab_id,
+                live_block_slab_ids.into_iter().collect(),
+                delayed_destroy,
+                selected_block_slab_ids,
+            );
+        }
         let root = self.read_view.root.clone();
         crate::served_storage::create_dir_all(&root)?;
         if delayed_destroy {
@@ -957,3 +1001,20 @@ impl BlockStore {
 #[cfg(test)]
 #[path = "gc_scale.rs"]
 mod gc_scale;
+
+/// THE STORED BYTES OF A SLAB'S RECORDS: its length past the slab header, every record at the
+/// length it occupies in the file. The live tally counts each live block at exactly that length
+/// (compressed when the record is), so this is the denominator a live fraction must use: the
+/// descriptor's `logical_bytes` is uncompressed, and against it a fully live slab of records that
+/// compress 3:1 read as a third live and kept the gate due on a store with nothing to collect.
+/// An owned slab starts with its owner header; a slab with no owner has none.
+fn stored_record_bytes(slab: &BlockStoreSlabDescriptor) -> u64 {
+    // Planted: the denominator is the uncompressed total again
+    // (`a_fully_live_compressed_slab_reads_fully_live` must fail).
+    #[cfg(test)]
+    if std::env::var_os("TS_PLANT_GATE_USES_LOGICAL_BYTES").is_some() {
+        return slab.logical_bytes;
+    }
+    let header = if slab.owner_shard_id.is_some() { record::OWNED_SLAB_HEADER_LEN as u64 } else { 0 };
+    slab.physical_bytes.saturating_sub(header)
+}

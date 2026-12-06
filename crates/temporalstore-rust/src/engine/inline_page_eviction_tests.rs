@@ -198,7 +198,7 @@ fn inline_release_survives_wal_reopen_and_a_later_dump_clears_retained_flags() {
 }
 
 #[test]
-fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_entry() {
+fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_every_owner() {
     for mismatch in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let engine = open(root.path());
@@ -214,25 +214,25 @@ fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_e
             }).status.ok);
         }
         let bucket = engine.routing_bucket_for_key(1, "key-0");
+        if mismatch {
+            // A SECOND OWNER in the same bucket, written through the engine so it is filed through
+            // the one door that adds an owner entry. The release records both objects and the reload
+            // restores both, and the scoped reload is checked against a walk of the shard on the way.
+            let second = (0..128).map(|i| format!("second-{i}"))
+                .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
+            assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: second, value: vec![8; 16] } }).status.ok);
+        }
         engine.shards.with_state_mut(1, |state| {
             let shard = state.unwrap();
-            if mismatch {
-                let ghost = (0..128).map(|i| format!("ghost-{i}"))
-                    .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
-                let mut slot = shard.strings()["key-0"].clone();
-                slot.set_address(&ElementEntry::from_parts(9, 999, 3, Some(0), Some(1)));
-                shard.strings_mut().insert(ghost.into(), slot);
-            }
             let count = shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len();
             let states = shard.strings().iter().map(|(key, slot)| (key.clone(), slot.record)).collect::<BTreeMap<_, _>>();
             let outcome = release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
             if mismatch {
-                // The release is local to the bucket: an entry the model maps hold that the bucket's
-                // block list does not name is not found by walking the store. A reload rebuilds the
-                // list from the model maps, so that entry comes back with the rest.
+                // Every owner of the bucket is released and every owner comes back.
                 assert_eq!(outcome.released_buckets, vec![bucket], "{outcome:?}");
                 assert!(reload_released_bucket(shard, 1, bucket));
-                assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count + 1);
+                assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count);
                 // A released inline page is marked dirty; every address is unchanged.
                 let after = shard.strings().iter().map(|(key, slot)| (key.clone(), format!("{:?}", slot.record.address()))).collect::<BTreeMap<_, _>>();
                 assert_eq!(after, states.iter().map(|(key, record)| (key.clone(), format!("{:?}", record.address()))).collect::<BTreeMap<_, _>>());
@@ -541,4 +541,44 @@ fn a_dirty_hash_bucket_evicted_with_no_dump_is_captured_by_the_next_dump_and_sur
         root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
     load(&reopened);
     verify_hashes(&reopened);
+}
+
+/// A ROW THE BUCKET NEVER HELD A BLOCK FOR IS NOT RESTORED BY A RELOAD, AND IS NOT LOST BY A RELEASE.
+///
+/// Two production paths leave a model-map row with an address and no bucket entry: a replayed context
+/// node (it installs only the hash element) and a string reconstructed with no filing evidence. The
+/// release names blocks from the bucket's block list, so it never drops them, and a reload restores
+/// what the release dropped: the block count comes back unchanged and the row still reads.
+#[test]
+fn a_row_with_no_block_in_the_bucket_is_neither_dropped_by_a_release_nor_invented_by_a_reload() {
+    for context_node in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        let bucket = engine.routing_bucket_for_key(1, "key-0");
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let unfiled = (0..128).map(|i| format!("unfiled-{i}"))
+                .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
+            let address = ElementEntry::from_parts(9, 999, 3, Some(0), Some(1));
+            if context_node {
+                shard.bucket_index.hashes.replay_install_element(&unfiled, Arc::from("meta"), address.clone());
+            } else {
+                let mut slot = shard.strings()["key-0"].clone();
+                slot.set_address(&address);
+                shard.strings_mut().insert(unfiled.as_str().into(), slot);
+                shard.strings_mut().unverify_string(&unfiled);
+            }
+            let count = shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len();
+            let outcome = release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
+            assert_eq!(outcome.released_buckets, vec![bucket], "{outcome:?}");
+            assert!(reload_released_bucket(shard, 1, bucket));
+            assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count,
+                "a reload changed the bucket's block count (context_node={context_node})");
+            if context_node {
+                assert!(shard.bucket_index.hashes.get(&unfiled).is_some(), "the replayed row is gone");
+            } else {
+                assert_eq!(shard.string_address(&unfiled).map(|a| format!("{a:?}")), Some(format!("{address:?}")));
+            }
+        });
+    }
 }
