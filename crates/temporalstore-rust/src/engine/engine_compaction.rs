@@ -352,6 +352,8 @@ pub(super) struct ShardGuardHeldForTest {
 thread_local! {
     static SHARD_GUARD_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BLOCK_COPIES_UNDER_SHARD_GUARD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Walks of a shard's registrations (logical or physical) made while a compaction hold is marked.
+    pub(super) static REGISTRY_WALKS_UNDER_SHARD_GUARD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -366,6 +368,12 @@ impl ShardGuardHeldForTest {
     pub(super) fn note_block_copy() {
         if SHARD_GUARD_HELD.with(|held| held.get()) {
             BLOCK_COPIES_UNDER_SHARD_GUARD.with(|count| count.set(count.get() + 1));
+        }
+    }
+
+    pub(super) fn note_registry_walk() {
+        if SHARD_GUARD_HELD.with(|held| held.get()) {
+            REGISTRY_WALKS_UNDER_SHARD_GUARD.with(|count| count.set(count.get() + 1));
         }
     }
 }

@@ -32,7 +32,36 @@ pub(crate) struct CompactionCursor {
     drain_block_slab_ids: Option<BTreeSet<u64>>,
     /// Where the per-object merge scan stands; the default starts from the first bucket.
     pub(crate) merge_scan: crate::engine::MergeScanCursor,
+    /// Candidates a step found but did not reach before its time ran out. The next step merges
+    /// these before it scans again. A stale one is harmless: a merge swaps an element only where it
+    /// still names the block the merge read.
+    pub(crate) pending_merges: Vec<crate::engine::MergeCandidate>,
 }
+
+/// The time one tick's merges may take; at least one candidate is merged per step.
+fn merge_step_time() -> Duration {
+    #[cfg(test)]
+    if let Some(time) = MERGE_STEP_TIME_FOR_TEST.with(std::cell::Cell::get) {
+        return time;
+    }
+    COMPACTION_STEP_TIME
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's step time, in place of [`COMPACTION_STEP_TIME`].
+    pub(crate) static MERGE_STEP_TIME_FOR_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    /// PLANT: a step merges every candidate it has, whatever its time. The budget test must go red.
+    pub(crate) static MERGE_STEP_IGNORES_ITS_TIME_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[path = "merge_step_budget_tests.rs"]
+mod merge_step_budget_tests;
+
+#[cfg(test)]
+#[path = "compaction_idle_walk_tests.rs"]
+mod compaction_idle_walk_tests;
 
 impl CompactionCursor {
     /// Whether a pass is underway: its drain set is chosen and the next step resumes it.
@@ -113,6 +142,17 @@ impl<'a> CompactionStage<'a> {
         // `storage_slab_pressure` computes on its own -- the same call the plan makes for them, so
         // the same candidates -- without the dirty claims, dump selection or manifest listing the
         // rest of the plan costs.
+        // NOTHING RELOCATABLE IS ANSWERED FROM MEMORY. The gate above stays due on a shard whose sealed
+        // slabs hold dead space with nothing live to move, and the slab plan below then lists the slab
+        // root and the trash directory on every tick to learn the same zero. The live tally and the slab
+        // catalog name each sealed slab's live refs and bytes without touching a directory: when no row has
+        // a live block and dead space to give back, the shard has nothing to drain. A `None` (the tally is
+        // not derived, or a slab it does not name) leaves the question to the plan, as before.
+        if let Some(rows) = self.runtime.inner.engine.sealed_slab_live_rows(shard) {
+            if !rows.iter().any(|row| row.is_relocatable()) {
+                return None;
+            }
+        }
         let slab = self.runtime.inner.engine.storage_slab_pressure(shard, false, false);
         if crate::engine::compaction_relocatable_block_refs(&slab.reclaim_candidates) == 0 {
             return None;
@@ -205,7 +245,12 @@ impl DataNodeRuntime {
         let started = std::time::Instant::now();
         let enabled = options.enable_block_compaction
             && !self.shard_leadership(shard_id).is_known_not_leading();
-        let candidates = if enabled {
+        // WHAT AN EARLIER STEP LEFT IS MERGED FIRST; the scan moves on only once it is done.
+        let candidates = if !enabled {
+            Vec::new()
+        } else if !state.cursors.compaction.pending_merges.is_empty() {
+            std::mem::take(&mut state.cursors.compaction.pending_merges)
+        } else {
             self.inner
                 .engine
                 .merge_scan_step(
@@ -214,15 +259,20 @@ impl DataNodeRuntime {
                     crate::engine::MERGE_SCAN_OBJECTS_PER_STEP,
                 )
                 .candidates
+        };
+        let (merged, reached, status) =
+            self.merge_candidates_until(shard_id, &candidates, Some(started + merge_step_time()));
+        if status.ok && reached < candidates.len() {
+            state.cursors.compaction.pending_merges = candidates[reached..].to_vec();
+        }
+        let progress = if !state.cursors.compaction.pending_merges.is_empty() {
+            StageProgress::More
+        } else if merged > 0 {
+            StageProgress::Done
         } else {
-            Vec::new()
+            StageProgress::Idle
         };
-        let (merged, status) = self.merge_candidates(shard_id, &candidates);
-        let step = StageStep {
-            progress: if merged > 0 { StageProgress::Done } else { StageProgress::Idle },
-            work_done: merged as u64,
-            status,
-        };
+        let step = StageStep { progress, work_done: merged as u64, status };
         {
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
             if merged > 0 {
@@ -288,14 +338,31 @@ impl DataNodeRuntime {
         shard_id: ShardId,
         candidates: &[crate::engine::MergeCandidate],
     ) -> (usize, Status) {
+        let (merged, _, status) = self.merge_candidates_until(shard_id, candidates, None);
+        (merged, status)
+    }
+
+    /// Merge candidates in order until `deadline` has passed, always at least one. Returns how many
+    /// merged, how many were reached (merged or declined), and the first failure.
+    pub(crate) fn merge_candidates_until(
+        &self,
+        shard_id: ShardId,
+        candidates: &[crate::engine::MergeCandidate],
+        deadline: Option<std::time::Instant>,
+    ) -> (usize, usize, Status) {
+        #[cfg(test)]
+        let deadline = deadline.filter(|_| !MERGE_STEP_IGNORES_ITS_TIME_FOR_PLANT.with(std::cell::Cell::get));
         let mut merged = 0;
-        for candidate in candidates {
+        for (reached, candidate) in candidates.iter().enumerate() {
+            if reached > 0 && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return (merged, reached, Status::ok());
+            }
             match self.inner.engine.merge_object_blocks(shard_id, candidate) {
                 Ok(true) => merged += 1,
                 Ok(false) => {}
-                Err(status) => return (merged, status),
+                Err(status) => return (merged, reached + 1, status),
             }
         }
-        (merged, Status::ok())
+        (merged, candidates.len(), Status::ok())
     }
 }

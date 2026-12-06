@@ -256,10 +256,10 @@ fn hint_population_cost_is_resident_metadata_not_a_payload_cache_budget() {
 }
 
 fn project(engine: &TemporalEngine, key: &str, fields: &[&str]) -> Vec<Option<Vec<u8>>> {
-    let bytes = engine.batch_hash_multi_get_compact_msgpack(crate::types::BatchHashMultiGetRequest {
+    let bytes = engine.batch_hash_multi_get_compact_protobuf(crate::types::BatchHashMultiGetRequest {
         shard_id: 1, keys: vec![key.into()], fields: fields.iter().map(|field| field.to_string()).collect(),
     });
-    let mut result: crate::types::BatchHashMultiGetResponse = rmp_serde::from_slice(&bytes).unwrap();
+    let mut result: crate::types::BatchHashMultiGetResponse = crate::hash_lane_wire::decode_get_response(&bytes).unwrap();
     assert!(result.status.ok && result.errors.is_empty(), "{result:?}");
     assert_eq!(result.rows.len(), 1);
     result.rows.remove(0).0

@@ -1329,7 +1329,7 @@ fn the_empty_arm_is_an_alias_for_no_blocks_and_costs_nothing_to_keep() {
     // store therefore releases NOTHING, and every assertion below would have compared zero against
     // zero and passed. So the round is driven with the dump ON, and the release count is ASSERTED
     // non-zero before anything is concluded from it.
-    let report = engine.apply_storage_eviction(1, 0, candidates.len(), true, false);
+    let report = engine.apply_storage_eviction(1, 0, candidates.len(), true);
     let released = report.bucket_index_buckets_released;
     println!(
         "  eviction with the dump on: offered {} bucket(s), released {released}",
