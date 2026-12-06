@@ -102,7 +102,7 @@
     "crates/temporalstore-rust/src/block_store.rs::block_record_compression_policy_can_disable_or_raise_threshold",
     "crates/temporalstore-rust/src/block_store.rs::block_envelope_rejects_corrupt_compressed_payload",
     "crates/temporalstore-rust/src/block_store.rs::block_envelope_rejects_corrupt_header_lengths",
-    "crates/temporalstore-rust/src/block_store.rs::block_address_without_checksum_keeps_legacy_read_compatibility",
+    "crates/temporalstore-rust/src/block_store.rs::bytes_without_a_block_record_header_are_refused_so_a_zeroed_slab_cannot_read_back_clean",
     "crates/temporalstore-rust/src/block_store.rs::gc_slabs_retains_live_index_references_below_floor",
     "crates/temporalstore-rust/src/block_store.rs::delayed_destroy_gc_quarantines_stale_slabs_before_purge",
     "crates/temporalstore-rust/src/block_store.rs::utility_gc_selects_low_utility_stale_slabs_with_bound",

@@ -1238,17 +1238,20 @@ mod shard_slab_space_tests {
     #[test]
     fn the_owner_map_rebuilds_at_open_to_the_same_map() {
         let root = tempfile::tempdir().unwrap();
-        let before = {
+        let (before, metas) = {
             let store = BlockStore::new(root.path());
             let entries = write_concurrently(&store, 3, 25, 10);
             store.sync_durable().unwrap();
             let owners = store.shard_slab_owners();
             assert_eq!(owners, written_by(&entries));
             assert!(owners.values().all(|owned| owned.len() == 3), "{owners:?}");
-            owners
+            (owners, store.shard_metas_for_test())
         };
+        // The open files no shard's slabs; each shard's load adopts its own, from its meta.
         let reopened = BlockStore::new(root.path());
-        assert_eq!(reopened.shard_slab_owners(), before, "reopen must rebuild the same owner map");
+        assert!(reopened.shard_slab_owners().is_empty(), "the open builds no owned row");
+        let reopened = reopened.adopted_for_test(&metas);
+        assert_eq!(reopened.shard_slab_owners(), before, "adoption must rebuild the same owner map");
         assert_eq!(reopened.shard_slab_owners(), owners_by_filter(&reopened));
         // It keeps following after reopen: a new roll files the new slab under its shard.
         let rolled = reopened.roll_slab_for_shard(2).unwrap().new_block_slab_id;
@@ -1358,9 +1361,18 @@ mod shard_slab_space_tests {
                     assert_eq!(store.read_view.owners.owner_of(*id), Some(*shard), "slab {id}");
                 }
             }
-            written
+            (written, store.shard_metas_for_test())
         };
+        let (written, metas) = written;
+        // Before a shard loads, the reopened store resolves none of its slabs; after each shard
+        // adopts its meta, every slab resolves to its shard's directory.
         let reopened = BlockStore::new(root.path());
+        for slabs in written.values() {
+            for id in slabs {
+                assert_eq!(reopened.read_view.owners.owner_of(*id), None, "unadopted slab {id}");
+            }
+        }
+        let reopened = reopened.adopted_for_test(&metas);
         for (shard, slabs) in &written {
             for id in slabs {
                 assert_eq!(reopened.read_view.owners.owner_of(*id), Some(*shard), "reopened slab {id}");

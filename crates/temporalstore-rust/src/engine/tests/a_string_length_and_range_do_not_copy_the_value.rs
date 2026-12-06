@@ -214,6 +214,7 @@ fn cold_string_lengths_use_only_address_or_header_bytes() {
                 compression_enabled,
                 compression_min_bytes: 0,
                 compression_level: 1,
+                slab_log: false,
             },
             false,
         );

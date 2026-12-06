@@ -4,11 +4,13 @@
 #include <cachelib/allocator/CacheAllocator.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 
 namespace {
 using Allocator = facebook::cachelib::LruAllocator;
@@ -27,8 +29,9 @@ struct Cache {
 
 extern "C" {
 
-Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
-                          char* error, size_t error_size) noexcept {
+Cache* ts_cachelib_v1_open_aligned(size_t memory, size_t disk, const char* file,
+                                  uint32_t alignment, char* error,
+                                  size_t error_size) noexcept {
   try {
     Allocator::Config config;
     config.setCacheSize(memory);
@@ -36,7 +39,10 @@ Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
     config.setAccessConfig(std::max<size_t>(1024, memory / 4096));
     if (disk != 0) {
       Allocator::NvmCacheConfig nvm;
-      nvm.navyConfig.setBlockSize(4096);
+      if (!std::has_single_bit(alignment) || alignment < 512 || alignment > 4096) {
+        throw std::invalid_argument("Invalid Navy I/O alignment");
+      }
+      nvm.navyConfig.setBlockSize(alignment);
       nvm.navyConfig.setSimpleFile(file, disk, true);
       nvm.navyConfig.blockCache().setRegionSize(4 << 20);
       config.enableNvmCache(nvm);
@@ -50,7 +56,22 @@ Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
   return nullptr;
 }
 
+Cache* ts_cachelib_v1_open(size_t memory, size_t disk, const char* file,
+                          char* error, size_t error_size) noexcept {
+  return ts_cachelib_v1_open_aligned(memory, disk, file, 4096, error,
+                                   error_size);
+}
+
 void ts_cachelib_v1_close(Cache* cache) noexcept { delete cache; }
+
+bool ts_cachelib_v1_flush_nvm(Cache* cache) noexcept {
+  try {
+    cache->allocator.flushNvmCache();
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
 
 int ts_cachelib_v1_get(Cache* cache, const char* key, size_t key_size,
                        void* context,
@@ -71,14 +92,17 @@ bool ts_cachelib_v1_contains(Cache* cache, const char* key,
                             size_t key_size) noexcept {
   try {
     const Key cache_key{key, key_size};
-    if (cache->allocator.peek(cache_key)) {
-      return true;
+    switch (cache->allocator.existFast(cache_key)) {
+      case facebook::cachelib::StorageMedium::DRAM:
+        return true;
+      case facebook::cachelib::StorageMedium::NONE:
+        return false;
+      case facebook::cachelib::StorageMedium::NVM: {
+        auto entries = cache->allocator.inspectCache(cache_key);
+        return bool(entries.first) || bool(entries.second);
+      }
     }
-    if (!cache->allocator.couldExistFast(cache_key)) {
-      return false;
-    }
-    auto entries = cache->allocator.inspectCache(cache_key);
-    return bool(entries.first) || bool(entries.second);
+    return false;
   } catch (...) {
     return false;
   }
@@ -125,6 +149,24 @@ uint64_t ts_cachelib_v1_device_writes(Cache* cache) noexcept {
     return stats.numNvmPuts - std::min(stats.numNvmPuts, stats.numNvmPutErrs);
   } catch (...) {
     return 0;
+  }
+}
+
+bool ts_cachelib_v1_device_bytes(Cache* cache, double* read,
+                                 double* written) noexcept {
+  try {
+    const auto stats = cache->allocator.getNvmCacheStatsMap();
+    const auto& rates = stats.getRates();
+    const auto reads = rates.find("navy_device_bytes_read");
+    const auto writes = rates.find("navy_device_bytes_written");
+    if (reads == rates.end() || writes == rates.end()) {
+      return false;
+    }
+    *read = reads->second;
+    *written = writes->second;
+    return true;
+  } catch (...) {
+    return false;
   }
 }
 

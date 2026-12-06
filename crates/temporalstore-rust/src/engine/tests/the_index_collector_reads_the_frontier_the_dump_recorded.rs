@@ -97,8 +97,10 @@ fn after_a_dump_the_collection_reads_the_recorded_frontier_and_passes_no_claims(
     let (reads, passes, _) = collect(&engine);
     assert_eq!((reads, passes), (0, 1), "with nothing recorded the round must read the claims once");
 
-    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+    // The durable dump path: it publishes the checkpoint lifetime a periodic round needs, which a
+    // direct capture does not, so a round after a direct capture declines before its gate.
+    engine.write_ahead_log_store().flush(1).unwrap();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     let frontier = recorded(&engine).expect("the dump clear must record a frontier");
     assert_eq!(frontier.dirty_buckets, 0, "everything was dumped: {frontier:?}");
     assert_eq!(
@@ -219,10 +221,10 @@ fn a_gate_round_with_no_named_floor_builds_no_whole_plan() {
     assert_eq!(visits, 0, "the gate visited {visits} live blocks");
 }
 
-/// AN UNKNOWN CLAIM AT THE DUMP RECORDS NOTHING, so the collection goes back to the claims (which
+/// AN UNKNOWN WAL CLAIM AT THE DUMP RECORDS NOTHING, so the collection goes back to the claims (which
 /// in turn send it to the whole plan) instead of trusting a frontier the claims could not name.
 #[test]
-fn an_unknown_claim_at_the_dump_records_no_frontier() {
+fn an_unknown_wal_claim_at_the_dump_records_no_frontier() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     warm_up(&engine);
@@ -232,23 +234,61 @@ fn an_unknown_claim_at_the_dump_records_no_frontier() {
     let manifest = engine.create_bucket_dump_manifest(1, [bucket]).unwrap();
     set(&engine, key, b"second");
     // NOT VACUOUS: both claims are known before one is taken away, so the `None` below is the
-    // missing index claim's doing and nothing else.
+    // missing WAL claim's doing and nothing else.
     let (wal_claim, index_claim) = engine.shards.with_state(1, |state| {
         let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
         (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence)
     });
     assert!(wal_claim > 1 && index_claim > 0, "the fixture left a claim unknown: wal {wal_claim}, index {index_claim}");
     // The same state as `a_write_after_the_capture_keeps_the_recorded_frontier_below_it`, which is
-    // the control: there the claim is known and the clear records a frontier. Here the claim is
+    // the control: there the claim is known and the clear records a frontier. Here the WAL claim is
     // taken away before the clear, as a replay or a bulk write leaves it.
+    engine.shards.with_state_mut(1, |state| {
+        let mut node = state.unwrap().bucket_index.bucket_map.get_mut(&bucket).unwrap();
+        node.first_dirty_wal_sequence = 0;
+    });
+    engine.clear_dumped_bucket_dirty_state(1, &manifest);
+    assert_eq!(recorded(&engine), None, "a dirty bucket with no WAL claim was recorded as captured");
+    assert!(
+        engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &[], &[]).is_none(),
+        "with nothing recorded the recorded plan must decline"
+    );
+}
+
+/// AN INDEX CLAIM OF 0 IS NOT AN UNKNOWN CLAIM. A write that appends no index-log record (a
+/// value-once write) leaves its bucket's index claim at 0, and the bucket still holds the WAL from
+/// its WAL claim. The dump records a frontier for it: the WAL side stops one record below that
+/// bucket's own first dirty record, so a trim cannot pass it, and the index side is capped at the
+/// dump's capture, so nothing appended after the capture is passed either.
+#[test]
+fn an_index_claim_of_zero_records_a_frontier_bounded_by_the_wal_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    warm_up(&engine);
+    let key = "no-index-record";
+    set(&engine, key, b"first");
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let manifest = engine.create_bucket_dump_manifest(1, [bucket]).unwrap();
+    set(&engine, key, b"second");
+    let wal_claim = engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&bucket).unwrap();
+        node.first_dirty_wal_sequence
+    });
+    assert!(wal_claim > 1, "the fixture left the WAL claim unknown: {wal_claim}");
     engine.shards.with_state_mut(1, |state| {
         let mut node = state.unwrap().bucket_index.bucket_map.get_mut(&bucket).unwrap();
         node.first_dirty_index_log_sequence = 0;
     });
     engine.clear_dumped_bucket_dirty_state(1, &manifest);
-    assert_eq!(recorded(&engine), None, "a dirty bucket with no index claim was recorded as captured");
+    let frontier = recorded(&engine).expect("an index claim of 0 with a known WAL claim must record a frontier");
     assert!(
-        engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &[], &[]).is_none(),
-        "with nothing recorded the recorded plan must decline"
+        frontier.wal_sequence < wal_claim,
+        "the WAL side {} must stay below the bucket's own first dirty record {wal_claim}",
+        frontier.wal_sequence
+    );
+    assert!(
+        frontier.index_log_sequence <= manifest.index_log_sequence,
+        "the index side {} must stop at the dump's capture {}",
+        frontier.index_log_sequence, manifest.index_log_sequence
     );
 }

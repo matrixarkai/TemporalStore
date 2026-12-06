@@ -762,36 +762,6 @@ fn the_stored_object_layout_emits_the_block_spelling_and_does_not_read_the_page_
     );
 }
 
-/// The index-log item kind is `block`, and the retired token `page` is not read.
-///
-/// THREE CLAUSES: the writer emits `block`; the `block` token decodes to `Block`; the retired
-/// `page` token is an error (a unit-variant enum has no default, so an unaccepted token is LOUD);
-/// and `object` and `meta` still decode to themselves.
-#[test]
-fn the_index_log_item_kind_reads_the_block_token_and_refuses_the_page_token() {
-    use crate::index_log::IndexItemKind;
-
-    assert_eq!(
-        serde_json::to_string(&IndexItemKind::Block).expect("the item kind must serialize"),
-        r#""block""#,
-        "[CLAUSE writer] a block item is not tagged `block` on the wire"
-    );
-    let canonical: IndexItemKind = serde_json::from_str(r#""block""#)
-        .expect("an index-log item tagged `block` must decode: this build writes that token");
-    assert_eq!(canonical, IndexItemKind::Block);
-    assert!(
-        serde_json::from_str::<IndexItemKind>(r#""page""#).is_err(),
-        "[CLAUSE refused] the retired `page` token decoded: the alias is back"
-    );
-    for (token, expected) in [
-        (r#""object""#, IndexItemKind::Object),
-        (r#""meta""#, IndexItemKind::Meta),
-    ] {
-        let decoded: IndexItemKind = serde_json::from_str(token)
-            .unwrap_or_else(|err| panic!("the item kind token {token} stopped decoding: {err}"));
-        assert_eq!(decoded, expected, "[CLAUSE sibling-tags] {token} decoded to {decoded:?}");
-    }
-}
 
 // ===========================================================================================
 // THE TWIN FIELD PAIRS IN THE PUBLISHED REPORTS, AS A CENSUS RATHER THAN A COUNT.

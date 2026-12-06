@@ -25,6 +25,12 @@ impl ManifestPublisher {
     pub(super) fn note_recorded(&mut self, shard: u64, slabs: Vec<crate::index_log::SlabCatalogEntry>) {
         self.recorded.insert(shard, slabs);
     }
+
+    /// Forgets what was recorded for `shard`, so a later publication records nothing for it
+    /// until it has rows again; an empty list would overwrite the shard's meta.
+    pub(super) fn forget(&mut self, shard: u64) {
+        self.recorded.remove(&shard);
+    }
 }
 
 pub(super) struct CatalogGuard<'a> {
@@ -215,8 +221,7 @@ mod tests {
                 let inner = store.catalog();
                 assert_eq!(inner.manifest_committed, inner.manifest_requested);
             }
-            drop(store);
-            let reopened = BlockStore::new(root.path());
+            let reopened = store.reopen_adopting_for_test();
             assert_eq!(reopened.read(&address).unwrap(), b"durable payload");
         }
     }

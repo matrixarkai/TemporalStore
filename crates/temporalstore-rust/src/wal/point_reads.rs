@@ -101,6 +101,10 @@ fn prepare(
     for attempt in 0..2 {
         let result = {
             let mut inner = writer.lock_inner();
+            // A record below the truncation floor answers as removed, as the other readers do.
+            if inner.floor.hides_log_id(log_id) {
+                return Ok(None);
+            }
             let WriteAheadLogInner {
                 root,
                 point_readers,

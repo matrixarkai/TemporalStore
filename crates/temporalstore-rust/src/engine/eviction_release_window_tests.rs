@@ -47,7 +47,7 @@ fn a_dirty_batch_releases_in_one_write_window_and_selects_under_a_read_guard() {
     EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.set(0));
     EVICTION_SELECTION_READ_GUARDS.with(|count| count.set(0));
     EVICTION_SELECTION_UNDER_WRITE_GUARD.with(|count| count.set(0));
-    let report = engine.apply_storage_eviction(1, 0, 1, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 1, true);
 
     // The batch did what it is measured doing: a dirty victim, released with no dump.
     assert_eq!(report.selected_victims.len(), 1, "{report:?}");
@@ -101,7 +101,7 @@ fn a_reloaded_shard_starts_with_a_fresh_sampler() {
     let selection = engine.sampled_eviction_victims(1, 1, &BTreeMap::new());
     assert!(!selection.victims.is_empty(), "the fixture selected nothing");
     let before = engine.shards.handle(1).unwrap();
-    assert!(before.lock_evict_sampler().last_pass_ms > 0, "the pass left no state to reset");
+    assert!(before.lock_evict_sampler().cursor.is_some() || !before.lock_evict_sampler().pool.is_empty(), "the pass left no state to reset");
 
     let replacement = engine.shards.with_state(1, |state| state.unwrap().clone());
     let retired = engine.shards.install(1, replacement);
@@ -110,9 +110,9 @@ fn a_reloaded_shard_starts_with_a_fresh_sampler() {
     assert!(!before.same_incarnation(&after), "the install did not build a new owner");
     {
         let sampler = after.lock_evict_sampler();
-        assert_eq!((sampler.cursor, sampler.pool.len(), sampler.last_pass_ms), (None, 0, 0));
+        assert_eq!((sampler.cursor, sampler.pool.len()), (None, 0));
     }
     // The retired incarnation keeps its own state and cannot reach the replacement's.
-    assert!(before.lock_evict_sampler().last_pass_ms > 0);
+    assert!(before.lock_evict_sampler().cursor.is_some() || !before.lock_evict_sampler().pool.is_empty());
     drop(retired);
 }

@@ -42,6 +42,8 @@ mod lifecycle;
 #[cfg(test)]
 pub(crate) use lifecycle::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT;
 #[cfg(test)]
+pub(crate) use lifecycle::CONTAINER_MOVE_CLAIMS_NOTHING_FOR_PLANT;
+#[cfg(test)]
 pub(crate) use lifecycle::MOVED_CLAIM_KEEPS_A_LATER_ONE_FOR_PLANT;
 mod object_manager;
 mod packed_blocks;
@@ -89,7 +91,9 @@ mod bucket_dump_chain;
 use bucket_dump_chain::{chain_to_retain, installable_image, ChainLink};
 mod dump_wal_dependencies;
 mod bucket_dump_manifest_methods;
-mod shard_table;
+mod bucket_redump_methods;
+pub(crate) mod shard_table;
+mod index_redump_round;
 mod engine_cache;
 pub use engine_cache::{CacheFactory, EngineCache};
 mod relocation_dump_selection;
@@ -103,8 +107,14 @@ mod portable_checkpoint;
 pub(crate) use portable_checkpoint::{translate_portable_checkpoint_index, PortableCheckpointImage};
 #[cfg(test)]
 pub(crate) use portable_checkpoint::skip_portable_checkpoint_drain_for_test;
+#[cfg(test)]
+pub(crate) use persistence::{install_keeps_sender_log_ids_for_test, install_stamps_frontier_above_anchor_for_test};
 pub(crate) use packed_blocks::decode_feature_block as decode_shared_wal_packed_block;
 mod storage_lifecycle_methods;
+mod slab_figures;
+pub(crate) use slab_figures::SlabFigures;
+#[cfg(test)]
+pub(crate) use slab_figures::PLANT_SNAPSHOT_READS_THE_FILES;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::calling_thread_wal_reclaim_plan_builds;
 pub(crate) use storage_lifecycle_methods::StorageSlabPressure;
@@ -118,6 +128,8 @@ pub(crate) use storage_lifecycle_methods::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLA
 pub(crate) use storage_manager_cycle::CYCLE_MOVES_STRINGS_FOR_PLANT;
 #[cfg(test)]
 pub(crate) use persistence::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT;
+#[cfg(test)]
+pub(crate) use maintenance_log::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT;
 #[cfg(test)]
 pub(crate) use storage_lifecycle_methods::{
     calling_thread_claims_frontier_passes, calling_thread_dumped_frontier_reads,
@@ -152,6 +164,7 @@ mod sequence_row_value;
 pub use self::sequence_row_value::sequence_rows_unreadable;
 pub use self::key_state_wire::{key_state_blobs_refused, reset_key_state_blobs_refused};
 mod bucket_dump_io;
+pub(crate) use bucket_dump_io::import_local_bucket_dumps;
 pub use self::bucket_dump_io::{
     bucket_dump_manifest_io_counts, bucket_dump_manifest_listing_sites,
     bucket_dump_manifest_memo_len, manifest_digest_memo_counts, reset_retained_ids_memo_counts,
@@ -192,7 +205,7 @@ pub(crate) use command_validation::{command_object_keys, is_write_command};
 pub use bucket_dump_manifest_methods::{loads_refused_on_unreadable_listing, unreadable_dump_manifest_listings};
 #[cfg(test)]
 pub(crate) use bucket_dump_manifest_methods::fail_dump_manifest_listing_for_test;
-pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS};
+pub(crate) use recovery_sweep_compact::{SliceProgress, COMPACTION_ROUND_BUCKETS, COMPACTION_ROUND_OBJECTS};
 #[allow(unused_imports)]
 pub(crate) use recovery_sweep_compact::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]
@@ -370,6 +383,8 @@ pub struct TemporalEngine {
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
     index_dir: PathBuf,
+    // Serialize ingestion read-modify-write transactions across clones of this engine.
+    pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
@@ -411,8 +426,9 @@ pub struct TemporalEngine {
     /// round then rolls, which is correct if wasteful once.
     compaction_rounds: Arc<RwLock<HashMap<ShardId, (u64, u64)>>>,
     /// The sliced compaction pass each shard has in flight, if any. One slot per shard so a slice
-    /// holds only its own shard's lock; see `compaction_slices.rs`.
-    compaction_passes: Arc<std::sync::Mutex<HashMap<ShardId, recovery_sweep_compact::PassSlot>>>,
+    /// holds only its own shard's lock. Published lookups need no directory lock; slot creation
+    /// uses the table's writer. Slots remain stable across same-ID owner replacement.
+    compaction_passes: Arc<shard_table::ShardTable<recovery_sweep_compact::PassSlot>>,
     /// The resumable dead-slab confirmation pass each purpose has in flight, if any.
     slab_confirm_passes: Arc<
         std::sync::Mutex<HashMap<recovery_sweep_compact::ConfirmPurpose, recovery_sweep_compact::SlabConfirmPass>>,
@@ -3897,15 +3913,14 @@ impl TemporalEngine {
     /// frees, so this is the number to gate on and to assert against.
     /// Dirty bucket nodes in the shard, as last published by a write. No guard, no walk.
     pub fn dirty_bucket_count(&self, shard_id: ShardId) -> u64 {
-        self.shards.gauges(shard_id).dirty_buckets.load(std::sync::atomic::Ordering::Relaxed)
+        self.shards.published_gauges(shard_id)
+            .map_or(0, |gauges| gauges.dirty_buckets.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The bucket index's resident bytes, as last published by a write. No guard, no walk.
     pub fn bucket_index_resident_bytes_gauge(&self, shard_id: ShardId) -> u64 {
-        self.shards
-            .gauges(shard_id)
-            .bucket_index_resident_bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.shards.published_gauges(shard_id)
+            .map_or(0, |gauges| gauges.bucket_index_resident_bytes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The oldest first-dirty WAL sequence any dirty bucket holds, as last published by a write;
@@ -3913,6 +3928,7 @@ impl TemporalEngine {
     /// Whether some dirty bucket names no write-ahead log claim (claim 0): a bucket re-filed
     /// without a log record, which the byte and record gates cannot see. The dirty set is ordered
     /// by claim, so this reads its first element under the read guard.
+    #[cfg(test)]
     pub(crate) fn has_dirty_bucket_without_wal_claim(&self, shard_id: ShardId) -> bool {
         self.shards.with_state(shard_id, |state| {
             state.is_some_and(|shard| {
@@ -3931,7 +3947,8 @@ impl TemporalEngine {
     }
 
     pub fn oldest_dirty_claim(&self, shard_id: ShardId) -> Option<u64> {
-        match self.shards.gauges(shard_id).oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
+        match self.shards.published_gauges(shard_id)?
+            .oldest_dirty_claim.load(std::sync::atomic::Ordering::Relaxed) {
             0 => None,
             claim => Some(claim),
         }
@@ -7116,6 +7133,14 @@ fn relocation_source_is_current(bucket_index: &CoreIndex, from: &crate::index_lo
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// PLANT: a string relocation is skipped at a load while the string has no row, the shape this
+    /// replaced. Inert unless a test sets it.
+    pub(crate) static STRING_RELOCATION_NEEDS_A_ROW_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Apply one relocation record to a state loaded from the base image alone: each `to[i]` replaces
 /// `from[i]`, but ONLY where the state still names `from[i]` (see `relocation_source_is_current`).
 /// A pair whose source is not current is skipped: the key was written after the base and the WAL
@@ -7141,7 +7166,23 @@ fn fold_relocation_record(
         // element must still be at the old address. An element rewritten after the base is not, and
         // the WAL tail re-derives it, so the record is skipped for it.
         if !series_applied[index] && !repoint_model_element(shard, old, new, element) {
-            continue;
+            // A STRING'S ROW IS BUILT FROM THE BUCKET INDEX AFTER THE FOLDS. A load that rebuilds from
+            // bucket records alone has no row to repoint yet: the bucket index is the only place that
+            // names the string, so repointing its block is the whole relocation. Without this a
+            // relocation record of a string was skipped at every such load, and the string stayed at
+            // the address the dump record names, which compaction has since emptied.
+            #[cfg(test)]
+            let needs_a_row = STRING_RELOCATION_NEEDS_A_ROW_FOR_PLANT.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let needs_a_row = false;
+            let string_not_built_yet = !needs_a_row
+                && repoint_blocks
+                && old.model_id == "string"
+                && shard.string_row_mut(&old.object_key).is_none()
+                && relocation_source_is_current(&shard.bucket_index, old);
+            if !string_not_built_yet {
+                continue;
+            }
         }
         applied += 1;
         // The bucket index names BLOCKS, and a batched container block carries many elements: the
@@ -7810,7 +7851,7 @@ impl Drop for WalReplayGuard {
     }
 }
 
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     atomic_write_bytes_synced(path, bytes, true)
 }
 
@@ -7840,7 +7881,6 @@ fn atomic_write_bytes_synced_metadata(
     capture_metadata: bool,
 ) -> Result<Option<fs::Metadata>, std::io::Error> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -7850,6 +7890,23 @@ fn atomic_write_bytes_synced_metadata(
         std::process::id(),
         next_temp_counter()
     ));
+    if crate::served_storage::is_served(path) {
+        if capture_metadata {
+            return Err(std::io::Error::other("local file identity is unavailable for a shared checkpoint"));
+        }
+        let result = (|| {
+            crate::served_storage::create_dir_all(parent)?;
+            let mut file = crate::served_storage::create_new(&temp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            crate::served_storage::rename(&temp_path, path)
+        })();
+        if result.is_err() {
+            let _ = crate::served_storage::remove(&temp_path);
+        }
+        return result.map(|()| None);
+    }
+    fs::create_dir_all(parent)?;
     let write_result = (|| {
         let mut file = File::create(&temp_path)?;
         file.write_all(bytes)?;
@@ -7980,9 +8037,14 @@ pub(super) fn command_index_record_is_foldable() -> bool {
 ///
 /// The record is already durable before the ack (the coalesced barrier), and it already carries
 /// the value. Writing the same bytes into a block segment as well costs a second write per set
-/// and nothing a recovery or a read uses: the block is served from the record through the
-/// WAL-resident registry until the storage manager's dump moves it into the block store, after
-/// which the log may be reclaimed. Default ON; `TS_SYNC_VALUE_ONCE=0` turns it off.
+/// and nothing a recovery or a read uses: the value is served from the record through the
+/// WAL-resident registry. A hash value leaves the log when the storage manager's dump moves it
+/// into the block store, after which the log may be reclaimed. A STRING IS NOT MOVED BY THE DUMP:
+/// it stays in the log, and its registration holds the log's retention floor until the log-piece
+/// relocation moves it. Only a write that keeps this off (async storage, bulk ingest, WAL replay,
+/// a replicated apply without `wal_data_only`, or `TS_SYNC_VALUE_ONCE=0`) gives a string a block,
+/// and only then has slab compaction a string to relocate. Default ON; `TS_SYNC_VALUE_ONCE=0`
+/// turns it off.
 ///
 /// The known cost, accepted by the project owner when the default was turned on: every such write
 /// holds a log-resident registration, the lowest registration pins the log's retention floor, and
@@ -8128,13 +8190,13 @@ pub(crate) fn evict_sampler_config() -> eviction_sampler::EvictionSamplerConfig 
         // so a larger sample count is bounded by the shard rather than by the store, and more
         // candidates per victim means colder victims.
         samples: parse("TS_EVICT_SAMPLES", 16),
-        pool_size: parse("TS_EVICT_POOL_SIZE", 64),
-        // NOT 1. The ceiling `samples * batch_limit * scan_turns` has to sit well above the
-        // minimum scan `samples * batch_limit`, because the pass keeps walking past the minimum
-        // while the buckets it holds are in use; with one turn the two coincide and the pass ranks
-        // whatever the lowest-numbered window happens to hold. Pinned by
-        // `a_band_in_use_wider_than_one_sampled_window_is_still_not_evicted`.
-        scan_turns: parse("TS_EVICT_SCAN_TURNS", 4),
+        // A pool of sixteen candidates carried between passes.
+        pool_size: parse("TS_EVICT_POOL_SIZE", 16),
+        // ONE TURN. A pass scans `samples * batch_limit * scan_turns` buckets from where the last pass
+        // stopped, so with one turn it looks at one window of `samples * batch_limit` buckets and
+        // ranks that window together with the pool it carries. Pinned by
+        // `a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160`.
+        scan_turns: parse("TS_EVICT_SCAN_TURNS", 1),
     }
 }
 
@@ -8295,6 +8357,8 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(clock) = crate::test_clock::now_ms() { return clock; }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -10574,7 +10638,19 @@ fn read_block_frame_from_storage(
     }
     // THE BLOCK CACHE IS CONSULTED HERE AND NOWHERE ELSE: this is the client read of a slab block,
     // and `read_block_cached` looks in the process's block cache before the slab and fills it after.
-    let store_error = match block_store.read_block_cached(shard_id, address) {
+    finish_physical_block_read(
+        block_store, shard_id, address, identity, block_store.read_block_cached(shard_id, address),
+    )
+}
+
+fn finish_physical_block_read<T: From<Vec<u8>>>(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    result: Result<T, BlockStoreError>,
+) -> Option<T> {
+    let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
     };
@@ -10600,7 +10676,7 @@ fn read_block_frame_from_storage(
         identity.element_name(),
         address,
     ) {
-        return Some(bytes);
+        return Some(bytes.into());
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one -- whether the
@@ -11020,12 +11096,13 @@ struct SharedBlockRead<'a> {
 /// The cache returns frames, so each hit still passes through the same element selector as the
 /// single-value path. Misses retain the ordinary storage funnel, including log reads, spill
 /// redirects and cache promotion.
-fn read_blocks_shared(
+fn read_blocks_shared<T>(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     reads: &[SharedBlockRead<'_>],
-) -> Vec<Option<std::sync::Arc<[u8]>>> {
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Vec<Option<T>> {
     let mut block_prefixes = HashMap::with_capacity(reads.len().min(64));
     let cache_keys = reads
         .iter()
@@ -11046,23 +11123,35 @@ fn read_blocks_shared(
     })
     .unwrap_or_else(|_| vec![None; reads.len()]);
 
+    let physical = block_store.block_cache()
+        .filter(|cache| cache.shared_batch_enabled())
+        .and_then(|_| block_store.read_block_cache_batch(
+            shard_id,
+            reads.iter().zip(&cached).map(|(read, cached)| {
+                (cached.is_none() && !refills_engine_cache(read.address)).then_some(read.address)
+            }),
+        ));
+    let mut physical = physical.map(Vec::into_iter);
     reads
         .iter()
         .zip(cache_keys)
         .zip(cached)
         .map(|((read, cache_key), bytes)| {
+            let slab_result = physical.as_mut().and_then(Iterator::next).flatten();
             if let Some(bytes) = bytes {
-                return select_shared_block_value(bytes, read.identity);
+                return decode(select_block_value_slice(&bytes, read.identity)?);
+            }
+            if let Some(result) = slab_result {
+                shard_write_guard::note_block_read();
+                let frame = finish_physical_block_read(
+                    block_store, shard_id, read.address, read.identity, result,
+                )?;
+                return decode(select_block_value_slice(&frame, read.identity)?);
             }
             let frame = read_block_frame_shared_after_cache_miss(
-                cache,
-                block_store,
-                shard_id,
-                read.address,
-                read.identity,
-                cache_key,
+                cache, block_store, shard_id, read.address, read.identity, cache_key,
             )?;
-            select_shared_block_value(frame, read.identity)
+            decode(select_block_value_slice(&frame, read.identity)?)
         })
         .collect()
 }
@@ -11071,15 +11160,24 @@ fn select_shared_block_value(
     bytes: std::sync::Arc<[u8]>,
     identity: BlockIdentity<'_>,
 ) -> Option<std::sync::Arc<[u8]>> {
+    let selected = select_block_value_slice(&bytes, identity)?;
+    if std::ptr::eq(selected, bytes.as_ref()) {
+        Some(bytes)
+    } else {
+        Some(std::sync::Arc::from(selected))
+    }
+}
+
+fn select_block_value_slice<'a>(bytes: &'a [u8], identity: BlockIdentity<'_>) -> Option<&'a [u8]> {
     // THE CACHE HOLDS THE FRAME, NOT THE ELEMENT. It is keyed by address, and since
     // `container_blocks` one address can name a block holding several elements, a hit must select
     // the requested element exactly as the owning read path does.
     let Some(element_name) = identity.element_name() else {
         return Some(bytes);
     };
-    match container_blocks::select_container_element(&bytes, element_name) {
+    match container_blocks::select_container_element_view(bytes, element_name) {
         container_blocks::ContainerElementRead::NotFramed => Some(bytes),
-        container_blocks::ContainerElementRead::Found(value) => Some(std::sync::Arc::from(value)),
+        container_blocks::ContainerElementRead::Found(value) => Some(value),
         container_blocks::ContainerElementRead::Absent
         | container_blocks::ContainerElementRead::Removed => None,
         container_blocks::ContainerElementRead::Corrupt(_) => {

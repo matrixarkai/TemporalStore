@@ -175,6 +175,11 @@ fn a_write_between_a_dumps_capture_and_its_clear_keeps_the_floor_below_that_dump
 fn past_the_byte_gate_a_round_with_known_claims_lists_no_block() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
+    // A periodic round needs a published checkpoint lifetime, which only a dump that goes through
+    // the durable path creates; the warm-up's direct capture publishes none, and a round on a shard
+    // that never published one declines before the gate ("no publication lifetime").
+    engine.write_ahead_log_store().flush(1).unwrap();
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     for item in 0..64 {
         set(&engine, &format!("cost-key-{item:03}"), &[b'a'; 48]);
     }

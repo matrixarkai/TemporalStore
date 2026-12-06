@@ -82,10 +82,11 @@ fn the_model_slot_carries_the_positional_index_and_never_the_registry_code() {
         let written = model_id_slot_number(name);
         assert_eq!(
             written,
-            Some(position as u64),
-            "the model slot for {name:?} carried {written:?}, not its position {position}. The \
-             position IS the wire value: a row already on disk holding {position} means {name:?} \
-             and will mean it forever"
+            Some(position as u64 + 1),
+            "the model slot for {name:?} carried {written:?}, not its position plus one, {}. The \
+             position IS the wire value: a record already on disk holding it means {name:?} \
+             and will mean it forever",
+            position + 1
         );
         checked += 1;
     }

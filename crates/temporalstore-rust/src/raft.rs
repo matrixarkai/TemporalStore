@@ -172,13 +172,28 @@ pub struct RaftSnapshotStateImage {
     /// reader and no migration: one shape, current or refused.
     #[serde(default)]
     pub routing_range: Option<crate::engine::routing_range_stamp::RoutingRangeStamp>,
+    /// THE WRITE-AHEAD LOG RECORDS THE SLABS DO NOT COVER.
+    ///
+    /// A value the leader still holds only in its log is named by the index with a log address, and a
+    /// peer has no log. Rather than rewrite every such value onto a slab to build the image (a write
+    /// per value, on the leader, for every snapshot), the image carries the log records those
+    /// addresses resolve into: each element is one framed record exactly as the leader's log holds it,
+    /// in sequence order, from the oldest record an exported address resolves into up to the image's
+    /// anchor. The leader writes nothing to produce it; the size is bounded by the leader's live log.
+    ///
+    /// EMPTY WHEN THE INDEX NAMES NO LOG ADDRESS. An image whose index names one and carries no
+    /// record for it cannot be read by a peer, and the install refuses it.
+    #[serde(default)]
+    pub log_tail: Vec<Vec<u8>>,
 }
 
 impl RaftSnapshotStateImage {
-    /// Index bytes plus every slab's bytes -- one copy of the shard, which is what this type
-    /// costs to clone and what it costs to hold.
+    /// Index bytes plus every slab's bytes plus the log tail -- one copy of the shard, which is what
+    /// this type costs to clone and what it costs to hold.
     pub fn payload_bytes(&self) -> usize {
-        self.index_bytes.len() + self.slabs.iter().map(|slab| slab.bytes.len()).sum::<usize>()
+        self.index_bytes.len()
+            + self.slabs.iter().map(|slab| slab.bytes.len()).sum::<usize>()
+            + self.log_tail.iter().map(Vec::len).sum::<usize>()
     }
 }
 
@@ -202,6 +217,7 @@ impl Clone for RaftSnapshotStateImage {
             // Field-for-field with the derive, which is what this impl's doc promises and what
             // `snapshot_cost` checks by comparing a clone against its source.
             routing_range: self.routing_range,
+            log_tail: self.log_tail.clone(),
         }
     }
 }
@@ -5087,8 +5103,7 @@ impl RaftCluster {
             inner.response_waiters.remove(&entry_index);
             if !committed {
                 inner.pending_responses.remove(&entry_index);
-                let required = inner.required_majority();
-                let live = inner.voters_matching_proposal(entry_index);
+                let (live, required) = inner.replication_quorum_progress(entry_index);
                 // The entry stays in the log and may commit later; the caller only learns that
                 // it did not commit within the deadline, which is all a replication deadline
                 // ever meant.
@@ -5226,8 +5241,7 @@ impl RaftCluster {
         inner.response_waiters.remove(&entry_index);
         if !committed {
             inner.pending_responses.remove(&entry_index);
-            let required = inner.required_majority();
-            let live = inner.voters_matching_proposal(entry_index);
+            let (live, required) = inner.replication_quorum_progress(entry_index);
             // The entry stays in the log and may commit later; the caller only learns that it
             // did not commit within the deadline, which is all a replication deadline ever meant.
             return Err(RaftError::NoMajority { live, required });
@@ -6535,7 +6549,7 @@ fn install_snapshot_index(
         RaftError::SnapshotEncoding(format!("snapshot state image for shard {shard_id} has no routing range"))
     })?;
     engine
-        .install_index_bytes_in_empty_wal(shard_id, &image.index_bytes, routing_range)
+        .install_index_bytes_with_log_tail(shard_id, &image.index_bytes, routing_range, &image.log_tail)
         .map_err(|error| RaftError::SnapshotEncoding(error.to_string()))?;
     let response = engine.load_shard_with(crate::control::LoadShardRequest {
         shard_id,

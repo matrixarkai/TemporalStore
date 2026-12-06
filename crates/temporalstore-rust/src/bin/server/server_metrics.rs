@@ -63,10 +63,48 @@ fn append_storage_backend_metric(
     ] {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"));
     }
+    let root_requests = "temporalstore_served_storage_root_requests_total";
+    out.push_str(&format!(
+        "# HELP {root_requests} Completed shared-store requests by root and operation.\n# TYPE {root_requests} counter\n"
+    ));
+    for (role, path, counters) in temporalstore_rust::served_roots::active_root_counters() {
+        let path = escape_label_value(&path);
+        for (operation, value) in [
+            ("append", counters.append_requests),
+            ("directory_swap", counters.directory_swaps),
+            ("object_create", counters.object_creates),
+            ("seal_append", counters.seal_appends),
+        ] {
+            out.push_str(&format!(
+                "{root_requests}{{role=\"{role}\",path=\"{path}\",operation=\"{operation}\"}} {value}\n"
+            ));
+        }
+    }
+    // The roots this node serves from the shared store: none on a node that keeps its own disk.
+    out.push_str("# HELP temporalstore_served_storage_root A root this node serves from the shared store (1 = served).\n");
+    out.push_str("# TYPE temporalstore_served_storage_root gauge\n");
+    for (role, path) in temporalstore_rust::served_roots::active_roots() {
+        out.push_str(&format!(
+            "temporalstore_served_storage_root{{role=\"{role}\",path=\"{}\"}} 1\n",
+            escape_label_value(&path)
+        ));
+    }
 }
 
 fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
     let stats = runtime.stats();
+    out.push_str("# HELP temporalstore_slow_requests_total Foreground requests that took at least the slow-request threshold.\n");
+    out.push_str("# TYPE temporalstore_slow_requests_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_slow_requests_total {}\n",
+        temporalstore_rust::data_node::slow_requests_total()
+    ));
+    out.push_str("# HELP temporalstore_slow_request_threshold_microseconds The latency at or above which a request counts as slow.\n");
+    out.push_str("# TYPE temporalstore_slow_request_threshold_microseconds gauge\n");
+    out.push_str(&format!(
+        "temporalstore_slow_request_threshold_microseconds {}\n",
+        temporalstore_rust::data_node::slow_request_threshold_us_in_force()
+    ));
     out.push_str("# HELP temporalstore_data_node_runtime_jobs_total Data node runtime job counters by kind.\n");
     out.push_str("# TYPE temporalstore_data_node_runtime_jobs_total counter\n");
     for (kind, value) in [
@@ -117,6 +155,24 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
             timing.max_us as f64 / 1e6
         ));
     }
+    out.push_str("# HELP temporalstore_storage_manager_round_seconds_total Wall time of storage manager rounds, summed; one round per tick on the tick loop.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_round_seconds_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_round_seconds_total {}\n",
+        stats.storage_manager_round_us_total as f64 / 1e6
+    ));
+    out.push_str("# HELP temporalstore_storage_manager_rounds_total Storage manager rounds run, an idle tick included.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_rounds_total counter\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_rounds_total {}\n",
+        stats.storage_manager_round_runs
+    ));
+    out.push_str("# HELP temporalstore_storage_manager_round_max_seconds Longest single storage manager round.\n");
+    out.push_str("# TYPE temporalstore_storage_manager_round_max_seconds gauge\n");
+    out.push_str(&format!(
+        "temporalstore_storage_manager_round_max_seconds {}\n",
+        stats.storage_manager_round_us_max as f64 / 1e6
+    ));
     out.push_str("# HELP temporalstore_storage_manager_stage_skips_total Stages a round declined to run, by the reason it gave.
 ");
     out.push_str("# TYPE temporalstore_storage_manager_stage_skips_total counter
@@ -160,6 +216,52 @@ fn append_runtime_metrics(out: &mut String, runtime: &DataNodeRuntime) {
         "temporalstore_storage_manager_evict_runs_total {}\n",
         stats.storage_manager_evict_runs
     ));
+    for (name, help, kind, value) in [
+        (
+            "temporalstore_storage_manager_evict_buckets_released_total",
+            "Buckets the evict stage released.",
+            "counter",
+            stats.storage_manager_evict_buckets_released,
+        ),
+        (
+            "temporalstore_storage_manager_evict_blocks_released_total",
+            "Blocks the evict stage's releases dropped from memory.",
+            "counter",
+            stats.storage_manager_evict_blocks_released,
+        ),
+        (
+            "temporalstore_storage_manager_evict_release_refused_total",
+            "Victim buckets a release refused.",
+            "counter",
+            stats.storage_manager_evict_release_refused,
+        ),
+        (
+            "temporalstore_storage_manager_evict_objects_total",
+            "Victim buckets the evict stage took, one object per bucket.",
+            "counter",
+            stats.storage_manager_evict_objects,
+        ),
+        (
+            "temporalstore_storage_manager_evict_limit_bytes",
+            "The resident bucket index bound the last evict round was held to; 0 is no limit.",
+            "gauge",
+            stats.storage_manager_evict_limit_bytes_last,
+        ),
+        (
+            "temporalstore_storage_manager_evict_dropped_objects_total",
+            "Records the evict stage deleted; relieving memory deletes nothing, so this stays 0.",
+            "counter",
+            stats.storage_manager_evict_dropped_objects,
+        ),
+        (
+            "temporalstore_storage_manager_evict_resident_bytes",
+            "The shard's resident bucket index bytes after the last round that ran the evict stage.",
+            "gauge",
+            stats.storage_manager_evict_resident_bytes_last,
+        ),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"));
+    }
     out.push_str("# HELP temporalstore_data_node_runtime_queue_depth Current data node runtime queue depth.\n");
     out.push_str("# TYPE temporalstore_data_node_runtime_queue_depth gauge\n");
     out.push_str("temporalstore_data_node_runtime_queue_depth ");

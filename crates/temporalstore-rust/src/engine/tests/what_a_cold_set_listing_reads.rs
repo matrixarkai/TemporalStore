@@ -3,12 +3,11 @@
 
 //! DOES A COLD SET LISTING PAY FOR MEMBERS THAT ARE ALREADY GONE?
 //!
-//! `SetMembers` does not read the resident model map. It folds EVERY BLOCK of the object by
+//! With the durable member map disabled, `SetMembers` folds every block of the object by
 //! `append_position`, treating a value and a tombstone as the same kind of statement so the later
 //! block wins -- which is what makes a removal stick, and is deliberate: an index entry no longer
 //! names its element, and a hand-rolled loop over the payload lacks that precedence and resurrected
-//! a removed member once. The fold sits behind a `set_members` response cache that writes
-//! invalidate.
+//! a removed member once.
 //!
 //! So a cold listing reads blocks. The question this file answers is WHICH blocks: only the ones
 //! holding live members, or the tombstones too. Those are different claims with different fixes,
@@ -33,12 +32,8 @@
 //! must ADD blocks over the post-fold baseline. Note it cannot be "blocks > live members": the
 //! fold PACKS members into fewer blocks, so that count legitimately drops below the member count.
 //!
-//! **The response cache will hide the whole defect.** A second listing is served from
-//! `set_members` and reads nothing, so a figure taken from it would say we are fine whatever the
-//! fold does. The cold arm is measured before anything else reads the key, and the proof that it
-//! was cold is that the warm arm immediately after reads EXACTLY ZERO blocks. If the warm arm
-//! reads anything, the cache is not serving and the word "cold" meant nothing, so the figure is
-//! void rather than merely odd.
+//! The first listing is measured before any other list operation on the key. A repeat listing
+//! checks that the answer is stable. Only the map arm promises zero block reads on both calls.
 //!
 //! # WHY ONLY THE SET MODEL IS MEASURED HERE
 //!
@@ -117,8 +112,7 @@ fn write(engine: &TemporalEngine, command: Command) {
     assert!(response.status.ok, "write failed: {response:?}");
 }
 
-/// The listing under test. NEVER call this before the cold measurement -- it populates the very
-/// cache whose absence the cold arm depends on.
+/// The listing under test. Call it first for the cold measurement.
 fn listed(engine: &TemporalEngine) -> BTreeSet<Vec<u8>> {
     let response = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -175,12 +169,17 @@ fn drive(tombstones: usize, from_map: bool) -> Row {
         );
     }
 
-    // FOLD BEFORE REMOVING. See the module note: without this the removals take their own blocks
-    // with them and file no tombstone at all.
+    // Seal the source slab so compaction can fold the seeded members into shared blocks.
+    // Removing a member from a shared block leaves other members on it.
+    engine.block_store().roll_slab_for_shard(1).expect("seal the seed slab");
     engine
         .compact_shard_blocks(1)
         .expect("the fold round must succeed");
     let blocks_after_fold = set_blocks(&engine);
+    assert!(
+        blocks_after_fold < LIVE + tombstones,
+        "the fixture must fold seeded members before removing any"
+    );
 
     for index in LIVE..(LIVE + tombstones) {
         write(
@@ -218,23 +217,17 @@ fn drive(tombstones: usize, from_map: bool) -> Row {
          the live count is moving with the dead count and the two claims cannot be separated"
     );
 
-    // WARM, immediately after, same key: this is the coldness PROOF.
+    // Repeat immediately so the same contents are served on the warm path.
     let reads_before_warm = engine.block_store.stats().reads;
     let started = std::time::Instant::now();
     let warm_members = listed(&engine);
     let warm_us = started.elapsed().as_micros();
     let warm_reads = engine.block_store.stats().reads - reads_before_warm;
-    assert_eq!(warm_members.len(), LIVE, "the warm listing must agree with the cold one");
-
-    assert_eq!(
-        warm_reads, 0,
-        "the warm listing read {warm_reads} blocks, so `set_members` is not serving it -- which \
-         means the arm labelled cold was not distinguishable from a warm one and every figure in \
-         this row is void"
-    );
+    assert_eq!(warm_members, members, "the warm listing must agree with the cold one");
     // TWO-SIDED NOW, because there are two mechanisms and zero reads is damning for one and
     // the whole point of the other. A single floor could only ever be right about one arm.
     if from_map {
+        assert_eq!(warm_reads, 0, "the repeated map listing must read no blocks");
         assert_eq!(
             0, cold_reads,
             "the map arm read {cold_reads} block(s). Answering from the durable member map is\

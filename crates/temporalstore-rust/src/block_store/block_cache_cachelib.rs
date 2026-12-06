@@ -25,6 +25,9 @@ pub(super) struct CacheLib {
     remove: unsafe extern "C" fn(Handle, Key, usize),
     memory_used: unsafe extern "C" fn(Handle) -> usize,
     device_writes: unsafe extern "C" fn(Handle) -> u64,
+    #[cfg(test)]
+    flush_nvm: Option<unsafe extern "C" fn(Handle) -> bool>,
+    device_bytes: Option<unsafe extern "C" fn(Handle, *mut f64, *mut f64) -> bool>,
     _library: Library,
     _dir: tempfile::TempDir,
 }
@@ -41,6 +44,11 @@ impl CacheLib {
         dir: tempfile::TempDir,
     ) -> Result<Self, String> {
         let file = dir.path().join("navy.cache");
+        let alignment = if config.ssd_bytes == 0 {
+            4096
+        } else {
+            super::navy::validate_io_alignment(&file)?
+        };
         let file = CString::new(file.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
         let library = unsafe { Library::open(Some(library_path), RTLD_NOW | RTLD_LOCAL) }.map_err(
             |error| {
@@ -59,8 +67,6 @@ impl CacheLib {
                     .map_err(|error| format!("CacheLib bridge symbol {name:?}: {error}"))?
             }};
         }
-        let open: unsafe extern "C" fn(usize, usize, Key, *mut c_char, usize) -> Handle =
-            symbol!("open");
         let close = symbol!("close");
         let get = symbol!("get");
         let contains = symbol!("contains");
@@ -68,15 +74,26 @@ impl CacheLib {
         let remove = symbol!("remove");
         let memory_used = symbol!("memory_used");
         let device_writes = symbol!("device_writes");
+        #[cfg(test)]
+        let flush_nvm = unsafe { library.get(b"ts_cachelib_v1_flush_nvm\0") }
+            .ok()
+            .map(|symbol| *symbol);
+        let device_bytes = unsafe { library.get(b"ts_cachelib_v1_device_bytes\0") }
+            .ok()
+            .map(|symbol| *symbol);
         let mut error = [0; 1024];
-        let handle = unsafe {
-            open(
-                config.memory_bytes,
-                config.ssd_bytes,
-                file.as_ptr(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
+        let handle = if alignment == 4096 {
+            let open: unsafe extern "C" fn(usize, usize, Key, *mut c_char, usize) -> Handle =
+                symbol!("open");
+            unsafe {
+                open(config.memory_bytes, config.ssd_bytes, file.as_ptr(), error.as_mut_ptr(), error.len())
+            }
+        } else {
+            let open: unsafe extern "C" fn(usize, usize, Key, u32, *mut c_char, usize) -> Handle =
+                symbol!("open_aligned");
+            unsafe {
+                open(config.memory_bytes, config.ssd_bytes, file.as_ptr(), alignment, error.as_mut_ptr(), error.len())
+            }
         };
         let handle = NonNull::new(handle).ok_or_else(|| {
             // The bridge writes a NUL-terminated error message on failure.
@@ -92,6 +109,9 @@ impl CacheLib {
             remove,
             memory_used,
             device_writes,
+            #[cfg(test)]
+            flush_nvm,
+            device_bytes,
             _library: library,
             _dir: dir,
         })
@@ -143,6 +163,22 @@ impl CacheLib {
 
     pub(super) fn device_writes(&self) -> u64 {
         unsafe { (self.device_writes)(self.handle.as_ptr()) }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_nvm(&self) -> Result<(), &'static str> {
+        let flush = self.flush_nvm.ok_or("CacheLib bridge does not expose flush_nvm")?;
+        if unsafe { flush(self.handle.as_ptr()) } {
+            Ok(())
+        } else {
+            Err("CacheLib could not drain its pending SSD operations")
+        }
+    }
+
+    pub(super) fn device_bytes(&self) -> Option<(f64, f64)> {
+        let poll = self.device_bytes?;
+        let (mut read, mut written) = (0.0, 0.0);
+        unsafe { poll(self.handle.as_ptr(), &mut read, &mut written) }.then_some((read, written))
     }
 }
 

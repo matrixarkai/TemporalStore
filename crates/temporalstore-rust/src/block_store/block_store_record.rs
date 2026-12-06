@@ -232,8 +232,8 @@ pub(super) struct EncodedBlockRecord {
 }
 
 #[derive(Debug)]
-pub(super) struct DecodedBlockRecord {
-    pub(super) payload: Vec<u8>,
+pub(super) struct DecodedBlockRecord<P = Vec<u8>> {
+    pub(super) payload: P,
     pub(super) logical_len: usize,
     pub(super) compression: BlockRecordCompression,
 }
@@ -369,6 +369,18 @@ pub(super) fn decode_block_record(
     record: &[u8],
     address: &ElementEntry,
 ) -> Result<DecodedBlockRecord, BlockStoreError> {
+    let decoded = decode_block_record_view(record, address)?;
+    Ok(DecodedBlockRecord {
+        payload: decoded.payload.into_owned(),
+        logical_len: decoded.logical_len,
+        compression: decoded.compression,
+    })
+}
+
+pub(super) fn decode_block_record_view<'a>(
+    record: &'a [u8],
+    address: &ElementEntry,
+) -> Result<DecodedBlockRecord<Cow<'a, [u8]>>, BlockStoreError> {
     // Every writer frames its records, so an address that reaches bytes without the record magic
     // has reached damage -- a zeroed or overwritten slab -- and the read must fail. Returning
     // those bytes as an unframed payload handed a zeroed slab's contents back as a clean value.
@@ -441,7 +453,13 @@ pub(super) fn decode_block_record(
             "payload length mismatch".to_string(),
         ));
     }
-    let payload = decode_block_record_payload(&record[header.header_len..], &header, address)?;
+    let stored = &record[header.header_len..];
+    let payload = match header.compression {
+        BlockRecordCompression::None => Cow::Borrowed(stored),
+        BlockRecordCompression::Zstd => {
+            Cow::Owned(decode_block_record_payload(stored, &header, address)?)
+        }
+    };
     verify_block_record_checksum(&payload, &header.checksum, address)?;
     Ok(DecodedBlockRecord {
         payload,
@@ -1092,8 +1110,7 @@ fn record_slab_inspection_error(
 #[cfg(test)]
 mod owned_slab_tests {
     use super::*;
-    use super::super::slab_path;
-    use super::super::BlockStore;
+    use super::super::{BlockStore, slab_path, slab_path_of};
 
     fn owned_slab(slab_id: u64, owner: u64) -> Vec<u8> {
         encode_slab_owner(slab_id, owner).to_vec()
@@ -1159,6 +1176,11 @@ mod owned_slab_tests {
             std::fs::write(slab_path(root.path(), id), owned_slab(id, owner)).unwrap();
         }
         let store = BlockStore::new(root.path());
+        // The open builds no row for a shard's slabs. Each owning shard's load adopts the slabs
+        // it reserved, reading the owner and the sizes from the files.
+        for owner in [0, 42] {
+            store.adopt_shard_slabs(owner, &[]).unwrap();
+        }
         let descriptors = store.slab_descriptors();
         for (id, owner) in [(17, 0), (18, 42)] {
             assert!(
@@ -1178,9 +1200,8 @@ mod owned_slab_tests {
         let owned = owned_slab(imported_id, 0);
         store.install_transferred_slab(imported_id, &owned, Some(0)).unwrap();
         assert_eq!(store.current_block_slab_id(), legacy.block_slab_id());
-        drop(store);
 
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.current_block_slab_id(), legacy.block_slab_id());
         let next = reopened.append(b"next legacy value").unwrap();
         assert_eq!(next.block_slab_id(), legacy.block_slab_id());
@@ -1197,23 +1218,36 @@ mod owned_slab_tests {
         let slab_id = address.block_slab_id();
         let active = store.active_block_slab_ids();
         let offset = store.active_slab_write_offset();
-        let bytes = store.read_slab(slab_id).unwrap();
-        let files = || {
-            std::fs::read_dir(root.path())
+        let owner = store.read_view.owners.owner_of(slab_id);
+        assert_eq!(owner, Some(42));
+        let path = slab_path_of(root.path(), owner, slab_id);
+        let owner_dir = path.parent().unwrap();
+        assert_ne!(owner_dir, root.path(), "the fixture must use an owned slab directory");
+        let bytes = std::fs::read(&path).unwrap();
+        let files = |directory: &std::path::Path| {
+            std::fs::read_dir(directory)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
                 .collect::<BTreeSet<_>>()
         };
-        let before = files();
+        let before = (files(root.path()), files(owner_dir));
         let mut malformed = owned_slab(slab_id, 42);
         malformed[16] ^= 1;
 
         assert!(store.install_slab(slab_id, &malformed).is_err());
-        assert_eq!(files(), before);
+        assert_eq!((files(root.path()), files(owner_dir)), before);
         assert_eq!(store.active_block_slab_ids(), active);
         assert_eq!(store.active_slab_write_offset(), offset);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(store.read_slab(slab_id).unwrap(), bytes);
         assert_eq!(store.read(&address).unwrap(), b"existing value");
+        let next = store.append_block_of_object_for_shard(42, b"next value", None, None, 0).unwrap();
+        assert_eq!(next.block_slab_id(), slab_id);
+        assert!(next.offset() >= address.offset() + address.length());
+        assert_eq!(store.read(&next).unwrap(), b"next value");
+        let reopened = store.reopen_adopting_for_test();
+        assert_eq!(reopened.read(&address).unwrap(), b"existing value");
+        assert_eq!(reopened.read(&next).unwrap(), b"next value");
     }
 
     #[test]
@@ -1442,6 +1476,14 @@ mod block_record_format_tests {
             encode_block_record(payload, 1, None, None, BlockStoreOptions::default())
                 .expect("encode");
         let last = encoded.bytes.len() - 1;
+        let decoded = decode_block_record_view(&encoded.bytes, &address()).expect("decode");
+        let Cow::Borrowed(decoded_payload) = decoded.payload else {
+            panic!("uncompressed records should lend their payload");
+        };
+        assert!(std::ptr::eq(
+            decoded_payload,
+            &encoded.bytes[encoded.bytes.len() - payload.len()..]
+        ));
         encoded.bytes[last] ^= 0xFF;
         let err = decode_block_record(&encoded.bytes, &address()).expect_err("must be refused");
         assert!(

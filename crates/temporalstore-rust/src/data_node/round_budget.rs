@@ -1,36 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! The storage loop as short ticks, one heavy stage at a time, each stage able to be bounded.
+//! The storage loop as short ticks, every stage called on every tick, each able to be bounded.
 //!
 //! A whole storage round reads every live block of the shard several times to plan itself, then
 //! runs every stage to completion. On a 100k-key shard that is several seconds in one piece, and
 //! everything that queues behind it waits. This module splits the loop two ways.
 //!
-//! * A TICK is short. Every tick does the cheap work (pre-allocating the next slab, one bounded
-//!   expiry sweep) and AT MOST ONE heavy stage.
-//! * A heavy stage runs when it is DUE, once per period, and the five stages are staggered across
-//!   the period so no two share a tick.
+//! * A TICK is short (30 ms by default). Every tick calls EVERY stage, in the round's order:
+//!   prepare, the write-ahead log, memory (expire, then evict), slabs, index, compaction, and last
+//!   the metrics reap (`run_storage_manager_tick_until` in `runtime_storage.rs`).
+//! * Each stage decides inside its own call whether it has work, from counters, and an idle call
+//!   returns at once. A stage that has work does a bounded step and keeps its own cursor for the
+//!   next tick. There is no per-stage period in front of a stage that is called this way.
 //!
-//! The types below are the contract a stage implements to stop being "a whole pass per due time"
-//! and become "a bounded step per tick": it is handed a [`StageBudget`], keeps its own cursor, and
-//! reports whether it finished a pass, ran out of budget, or had nothing to do. A stage that has
-//! not adopted the contract runs through the legacy path in `runtime_storage.rs`: the existing
-//! whole-pass function with only its own stage enabled, at its own due time.
+//! The types below are the contract a stage implements to be "a bounded step per tick": it is
+//! handed a [`StageBudget`], keeps its own cursor, and reports whether it finished a pass, ran out
+//! of budget, or had nothing to do.
+//!
+//! `ShardRoundState`'s due times, `due_slot` and `SlotGate::Period` belong to the earlier design in
+//! which one heavy stage ran per tick, once per period, staggered across the period. The tick no
+//! longer schedules by them; the compaction stage's `finished` and `resume_next_tick` calls and the
+//! `Period` answers of `slot_gate` still read them.
 
 use super::*;
 use std::time::{Duration, Instant};
 
 /// The tick period, in milliseconds, the server runs the storage manager with when the
-/// environment does not set one. Zero is the whole-round loop.
-///
-/// The tick loop is the default: a compaction pass runs as 200-key steps, one per tick, instead of
-/// one whole pass per due time (the comparison on a matched fixture is in the change that made it
-/// the default). Setting the variable to 0 selects the whole-round loop.
+/// environment does not set one. Setting the variable to zero turns the maintenance off.
 pub const DEFAULT_STORAGE_MANAGER_TICK_MS: u64 = 30;
 
 /// The tick period for the value of `MATRIXARK_STORAGE_MANAGER_TICK_MS`, if it is set.
-/// Zero selects the whole-round loop; anything unparseable falls back to the default.
+/// Zero turns the maintenance off; anything unparseable falls back to the default.
 pub fn storage_manager_tick_ms(raw: Option<&str>) -> u64 {
     raw.and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_STORAGE_MANAGER_TICK_MS)
@@ -148,6 +149,8 @@ pub(crate) struct WalDumpCursor {}
 /// What the index-log collection stage keeps between ticks.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndexGcCursor {
+    /// A real base publication can change while the recorded WAL frontier stands.
+    pub(crate) publication_seen: Option<Option<(u64, u64)>>,
     /// The recorded dump frontier (WAL, index log) at the last collection attempt that removed
     /// nothing and left nothing pending. The floor a collection truncates below moves only when a
     /// dump records a new frontier, so while this one stands an attempt would build the same floor
@@ -266,10 +269,6 @@ pub(crate) fn options_for_slot(
 /// What the tick scheduler remembers about one shard between ticks.
 pub(crate) struct ShardRoundState {
     next_due: [Instant; HeavySlot::ALL.len()],
-    /// A counter-gated slot whose last run made no progress backs off: `(ticks left, work stamp)`.
-    /// It runs again once its work stamp moves (new work arrived) or the ticks run out, whichever is
-    /// first (see `run_storage_manager_tick`).
-    backoff: [Option<(u32, u64)>; HeavySlot::ALL.len()],
     /// When this shard's tick last republished the per-slab live tally the slab gate reads.
     pub(crate) last_slab_tally_publish: Option<Instant>,
     /// When this shard's prepare step last refreshed the index meta. `None` until the first, so the
@@ -291,36 +290,10 @@ impl ShardRoundState {
         }
         Self {
             next_due,
-            backoff: [None; HeavySlot::ALL.len()],
             last_slab_tally_publish: None,
             last_index_meta_refresh: None,
             cursors: StageCursors::default(),
         }
-    }
-
-    /// Whether `slot` is still backing off this tick. Spends one tick of the backoff; ends it early
-    /// when `stamp` (the slot's work stamp now) differs from the one recorded when it began.
-    pub(crate) fn backing_off(&mut self, slot: HeavySlot, stamp: u64) -> bool {
-        let entry = &mut self.backoff[slot.ordinal()];
-        match *entry {
-            Some((left, recorded)) if left > 0 && recorded == stamp => {
-                *entry = Some((left - 1, recorded));
-                true
-            }
-            _ => {
-                *entry = None;
-                false
-            }
-        }
-    }
-
-    /// Start a backoff of `ticks` for `slot`, recording its work stamp.
-    pub(crate) fn start_backoff(&mut self, slot: HeavySlot, ticks: u32, stamp: u64) {
-        self.backoff[slot.ordinal()] = Some((ticks, stamp));
-    }
-
-    pub(crate) fn clear_backoff(&mut self, slot: HeavySlot) {
-        self.backoff[slot.ordinal()] = None;
     }
 
     /// The most overdue slot, if any is due. One per tick.
@@ -354,12 +327,12 @@ mod tests {
     /// The server starts the tick loop unless the period is set to zero, and an unusable setting
     /// does not switch it off by accident.
     #[test]
-    fn the_server_default_runs_the_tick_loop_and_zero_selects_the_whole_round() {
+    fn the_server_default_runs_the_tick_loop_and_zero_turns_it_off() {
         assert_eq!(storage_manager_tick_ms(None), 30, "unset must run the tick loop");
         assert_eq!(storage_manager_tick_ms(Some("not a number")), 30);
         assert_eq!(storage_manager_tick_ms(Some("")), 30);
         assert_eq!(storage_manager_tick_ms(Some(" 50 ")), 50);
-        assert_eq!(storage_manager_tick_ms(Some("0")), 0, "zero is the whole-round loop");
+        assert_eq!(storage_manager_tick_ms(Some("0")), 0, "zero turns the maintenance off");
     }
 
     #[test]
@@ -560,6 +533,36 @@ mod tests {
         let _ = next;
     }
 
+    /// A SLOT'S TURNS ARE ITS OWN, AND NOTHING ELSE HOLDS IT BACK BETWEEN TICKS. A slot that finished
+    /// waits one period; a slot with more to do is due again on the next tick; neither moves another
+    /// slot's turn. Planted fault: `finished` pushing every slot's next turn out turns this red.
+    #[test]
+    fn a_slots_turns_are_its_own_and_nothing_else_holds_it_back() {
+        let period = Duration::from_secs(600);
+        let start = Instant::now();
+        let mut state = ShardRoundState::new(start, period);
+        let later = start + period * 2;
+        for slot in HeavySlot::ALL {
+            assert!(state.is_due(slot, later), "{slot:?} is not due after two periods");
+        }
+
+        state.finished(HeavySlot::WalReclaim, later, period);
+        assert!(!state.is_due(HeavySlot::WalReclaim, later), "a finished slot is due at once");
+        assert!(
+            !state.is_due(HeavySlot::WalReclaim, later + period - Duration::from_millis(1)),
+            "a finished slot came back before its period"
+        );
+        assert!(
+            state.is_due(HeavySlot::WalReclaim, later + period),
+            "a finished slot did not come back after its period"
+        );
+        assert!(state.is_due(HeavySlot::Memory, later), "one slot's turn moved another's");
+
+        state.finished(HeavySlot::Memory, later, period);
+        state.resume_next_tick(HeavySlot::Memory, later);
+        assert!(state.is_due(HeavySlot::Memory, later), "a slot with more to do is not due again");
+    }
+
     #[test]
     fn a_budget_is_spent_by_work_and_by_time() {
         let mut budget = StageBudget::new(Duration::from_secs(60), 3);
@@ -571,24 +574,5 @@ mod tests {
         let late = StageBudget::new(Duration::ZERO, 100);
         assert!(late.exhausted(), "time is spent");
         assert_eq!(late.time_left(), Duration::ZERO);
-    }
-
-    /// A BACKOFF IS BOUNDED TWO WAYS: it ends after its ticks run out, and it ends at once when the
-    /// slot's work stamp moves (new work arrived). Neither waits for the slot's period.
-    #[test]
-    fn a_backoff_ends_after_its_ticks_or_at_new_work() {
-        let period = Duration::from_secs(600);
-        let mut state = ShardRoundState::new(Instant::now(), period);
-        state.start_backoff(HeavySlot::WalReclaim, 3, 7);
-        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
-        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
-        assert!(state.backing_off(HeavySlot::WalReclaim, 7));
-        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "the backoff outlived its ticks");
-        assert!(!state.backing_off(HeavySlot::WalReclaim, 7), "an ended backoff came back");
-
-        state.start_backoff(HeavySlot::Memory, 3, 100);
-        assert!(state.backing_off(HeavySlot::Memory, 100));
-        assert!(!state.backing_off(HeavySlot::Memory, 101), "new work did not end the backoff");
-        assert!(!state.backing_off(HeavySlot::WalReclaim, 0), "one slot's backoff held another");
     }
 }

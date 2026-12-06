@@ -223,7 +223,7 @@ fn warm_eviction_pressure_checks_preserve_the_index_wire_image_without_a_census(
     );
     reset_bucket_index_resident_bytes_visits();
     for _ in 0..32 {
-        let report = engine.apply_storage_eviction(1, u64::MAX, 16, false, false);
+        let report = engine.apply_storage_eviction(1, u64::MAX, 16, false);
         assert!(!report.pressure_gate_open);
         assert_eq!(report.pressure_before, bytes);
         assert_eq!(report.pressure_after, bytes);
