@@ -1642,13 +1642,14 @@ fn close_drains_a_reserved_continuation_before_its_worker_starts() {
             queued_rx.recv_timeout(Duration::from_secs(5)).expect("continuation is reserved before dispatch");
             committer.join().unwrap().unwrap();
             *log.inner.append_gate.lock().unwrap() = None;
-            {
+            let reserved = {
                 let state = log.inner.lock();
                 assert!(state.continuation_scheduled.is_some());
                 assert_eq!(state.inflight, 0);
                 assert_eq!(state.durable.length, first_end);
                 assert_eq!(state.continuation_scheduled.unwrap().truncated, 0);
-            }
+                state.continuation_scheduled.unwrap()
+            };
             log.truncate_before(log.stats().length).unwrap();
             let closing = Arc::clone(&log);
             let (closed_tx, closed_rx) = std::sync::mpsc::channel();
@@ -1665,8 +1666,16 @@ fn close_drains_a_reserved_continuation_before_its_worker_starts() {
             closed_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
             close.join().unwrap();
             *log.inner.continuation_gate.lock().unwrap() = None;
-            assert_eq!(log.stats().first_live_offset, 0,
-                "a later truncation cannot change the reserved prefix snapshot");
+            assert_eq!(log.stats().first_live_offset, log.stats().length,
+                "the live statistic retains the later accepted truncation request");
+            {
+                let state = log.inner.lock();
+                assert_eq!((state.durable.length, state.durable.sequence, state.durable.block_crc,
+                    state.durable.truncated),
+                    (reserved.length, reserved.sequence, reserved.block_crc, reserved.truncated),
+                    "a later truncation cannot change the reserved durable prefix snapshot");
+            }
+            assert_eq!(log.export_tail().truncated_offset, 0);
             let reopened = logs.open_log(&LogFence::default(), "queued-close/", options).unwrap();
             assert_eq!(reopened.stats().first_live_offset, 0);
             assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first_id, first.clone()), (later_id, later.clone())]);
