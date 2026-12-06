@@ -8616,6 +8616,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
     const KEYS: usize = 400;
     const ROUNDS: usize = 10;
 
+    let _physical = crate::engine::value_once_in_test(false);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -8629,7 +8630,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
     {
         let engine = runtime.engine();
         for index in 0..KEYS {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
                     key: format!("idleslabs-{index:05}"),
@@ -8637,7 +8638,12 @@ fn an_idle_shard_stops_accumulating_slabs() {
                     value: vec![b'v'; 64],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
+        let live = engine.live_block_slab_ids_all_shards();
+        assert!(!live.is_empty(), "the idle-compaction seed needs actual physical blocks");
+        assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
+            "the idle-compaction seed must not remain in the WAL");
         // Roll, then rewrite HALF: the first slab is left holed -- some live blocks, some dead --
         // which is a stale slab for a few hundred records instead of the gigabyte a natural roll
         // would need, and is a slab compaction can still do something about.
@@ -8647,14 +8653,14 @@ fn an_idle_shard_stops_accumulating_slabs() {
         // compaction to relocate off it, and the relocation hint now correctly declines the round.
         // The assertion this test exists for is unchanged; its denominator
         // (`compacted_rounds > 0`) is what stopped being reachable on the old fixture.
-        engine
+        let rolled = engine
             .block_store()
             // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
             // legacy writer would leave the writes above on the shard's still-open slab.
             .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
         for index in 0..KEYS / 2 {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
                     key: format!("idleslabs-{index:05}"),
@@ -8662,7 +8668,13 @@ fn an_idle_shard_stops_accumulating_slabs() {
                     value: vec![b'w'; 72],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
+        let live = engine.live_block_slab_ids_all_shards();
+        assert!(live.contains(&rolled.previous_block_slab_id),
+            "the sealed source must still contain live records to relocate");
+        assert!(live.contains(&rolled.new_block_slab_id),
+            "the overwritten half must occupy the successor slab");
     }
 
     let slabs_before = runtime
