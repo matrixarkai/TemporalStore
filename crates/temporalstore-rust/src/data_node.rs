@@ -3371,13 +3371,13 @@ impl DataNodeRuntime {
     }
 
     /// Encode a compact shared projection without copying packed values into intermediate rows.
-    pub fn batch_hash_multi_get_compact_msgpack(
+    pub fn batch_hash_multi_get_compact_protobuf(
         &self,
         request: BatchHashMultiGetRequest,
     ) -> Vec<u8> {
         self.inner
             .engine
-            .batch_hash_multi_get_compact_msgpack(request)
+            .batch_hash_multi_get_compact_protobuf(request)
     }
 
     /// Write one shared field projection to many hashes.
