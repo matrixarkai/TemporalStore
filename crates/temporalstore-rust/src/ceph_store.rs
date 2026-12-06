@@ -7,7 +7,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_void};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -227,6 +227,25 @@ impl Io<'_> {
 #[derive(Clone)]
 pub struct CephRadosStore { cluster: Arc<Cluster>, uri: String }
 
+fn native_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        // Only blocking native work is dispatched here. Stream workers may be
+        // waiting for it, so it cannot share their blocking pool.
+        tokio::runtime::Builder::new_current_thread()
+            .thread_name("ceph-native-io")
+            .build()
+            .expect("the native object dispatcher starts")
+    })
+}
+
+async fn native_work<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ObjectStoreError> + Send + 'static,
+) -> Result<T, ObjectStoreError> {
+    native_runtime().spawn_blocking(work).await
+        .map_err(|error| ObjectStoreError::Io(std::io::Error::other(error)))?
+}
+
 impl CephRadosStore {
     /// Connect to an existing pool. This does not provision or change cluster policy.
     pub fn connect(options: CephRadosOptions) -> Result<Self, ObjectStoreError> {
@@ -254,8 +273,7 @@ impl CephRadosStore {
 
     async fn run<T: Send + 'static>(&self, work: impl FnOnce(Io<'_>) -> Result<T, ObjectStoreError> + Send + 'static) -> Result<T, ObjectStoreError> {
         let cluster = Arc::clone(&self.cluster);
-        tokio::task::spawn_blocking(move || work(cluster.io()?)).await
-            .map_err(|error| ObjectStoreError::Io(std::io::Error::other(error)))?
+        native_work(move || work(cluster.io()?)).await
     }
 }
 
@@ -374,6 +392,54 @@ impl ObjectStore for CephRadosStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_dispatch_progresses_while_the_callers_only_blocking_worker_waits() {
+        use std::time::Duration;
+        let caller = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        let handle = caller.handle().clone();
+        let waiting = caller.spawn_blocking(move || {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            handle.spawn(async move {
+                let result = native_work(|| Ok(17usize)).await;
+                let _ = send.send(result);
+            });
+            receive.recv_timeout(Duration::from_secs(5))
+        });
+        let value = caller.block_on(waiting).unwrap()
+            .expect("native work must finish before the sole caller worker is released").unwrap();
+        assert_eq!(value, 17);
+    }
+
+    #[test]
+    fn native_dispatch_keeps_a_peer_operation_independent_of_parked_work() {
+        use std::time::Duration;
+        struct Release(std::sync::mpsc::Sender<()>);
+        impl Drop for Release {
+            fn drop(&mut self) { let _ = self.0.send(()); }
+        }
+        let caller = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1).max_blocking_threads(1).enable_all().build().unwrap();
+        let (entered_send, entered_receive) = std::sync::mpsc::sync_channel(1);
+        let (release_send, release_receive) = std::sync::mpsc::channel();
+        let release = Release(release_send);
+        let parked = caller.spawn(async move {
+            native_work(move || {
+                entered_send.send(()).unwrap();
+                release_receive.recv_timeout(Duration::from_secs(15))
+                    .expect("release the actual parked native operation");
+                Ok(())
+            }).await
+        });
+        entered_receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        let peer = caller.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), native_work(|| Ok(23usize))).await
+        }).expect("the peer must finish while the first native operation is still parked").unwrap();
+        assert_eq!(peer, 23);
+        drop(release);
+        caller.block_on(parked).unwrap().unwrap();
+    }
 
     #[test]
     fn invalid_identifiers_refuse_before_native_connection() {

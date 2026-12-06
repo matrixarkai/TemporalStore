@@ -40,7 +40,10 @@ remain separate integration work, not an implicit change made by constructing
 the adapter.
 
 Each operation gets a private I/O context, so neither mutable namespace nor
-last-version observations race across callers. Compare-and-swap checks actual
+last-version observations race across callers. Blocking native calls use an
+independent dispatcher: a synchronous stream worker waiting for an object
+operation does not occupy the pool needed to execute that same operation.
+Compare-and-swap checks actual
 bytes and asserts the observed object version in the atomic replacement. Creation
 uses exclusive create. Append asserts the observed version before appending and
 reports the exact accepted range. Only definite precondition failures retry;

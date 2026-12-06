@@ -55,6 +55,8 @@ mod durable_slab_backend;
 mod slab_log_reclaim;
 #[cfg(test)]
 mod durable_slab_mode_tests;
+#[cfg(all(test, unix))]
+mod slab_log_crash_tests;
 mod slab_live_stats;
 pub use slab_live_stats::{SlabLive, SlabLiveStats, SLAB_LIVE_RING_SLOTS};
 pub use slab_backend::block_store_file_read_counts;
