@@ -21,13 +21,30 @@ impl<K: Ord, V> DeferredTree<K, V> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A planted fault for the sharing pin: the capture copies every node again, which is what the
+    /// hold was before nodes were shared.
+    pub(super) static CAPTURE_COPIES_NODES_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct CapturedBuckets {
-    nodes: DeferredTree<u32, BucketNode>,
+    /// Pointers to the live nodes, not copies: a write that reaches a held node copies it first.
+    nodes: DeferredTree<u32, Arc<BucketNode>>,
     dirty: Option<Vec<u32>>,
 }
 
 impl CapturedBuckets {
     fn capture(map: &BucketMap) -> Self {
+        #[cfg(test)]
+        if CAPTURE_COPIES_NODES_FOR_PLANT.with(std::cell::Cell::get) {
+            return Self {
+                nodes: DeferredTree(
+                    map.nodes.iter().map(|(bucket, node)| (*bucket, Arc::new((**node).clone()))).collect(),
+                ),
+                dirty: map.dirty.get().map(|set| set.iter().copied().collect()),
+            };
+        }
         Self {
             nodes: DeferredTree::capture(&map.nodes),
             dirty: map.dirty.get().map(|set| set.iter().copied().collect()),

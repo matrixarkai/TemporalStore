@@ -1140,6 +1140,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let id = 40_000;
+        store.install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: 4096, logical_bytes: 4096, owner_shard_id: Some(7),
+            ..Default::default()
+        }]).unwrap();
+        assert!(!slab_path(root.path(), id).exists(), "the slab must not be fetched for this test");
+        let listed = store.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == id)
+            .expect("the lazy slab is listed");
+        assert_eq!(listed.state, BlockStoreSlabState::Sealed);
+        assert_eq!(listed.owner_shard_id, Some(7), "an imported slab is reported as the importing shard's");
+        // Nothing that selects slabs reads that attribution before the fetch.
+        assert!(
+            !store.shard_slab_ids(7).contains(&id),
+            "an unfetched lazy slab entered the shard's owned set: {:?}", store.shard_slab_ids(7)
+        );
+        let pick = store.pick_reclaim_victim(7, 10_000);
+        assert_eq!(pick.victim, None, "an unfetched lazy slab was picked for reclaim: {pick:?}");
+        assert_eq!(pick.gate.logical_bytes, 0, "an unfetched lazy slab was counted in the shard's gate: {pick:?}");
+    }
+
+    #[test]
+    fn a_lazy_slab_joins_the_shards_owned_set_once_it_is_fetched() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let (address, bytes) = owned_source_bytes(root.path(), 7, b"fetched payload");
+        let id = address.block_slab_id();
+        store.install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: bytes.len() as u64, logical_bytes: bytes.len() as u64,
+            owner_shard_id: Some(7), ..Default::default()
+        }]).unwrap();
+        assert!(!store.shard_slab_ids(7).contains(&id), "an unfetched lazy slab is not yet the shard's own");
+        store.attach_shared_slab_source(Arc::new(TestProvider {
+            bytes, owner: Some(7), ready: None, release: None,
+        }));
+        store.ensure_slab_present(id).unwrap();
+        assert!(
+            store.shard_slab_ids(7).contains(&id),
+            "a fetched lazy slab must join the shard's owned set, or lazy restore exempts it from reclaim for good: {:?}",
+            store.shard_slab_ids(7)
+        );
+        let listed = store.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == id).unwrap();
+        assert_eq!(listed.owner_shard_id, Some(7));
+    }
+
+    #[test]
     fn a_known_lazy_descriptor_still_attempts_checked_capture_without_fetching() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());

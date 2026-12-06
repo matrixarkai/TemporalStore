@@ -3877,10 +3877,6 @@ impl TemporalEngine {
         }
 
         let config = super::evict_sampler_config();
-        // Read BEFORE the guard, because it is a clock and not shard state. The sampler compares
-        // it with the recency stamps `bucket_recency` carries, which are taken from the same
-        // `now_ms()` on the write and read paths, so the two are the same scale by construction.
-        let now = now_ms();
         let Some(owner) = self.shards.handle(shard_id) else {
             return EvictionSelection::default();
         };
@@ -3905,11 +3901,7 @@ impl TemporalEngine {
                     buckets: &shard.bucket_index.bucket_map,
                     recency: &shard.bucket_recency,
                 };
-                // THE CLOCK IS AN ARGUMENT, not a call inside the sampler. The sampler decides
-                // whether a candidate has been used since the previous pass, which is a comparison
-                // against a stamp this engine produced; passing the stamp in is what lets the
-                // module's own fixtures state a recency history instead of racing a wall clock.
-                let outcome = select_victims(&mut *sampler, config, batch_limit, source, now);
+                let outcome = select_victims(&mut *sampler, config, batch_limit, source);
                 // CHARGED HERE, which is the only place the pass's own count exists: the outcome is
                 // consumed for its victims and nothing else survives this scope.
                 EVICTION_SAMPLER_BUCKETS_SCANNED

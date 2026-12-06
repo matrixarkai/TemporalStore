@@ -181,3 +181,73 @@ fn checkpoint_capture_restores_released_buckets_without_changing_live_eviction()
         released_before
     );
 }
+
+/// The addresses of the nodes the live shard holds, taken without holding a pointer to any of
+/// them: a held pointer would make the next write copy the node it reaches.
+fn live_node_addresses(engine: &TemporalEngine) -> Vec<(u32, usize)> {
+    engine.shards.with_state(1, |state| {
+        state.unwrap().bucket_index.bucket_map.nodes.iter()
+            .map(|(bucket, node)| (*bucket, Arc::as_ptr(node) as usize))
+            .collect()
+    })
+}
+
+fn captured_node_addresses(image: &ShardState) -> Vec<(u32, usize)> {
+    image.bucket_index.bucket_map.nodes.iter()
+        .map(|(bucket, node)| (*bucket, Arc::as_ptr(node) as usize))
+        .collect()
+}
+
+/// THE CAPTURE'S HOLD IS THE NUMBER OF BUCKETS, NOT THEIR SIZE: it takes a pointer to each node.
+/// A write that reaches a held node copies that one node and leaves the image as captured; the
+/// buckets it does not reach stay shared. Planted fault: `CAPTURE_COPIES_NODES_FOR_PLANT`
+/// (see the next test).
+#[test]
+fn a_capture_shares_the_live_buckets_and_a_write_copies_only_the_bucket_it_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let image = engine.shards.with_state(1, |state| state.unwrap().capture_for_bucket_dump_checkpoint()).finish();
+    let held = captured_node_addresses(&image);
+    assert!(!held.is_empty(), "the control shard has no buckets");
+    assert_eq!(
+        live_node_addresses(&engine), held,
+        "the capture must hold the live nodes themselves, not copies of them"
+    );
+    let before = format!("{image:?}");
+    let live_before = engine.shards.with_state(1, |state| format!("{:?}", state.unwrap()));
+    let response = engine.execute(crate::types::ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "checkpoint-5".into(), value: vec![b'z'; 128] },
+    });
+    assert!(response.status.ok);
+    assert_eq!(format!("{image:?}"), before, "a write changed the captured image");
+    assert_eq!(captured_node_addresses(&image), held, "the image's nodes moved");
+    let live = live_node_addresses(&engine);
+    assert_eq!(live.len(), held.len());
+    let copied = live.iter().zip(&held).filter(|(live, held)| live != held).count();
+    assert_eq!(copied, 1, "one write must copy exactly the one bucket it reached, copied {copied}");
+    let live_after = engine.shards.with_state(1, |state| format!("{:?}", state.unwrap()));
+    assert_ne!(live_after, live_before, "the write must be visible on the live shard");
+    // A second write to the same bucket finds it already copied: the cost is once per bucket per capture.
+    let response = engine.execute(crate::types::ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "checkpoint-5".into(), value: vec![b'w'; 128] },
+    });
+    assert!(response.status.ok);
+    assert_eq!(live_node_addresses(&engine), live, "the second write copied a bucket again");
+}
+
+/// Planted fault for the test above: a capture that copies every node, the shape of the hold
+/// before nodes were shared, must be seen as not holding the live nodes.
+#[test]
+fn a_capture_shares_the_live_buckets_planted_copy_is_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    CAPTURE_COPIES_NODES_FOR_PLANT.with(|plant| plant.set(true));
+    let image = engine.shards.with_state(1, |state| state.unwrap().capture_for_bucket_dump_checkpoint()).finish();
+    CAPTURE_COPIES_NODES_FOR_PLANT.with(|plant| plant.set(false));
+    assert_ne!(
+        live_node_addresses(&engine), captured_node_addresses(&image),
+        "a capture that copies the nodes still looks like one that shares them"
+    );
+}
