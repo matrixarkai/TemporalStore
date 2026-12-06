@@ -4,7 +4,6 @@
 //! Stream read/scan + batch execute + index snapshot publish methods for TemporalEngine, split from engine.rs.
 use super::*;
 use crate::types::{BatchConditionalWriteResponse, BatchWriteError};
-use serde::ser::SerializeSeq;
 
 fn read_filled_hash_cache_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -68,69 +67,12 @@ fn hash_batch_expansions() -> u64 {
     HASH_BATCH_EXPANSIONS.with(std::cell::Cell::get)
 }
 
-struct ProjectedBatchHashMultiGetRow(execute_on_shard::ProjectedHashValues);
-
-struct BinarySlice<'a>(&'a [u8]);
-
-impl serde::Serialize for BinarySlice<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(self.0)
-    }
-}
-
-impl serde::Serialize for ProjectedBatchHashMultiGetRow {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for index in 0..self.0.len() {
-            match self.0.value_at(index) {
-                Some(value) => seq.serialize_element(&Some(BinarySlice(value)))?,
-                None => seq.serialize_element(&Option::<BinarySlice<'_>>::None)?,
-            }
-        }
-        seq.end()
-    }
-}
-
 fn encode_hash_multi_get_error(status: Status) -> Vec<u8> {
-    rmp_serde::to_vec_named(&BatchHashMultiGetResponse {
+    crate::hash_lane_wire::encode_get_response(&BatchHashMultiGetResponse {
         status,
         rows: Vec::new(),
         errors: Vec::new(),
     })
-    .unwrap_or_default()
-}
-
-fn encode_hash_multi_get_failure() -> Vec<u8> {
-    encode_hash_multi_get_error(Status::error(
-        "response_encoding_failed",
-        "could not encode compact hash rows",
-    ))
-}
-
-fn serialize_named<T: serde::Serialize>(body: &mut Vec<u8>, value: &T) -> bool {
-    let mut serializer = rmp_serde::Serializer::new(body).with_struct_map();
-    value.serialize(&mut serializer).is_ok()
-}
-
-fn push_fixstr(body: &mut Vec<u8>, value: &str) {
-    debug_assert!(value.len() < 32);
-    body.push(0xa0 | value.len() as u8);
-    body.extend_from_slice(value.as_bytes());
-}
-
-fn push_array_len(body: &mut Vec<u8>, len: usize) -> bool {
-    if len <= 15 {
-        body.push(0x90 | len as u8);
-    } else if let Ok(len) = u16::try_from(len) {
-        body.push(0xdc);
-        body.extend_from_slice(&len.to_be_bytes());
-    } else if let Ok(len) = u32::try_from(len) {
-        body.push(0xdd);
-        body.extend_from_slice(&len.to_be_bytes());
-    } else {
-        return false;
-    }
-    true
 }
 
 use crate::types::{BorrowedHashTimestampRequest, BorrowedHashTimestampRow, BorrowedHashValue};
@@ -670,30 +612,30 @@ mod shared_timestamp_source_tests {
         assert!(expired_ttl.status.ok, "{expired_ttl:?}");
 
         reset_hash_batch_expansions();
-        let live = engine.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+        let live = engine.batch_hash_multi_get_compact_protobuf(BatchHashMultiGetRequest {
             shard_id: 1,
             keys: vec!["live".to_string()],
             fields: vec!["value".to_string()],
         });
-        let live = rmp_serde::from_slice::<BatchHashMultiGetResponse>(&live).unwrap();
+        let live = crate::hash_lane_wire::decode_get_response(&live).unwrap();
         assert!(live.status.ok, "{live:?}");
         assert_eq!(live.rows[0].0, vec![Some(b"live".to_vec())]);
         assert_eq!(hash_batch_expansions(), 0);
 
         reset_hash_batch_expansions();
-        let expired = engine.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+        let expired = engine.batch_hash_multi_get_compact_protobuf(BatchHashMultiGetRequest {
             shard_id: 1,
             keys: vec!["expired".to_string()],
             fields: vec!["value".to_string()],
         });
-        let expired = rmp_serde::from_slice::<BatchHashMultiGetResponse>(&expired).unwrap();
+        let expired = crate::hash_lane_wire::decode_get_response(&expired).unwrap();
         assert!(expired.status.ok, "{expired:?}");
         assert_eq!(expired.rows[0].0, vec![None]);
         assert_eq!(hash_batch_expansions(), 1);
     }
 
     #[test]
-    fn compact_msgpack_visits_each_projected_value_once() {
+    fn the_compact_read_visits_each_projected_value_once() {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         let keys = ["first", "second", "third"];
@@ -713,7 +655,7 @@ mod shared_timestamp_source_tests {
         }
 
         execute_on_shard::reset_projected_value_visits_for_test();
-        let direct = engine.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+        let direct = engine.batch_hash_multi_get_compact_protobuf(BatchHashMultiGetRequest {
             shard_id: 1,
             keys: keys.iter().map(ToString::to_string).collect(),
             fields: fields.iter().map(ToString::to_string).collect(),
@@ -728,7 +670,7 @@ mod shared_timestamp_source_tests {
             keys: keys.iter().map(ToString::to_string).collect(),
             fields: fields.iter().map(ToString::to_string).collect(),
         });
-        assert_eq!(direct, rmp_serde::to_vec_named(&owned).unwrap());
+        assert_eq!(direct, crate::hash_lane_wire::encode_get_response(&owned));
     }
 }
 
@@ -1132,50 +1074,31 @@ impl TemporalEngine {
     }
 
     /// Encode compact shared-field rows directly from retained packed frames.
-    pub fn batch_hash_multi_get_compact_msgpack(
+    pub fn batch_hash_multi_get_compact_protobuf(
         &self,
         request: BatchHashMultiGetRequest,
     ) -> Vec<u8> {
+        use crate::hash_lane_wire::{push_get_errors, push_get_row, push_get_status};
         let field_count = request.fields.len();
         let row_count = request.keys.len();
         let capacity = row_count
             .saturating_mul(field_count.saturating_add(1))
             .saturating_add(128);
         let mut body = Vec::with_capacity(capacity);
-        body.push(0x83);
-        push_fixstr(&mut body, "status");
-        if !serialize_named(&mut body, &Status::ok()) {
-            return encode_hash_multi_get_failure();
-        }
-        push_fixstr(&mut body, "rows");
-        if !push_array_len(&mut body, row_count) {
-            return encode_hash_multi_get_failure();
-        }
+        push_get_status(&mut body, &Status::ok());
 
         let mut errors = Vec::new();
-        let mut encoding_ok = true;
-        let visited = self.visit_batch_hash_multi_get(request, |index, result| {
-            let row = match result {
-                Ok(values) => ProjectedBatchHashMultiGetRow(values),
-                Err(status) => {
-                    errors.push(BatchHashMultiGetError { index, status });
-                    ProjectedBatchHashMultiGetRow(
-                        execute_on_shard::ProjectedHashValues::Missing(field_count),
-                    )
-                }
-            };
-            encoding_ok &= serialize_named(&mut body, &row);
+        let visited = self.visit_batch_hash_multi_get(request, |index, result| match result {
+            Ok(values) => push_get_row(&mut body, values.len(), |cell| values.value_at(cell)),
+            Err(status) => {
+                errors.push(BatchHashMultiGetError { index, status });
+                push_get_row(&mut body, field_count, |_| None);
+            }
         });
         if let Err(status) = visited {
             return encode_hash_multi_get_error(status);
         }
-        if !encoding_ok {
-            return encode_hash_multi_get_failure();
-        }
-        push_fixstr(&mut body, "errors");
-        if !serialize_named(&mut body, &errors) {
-            return encode_hash_multi_get_failure();
-        }
+        push_get_errors(&mut body, &errors);
         body
     }
 
