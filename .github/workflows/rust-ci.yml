@@ -643,6 +643,38 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Set up Python for multi-unit placement coverage
+        id: placement-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          update-environment: false
+
+      - name: Install the SDK for multi-unit placement coverage
+        timeout-minutes: 5
+        env:
+          PLACEMENT_PYTHON: ${{ steps.placement-python.outputs.python-path }}
+          PIP_ONLY_BINARY: grpcio-tools
+        run: |
+          "$PLACEMENT_PYTHON" -m venv "$RUNNER_TEMP/placement-sdk"
+          "$RUNNER_TEMP/placement-sdk/bin/python" -m pip install ./integrations/python-sdk
+
+      - name: Multi-unit placement survives failover and rebalance
+        timeout-minutes: 5
+        run: |
+          "$RUNNER_TEMP/placement-sdk/bin/python" tools/test_placement_units_live.py \
+            target/release/matrixark_rust_datanode target/release/matrixark_rust_metaserver \
+            target/release/matrixark_rust_service_proxy
+
+      - name: Rust SDK routes to encoded placement groups
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p temporalstore-rust --lib \
+            client::tests::part2::grpc_primary_uses_the_advertised_encoded_group_across_refresh \
+            -- --exact --test-threads=1 | tee /tmp/placement-sdk-routing.log
+          grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/placement-sdk-routing.log
+
       - name: Rust SDK routes to advertised placement groups
         run: |
           set -euo pipefail
@@ -3492,7 +3524,9 @@ jobs:
           done
 
       - name: cargo build (release service binaries)
-        run: cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
+        run: |
+          cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver \
+            --bin matrixark_rust_datanode --bin matrixark_rust_proxy --bin matrixark_rust_service_proxy
 
       - name: Networked durability startup fails closed
         run: python3 scripts/check_networked_startup_failure.py target/release/matrixark_rust_datanode

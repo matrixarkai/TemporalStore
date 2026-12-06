@@ -64,6 +64,7 @@ class TableClient:
         namespace: str,
         table: str,
         *,
+        location: str = "",
         topology_ttl_seconds: float = 5.0,
         timeout_seconds: float = 10.0,
         parallel_reads: bool = False,
@@ -79,6 +80,7 @@ class TableClient:
         self._metadata = metadata
         self._namespace = namespace
         self._table = table
+        self._location = location
         self._topology_ttl = topology_ttl_seconds
         self._timeout = timeout_seconds
         self._parallel_reads = parallel_reads
@@ -111,6 +113,8 @@ class TableClient:
                 previous = self._topology if self._expires_at else None
             while True:
                 options = {} if deadline is None else {"timeout_seconds": _remaining_batch_timeout(deadline)}
+                if self._location:
+                    options["location"] = self._location
                 if previous is not None:
                     options["previous"] = previous
                 topology = self._metadata.table_topology(self._namespace, self._table, **options)

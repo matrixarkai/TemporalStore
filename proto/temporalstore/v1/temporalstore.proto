@@ -2709,6 +2709,7 @@ message MfMetaSnapshot {
   repeated MfTopologyChangeEvent topology_events = 16;
   MfReservedNames reserved_names = 17;
   map<uint64, uint64> data_raft_shards = 18;
+  map<uint64, MfTablePlacementUnits> table_placement_units = 19;
 }
 
 message MfTaskSchedulerSnapshot {
@@ -2875,6 +2876,10 @@ message MfReservedNames {
   repeated string tables = 2;
 }
 
+message MfTablePlacementUnits {
+  repeated MfPlacementUnit units = 1;
+}
+
 message MfSchedulerTask {
   uint64 id = 1;
   int32 priority = 2;
@@ -2997,6 +3002,13 @@ message MfTableServingOptions {
   repeated string set_fields = 11;
   bool cache_class = 12;
   uint64 cache_budget_bytes = 13;
+}
+
+message MfPlacementUnit {
+  uint32 partition_count = 1;
+  repeated string placement_set = 2;
+  string storage_pool_uri = 3;
+  string primary_preference = 4;
 }
 
 message MfSchedulerTaskKindUpdateMembership {

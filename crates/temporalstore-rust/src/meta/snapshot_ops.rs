@@ -5,6 +5,10 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "placement_snapshot_tests.rs"]
+mod placement_snapshot_tests;
+
 impl SingleNodeMeta {
     pub fn with_mutation_log(path: impl Into<PathBuf>) -> io::Result<Self> {
         let log = LocalMetaMutationLog::new(path)?;
@@ -38,6 +42,7 @@ impl SingleNodeMeta {
             ));
         }
         let mut tables = BTreeMap::new();
+        let mut table_placement_units = snapshot.table_placement_units;
         let mut next_table_id = snapshot.next_table_id.max(1);
         for table in snapshot.tables {
             if table.namespace.is_empty() || table.table_name.is_empty() {
@@ -48,11 +53,33 @@ impl SingleNodeMeta {
             }
             next_table_id = next_table_id.max(table.table_id.saturating_add(1));
             let key = table_key(&table.namespace, &table.table_name);
-            if tables.insert(key, TableRecord { info: table }).is_some() {
+            let placement_units = table_placement_units.remove(&table.table_id);
+            if let Some(layout) = &placement_units {
+                let set_count = u32::try_from(table.shard_count).ok()
+                    .and_then(|count| crate::partition_id::validate_partition_set_count(count).ok());
+                if set_count.is_none() {
+                    return Err(Status::error("bad_snapshot", "invalid placement-unit partition set count"));
+                }
+                layout.groups_for_partition_set(table.table_id, 0, u64::from(table.partition_version))
+                    .map_err(|message| Status::error("bad_snapshot", message))?;
+            }
+            if tables.insert(key, TableRecord { info: table, placement_units }).is_some() {
                 return Err(Status::error(
                     "bad_snapshot",
                     "snapshot contains duplicate table",
                 ));
+            }
+        }
+        if !table_placement_units.is_empty() {
+            return Err(Status::error("bad_snapshot", "placement units refer to an unknown table"));
+        }
+        for table in tables.values().filter(|table| table.placement_units.is_some()) {
+            if tables.values().filter(|legacy| legacy.placement_units.is_none()).any(|legacy| {
+                placement_units::overlaps_group_id_space(
+                    legacy.info.first_shard_id, legacy.info.shard_count, table.info.table_id,
+                )
+            }) {
+                return Err(Status::error("bad_snapshot", "shard range overlaps placement-unit group identifiers"));
             }
         }
         let mut restored = MetaState {
@@ -166,6 +193,9 @@ impl MetaSnapshot {
                 .tables
                 .values()
                 .map(|table| table.info.clone())
+                .collect(),
+            table_placement_units: state.tables.values()
+                .filter_map(|table| Some((table.info.table_id, table.placement_units.clone()?)))
                 .collect(),
             stats: stats_from_state(state, counters),
             next_table_id: state.next_table_id,

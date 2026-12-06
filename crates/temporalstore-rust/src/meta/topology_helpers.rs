@@ -49,6 +49,11 @@ fn table_owns_shard(table: &TableMetaInfo, shard_id: ShardId) -> bool {
 /// per-shard scan still decides, because it resolves them by table map order and
 /// that is the behaviour to keep.
 pub(super) fn shard_owning_tables(state: &MetaState) -> BTreeMap<ShardId, &TableRecord> {
+    if state.tables.values().any(|table| table.placement_units.is_some()) {
+        return state.shards.keys()
+            .filter_map(|&id| Some((id, table_for_shard(state, id)?)))
+            .collect();
+    }
     // Learning the ranges costs a pass over the tables and a sort; the scan
     // costs a pass over the tables per shard. So the index only pays once there
     // are more shards than the log of the table count -- with a handful of
@@ -92,6 +97,15 @@ pub(super) fn shard_owning_tables(state: &MetaState) -> BTreeMap<ShardId, &Table
 }
 
 pub(super) fn table_for_shard<'a>(state: &'a MetaState, shard_id: ShardId) -> Option<&'a TableRecord> {
+    let group = crate::partition_id::PartitionId::from_raw(shard_id);
+    if group.table_id() != 0 {
+        if let Some(table) = state.tables.values().find(|table| {
+            table.info.table_id == u64::from(group.table_id())
+                && super::table_ops::placement_unit_for_group(table, group).is_some()
+        }) {
+            return Some(table);
+        }
+    }
     if !state.table_ranges_overlap {
         // The shard belongs to the nearest table starting at or below it, if
         // that table's range reaches it. Nothing else can own it: every other
@@ -101,7 +115,7 @@ pub(super) fn table_for_shard<'a>(state: &'a MetaState, shard_id: ShardId) -> Op
             .range(..=shard_id)
             .next_back()
             .and_then(|(_, key)| state.tables.get(key))
-            .filter(|table| table_owns_shard(&table.info, shard_id));
+            .filter(|table| table.placement_units.is_none() && table_owns_shard(&table.info, shard_id));
     }
     // Two tables have claimed overlapping shards at some point, and this
     // answered those with the first in map order, which the index cannot
@@ -109,7 +123,7 @@ pub(super) fn table_for_shard<'a>(state: &'a MetaState, shard_id: ShardId) -> Op
     state
         .tables
         .values()
-        .find(|table| table_owns_shard(&table.info, shard_id))
+        .find(|table| table.placement_units.is_none() && table_owns_shard(&table.info, shard_id))
 }
 
 pub(super) fn push_replica(
