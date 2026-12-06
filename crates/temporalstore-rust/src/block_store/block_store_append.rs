@@ -40,6 +40,26 @@ fn run_during_barrier_fsync() {
 
 impl BlockStore {
     #[cfg(test)]
+    pub(crate) fn with_during_next_sync_for_test<R>(
+        &self,
+        hook: impl FnOnce() + 'static,
+        action: impl FnOnce() -> R,
+    ) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DURING_BARRIER_FSYNC.with(|slot| { slot.borrow_mut().take(); });
+            }
+        }
+        DURING_BARRIER_FSYNC.with(|slot| {
+            assert!(slot.borrow().is_none(), "nested barrier hook");
+            *slot.borrow_mut() = Some(Box::new(hook));
+        });
+        let _reset = Reset;
+        action()
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_after_next_sync_for_test<R>(
         &self,
         after: impl FnOnce() + 'static,

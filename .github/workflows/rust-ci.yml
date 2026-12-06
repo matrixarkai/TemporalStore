@@ -685,6 +685,44 @@ jobs:
           path: ${{ runner.temp }}/dump-owner-capture-controls/
           if-no-files-found: error
 
+      - name: Dump dispatches its captured log before the page barrier returns
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/dump-commit-request-controls"
+          count=0
+          for selector in \
+            wal::dump_commit_request_tests::a_commit_request_does_not_create_an_owner_or_schedule_a_durable_prefix \
+            wal::dump_commit_request_tests::a_requested_direct_prefix_completes_without_a_waiting_caller \
+            wal::dump_commit_request_tests::a_request_is_not_a_receipt_and_the_join_still_drives_a_stopped_flusher \
+            wal::dump_commit_request_tests::a_dump_requests_its_log_before_the_page_barrier_returns \
+            wal::dump_commit_request_tests::a_commit_request_does_not_wait_for_a_busy_coordinator \
+            wal::dump_commit_request_tests::a_real_log_open_failure_after_page_sync_cannot_publish_the_dump \
+            wal::dump_commit_request_tests::a_page_cursor_failure_after_log_completion_cannot_publish_the_dump
+          do
+            log="$RUNNER_TEMP/dump-commit-request-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          test "$count" -eq 7
+
+      - name: Retain Dump commit request controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-commit-request-controls
+          path: ${{ runner.temp }}/dump-commit-request-controls/
+          if-no-files-found: error
+
       - name: Dump reuses only an unchanged captured WAL inventory
         timeout-minutes: 10
         run: |

@@ -654,6 +654,18 @@ impl TemporalEngine {
         #[cfg(test)]
         super::dump_growth_tests::after_capture()?;
         let image_wal_anchor = dump_index_state.applied_wal_sequence;
+        // Let the captured log prefix progress while preparing this image's metadata.
+        // Enqueueing is not completion; the exact barrier below still gates publication.
+        #[cfg(test)]
+        let request_wal_commit = !SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get)
+            && !DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let request_wal_commit = true;
+        if request_wal_commit {
+            self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
+            #[cfg(test)]
+            crate::wal::dump_commit_request_tests::after_dump_dispatch_for_test();
+        }
         if bulk_capture && completion.is_some() {
             let covered = owner.with_read(|state| {
                 let Some(shard) = state else { return false; };
