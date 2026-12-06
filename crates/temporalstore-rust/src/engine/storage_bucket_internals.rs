@@ -9450,7 +9450,7 @@ pub(super) fn reconcile_secondary_views(
         std::sync::Arc<str>, std::collections::HashSet<ElementEntry>,
     >::new();
     for entry in &entries {
-        if entry.kind == "feature"
+        if entry.kind.as_str() == "feature"
             && entry.address.block_slab_id() == super::HOT_BLOCK_SLAB_ID
         {
             live_feature_log_pages.entry(Arc::clone(&entry.object_key))
