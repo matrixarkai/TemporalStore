@@ -565,36 +565,97 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
-      - name: Cold Index publication feedback controls
+      - name: Container deletion survives WAL and durable Index recovery
         timeout-minutes: 10
         run: |
           set -euo pipefail
           unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
-          mkdir -p /tmp/cold-index-publication-feedback
-          passed_tests=0
-          for t in \
-            engine::persistence::active_validation_controls::physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded \
-            engine::persistence::active_validation_controls::a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix \
-            engine::persistence::active_validation_controls::an_export_without_a_completed_recovery_root_cannot_authorize_periodic_retirement
+          export RUST_BACKTRACE=1
+          mkdir -p /tmp/container-deletion-recovery
+          test_name=engine::tests::reclaim_dump::a_container_tombstone_retains_its_wal_record_after_restart
+          log=/tmp/container-deletion-recovery/result.log
+          cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+          [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+          [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+
+      - name: Retain container deletion recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-deletion-recovery
+          path: /tmp/container-deletion-recovery/
+          if-no-files-found: warn
+
+      - name: Context recovery replaces its served base before reclaim
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          export RUST_BACKTRACE=1
+          mkdir -p /tmp/context-catalog-recovery
+          count=0
+          for test_name in \
+            engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_restored_by_replay_is_still_served_after_a_dump_a_trim_and_a_reopen \
+            engine::tests::a_context_node_restored_by_replay_survives_a_dump_and_a_trim::a_context_node_written_by_a_command_and_dumped_is_still_served_after_a_trim_and_a_reopen
           do
-            log="/tmp/cold-index-publication-feedback/$passed_tests.log"
+            log="/tmp/context-catalog-recovery/test-$count.log"
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 2 ]
+
+      - name: Retain context catalog recovery results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: context-catalog-recovery
+          path: /tmp/context-catalog-recovery/
+          if-no-files-found: error
+
+      - name: Compaction candidate admission checks
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/compaction-candidate-admission"
+          count=0
+          for t in \
+            data_node::compaction_stage::compaction_idle_walk_tests::idle_ticks_with_nothing_relocatable_read_no_directory \
+            data_node::compaction_stage::compaction_idle_walk_tests::with_the_memory_answer_planted_away_every_idle_tick_walks \
+            data_node::compaction_stage::compaction_idle_walk_tests::an_unnamed_dead_slab_keeps_the_authoritative_candidate_scan \
+            data_node::compaction_stage::compaction_idle_walk_tests::a_partially_dead_slab_still_reaches_the_relocation_plan
+          do
+            log="$RUNNER_TEMP/compaction-candidate-admission/test-$count.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
             [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
             [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
             [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
             [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
-            passed_tests=$((passed_tests + 1))
+            count=$((count + 1))
           done
-          [ "$passed_tests" = 3 ]
+          [ "$count" = 4 ]
 
-      - name: Retain cold Index publication feedback
+      - name: Retain compaction candidate admission checks
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cold-index-publication-feedback
-          path: /tmp/cold-index-publication-feedback/
+          name: compaction-candidate-admission
+          path: ${{ runner.temp }}/compaction-candidate-admission/
+          if-no-files-found: error
 
       - name: Compile allocation harness before generation controls (required)
         timeout-minutes: 45
@@ -673,6 +734,74 @@ jobs:
           path: |
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
+
+      - name: Physical maintenance has real slab supply
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/physical-maintenance-controls"
+          count=0
+          for mode in default alloc; do
+            feature_args=()
+            if [ "$mode" = alloc ]; then feature_args=(--features alloc-probe); fi
+          for selector in \
+            data_node::tests::part3::the_block_gc_budget_reaches_the_periodic_loop \
+            data_node::tests::part3::an_idle_shard_stops_accumulating_slabs
+          do
+            log="$RUNNER_TEMP/physical-maintenance-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib "${feature_args[@]}" "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          done
+          test "$count" -eq 4
+
+      - name: Retain physical maintenance controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: physical-maintenance-controls
+          path: ${{ runner.temp }}/physical-maintenance-controls/
+          if-no-files-found: error
+
+      - name: Cold Index publication feedback controls
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/cold-index-publication-feedback
+          passed_tests=0
+          for t in \
+            engine::persistence::active_validation_controls::physical_whitespace_frames_are_charged_and_descriptor_admission_is_bounded \
+            engine::persistence::active_validation_controls::a_folded_durable_cut_is_the_next_application_anchor_without_a_replay_suffix \
+            engine::persistence::active_validation_controls::an_export_without_a_completed_recovery_root_cannot_authorize_periodic_retirement
+          do
+            log="/tmp/cold-index-publication-feedback/$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 3 ]
+
+      - name: Retain cold Index publication feedback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-index-publication-feedback
+          path: /tmp/cold-index-publication-feedback/
 
       - name: Series logical-edit generation controls (required)
         id: series_generation_controls
