@@ -163,8 +163,8 @@ thread_local! {
 /// shipped report carried it, so the one clause that makes a steady-state pass CHEAP had no
 /// engine-side guard: a selector handed a constant clock instead of a real one sees no candidate
 /// as cold, walks its whole ceiling on every pass for ever, and is indistinguishable from a
-/// correct one by every other number a round publishes. `the_second_pass_stops_at_its_minimum_\
-/// scan_once_the_first_has_stamped_its_clock` is what reads it.
+/// correct one by every other number a round publishes. The shipped bound itself is pinned by
+/// `a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160`.
 ///
 /// PROCESS-WIDE, like the counter below it, so a test that reads it has to run serially. CI runs
 /// this suite with `--test-threads=1`.
@@ -185,121 +185,6 @@ pub fn reset_eviction_sampler_buckets_scanned() {
 
 pub(crate) static EVICTION_RECENCY_ENTRIES_CLONED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-
-/// WAL records a `delete_drop` eviction round appends WHILE HOLDING the shard-table write guard.
-///
-/// The round's index flush was already moved out of the guard -- a stamped clone carries the
-/// state out and the encode and both file writes happen unlocked. The per-key WAL tombstones were
-/// not, and the comment beside them says so. This counts them, because the shape has been
-/// mis-read twice in this engine by argument and settled twice by a counter.
-///
-/// Incremented at the append itself, which is lexically inside the `shards.write()` block and
-/// before the `drop(shards)` below it, so a record counted here was appended under the guard by
-/// construction rather than by reading. Process-wide: a reader resets it immediately before the
-/// round it is measuring, and the suite it is read in runs single-threaded.
-pub(crate) static EVICTION_DELETE_DROP_WAL_APPENDS_UNDER_GUARD: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Where a `delete_drop` round's time under the shard-table write guard actually goes, split by
-/// phase, in nanoseconds.
-///
-/// The append counter above establishes that the tombstone loop runs once per dropped key. It
-/// does NOT establish that the loop is worth moving: lifting a phase that is 3% of the hold buys
-/// 3%, and the cost of moving it is an ordering argument about `applied_wal_sequence` that nobody
-/// has written down. These rows are what makes that question answerable instead of arguable.
-///
-/// Read as FRACTIONS of one round's own hold, never as absolute times. A fraction is a ratio of
-/// two clocks taken microseconds apart on the same thread, so it survives a loaded box in a way
-/// an absolute figure does not -- which is why the probe that reads these PRINTS them and asserts
-/// only on counts.
-///
-/// `total` is taken by its OWN clock spanning the whole guarded region -- from the write guard
-/// being acquired to it being dropped -- rather than by summing the rows. So `total` minus the
-/// rows is an independent residual and not an identity: work that drifts out of every phase lands
-/// in it, where a self-summing table would still balance.
-pub(crate) struct DeleteDropGuardNanos {
-    /// The whole hold, by its own clock.
-    pub total: std::sync::atomic::AtomicU64,
-    /// `collect_live_block_entries` + the victim-bucket filter: O(shard).
-    pub collect: std::sync::atomic::AtomicU64,
-    /// Preparing deletion groups and applying their logged exact-record removals.
-    pub delete: std::sync::atomic::AtomicU64,
-    /// `invalidate_record_all`, once per key. Takes `&MultiLayerCache` and a key and touches
-    /// NOTHING on the shard -- so what it costs is charged to a guard it does not need.
-    pub invalidate: std::sync::atomic::AtomicU64,
-    /// Bounded deletion WAL batches and mirror hand-off, excluding in-memory apply time.
-    pub wal_append: std::sync::atomic::AtomicU64,
-    /// Reading the sequence the round anchors `applied_wal_sequence` to: once per round.
-    pub anchor: std::sync::atomic::AtomicU64,
-    /// `shard.clone()`, the stamped snapshot the unlocked index flush is handed: once per round.
-    pub snapshot: std::sync::atomic::AtomicU64,
-}
-
-impl DeleteDropGuardNanos {
-    const fn zeroed() -> Self {
-        Self {
-            total: std::sync::atomic::AtomicU64::new(0),
-            collect: std::sync::atomic::AtomicU64::new(0),
-            delete: std::sync::atomic::AtomicU64::new(0),
-            invalidate: std::sync::atomic::AtomicU64::new(0),
-            wal_append: std::sync::atomic::AtomicU64::new(0),
-            anchor: std::sync::atomic::AtomicU64::new(0),
-            snapshot: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    /// Process-wide, so a reader resets immediately before the round it is measuring, and the
-    /// suite it is read in runs single-threaded.
-    pub(crate) fn reset(&self) {
-        for cell in self.cells() {
-            cell.store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn cells(&self) -> [&std::sync::atomic::AtomicU64; 7] {
-        [
-            &self.total,
-            &self.collect,
-            &self.delete,
-            &self.invalidate,
-            &self.wal_append,
-            &self.anchor,
-            &self.snapshot,
-        ]
-    }
-
-    /// `(total, collect, delete, invalidate, wal_append, anchor, snapshot)` in nanoseconds.
-    pub(crate) fn read(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
-        let [total, collect, delete, invalidate, wal_append, anchor, snapshot] = self
-            .cells()
-            .map(|cell| cell.load(std::sync::atomic::Ordering::Relaxed));
-        (
-            total, collect, delete, invalidate, wal_append, anchor, snapshot,
-        )
-    }
-
-    /// The hold this round did not attribute to any phase above. Saturating, so an ordering
-    /// surprise reads as zero rather than as an enormous number.
-    pub(crate) fn unattributed(&self) -> u64 {
-        let (total, collect, delete, invalidate, wal_append, anchor, snapshot) = self.read();
-        total
-            .saturating_sub(collect)
-            .saturating_sub(delete)
-            .saturating_sub(invalidate)
-            .saturating_sub(wal_append)
-            .saturating_sub(anchor)
-            .saturating_sub(snapshot)
-    }
-
-    fn add_since(&self, cell: &std::sync::atomic::AtomicU64, since: std::time::Instant) {
-        cell.fetch_add(
-            since.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-}
-
-pub(crate) static DELETE_DROP_GUARD_NANOS: DeleteDropGuardNanos = DeleteDropGuardNanos::zeroed();
 
 /// How many O(shard) plans one round builds, counted rather than timed.
 ///
@@ -374,6 +259,29 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+// THE PLANT for `a_collection_round_lists_no_dump_manifests`: the two gate plans list the shard's
+// manifest directory again, as they did while `finish_wal_reclaim_plan` took the listing.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLANT_THE_GATE_PLANS_LIST_THE_MANIFESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// THE MANIFESTS A GATE PLAN HANDS `finish_wal_reclaim_plan`: none. That function never reads
+/// them (it binds and drops the argument), so a round that listed the directory paid a listing
+/// that grows with the number of manifest files for an answer nothing used.
+fn manifests_for_a_gate_plan(
+    index_dir: &std::path::Path,
+    shard_id: ShardId,
+) -> Vec<std::sync::Arc<BucketDumpManifest>> {
+    #[cfg(test)]
+    if PLANT_THE_GATE_PLANS_LIST_THE_MANIFESTS.with(std::cell::Cell::get) {
+        return list_bucket_dump_manifests_shared_at(index_dir, shard_id).unwrap_or_default();
+    }
+    let _ = (index_dir, shard_id);
+    Vec::new()
+}
+
 // PLANT for the live-item trigger: weigh the share as the bytes below the retain floor again, the
 // way the gate did before it counted live items. Process-wide rather than per thread, because the
 // periodic loop that must go red under it may run the round on a thread the test does not own.
@@ -410,6 +318,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static PERIODIC_INDEX_GC_TRIGGER_OVERRIDE: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+    static LIFECYCLE_CLEANUP_REPORT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The live-share trigger the periodic index collection runs at: the shipped default. A guard
@@ -551,34 +460,6 @@ fn rank_dirty_buckets(
     sorted_dirty_bucket_ids(ranked)
 }
 
-/// Cut a ranked dump selection to the per-round cap, keeping one slot for a bucket with no log
-/// claim.
-///
-/// The ranking puts claimed buckets first, oldest claim first, and buckets with no log claim (claim
-/// 0: re-filed by the periodic value move, or a replayed owner whose claim is unknown) after all of
-/// them. A plain cut therefore never reaches an unclaimed bucket while at least `cap` claimed ones
-/// are dirty, which under steady writes is always, and a dirty bucket holds the log's reclaim
-/// frontier. With a cap of two or more and both kinds waiting, the last slot goes to the first
-/// unclaimed bucket, so neither kind can starve the other: claimed buckets still take `cap - 1`
-/// slots, and when either kind is short the other fills every slot, as the plain cut did. A cap of
-/// one stays a plain cut.
-fn cap_keeping_an_unclaimed_slot(
-    selected: &mut Vec<u32>,
-    cap: usize,
-    claims: &BTreeMap<u32, (u64, u64)>,
-) {
-    let unclaimed = |bucket: &u32| claims.get(bucket).is_some_and(|&(wal, _)| wal == 0);
-    #[cfg(test)]
-    let reserve = cap >= 2 && std::env::var_os("TS_PLANT_NO_UNCLAIMED_SLOT").is_none();
-    #[cfg(not(test))]
-    let reserve = cap >= 2;
-    if reserve && selected.len() > cap && !selected[..cap].iter().any(unclaimed) {
-        if let Some(position) = selected[cap..].iter().position(unclaimed) {
-            selected[cap - 1] = selected[cap + position];
-        }
-    }
-    selected.truncate(cap);
-}
 
 fn sorted_dirty_bucket_ids(mut ranked: Vec<(u64, u64, u32)>) -> Vec<u32> {
     // Bucket ID is the final key, so equal ranks have identical output IDs. No stable sort
@@ -820,6 +701,27 @@ impl TemporalEngine {
         // Whether a detailed plan lists the shard's live blocks for its report figures. Only
         // `storage_lifecycle_plan_for_round` passes false.
         with_bucket_summaries: bool,
+    ) -> (StorageLifecyclePlan, u64) {
+        self.storage_lifecycle_plan_and_pressure_projection(
+            request, detailed_report, authoritative_inventory, with_bucket_summaries, true,
+        )
+    }
+
+    /// Only Index preparation consumes this projection. The dirty/TTL/model,
+    /// amplification, cap and authoritative relocation decisions are identical
+    /// to a full plan. Cleanup reasons cannot alter its selected bucket set.
+    fn index_gc_dump_selection_is_empty(&self, request: StorageLifecycleRequest) -> bool {
+        self.storage_lifecycle_plan_and_pressure_projection(request, false, true, true, false)
+            .0.selected_dump_buckets.is_empty()
+    }
+
+    fn storage_lifecycle_plan_and_pressure_projection(
+        &self,
+        request: StorageLifecycleRequest,
+        detailed_report: bool,
+        authoritative_inventory: bool,
+        with_bucket_summaries: bool,
+        cleanup_reporting: bool,
     ) -> (StorageLifecyclePlan, u64) {
         LIFECYCLE_PLAN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
@@ -1085,9 +987,9 @@ impl TemporalEngine {
         // shard's current WAL sequence although it wrote only the buckets it selected, so right
         // after one this read 0 while buckets it left were still dirty -- and with the byte arm
         // also reading 0, `dump_gate_delays` held the last of them for good. A dirty bucket with a
-        // placed claim owes every record from that claim on, its own included. The larger of the
-        // two figures is taken, so this is never below what the stamp alone said; with no claim
-        // placed (only claim-0 buckets dirty) it is the stamp, as before.
+        // placed claim owes every record from that claim on, its own included. Complete placed
+        // claims describe the current debt even when retained pages outlive a manifest. An
+        // incomplete or unknown claim inventory keeps the conservative stamp fallback.
         let undumped_since_stamp = current_wal_sequence.saturating_sub(latest_dump_wal_sequence);
         let undumped_since_claim = dirty_claims
             .values()
@@ -1098,7 +1000,17 @@ impl TemporalEngine {
             .unwrap_or(0);
         #[cfg(test)]
         let undumped_since_claim = if planted_exclusive_claim_count() { 0 } else { undumped_since_claim };
-        let undumped_wal_records = undumped_since_stamp.max(undumped_since_claim);
+        let complete_placed_claims = !dirty_claims.is_empty()
+            && dirty_claims.len() == dirty_bucket_count
+            && dirty_claims.values().all(|(wal, _)| *wal > 0);
+        // A retained page is not undumped merely because its manifest was pruned.
+        let undumped_wal_records = if dirty_bucket_count == 0 && !shard_has_dirty_objects {
+            0
+        } else if complete_placed_claims {
+            undumped_since_claim
+        } else {
+            undumped_since_stamp.max(undumped_since_claim)
+        };
         let explicit_buckets = !request.selected_dump_buckets.is_empty();
         // Durable bytes that are UNDUMPED, not the log's size. `persistent_bytes` is the whole
         // log across every segment, so a log that is large but fully dumped cleared this
@@ -1153,9 +1065,8 @@ impl TemporalEngine {
             && request.max_dump_buckets_per_round > 0
             && selected_dump_buckets.len() > request.max_dump_buckets_per_round
         {
-            cap_keeping_an_unclaimed_slot(
-                &mut selected_dump_buckets, request.max_dump_buckets_per_round, &dirty_claims,
-            );
+            // The ranking is oldest claim first, so the cut takes the oldest.
+            selected_dump_buckets.truncate(request.max_dump_buckets_per_round);
         }
         // THE SLAB HALF OF THE PLAN, from the one helper the maintenance loop's pressure snapshot also
         // calls, so the two cannot disagree about a slab.
@@ -1287,21 +1198,31 @@ impl TemporalEngine {
                 reasons.push("block_gc_dependency_blocked".to_string());
             }
         }
-        let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
-            request.shard_id,
-            request.follower_replay_cursors.clone(),
-            request.block_gc_raft_snapshot_refs.clone(),
-        );
-        if !manifest_prune_plan.prunable_manifest_ids.is_empty()
-            || !manifest_prune_plan.prunable_marker_manifest_ids.is_empty()
-        {
-            reasons.push("slot_dump_manifest_prune".to_string());
-        }
-        if !self
-            .interrupted_bucket_dump_installs(request.shard_id)
-            .is_empty()
-        {
-            reasons.push("slot_dump_install_roll_forward_check".to_string());
+        // Full public/cycle plans retain these reasons. The private Index
+        // selection query consumes only selected_dump_buckets: do not walk all
+        // historical manifests or install markers merely to discard the report.
+        // Actual prefix adoption still checks install markers independently.
+        if cleanup_reporting {
+            #[cfg(test)]
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(count.get() + 1));
+            let manifest_prune_plan = self.bucket_dump_manifest_prune_plan_with_retention_refs(
+                request.shard_id,
+                request.follower_replay_cursors.clone(),
+                request.block_gc_raft_snapshot_refs.clone(),
+            );
+            if !manifest_prune_plan.prunable_manifest_ids.is_empty()
+                || !manifest_prune_plan.prunable_marker_manifest_ids.is_empty()
+            {
+                reasons.push("slot_dump_manifest_prune".to_string());
+            }
+            #[cfg(test)]
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(count.get() + 1));
+            if !self
+                .interrupted_bucket_dump_installs(request.shard_id)
+                .is_empty()
+            {
+                reasons.push("slot_dump_install_roll_forward_check".to_string());
+            }
         }
         let selected_unclaimed_dump_buckets = selected_dump_buckets
             .iter()
@@ -1694,6 +1615,34 @@ impl TemporalEngine {
             });
     }
 
+    /// WHAT HOLDS THE WAL TRIM FLOOR, as four numbers for the metrics scrape: the oldest first-dirty
+    /// WAL claim over the dirty buckets (0 when none is dirty), how many dirty buckets carry no claim,
+    /// the WAL sequence of the frontier the last dump recorded (`None` when it recorded none), and
+    /// how many values are resident in the WAL. `None` for a shard that is not loaded.
+    pub(super) fn wal_floor_gauges(&self, shard_id: ShardId) -> Option<(u64, u64, Option<u64>, u64)> {
+        let owner = self.shards.handle(shard_id)?;
+        self.shards.with_handle_state(&owner, |shard| {
+            shard.map(|shard| {
+                let mut oldest = u64::MAX;
+                let mut unclaimed = 0u64;
+                for &(wal_claim, _) in crate::engine::storage_reporting::dirty_bucket_claims(shard).values() {
+                    if wal_claim <= 1 {
+                        unclaimed += 1;
+                    } else {
+                        oldest = oldest.min(wal_claim);
+                    }
+                }
+                let oldest = if oldest == u64::MAX { 0 } else { oldest };
+                (
+                    oldest,
+                    unclaimed,
+                    shard.dumped_log_frontier.map(|frontier| frontier.wal_sequence),
+                    shard.wal_resident_blocks.len() as u64,
+                )
+            })
+        })
+    }
+
     /// The frontier a dump records: the dirty buckets' first-dirty claims, exactly as
     /// [`Self::storage_wal_reclaim_plan_from_claims`] reads them, with "no dirty bucket" resolved to
     /// the logs' last sequences NOW rather than at the reader.
@@ -1751,6 +1700,19 @@ impl TemporalEngine {
         follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
         raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
     ) -> Option<StorageWalReclaimPlan> {
+        self.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            shard_id, follower_replay_cursors, raft_snapshot_refs,
+            || self.index_log_store.stats_without_rescan(shard_id).last_sequence,
+        )
+    }
+
+    fn storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+        &self,
+        shard_id: ShardId,
+        follower_replay_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+        current_index_sequence: impl FnOnce() -> u64,
+    ) -> Option<StorageWalReclaimPlan> {
         let recorded = self
             .shards
             .with_state(shard_id, |shard| shard.and_then(|shard| shard.dumped_log_frontier))?;
@@ -1760,12 +1722,8 @@ impl TemporalEngine {
             .write_ahead_log_store()
             .stats_without_rescan(shard_id)
             .last_sequence;
-        let current_index_log_sequence = self
-            .index_log_store
-            .stats_without_rescan(shard_id)
-            .last_sequence;
-        let manifests =
-            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
+        let current_index_log_sequence = current_index_sequence();
+        let manifests = manifests_for_a_gate_plan(&self.index_dir, shard_id);
         Some(self.finish_wal_reclaim_plan(
             shard_id,
             current_wal_sequence,
@@ -2026,7 +1984,8 @@ impl TemporalEngine {
         // machine after the unlink, the reloaded index would name a slab that is gone. Every loaded
         // shard, since the purge is store-wide. A failed commit destroys nothing this round.
         #[cfg(test)]
-        let skip_commit = std::env::var_os("TS_PLANT_PURGE_SKIPS_INDEX_COMMIT").is_some();
+        let skip_commit = std::env::var_os("TS_PLANT_PURGE_SKIPS_INDEX_COMMIT").is_some()
+            || crate::snapshot_probe::purge_skips_index_commit_is_planted();
         #[cfg(not(test))]
         let skip_commit = false;
         if !skip_commit {
@@ -2034,11 +1993,13 @@ impl TemporalEngine {
                 self.index_log_store.commit_queued(shard).map_err(|error| {
                     Status::error("index_commit_before_purge_failed", error.to_string())
                 })?;
+                #[cfg(test)]
+                crate::snapshot_probe::note_purge_index_commit();
             }
         }
-        let min_age_ms = request
-            .block_gc_delayed_destroy_grace_ms
-            .max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS);
+        let min_age_ms = crate::block_store::effective_delayed_destroy_age_ms(
+            request.block_gc_delayed_destroy_grace_ms,
+        );
         // A young quarantine can use the tally only with an explicitly non-destructive round:
         // its grace may expire while manifests and retention owners are being checked.
         let approximate_live_set = if self
@@ -2157,7 +2118,24 @@ impl TemporalEngine {
     /// find out. The caller rules out retention owners; this knows only the store.
     pub(crate) fn quarantine_waits_for_age(&self, grace_ms: u64) -> bool {
         self.block_store
-            .quarantine_waits_for_age(grace_ms.max(crate::block_store::DELAYED_DESTROY_MIN_AGE_MS))
+            .quarantine_waits_for_age(crate::block_store::effective_delayed_destroy_age_ms(grace_ms))
+    }
+
+    /// As [`Self::quarantine_waits_for_age`], for one shard's own slice of the quarantine: true when
+    /// the store-wide answer is, or when the shard's last complete purge checked every slab of its
+    /// slice and none can have aged out. A shard's purge names only its own slice, so it never
+    /// advances the store-wide check; without this a shard read as busy whenever any slab of any
+    /// shard sat in quarantine.
+    pub(crate) fn owned_quarantine_waits_for_age(&self, shard_id: ShardId, grace_ms: u64) -> bool {
+        // Planted: a shard never answers from its own record
+        // (`an_idle_shard_with_nothing_of_its_own_set_aside_builds_no_round` must fail).
+        #[cfg(test)]
+        if std::env::var_os("TS_PLANT_OWNED_QUARANTINE_NEVER_WAITS").is_some() {
+            return self.quarantine_waits_for_age(grace_ms);
+        }
+        let min_age_ms = crate::block_store::effective_delayed_destroy_age_ms(grace_ms);
+        self.block_store.quarantine_waits_for_age(min_age_ms)
+            || self.block_store.owned_quarantine_waits_for_age(shard_id, min_age_ms)
     }
 
     /// Undumped log bytes, measured from the OLDEST UNDUMPED WRITE rather than from the last dump.
@@ -2365,6 +2343,18 @@ impl TemporalEngine {
         let base_anchor = base_checkpoint_anchor::read(&self.index_path(shard_id));
         self.index_log_store.first_bucket_dump_above(shard_id, base_anchor)
     }
+
+    /// The oldest dump record of each bucket the current base does not hold, as (routing bucket,
+    /// index-log sequence), oldest first, at most `limit`: the records pinning the log's prefix and
+    /// the buckets a re-record would release it by.
+    pub(super) fn oldest_pinning_bucket_records(&self, shard_id: ShardId, limit: usize) -> Vec<(u32, u64)> {
+        if limit == 0 || !self.index_log_store.has_bucket_dumps_noted(shard_id) {
+            return Vec::new();
+        }
+        let base_anchor = base_checkpoint_anchor::read(&self.index_path(shard_id));
+        self.index_log_store.oldest_noted_bucket_records(shard_id, limit, base_anchor)
+    }
+
 
     pub(super) fn wal_truncation_bound(&self, shard_id: ShardId) -> u64 {
         #[cfg(test)]
@@ -3002,8 +2992,7 @@ impl TemporalEngine {
             let (_, index_log) = self.index_log_store.dumped_wal_sequence(shard_id).ok().flatten()?;
             durable_index_log_frontier = durable_index_log_frontier.min(index_log);
         }
-        let manifests =
-            list_bucket_dump_manifests_shared_at(&self.index_dir, shard_id).unwrap_or_default();
+        let manifests = manifests_for_a_gate_plan(&self.index_dir, shard_id);
         let dirty = claims.len();
         Some(self.finish_wal_reclaim_plan(
             shard_id,
@@ -3365,10 +3354,14 @@ impl TemporalEngine {
                 // and recorded values. The next dump records a frontier and the round after it runs.
                 // Explicit collection and the cycle endpoint still build the whole plan.
                 let wal_plan = self
-                    .storage_wal_reclaim_plan_from_dumped_frontier(
+                    .storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
                         shard_id,
                         &follower_replay_cursors,
                         &raft_snapshot_refs,
+                        // Observation only: both retirement frontiers still come from
+                        // the captured dump record. Do not write queued Index payloads
+                        // merely to report their already assigned tail.
+                        || self.index_log_store.last_sequence_unflushed(shard_id),
                     )
                     .or_else(|| {
                         self.storage_wal_reclaim_plan_from_claims(
@@ -3394,10 +3387,7 @@ impl TemporalEngine {
             },
             || {
                 let plan_started = std::time::Instant::now();
-                let selects_nothing = self
-                    .storage_lifecycle_plan_with_inventory(request, false, true)
-                    .selected_dump_buckets
-                    .is_empty();
+                let selects_nothing = self.index_gc_dump_selection_is_empty(request);
                 plan_time.set(plan_started.elapsed());
                 selects_nothing
             },
@@ -3414,6 +3404,15 @@ impl TemporalEngine {
         // A plan that was not built reads zero, and its time is not charged to the collection.
         let lifecycle_plan = plan_time.get();
         let wal_plan = wal_plan_time.get();
+        // A ROUND THAT PASSED THE GATE AND REMOVED NOTHING RE-RECORDS WHAT PINS THE LOG. A clean
+        // bucket keeps its oldest dump record at the front of the log however much newer log was
+        // written past it, so the floor cannot pass it. Writing the record again from the bucket's
+        // current state makes the old one dead; the next round's floor passes it. Bounded per round
+        // (`REDUMP_BUCKETS_PER_ROUND`), oldest record first, and it does nothing while a compaction
+        // pass holds the slot. See `index_redump_round`.
+        if report.threshold_triggered && report.usage_ratio_triggered && !report.applied {
+            let _ = self.redump_pinning_buckets_if_due(shard_id);
+        }
         let timing = PeriodicIndexGcTiming {
             lifecycle_plan,
             wal_plan,
@@ -3475,7 +3474,11 @@ impl TemporalEngine {
         // an unsafe WAL/index frontier: those counts are the diagnosis for why the frontier is
         // stuck. The two below are the cases where nobody is asking for a number -- the feature is
         // off, or the log is too small to be worth collecting.
-        let quick_bytes = self.index_log_store.log_len_bytes(request.shard_id);
+        let quick_bytes = if periodic {
+            self.index_log_store.log_len_bytes_unflushed(request.shard_id)
+        } else {
+            self.index_log_store.log_len_bytes(request.shard_id)
+        };
         let quick_threshold_missed = request.index_gc_index_log_bytes_threshold != 0
             && quick_bytes < request.index_gc_index_log_bytes_threshold;
         let quick_skip_reason = if !request.enable_index_gc {
@@ -3530,9 +3533,40 @@ impl TemporalEngine {
         // concatenation of the frames -- and the on-disk length is already what
         // `IndexLogGcReport::bytes_before` reports, so the two halves of a round's report now
         // measure the log the same way instead of two ways that happen to agree.
-        let gate = self
-            .index_log_store
-            .gate_summary(request.shard_id, wal_plan.retain_from_index_log_sequence);
+        let gate = if periodic {
+            use crate::index_log::PressureStep;
+            let Some(publication) = self.checkpoint_publications.current_catalog_prefix(request.shard_id)
+            else { return skip("Index pressure has no publication lifetime"); };
+            match self.index_log_store.periodic_pressure_step(publication.authority,
+                wal_plan.retain_from_index_log_sequence, request.index_gc_max_entries_per_round) {
+                Ok(PressureStep::Ready(summary)) => summary,
+                Ok(PressureStep::Pending { physical_frames }) => {
+                    let mut report = skip("Index pressure preparation pending");
+                    report.index_preparation_frames = physical_frames;
+                    return report;
+                }
+                Ok(PressureStep::Failed { physical_frames, error }) => {
+                    tracing::warn!(shard_id = request.shard_id, %error, "Index pressure preparation failed");
+                    let mut report = skip("Index pressure preparation failed");
+                    report.index_preparation_frames = physical_frames;
+                    return report;
+                }
+                Ok(PressureStep::Busy) => return skip("Index pressure preparation busy"),
+                Ok(PressureStep::Stale { physical_frames }) => {
+                    let mut report = skip("Index pressure preparation stale");
+                    report.index_preparation_frames = physical_frames;
+                    return report;
+                }
+                Ok(PressureStep::Blocked) => return skip("Index pressure preparation blocked"),
+                Err(error) => {
+                    tracing::warn!(shard_id = request.shard_id, %error, "Index pressure preparation failed");
+                    return skip("Index pressure preparation failed");
+                }
+            }
+        } else {
+            self.index_log_store
+                .gate_summary(request.shard_id, wal_plan.retain_from_index_log_sequence)
+        };
         let records_before = gate.records;
         let bytes_before = gate.bytes;
         let removable_bytes_before = gate.removable_bytes;
@@ -3605,7 +3639,27 @@ impl TemporalEngine {
             .then(|| self.start_periodic_index_prefix(wal_plan, request.index_gc_max_entries_per_round));
         let mut bounded_applied = false;
         let mut bounded_reason = None;
+        let mut active_validation_frames = 0;
         let gc = match bounded {
+            Some(Ok(Some(CatalogPrefixStep::Active(step)))) => {
+                use crate::index_log::ActiveValidationStep as Step;
+                match step {
+                    Step::Pending { physical_frames } => {
+                        active_validation_frames = physical_frames;
+                        bounded_reason = Some("active Index validation pending");
+                        None
+                    }
+                    Step::Complete { physical_frames, report } => {
+                        active_validation_frames = physical_frames;
+                        bounded_applied = true;
+                        Some(report)
+                    }
+                    Step::Busy => { bounded_reason = Some("active Index validation busy"); None }
+                    Step::Stale | Step::Blocked => {
+                        bounded_reason = Some("active Index validation has no current retirement proof"); None
+                    }
+                }
+            }
             Some(Ok(Some(CatalogPrefixStep::Removed(report)))) => {
                 bounded_applied = true;
                 Some(report)
@@ -3628,11 +3682,16 @@ impl TemporalEngine {
                 None
             }
             None | Some(Ok(None | Some(CatalogPrefixStep::Ineligible))) if should_apply => {
-                self.index_log_store.gc_before_sequence_limited(
-                    request.shard_id,
-                    wal_plan.retain_from_index_log_sequence,
-                    request.index_gc_max_entries_per_round,
-                ).ok()
+                if periodic {
+                    bounded_reason = Some("active Index validation awaits a complete base publication");
+                    None
+                } else {
+                    self.index_log_store.gc_before_sequence_limited(
+                        request.shard_id,
+                        wal_plan.retain_from_index_log_sequence,
+                        request.index_gc_max_entries_per_round,
+                    ).ok()
+                }
             }
             _ => None,
         };
@@ -3673,6 +3732,8 @@ impl TemporalEngine {
         }
         .to_string();
         StorageIndexGcReport {
+            index_preparation_frames: 0,
+            active_validation_frames,
             shard_id: request.shard_id,
             enabled: request.enable_index_gc,
             applied: gc
@@ -3704,6 +3765,11 @@ impl TemporalEngine {
             safe_to_truncate,
             skipped_reason,
         }
+    }
+
+    pub(crate) fn periodic_index_pressure_pending(&self, shard: ShardId) -> bool {
+        self.checkpoint_publications.current_catalog_prefix(shard)
+            .is_some_and(|publication| publication.authority.pressure_pending())
     }
 
     /// Pick victims with a bounded sampled scan instead of enumerating every bucket.
@@ -3811,10 +3877,6 @@ impl TemporalEngine {
         }
 
         let config = super::evict_sampler_config();
-        // Read BEFORE the guard, because it is a clock and not shard state. The sampler compares
-        // it with the recency stamps `bucket_recency` carries, which are taken from the same
-        // `now_ms()` on the write and read paths, so the two are the same scale by construction.
-        let now = now_ms();
         let Some(owner) = self.shards.handle(shard_id) else {
             return EvictionSelection::default();
         };
@@ -3839,11 +3901,7 @@ impl TemporalEngine {
                     buckets: &shard.bucket_index.bucket_map,
                     recency: &shard.bucket_recency,
                 };
-                // THE CLOCK IS AN ARGUMENT, not a call inside the sampler. The sampler decides
-                // whether a candidate has been used since the previous pass, which is a comparison
-                // against a stamp this engine produced; passing the stamp in is what lets the
-                // module's own fixtures state a recency history instead of racing a wall clock.
-                let outcome = select_victims(&mut *sampler, config, batch_limit, source, now);
+                let outcome = select_victims(&mut *sampler, config, batch_limit, source);
                 // CHARGED HERE, which is the only place the pass's own count exists: the outcome is
                 // consumed for its victims and nothing else survives this scope.
                 EVICTION_SAMPLER_BUCKETS_SCANNED
@@ -3957,7 +4015,7 @@ impl TemporalEngine {
                 ..StorageEvictionReport::default()
             };
         }
-        let mut report = self.apply_storage_eviction(shard_id, 0, batch_limit, true, false);
+        let mut report = self.apply_storage_eviction(shard_id, 0, batch_limit, true);
         report.mode = "index_resident_bound".to_string();
         report.pressure_before = resident_before;
         report.pressure_after = self.bucket_index_resident_bytes(shard_id);
@@ -4045,7 +4103,6 @@ impl TemporalEngine {
         memory_pressure_threshold: u64,
         batch_limit: usize,
         dump_before_evict: bool,
-        delete_drop: bool,
     ) -> StorageEvictionReport {
         // THE SIGNAL, AND IT IS THIS SHARD'S. One term, `bucket_index_resident_bytes(shard_id)`,
         // and that is the whole input.
@@ -4084,12 +4141,7 @@ impl TemporalEngine {
         if memory_pressure_threshold != 0 && pressure_before <= memory_pressure_threshold {
             return StorageEvictionReport {
                 shard_id,
-                mode: if delete_drop {
-                    "delete_drop"
-                } else {
-                    "evict_cache"
-                }
-                .to_string(),
+                mode: "evict_cache".to_string(),
                 pressure_before,
                 pressure_after: pressure_before,
                 bucket_index_bytes_before,
@@ -4109,20 +4161,8 @@ impl TemporalEngine {
             .evict_sampled_lru
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            // Index eviction leaves the independently budgeted page cache resident. Only
-            // explicit deletion needs cache-removal estimates after residency/recency sampling.
             let mut selection = self.sampled_eviction_victims(shard_id, batch_limit, &BTreeMap::new());
-            let cache_by_bucket = if delete_drop {
-                let buckets = selection.victims.iter().map(|victim| victim.routing_bucket).collect();
-                self.storage_cache_summaries_for_buckets(shard_id, &buckets)
-            } else {
-                BTreeMap::new()
-            };
             for victim in &mut selection.victims {
-                if let Some(cache) = cache_by_bucket.get(&victim.routing_bucket) {
-                    victim.cache_memory_bytes = cache.memory_bytes;
-                    victim.cache_disk_bytes = cache.disk_bytes;
-                }
                 victim.weight = victim.cache_memory_bytes.saturating_mul(4)
                     .saturating_add(victim.cache_disk_bytes.saturating_mul(2))
                     .saturating_add(victim.physical_bytes)
@@ -4253,8 +4293,8 @@ impl TemporalEngine {
         // reads, so it is the term that decides the dump.
         //
         // AN INLINE-ONLY VICTIM IS NOT DUMPED: the inline pass releases it dirty, keeping its values
-        // resident. That holds only when the inline pass runs, so a `delete_drop` round, which runs
-        // no release, still dumps every dirty victim.
+        // resident. That holds only when the inline pass runs, so every eviction round
+        // that gets here runs the inline pass.
         let mut dump_manifest_ids = Vec::new();
         let mut dumped = false;
         if dump_before_evict {
@@ -4262,7 +4302,7 @@ impl TemporalEngine {
                 .iter()
                 .filter(|victim| {
                     (victim.dirty_object_count > 0 || dirty_nodes.contains(&victim.routing_bucket))
-                        && (delete_drop || !inline_only.contains(&victim.routing_bucket))
+                        && !inline_only.contains(&victim.routing_bucket)
                 })
                 .map(|victim| victim.routing_bucket)
                 .collect::<Vec<_>>();
@@ -4273,21 +4313,12 @@ impl TemporalEngine {
                 }
             }
         }
-        let mut cache_entries_removed = 0usize;
-        let mut cache_disk_bytes_removed = 0u64;
-        if delete_drop {
-            let victim_buckets = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
-            if let Ok(report) = self.cache.invalidate_slots(shard_id, &victim_buckets) {
-                cache_entries_removed = report.memory_entries_removed;
-                cache_disk_bytes_removed = report.disk_bytes_removed;
-            }
-        }
         // RELEASE, in ONE shard write window. Release derived index state, not cached block
         // values. The cache owns its own capacity policy; retaining a block does not prevent the
         // bucket from becoming cold. Destructive deletion instead invalidates cached blocks above
         // and removes the records below.
         let mut release = storage_bucket_internals::BucketReleaseOutcome::default();
-        if !delete_drop && !victims.is_empty() {
+        if !victims.is_empty() {
             let all_candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
             let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(all_candidates.len());
             // ONE COUNTED, CAPPED HOLD PER `EVICTION_RELEASE_BUCKETS_PER_HOLD` CANDIDATES. At the
@@ -4346,197 +4377,6 @@ impl TemporalEngine {
             // The detached block lists are dropped AFTER the windows, never under the guard.
             drop(retired);
         }
-        let mut dropped_object_count = 0usize;
-        let mut deletion_log_failed = false;
-        // NO MEMORY-PRESSURE STAGE REACHES THIS BRANCH ANY MORE, and that is a property of the
-        // callers rather than of a default. Both stage entry points -- the periodic loop
-        // (`data_node/runtime_storage.rs`) and the on-demand cycle (`storage_manager_cycle.rs`) --
-        // now pass `delete_drop` as a literal `false`, and the `eviction_delete_drop` option that
-        // used to be threaded through is retired from both the options and the cycle request.
-        //
-        // WHY, in one sentence: what follows is a LOGICAL DELETE, not the drop of a resident copy.
-        // It removes the model-map entry that is the only thing pointing at a record's payload
-        // block, and then writes a `CommonDelete` tombstone per key and anchors
-        // `applied_wal_sequence` past them so replay agrees. Measured on 600 acknowledged keys with
-        // the dump on -- this arm's most favourable setting -- 18 records were deleted, those keys
-        // read MISSING cold, and they were still missing after a reload on a fresh engine over the
-        // same directories.
-        //
-        // AND IT BOUGHT NOTHING ON THE GATE'S OWN QUANTITY. `pressure_before` and `pressure_after`
-        // here are both `bucket_index_resident_bytes`, and on one matched corpus the releasing round
-        // and this one each took it from 70,672 to 70,080 B -- the same 592 B. Whatever else this
-        // branch frees is invisible to the signal that would have invoked it, so it could not even
-        // close the gate it was reached through. `data_node::tests::evict_dump_drop` holds both
-        // measurements and the guard that fails if a route is wired back.
-        //
-        // LEFT STANDING, NOT DELETED, because it is a logical-delete primitive with its own
-        // tombstone and index-checkpoint discipline and its own fixtures, and a caller that wants a
-        // deletion should keep getting one. What it must never again be is the actuator for memory
-        // pressure.
-        if delete_drop && !victims.is_empty() {
-            let victim_buckets = victims
-                .iter()
-                .map(|victim| victim.routing_bucket)
-                .collect::<BTreeSet<_>>();
-            // Encoding the served index and writing it out are the expensive part of this
-            // flush -- measured at 42 ms of encode alone for a 2,000-key shard, plus two file
-            // writes -- and all of it used to happen while this write lock was held, so every
-            // read and write on the shard queued behind it. The lock is only needed for the
-            // mutations; a stamped CLONE (9 ms) carries the exact state out, and the encode and
-            // the writes happen after the guard is dropped.
-            let mut pending_index_flush = None;
-            let guard_held = self.shards.with_state_mut(shard_id, |shard| {
-                // THE HOLD, by its own clock. Started after the guard is in hand and read after it is
-                // dropped, so it spans exactly the interval a serving read would queue behind -- and
-                // it is a SEPARATE clock from the phase rows below, which is what makes the residual
-                // between them mean something.
-                let guard_held = std::time::Instant::now();
-                if let Some(shard) = shard {
-                    let phase = std::time::Instant::now();
-                    let object_keys = collect_live_block_entries(shard)
-                        .into_iter()
-                        .filter_map(|entry| {
-                            let bucket = entry
-                                .filed_bucket()
-                                .unwrap_or_else(|| bucket_for_object(&entry.object_key, 0, u32::MAX));
-                            victim_buckets.contains(&bucket).then_some(entry.object_key)
-                        })
-                        .collect::<BTreeSet<_>>();
-                    DELETE_DROP_GUARD_NANOS.add_since(&DELETE_DROP_GUARD_NANOS.collect, phase);
-                    // Capture exact deletion groups here; apply them after their WAL frame lands.
-                    // Both preparation and apply are charged to the deletion phase, separately
-                    // from the cache pass, which does not mutate shard state.
-                    let mut deleted_keys = Vec::new();
-                    let mut deletions = Vec::new();
-                    for key in object_keys {
-                        let phase = std::time::Instant::now();
-                        let removed = super::maintenance_log::MaintenanceDeletion::capture(shard, &key);
-                        DELETE_DROP_GUARD_NANOS.add_since(&DELETE_DROP_GUARD_NANOS.delete, phase);
-                        if let Some(deletion) = removed {
-                            deletions.push(deletion);
-                            dropped_object_count = dropped_object_count.saturating_add(1);
-                            deleted_keys.push(key);
-                        }
-                    }
-                    // ONE PASS OVER THE CACHE FOR THE WHOLE ROUND, and STILL INSIDE THIS GUARD.
-                    //
-                    // This used to be `invalidate_record_all` per dropped key, and each of those
-                    // made two `MultiLayerCache::invalidate_record` calls, each of which chains the
-                    // key sets of all three cache tiers and filters -- so the loop above walked the
-                    // whole cache twice per key. #1907 measured that at 15,996,000 cache-entry visits
-                    // for one 4,000-key round on a warm store, inside this guard.
-                    //
-                    // The swept namespaces do not vary by key, so the walk does not have to be
-                    // repeated: `invalidate_records_all_batched` lists the shard's cache once and
-                    // tests each entry against this round's dropped-key set. It drops exactly the
-                    // same entries -- `one_batched_pass_walks_the_cache_once_instead_of_twice_per_\
-                    // dropped_key` proves that as a set equality against the per-key arm on a matched
-                    // fixture.
-                    //
-                    // NOT DEFERRED PAST THE GUARD. #1907 priced that and refused it: `cached_response`
-                    // is cache-first and a record `CacheKey` carries no generation, sequence or
-                    // version stamp, so a reader in the window is answered with a value the shard has
-                    // already deleted -- 8 of 533 reads, measured. The pass moved; the guard did not.
-                    if dropped_object_count > 0 {
-                        // A delete_drop eviction is a LOGICAL delete, so it must follow the same
-                        // durability discipline as the expiry sweep (recovery_sweep_compact.rs), which
-                        // is the codebase's other logged deletion. Emitting no WAL tombstone here left
-                        // the deletion (a) invisible to followers (never replicated), and (b) under
-                        // MATRIXARK_BULK_INGEST -- where persist_index_bytes is a no-op -- neither
-                        // persisted NOR recoverable from the WAL, so the key resurrected on reload when
-                        // replay reapplied the earlier SET. Emit bounded exact-record tombstone
-                        // batches (buffered/unfsynced, matching the expiry sweep) and anchor
-                        // applied_wal_sequence past them so replay observes the deletion instead of the
-                        // stale write. (eviction never deletes -- it only dumps and drops from cache -- so
-                        // there is no analog; this aligns the Rust-only delete_drop path with the
-                        // engine's own tombstone discipline.)
-                        if !replaying_wal() {
-                            let phase = std::time::Instant::now();
-                            // ONE mirror lookup for the whole run -- same reasoning as the expiry
-                            // sweep, and this loop is inside the shard-table write guard too.
-                            let result = self.append_maintenance_deletions(shard_id, shard, deletions, || {
-                                EVICTION_DELETE_DROP_WAL_APPENDS_UNDER_GUARD
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            });
-                            dropped_object_count = result.removed_keys;
-                            DELETE_DROP_GUARD_NANOS.delete.fetch_add(result.apply_ns,
-                                std::sync::atomic::Ordering::Relaxed);
-                            DELETE_DROP_GUARD_NANOS.wal_append.fetch_add(
-                                (phase.elapsed().as_nanos() as u64).saturating_sub(result.apply_ns),
-                                std::sync::atomic::Ordering::Relaxed);
-                            if let Some(err) = result.error {
-                                tracing::error!(shard_id, error = %err.message,
-                                    "delete eviction could not record its complete mutation set");
-                                deletion_log_failed = true;
-                            }
-                            let phase = std::time::Instant::now();
-                            // The receipts, not the current log tail, identify what this
-                            // guarded state includes.
-                            DELETE_DROP_GUARD_NANOS.add_since(&DELETE_DROP_GUARD_NANOS.anchor, phase);
-                        } else {
-                            let phase = std::time::Instant::now();
-                            dropped_object_count = 0;
-                            for deletion in deletions {
-                                let mut removed = false;
-                                for record in deletion.records() { removed |= delete_record_exact(shard, record); }
-                                dropped_object_count += usize::from(removed);
-                            }
-                            DELETE_DROP_GUARD_NANOS.add_since(&DELETE_DROP_GUARD_NANOS.delete, phase);
-                        }
-                        // Stamp here so the clone carries the current on-disk shape, then hand
-                        // the snapshot out; the encode and both writes happen below, unlocked.
-                        shard.index_format_version = super::SHARD_INDEX_FORMAT_VERSION;
-                        // THE CHECKPOINT IS DUE PER DELETED KEY, NOT PER ROUND.
-                        //
-                        // Re-encoding the whole served index costs about 76 bytes per RESIDENT key --
-                        // 609,692 encoded bytes to drop 2 objects at 8,000 keys, measured by
-                        // `what_one_eviction_round_writes_grows_with_the_store_not_the_round` -- so a
-                        // flush per round charges the whole store to whatever the round happened to
-                        // drop. `index_flush_countdown` spends this round's deletions against the
-                        // engine's interval and only encodes when they run it out, which bounds the
-                        // index bytes ONE deletion can be charged instead of bounding nothing.
-                        //
-                        // SAFE BECAUSE THE DELETIONS ARE ALREADY DURABLE BY REPLAY, which is the same
-                        // ground the write path's deferred index sync stands on and the same sentence
-                        // the compaction flush beside this one states: "An expiry sweep and a
-                        // delete_drop eviction both write a WAL tombstone per key before they flush,
-                        // so a flush that lands late, lands stale, or never lands is re-derived by
-                        // replay." The exact-record tombstones went in above, under this guard, and
-                        // `applied_wal_sequence` is anchored past them, so a skipped checkpoint costs
-                        // a longer replayed WAL suffix and nothing else.
-                        //
-                        // THE COUNTDOWN IS SPENT WHETHER OR NOT THE ROUND IS DUE, and reloaded only on
-                        // a flush, so the rounds between two checkpoints sum to the interval rather
-                        // than resetting whenever a round happens to be small.
-                        shard.index_flush_countdown = shard
-                            .index_flush_countdown
-                            .saturating_sub(dropped_object_count as u64);
-                        if shard.index_flush_countdown == 0 && shard.checkpoint_wal_sequence().is_some() {
-                            shard.index_flush_countdown = self.logged_deletion_index_flush_interval();
-                            let phase = std::time::Instant::now();
-                            // THE CLONE ONLY EXISTS FOR THE ENCODE. It is here so the encode and both
-                            // writes can happen after the guard drops, so a round that is not going
-                            // to encode has nothing to clone -- which is most of the saving on a
-                            // large shard, not an incidental extra.
-                            let publication = self.checkpoint_publications.capture(shard_id);
-                            pending_index_flush = Some((shard.clone(), publication));
-                            DELETE_DROP_GUARD_NANOS
-                                .add_since(&DELETE_DROP_GUARD_NANOS.snapshot, phase);
-                        }
-                    }
-                }
-                guard_held
-            });
-            DELETE_DROP_GUARD_NANOS.add_since(&DELETE_DROP_GUARD_NANOS.total, guard_held);
-            // `None` when this round's deletions did not run the countdown out -- see the
-            // countdown above. The index-log anchor goes with the index and not without it: an
-            // anchor record carries the digest and length of the index file it names, so there is
-            // nothing for it to name on a round that wrote no index.
-            if let Some((snapshot, publication)) = pending_index_flush {
-                let index_bytes = super::serialize_index(&snapshot);
-                let _ = self.persist_captured_index_bytes(shard_id, &index_bytes, &publication);
-            }
-        }
         // THE SAME TERM AS THE BEFORE READING, which is what makes the pair subtractable. With the
         // process-wide cache terms in both, `pressure_after - pressure_before` was partly another
         // shard's cache moving under us, and `cooldown` below is exactly that comparison.
@@ -4544,12 +4384,7 @@ impl TemporalEngine {
         let pressure_after = bucket_index_bytes_after;
         StorageEvictionReport {
             shard_id,
-            mode: if delete_drop {
-                "delete_drop"
-            } else {
-                "evict_cache"
-            }
-            .to_string(),
+            mode: "evict_cache".to_string(),
             pressure_before,
             pressure_after,
             memory_pressure_threshold,
@@ -4558,18 +4393,339 @@ impl TemporalEngine {
             dump_before_evict,
             dump_manifest_ids,
             selected_victims: victims,
-            cache_entries_removed,
-            cache_disk_bytes_removed,
-            dropped_object_count,
             bucket_index_buckets_released: release.released_buckets.len(),
             bucket_index_blocks_released: release.released_blocks,
             bucket_index_release_refused: release.refused_buckets,
             bucket_index_bytes_before,
             bucket_index_bytes_after,
             cooldown: pressure_after >= pressure_before,
-            skipped_reason: if deletion_log_failed { "maintenance_log_append_failed".to_string() }
-                else { String::new() },
+            ..StorageEvictionReport::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod index_dump_selection_controls {
+    use super::*;
+    use crate::index_log::{ActiveValidationStep, CatalogPrefixStep, IndexLogGcReport};
+    use crate::engine::reports::BucketDumpInstallMarker;
+
+    struct Settings {
+        bytes: Option<u64>,
+        trigger: Option<u64>,
+    }
+    impl Settings {
+        fn new() -> Self {
+            crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(0));
+            Self {
+                bytes: PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(std::cell::Cell::get),
+                trigger: PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(std::cell::Cell::get),
+            }
+        }
+    }
+    impl Drop for Settings {
+        fn drop(&mut self) {
+            crate::index_log::set_index_log_segment_bytes_for_test(None);
+            LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.set(0));
+            PERIODIC_INDEX_GC_BYTES_THRESHOLD_OVERRIDE.with(|value| value.set(self.bytes));
+            PERIODIC_INDEX_GC_TRIGGER_OVERRIDE.with(|value| value.set(self.trigger));
+            crate::index_log::BEFORE_ACTIVE_SCAN.with(|slot| { slot.borrow_mut().take(); });
+        }
+    }
+
+    fn seed(root: &std::path::Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(1 << 22, root.join("cache"), root.join("blocks"), root.join("indexes"));
+        engine.wal_store.disable_background_flush_for_test();
+        engine.seed_active_validation_shard_for_test(1);
+        engine.flush_shard_index(1);
+        engine
+    }
+
+    fn request(cap: usize) -> StorageLifecycleRequest {
+        StorageLifecycleRequest { shard_id: 1, max_dump_buckets_per_round: cap, ..Default::default() }
+    }
+
+    fn reads() -> u64 { LIFECYCLE_CLEANUP_REPORT_READS.with(|count| count.replace(0)) }
+
+    fn compare_selection(engine: &TemporalEngine, request: StorageLifecycleRequest) -> StorageLifecyclePlan {
+        reads();
+        let full = engine.storage_lifecycle_plan_with_inventory(request.clone(), false, true);
+        assert_eq!(reads(), 2, "positive control: the ordinary plan must enter both real cleanup-report readers");
+        let mut expected = full.clone();
+        expected.reasons.retain(|reason| !matches!(reason.as_str(),
+            "slot_dump_manifest_prune" | "slot_dump_install_roll_forward_check"));
+        let projected = engine.storage_lifecycle_plan_and_pressure_projection(request.clone(), false, true, true, false).0;
+        assert_eq!(reads(), 0);
+        assert_eq!(projected, expected, "all selection, slab, cap, claim and non-cleanup fields remain real and identical");
+        assert_eq!(engine.index_gc_dump_selection_is_empty(request), full.selected_dump_buckets.is_empty());
+        assert_eq!(reads(), 0);
+        full
+    }
+
+    fn periodic(engine: &TemporalEngine) -> StorageIndexGcReport {
+        // Existing per-thread test controls admit a small real log. No retirement
+        // floor, successful checkpoint or published root is fabricated here.
+        with_periodic_index_gc_bytes_threshold_for_test(0, || {
+            with_periodic_index_gc_trigger_for_test(10_000, || {
+                engine.apply_periodic_index_gc_timed(request(2), None, 1).0
+            })
+        })
+    }
+
+    fn finish(engine: &TemporalEngine) -> IndexLogGcReport {
+        for _ in 0..1024 {
+            match engine.resume_periodic_index_prefix(1, 8, &[], &[]).unwrap().unwrap() {
+                CatalogPrefixStep::Active(ActiveValidationStep::Pending { physical_frames }) => assert!(physical_frames <= 8),
+                CatalogPrefixStep::Active(ActiveValidationStep::Complete { physical_frames, report }) => {
+                    assert!(physical_frames <= 8);
+                    return report;
+                }
+                other => panic!("actual prefix must remain resumable: {:?}", std::mem::discriminant(&other)),
+            }
+        }
+        panic!("real captured prefix did not finish");
+    }
+
+    fn check_seed(engine: &TemporalEngine) {
+        engine.cache().invalidate_shard(1).unwrap();
+        for i in 0..32 {
+            let response = engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key: format!("active-{i}") } });
+            assert!(response.status.ok, "{response:?}");
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![i as u8; 96]) });
+        }
+    }
+
+    fn reopen(root: &std::path::Path) {
+        let engine = TemporalEngine::with_local_dirs(1 << 22, root.join("fresh-cache"), root.join("blocks"), root.join("indexes"));
+        engine.load_shard(1);
+        check_seed(&engine);
+    }
+
+    #[test]
+    fn periodic_recorded_planning_keeps_queued_bytes_and_the_real_flush_failure_for_retry() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        let before = engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &[], &[]).unwrap();
+        assert!(before.safe_to_reclaim, "{before:?}");
+        let path = log.active_validation_path_for_test(1);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.is_empty());
+        let mark = log.active_validation_mark_for_test(1);
+        let _group = crate::index_log::group_write_in_test(true);
+        let accepted = log.refresh_meta(1).unwrap();
+        assert!(accepted > before.current_index_log_sequence);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        crate::index_log::fail_next_pending_index_write_for_test();
+
+        let report = periodic(&engine);
+        assert_eq!(report.skipped_reason, "active Index validation pending", "{report:?}");
+        assert_eq!(report.active_validation_frames, 1);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert!(log.commit_queued(1).is_err(), "the actual write fault must remain unconsumed by planning");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        log.commit_queued(1).unwrap();
+        assert_eq!(log.queued_records_for_test(1), 0);
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64);
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0, "{complete:?}");
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn a_recorded_plan_keeps_dirty_models_and_reader_limits_without_flushing_the_index_tail() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for command in [
+                Command::HashSet { key: "plan-hash".into(), field: "field".into(), value: vec![7; 128] },
+                Command::StringSetEx { key: "plan-ttl".into(), value: vec![8; 128], ttl_ms: 600_000 },
+                Command::FeatureAppend { key: "plan-feature".into(),
+                    points: vec![crate::types::FeaturePoint { timestamp_ms: 1000, value: vec![9; 128] }] },
+            ] {
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1, command }).status.ok);
+            }
+        }
+        assert!(engine.shards.with_state(1, |shard|
+            !crate::engine::storage_reporting::dirty_bucket_claims(shard.unwrap()).is_empty()));
+        let recorded = engine.shards.with_state(1, |shard| shard.unwrap().dumped_log_frontier).unwrap();
+        let followers = [BucketDumpFollowerReplayCursor {
+            shard_id: 1, wal_sequence: recorded.wal_sequence.saturating_sub(1),
+            index_log_sequence: recorded.index_log_sequence.saturating_sub(1), ..Default::default()
+        }];
+        let snapshots = [BucketDumpRaftSnapshotRef {
+            shard_id: 1, wal_sequence: recorded.wal_sequence,
+            index_log_sequence: recorded.index_log_sequence, ..Default::default()
+        }];
+        let log = engine.index_log_store();
+        let path = log.active_validation_path_for_test(1);
+        let bytes = std::fs::read(&path).unwrap();
+        let _group = crate::index_log::group_write_in_test(true);
+        let accepted = log.refresh_meta(1).unwrap();
+        assert_eq!(log.queued_records_for_test(1), 1);
+        let projected = engine.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            1, &followers, &snapshots, || log.last_sequence_unflushed(1),
+        ).unwrap();
+        assert_eq!(projected.current_index_log_sequence, accepted);
+        assert_eq!(projected.durable_bucket_generation_frontier_index_log_sequence, recorded.index_log_sequence);
+        assert!(projected.durable_bucket_generation_frontier_index_log_sequence < accepted);
+        assert_eq!(log.queued_records_for_test(1), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let legacy = engine.storage_wal_reclaim_plan_from_dumped_frontier(1, &followers, &snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&projected).unwrap(), serde_json::to_value(&legacy).unwrap());
+        assert_eq!(log.queued_records_for_test(1), 0, "the explicit API must retain its real flush");
+        assert!(std::fs::metadata(&path).unwrap().len() > bytes.len() as u64);
+        assert!(projected.retain_from_index_log_sequence <= followers[0].index_log_sequence.saturating_add(1));
+        assert!(projected.follower_cursor_block_count > 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn a_missing_recorded_frontier_never_turns_a_queued_tail_into_dump_authority() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(true);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(1 << 22,
+            root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+        engine.wal_store.disable_background_flush_for_test();
+        engine.load_shard(1);
+        assert!(engine.shards.with_state(1, |shard| shard.unwrap().dumped_log_frontier).is_none());
+        let log = engine.index_log_store();
+        let accepted = log.refresh_meta(1).unwrap();
+        assert!(accepted > 0);
+        assert!(log.queued_records_for_test(1) > 0);
+        let queued = log.queued_records_for_test(1);
+        assert!(engine.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
+            1, &[], &[], || panic!("a missing dump must decline before observing any assigned tail"),
+        ).is_none());
+        assert_eq!(log.queued_records_for_test(1), queued);
+        assert!(!engine.periodic_index_prefix_pending(1));
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        log.commit_queued(1).unwrap();
+    }
+
+    #[test]
+    fn index_selection_keeps_dirty_ttl_model_and_cap_decisions_without_cleanup_reports() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let clean = compare_selection(&engine, request(2));
+        assert!(clean.selected_dump_buckets.is_empty());
+        {
+            let _placement = crate::engine::value_once_in_test(false);
+            for i in 0..16 {
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                    command: Command::StringSetEx { key: format!("selection-ttl-{i}"), value: vec![i as u8; 128], ttl_ms: 600_000 } }).status.ok);
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                    command: Command::HashSet { key: format!("selection-hash-{i}"), field: "field".into(), value: vec![i as u8; 128] } }).status.ok);
+                assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                    command: Command::FeatureAppend { key: format!("selection-feature-{i}"),
+                        points: vec![crate::types::FeaturePoint { timestamp_ms: 1000 + i, value: vec![i as u8; 128] }] } }).status.ok);
+            }
+        }
+        let capped = compare_selection(&engine, request(2));
+        assert!(capped.dirty_bucket_count > 2, "the cap comparison must be nonvacuous");
+        assert_eq!(capped.selected_dump_buckets.len(), 2);
+        let uncapped = compare_selection(&engine, request(0));
+        assert!(uncapped.selected_dump_buckets.len() > 2);
+        let explicit = StorageLifecycleRequest {
+            shard_id: 1, selected_dump_buckets: vec![uncapped.selected_dump_buckets[0]], ..Default::default()
+        };
+        assert_eq!(compare_selection(&engine, explicit).selected_dump_buckets.len(), 1);
+        check_seed(&engine);
+    }
+
+    #[test]
+    fn actual_periodic_index_retires_a_real_prefix_without_building_cleanup_reports() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        compare_selection(&engine, request(2));
+        let mark = log.active_validation_mark_for_test(1);
+        let report = periodic(&engine);
+        assert!(report.threshold_triggered && report.usage_ratio_triggered && report.safe_to_truncate, "{report:?}");
+        assert_eq!(report.active_validation_frames, 1);
+        assert_eq!(report.skipped_reason, "active Index validation pending");
+        assert_eq!(reads(), 0, "actual default periodic call must use selection, not a full cleanup report");
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert!(engine.periodic_index_prefix_pending(1));
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0, "real productive retirement is required: {complete:?}");
+        assert!(!engine.periodic_index_prefix_pending(1));
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
+    }
+
+    #[test]
+    fn skipping_install_reporting_cannot_bypass_the_real_prefix_adoption_fence() {
+        let _settings = Settings::new();
+        let _group = crate::index_log::group_write_in_test(false);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = seed(root.path());
+        // Export actual current data, then publish a new actual base. This export
+        // is not itself treated as a durable recovery root.
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        engine.flush_shard_index(1);
+        let mut marker = BucketDumpInstallMarker { shard_id: 1, manifest_id: manifest.manifest_id.clone(),
+            phase: "prepare".into(), wal_sequence: manifest.wal_sequence,
+            index_log_sequence: manifest.index_log_sequence, created_unix_ms: now_ms() };
+        super::super::bucket_dump_io::write_bucket_dump_install_marker(&engine.index_dir, &marker).unwrap();
+        assert_eq!(super::super::bucket_dump_io::interrupted_bucket_dump_installs_at(&engine.index_dir, 1).unwrap().len(), 1);
+        let full = compare_selection(&engine, request(2));
+        assert!(full.reasons.iter().any(|reason| reason == "slot_dump_install_roll_forward_check"));
+        let log = engine.index_log_store();
+        let mark = log.active_validation_mark_for_test(1);
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&entered);
+        crate::index_log::BEFORE_ACTIVE_SCAN.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        })));
+        let report = periodic(&engine);
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst), "the attempt must actually reach the active validator");
+        assert!(!report.applied, "an interrupted install cannot be hidden by skipping its report: {report:?}");
+        assert_eq!(reads(), 0);
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        check_seed(&engine);
+        // Commit the same typed marker through its real durable producer, then
+        // republish the actual base. No floor or success bit is patched by hand.
+        marker.phase = "commit".into();
+        super::super::bucket_dump_io::write_bucket_dump_install_marker(&engine.index_dir, &marker).unwrap();
+        assert!(super::super::bucket_dump_io::interrupted_bucket_dump_installs_at(&engine.index_dir, 1).unwrap().is_empty());
+        engine.flush_shard_index(1);
+        let retry = periodic(&engine);
+        assert_eq!(retry.skipped_reason, "active Index validation pending", "{retry:?}");
+        let complete = finish(&engine);
+        assert!(complete.records_removed > 0);
+        check_seed(&engine);
+        drop(log); drop(engine);
+        reopen(root.path());
     }
 }
 
@@ -4628,7 +4784,7 @@ mod eviction_round_scale {
 
         EVICTION_RECENCY_ENTRIES_CLONED.store(0, Ordering::Relaxed);
         // Threshold 0 so the pressure gate admits and selection actually runs.
-        let report = engine.apply_storage_eviction(1, 0, 4, false, false);
+        let report = engine.apply_storage_eviction(1, 0, 4, false);
         let copied = EVICTION_RECENCY_ENTRIES_CLONED.load(Ordering::Relaxed);
 
         assert!(
@@ -4656,7 +4812,7 @@ mod eviction_round_scale {
         engine.use_sampled_eviction_for_test();
 
         EVICTION_RECENCY_ENTRIES_CLONED.store(0, Ordering::Relaxed);
-        let report = engine.apply_storage_eviction(1, 0, 4, false, false);
+        let report = engine.apply_storage_eviction(1, 0, 4, false);
         let copied = EVICTION_RECENCY_ENTRIES_CLONED.load(Ordering::Relaxed);
 
         assert!(
@@ -4711,7 +4867,7 @@ mod eviction_round_scale {
             // A round that is BELOW the threshold and returns early. This is the ordinary shape
             // of a loop that is running and finding nothing to do.
             let idle = crate::alloc_probe::Probe::start();
-            let skipped = engine.apply_storage_eviction(1, u64::MAX, 4, false, false);
+            let skipped = engine.apply_storage_eviction(1, u64::MAX, 4, false);
             let idle = idle.stop();
             assert!(
                 !skipped.skipped_reason.is_empty(),
@@ -4720,7 +4876,7 @@ mod eviction_round_scale {
 
             crate::engine::reset_live_block_scan_entries();
             let probe = crate::alloc_probe::Probe::start();
-            let report = engine.apply_storage_eviction(1, 0, 4, false, false);
+            let report = engine.apply_storage_eviction(1, 0, 4, false);
             let counts = probe.stop();
             let scanned = crate::engine::live_block_scan_entries();
             assert!(
@@ -4962,428 +5118,6 @@ mod eviction_round_scale {
         );
     }
 
-    /// WHAT A `delete_drop` ROUND APPENDS TO THE WAL WHILE HOLDING THE SHARD WRITE GUARD.
-    ///
-    /// Counted, not argued, and not inferred from the shape of the loop: this engine has had two
-    /// "N under a guard" findings settled by a counter after being mis-read by argument, and the
-    /// comment beside the loop acknowledging the hold is not a measurement of how many.
-    ///
-    /// `delete_drop` is OFF by default in both places it can be set. It is not unreachable: both
-    /// are `#[serde(default)]` fields on deserialized structs -- `StorageManagerRequest`
-    /// (`engine/engine_reports.rs`), which the on-demand cycle takes from a caller, and the data node's
-    /// own options (`data_node.rs`), which a deployment configures. Either can turn it on with no
-    /// code change, so what it costs when on is worth a number.
-    ///
-    /// `batch_limit` 0 is "no limit", documented as such on the request and read that way by both
-    /// selection arms since it was corrected. A round at that setting takes every bucket, so the
-    /// loop runs once per key in the shard -- which is what makes this a term that tracks the
-    /// store rather than the batch.
-    ///
-    /// NOT FIXED, AND NOW WITH A REASON RATHER THAN AN ABSENCE OF ONE. The open question was
-    /// whether the appends could move out of the guard, which needs an ordering argument about
-    /// `applied_wal_sequence`. The argument does not hold, and this is where it is written down.
-    ///
-    /// WHAT THE SEQUENCE GUARANTEES. Replay keeps records whose `sequence` is strictly above the
-    /// durable anchor and then SORTS them by sequence (`engine/engine_lifecycle.rs`), so a key's final
-    /// state is decided by the highest-sequence record naming it. WHERE IT IS ASSIGNED: inside
-    /// `append_with_sync_inner`, under the log's own mutex, at the moment the bytes are written --
-    /// `seq = last_sequence + 1`. There is no way to take a sequence now and write its bytes
-    /// later: `append_for_group_commit` reserves a sequence and writes the bytes in the SAME
-    /// critical section, deferring only the fsync. WHERE IT BECOMES DURABLE: later than either --
-    /// these tombstones append with `sync` false, so the bytes are in the page cache and the
-    /// deletion becomes durable when a subsequent barrier reaches them, or when the index
-    /// snapshot written below lands carrying an anchor above them.
-    ///
-    /// WHAT AN INTERLEAVED RE-WRITE DOES. Today it cannot interleave. `delete_record` and this
-    /// append are in one `shards.write()` section, and an ordinary write takes that same guard to
-    /// apply AND to append -- the engine states the invariant where it moved the fsync out and
-    /// deliberately left the byte-append in ("WAL sequence order still equals in-memory apply
-    /// order because the reservation + byte-append stay under this same lock", `engine.rs`). So a
-    /// re-write of a dropped key is wholly before the drop (its SET sorts below the tombstone;
-    /// the key stays deleted, which is right) or wholly after (its SET sorts above; the key comes
-    /// back with the new value, which is also right).
-    ///
-    /// Move the appends out and that stops being true. The in-memory delete happens under the
-    /// guard, the guard drops, a writer takes it and re-writes the key at sequence S_w, and the
-    /// deferred tombstone then appends at S_d > S_w. Replay sorts and applies the SET and then the
-    /// DELETE: a write that was acked after the drop is silently gone. Assigning the tombstone a
-    /// lower sequence under the guard does not rescue it -- a sequence is assigned at the
-    /// byte-append, and the log recovers its next sequence by scanning the file
-    /// (`last_wal_sequence_at`) and clamps reclaim to keep the highest-sequence record, both of
-    /// which read the file as monotonic in sequence.
-    ///
-    /// So the append IS the ordering, and the one order-independent thing (the fsync) is already
-    /// out -- these records take none. Bounded result batches now share one append and sequence
-    /// among several deleted records, without moving sequence assignment outside this guard.
-    ///
-    /// And the loop is not where the hold mostly goes:
-    /// `where_a_delete_drop_rounds_shard_guard_hold_actually_goes` splits it, and the largest
-    /// single term is `invalidate_record_all`, which takes `&MultiLayerCache` and a key and
-    /// touches no shard state at all.
-    #[test]
-    fn what_a_delete_drop_round_appends_to_the_wal_under_the_shard_write_guard() {
-        use super::EVICTION_DELETE_DROP_WAL_APPENDS_UNDER_GUARD as APPENDS;
-
-        /// `(appends under the guard, objects written, keys the round dropped)`
-        fn round(objects: usize) -> (u64, usize, usize) {
-            let (_dir, engine) = engine_with(objects);
-            engine.use_sampled_eviction_for_test();
-            APPENDS.store(0, Ordering::Relaxed);
-            // threshold 0 so the gate admits; batch_limit 0 is "no limit", so every bucket is a
-            // victim and the drop loop covers the shard.
-            let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-            let appends = APPENDS.load(Ordering::Relaxed);
-            assert!(
-                report.pressure_gate_open,
-                "the round must have got past the pressure gate, or nothing was measured"
-            );
-            (appends, objects, report.dropped_object_count)
-        }
-
-        const SMALL: usize = 500;
-        const LARGE: usize = 4000;
-        let (small_appends, small_objects, small_dropped) = round(SMALL);
-        let (large_appends, large_objects, large_dropped) = round(LARGE);
-        let ratio = if small_appends == 0 {
-            0.0
-        } else {
-            large_appends as f64 / small_appends as f64
-        };
-        println!(
-            "\n  A delete_drop EVICTION ROUND, WAL records appended INSIDE the shard write guard\n\
-             \n                                {SMALL:>10} objects {LARGE:>10} objects      ratio\n\
-               objects written             {small_objects:>10} {large_objects:>18}\n\
-               keys the round dropped      {small_dropped:>10} {large_dropped:>18}\n\
-               WAL appends UNDER the guard {small_appends:>10} {large_appends:>18}   {ratio:>8.2}x\n",
-        );
-
-        // VACUITY FLOOR, on the measured denominator: a round that dropped nothing appends
-        // nothing, and nothing over nothing is a flat that means the probe never ran.
-        assert!(
-            small_dropped > 0 && large_dropped > 0,
-            "the round must have dropped keys at both sizes to have appended anything; \
-             dropped {small_dropped} and {large_dropped}",
-        );
-        assert!(
-            large_dropped > small_dropped,
-            "the two corpora must differ in dropped keys, got {small_dropped} and {large_dropped}",
-        );
-        // This fixture has one record per key and keys far below the byte target.
-        // The count is the exact number of bounded result batches, not just nonzero.
-        assert_eq!(
-            small_appends, small_dropped.div_ceil(crate::engine::maintenance_log::MAX_DELETION_ITEMS) as u64,
-            "a delete_drop round appended {small_appends} WAL records under the guard for \
-             {small_dropped} dropped keys",
-        );
-        assert_eq!(
-            large_appends, large_dropped.div_ceil(crate::engine::maintenance_log::MAX_DELETION_ITEMS) as u64,
-            "a delete_drop round appended {large_appends} WAL records under the guard for \
-             {large_dropped} dropped keys",
-        );
-    }
-
-    /// WHERE THE HOLD ACTUALLY GOES -- the in-order account of one `delete_drop` round.
-    ///
-    /// The probe above says the tombstone loop runs once per dropped key. That number on its own
-    /// argues for nothing: a loop that is 3% of the hold is worth 3%, and moving it costs an
-    /// ordering argument about `applied_wal_sequence` that is not free to make. This splits the
-    /// hold so the question can be settled before it is argued.
-    ///
-    /// WHAT IS ASSERTED AND WHAT IS ONLY PRINTED. The nanosecond rows are PRINTED. They are a
-    /// ratio of two clocks taken on one thread, which is the only form in which a timing on this
-    /// box means anything, and an assertion on them would be an assertion about the box's load.
-    /// What is ASSERTED is counts -- the WAL's own `writes`, `bytes_written`, `syncs`,
-    /// `append_full_scans` and `stats_full_scans`, read either side of the WHOLE call.
-    ///
-    /// IS THE PATH REACHED? Measured, not read. The note beside the probe above argues from two
-    /// `#[serde(default)]` fields that `delete_drop` is configurable; that is an argument about
-    /// what COULD happen. A counter at the `apply_storage_eviction` entry point, run over the
-    /// whole `--lib` suite single-threaded, says what DOES: 88 eviction rounds, 7 of them with
-    /// `delete_drop` true. Not zero, so the cost below is paid by something that runs.
-    ///
-    /// THE RESIDUAL IS INDEPENDENT. `wal_writes` is maintained inside `append_record_locked` --
-    /// the primitive that writes the bytes -- and is read here from OUTSIDE
-    /// `apply_storage_eviction`, so `wal_writes - appends` is records this round put in the log
-    /// through some path the tombstone counter does not see. It is asserted EQUAL ACROSS THE TWO
-    /// CORPUS SIZES rather than against a constant: equal means fixed per-round overhead, and a
-    /// residual that grew with the corpus would be a per-key path in no row, which is exactly the
-    /// drift a constant would have hidden.
-    #[test]
-    fn where_a_delete_drop_rounds_shard_guard_hold_actually_goes() {
-        use super::DELETE_DROP_GUARD_NANOS as NANOS;
-        use super::EVICTION_DELETE_DROP_WAL_APPENDS_UNDER_GUARD as APPENDS;
-
-        #[derive(Debug)]
-        struct Round {
-            dropped: usize,
-            appends: u64,
-            wal_writes: u64,
-            wal_bytes: u64,
-            wal_syncs: u64,
-            append_scans: u64,
-            stats_scans: u64,
-            hold_ns: u64,
-            collect_ns: u64,
-            delete_ns: u64,
-            invalidate_ns: u64,
-            wal_ns: u64,
-            anchor_ns: u64,
-            snapshot_ns: u64,
-            unattributed_ns: u64,
-        }
-
-        impl Round {
-            /// Records this round appended that the tombstone counter did not see.
-            fn wal_residual(&self) -> u64 {
-                self.wal_writes.saturating_sub(self.appends)
-            }
-            fn pct(&self, part: u64) -> f64 {
-                if self.hold_ns == 0 {
-                    0.0
-                } else {
-                    part as f64 * 100.0 / self.hold_ns as f64
-                }
-            }
-        }
-
-        fn round(objects: usize) -> Round {
-            // The store's sync counter includes periodic barriers. Measure the
-            // eviction call with only this fixture's background worker disabled.
-            let (_dir, engine) = engine_with_background_flush(objects, false);
-            engine.use_sampled_eviction_for_test();
-            APPENDS.store(0, Ordering::Relaxed);
-            NANOS.reset();
-            // OUTER counters, taken from the WAL's own primitive either side of the whole call.
-            // `raw_stats` is the non-scanning read, so taking it does not itself move
-            // `stats_full_scans` -- a probe whose apparatus perturbed the quantity it reads would
-            // be measuring itself.
-            let before = engine.wal_store.raw_stats(1);
-            let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-            let after = engine.wal_store.raw_stats(1);
-            assert!(
-                report.pressure_gate_open,
-                "the round must have got past the pressure gate, or nothing was measured"
-            );
-            let (hold_ns, collect_ns, delete_ns, invalidate_ns, wal_ns, anchor_ns, snapshot_ns) =
-                NANOS.read();
-            Round {
-                dropped: report.dropped_object_count,
-                appends: APPENDS.load(Ordering::Relaxed),
-                wal_writes: after.writes.saturating_sub(before.writes),
-                wal_bytes: after.bytes_written.saturating_sub(before.bytes_written),
-                wal_syncs: after.syncs.saturating_sub(before.syncs),
-                append_scans: after
-                    .append_full_scans
-                    .saturating_sub(before.append_full_scans),
-                stats_scans: after.stats_full_scans.saturating_sub(before.stats_full_scans),
-                hold_ns,
-                collect_ns,
-                delete_ns,
-                invalidate_ns,
-                wal_ns,
-                anchor_ns,
-                snapshot_ns,
-                unattributed_ns: NANOS.unattributed(),
-            }
-        }
-
-        const SMALL: usize = 500;
-        const LARGE: usize = 4000;
-        let small = round(SMALL);
-        let large = round(LARGE);
-
-        let ratio = |s: u64, l: u64| if s == 0 { 0.0 } else { l as f64 / s as f64 };
-        let per_key = |value: u64, dropped: usize| {
-            if dropped == 0 {
-                0.0
-            } else {
-                value as f64 / dropped as f64
-            }
-        };
-        println!(
-            "\n  ONE delete_drop ROUND, IN ORDER -- counts either side of the whole call, and the\n  \
-               shard-table write guard's hold split by phase\n\
-             \n                                    {SMALL:>10} objects {LARGE:>10} objects      ratio\n\
-               keys the round dropped          {:>10} {:>18}   {:>8.2}x\n\
-               WAL appends UNDER the guard     {:>10} {:>18}   {:>8.2}x\n\
-               WAL records written (OUTER)     {:>10} {:>18}   {:>8.2}x\n\
-               .. residual, outer minus rows   {:>10} {:>18}\n\
-               WAL bytes written               {:>10} {:>18}   {:>8.2}x\n\
-               .. bytes per dropped key        {:>10.1} {:>18.1}\n\
-               fsync / fdatasync barriers      {:>10} {:>18}\n\
-               append-path full log rescans    {:>10} {:>18}\n\
-               stats() full log rescans        {:>10} {:>18}\n\
-             \n  THE HOLD, SPLIT (printed, not asserted -- a time on this box is a fact about the box)\n\
-             \n                                    {SMALL:>10} objects {LARGE:>10} objects\n\
-               guard held, total us            {:>10.0} {:>18.0}\n\
-               collect live block entries      {:>9.1}% {:>17.1}%\n\
-               delete_record (NEEDS the guard) {:>9.1}% {:>17.1}%\n\
-               record-cache sweep (removed)    {:>9.1}% {:>17.1}%\n\
-               WAL tombstone loop              {:>9.1}% {:>17.1}%\n\
-               anchor applied_wal_sequence     {:>9.1}% {:>17.1}%\n\
-               shard.clone() snapshot          {:>9.1}% {:>17.1}%\n\
-               unattributed (independent)      {:>9.1}% {:>17.1}%\n",
-            small.dropped,
-            large.dropped,
-            ratio(small.dropped as u64, large.dropped as u64),
-            small.appends,
-            large.appends,
-            ratio(small.appends, large.appends),
-            small.wal_writes,
-            large.wal_writes,
-            ratio(small.wal_writes, large.wal_writes),
-            small.wal_residual(),
-            large.wal_residual(),
-            small.wal_bytes,
-            large.wal_bytes,
-            ratio(small.wal_bytes, large.wal_bytes),
-            per_key(small.wal_bytes, small.dropped),
-            per_key(large.wal_bytes, large.dropped),
-            small.wal_syncs,
-            large.wal_syncs,
-            small.append_scans,
-            large.append_scans,
-            small.stats_scans,
-            large.stats_scans,
-            small.hold_ns as f64 / 1000.0,
-            large.hold_ns as f64 / 1000.0,
-            small.pct(small.collect_ns),
-            large.pct(large.collect_ns),
-            small.pct(small.delete_ns),
-            large.pct(large.delete_ns),
-            small.pct(small.invalidate_ns),
-            large.pct(large.invalidate_ns),
-            small.pct(small.wal_ns),
-            large.pct(large.wal_ns),
-            small.pct(small.anchor_ns),
-            large.pct(large.anchor_ns),
-            small.pct(small.snapshot_ns),
-            large.pct(large.snapshot_ns),
-            small.pct(small.unattributed_ns),
-            large.pct(large.unattributed_ns),
-        );
-
-        // VACUITY FLOOR, on the measured denominator. A round that dropped nothing appended
-        // nothing and held the guard for a branch it did not take.
-        assert!(
-            small.dropped > 0 && large.dropped > 0,
-            "the round must have dropped keys at both sizes; dropped {} and {}",
-            small.dropped,
-            large.dropped,
-        );
-        assert!(
-            large.dropped > small.dropped,
-            "the two corpora must differ in dropped keys, got {} and {}",
-            small.dropped,
-            large.dropped,
-        );
-        assert!(
-            small.hold_ns > 0 && large.hold_ns > 0,
-            "a hold of zero at either size means the phase clocks never ran: {small:?} {large:?}",
-        );
-
-        // THE APPARATUS HAS TO ACCOUNT FOR THE HOLD IT SPLITS. Each row is a sub-interval of the
-        // hold measured on the same thread, so the rows summing to nearly all of it is a
-        // STRUCTURAL fact, not a timing one: the box's load stretches the rows and the total
-        // together and cancels out of the ratio. Ten percent is twenty times the half-percent
-        // measured, and a row that stopped accumulating would take its whole share into the
-        // residual -- which is how a split table quietly stops splitting anything.
-        for (label, round) in [("500", &small), ("4000", &large)] {
-            assert!(
-                round.unattributed_ns.saturating_mul(10) <= round.hold_ns,
-                "the phase rows must account for the hold they split; at {label} objects \
-                 {} ns of {} ns landed in no row",
-                round.unattributed_ns,
-                round.hold_ns,
-            );
-        }
-
-        // THE INDEPENDENT RESIDUAL, asserted ACROSS THE SIZES rather than against a constant.
-        // Equal at both sizes means the records this round appends beyond the tombstone loop are
-        // fixed per-round overhead. Unequal means a per-key WAL path exists that the tombstone
-        // counter does not see -- which is precisely the drift an assertion against a constant
-        // would have let through.
-        assert_eq!(
-            small.wal_residual(),
-            large.wal_residual(),
-            "WAL records this round appended outside the counted tombstone loop must be fixed \
-             per-round overhead, not per-key: {} at {SMALL} objects and {} at {LARGE}",
-            small.wal_residual(),
-            large.wal_residual(),
-        );
-
-        // The tombstones are appended with sync=false, so the round takes NO durable barrier of
-        // its own. Stated as an equality at both sizes: "few" would also pass on a barrier per
-        // key, which is the shape this is here to rule out.
-        assert_eq!(
-            (small.wal_syncs, large.wal_syncs),
-            (0, 0),
-            "a delete_drop round's tombstones are unsynced by construction, so the round must \
-             take no fsync of its own",
-        );
-
-        // BYTES PER DROPPED KEY, identical at both sizes. The record is one key's tombstone and
-        // nothing that tracks the store, so the per-key figure is the whole of what the WAL grows
-        // by -- and a per-key figure that moved between the sizes would say the record carries
-        // something it should not.
-        let small_bytes_per_key = per_key(small.wal_bytes, small.dropped);
-        let large_bytes_per_key = per_key(large.wal_bytes, large.dropped);
-        assert!(
-            (small_bytes_per_key - large_bytes_per_key).abs() < 1.0,
-            "a tombstone's size must not track the store: {small_bytes_per_key:.1} B/key at \
-             {SMALL} objects and {large_bytes_per_key:.1} B/key at {LARGE}",
-        );
-
-        // THE ANCHOR TAKES NO FULL-LOG RESCAN UNDER THE GUARD. It used to: the round anchored
-        // through `stats()`, which walks every sealed piece and then rescans the active log
-        // end-to-end, and it did that inside this write guard after its own appends. Under flat
-        // append the anchor now reads the O(1) cached sequence, exactly as the write path does.
-        //
-        // Asserted at BOTH sizes, because the cost it replaced was a fixed one -- about 6 ms a
-        // round here -- and a bound of "few" would pass on a scan that came back.
-        assert_eq!(
-            (small.stats_scans, large.stats_scans),
-            (0, 0),
-            "the round must anchor without a full-log rescan under the guard",
-        );
-    }
-
-    /// Successful append receipts remain authoritative when flat append is disabled.
-    /// The round must keep the exact applied boundary without a separate tail scan.
-    #[test]
-    fn without_flat_append_the_delete_drop_anchor_still_takes_the_exact_sequence() {
-        let (_dir, engine) = engine_with(200);
-        engine.use_sampled_eviction_for_test();
-        engine.wal_store.rescan_on_every_append_for_test();
-
-        let before = engine.wal_store.raw_stats(1);
-        let report = engine.apply_storage_eviction(1, 0, 0, false, true);
-        let after = engine.wal_store.raw_stats(1);
-        let stats_scans = after.stats_full_scans.saturating_sub(before.stats_full_scans);
-
-        assert!(
-            report.pressure_gate_open && report.dropped_object_count > 0,
-            "the control must have dropped keys, or it constrains nothing: {report:?}",
-        );
-        assert_eq!(
-            stats_scans, 0,
-            "the round must anchor from its append receipts without a tail scan; \
-             took {stats_scans} scans for {} dropped keys",
-            report.dropped_object_count,
-        );
-        // And the anchor must actually name this round's own tombstones, in either arm. A
-        // narrowing that reads a cheaper number is only equivalent if it is the SAME number.
-        let anchored = engine.shards.with_state(1, |shard| {
-            shard.and_then(|shard| shard.checkpoint_wal_sequence())
-        })
-            .expect("the round must have anchored");
-        assert_eq!(
-            anchored,
-            engine.wal_store.stats(1).last_sequence,
-            "the anchor must equal the log's own last sequence",
-        );
-    }
-
     /// THE SECOND COPY. `delete_drop` is not the only logged deletion: the expiry sweep in
     /// `recovery_sweep_compact.rs` writes the same per-key `CommonDelete` tombstones under the
     /// same write guard and anchored through the same scanning `stats()` read. A guard that
@@ -5560,58 +5294,6 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod unclaimed_slot_tests {
-    use super::cap_keeping_an_unclaimed_slot;
-    use std::collections::BTreeMap;
-
-    /// Claimed buckets 1..=10 at claims 100.., unclaimed buckets 50..=52 at claim 0, ranked as the
-    /// plan ranks them: claimed oldest first, then unclaimed.
-    fn ranked() -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
-        let mut claims = BTreeMap::new();
-        let mut order = Vec::new();
-        for bucket in 1..=10u32 {
-            claims.insert(bucket, (100 + bucket as u64, 7));
-            order.push(bucket);
-        }
-        for bucket in 50..=52u32 {
-            claims.insert(bucket, (0, 0));
-            order.push(bucket);
-        }
-        (order, claims)
-    }
-
-    /// With more claimed buckets than the cap, the cut keeps `cap - 1` of the oldest claimed and
-    /// one unclaimed. The planted switch `TS_PLANT_NO_UNCLAIMED_SLOT` restores the plain cut and must
-    /// turn this red.
-    #[test]
-    fn an_unclaimed_bucket_keeps_one_slot_under_a_full_claimed_backlog() {
-        let (mut selected, claims) = ranked();
-        cap_keeping_an_unclaimed_slot(&mut selected, 4, &claims);
-        assert_eq!(selected, vec![1, 2, 3, 50], "the cut starved the unclaimed buckets");
-    }
-
-    /// The other direction: with fewer claimed buckets than the cap, unclaimed ones fill the rest, and
-    /// a flood of unclaimed buckets never displaces the claimed ones from the front.
-    #[test]
-    fn neither_kind_starves_the_other_and_short_sides_fill_every_slot() {
-        let (_, claims) = ranked();
-        let mut few_claimed = vec![1, 2, 50, 51, 52];
-        cap_keeping_an_unclaimed_slot(&mut few_claimed, 4, &claims);
-        assert_eq!(few_claimed, vec![1, 2, 50, 51]);
-        let mut only_unclaimed = vec![50, 51, 52];
-        cap_keeping_an_unclaimed_slot(&mut only_unclaimed, 2, &claims);
-        assert_eq!(only_unclaimed, vec![50, 51]);
-        let mut only_claimed: Vec<u32> = (1..=10).collect();
-        cap_keeping_an_unclaimed_slot(&mut only_claimed, 4, &claims);
-        assert_eq!(only_claimed, vec![1, 2, 3, 4]);
-        // A cap of one stays the plain cut: the oldest claim.
-        let (mut one, _) = ranked();
-        cap_keeping_an_unclaimed_slot(&mut one, 1, &claims);
-        assert_eq!(one, vec![1]);
-    }
-}
-
-#[cfg(test)]
 mod capped_capture_tests {
     use crate::engine::TemporalEngine;
     use crate::engine::reports::StorageLifecycleRequest;
@@ -5708,34 +5390,6 @@ mod capped_capture_tests {
                 assert_eq!(full.get(bucket), Some(claim), "bucket {bucket}");
             }
         });
-    }
-
-    /// A round's plan at a cap with both kinds over it selects `CAP - 1` claimed buckets, oldest
-    /// first, and one unclaimed bucket, reports the true dirty count, and counts the unclaimed
-    /// pick. The planted switch `TS_PLANT_NO_UNCLAIMED_SLOT` drops the reserved slot and must turn
-    /// this red.
-    #[test]
-    fn a_capped_round_keeps_one_slot_for_an_unclaimed_bucket() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = both_kinds(dir.path());
-        let (unclaimed, claimed) = unclaimed_and_claimed(&engine);
-        assert!(unclaimed > CAP && claimed > CAP, "unclaimed {unclaimed} claimed {claimed}, cap {CAP}");
-        let plan = engine.storage_lifecycle_plan_for_round(StorageLifecycleRequest {
-            shard_id: 1,
-            max_dump_buckets_per_round: CAP,
-            min_undumped_wal_records: 0,
-            min_undumped_wal_bytes: 0,
-            ..StorageLifecycleRequest::default()
-        });
-        assert_eq!(plan.dirty_bucket_count, unclaimed + claimed, "the plan's dirty count");
-        assert_eq!(plan.selected_dump_buckets.len(), CAP, "{:?}", plan.selected_dump_buckets);
-        assert_eq!(plan.selected_unclaimed_dump_buckets, 1,
-            "a full claimed backlog starved the unclaimed buckets: {:?}", plan.selected_dump_buckets);
-        let oldest_claimed: Vec<u32> = engine.shards.with_state(1, |state| {
-            state.unwrap().bucket_index.bucket_map.dirty_buckets_by_claim().iter()
-                .filter(|(claim, _)| *claim > 0).take(CAP - 1).map(|(_, bucket)| *bucket).collect()
-        });
-        assert_eq!(&plan.selected_dump_buckets[..CAP - 1], &oldest_claimed[..], "claimed, oldest first");
     }
 }
 

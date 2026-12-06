@@ -16,12 +16,28 @@ enum DatanodeMetadata {
     },
 }
 
+/// The wait for a registration or heartbeat call to the metaserver, read once from
+/// `TS_SERVER_HEARTBEAT_TIMEOUT_MS` (default 3,000 ms), connect included.
+fn heartbeat_request_options() -> HttpRequestOptions {
+    static TIMEOUT_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let timeout_ms = *TIMEOUT_MS.get_or_init(|| {
+        temporalstore_rust::data_node::server_heartbeat_timeout_ms(
+            std::env::var("TS_SERVER_HEARTBEAT_TIMEOUT_MS").ok().as_deref(),
+        )
+    });
+    HttpRequestOptions {
+        connect_timeout_ms: timeout_ms,
+        io_timeout_ms: timeout_ms,
+        max_retries: 0,
+    }
+}
+
 fn datanode_metadata(http_addr: &str) -> DatanodeMetadata {
     let target = temporalstore_rust::env_flag::env_value("TS_META_GRPC_TARGET")
         .or_else(|| (http_addr == "127.0.0.1:17001").then(|| "127.0.0.1:17201".to_owned()));
     match target {
         Some(target) => {
-            let options = HttpRequestOptions::default();
+            let options = heartbeat_request_options();
             let client = TemporalStoreClient::with_options(ClientOptions {
                 connect_timeout_ms: options.connect_timeout_ms,
                 io_timeout_ms: options.io_timeout_ms,
@@ -73,7 +89,7 @@ impl DatanodeMetadata {
                 >(
                     &endpoints[seed],
                     "/meta/raft/leader",
-                    HttpRequestOptions::default(),
+                    heartbeat_request_options(),
                 )
                 .ok();
                 leader
@@ -91,7 +107,7 @@ impl DatanodeMetadata {
                 path,
                 request,
                 &headers,
-                HttpRequestOptions::default(),
+                heartbeat_request_options(),
             )
             .map_err(|error| error.to_string());
             if let Ok(response) = &last {

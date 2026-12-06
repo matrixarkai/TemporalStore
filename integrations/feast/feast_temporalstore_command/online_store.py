@@ -40,12 +40,12 @@ event timestamp are one key's worth of work:
   across stores by construction, which is the only reason a latency comparison
   between them means anything.
 
-Reads use bounded binary ``/batch_hash_multi_get_compact_msgpack`` requests
+Reads use bounded protobuf ``/batch_hash_multi_get_protobuf`` requests
 with one shared field projection and one top-level status per batch.
 The common latest-value write uses the packed timestamp-set routes to compare
 and replace each row atomically in one request, including optional key expiry
 on accepted rows. Augmented or
-mixed-layout writes use bounded ``/batch_write_msgpack`` command batches.
+mixed-layout writes use bounded ``/batch_write`` command batches.
 The latest-value path falls back once to the read-then-write routes for older
 nodes, so serving still groups entities instead of issuing one request per
 entity.

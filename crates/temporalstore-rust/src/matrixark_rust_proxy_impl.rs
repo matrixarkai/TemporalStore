@@ -741,22 +741,6 @@ fn response_from_result(
     }
 }
 
-/// Render a response in the codec its request arrived in, timing the render as JSON does.
-///
-/// Binary falls back to JSON when it cannot encode. Dropping the reply would hang the caller on
-/// its deadline, and the client tells the two apart by the first byte -- the same rule the
-/// request side uses -- so a fallback is understood rather than being a second failure.
-fn encode_lane_response(response: &mut RecordLogResponse, binary: bool) -> Vec<u8> {
-    if binary {
-        let started = Instant::now();
-        if let Ok(body) = rmp_serde::to_vec_named(&*response) {
-            response.serialization_time_ms = Some(started.elapsed().as_millis());
-            return body;
-        }
-    }
-    serialize_response_with_metrics(response).into_bytes()
-}
-
 fn serialize_response_with_metrics(response: &mut RecordLogResponse) -> String {
     let started = Instant::now();
     let serialized = serde_json::to_string(response)
@@ -808,52 +792,9 @@ fn run() -> Result<(String, RecordLogOutput), (String, String)> {
     run_request(request)
 }
 
-/// Frame marker for a binary lane response. A JSON line can never start with this byte, so a
-/// reader that somehow sees the wrong codec fails loudly instead of parsing garbage.
-const LANE_BINARY_MAGIC: u8 = 0xB5;
-
-/// Is this process speaking msgpack on the lane?
-///
-/// Decided ONCE, from the environment the process was spawned with -- never per request. The
-/// lane is a single pipe carrying a stream of responses, so a codec that changed partway would
-/// leave the reader mid-frame with no way back. The spawner chooses; an older spawner sets
-/// nothing and gets the JSON lines it has always got.
-fn lane_binary_enabled() -> bool {
-    env::var("MATRIXARK_LANE_CODEC")
-        .map(|value| value.trim().eq_ignore_ascii_case("msgpack"))
-        .unwrap_or(false)
-}
-
-/// Write one response in whichever codec this process speaks.
-///
-/// Binary frames are length-prefixed rather than delimited: a msgpack body can contain any byte,
-/// including the newline the text lane uses as its terminator, so a delimiter cannot be trusted
-/// here. Header is the magic byte plus a little-endian u32 length.
-fn write_lane_response<W: Write>(
-    out: &mut W,
-    binary: bool,
-    response: &RecordLogResponse,
-    json_text: &str,
-) {
-    if binary {
-        match rmp_serde::to_vec_named(response) {
-            Ok(body) => {
-                let mut header = [0_u8; 5];
-                header[0] = LANE_BINARY_MAGIC;
-                header[1..].copy_from_slice(&(body.len() as u32).to_le_bytes());
-                let _ = out.write_all(&header);
-                let _ = out.write_all(&body);
-            }
-            // Encoding a response that JSON accepted should not be possible, and dropping the
-            // reply would hang the caller on its deadline. Fall back to the text line: the
-            // reader can tell them apart by the first byte.
-            Err(_) => {
-                let _ = writeln!(out, "{json_text}");
-            }
-        }
-    } else {
-        let _ = writeln!(out, "{json_text}");
-    }
+/// Write one response as a single newline-terminated JSON line.
+fn write_lane_response<W: Write>(out: &mut W, json_text: &str) {
+    let _ = writeln!(out, "{json_text}");
     let _ = out.flush();
 }
 
@@ -994,6 +935,11 @@ fn http_concurrent_enabled() -> bool {
     temporalstore_rust::env_flag::env_bool("MATRIXARK_RUST_PROXY_HTTP_CONCURRENT", false)
 }
 
+fn decode_lane_request(body: &[u8]) -> Result<RecordLogRequest, String> {
+    serde_json::from_slice::<RecordLogRequest>(body)
+        .map_err(|error| format!("invalid JSON request: {error}"))
+}
+
 /// Serve the same requests over HTTP instead of over a pipe.
 ///
 /// `--serve` reads one request per line from stdin, so something has to own that pipe. In the
@@ -1007,37 +953,6 @@ fn http_concurrent_enabled() -> bool {
 /// JSON the pipe carried and the reply is the same `RecordLogResponse`, so a client changes only
 /// WHERE it sends, never what it sends -- which is what makes this swappable under a running
 /// gateway and comparable in an A/B.
-/// Whether a body is a msgpack map rather than JSON text.
-///
-/// The first byte settles it and cannot be ambiguous: a msgpack map begins with a fixmap
-/// (0x80-0x8f), map16 (0xde) or map32 (0xdf), and a JSON object begins with `{` (0x7b) or
-/// whitespace. This is the same way the stdio lane distinguishes its two framings, and it means
-/// the codec needs no header, no negotiation and no shared state -- a request carries its own
-/// answer, so a client and a proxy that disagree about the setting still understand each other.
-fn looks_like_msgpack_map(body: &[u8]) -> bool {
-    matches!(body.first(), Some(&first) if (0x80..=0x8f).contains(&first) || first == 0xde || first == 0xdf)
-}
-
-/// Decode a lane request in whichever codec it arrived in.
-///
-/// Returns the request and whether it was binary, because the reply must go back in the SAME
-/// codec: the caller decodes what it sent, and answering JSON to a msgpack request would be
-/// understood by nobody.
-fn decode_lane_request(body: &[u8]) -> (Result<RecordLogRequest, String>, bool) {
-    if looks_like_msgpack_map(body) {
-        return (
-            rmp_serde::from_slice::<RecordLogRequest>(body)
-                .map_err(|error| format!("invalid msgpack request: {error}")),
-            true,
-        );
-    }
-    (
-        serde_json::from_slice::<RecordLogRequest>(body)
-            .map_err(|error| format!("invalid JSON request: {error}")),
-        false,
-    )
-}
-
 fn serve_http(addr: &str) -> i32 {
     let metrics = Arc::new(Mutex::new(ServeMetrics::new()));
     let gate = Arc::new(Mutex::new(()));
@@ -1046,7 +961,7 @@ fn serve_http(addr: &str) -> i32 {
     eprintln!("matrixark_rust_proxy serving http on {addr} (concurrent={concurrent})");
     let result = temporalstore_rust::http::serve(addr, move |http_request| {
         let started = Instant::now();
-        let (parsed, binary_lane) = decode_lane_request(&http_request.body);
+        let parsed = decode_lane_request(&http_request.body);
         let client_request_id = parsed
             .as_ref()
             .ok()
@@ -1082,7 +997,7 @@ fn serve_http(addr: &str) -> i32 {
         let elapsed_ms = started.elapsed().as_millis();
         let mut response = response_from_result(result, elapsed_ms);
         response.client_request_id = client_request_id;
-        let body = encode_lane_response(&mut response, binary_lane);
+        let body = serialize_response_with_metrics(&mut response).into_bytes();
         if let Ok(mut metrics) = metrics.lock() {
             metrics.observe(&response, elapsed_ms);
         }
@@ -1104,7 +1019,6 @@ fn serve_http(addr: &str) -> i32 {
 fn serve() -> i32 {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
-    let lane_binary = lane_binary_enabled();
     let mut metrics = ServeMetrics::new();
     start_heap_trimmer();
     for line in stdin.lock().lines() {
@@ -1156,7 +1070,7 @@ fn serve() -> i32 {
                 );
                 response.client_request_id = client_request_id;
                 let json_text = serialize_response_with_metrics(&mut response);
-                write_lane_response(&mut stdout, lane_binary, &response, &json_text);
+                write_lane_response(&mut stdout, &json_text);
                 return 0;
             }
             Ok(request) if request.op == "metrics_prometheus" => {
@@ -1180,7 +1094,7 @@ fn serve() -> i32 {
         let response_json = serialize_response_with_metrics(&mut response);
         metrics.observe(&response, elapsed_ms);
         note_payload_bytes(line.len() + response_json.len());
-        write_lane_response(&mut stdout, lane_binary, &response, &response_json);
+        write_lane_response(&mut stdout, &response_json);
     }
     0
 }
@@ -5287,6 +5201,7 @@ fn open_remote_store(request: &RecordLogRequest, proxy_addr: &str) -> Result<Rec
 fn matrixark_proxy_block_store_options() -> BlockStoreOptions {
     let defaults = BlockStoreOptions::default();
     BlockStoreOptions {
+        slab_log: false,
         compression_enabled: env_bool_any(
             &[
                 "MATRIXARK_RUST_PROXY_BLOCK_COMPRESSION_ENABLED",
@@ -8818,60 +8733,22 @@ mod tests {
         );
         let json_text = serde_json::to_string(&response).expect("serializes");
         let mut out: Vec<u8> = Vec::new();
-        super::write_lane_response(&mut out, false, &response, &json_text);
+        super::write_lane_response(&mut out, &json_text);
         assert_eq!(out.last(), Some(&b'\n'), "text lane must stay newline-delimited");
-        assert_ne!(out[0], super::LANE_BINARY_MAGIC, "text lane must not look framed");
+        assert_eq!(out[0], b'{', "a response line starts as a JSON object");
         let parsed: Value = serde_json::from_slice(&out).expect("parses as one json line");
         assert_eq!(parsed["ok"], false, "the error path still serializes a response");
     }
 
     #[test]
-    fn a_binary_lane_response_is_a_length_prefixed_frame() {
-        let response = super::response_from_result(
-            Err(("unavailable".to_string(), "probe".to_string())),
-            1,
-        );
-        let json_text = serde_json::to_string(&response).expect("serializes");
-        let mut out: Vec<u8> = Vec::new();
-        super::write_lane_response(&mut out, true, &response, &json_text);
-
-        // Length-prefixed, not delimited: a msgpack body can contain a newline, so a reader
-        // that split on one would cut a frame in half.
-        assert_eq!(out[0], super::LANE_BINARY_MAGIC, "frame must start with the magic byte");
-        let len = u32::from_le_bytes([out[1], out[2], out[3], out[4]]) as usize;
-        assert_eq!(out.len(), 5 + len, "header length must describe the body exactly");
-
-        // The body carries the same response the text lane would have sent. Decode into a typed
-        // shape rather than serde_json::Value: msgpack has a `bin` type with no JSON equivalent,
-        // so a Value decoder rejects the frame with "invalid type: byte array". That is worth
-        // knowing beyond this test -- a reader that maps msgpack onto JSON types will see bytes
-        // where the text lane gave it a string.
-        #[derive(serde::Deserialize)]
-        struct OkOnly {
-            ok: bool,
-            op: String,
-        }
-        let decoded: OkOnly = rmp_serde::from_slice(&out[5..]).expect("body decodes");
-        let as_json: Value = serde_json::from_str(&json_text).expect("json parses");
-        assert_eq!(decoded.ok, as_json["ok"].as_bool().unwrap(), "same ok as the text lane");
-        assert_eq!(decoded.op, as_json["op"].as_str().unwrap(), "same op as the text lane");
-    }
-
-    #[test]
-    fn the_two_codecs_are_distinguishable_by_their_first_byte() {
-        // A reader handed the wrong codec must fail loudly rather than parse garbage. A JSON
-        // line can never begin with the frame magic.
-        let response = super::response_from_result(
-            Err(("unavailable".to_string(), "probe".to_string())),
-            1,
-        );
-        let json_text = serde_json::to_string(&response).expect("serializes");
-        let mut text: Vec<u8> = Vec::new();
-        let mut binary: Vec<u8> = Vec::new();
-        super::write_lane_response(&mut text, false, &response, &json_text);
-        super::write_lane_response(&mut binary, true, &response, &json_text);
-        assert_ne!(text[0], binary[0]);
-        assert_eq!(text[0], b'{');
+    fn a_request_body_that_is_not_json_is_refused_by_name() {
+        // A body that begins like a binary map must not be guessed at: the lane speaks one
+        // codec, and a request in another one is a malformed request.
+        let error = super::decode_lane_request(&[0x81, 0xa2, b'o', b'p', 0xa6, b'h', b'e', b'a', b'l', b't', b'h'])
+            .expect_err("a binary body is not a request");
+        assert!(error.starts_with("invalid JSON request"), "{error}");
+        let ok = super::decode_lane_request(br#"{"op":"health"}"#).expect("a JSON body decodes");
+        assert_eq!(ok.op, "health");
     }
 
     #[test]

@@ -6,7 +6,6 @@
 use super::*;
 use super::slab_ids::*;
 use super::slab_manifest_wire::decode_slab_manifest;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -116,7 +115,7 @@ pub(super) fn load_slab_manifest_at(
     tally: &mut BlockStoreReadTally,
 ) -> Result<SlabCatalog, BlockStoreError> {
     let path = slab_manifest_path(root);
-    if !path.exists() {
+    if !crate::served_storage::try_exists(&path)? {
         return Ok(SlabCatalog::new());
     }
     let raw = read_block_store_file(&path, tally)?
@@ -143,7 +142,8 @@ pub(super) fn rebuild_slab_manifest_at(
 }
 
 /// `rebuild_slab_manifest_at` over the given root slabs only: a file at a slab name outside the
-/// set is neither read nor described.
+/// set is neither read nor described. Nor is a slab reserved for a shard: its row is the shard's,
+/// and comes back with the shard's meta when the shard adopts it.
 pub(super) fn rebuild_slab_manifest_of(
     root: &Path,
     slab_ids: Vec<u64>,
@@ -153,7 +153,7 @@ pub(super) fn rebuild_slab_manifest_of(
     let mut retired = Vec::new();
     let latest = slab_ids.iter().copied().max().unwrap_or_default();
     let owned_formats = owned_writer::owned_format_ids(root)?;
-    for block_slab_id in slab_ids {
+    for block_slab_id in slab_ids.into_iter().filter(|id| !owned_formats.contains(id)) {
         let path = super::slab_ids::locate_slab_file(root, block_slab_id);
         let bytes = read_block_store_file(&path, tally)?
             .into_bytes_charged_to_the_process_only();
@@ -191,6 +191,9 @@ pub(super) fn rebuild_slab_manifest_of(
         retired.clear(); // Startup-local catalog: no shared catalog guard to outlive.
     }
     for delayed in delayed_destroy_slab_reports_at(root)? {
+        if owned_formats.contains(&delayed.block_slab_id) {
+            continue;
+        }
         let updated_unix_ms = Some(now_unix_ms());
         let mut slab = slabs.ensure_with(delayed.block_slab_id, || BlockStoreSlabDescriptor {
                 stored_slab_id: delayed.block_slab_id,
@@ -272,16 +275,24 @@ fn reconcile_with_reports(
     let mut changed = false;
     let mut file_bytes_read = 0_u64;
     let mut file_reads = 0_u64;
-    let live_slab_ids = slab_ids_at(root)?
+    let bound_slab_ids = slab_ids_at(root)?
         .into_iter()
         .filter(|id| catalog.map_or(true, |catalog| catalog.binds_root(*id)))
         .collect::<BTreeSet<_>>();
     let owned_formats = owned_writer::owned_format_ids(root)?;
+    // A slab reserved for a shard is neither read nor given a row here: both come with the
+    // shard's own meta when the shard adopts it.
+    let live_slab_ids = bound_slab_ids
+        .iter()
+        .copied()
+        .filter(|id| !owned_formats.contains(id))
+        .collect::<BTreeSet<_>>();
     let delayed_slabs = reports
         .into_iter()
+        .filter(|report| !owned_formats.contains(&report.block_slab_id))
         .map(|report| (report.block_slab_id, report))
         .collect::<BTreeMap<_, _>>();
-    let latest = live_slab_ids
+    let latest = bound_slab_ids
         .iter()
         .next_back()
         .copied()
@@ -322,7 +333,7 @@ fn reconcile_with_reports(
                 return true;
             };
             let path = slab_path_of(root, slab.owner_shard_id, *block_slab_id);
-            let Ok(meta) = std::fs::metadata(&path) else {
+            let Ok(meta) = crate::served_storage::metadata(&path) else {
                 return true;
             };
             if meta.len() != slab.physical_bytes {
@@ -349,34 +360,14 @@ fn reconcile_with_reports(
             for (slot, block_slab_id) in inspected.iter_mut().zip(batch.iter()) {
                 let owned_format = owned_formats.contains(block_slab_id);
                 scope.spawn(move || {
-                    let path = super::slab_ids::locate_slab_file(root, *block_slab_id);
-                    // A TALLY PER WORKER, because this read happens on a thread this scope
-                    // SPAWNED. The tally publishes into the process counter when it drops at the
-                    // end of this closure, which is the only reason a worker's bytes reach the
-                    // total at all -- and the reason the counter beside it is process-wide with
-                    // no thread-local twin. These threads do not exist before the open or after
-                    // it, so `/proc/thread-self/io` on the caller never sees a byte of this, and
-                    // neither would a thread-local counter.
-                    let mut tally = BlockStoreReadTally::start();
-                    // The read is consumed FIRST, which ends its borrow of the tally; only then
-                    // can the tally be asked what it took. Reading it inside the closure below
-                    // would hold an immutable borrow inside a mutable one.
-                    let read = read_block_store_file(&path, &mut tally)
-                        .map(|read| read.into_bytes_charged_to_the_process_only());
-                    let (taken_bytes, taken_reads) = tally.taken();
-                    *slot = Some(read.map(|bytes| {
-                        let report = inspect_slab(&bytes, *block_slab_id, owned_format);
-                        let created =
-                            file_created_unix_ms(&path).or_else(|| file_modified_unix_ms(&path));
-                        let updated =
-                            file_modified_unix_ms(&path).or_else(|| file_created_unix_ms(&path));
+                    *slot = Some(inspect_slab_file(root, *block_slab_id, owned_format).map(|file| {
                         (
-                            bytes.len() as u64,
-                            report,
-                            created,
-                            updated,
-                            taken_bytes,
-                            taken_reads,
+                            file.physical_bytes,
+                            file.report,
+                            file.created_unix_ms,
+                            file.updated_unix_ms,
+                            file.bytes_read,
+                            file.reads,
                         )
                     }));
                 });
@@ -552,6 +543,62 @@ fn reconcile_with_reports(
     })
 }
 
+/// One slab file read and verified: its length, what inspecting it found, its created and
+/// modified stamps, and what the read took off disk.
+pub(super) struct InspectedSlabFile {
+    pub(super) physical_bytes: u64,
+    pub(super) report: BlockStoreSlabReport,
+    pub(super) created_unix_ms: Option<u64>,
+    pub(super) updated_unix_ms: Option<u64>,
+    pub(super) bytes_read: u64,
+    pub(super) reads: u64,
+}
+
+/// Reads slab `block_slab_id` and re-verifies every record in it.
+///
+/// The read is taken on a tally of its own: an open runs this on worker threads it spawns, and the
+/// tally publishes into the process counter when it drops, which is the only way a worker's bytes
+/// reach that total. The bytes read are also handed back, so the caller can charge them to the
+/// store that asked.
+pub(super) fn inspect_slab_file(
+    root: &Path,
+    block_slab_id: u64,
+    owned_format: bool,
+) -> std::io::Result<InspectedSlabFile> {
+    let path = super::slab_ids::locate_slab_file(root, block_slab_id);
+    let mut tally = BlockStoreReadTally::start();
+    // The read is consumed first, which ends its borrow of the tally before the tally is asked
+    // what it took.
+    let read = read_block_store_file(&path, &mut tally)
+        .map(|read| read.into_bytes_charged_to_the_process_only());
+    let (bytes_read, reads) = tally.taken();
+    let bytes = read?;
+    Ok(InspectedSlabFile {
+        physical_bytes: bytes.len() as u64,
+        report: inspect_slab(&bytes, block_slab_id, owned_format),
+        created_unix_ms: file_created_unix_ms(&path).or_else(|| file_modified_unix_ms(&path)),
+        updated_unix_ms: file_modified_unix_ms(&path).or_else(|| file_created_unix_ms(&path)),
+        bytes_read,
+        reads,
+    })
+}
+
+/// Takes what reading the file found into a row: its size, its records' bytes and block range,
+/// how far it reads cleanly and any damage, and the stamp it was verified against. The row's
+/// state and owner are left as they are.
+pub(super) fn apply_slab_inspection(slab: &mut BlockStoreSlabDescriptor, file: &InspectedSlabFile) {
+    slab.physical_bytes = file.physical_bytes;
+    slab.logical_bytes = file.report.logical_bytes;
+    slab.created_unix_ms = slab.created_unix_ms.or(file.created_unix_ms);
+    slab.first_block_id = file.report.first_block_id;
+    slab.last_block_id = file.report.last_block_id;
+    slab.readable_prefix_physical_bytes = file.report.readable_prefix_physical_bytes;
+    slab.has_corruption = file.report.has_corruption;
+    slab.first_error_offset = file.report.first_error_offset;
+    slab.first_error = file.report.first_error.clone();
+    slab.verified_source_mtime_unix_ms = file.updated_unix_ms;
+}
+
 /// Write the whole slab manifest out, and COUNT that it happened.
 ///
 /// THE COUNTER IS A PARAMETER, NOT THE CALLER'S RESPONSIBILITY. `slab_manifest_writes` used to be
@@ -566,23 +613,28 @@ pub(super) fn persist_slab_manifest(
     slabs: &SlabCatalog,
     stats: &mut BlockStoreStats,
 ) -> Result<(), BlockStoreError> {
-    if durable_namespace::marker(root).try_exists()? {
+    if crate::served_storage::try_exists(durable_namespace::marker(root))? {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "identity manifest cannot be replaced by a descriptor-only cache").into());
     }
-    let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, slabs.values());
+    // Only the rows no shard owns: an owned row's durable home is its shard's meta.
+    let unowned = slabs.values().filter(|slab| slab.owner_shard_id.is_none());
+    let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, unowned);
     persist_slab_manifest_bytes(root, bytes, stats, false)
 }
 
+/// Writes the store's manifest with its identity catalog. It lists only the rows no shard owns:
+/// an owned row's durable home is its shard's meta, which the shard adopts at load.
 pub(super) fn persist_slab_manifest_with_identity(
     root: &Path, slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
     namespace: &durable_namespace::Catalog, stats: &mut BlockStoreStats,
 ) -> Result<(), BlockStoreError> {
-    let bytes = super::slab_manifest_wire::encode_slab_manifest_with_identity(slabs.values(), namespace)?;
+    let unowned = slabs.values().filter(|row| row.owner_shard_id.is_none());
+    let bytes = super::slab_manifest_wire::encode_slab_manifest_with_identity(unowned, namespace)?;
     persist_slab_manifest_bytes(root, bytes, stats, true)
 }
 
 fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockStoreStats, identity: bool) -> Result<(), BlockStoreError> {
-    std::fs::create_dir_all(root)?;
+    crate::served_storage::create_dir_all(root)?;
     let path = slab_manifest_path(root);
     let temp_path = path.with_extension(format!(
         "tmp.{}",
@@ -598,7 +650,7 @@ fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockSto
     #[cfg(test)]
     if identity { durable_namespace::note_publication(); }
     {
-        let mut temp = CountedFileWrites(std::fs::File::create(&temp_path)?);
+        let mut temp = CountedFileWrites(crate::served_storage::create(&temp_path)?);
         temp.write_all(&bytes)?;
         temp.flush()?;
         // `sync_all` on the `File` itself. Nothing is buffered above it, so what is made durable
@@ -609,7 +661,7 @@ fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockSto
         if identity { durable_namespace::note_metadata_sync(); }
         temp.0.sync_all()?;
     }
-    std::fs::rename(&temp_path, &path)?;
+    crate::served_storage::rename(&temp_path, &path)?;
     #[cfg(test)]
     catalog_publication::publication_error("directory_sync")?;
     if identity { durable_namespace::sync_dir(root)?; } else { sync_parent_dir(&path)?; }

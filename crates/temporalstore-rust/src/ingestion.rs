@@ -397,11 +397,41 @@ struct IngestionValidationReport {
     duplicate_indexes: BTreeSet<usize>,
 }
 
+fn failed_ingestion_batch(status: Status, failed_count: usize) -> IngestionBatchReport {
+    IngestionBatchReport {
+        status: status.clone(),
+        accepted_count: 0,
+        failed_count,
+        duplicate_count: 0,
+        dead_letters: Vec::new(),
+        kafka_offsets: Vec::new(),
+        flink_checkpoints: Vec::new(),
+        max_kafka_lag: 0,
+        state_persist_status: status,
+        results: Vec::new(),
+    }
+}
+
 impl TemporalEngine {
     pub fn ingest_batch(&self, request: IngestionBatchRequest) -> IngestionBatchReport {
+        let _writer = self.ingestion_writer.lock().expect("ingestion writer lock poisoned");
+        let root = self.ingestion_dir();
+        let mut state = match load_ingestion_state(&root) {
+            Ok(state) => state,
+            Err(status) => return failed_ingestion_batch(status, request.records.len()),
+        };
+        let mut report = self.ingest_batch_into_state(request, &mut state);
+        report.state_persist_status = persist_ingestion_state(&root, &state);
+        report
+    }
+
+    fn ingest_batch_into_state(
+        &self,
+        request: IngestionBatchRequest,
+        state: &mut DurableIngestionState,
+    ) -> IngestionBatchReport {
         let validation = validate_ingestion_batch(&request.records);
-        let mut state = load_ingestion_state(&self.ingestion_dir()).unwrap_or_default();
-        apply_flink_checkpoint_updates(&mut state, &request.flink_checkpoints);
+        apply_flink_checkpoint_updates(state, &request.flink_checkpoints);
         let mut results = Vec::with_capacity(request.records.len());
         let mut accepted_count = 0usize;
         let mut failed_count = 0usize;
@@ -410,7 +440,7 @@ impl TemporalEngine {
         let now = now_unix_ms();
 
         for (index, record) in request.records.into_iter().enumerate() {
-            let durable_duplicate = durable_kafka_duplicate(&state, &record.source);
+            let durable_duplicate = durable_kafka_duplicate(state, &record.source);
             let batch_duplicate = validation.duplicate_indexes.contains(&index);
             if batch_duplicate || durable_duplicate {
                 if durable_duplicate && !batch_duplicate {
@@ -458,7 +488,7 @@ impl TemporalEngine {
                 });
             if response.status.ok {
                 accepted_count += 1;
-                commit_kafka_offset(&mut state, &record.source, now);
+                commit_kafka_offset(state, &record.source, now);
             } else {
                 failed_count += 1;
                 dead_letters.push(IngestionDeadLetter {
@@ -501,8 +531,7 @@ impl TemporalEngine {
             .dead_letter_total
             .saturating_add(dead_letters.len() as u64);
         state.dead_letters.extend(dead_letters.clone());
-        state.stats.max_kafka_lag = compute_max_kafka_lag(&state, &request.kafka_high_watermarks);
-        let state_persist_status = persist_ingestion_state(&self.ingestion_dir(), &state);
+        state.stats.max_kafka_lag = compute_max_kafka_lag(state, &request.kafka_high_watermarks);
         IngestionBatchReport {
             status,
             accepted_count,
@@ -515,22 +544,46 @@ impl TemporalEngine {
             kafka_offsets: state.kafka_offsets.values().cloned().collect(),
             flink_checkpoints: state.flink_checkpoints.values().cloned().collect(),
             max_kafka_lag: state.stats.max_kafka_lag,
-            state_persist_status,
+            state_persist_status: Status::ok(),
             results,
         }
     }
 
     pub fn ingest_stream(&self, request: IngestionStreamRequest) -> IngestionStreamReport {
+        let _writer = self.ingestion_writer.lock().expect("ingestion writer lock poisoned");
         let mut blockers = Vec::new();
         if request.stream_id.is_empty() {
             blockers.push("stream_id_required".to_string());
         }
-        let mut state = load_ingestion_state(&self.ingestion_dir()).unwrap_or_default();
+        let root = self.ingestion_dir();
+        let mut state = match load_ingestion_state(&root) {
+            Ok(state) => state,
+            Err(status) => {
+                let failed_count = request.records.len();
+                blockers.push(status.code.clone());
+                return IngestionStreamReport {
+                    stream_id: request.stream_id,
+                    start_sequence: request.start_sequence,
+                    attempted_count: 0,
+                    accepted_count: 0,
+                    failed_count,
+                    duplicate_count: 0,
+                    backpressure_rejected_count: 0,
+                    backpressure_active: false,
+                    committed_sequence: request.start_sequence.saturating_sub(1),
+                    state_persist_status: status.clone(),
+                    batch_report: failed_ingestion_batch(status, failed_count),
+                    ready: false,
+                    blockers,
+                };
+            }
+        };
         let previous_sequence = state
             .stream_commits
             .get(&request.stream_id)
             .map(|commit| commit.committed_sequence);
         let now = now_unix_ms();
+        let mut sequences = Vec::new();
         let mut eligible_records = Vec::new();
         let mut duplicate_count = 0usize;
         let mut backpressure_rejected_count = 0usize;
@@ -576,32 +629,31 @@ impl TemporalEngine {
                 continue;
             }
             accepted_for_execution = accepted_for_execution.saturating_add(1);
-            eligible_records.push((sequence, record));
+            sequences.push(sequence);
+            eligible_records.push(record);
         }
 
-        let state_persist_status = persist_ingestion_state(&self.ingestion_dir(), &state);
-        let batch_report = self.ingest_batch(IngestionBatchRequest {
-            records: eligible_records
-                .iter()
-                .map(|(_, record)| record.clone())
-                .collect(),
-            stop_on_error: request.stop_on_error,
-            kafka_high_watermarks: request.kafka_high_watermarks,
-            flink_checkpoints: request.flink_checkpoints,
-        });
+        let mut batch_report = self.ingest_batch_into_state(
+            IngestionBatchRequest {
+                records: eligible_records,
+                stop_on_error: request.stop_on_error,
+                kafka_high_watermarks: request.kafka_high_watermarks,
+                flink_checkpoints: request.flink_checkpoints,
+            },
+            &mut state,
+        );
 
         let mut committed_sequence = previous_sequence.unwrap_or(request.start_sequence);
         if previous_sequence.is_none() && batch_report.accepted_count == 0 {
             committed_sequence = request.start_sequence.saturating_sub(1);
         }
-        for ((sequence, _), result) in eligible_records.iter().zip(batch_report.results.iter()) {
+        for (sequence, result) in sequences.into_iter().zip(&batch_report.results) {
             if result.status.ok {
-                committed_sequence = committed_sequence.max(*sequence);
+                committed_sequence = committed_sequence.max(sequence);
             }
         }
-        let mut final_state = load_ingestion_state(&self.ingestion_dir()).unwrap_or_default();
         if batch_report.accepted_count > 0 || previous_sequence.is_some() {
-            final_state.stream_commits.insert(
+            state.stream_commits.insert(
                 request.stream_id.clone(),
                 IngestionStreamCommitState {
                     stream_id: request.stream_id.clone(),
@@ -610,11 +662,9 @@ impl TemporalEngine {
                 },
             );
         }
-        let final_persist_status = persist_ingestion_state(&self.ingestion_dir(), &final_state);
+        let state_persist_status = persist_ingestion_state(&root, &state);
+        batch_report.state_persist_status = state_persist_status.clone();
         if !state_persist_status.ok {
-            blockers.push("stream_preflight_state_persist_failed".to_string());
-        }
-        if !final_persist_status.ok {
             blockers.push("stream_commit_state_persist_failed".to_string());
         }
         if backpressure_rejected_count > 0 {
@@ -642,11 +692,7 @@ impl TemporalEngine {
             backpressure_rejected_count,
             backpressure_active: backpressure_rejected_count > 0,
             committed_sequence,
-            state_persist_status: if final_persist_status.ok {
-                state_persist_status
-            } else {
-                final_persist_status
-            },
+            state_persist_status,
             batch_report,
             ready: blockers.is_empty(),
             blockers,
@@ -887,6 +933,32 @@ fn validate_ingestion_batch(records: &[IngestionRecord]) -> IngestionValidationR
     }
 }
 
+pub(crate) fn ingestion_dir(index_dir: &Path) -> PathBuf {
+    let index_log = index_dir.join("indexlogs");
+    if crate::served_storage::is_served(&index_log) {
+        return index_log.join("ingestion");
+    }
+    index_dir.join("ingestion")
+}
+
+pub(crate) fn import_local_ingestion_state(index_dir: &Path) -> std::io::Result<()> {
+    let shared = ingestion_state_path(&ingestion_dir(index_dir));
+    match crate::served_storage::metadata(&shared) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let legacy = ingestion_state_path(&index_dir.join("ingestion"));
+    let bytes = match fs::read(legacy) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let state = decode_ingestion_state(&bytes)
+        .map_err(|status| std::io::Error::new(std::io::ErrorKind::InvalidData, status.message))?;
+    crate::engine::atomic_write_bytes(&shared, &encode_ingestion_state(&state))
+}
+
 fn ingestion_state_path(root: &Path) -> PathBuf {
     root.join("state.json")
 }
@@ -1095,7 +1167,7 @@ fn decode_ingestion_state(bytes: &[u8]) -> Result<DurableIngestionState, Status>
 
 fn load_ingestion_state(root: &Path) -> Result<DurableIngestionState, Status> {
     let path = ingestion_state_path(root);
-    match fs::read(&path) {
+    match crate::served_storage::read(&path) {
         Ok(bytes) => decode_ingestion_state(&bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Ok(DurableIngestionState::default())
@@ -1248,6 +1320,15 @@ fn encode_ingestion_state(state: &DurableIngestionState) -> Vec<u8> {
 }
 
 fn persist_ingestion_state(root: &Path, state: &DurableIngestionState) -> Status {
+    if crate::served_storage::is_served(root) {
+        return match crate::engine::atomic_write_bytes(
+            &ingestion_state_path(root),
+            &encode_ingestion_state(state),
+        ) {
+            Ok(()) => Status::ok(),
+            Err(error) => Status::error("ingestion_state_io", error.to_string()),
+        };
+    }
     if let Err(err) = fs::create_dir_all(root) {
         return Status::error("ingestion_state_io", err.to_string());
     }

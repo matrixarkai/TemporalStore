@@ -171,6 +171,7 @@ impl LocalRaftWal {
                         owner_shard_id: slab.owner_shard_id,
                     })
                     .collect(),
+                log_tail: image.log_tail.clone(),
             };
             let bytes = compress_state_image(prost::Message::encode_to_vec(&message));
             let tmp = path.with_extension("tmp");
@@ -261,6 +262,7 @@ impl LocalRaftWal {
                     owner_shard_id: slab.owner_shard_id,
                 })
                 .collect(),
+            log_tail: message.log_tail,
         });
         snapshot.state_image_externalized = false;
         Ok(())
@@ -820,6 +822,8 @@ impl LocalRaftWal {
         };
         // Keep the same node owner across recovery so old waiters cannot append through a
         // detached mutex. A staged completion from the old incarnation may report, not prune.
+        #[cfg(test)]
+        node_cursor_tests::before_recovery_owner_lock();
         let mut state = owner.lock().expect("raft wal node cursor poisoned");
         let retired = state.cursor.take();
         state.incarnation = Arc::new(());
@@ -1432,6 +1436,12 @@ mod node_cursor_tests {
     thread_local! {
         static AFTER_OWNER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         static BEFORE_BARRIER: RefCell<Option<Box<dyn FnOnce() -> io::Result<()>>>> = RefCell::new(None);
+        static BEFORE_RECOVERY_OWNER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn before_recovery_owner_lock() {
+        let hook = BEFORE_RECOVERY_OWNER_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook { hook(); }
     }
 
     pub(super) fn after_owner_lock() {
@@ -1530,6 +1540,36 @@ mod node_cursor_tests {
         assert_eq!(wal.segment_report(403, 1).unwrap(), before);
         for (path, expected) in bytes { assert_eq!(fs::read(path).unwrap(), expected); }
         assert_eq!(LocalRaftWal::new(dir.path()).load_node(403, 1).unwrap().unwrap(), record);
+    }
+
+    #[test]
+    fn a_follower_append_takes_its_barrier_outside_the_cluster_lock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            dir.path(), 414, [1, 2, 3], RaftConfig::default(),
+        ).unwrap();
+        cluster.set_alive(2, false).unwrap();
+        cluster.propose(Command::StringSet {
+            key: "follower-append".to_owned(), value: vec![5; 16],
+        }).unwrap();
+        cluster.set_alive(2, true).unwrap();
+        let request = cluster.build_append_entries_request(2).unwrap();
+        assert_eq!(request.entries.len(), 1);
+        // 0 = hook never ran, 1 = the cluster lock was free at the barrier, 2 = it was held.
+        let seen = Arc::new(AtomicU64::new(0));
+        let observed = seen.clone();
+        let probe = cluster.clone();
+        let _clear = ClearBarrier;
+        BEFORE_BARRIER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            let free = probe.inner.try_write().is_ok();
+            observed.store(if free { 1 } else { 2 }, Ordering::SeqCst);
+            Ok(())
+        })));
+        let response = cluster.receive_append_entries(request).unwrap();
+        assert!(response.success);
+        assert_eq!(seen.load(Ordering::SeqCst), 1,
+            "the follower's durability barrier must run with the cluster lock released");
     }
 
     #[test]
@@ -1757,7 +1797,9 @@ mod node_cursor_tests {
             let state = owner.lock().unwrap();
             let wal_ref = &wal;
             let worker = scope.spawn(move || {
-                entered_tx.send(()).unwrap();
+                BEFORE_RECOVERY_OWNER_LOCK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || entered_tx.send(()).unwrap()));
+                });
                 done_tx.send(wal_ref.recover_node_segmented(406, 1)).unwrap();
             });
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();

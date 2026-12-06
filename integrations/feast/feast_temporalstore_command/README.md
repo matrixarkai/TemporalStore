@@ -1,10 +1,10 @@
 # TemporalStore as a Feast online store — over the native command surface
 
 A [Feast](https://github.com/feast-dev/feast) **online store** that talks to a
-TemporalStore data node over its own command surface: binary
-shared-field `POST /batch_hash_multi_set_msgpack` writes and
-compact `POST /batch_hash_multi_get_compact_msgpack` reads, with compatible
-shared-field and command-batch routing for augmented writes and older nodes.
+TemporalStore data node over its own command surface: protobuf
+shared-field `POST /batch_hash_multi_set_protobuf` writes and
+`POST /batch_hash_multi_get_protobuf` reads, with command-batch routing for
+augmented writes and older nodes.
 
 The latest-value path supports bounded writes and reads, timestamp-conditioned
 updates, TTL, and async Feast calls. Optional history and aggregate queries use
@@ -35,7 +35,7 @@ an online store, which is the normal arrangement; nothing here replaces
 ## Install and configure
 
 ```bash
-pip install feast msgpack 'aiohttp>=3.9,<4'
+pip install feast 'aiohttp>=3.9,<4'
 export PYTHONPATH="$PWD/integrations/feast${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -83,7 +83,7 @@ to want. It costs three things this one does not:
 2. **One HTTP round trip per Redis command.** `serve_redis_proxy` issues one
    `/execute` per command it decodes, so a pipelined `HMGET` over N entities
    becomes N sequential round trips. This package groups entity reads into
-   bounded `/batch_hash_multi_get_msgpack` requests.
+   bounded `/batch_hash_multi_get_protobuf` requests.
 3. **A byte-encoding workaround.** Feast's Redis store names a hash field by
    the 4-byte little-endian murmur3 of `"{view}:{feature}"` — arbitrary bytes.
    A hash field on the command surface is a `String`, so this package uses the
@@ -206,14 +206,13 @@ deduplication and protobuf plan within each serving request. Different alias
 maps remain separate. The plan is discarded after the request, so later calls
 cannot reuse stale entity values or row positions.
 
-`online_read` over N entity keys uses ordered binary
-`/batch_hash_multi_get_compact_msgpack` requests and responses bounded by key
+`online_read` over N entity keys uses ordered protobuf
+`/batch_hash_multi_get_protobuf` requests and responses bounded by key
 count and encoded request bytes. The projection is encoded once per batch
 instead of repeating every feature field beside every entity key. Successful
 responses carry one top-level status, positional value rows, and sparse indexed
 errors instead of one status and response tag per entity. Nodes without the
-compact route are detected once per client and use
-`/batch_hash_multi_get_msgpack`, `/batch_execute_msgpack`, or `/batch_execute`.
+route are detected once per client and use `/batch_execute`.
 The answers are positional; a short answer is refused
 rather than zipped, because a missing slot would shift every value onto the
 wrong feature and read downstream as a stale feature rather than as an error.
@@ -247,7 +246,7 @@ writes accepted rows, and arms their optional key expiry under one shard guard;
 stale rows neither write data nor refresh their expiry. This removes the
 timestamp-read round trip and a separate expiry command from the common TTL
 materialization path. Mixed feature layouts and writes augmented with history
-or teardown tracking use bounded binary `/batch_write_msgpack` command batches.
+or teardown tracking use bounded `/batch_write` command batches.
 When TTL is configured, each hash write in those batches carries its own
 expiry; it does not need a second command for the same entity.
 A batched timestamp read also serves augmented writes, mixed layouts, older-node

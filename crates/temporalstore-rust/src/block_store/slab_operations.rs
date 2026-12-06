@@ -40,6 +40,17 @@ pub(super) struct ReadGuard { owner: Arc<Owner>, store: usize, slab: u64, genera
 impl ReadGuard {
     pub(super) fn generation(&self) -> u64 { self.generation }
 
+    #[cfg(test)]
+    pub(super) fn durable_token(&self, store: &BlockStore, slab: u64) -> Option<String> {
+        let state = self.owner.state.lock().expect("slab operation state poisoned");
+        match &state.binding {
+            durable_namespace::Binding::Root { token } if self.current_root(&state, store, slab) => {
+                Some(token.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn current_root(&self, state: &State, store: &BlockStore, slab: u64) -> bool {
         self.store == store.store_id() && self.slab == slab
             && state.active == 0 && state.readers != 0
@@ -53,7 +64,11 @@ impl ReadGuard {
         self.current_root(&state, store, slab)
     }
 
-    pub(super) fn require_open_root(&self, store: &BlockStore, file: &crate::served_storage::StorageFile) -> Result<(), BlockStoreError> {
+    pub(super) fn verify_open_root(
+        &self,
+        store: &BlockStore,
+        file: &crate::served_storage::StorageFile,
+    ) -> Result<(String, crate::served_storage::StorageMetadata), BlockStoreError> {
         let token = {
             let state = self.owner.state.lock().expect("slab operation state poisoned");
             if !self.current_root(&state, store, self.slab) {
@@ -68,7 +83,10 @@ impl ReadGuard {
             };
             token.clone()
         };
-        durable_namespace::require_open_alias(&store.read_view.root, self.slab, &token, file)
+        let metadata = durable_namespace::verified_open_alias_metadata(
+            &store.read_view.root, self.slab, &token, file,
+        )?;
+        Ok((token, metadata))
     }
 }
 
@@ -458,8 +476,7 @@ mod tests {
         assert!(!matches!(old_called.try_recv(), Ok(())));
         assert_eq!(store.read(&b).unwrap(), b"new");
         assert_eq!(store.exported_slab_owner(id).unwrap(), Some(42));
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&b).unwrap(), b"new");
         assert_eq!(reopened.exported_slab_owner(id).unwrap(), Some(42));
     }
@@ -504,8 +521,7 @@ mod tests {
         assert_eq!(store.read(&address).unwrap(), b"admitted old");
         assert_eq!(store.exported_slab_owner(id).unwrap(), Some(41));
         assert_eq!(store.read_slab(8).unwrap(), b"new default");
-        drop(store);
-        let reopened = BlockStore::new(root.path());
+        let reopened = store.reopen_adopting_for_test();
         assert_eq!(reopened.read(&address).unwrap(), b"admitted old");
         assert_eq!(reopened.exported_slab_owner(id).unwrap(), Some(41));
         assert_eq!(reopened.read_slab(8).unwrap(), b"new default");
@@ -814,13 +830,13 @@ mod tests {
             let (before_manifest, before_namespace) = before.unwrap();
             let (after_manifest, after_namespace) = read_manifest();
             let id = address.block_slab_id();
-            let before_row = before_manifest.slabs.iter().find(|row| row.block_slab_id == id)
-                .expect("peer roll must publish its descriptor before purge resumes");
-            let after_row = after_manifest.slabs.iter().find(|row| row.block_slab_id == id)
-                .expect("purge manifest must retain the peer descriptor");
-            assert_eq!(before_row.owner_shard_id, Some(42));
-            assert_eq!(after_row.owner_shard_id, before_row.owner_shard_id);
-            assert_eq!(after_row.state, before_row.state);
+            // The peer's row is shard 42's: it is in the shard's meta and never in the store's
+            // manifest, which keeps only the peer's binding.
+            assert!(before_manifest.slabs.iter().all(|row| row.block_slab_id != id));
+            assert!(after_manifest.slabs.iter().all(|row| row.block_slab_id != id));
+            let meta_row = store.shard_slab_catalog(42).into_iter().find(|row| row.block_slab_id == id)
+                .expect("the peer roll's row is in its shard's meta");
+            assert_eq!(meta_row.owner_shard_id, Some(42));
             let binding = after_namespace.current.get(&id).expect("peer root binding");
             assert_eq!(Some(binding), before_namespace.current.get(&id));
             let durable_namespace::Binding::Root { token } = binding else {
@@ -838,8 +854,7 @@ mod tests {
                 && row.state == BlockStoreSlabState::Purged));
             assert_eq!(store.read(&address).unwrap(), b"after roll");
             assert_eq!(store.read_slab(1).unwrap(), b"survivor exact bytes");
-            drop(store);
-            let reopened = BlockStore::new(root.path());
+            let reopened = store.reopen_adopting_for_test();
             assert_eq!(reopened.read(&address).unwrap(), b"after roll");
             assert_eq!(reopened.exported_slab_owner(address.block_slab_id()).unwrap(), Some(42));
             assert_eq!(reopened.read_slab(1).unwrap(), b"survivor exact bytes");
@@ -1125,6 +1140,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let id = 40_000;
+        store.install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: 4096, logical_bytes: 4096, owner_shard_id: Some(7),
+            ..Default::default()
+        }]).unwrap();
+        assert!(!slab_path(root.path(), id).exists(), "the slab must not be fetched for this test");
+        let listed = store.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == id)
+            .expect("the lazy slab is listed");
+        assert_eq!(listed.state, BlockStoreSlabState::Sealed);
+        assert_eq!(listed.owner_shard_id, Some(7), "an imported slab is reported as the importing shard's");
+        // Nothing that selects slabs reads that attribution before the fetch.
+        assert!(
+            !store.shard_slab_ids(7).contains(&id),
+            "an unfetched lazy slab entered the shard's owned set: {:?}", store.shard_slab_ids(7)
+        );
+        let pick = store.pick_reclaim_victim(7, 10_000);
+        assert_eq!(pick.victim, None, "an unfetched lazy slab was picked for reclaim: {pick:?}");
+        assert_eq!(pick.gate.logical_bytes, 0, "an unfetched lazy slab was counted in the shard's gate: {pick:?}");
+    }
+
+    #[test]
+    fn a_lazy_slab_joins_the_shards_owned_set_once_it_is_fetched() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let (address, bytes) = owned_source_bytes(root.path(), 7, b"fetched payload");
+        let id = address.block_slab_id();
+        store.install_lazy_checkpoint_slabs(&[LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: bytes.len() as u64, logical_bytes: bytes.len() as u64,
+            owner_shard_id: Some(7), ..Default::default()
+        }]).unwrap();
+        assert!(!store.shard_slab_ids(7).contains(&id), "an unfetched lazy slab is not yet the shard's own");
+        store.attach_shared_slab_source(Arc::new(TestProvider {
+            bytes, owner: Some(7), ready: None, release: None,
+        }));
+        store.ensure_slab_present(id).unwrap();
+        assert!(
+            store.shard_slab_ids(7).contains(&id),
+            "a fetched lazy slab must join the shard's owned set, or lazy restore exempts it from reclaim for good: {:?}",
+            store.shard_slab_ids(7)
+        );
+        let listed = store.slab_descriptors().into_iter().find(|slab| slab.block_slab_id == id).unwrap();
+        assert_eq!(listed.owner_shard_id, Some(7));
+    }
+
+    #[test]
     fn a_known_lazy_descriptor_still_attempts_checked_capture_without_fetching() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());
@@ -1136,15 +1199,9 @@ mod tests {
         assert!(!store.has_shared_slab_source());
         assert_eq!(store.catalog().slabs.get(&id).unwrap().state, BlockStoreSlabState::Sealed);
         let owner = store.slab_operations.owner(id);
-        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let observed = reached.clone();
-        HOOK.with(|slot| *slot.borrow_mut() = Some(("before_owner_wait", Box::new(move |captured| {
-            assert_eq!(captured, id);
-            observed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }))));
+        // A capture is a read guard and never waits for the slab's owner, so it is refused at
+        // once: the slab has no published root incarnation to read.
         let result = store.capture_slab_read(id);
-        HOOK.with(|slot| { slot.borrow_mut().take(); });
-        assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(result, Err(BlockStoreError::SlabReadUnavailable { .. })));
         assert!(Arc::ptr_eq(&owner, &store.slab_operations.owner(id)));
         assert!(store.catalog().read_pins.is_empty());
@@ -1162,28 +1219,13 @@ mod tests {
         assert_ne!(store.current_block_slab_id(), id);
         assert!(matches!(store.catalog().namespace.current.get(&id),
             Some(durable_namespace::Binding::Root { .. })));
-        let observer = store.clone();
-        let (entered, ready) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        let capture = std::thread::spawn(move || {
-            HOOK.with(|slot| *slot.borrow_mut() = Some(("before_owner_wait", Box::new(move |captured| {
-                assert_eq!(captured, id);
-                entered.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(15)).unwrap();
-            }))));
-            observer.capture_slab_read(id)
-        });
-        if let Err(error) = ready.recv_timeout(Duration::from_secs(5)) {
-            let _ = release.send(());
-            let _ = capture.join();
-            panic!("capture did not reach ticket admission: {error}");
-        }
+        // A capture never waits for the slab's owner, so the failed replacement runs first and the
+        // capture that follows meets its uncertain outcome and must be refused, not certified.
         ERROR.with(|slot| slot.set(Some("install_directory_sync")));
         let replacement = store.install_slab(id, b"replacement root bytes");
         ERROR.with(|slot| slot.set(None));
         let bytes = std::fs::read(slab_path(root.path(), id));
-        release.send(()).unwrap();
-        let result = capture.join().unwrap();
+        let result = store.capture_slab_read(id);
         assert!(replacement.is_err());
         assert_eq!(bytes.unwrap(), b"replacement root bytes");
         assert!(matches!(result, Err(BlockStoreError::SlabReadUnavailable { .. })));

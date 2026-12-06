@@ -61,8 +61,8 @@ impl BackgroundFlush {
 impl Drop for BackgroundFlush {
     fn drop(&mut self) {
         let workers: Vec<_> = {
-            let streams = self.streams.handles.read().expect("index stream registry poisoned");
-            streams.values().filter_map(|handle| handle.flush.get()?.close()).collect()
+            let snapshot = self.streams.handles.read().expect("published Index stream table");
+            snapshot.values().filter_map(|handle| handle.flush.get()?.close()).collect()
         };
         if workers.iter().any(|worker| worker.thread().id() == thread::current().id()) {
             // A tracing subscriber can release the last store on a worker.
@@ -139,7 +139,7 @@ impl StreamFlush {
     }
 
     fn flush(&self, shard: ShardId, writer: &Mutex<IndexLogInner>) -> bool {
-        let mut inner = match writer.try_lock() {
+        let inner = match writer.try_lock() {
             Ok(inner) => inner,
             Err(std::sync::TryLockError::WouldBlock) => return true,
             Err(std::sync::TryLockError::Poisoned(_)) => return false,
@@ -149,7 +149,7 @@ impl StreamFlush {
             let _ = pause.arrived.send(());
             let _ = pause.resume.recv_timeout(Duration::from_secs(10));
         }
-        let result = flush_queued_locked(&mut inner);
+        let (inner, result) = flush_queued(writer, inner);
         drop(inner);
         if let Err(error) = result {
             tracing::error!(shard, %error, "index log batch write failed; it will be retried");

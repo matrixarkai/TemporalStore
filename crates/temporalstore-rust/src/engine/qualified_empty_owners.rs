@@ -121,10 +121,19 @@ impl Prepared {
     }
 }
 
-pub(super) fn normalize_selected(image: &mut ShardState, selected: &BTreeSet<u32>) -> Prepared {
+pub(super) fn normalize_selected(
+    image: &mut ShardState,
+    selected: &BTreeSet<u32>,
+) -> (Prepared, std::collections::BTreeMap<u32, Vec<String>>) {
     let prepared = prepare(image, selected, true);
+    // A retired owner still needs a key snapshot to erase its prior durable state.
+    let retired_keys = prepared
+        .ids
+        .iter()
+        .map(|&bucket| (bucket, image.dirty_objects.keys_in_bucket(bucket)))
+        .collect();
     drop(prepared.retire_matching(image));
-    prepared
+    (prepared, retired_keys)
 }
 
 /// Only the selected, verified covered image; never call after logical suffix replay.

@@ -28,6 +28,9 @@ pub mod snapshot_probe;
 #[cfg(test)]
 pub(crate) mod test_fs;
 
+#[cfg(test)]
+pub(crate) mod test_clock;
+
 // Tests only, and only under the `alloc-probe` feature. RSS cannot resolve a per-request
 // allocation change -- 71% of the proxy's resident memory was measured as allocator retention
 // rather than live data -- so memory claims about a request path need the allocations counted
@@ -60,11 +63,14 @@ pub mod flush_gate;
 pub mod memory_trim;
 pub mod engine;
 pub mod env_flag;
+pub mod hash_lane_wire;
 pub mod http;
 pub mod index_log;
 pub mod ingestion;
 pub mod llm_context;
 pub mod durable_log;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod ceph_store;
 pub(crate) mod served_storage;
 pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;
@@ -89,6 +95,7 @@ pub mod telemetry;
 pub mod types;
 pub mod fault;
 pub mod wal;
+pub mod served_roots;
 /// What an append costs per record and what a replay costs per log -- tests only.
 #[cfg(test)]
 mod wal_batch_roll;
@@ -268,7 +275,7 @@ pub const START_ROUTING_BUCKET_ENV_NAMES: &[&str] =
 pub const END_ROUTING_BUCKET_ENV_NAMES: &[&str] =
     &["TS_SHARD_END_ROUTING_BUCKET", "TS_SHARD_END_ROUTING_SLOT"];
 
-pub use index_log::{IndexLogRecord, IndexLogStats, LocalIndexLogStore};
+pub use index_log::{IndexLogStats, LocalIndexLogStore};
 pub use ingestion::{
     dead_letter_export_report, flink_production_checkpoint_handshake_report,
     ingestion_readiness_report, kafka_consumer_group_runtime_report,
