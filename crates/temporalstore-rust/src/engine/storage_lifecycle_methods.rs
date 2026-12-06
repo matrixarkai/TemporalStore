@@ -987,9 +987,9 @@ impl TemporalEngine {
         // shard's current WAL sequence although it wrote only the buckets it selected, so right
         // after one this read 0 while buckets it left were still dirty -- and with the byte arm
         // also reading 0, `dump_gate_delays` held the last of them for good. A dirty bucket with a
-        // placed claim owes every record from that claim on, its own included. The larger of the
-        // two figures is taken, so this is never below what the stamp alone said; with no claim
-        // placed (only claim-0 buckets dirty) it is the stamp, as before.
+        // placed claim owes every record from that claim on, its own included. Complete placed
+        // claims describe the current debt even when retained pages outlive a manifest. An
+        // incomplete or unknown claim inventory keeps the conservative stamp fallback.
         let undumped_since_stamp = current_wal_sequence.saturating_sub(latest_dump_wal_sequence);
         let undumped_since_claim = dirty_claims
             .values()
@@ -1000,7 +1000,17 @@ impl TemporalEngine {
             .unwrap_or(0);
         #[cfg(test)]
         let undumped_since_claim = if planted_exclusive_claim_count() { 0 } else { undumped_since_claim };
-        let undumped_wal_records = undumped_since_stamp.max(undumped_since_claim);
+        let complete_placed_claims = !dirty_claims.is_empty()
+            && dirty_claims.len() == dirty_bucket_count
+            && dirty_claims.values().all(|(wal, _)| *wal > 0);
+        // A retained page is not undumped merely because its manifest was pruned.
+        let undumped_wal_records = if dirty_bucket_count == 0 && !shard_has_dirty_objects {
+            0
+        } else if complete_placed_claims {
+            undumped_since_claim
+        } else {
+            undumped_since_stamp.max(undumped_since_claim)
+        };
         let explicit_buckets = !request.selected_dump_buckets.is_empty();
         // Durable bytes that are UNDUMPED, not the log's size. `persistent_bytes` is the whole
         // log across every segment, so a log that is large but fully dumped cleared this

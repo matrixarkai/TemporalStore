@@ -736,7 +736,9 @@ impl TemporalEngine {
             // which stays the lowest placement of the whole image, and a proof that what it rewrites is
             // bound to its frames. A bucket it does not select was proven by the dump that wrote it.
             // Re-reading every resident frame of the shard on each dump was the cost of a dump round.
-            let scope = (completion.is_some() && !bulk_capture).then_some(&selected_buckets);
+            // Empty at the Dump API means every bucket, whereas an empty proof scope means none.
+            let scope = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
+                .then_some(&selected_buckets);
             let proof = self.read_local_dump_wal_dependencies_scoped(
                 shard_id,
                 wal_sequence,

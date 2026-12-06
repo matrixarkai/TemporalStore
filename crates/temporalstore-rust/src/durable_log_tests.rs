@@ -51,6 +51,212 @@ fn quiet() -> LogOptions {
     LogOptions { flush_interval: None, ..LogOptions::default() }
 }
 
+#[test]
+fn file_stream_writers_leave_the_directory_and_other_streams_free() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(FileSegments::new(dir.path()));
+    let fence = LogFence::default();
+    for key in ["a/segment-0000000001.dat", "b/segment-0000000001.dat"] {
+        files.install(&fence, key, b"start").unwrap();
+        files.append(key, b"-one").unwrap();
+    }
+    let (stream, slot) = files.writer_slot("a/segment-0000000001.dat").unwrap();
+    assert_eq!(stream, Path::new("a"));
+    std::thread::scope(|scope| {
+        let held = slot.lock().unwrap();
+        let (same_done, same_result) = mpsc::channel();
+        let same_files = files.clone();
+        let same = scope.spawn(move || {
+            let result = same_files.append("a/segment-0000000001.dat", b"-two");
+            same_done.send(()).unwrap();
+            result
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&slot) != 3 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(Arc::strong_count(&slot), 3, "the same-stream append captured its actual slot");
+        assert!(files.writer.try_lock().is_ok(), "no stream waiter retains the directory");
+        let (peer_done, peer_result) = mpsc::channel();
+        let peer_files = files.clone();
+        let peer = scope.spawn(move || {
+            let result = peer_files.append("b/segment-0000000001.dat", b"-two")
+                .and_then(|_| peer_files.read("b/segment-0000000001.dat", 0, 13));
+            peer_done.send(result).unwrap();
+        });
+        assert_eq!(peer_result.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(), b"start-one-two");
+        assert!(matches!(same_result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(held);
+        same_result.recv_timeout(Duration::from_secs(3)).unwrap();
+        same.join().unwrap().unwrap();
+        peer.join().unwrap();
+    });
+    assert_eq!(files.read("a/segment-0000000001.dat", 0, 13).unwrap(), b"start-one-two");
+    assert!(files.writer_slot("./a/segment-0000000002.dat").is_ok_and(|(_, same)| Arc::ptr_eq(&same, &slot)));
+    let writers = files.writer.lock().unwrap();
+    assert_eq!(writers.len(), 2, "one cache for each live stream, not one shared current file");
+    assert!(writers.values().all(|slot| slot.lock().unwrap().current.is_some()));
+    drop(writers);
+    drop(slot);
+    drop(files);
+    let reopened = FileSegments::new(dir.path());
+    for key in ["a/segment-0000000001.dat", "b/segment-0000000001.dat"] {
+        assert_eq!(reopened.read(key, 0, 13).unwrap(), b"start-one-two");
+    }
+}
+
+#[test]
+fn file_stream_replacement_invalidates_its_cached_descriptor_and_keeps_the_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileSegments::new(dir.path());
+    let fence = LogFence::default();
+    let a = "a/segment-0000000001.dat";
+    let b = "b/segment-0000000001.dat";
+    files.install(&fence, a, b"old").unwrap();
+    files.install(&fence, b, b"peer").unwrap();
+    files.append(b, b"-one").unwrap();
+    files.append(a, b"-tail").unwrap();
+    files.install(&fence, a, b"new").unwrap();
+    assert_eq!(files.append(a, b"-suffix").unwrap(), 10);
+    assert_eq!(files.read(a, 0, 10).unwrap(), b"new-suffix");
+    assert_eq!(files.read(b, 0, 8).unwrap(), b"peer-one");
+    files.append(b, b"-two").unwrap();
+    drop(files);
+    let reopened = FileSegments::new(dir.path());
+    assert_eq!(reopened.read(a, 0, 10).unwrap(), b"new-suffix");
+    assert_eq!(reopened.read(b, 0, 12).unwrap(), b"peer-one-two");
+}
+
+#[test]
+fn file_stream_seal_delete_and_missing_appends_do_not_leave_writer_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileSegments::new(dir.path());
+    let fence = LogFence::default();
+    let a = "a/segment-0000000001.dat";
+    let b = "b/segment-0000000001.dat";
+    for key in [a, b] {
+        files.install(&fence, key, b"kept").unwrap();
+        files.append(key, b"-one").unwrap();
+    }
+    let other = FileSegments::new(dir.path());
+    other.seal(&fence, a).unwrap();
+    assert!(files.append(a, b"forbidden through the cached descriptor").is_err());
+    files.seal(&fence, a).unwrap();
+    assert!(files.append(a, b"forbidden").is_err());
+    assert_eq!(files.read(a, 0, 8).unwrap(), b"kept-one");
+    files.delete(&fence, a).unwrap();
+    assert!(files.append(a, b"not recreated").is_err());
+    assert!(files.len(a).is_err());
+    for missing in 0..256 {
+        assert!(files.append(&format!("missing-{missing}/segment-0000000001.dat"), b"absent").is_err());
+    }
+    assert_eq!(files.writer.lock().unwrap().len(), 1, "only the peer stream retains a writer");
+    files.append(b, b"-two").unwrap();
+    assert_eq!(files.read(b, 0, 12).unwrap(), b"kept-one-two");
+}
+
+#[test]
+fn file_stream_idle_cleanup_keeps_waiters_and_reaps_the_last_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(FileSegments::new(dir.path()));
+    for round in 0..128 {
+        let key = format!("missing-{round}/segment-0000000001.dat");
+        let (stream, first) = files.writer_slot(&key).unwrap();
+        let second = first.clone();
+        let weak = Arc::downgrade(&first);
+        assert_eq!(weak.strong_count(), 3);
+        files.retire_idle_writer(&stream, first);
+        assert_eq!(weak.strong_count(), 2, "directory plus the actual waiting operation");
+        assert!(files.writer.lock().unwrap().get(&stream).is_some_and(|entry| Arc::ptr_eq(entry, &second)));
+        files.retire_idle_writer(&stream, second);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(files.writer.lock().unwrap().is_empty());
+    }
+    for round in 0..128 {
+        let key = format!("racing-{round}/segment-0000000001.dat");
+        let (stream, first) = files.writer_slot(&key).unwrap();
+        let second = first.clone();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let a = files.clone();
+            let name = stream.clone();
+            let start = &start;
+            scope.spawn(move || { start.wait(); a.retire_idle_writer(&name, first); });
+            start.wait();
+            files.retire_idle_writer(&stream, second);
+        });
+        assert!(files.writer.lock().unwrap().is_empty(), "both completed miss operations must be reaped");
+    }
+}
+
+#[test]
+fn file_stream_append_retries_a_failed_installed_directory_barrier_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = FileSegments::new(dir.path());
+    let fence = LogFence::default();
+    let key = "a/segment-0000000001.dat";
+    files.directory_sync_failures.store(2, std::sync::atomic::Ordering::SeqCst);
+    let error = files.install(&fence, key, b"head").unwrap_err();
+    assert!(matches!(error, LogError::Io { ref detail, .. } if detail == "injected stream directory sync failure"));
+    assert_eq!(files.read(key, 0, 4).unwrap(), b"head", "rename really happened before the failure");
+    let error = files.append(key, b"not yet").unwrap_err();
+    assert!(matches!(error, LogError::Io { ref detail, .. } if detail == "injected stream directory sync failure"));
+    assert_eq!(files.len(key).unwrap(), 4, "failed retry writes no payload");
+    let (_, slot) = files.writer_slot(key).unwrap();
+    assert!(slot.lock().unwrap().directory_dirty);
+    files.append(key, b"-durable").unwrap();
+    assert!(!slot.lock().unwrap().directory_dirty);
+    assert_eq!(files.read(key, 0, 12).unwrap(), b"head-durable");
+    drop(slot);
+    drop(files);
+    assert_eq!(FileSegments::new(dir.path()).read(key, 0, 12).unwrap(), b"head-durable");
+}
+
+#[test]
+fn file_stream_stale_idle_cleanup_preserves_a_later_directory_barrier() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| { cell.borrow_mut().take(); });
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let files = Arc::new(FileSegments::new(dir.path()));
+    let key = "a/segment-0000000001.dat";
+    let arrived = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook_arrived = arrived.clone();
+    let installing = files.clone();
+    let _reset = Reset;
+    BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            hook_arrived.set(true);
+            installing.directory_sync_failures.store(2, std::sync::atomic::Ordering::SeqCst);
+            let error = installing.install(&LogFence::default(), key, b"head").unwrap_err();
+            assert!(matches!(error, LogError::Io { ref detail, .. }
+                if detail == "injected stream directory sync failure"));
+            assert_eq!(installing.read(key, 0, 4).unwrap(), b"head");
+            let (_, slot) = installing.writer_slot(key).unwrap();
+            assert!(slot.lock().unwrap().directory_dirty);
+        }));
+    });
+    // The real missing append observes idle, releases its guard, then the hook
+    // performs the later failed install before this append retires its slot.
+    assert!(files.append(key, b"missing before install").is_err());
+    assert!(arrived.get(), "the actual idle retirement boundary was reached");
+    assert_eq!(files.writer.lock().unwrap().len(), 1, "pending namespace work remains owned");
+    let error = files.append(key, b"must not bypass the barrier").unwrap_err();
+    assert!(matches!(error, LogError::Io { ref detail, .. }
+        if detail == "injected stream directory sync failure"));
+    assert_eq!(files.len(key).unwrap(), 4, "failed barrier retry writes no payload");
+    assert_eq!(files.append(key, b"-durable").unwrap(), 12);
+    let (_, slot) = files.writer_slot(key).unwrap();
+    assert!(!slot.lock().unwrap().directory_dirty);
+    drop(slot);
+    drop(files);
+    assert_eq!(FileSegments::new(dir.path()).read(key, 0, 12).unwrap(), b"head-durable");
+}
+
 fn payload(i: usize) -> Vec<u8> {
     // Sizes that hit the fast path, the slow path, padding and multi-block records.
     let size = match i % 5 {
@@ -298,6 +504,133 @@ fn a_read_only_follower_reads_what_the_writer_made_durable() {
         written.extend(write(&writer, 3));
         follower.import_tail(&writer.export_tail()).unwrap();
         assert_eq!(follower.records(0, u64::MAX).unwrap(), written, "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_refuses_changed_layout_without_changing_its_view() {
+    on_both(|store, logs| {
+        let writer = logs.open_log(&LogFence::default(), "checked/", quiet()).unwrap();
+        let first = writer.append_durable(b"first").unwrap();
+        let follower = logs.open_log(&LogFence::default(), "checked/",
+            LogOptions { read_only: true, ..quiet() }).unwrap();
+        let before = follower.export_tail();
+        let second = writer.append_durable(b"second").unwrap();
+        let valid = writer.export_tail();
+        for changed in 0..4 {
+            let mut bad = valid.clone();
+            match changed {
+                0 => bad.segments.last_mut().unwrap().data_start += 1,
+                1 => bad.segments.last_mut().unwrap().start_offset += 1,
+                2 => bad.segments.last_mut().unwrap().end_offset = bad.durable_length + 1,
+                _ => bad.truncated_offset = bad.durable_length + 1,
+            }
+            assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}: {changed}");
+            assert_eq!(follower.export_tail(), before, "{store}: {changed}");
+            assert_eq!(follower.read_record(first).unwrap(), b"first", "{store}");
+            assert!(follower.read_record(second).is_err(), "{store}");
+        }
+        follower.import_tail(&valid).unwrap();
+        assert_eq!(follower.read_record(second).unwrap(), b"second", "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_preserves_segment_history_across_real_rolls() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: BLOCK_SIZE as u64, ..quiet() };
+        let writer = logs.open_log(&LogFence::default(), "rolled/", options.clone()).unwrap();
+        let first_bytes = vec![0x31; 2 * BLOCK_SIZE + 17];
+        let first = writer.append_durable(&first_bytes).unwrap();
+        let follower = logs.open_log(&LogFence::default(), "rolled/",
+            LogOptions { read_only: true, ..options }).unwrap();
+        let second_bytes = vec![0x72; 2 * BLOCK_SIZE + 19];
+        let second = writer.append_durable(&second_bytes).unwrap();
+        let next = writer.export_tail();
+        assert!(next.segments.len() >= 2, "{store}: real rollover required");
+        assert_ne!(next.segments.last().unwrap().id, follower.export_tail().segments.last().unwrap().id, "{store}");
+        let before = follower.export_tail();
+        let mut bad = next.clone();
+        bad.segments[0].data_start += 1;
+        assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
+        assert_eq!(follower.export_tail(), before, "{store}");
+        follower.import_tail(&next).unwrap();
+        assert_eq!(follower.read_record(first).unwrap(), first_bytes, "{store}");
+        assert_eq!(follower.read_record(second).unwrap(), second_bytes, "{store}");
+        let third = writer.append_durable(b"third").unwrap();
+        follower.import_tail(&writer.export_tail()).unwrap();
+        assert_eq!(follower.read_record(third).unwrap(), b"third", "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_does_not_lower_a_durable_truncation_mark() {
+    on_both(|store, logs| {
+        let writer = logs.open_log(&LogFence::default(), "truncated/", quiet()).unwrap();
+        writer.append_durable(b"prefix").unwrap();
+        writer.truncate_before(1).unwrap();
+        let bytes = vec![0x53; 2 * BLOCK_SIZE + 31];
+        let retained = writer.append_durable(&bytes).unwrap();
+        let durable = writer.export_tail();
+        assert!(durable.truncated_offset > 0, "{store}: writer committed an actual truncation");
+        let follower = logs.open_log(&LogFence::default(), "truncated/",
+            LogOptions { read_only: true, ..quiet() }).unwrap();
+        let before = follower.export_tail();
+        assert!(before.truncated_offset > 0, "{store}: actual durable truncation required");
+        assert_eq!(before.truncated_offset, durable.truncated_offset, "{store}");
+        let mut bad = writer.export_tail();
+        bad.truncated_offset = 0;
+        assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
+        assert_eq!(follower.export_tail(), before, "{store}");
+        assert_eq!(follower.read_record(retained).unwrap(), bytes, "{store}");
+        writer.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "truncated/", quiet()).unwrap();
+        assert_eq!(reopened.export_tail().truncated_offset, durable.truncated_offset, "{store}");
+        assert_eq!(reopened.read_record(retained).unwrap(), bytes, "{store}");
+        let next = reopened.append_durable(b"continued").unwrap();
+        follower.import_tail(&reopened.export_tail()).unwrap();
+        assert_eq!(follower.export_tail().truncated_offset, durable.truncated_offset, "{store}");
+        assert_eq!(follower.read_record(retained).unwrap(), bytes, "{store}");
+        assert_eq!(follower.read_record(next).unwrap(), b"continued", "{store}");
+    });
+}
+
+#[test]
+fn follower_tail_restore_refuses_a_checksummed_header_that_replaces_history() {
+    on_both(|store, logs| {
+        let options = LogOptions { max_segment_bytes: BLOCK_SIZE as u64, ..quiet() };
+        let writer = logs.open_log(&LogFence::default(), "history/", options.clone()).unwrap();
+        let bytes = vec![0x64; 2 * BLOCK_SIZE + 17];
+        let first = writer.append_durable(&bytes).unwrap();
+        writer.append_durable(&bytes).unwrap();
+        let follower = logs.open_log(&LogFence::default(), "history/",
+            LogOptions { read_only: true, ..options }).unwrap();
+        let before = follower.export_tail();
+        let last = before.segments.last().unwrap();
+        let mut header = follower.inner.lock().header.clone();
+        assert!(!header.data_blobs.is_empty(), "{store}: actual history required");
+        header.data_blobs.push(BlobInfo {
+            blob_id: last.id, start_offset: last.start_offset, blob_start_offset: last.data_start,
+            blob_end_offset: last.data_start + before.durable_length - last.start_offset,
+            end_offset: before.durable_length, truncated_offset: before.truncated_offset,
+            ..BlobInfo::default()
+        });
+        header.data_blobs[0].blob_start_offset += 1;
+        header.blob_id = last.id + 1;
+        header.blob_name = segment_name(header.blob_id).into_bytes();
+        header.start_offset = before.durable_length;
+        let name = follower.inner.key(&segment_name(header.blob_id));
+        let head = header_block(header.clone());
+        logs.storage().install(&LogFence::default(), &name, &head).unwrap();
+        // Decode the real stored header, including its valid checksum and computed header extent.
+        let (decoded, data_start) = follower.inner.read_header(&name).unwrap();
+        let mut segments: Vec<_> = decoded.data_blobs.iter().map(Inner::segment_from_info).collect();
+        segments.push(LogSegment { id: decoded.blob_id, start_offset: decoded.start_offset,
+            data_start, end_offset: before.durable_length });
+        let bad = LogTail { segments, ..before.clone() };
+        assert!(matches!(follower.import_tail(&bad), Err(LogError::Corrupt { .. })), "{store}");
+        assert_eq!(follower.export_tail(), before, "{store}");
+        assert_eq!(follower.read_record(first).unwrap(), bytes, "{store}");
     });
 }
 
