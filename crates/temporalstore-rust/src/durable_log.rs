@@ -43,6 +43,10 @@ use crate::stream_format::{
     BlockFooter, BLOCK_SIZE, FOOTER_SIZE, MAGIC, PROTO_HEADER_SIZE, VERSION,
 };
 
+#[path = "durable_log_buffer.rs"]
+mod pending_buffer;
+use pending_buffer::PendingBytes;
+
 
 
 
@@ -94,9 +98,9 @@ pub struct LogOptions {
     pub reclaim_min_age: Duration,
     /// ... and the truncation mark is at least this far past its end.
     pub reclaim_min_gap: u64,
-    /// Buffered records are flushed by a background loop this often (`None`: commit only).
+    /// Buffered records are flushed this often (`None` disables the periodic timer).
     pub flush_interval: Option<Duration>,
-    /// An append flushes inline once this much is buffered.
+    /// An append schedules a flush once the first record-delimited prefix reaches this size.
     pub flush_batch_bytes: usize,
 }
 
@@ -129,6 +133,12 @@ pub struct DurableLogs {
 }
 
 impl DurableLogs {
+    /// Use an explicitly configured shared backend with the existing segment and log code.
+    /// This does not change environment selection or the local Raft storage path.
+    pub fn with_shared_object_store(store: Arc<dyn ObjectStore>, prefix: &str) -> Self {
+        Self::new(SegmentStorage::SharedObject(ObjectSegments::new(store, prefix)))
+    }
+
     pub fn new(storage: SegmentStorage) -> Self {
         Self { storage: Arc::new(storage) }
     }
@@ -444,9 +454,23 @@ struct State {
     /// `buffer` always starts at `durable.length`. Zero: no flush in flight.
     inflight: usize,
     inflight_end: Position,
-    buffer: Vec<u8>,
+    /// Reserves the sole flusher while its continuation is queued on the executor.
+    continuation_scheduled: Option<Position>,
+    buffer: PendingBytes,
+    delimiters: std::collections::VecDeque<Position>,
     /// Published together; readers retain the immutable directory without copying every entry.
     segments: Arc<[LogSegment]>,
+}
+
+impl State {
+    fn flush_end(&self) -> Position {
+        self.delimiters.front().copied().unwrap_or(self.incoming)
+    }
+
+    fn flush_size(&self) -> usize {
+        usize::try_from(self.flush_end().length - self.durable.length)
+            .expect("a flush prefix belongs to the buffered address range")
+    }
 }
 
 struct InstalledSegment {
@@ -477,6 +501,8 @@ struct Inner {
     /// A test holds the storage append open here, outside the state lock.
     #[cfg(test)]
     append_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    continuation_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     roll_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -518,12 +544,16 @@ fn open_log(
             durable: Position::default(),
             inflight: 0,
             inflight_end: Position::default(),
-            buffer: Vec::new(),
+            continuation_scheduled: None,
+            buffer: PendingBytes::default(),
+            delimiters: std::collections::VecDeque::new(),
             segments: Arc::from([]),
         }),
         flushed: Condvar::new(),
         #[cfg(test)]
         append_gate: Mutex::new(None),
+        #[cfg(test)]
+        continuation_gate: Mutex::new(None),
         #[cfg(test)]
         roll_gate: Mutex::new(None),
         #[cfg(test)]
@@ -539,6 +569,8 @@ fn open_log(
         inner.load_read_only()?;
     } else {
         inner.load_writer()?;
+        // Initialize the existing executor outside stream state and storage guards.
+        let _ = object_runtime();
         if let Some(interval) = interval {
             spawn_flush_loop(Arc::downgrade(&inner), interval);
         }
@@ -547,23 +579,28 @@ fn open_log(
 }
 
 /// Buffered records are flushed this often even if nobody commits, so a record nobody
-/// commits still reaches the store within one interval. It ends when the log is dropped or closed.
+/// commits is periodically offered to storage. It ends when the log is dropped or closed.
 fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
-    std::thread::Builder::new()
-        .name("log-flush".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            let Some(inner) = inner.upgrade() else { return };
-            let state = inner.lock();
-            if state.close_state != CloseState::Open {
-                return;
+    object_runtime().spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            {
+                let Some(inner) = inner.upgrade() else { return };
+                let state = match inner.state.try_lock() {
+                    Ok(state) => state,
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("log state poisoned"),
+                };
+                if state.close_state != CloseState::Open {
+                    return;
+                }
+                if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0
+                    && state.continuation_scheduled.is_none() {
+                    inner.schedule_ready_flush(state);
+                }
             }
-            if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0 {
-                let target = state.incoming.length;
-                let _ = inner.flush(state, target);
-            }
-        })
-        .expect("the log flush thread starts");
+        }
+    });
 }
 
 impl Inner {
@@ -822,16 +859,57 @@ impl Inner {
     /// for it and looks again, and leads the next one if its bytes were not covered. The bytes in
     /// flight stay at the front of `buffer` until published, so a reader of the tail still sees
     /// them. Sealing and installing a successor uses the same in-flight reservation off-lock.
-    fn flush<'a>(&'a self, mut state: MutexGuard<'a, State>, mut target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+    fn flush<'a>(self: &'a Arc<Self>, state: MutexGuard<'a, State>, target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+        self.flush_until(state, target, false, None)
+    }
+
+    fn schedule_ready_flush(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
+        state.continuation_scheduled = Some(state.flush_end());
+        let inner = Arc::clone(self);
+        let owner = ScheduledFlushGuard { inner: Arc::clone(self), armed: true };
+        drop(state);
+        // One task drains the ready tail. It owns the reservation even while queued;
+        // no thread is created per commit, and object futures run on the async workers.
+        object_runtime().spawn_blocking(move || {
+            let mut owner = owner;
+            #[cfg(test)]
+            {
+                let gate = inner.continuation_gate.lock().expect("gate poisoned").clone();
+                if let Some(gate) = gate { gate(); }
+            }
+            let mut state = inner.lock();
+            let end = state.continuation_scheduled.take().expect("the worker owns its queued prefix");
+            if state.stale || state.close_state == CloseState::Closed {
+                owner.armed = false;
+                inner.flushed.notify_all();
+                return;
+            }
+            let (_state, _result) = inner.flush_until(state, end.length, true, Some(end));
+            owner.armed = false;
+            inner.flushed.notify_all();
+        });
+    }
+
+    fn flush_until<'a>(self: &'a Arc<Self>, mut state: MutexGuard<'a, State>, mut target: u64,
+        drain_ready: bool, mut reserved_end: Option<Position>) -> (MutexGuard<'a, State>, LogResult<()>) {
         let mut failures = 0_usize;
         loop {
+            if state.durable.length >= target {
+                if !drain_ready && !state.stale && state.close_state == CloseState::Open && state.inflight == 0
+                    && state.continuation_scheduled.is_none() && !state.buffer.is_empty()
+                    && state.flush_size() >= self.options.flush_batch_bytes {
+                    self.schedule_ready_flush(state);
+                    return (self.lock(), Ok(()));
+                }
+                return (state, Ok(()));
+            }
             if state.stale {
                 return (state, Err(LogError::Stale));
             }
-            if state.durable.length >= target || state.buffer.is_empty() {
+            if state.buffer.is_empty() {
                 return (state, Ok(()));
             }
-            if state.inflight > 0 {
+            if state.inflight > 0 || state.continuation_scheduled.is_some() {
                 #[cfg(test)]
                 self.waiting_flushes.fetch_add(1, std::sync::atomic::Ordering::Release);
                 state = self.flushed.wait(state).expect("log state poisoned");
@@ -839,7 +917,9 @@ impl Inner {
                 self.waiting_flushes.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 continue;
             }
-            let size = state.buffer.len();
+            let end = reserved_end.take().unwrap_or_else(|| state.flush_end());
+            let size = usize::try_from(end.length - state.durable.length)
+                .expect("the reserved prefix belongs to the buffered address range");
             let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
             let written_since_header = state.segment_physical - data_start;
             let roll = (state.roll_required || failures > 0 || (written_since_header > 0
@@ -849,9 +929,11 @@ impl Inner {
                     durable: state.durable, data_start,
                 });
             state.inflight = size;
-            state.inflight_end = state.incoming;
+            state.inflight_end = end;
             let key = state.segment_key.clone();
-            let bytes = state.buffer.clone();
+            let physical_start = state.segment_physical;
+            let bytes = state.buffer.copy_range(0, size)
+                .expect("the selected flush prefix remains buffered");
             drop(state);
             // If the append panics, the flush in flight must still end, or every waiter hangs.
             let in_flight = InflightGuard { inner: self, armed: true };
@@ -883,7 +965,18 @@ impl Inner {
                     gate();
                 }
             }
-            let result = self.append_to_storage(key, &bytes);
+            let physical_start = installed.as_ref().map_or(physical_start, |segment| segment.physical);
+            let result = match physical_start.checked_add(size as u64) {
+                Some(expected_end) => self.append_to_storage(key, &bytes).and_then(|actual_end| {
+                    if actual_end == expected_end {
+                        Ok(actual_end)
+                    } else {
+                        Err(fenced(key, format!(
+                            "append ended at {actual_end}, not the reserved physical end {expected_end}")))
+                    }
+                }),
+                None => Err(fenced(key, "the reserved physical append range overflows")),
+            };
             let mut in_flight = in_flight;
             in_flight.armed = false;
             state = self.lock();
@@ -893,19 +986,22 @@ impl Inner {
             }
             state.inflight = 0;
             match result {
-                Ok(_) => {
+                Ok(actual_end) => {
                     state.roll_required = false;
                     let end = state.inflight_end;
                     let crossed = state.durable.length / BS != end.length / BS;
                     let truncated = if crossed { end.truncated } else { state.durable.truncated };
                     state.durable = Position { truncated, ..end };
-                    state.segment_physical += size as u64;
-                    state.buffer.drain(..size);
+                    state.segment_physical = actual_end;
+                    state.buffer.consume(size);
+                    while state.delimiters.front().is_some_and(|point| point.length <= end.length) {
+                        state.delimiters.pop_front();
+                    }
                     failures = 0;
-                    // Bytes buffered during the flush that already make a full batch go out now:
-                    // nothing else would send them when no flush loop runs.
-                    if state.buffer.len() >= self.options.flush_batch_bytes {
-                        target = target.max(state.incoming.length);
+                    // Only the background owner extends its drain. A commit retains
+                    // its captured endpoint even when a later prefix is ready.
+                    if drain_ready && state.flush_size() >= self.options.flush_batch_bytes {
+                        target = target.max(state.flush_end().length);
                     }
                     self.flushed.notify_all();
                 }
@@ -917,6 +1013,7 @@ impl Inner {
                 }
                 Err(error) => {
                     state.roll_required = true;
+                    reserved_end = Some(state.inflight_end);
                     self.flushed.notify_all();
                     failures += 1;
                     if failures >= FLUSH_ATTEMPTS {
@@ -937,6 +1034,19 @@ impl Inner {
         }
         let header = record_header(size, record_crc);
         let block_offset = (state.incoming.length % BS) as usize;
+        let framed = header.len() + size;
+        let padding = if block_offset + header.len() + FOOTER_SIZE > BLOCK_SIZE {
+            BLOCK_SIZE - block_offset
+        } else {
+            0
+        };
+        let room = if padding > 0 {
+            BLOCK_SIZE - FOOTER_SIZE
+        } else {
+            BLOCK_SIZE - FOOTER_SIZE - block_offset
+        };
+        let footers = framed.saturating_sub(room).div_ceil(BLOCK_SIZE - FOOTER_SIZE);
+        state.buffer.start_record(padding + framed + footers * FOOTER_SIZE);
         let id;
         if header.len() + size + block_offset <= BLOCK_SIZE - FOOTER_SIZE {
             id = state.incoming.length;
@@ -955,6 +1065,11 @@ impl Inner {
             id = self.frame_across_blocks(state, &all, header.len() + size);
         }
         state.incoming.sequence += 1;
+        let previous = state.delimiters.back().map_or(state.durable.length, |point| point.length);
+        if state.incoming.length - previous >= BS {
+            let point = state.incoming;
+            state.delimiters.push_back(point);
+        }
         id
     }
 
@@ -965,7 +1080,7 @@ impl Inner {
         let mut block_end = block_offset;
         if block_offset + header_len + FOOTER_SIZE > BLOCK_SIZE {
             let pad = BLOCK_SIZE - block_offset - FOOTER_SIZE;
-            state.buffer.extend(std::iter::repeat_n(0_u8, pad));
+            state.buffer.append_zeros(pad);
             state.incoming.length += pad as u64;
             block_offset = BLOCK_SIZE - FOOTER_SIZE;
             id = state.incoming.length.div_ceil(BS) * BS;
@@ -1175,6 +1290,23 @@ struct InflightGuard<'a> {
     armed: bool,
 }
 
+struct ScheduledFlushGuard {
+    inner: Arc<Inner>,
+    armed: bool,
+}
+
+impl Drop for ScheduledFlushGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.continuation_scheduled = None;
+            state.stale = true;
+            self.inner.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.inner.flushed.notify_all();
+        }
+    }
+}
+
 struct CloseGuard<'a> {
     inner: &'a Inner,
     armed: bool,
@@ -1317,12 +1449,14 @@ impl RecordReader<'_> {
     }
 
     /// Read `len` payload bytes starting at `at`, skipping footers; returns the bytes and the
-    /// offset after them.
-    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64)> {
+    /// offset after them and greatest truncation mark in the checked footers.
+    fn read_spanning(&mut self, mut at: u64, len: usize) -> LogResult<(Vec<u8>, u64, u64)> {
         let mut out = Vec::with_capacity(len);
+        let mut truncated = 0;
         while out.len() < len {
             if at % BS == BS - FS {
-                decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                let footer = decode_footer(&self.read(at, FOOTER_SIZE)?)?;
+                truncated = truncated.max(footer.truncated_offset);
                 at += FS;
                 continue;
             }
@@ -1331,7 +1465,7 @@ impl RecordReader<'_> {
             out.extend(self.read(at, take)?);
             at += take as u64;
         }
-        Ok((out, at))
+        Ok((out, at, truncated))
     }
 
     fn header_at(&mut self, at: u64) -> LogResult<Option<(u32, u32, u64)>> {
@@ -1358,7 +1492,7 @@ impl RecordReader<'_> {
         if body + u64::from(length) > self.limit {
             return Ok(None);
         }
-        let (payload, next) = self.read_spanning(body, length as usize)?;
+        let (payload, next, _) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
             return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
@@ -1396,7 +1530,7 @@ impl RecordReader<'_> {
             return Ok(false);
         }
         let header_bytes = self.read(at, (body - at) as usize)?;
-        let (payload, next) = self.read_spanning(body, length as usize)?;
+        let (payload, next, truncated) = self.read_spanning(body, length as usize)?;
         if stream_crc(0, &payload) != crc {
             return Err(corrupt(format!("record at {at}"), "checksum does not match"));
         }
@@ -1417,6 +1551,7 @@ impl RecordReader<'_> {
             cursor += take as u64;
         }
         position.block_crc = block_crc;
+        position.truncated = position.truncated.max(truncated);
         position.length = next;
         position.sequence += 1;
         Ok(true)
@@ -1438,6 +1573,8 @@ impl DurableLog {
         self.inner.fenced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Buffer a record and schedule any ready prefix without waiting for storage.
+    /// `commit` is the durability and asynchronous-error boundary.
     pub fn append_parts(&self, parts: &[&[u8]]) -> LogResult<u64> {
         if self.inner.options.read_only {
             return Err(LogError::ReadOnly);
@@ -1450,10 +1587,9 @@ impl DurableLog {
             return Err(LogError::Stale);
         }
         let id = self.inner.frame(&mut state, parts);
-        if state.buffer.len() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
-            let target = state.incoming.length;
-            let (_state, result) = self.inner.flush(state, target);
-            result?;
+        if state.flush_size() >= self.inner.options.flush_batch_bytes && state.inflight == 0
+            && state.continuation_scheduled.is_none() {
+            self.inner.schedule_ready_flush(state);
         }
         Ok(id)
     }
@@ -1511,10 +1647,14 @@ impl DurableLog {
             } else {
                 let start = usize::try_from(id - durable)
                     .map_err(|_| corrupt(&self.inner.name, "record offset does not fit in memory"))?;
-                let available = state.buffer.get(start..)
+                let available_len = state.buffer.len().checked_sub(start)
                     .ok_or_else(|| corrupt(&self.inner.name, "buffered record offset is absent"))?;
-                let probe = &available[..available.len().min(9)];
-                let (length, _) = read_varint32(probe, 0)
+                let mut probe = [0_u8; 9];
+                let probe_len = available_len.min(probe.len());
+                if !state.buffer.copy_into(start, &mut probe[..probe_len]) {
+                    return Err(corrupt(&self.inner.name, "buffered record header is absent"));
+                }
+                let (length, _) = read_varint32(&probe[..probe_len], 0)
                     .ok_or_else(|| corrupt(&self.inner.name, "record length is incomplete"))?;
                 // This is only a copy bound. The existing reader still checks framing and CRC
                 // off-lock. Include header, every possible crossed footer, and the final block's
@@ -1525,10 +1665,12 @@ impl DurableLog {
                 let full = FULL_TAIL_SNAPSHOT_FOR_PLANT.with(std::cell::Cell::get);
                 #[cfg(not(test))]
                 let full = false;
-                let (available, tail_start) = if full { (state.buffer.as_slice(), durable) } else { (available, id) };
-                let copied = available.len().min(usize::try_from(span).unwrap_or(usize::MAX));
-                let copied = if full { available.len() } else { copied };
-                let tail = available[..copied].to_vec();
+                let (offset, available_len, tail_start) = if full {
+                    (0, state.buffer.len(), durable)
+                } else { (start, available_len, id) };
+                let copied = if full { available_len } else { available_len.min(usize::try_from(span).unwrap_or(usize::MAX)) };
+                let tail = state.buffer.copy_range(offset, copied)
+                    .ok_or_else(|| corrupt(&self.inner.name, "buffered record span is absent"))?;
                 #[cfg(test)]
                 self.inner.tail_snapshot_bytes.fetch_add(tail.len(), std::sync::atomic::Ordering::Relaxed);
                 (Arc::clone(&state.segments), tail_start + copied as u64, tail, tail_start, incoming)
@@ -1583,10 +1725,75 @@ impl DurableLog {
         if !self.inner.options.read_only {
             return Err(corrupt(&self.inner.name, "a writer does not adopt another writer's tail"));
         }
+        let last = match tail.segments.last() {
+            Some(last) => last,
+            None if tail.durable_length == 0 && tail.truncated_offset == 0 => return Ok(()),
+            None => return Err(corrupt(&self.inner.name, "a nonempty tail needs a segment")),
+        };
+        let cached = {
+            let state = self.inner.lock();
+            if tail.durable_length < state.durable.length {
+                return Ok(());
+            }
+            (state.header.blob_id == last.id).then(|| (state.header.clone(),
+                state.segments.last().map(|segment| segment.data_start).unwrap_or(0)))
+        };
+        // A new segment's header is immutable. Opening it must not hold the reader's state lock.
+        let key = self.inner.key(&segment_name(last.id));
+        let (header, data_start) = match cached {
+            Some(cached) => cached,
+            None => self.inner.read_header(&key)?,
+        };
         let mut state = self.inner.lock();
         if tail.durable_length < state.durable.length {
             return Ok(());
         }
+        if tail.truncated_offset < state.durable.truncated || tail.truncated_offset > tail.durable_length {
+            return Err(corrupt(&self.inner.name, "the imported truncation coordinate is invalid"));
+        }
+        if header.blob_id != last.id || header.blob_name.as_slice() != segment_name(last.id).as_bytes()
+            || header.start_offset != last.start_offset || data_start != last.data_start
+            || last.start_offset > tail.durable_length
+            || (last.end_offset != u64::MAX && last.end_offset != tail.durable_length)
+            || tail.segments.len() != header.data_blobs.len() + 1
+        {
+            return Err(corrupt(&self.inner.name, "the imported tail does not match its segment header"));
+        }
+        let mut previous = None;
+        for (segment, info) in tail.segments.iter().zip(&header.data_blobs) {
+            if *segment != Inner::segment_from_info(info)
+                || segment.start_offset > segment.end_offset
+                || previous.is_some_and(|(id, end)| id >= segment.id || end != segment.start_offset)
+            {
+                return Err(corrupt(&self.inner.name, "the imported segment history is inconsistent"));
+            }
+            previous = Some((segment.id, segment.end_offset));
+        }
+        if previous.is_some_and(|(id, end)| id >= last.id || end != last.start_offset) {
+            return Err(corrupt(&self.inner.name, "the imported tail is disconnected from its history"));
+        }
+        if state.header.blob_id == header.blob_id {
+            if state.header != header {
+                return Err(corrupt(&self.inner.name, "the current segment header changed"));
+            }
+        } else {
+            if header.blob_id <= state.header.blob_id
+                || header.start_record_sequence < state.header.start_record_sequence
+            {
+                return Err(corrupt(&self.inner.name, "the imported segment header regresses"));
+            }
+            let skipped = header.data_blobs.first().map_or(0, |first|
+                state.header.data_blobs.partition_point(|info| info.blob_id < first.blob_id));
+            let overlap = &state.header.data_blobs[skipped..];
+            if !header.data_blobs.starts_with(overlap) {
+                return Err(corrupt(&self.inner.name, "the imported header replaces existing history"));
+            }
+        }
+        let physical = data_start.checked_add(tail.durable_length - last.start_offset)
+            .ok_or_else(|| corrupt(&self.inner.name, "the imported segment extent overflows"))?;
+        state.header = header;
+        state.segment_key = key;
+        state.segment_physical = physical;
         state.segments = tail.segments.clone().into();
         state.durable.length = tail.durable_length;
         state.durable.truncated = tail.truncated_offset;
@@ -1645,6 +1852,7 @@ const SEGMENT_TMP_SUFFIX: &str = ".tmp";
 pub enum SegmentStorage {
     Files(FileSegments),
     MatrixObject(ObjectSegments),
+    SharedObject(ObjectSegments),
 }
 
 macro_rules! each_storage {
@@ -1652,6 +1860,7 @@ macro_rules! each_storage {
         match $self {
             SegmentStorage::Files($store) => $call,
             SegmentStorage::MatrixObject($store) => $call,
+            SegmentStorage::SharedObject($store) => $call,
         }
     };
 }
@@ -1711,10 +1920,27 @@ fn fence_matches(current: &[u8], expected: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 const O_SYNC: i32 = 0o4010000;
 
+#[derive(Default)]
+struct StreamFileWriter {
+    current: Option<(String, File)>,
+    /// A segment rename still awaiting its containing-directory barrier.
+    directory_dirty: bool,
+}
+
+type StreamFileWriterSlot = Mutex<StreamFileWriter>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_IDLE_FILE_WRITER_RETIRE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub struct FileSegments {
     root: PathBuf,
-    /// The segment being appended to stays open between appends.
-    writer: Mutex<HashMap<String, File>>,
+    /// One current segment per stream. The directory never covers file I/O.
+    writer: Mutex<HashMap<PathBuf, Arc<StreamFileWriterSlot>>>,
+    #[cfg(test)]
+    directory_sync_failures: std::sync::atomic::AtomicUsize,
 }
 
 /// Held for the duration of one fenced operation.
@@ -1725,11 +1951,71 @@ struct FenceGuard {
 
 impl FileSegments {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), writer: Mutex::new(HashMap::new()) }
+        Self { root: root.into(), writer: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            directory_sync_failures: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     fn path(&self, key: &str) -> PathBuf {
         self.root.join(key)
+    }
+
+    fn writer_slot(&self, key: &str) -> LogResult<(PathBuf, Arc<StreamFileWriterSlot>)> {
+        let path = Path::new(key);
+        if path.file_name().is_none() || path.components().any(|part| matches!(part,
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+        {
+            return Err(io_error(key, "a segment key must be relative and contain no parent traversal"));
+        }
+        let stream: PathBuf = path.parent().unwrap_or_else(|| Path::new("")).components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_))).collect();
+        let slot = self.writer.lock().expect("segment writer map poisoned")
+            .entry(stream.clone()).or_insert_with(|| Arc::new(Mutex::new(StreamFileWriter::default()))).clone();
+        Ok((stream, slot))
+    }
+
+    /// All operation aliases are counted under the same directory lock. A waiter keeps its
+    /// slot installed; an idle closer drops the last cached descriptor after unlocking.
+    fn retire_idle_writer(&self, stream: &Path, slot: Arc<StreamFileWriterSlot>) {
+        #[cfg(test)]
+        BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        let mut writers = self.writer.lock().expect("segment writer map poisoned");
+        if writers.get(stream).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+            if Arc::strong_count(&slot) != 2 {
+                // The directory and another operation still own this slot. Release this
+                // disposable alias before a second finisher can inspect the count.
+                drop(slot);
+                return;
+            }
+            // Idleness was sampled before releasing the operation guard. A later
+            // operation may have installed a writer or left a directory barrier owed.
+            let idle = slot.try_lock().map(|writer| {
+                writer.current.is_none() && !writer.directory_dirty
+            }).unwrap_or(false);
+            if !idle {
+                drop(slot);
+                return;
+            }
+            let retired = writers.remove(stream);
+            drop(writers);
+            drop(retired);
+            drop(slot);
+            return;
+        }
+        drop(writers);
+        drop(slot);
+    }
+
+    fn settle_writer_directory(&self, key: &str, writer: &mut StreamFileWriter) -> LogResult<()> {
+        if writer.directory_dirty {
+            self.sync_dir(&self.path(key))?;
+            writer.directory_dirty = false;
+        }
+        Ok(())
     }
 
     fn lock(&self, file: &File) -> LogResult<()> {
@@ -1766,6 +2052,13 @@ impl FileSegments {
     }
 
     fn sync_dir(&self, path: &Path) -> LogResult<()> {
+        #[cfg(test)]
+        if self.directory_sync_failures.fetch_update(
+            std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
+            |remaining| remaining.checked_sub(1),
+        ).is_ok() {
+            return Err(io_error("directory barrier", "injected stream directory sync failure"));
+        }
         if let Some(parent) = path.parent() {
             File::open(parent)
                 .and_then(|dir| dir.sync_all())
@@ -1776,7 +2069,7 @@ impl FileSegments {
 
     fn open_append(path: &Path) -> std::io::Result<File> {
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options.append(true);
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1807,36 +2100,67 @@ impl FileSegments {
 
     pub fn install(&self, fence: &LogFence, key: &str, head: &[u8]) -> LogResult<()> {
         let _guard = self.check_fence(fence)?;
+        let (stream, slot) = self.writer_slot(key)?;
+        let mut writer = slot.lock().expect("stream file writer poisoned");
         let path = self.path(key);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| io_error(parent.display().to_string(), error))?;
-        }
-        let tmp = path.with_extension(SEGMENT_TMP_SUFFIX.trim_start_matches('.'));
-        let mut file = File::create(&tmp).map_err(|error| io_error(tmp.display().to_string(), error))?;
-        file.write_all(head)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| io_error(tmp.display().to_string(), error))?;
-        fs::rename(&tmp, &path).map_err(|error| io_error(path.display().to_string(), error))?;
-        self.sync_dir(&path)
+        let result = (|| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| io_error(parent.display().to_string(), error))?;
+            }
+            let tmp = path.with_extension(SEGMENT_TMP_SUFFIX.trim_start_matches('.'));
+            let mut file = File::create(&tmp).map_err(|error| io_error(tmp.display().to_string(), error))?;
+            file.write_all(head)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| io_error(tmp.display().to_string(), error))?;
+            // A cached descriptor must not survive replacement of its path.
+            if writer.current.as_ref().is_some_and(|(current, _)| current == key) {
+                writer.current.take();
+            }
+            fs::rename(&tmp, &path).map_err(|error| io_error(path.display().to_string(), error))?;
+            writer.directory_dirty = true;
+            self.settle_writer_directory(key, &mut writer)
+        })();
+        let idle = writer.current.is_none() && !writer.directory_dirty;
+        drop(writer);
+        if idle { self.retire_idle_writer(&stream, slot); }
+        result
     }
 
     pub fn append(&self, key: &str, bytes: &[u8]) -> LogResult<u64> {
         let path = self.path(key);
-        let mut open = self.writer.lock().expect("segment writer map poisoned");
-        if !open.contains_key(key) {
-            open.clear();
-            let file = Self::open_append(&path).map_err(|error| io_error(path.display().to_string(), error))?;
-            open.insert(key.to_string(), file);
-        }
-        let file = open.get_mut(key).expect("just inserted");
-        let result = file.write_all(bytes).and_then(|()| file.metadata().map(|meta| meta.len()));
-        match result {
-            Ok(len) => Ok(len),
-            Err(error) => {
-                open.remove(key);
-                Err(io_error(path.display().to_string(), error))
+        let (stream, slot) = self.writer_slot(key)?;
+        let mut open = slot.lock().expect("stream file writer poisoned");
+        let result = (|| {
+            self.settle_writer_directory(key, &mut open)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let metadata = fs::metadata(&path).map_err(|error| io_error(path.display().to_string(), error))?;
+                if metadata.permissions().mode() & 0o200 == 0 {
+                    return Err(io_error(path.display().to_string(), "the segment is sealed"));
+                }
             }
+            if open.current.as_ref().map_or(true, |(current, _)| current != key) {
+                let file = Self::open_append(&path).map_err(|error| io_error(path.display().to_string(), error))?;
+                open.current = Some((key.to_string(), file));
+            }
+            let file = &mut open.current.as_mut().expect("just inserted").1;
+            let result = file.write_all(bytes).and_then(|()| file.metadata().map(|meta| meta.len()));
+            match result {
+                Ok(len) => Ok(len),
+                Err(error) => {
+                    open.current.take();
+                    Err(io_error(path.display().to_string(), error))
+                }
+            }
+        })();
+        if result.is_err() && open.current.as_ref().is_some_and(|(current, _)| current == key) {
+            open.current.take();
         }
+        let idle = open.current.is_none() && !open.directory_dirty;
+        drop(open);
+        if idle { self.retire_idle_writer(&stream, slot); }
+        result
     }
 
     pub fn read(&self, key: &str, offset: u64, len: usize) -> LogResult<Vec<u8>> {
@@ -1859,21 +2183,37 @@ impl FileSegments {
     pub fn seal(&self, fence: &LogFence, key: &str) -> LogResult<()> {
         use std::os::unix::fs::PermissionsExt;
         let _guard = self.check_fence(fence)?;
-        self.writer.lock().expect("segment writer map poisoned").remove(key);
+        let (stream, slot) = self.writer_slot(key)?;
+        let mut writer = slot.lock().expect("stream file writer poisoned");
+        if writer.current.as_ref().is_some_and(|(current, _)| current == key) { writer.current.take(); }
         let path = self.path(key);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
-            .map_err(|error| io_error(path.display().to_string(), error))
+        let result = self.settle_writer_directory(key, &mut writer).and_then(|()| {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                .map_err(|error| io_error(path.display().to_string(), error))
+        });
+        let idle = writer.current.is_none() && !writer.directory_dirty;
+        drop(writer);
+        if idle { self.retire_idle_writer(&stream, slot); }
+        result
     }
 
     pub fn delete(&self, fence: &LogFence, key: &str) -> LogResult<()> {
         let _guard = self.check_fence(fence)?;
-        self.writer.lock().expect("segment writer map poisoned").remove(key);
+        let (stream, slot) = self.writer_slot(key)?;
+        let mut writer = slot.lock().expect("stream file writer poisoned");
+        if writer.current.as_ref().is_some_and(|(current, _)| current == key) { writer.current.take(); }
         let path = self.path(key);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io_error(path.display().to_string(), error)),
-        }
+        let result = self.settle_writer_directory(key, &mut writer).and_then(|()| {
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(io_error(path.display().to_string(), error)),
+            }
+        });
+        let idle = writer.current.is_none() && !writer.directory_dirty;
+        drop(writer);
+        if idle { self.retire_idle_writer(&stream, slot); }
+        result
     }
 
     pub fn set_fence(&self, expected: &LogFence, name: &str, data: &[u8]) -> LogResult<()> {
