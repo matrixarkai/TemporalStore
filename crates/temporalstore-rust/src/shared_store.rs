@@ -1107,6 +1107,7 @@ where
                 last_block_id: slab.last_block_id,
                 created_unix_ms: slab.created_unix_ms,
                 updated_unix_ms: slab.updated_unix_ms,
+                owner_shard_id: Some(manifest.shard_id),
             })
         }).collect::<Result<Vec<_>, std::io::Error>>()?;
         block_store.install_lazy_checkpoint_slabs(&lazy_slabs)?;
@@ -3912,6 +3913,7 @@ where
                     last_block_id: slab.last_block_id,
                     created_unix_ms: slab.created_unix_ms,
                     updated_unix_ms: slab.updated_unix_ms,
+                    owner_shard_id: Some(manifest.shard_id),
                 })
                 .collect();
             block_store.install_lazy_checkpoint_slabs(&lazy_slabs)?;

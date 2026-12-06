@@ -118,7 +118,7 @@ jobs:
             engine::view_rebuild_log_tests::context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries \
             engine::view_rebuild_log_tests::context_series_index_append_publication_is_bounded_at_longer_histories \
             engine::view_rebuild_log_tests::context_series_index_overwrite_and_delete_do_not_resurrect_old_events \
-            engine::view_rebuild_log_tests::context_series_index_explicit_install_preserves_loaded_and_unloaded_views \
+            engine::view_rebuild_log_tests::context_series_index_a_restore_preserves_loaded_and_unloaded_views \
             engine::view_rebuild_log_tests::view_rebuild_log_empty_base_and_checked_loaders_return_no_state \
             engine::view_rebuild_log_tests::view_rebuild_log_contexts_survive_base_and_manifest_recovery \
             engine::bucket_dump_manifest_methods::prune_failure_tests::prune_stops_before_unlink_when_any_detach_write_fails \
@@ -643,6 +643,231 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Local log streams keep independent file writers
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/stream-file-writers
+          count=0
+          for test_name in \
+            durable_log::tests::file_stream_writers_leave_the_directory_and_other_streams_free \
+            durable_log::tests::file_stream_replacement_invalidates_its_cached_descriptor_and_keeps_the_peer \
+            durable_log::tests::file_stream_seal_delete_and_missing_appends_do_not_leave_writer_slots \
+            durable_log::tests::file_stream_idle_cleanup_keeps_waiters_and_reaps_the_last_alias \
+            durable_log::tests::file_stream_append_retries_a_failed_installed_directory_barrier_before_writing \
+            durable_log::tests::file_stream_stale_idle_cleanup_preserves_a_later_directory_barrier \
+            durable_log::tests::records_written_and_committed_read_back_in_order_from_both_stores \
+            durable_log::tests::a_log_copied_to_another_name_and_another_store_keeps_every_id \
+            durable_log::tests::an_unfinished_record_at_the_tail_is_still_only_a_torn_tail \
+            durable_log::tests::a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment \
+            durable_log::tests::a_stale_fence_stops_the_writer_at_its_next_metadata_step
+          do
+            log=/tmp/stream-file-writers/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 11 ]
+
+      - name: Retain stream file writer controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-file-writers
+          path: /tmp/stream-file-writers/
+          if-no-files-found: warn
+
+      - name: Follower restore checks segment history and durable coordinates
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/follower-tail-restore
+          count=0
+          for test_name in \
+            durable_log::tests::follower_tail_restore_refuses_changed_layout_without_changing_its_view \
+            durable_log::tests::follower_tail_restore_preserves_segment_history_across_real_rolls \
+            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark \
+            durable_log::tests::follower_tail_restore_refuses_a_checksummed_header_that_replaces_history \
+            durable_log::tests::a_read_only_follower_reads_what_the_writer_made_durable
+          do
+            log=/tmp/follower-tail-restore/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 5 ]
+
+      - name: Retain follower tail restore controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: follower-tail-restore
+          path: /tmp/follower-tail-restore/
+          if-no-files-found: warn
+
+      - name: Acquired shard leases bind independent stream families
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/acquired-shard-streams
+          count=0
+          for test_name in \
+            shared_store::shard_streams::tests::acquired_lease_binds_all_three_families_and_keeps_shards_independent \
+            shared_store::shard_streams::tests::takeover_refuses_old_cold_opens_but_not_the_peer_shard \
+            shared_store::shard_streams::tests::invalid_binding_options_do_not_claim_a_lease \
+            shared_store::shard_streams::tests::competing_acquisitions_issue_only_one_stream_context \
+            shared_store::shard_streams::tests::cold_stream_open_does_not_hold_the_directory_or_the_peer \
+            shared_store::tests::every_object_writer_writes_the_marker_and_reads_back
+          do
+            log=/tmp/acquired-shard-streams/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 6 ]
+
+      - name: Retain acquired shard stream controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acquired-shard-streams
+          path: /tmp/acquired-shard-streams/
+          if-no-files-found: warn
+
+      - name: Dump capture stays with its admitted shard owner
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/dump-owner-capture-controls"
+          count=0
+          for selector in \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::create_only_keeps_claims_and_current_normal_completion_clears_them \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pending \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::failed_bucket_record_append_retains_captured_growth_until_durable_retry \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::durable_frontier_growth_credit_does_not_hold_the_owner_or_consume_a_later_write \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::counter_pages_rehydrate_after_catalog_adoption_without_an_index_base \
+            engine::bucket_dump_manifest_methods::completion_identity_tests::replacement_before_page_generation_keeps_container_and_control_work_with_the_new_owner \
+            engine::tests::a_dump_moves_every_kind_of_log_resident_block::each_container_kind_moves_out_of_the_log_and_survives_a_crash_before_the_dump \
+            engine::tests::a_dump_moves_every_kind_of_log_resident_block::a_container_only_log_carried_workload_reclaims_its_log_after_a_dump \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::every_control_state_series_reopens_after_a_dump_a_reclaim_and_a_crash \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::a_dump_under_the_async_config_writes_its_series_without_refusing \
+            engine::tests::a_control_state_series_reopens_after_a_dump_and_a_crash::a_series_block_written_into_the_log_makes_the_dump_refuse
+          do
+            log="$RUNNER_TEMP/dump-owner-capture-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          test "$count" -eq 11
+
+      - name: Retain admitted owner capture controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-owner-capture-controls
+          path: ${{ runner.temp }}/dump-owner-capture-controls/
+          if-no-files-found: error
+
+      - name: Dump dispatches its captured log before the page barrier returns
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/dump-commit-request-controls"
+          count=0
+          for selector in \
+            wal::dump_commit_request_tests::a_commit_request_does_not_create_an_owner_or_schedule_a_durable_prefix \
+            wal::dump_commit_request_tests::a_requested_direct_prefix_completes_without_a_waiting_caller \
+            wal::dump_commit_request_tests::a_request_is_not_a_receipt_and_the_join_still_drives_a_stopped_flusher \
+            wal::dump_commit_request_tests::a_dump_requests_its_log_before_the_page_barrier_returns \
+            wal::dump_commit_request_tests::a_commit_request_does_not_wait_for_a_busy_coordinator \
+            wal::dump_commit_request_tests::a_real_log_open_failure_after_page_sync_cannot_publish_the_dump \
+            wal::dump_commit_request_tests::a_page_cursor_failure_after_log_completion_cannot_publish_the_dump
+          do
+            log="$RUNNER_TEMP/dump-commit-request-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          test "$count" -eq 7
+
+      - name: Retain Dump commit request controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-commit-request-controls
+          path: ${{ runner.temp }}/dump-commit-request-controls/
+          if-no-files-found: error
+
+      - name: Dump reuses only an unchanged captured WAL inventory
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/dump-wal-inventory-controls"
+          count=0
+          for selector in \
+            engine::bucket_dump_manifest_methods::wal_inventory_tests::a_completing_dump_reuses_the_current_wal_inventory \
+            engine::bucket_dump_manifest_methods::wal_inventory_tests::an_invalidated_inventory_rebuilds_from_the_current_capture \
+            engine::dump_wal_dependencies::tests::an_empty_bucket_selection_still_refuses_a_tampered_resident_frame \
+            engine::dump_wal_dependencies::tests::a_scoped_proof_reads_only_the_selected_buckets_frames_and_keeps_the_whole_floor \
+            engine::dump_wal_dependencies::tests::mixed_released_packed_dump_preserves_ttl_tombstones_and_encoded_inventory
+          do
+            log="$RUNNER_TEMP/dump-wal-inventory-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          test "$count" -eq 5
+
+      - name: Retain Dump WAL inventory controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-wal-inventory-controls
+          path: ${{ runner.temp }}/dump-wal-inventory-controls/
+          if-no-files-found: error
+
       - name: Physical maintenance has real slab supply
         timeout-minutes: 10
         run: |
@@ -898,115 +1123,6 @@ jobs:
           path: /tmp/context-catalog-recovery/
           if-no-files-found: error
 
-      - name: Local log streams keep independent file writers
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
-          mkdir -p /tmp/stream-file-writers
-          count=0
-          for test_name in \
-            durable_log::tests::file_stream_writers_leave_the_directory_and_other_streams_free \
-            durable_log::tests::file_stream_replacement_invalidates_its_cached_descriptor_and_keeps_the_peer \
-            durable_log::tests::file_stream_seal_delete_and_missing_appends_do_not_leave_writer_slots \
-            durable_log::tests::file_stream_idle_cleanup_keeps_waiters_and_reaps_the_last_alias \
-            durable_log::tests::file_stream_append_retries_a_failed_installed_directory_barrier_before_writing \
-            durable_log::tests::file_stream_stale_idle_cleanup_preserves_a_later_directory_barrier \
-            durable_log::tests::records_written_and_committed_read_back_in_order_from_both_stores \
-            durable_log::tests::a_log_copied_to_another_name_and_another_store_keeps_every_id \
-            durable_log::tests::an_unfinished_record_at_the_tail_is_still_only_a_torn_tail \
-            durable_log::tests::a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment \
-            durable_log::tests::a_stale_fence_stops_the_writer_at_its_next_metadata_step
-          do
-            log=/tmp/stream-file-writers/test-$count.log
-            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
-            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
-            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
-            count=$((count + 1))
-          done
-          [ "$count" -eq 11 ]
-
-      - name: Retain stream file writer controls
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: stream-file-writers
-          path: /tmp/stream-file-writers/
-          if-no-files-found: warn
-
-      - name: Follower restore checks segment history and durable coordinates
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
-          mkdir -p /tmp/follower-tail-restore
-          count=0
-          for test_name in \
-            durable_log::tests::follower_tail_restore_refuses_changed_layout_without_changing_its_view \
-            durable_log::tests::follower_tail_restore_preserves_segment_history_across_real_rolls \
-            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark \
-            durable_log::tests::follower_tail_restore_refuses_a_checksummed_header_that_replaces_history \
-            durable_log::tests::a_read_only_follower_reads_what_the_writer_made_durable
-          do
-            log=/tmp/follower-tail-restore/test-$count.log
-            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
-            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
-            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
-            count=$((count + 1))
-          done
-          [ "$count" -eq 5 ]
-
-      - name: Retain follower tail restore controls
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: follower-tail-restore
-          path: /tmp/follower-tail-restore/
-          if-no-files-found: warn
-
-      - name: Acquired shard leases bind independent stream families
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
-          mkdir -p /tmp/acquired-shard-streams
-          count=0
-          for test_name in \
-            shared_store::shard_streams::tests::acquired_lease_binds_all_three_families_and_keeps_shards_independent \
-            shared_store::shard_streams::tests::takeover_refuses_old_cold_opens_but_not_the_peer_shard \
-            shared_store::shard_streams::tests::invalid_binding_options_do_not_claim_a_lease \
-            shared_store::shard_streams::tests::competing_acquisitions_issue_only_one_stream_context \
-            shared_store::shard_streams::tests::cold_stream_open_does_not_hold_the_directory_or_the_peer \
-            shared_store::tests::every_object_writer_writes_the_marker_and_reads_back
-          do
-            log=/tmp/acquired-shard-streams/test-$count.log
-            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
-            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
-            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
-            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
-            count=$((count + 1))
-          done
-          [ "$count" -eq 6 ]
-
-      - name: Retain acquired shard stream controls
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: acquired-shard-streams
-          path: /tmp/acquired-shard-streams/
-          if-no-files-found: warn
-
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
@@ -1087,6 +1203,39 @@ jobs:
         with:
           name: dump-verifier-controls
           path: ${{ runner.temp }}/dump-verifier-controls/
+          if-no-files-found: error
+
+      - name: Dump capture sharing checks
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/capture-sharing-controls"
+          count=0
+          for t in \
+            engine::state::checkpoint_capture::tests::a_capture_shares_the_live_buckets_and_a_write_copies_only_the_bucket_it_reaches \
+            engine::state::checkpoint_capture::tests::a_capture_shares_the_live_buckets_planted_copy_is_seen
+          do
+            log="$RUNNER_TEMP/capture-sharing-controls/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 2 ]
+
+      - name: Retain capture sharing controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capture-sharing-controls
+          path: ${{ runner.temp }}/capture-sharing-controls/
           if-no-files-found: error
 
       - name: Series logical-edit generation controls (required)
@@ -3349,6 +3498,18 @@ jobs:
             grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/cache-wal-placement.log
           done
 
+      - name: Slowest tick owner checks
+        run: |
+          set -o pipefail
+          for t in \
+            data_node::tests::each_loaded_shard_ticks_on_its_own_loop::the_slowest_tick_names_the_stage_that_owned_it \
+            data_node::tests::each_loaded_shard_ticks_on_its_own_loop::the_slab_tally_refresh_is_timed_as_a_row_of_the_tick; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/slowest-tick-owner.log
+            grep -q '^running 1 test$' /tmp/slowest-tick-owner.log
+            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/slowest-tick-owner.log
+          done
+
       - name: Source naming checks
         run: |
           set -o pipefail
@@ -3499,6 +3660,50 @@ jobs:
           name: shared-slab-read-capture
           path: /tmp/shared-slab-read-capture/tests.log
           if-no-files-found: error
+
+      - name: cargo test (every key reads back and every slab is owned, thirty-three tests, hard gate)
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          log=/tmp/every-key-slab-ownership.log
+          # Eight data models, four ways each: a reopen and a lazy checkpoint restore, each read back
+          # and each checked for slab ownership, plus the test that the model table and the guard list
+          # agree. A renamed or dropped test changes the count.
+          cargo test --locked --release -p temporalstore-rust --lib engine::tests::every_key_reads_back_wherever_a_slab_comes_from:: \
+            -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 33 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test engine::tests::every_key_reads_back_wherever_a_slab_comes_from::[a-z]+::[a-z_]+ \.\.\. ok$' "$log" || true)" = 32 ]
+          for m in set zset; do
+            [ "$(grep -Fxc "test engine::tests::every_key_reads_back_wherever_a_slab_comes_from::$m::a_lazy_checkpoint_restore_attaches_slabs_and_every_slab_is_owned_by_the_shard ... ok" "$log" || true)" = 1 ]
+          done
+          [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+
+      - name: cargo test (an unfetched lazy slab is never picked for reclaim, planted, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # An unfetched lazy slab is reported as the importing shard's and is not in any set reclaim
+          # selects from; once fetched it joins the shard's owned set. Pinned by exact name, and the
+          # first test is run again with the owner planted into the descriptor, where it must fail.
+          for t in block_store::slab_operations::tests::an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim block_store::slab_operations::tests::a_lazy_slab_joins_the_shards_owned_set_once_it_is_fetched
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-lazy-owner.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-lazy-owner.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-lazy-owner.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+          t=block_store::slab_operations::tests::an_unfetched_lazy_slab_is_reported_owned_and_never_picked_for_reclaim
+          if TS_PLANT_LAZY_OWNER_IN_DESCRIPTOR=1 cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 > /tmp/pin-lazy-owner-plant.log 2>&1; then
+            echo "::error::the plant (owner in the descriptor) did not turn $t red"
+            exit 1
+          fi
+          grep -q 'test result: FAILED. 0 passed; 1 failed' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run did not fail by an assertion"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
+          grep -q 'entered the shard.s owned set' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run failed for another reason"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
 
       - name: cargo test (WAL frame metadata, three tests, hard gate)
         timeout-minutes: 45
@@ -3909,6 +4114,8 @@ jobs:
             data_node::tests::loop_report::the_loop_report_prices_every_stage_it_reaches \
             data_node::tests::loop_report::the_metrics_reap_sweeps_every_bucket_in_bounded_slices_and_wraps \
             data_node::tests::evict_live::an_acknowledged_row_keeps_its_fields_across_the_cache_budget \
+            engine::eviction_sampler::tests::the_sampler_keeps_no_per_pass_clock_and_no_cold_count \
+            engine::eviction_sampler::tests::a_shipped_pass_over_a_store_of_in_use_buckets_scans_exactly_160 \
             shared_store::tests::the_covered_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::the_node_and_embedding_writes_are_framed_as_protobuf_and_round_trip \
             shared_store::tests::an_upsert_with_no_node_record_is_refused \
@@ -4844,6 +5051,23 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (the block store counters count calls and not bytes, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # Nine shaped workloads against the block store counters: a cold read is one call whatever the
+          # size of the value, ten cold reads are ten calls, and a read served by an attached block cache
+          # reaches the store no more. No block cache is attached by default, so the cache-hit arm
+          # attaches one. Pinned by name.
+          t=the_block_store_counters_count_calls_and_not_bytes
+          cargo test --release -p temporalstore-rust --lib "$t" -- --test-threads=1 --nocapture 2>&1 | tee /tmp/pin-counters.log
+          # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
+          ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-counters.log | head -1)
+          if [ "$ran" != "1" ]; then
+            echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+            exit 1
+          fi
+          grep -q 'test result: ok. 1 passed' /tmp/pin-counters.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
         timeout-minutes: 20
         run: |

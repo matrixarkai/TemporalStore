@@ -132,8 +132,8 @@ macro_rules! guards {
 guards!(
     string,
     hash,
-    set => "ownership after a lazy restore is not yet proven for this model; box run pending",
-    zset => "ownership after a lazy restore is not yet proven for this model; box run pending",
+    set,
+    zset,
     list,
     counter,
     feature,
