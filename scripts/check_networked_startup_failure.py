@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Require a configured shared-store replay failure to stop before serving."""
+"""Check that invalid shared-store configurations refuse startup."""
 import http.server
 import os
 from pathlib import Path
@@ -83,6 +83,16 @@ def main():
                 print(log)
                 raise AssertionError("shared-store read failure did not refuse startup before listening")
             print("PASS: shared-store read failure refused startup before listening")
+
+            env.update(TS_STORAGE_BACKEND="matrixobject", TS_SERVED_ROOTS="1", TS_SERVER_RAFT="true")
+            conflict = subprocess.run(
+                [server_binary], env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
+            )
+            if conflict.returncode != 2 or "requires TS_SERVER_RAFT=false" not in conflict.stdout:
+                print(conflict.stdout)
+                raise AssertionError("served roots and data Raft were not rejected together")
+            print("PASS: served roots and data Raft were rejected together")
     finally:
         if process is not None and process.poll() is None:
             process.kill()

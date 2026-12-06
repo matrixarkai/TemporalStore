@@ -494,6 +494,31 @@ const MODULES: &[(&str, &str)] = &[
     ("slab_manifest.rs", include_str!("slab_manifest.rs")),
     ("slab_manifest_wire.rs", include_str!("slab_manifest_wire.rs")),
     ("slab_reports.rs", include_str!("slab_reports.rs")),
+    ("owned_writer.rs", include_str!("owned_writer.rs")),
+    ("catalog_publication.rs", include_str!("catalog_publication.rs")),
+    ("catalog_rows.rs", include_str!("catalog_rows.rs")),
+    ("durable_namespace.rs", include_str!("durable_namespace.rs")),
+    ("quarantine_scan.rs", include_str!("quarantine_scan.rs")),
+    ("read_retention.rs", include_str!("read_retention.rs")),
+    ("slab_live_stats.rs", include_str!("slab_live_stats.rs")),
+    ("durable_slab_backend.rs", include_str!("durable_slab_backend.rs")),
+    ("slab_operations.rs", include_str!("slab_operations.rs")),
+    ("slab_restore_bindings.rs", include_str!("slab_restore_bindings.rs")),
+];
+
+/// Modules that read a file, and are not about the slab files this guard protects.
+///
+/// The block cache keeps its own cache file (its own handle, its own tally); it never reads a slab.
+/// They are named here, not skipped by a pattern, so a new module under `block_cache*` still has to
+/// be looked at once and added to this list on purpose.
+const CACHE_FILE_MODULES: &[&str] = &[
+    "block_cache.rs",
+    "block_cache_arc.rs",
+    "block_cache_cachelib.rs",
+    "block_cache_disk.rs",
+    "block_cache_navy.rs",
+    "block_cache_slru.rs",
+    "durable_navy_key.rs",
 ];
 
 /// The production half of a module: everything before its first `#[cfg(test)] mod`.
@@ -560,9 +585,24 @@ fn every_production_read_of_a_block_store_file_goes_through_the_counted_door() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".rs"))
         // The wholly-`#[cfg(test)]` modules are not production and carry their own imports.
+        // NAMED, NOT MATCHED BY A SUFFIX: a pattern that drops every `*_tests.rs` would also drop
+        // a production module that happened to end that way, and shrink the guard's own subject.
         .filter(|name| !matches!(name.as_str(),
             "gc_scale.rs" | "gc_scan_window.rs" | "large_store_scale.rs" | "open_read_scale.rs"
-                | "block_store_append_operation_tests.rs" | "reads_do_not_take_the_store_mutex.rs"))
+                | "block_store_append_operation_tests.rs" | "reads_do_not_take_the_store_mutex.rs"
+                | "a_block_store_reaches_storage_through_served_storage_tests.rs"
+                | "a_destroy_uses_the_grace_it_is_given_tests.rs"
+                | "an_empty_quarantine_waits_tests.rs"
+                | "block_cache_benchmark.rs"
+                | "durable_namespace_tests.rs"
+                | "quarantine_probe_tests.rs"
+                | "quarantine_restart_tests.rs"
+                | "quarantine_scan_tests.rs"
+                | "restore_only_tests.rs"
+                | "durable_slab_backend_tests.rs"
+                | "slab_backend_on_served_root_tests.rs"))
+        // The block cache's own file, which is not a slab file.
+        .filter(|name| !CACHE_FILE_MODULES.contains(&name.as_str()))
         .collect();
     on_disk.sort();
     let mut named: Vec<String> = MODULES

@@ -11,6 +11,21 @@ pub(crate) struct SlabReadAuthority {
     _file: crate::served_storage::StorageFile,
 }
 
+#[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+impl SlabReadAuthority {
+    pub(super) fn read_durable_range(
+        &self,
+        store: &BlockStore,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        let mut tally = BlockStoreReadTally::start();
+        let read = slab_backend::read_open_slab_range(&self._file, offset, length, &mut tally)?;
+        Ok(read.charge(&store.read_view.counters))
+    }
+
+}
+
 impl BlockStore {
     /// Called while the serving owner still protects the address being captured.
     /// Busy namespace operations fail instead of waiting across an incarnation change.
@@ -34,6 +49,14 @@ impl BlockStore {
                 return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is not regular" });
             }
         }
+        self.capture_known_slab_read_with_metadata(slab).map(|(authority, _, _)| authority)
+    }
+
+    /// Capture a slab already found in the catalog or probed on disk.
+    pub(super) fn capture_known_slab_read_with_metadata(
+        &self,
+        slab: u64,
+    ) -> Result<(SlabReadAuthority, String, crate::served_storage::StorageMetadata), BlockStoreError> {
         let guard = self.slab_read_guard(slab)?;
         if !guard.read_authorizes(self, slab) {
             return Err(BlockStoreError::SlabReadUnavailable {
@@ -45,8 +68,8 @@ impl BlockStore {
                 BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
             } else { error.into() }
         })?;
-        guard.require_open_root(self, &file)?;
-        Ok(SlabReadAuthority { slab, guard, _file: file })
+        let (token, metadata) = guard.verify_open_root(self, &file)?;
+        Ok((SlabReadAuthority { slab, guard, _file: file }, token, metadata))
     }
 }
 

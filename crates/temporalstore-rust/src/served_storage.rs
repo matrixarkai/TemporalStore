@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use prost::Message;
 use temporalstore_snapshot::object_store::{ObjectStore, ObjectStoreError};
 
@@ -75,6 +75,13 @@ pub(crate) mod plants {
         pub(crate) static PLANT_SEAL_WITHOUT_MARK: Cell<bool> = const { Cell::new(false) };
         /// Load ends each open extent at its own seal, ignoring any an earlier load left there.
         pub(crate) static PLANT_IGNORE_EARLIER_SEALS: Cell<bool> = const { Cell::new(false) };
+        /// Serving a root again stops serving it first, so for the length of the load a path under
+        /// it resolves to the local disk.
+        pub(crate) static PLANT_STOP_BEFORE_LOAD: Cell<bool> = const { Cell::new(false) };
+        /// Serving a root again does not write what the earlier serving still holds before the load.
+        pub(crate) static PLANT_SKIP_FLUSH_BEFORE_LOAD: Cell<bool> = const { Cell::new(false) };
+        /// A sync does not look at the fence, so on a fenced root with nothing held it answers OK.
+        pub(crate) static PLANT_SYNC_SKIPS_FENCE_CHECK: Cell<bool> = const { Cell::new(false) };
         /// A batched root writes every append to the store at once, holding nothing back.
         pub(crate) static PLANT_WRITE_EVERY_APPEND: Cell<bool> = const { Cell::new(false) };
         /// A sync on a batched root leaves the file's held appends in memory.
@@ -142,12 +149,42 @@ pub fn serve_root_from_object_store_batched(root: &Path, store: Arc<dyn ObjectSt
 
 fn serve(root: &Path, store: Arc<dyn ObjectStore>, prefix: &str, batched: bool) -> io::Result<()> {
     // Whatever an earlier serving of this root still holds is written BEFORE the load, whose seal
-    // would otherwise refuse it.
-    stop_serving_root(root);
+    // would otherwise refuse it. The earlier serving stays registered until the new one replaces
+    // it, so a path under the root resolves to the store for the whole load and never to the
+    // local disk.
+    #[cfg(test)]
+    if plants::armed(&plants::PLANT_STOP_BEFORE_LOAD) {
+        stop_serving_root(root);
+    }
+    // `earlier` keeps the replaced root alive until the end of this function, so its last handle
+    // drops after the registry write lock is released: anything a `Drop` of a served root ever does
+    // (it has none today) must stay outside that lock.
+    let earlier: Vec<Arc<ServedRoot>> = served_roots()
+        .read()
+        .expect("served roots lock")
+        .iter()
+        .filter(|(existing, _)| existing == root)
+        .map(|(_, served)| Arc::clone(served))
+        .collect();
+    #[cfg(test)]
+    let earlier = if plants::armed(&plants::PLANT_SKIP_FLUSH_BEFORE_LOAD) { Vec::new() } else { earlier };
+    for served in &earlier {
+        write_held(root, served);
+    }
     let mut served = ServedRoot::load(store, prefix)?;
     served.batched = batched;
-    served_roots().write().expect("served roots lock").push((root.to_path_buf(), Arc::new(served)));
+    let mut roots = served_roots().write().expect("served roots lock");
+    take_root(&mut roots, root);
+    roots.push((root.to_path_buf(), Arc::new(served)));
     Ok(())
+}
+
+/// Write what `served` still holds. A failure loses those appends, exactly as a failed sync loses
+/// unsynced bytes on a local disk, so it is logged rather than dropped.
+fn write_held(root: &Path, served: &ServedRoot) {
+    if let Err(error) = served.flush_all() {
+        tracing::error!(root = %root.display(), %error, "a served root could not write the appends it held; they are lost");
+    }
 }
 
 fn take_root(roots: &mut Vec<(PathBuf, Arc<ServedRoot>)>, root: &Path) -> Vec<Arc<ServedRoot>> {
@@ -168,7 +205,7 @@ fn take_root(roots: &mut Vec<(PathBuf, Arc<ServedRoot>)>, root: &Path) -> Vec<Ar
 pub fn stop_serving_root(root: &Path) {
     let taken = take_root(&mut served_roots().write().expect("served roots lock"), root);
     for served in taken {
-        let _ = served.flush_all();
+        write_held(root, &served);
     }
 }
 
@@ -285,7 +322,7 @@ impl StorageFile {
                 served: Arc::clone(&handle.served),
                 file: handle.file,
                 pos: handle.pos,
-                ahead: Vec::new(),
+                ahead: Bytes::new(),
                 ahead_at: 0,
             }),
         }))
@@ -444,7 +481,7 @@ pub(crate) struct StorageMetadata {
 pub(crate) type Times = ((i64, i64), (i64, i64));
 
 impl StorageMetadata {
-    fn of_file(metadata: fs::Metadata) -> Self {
+    pub(crate) fn of_file(metadata: fs::Metadata) -> Self {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
@@ -678,7 +715,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
             if len == 0 {
                 return Ok(Vec::new());
             }
-            served.read(file, 0, len)
+            served.read(file, 0, len).map(Vec::from)
         }
         None => fs::read(path),
     }
@@ -756,6 +793,19 @@ pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result
         (Some((served, from_name)), Some((same, to_name))) if Arc::ptr_eq(&served, &same) => served.rename(&from_name, &to_name),
         (None, None) => fs::rename(from, to),
         _ => Err(invalid("a rename cannot move a file between stores")),
+    }
+}
+
+/// Publish an already-synced outgoing WAL piece and its new active header in one directory swap.
+/// Returns false for local paths so their caller can use the filesystem rollover protocol.
+pub(crate) fn roll_wal_with_header(active: &Path, sealed: &Path, header: &[u8]) -> io::Result<bool> {
+    match (served(active), served(sealed)) {
+        (Some((root, active)), Some((same, sealed))) if Arc::ptr_eq(&root, &same) => {
+            root.roll_wal_with_header(&active, &sealed, header)?;
+            Ok(true)
+        }
+        (None, None) => Ok(false),
+        _ => Err(invalid("a WAL roll cannot move a file between stores")),
     }
 }
 
@@ -865,6 +915,20 @@ struct Extent {
     sealed: bool,
 }
 
+enum HeldAppend {
+    Buffered(BytesMut),
+    InFlight(Bytes),
+}
+
+impl HeldAppend {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Buffered(bytes) => bytes,
+            Self::InFlight(bytes) => bytes,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct FileState {
     extents: Vec<Extent>,
@@ -895,7 +959,7 @@ impl FileState {
 #[derive(Clone, Default)]
 struct Directory {
     /// The record's bytes as last written (or loaded): the swap's expected value.
-    written: Option<Vec<u8>>,
+    written: Option<Bytes>,
     owner_epoch: u64,
     next_object: u64,
     names: BTreeMap<String, u64>,
@@ -938,31 +1002,41 @@ impl Directory {
     }
 
     fn record(&self) -> Vec<u8> {
-        ServedDirectoryRecord {
-            next_object: self.next_object,
-            files: self
-                .names
-                .iter()
-                .map(|(name, file)| {
-                    let state = self.files.get(file).cloned().unwrap_or_default();
-                    ServedFileRecord {
-                        name: name.clone(),
-                        file: *file,
-                        extents: state
-                            .extents
-                            .iter()
-                            .map(|extent| ServedExtentRecord { object: extent.object, len: extent.len, sealed: extent.sealed })
-                            .collect(),
-                        created_unix_micros: state.created,
-                        modified_unix_micros: state.modified,
-                    }
-                })
-                .collect(),
-            dirs: self.dirs.iter().cloned().collect(),
-            owner_epoch: self.owner_epoch,
-            seals: self.seals.clone(),
+        use prost::encoding::{bytes, message, string, uint64};
+
+        // The previous publication is a good size hint for a directory changed by one operation.
+        // Reuse the scratch file record instead of allocating a name and extent list per entry.
+        let mut encoded = Vec::with_capacity(self.written.as_ref().map_or(0, Bytes::len));
+        if self.next_object != 0 {
+            uint64::encode(1, &self.next_object, &mut encoded);
         }
-        .encode_to_vec()
+        let empty = FileState::default();
+        let mut entry = ServedFileRecord::default();
+        for (name, file) in &self.names {
+            let state = self.files.get(file).unwrap_or(&empty);
+            entry.name.clear();
+            entry.name.push_str(name);
+            entry.file = *file;
+            entry.extents.clear();
+            entry.extents.extend(state.extents.iter().map(|extent| ServedExtentRecord {
+                object: extent.object,
+                len: extent.len,
+                sealed: extent.sealed,
+            }));
+            entry.created_unix_micros = state.created;
+            entry.modified_unix_micros = state.modified;
+            message::encode(2, &entry, &mut encoded);
+        }
+        for dir in &self.dirs {
+            string::encode(3, dir, &mut encoded);
+        }
+        if self.owner_epoch != 0 {
+            uint64::encode(4, &self.owner_epoch, &mut encoded);
+        }
+        for seal in &self.seals {
+            bytes::encode(5, seal, &mut encoded);
+        }
+        encoded
     }
 }
 
@@ -1027,6 +1101,12 @@ pub fn served_storage_counters() -> ServedStorageCounters {
     TOTAL_REQUESTS.read()
 }
 
+/// Counters for an exact registered root.
+pub(crate) fn served_storage_root_counters(path: &Path) -> Option<ServedStorageCounters> {
+    let roots = served_roots().read().expect("served roots lock");
+    roots.iter().find(|(root, _)| root == path).map(|(_, root)| root.counters())
+}
+
 struct ServedRoot {
     counts: RequestCounts,
     store: Arc<dyn ObjectStore>,
@@ -1043,7 +1123,7 @@ struct ServedRoot {
     /// Each file's appends not yet written to the store, which follow its last extent. Locked
     /// before the directory whenever both are held, so a reader sees a held append either here
     /// or in the extent, never in both or neither.
-    unwritten: Mutex<HashMap<u64, Vec<u8>>>,
+    unwritten: Mutex<HashMap<u64, HeldAppend>>,
 }
 
 fn fenced_error() -> io::Error {
@@ -1092,7 +1172,6 @@ impl ServedRoot {
         pick(&TOTAL_REQUESTS).fetch_add(n, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
     fn counters(&self) -> ServedStorageCounters {
         self.counts.read()
     }
@@ -1165,7 +1244,7 @@ impl ServedRoot {
         let loaded = {
             let key = key.clone();
             match served.call(move |store| async move { store.get(&key).await }) {
-                Ok(bytes) => Some(bytes.to_vec()),
+                Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
             }
@@ -1174,7 +1253,7 @@ impl ServedRoot {
         let or_loaded = |micros: u64| if micros == 0 { loaded_at } else { micros };
         let mut directory = Directory::default();
         if let Some(bytes) = loaded {
-            let record = ServedDirectoryRecord::decode(bytes.as_slice())
+            let record = ServedDirectoryRecord::decode(bytes.as_ref())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{key}: {error}")))?;
             directory.owner_epoch = record.owner_epoch;
             directory.next_object = record.next_object;
@@ -1363,10 +1442,10 @@ impl ServedRoot {
     /// The caller keeps `next` only when this succeeds.
     fn publish(&self, next: &mut Directory) -> io::Result<()> {
         self.check_fence()?;
-        let record = next.record();
-        let expected = next.written.clone().map(Bytes::from);
+        let record = Bytes::from(next.record());
+        let expected = next.written.clone();
         let key = self.directory_key();
-        let new = Bytes::from(record.clone());
+        let new = record.clone();
         match self.call_raw(move |store| async move { store.compare_and_swap(&key, expected, new).await }) {
             Ok(()) => {
                 self.count(|c| &c.directory_swaps, 1);
@@ -1485,7 +1564,7 @@ impl ServedRoot {
             served: Arc::clone(self),
             file,
             pos: if at_end { len } else { 0 },
-            ahead: Vec::new(),
+            ahead: Bytes::new(),
             ahead_at: 0,
         }))
     }
@@ -1582,6 +1661,33 @@ impl ServedRoot {
         self.delete_objects(orphaned)
     }
 
+    fn roll_wal_with_header(&self, active: &str, sealed: &str, header: &[u8]) -> io::Result<()> {
+        self.check_fence()?;
+        let mut directory = self.lock();
+        Self::require_parent(&directory, sealed)?;
+        if directory.names.contains_key(sealed) || directory.is_dir(sealed) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{sealed} already exists")));
+        }
+        let mut next = directory.clone();
+        let old = next.names.remove(active).ok_or_else(|| not_found(active))?;
+        next.names.insert(sealed.to_string(), old);
+        let new = next.new_file();
+        let object = self.new_object(&mut next, Bytes::copy_from_slice(header))?;
+        next.files.get_mut(&new).expect("new active WAL file").extents.push(Extent {
+            object,
+            len: header.len() as u64,
+            sealed: false,
+        });
+        next.names.insert(active.to_string(), new);
+        if let Err(error) = self.publish(&mut next) {
+            // A lost reply can leave the new names published. Never append using the old map.
+            self.fence();
+            return Err(error);
+        }
+        *directory = next;
+        Ok(())
+    }
+
     fn link(&self, from: &str, to: &str) -> io::Result<()> {
         self.check_fence()?;
         let mut directory = self.lock();
@@ -1601,7 +1707,7 @@ impl ServedRoot {
         let unwritten = self.unwritten();
         let directory = self.lock();
         let state = directory.files.get(&file);
-        let held = unwritten.get(&file).map_or(0, |held| held.len() as u64);
+        let held = unwritten.get(&file).map_or(0, |held| held.as_slice().len() as u64);
         StorageMetadata {
             len: state.map_or(0, FileState::len) + held,
             is_dir: false,
@@ -1642,14 +1748,18 @@ impl ServedRoot {
         let gate = self.append_gate(file);
         let _turn = gate.lock().expect("served append gate");
         if !self.batched {
-            return self.append_now(file, bytes, false);
+            return self.append_now(file, Bytes::copy_from_slice(bytes), false);
         }
         if !self.lock().files.contains_key(&file) {
             return Err(moved_error());
         }
         let full = {
             let mut unwritten = self.unwritten();
-            let held = unwritten.entry(file).or_default();
+            let HeldAppend::Buffered(held) = unwritten.entry(file)
+                .or_insert_with(|| HeldAppend::Buffered(BytesMut::new()))
+            else {
+                unreachable!("the append gate serializes buffering and flushing");
+            };
             held.extend_from_slice(bytes);
             held.len() >= COMMIT_BATCH_BYTES
         };
@@ -1661,13 +1771,22 @@ impl ServedRoot {
         Ok(self.len_of(file))
     }
 
-    fn unwritten(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Vec<u8>>> {
+    fn unwritten(&self) -> std::sync::MutexGuard<'_, HashMap<u64, HeldAppend>> {
         self.unwritten.lock().expect("served unwritten appends")
     }
 
     /// Write `file`'s held appends to the store as one append. A failure loses them, as a failed
     /// sync loses unsynced bytes on a local disk, and is reported to the caller that synced.
     fn flush(&self, file: u64) -> io::Result<()> {
+        // A sync on a root another owner has taken over is refused, even with nothing to write: the
+        // caller learns it no longer owns the root, as it would from an append.
+        #[cfg(test)]
+        let look = !plants::armed(&plants::PLANT_SYNC_SKIPS_FENCE_CHECK);
+        #[cfg(not(test))]
+        let look = true;
+        if look {
+            self.check_fence()?;
+        }
         if !self.batched {
             return Ok(());
         }
@@ -1681,12 +1800,17 @@ impl ServedRoot {
     }
 
     fn flush_under_gate(&self, file: u64) -> io::Result<()> {
-        let held = self.unwritten().get(&file).cloned().unwrap_or_default();
-        if held.is_empty() {
-            self.unwritten().remove(&file);
-            return Ok(());
-        }
-        match self.append_now(file, &held, true) {
+        let payload = {
+            let mut unwritten = self.unwritten();
+            let Some(HeldAppend::Buffered(held)) = unwritten.get_mut(&file) else {
+                return Ok(());
+            };
+            let payload = std::mem::take(held).freeze();
+            // Readers can still see the buffered tail until the durable extent advances.
+            unwritten.insert(file, HeldAppend::InFlight(payload.clone()));
+            payload
+        };
+        match self.append_now(file, payload, true) {
             Ok(_) => {
                 self.count(|c| &c.sync_writes, 1);
                 Ok(())
@@ -1715,7 +1839,7 @@ impl ServedRoot {
     /// Append `bytes` to `file`'s open extent now, under its gate. When `held` is set the bytes
     /// are the file's held appends, and they leave the held set in the same step that adds them
     /// to the extent.
-    fn append_now(&self, file: u64, bytes: &[u8], held: bool) -> io::Result<u64> {
+    fn append_now(&self, file: u64, payload: Bytes, held: bool) -> io::Result<u64> {
         self.check_fence()?;
         let (object, expected, before) = {
             let mut directory = self.lock();
@@ -1734,10 +1858,10 @@ impl ServedRoot {
             }
         };
         let key = self.object_key(object);
-        let payload = Bytes::copy_from_slice(bytes);
+        let bytes = payload.len() as u64;
         let receipt = self.call(move |store| async move { store.append_blob(&key, payload).await })?;
         self.count(|c| &c.append_requests, 1);
-        self.count(|c| &c.append_bytes, bytes.len() as u64);
+        self.count(|c| &c.append_bytes, bytes);
         let mut unwritten = self.unwritten();
         let mut directory = self.lock();
         // A removal that ran meanwhile left these bytes in an object no name holds.
@@ -1770,17 +1894,18 @@ impl ServedRoot {
     }
 
     /// `len` bytes of `file` from `at`, from every extent the range crosses.
-    fn read(&self, file: u64, at: u64, len: u64) -> io::Result<Vec<u8>> {
+    fn read(&self, file: u64, at: u64, len: u64) -> io::Result<Bytes> {
         let (spans, held_tail): (Vec<(u64, u64, u64)>, Vec<u8>) = {
             let unwritten = self.unwritten();
             let directory = self.lock();
             let Some(state) = directory.files.get(&file) else {
-                return Ok(Vec::new());
+                return Ok(Bytes::new());
             };
             let end = at.saturating_add(len);
             let written = state.len();
             let held_tail = match unwritten.get(&file) {
                 Some(held) if end > written => {
+                    let held = held.as_slice();
                     let from = (at.max(written) - written) as usize;
                     let to = ((end - written) as usize).min(held.len());
                     held.get(from..to).map(<[u8]>::to_vec).unwrap_or_default()
@@ -1799,20 +1924,26 @@ impl ServedRoot {
             }
             (spans, held_tail)
         };
+        if let ([(object, offset, count)], true) = (spans.as_slice(), held_tail.is_empty()) {
+            let key = self.object_key(*object);
+            let (offset, count) = (*offset, *count);
+            return self.call(move |store| async move { store.get_range(&key, offset, count).await });
+        }
         let mut bytes = Vec::with_capacity(len as usize);
         for (object, offset, count) in spans {
             let key = self.object_key(object);
             bytes.extend_from_slice(&self.call(move |store| async move { store.get_range(&key, offset, count).await })?);
         }
         bytes.extend_from_slice(&held_tail);
-        Ok(bytes)
+        Ok(Bytes::from(bytes))
     }
 
     /// A file's length: its extents, then what it holds unwritten.
     fn len_of(&self, file: u64) -> u64 {
         let unwritten = self.unwritten();
         let directory = self.lock();
-        directory.files.get(&file).map_or(0, FileState::len) + unwritten.get(&file).map_or(0, |held| held.len() as u64)
+        directory.files.get(&file).map_or(0, FileState::len)
+            + unwritten.get(&file).map_or(0, |held| held.as_slice().len() as u64)
     }
 
     /// Cut a file to `len` bytes. Extents wholly kept stay where they are; the one the cut falls
@@ -1865,7 +1996,7 @@ struct ObjectHandle {
     served: Arc<ServedRoot>,
     file: u64,
     pos: u64,
-    ahead: Vec<u8>,
+    ahead: Bytes,
     ahead_at: u64,
 }
 
@@ -1896,7 +2027,7 @@ impl ObjectHandle {
             return Ok(0);
         }
         self.pos = self.served.append(self.file, buf)?;
-        self.ahead.clear();
+        self.ahead = Bytes::new();
         Ok(buf.len())
     }
 
@@ -1918,3 +2049,9 @@ impl ObjectHandle {
 #[cfg(test)]
 #[path = "served_storage_tests.rs"]
 pub(crate) mod tests;
+#[cfg(test)]
+#[path = "a_root_served_again_stays_served_tests.rs"]
+mod a_root_served_again_stays_served_tests;
+#[cfg(test)]
+#[path = "a_sync_on_a_fenced_root_is_refused_tests.rs"]
+mod a_sync_on_a_fenced_root_is_refused_tests;

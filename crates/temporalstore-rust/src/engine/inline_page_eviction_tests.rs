@@ -11,6 +11,88 @@ fn load(engine: &TemporalEngine) {
     }).status.ok);
 }
 
+// ---- A RELEASED BUCKET RELOADS FROM ITS OWN OBJECTS ----------------------------------------------
+//
+// The release records which objects the bucket's blocks belonged to, and the reload looks only
+// those rows up. The probe bucket holds the same five objects (a string, a hash, a set, a sorted
+// set and a list) at both store sizes; everything else written routes elsewhere. So the reload's
+// visits must be equal at both sizes. Every scoped reload in a test is also checked against a walk
+// of the whole shard (`assert_scoped_reload_matches_the_shard`). The plant
+// (`RELOAD_WALKS_THE_SHARD_FOR_TEST`) reloads by walking the shard, and its visits must then grow
+// with the store.
+
+fn reload_visits_at(store: usize, plant: bool) -> u64 {
+    let root = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(1 << 24,
+        root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"));
+    assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, start_routing_bucket: 0, end_routing_bucket: 1023,
+        load_version: 1, local_node_id: Some(1), shard_uri: "local://reload-scope/1".into(),
+        readonly: false, table_name: "reload-scope".into(),
+    }).status.ok);
+    assert!(engine.set_config(crate::SetConfigRequest {
+        shard_id: 1,
+        config: crate::Config { version: 2, async_storage: true, ..Default::default() },
+    }).ok);
+    let run = |command: Command| {
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+    };
+    let probe = engine.routing_bucket_for_key(1, "probe-string");
+    let in_probe = |stem: &str| (0..).map(|i| format!("{stem}-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) == probe).unwrap();
+    let (hash, set, zset, list) = (in_probe("probe-hash"), in_probe("probe-set"), in_probe("probe-zset"), in_probe("probe-list"));
+    run(Command::StringSet { key: "probe-string".into(), value: vec![1; 64] });
+    run(Command::HashSet { key: hash.clone(), field: "field".into(), value: vec![2; 64] });
+    run(Command::SetAdd { key: set.clone(), member: vec![3; 16] });
+    run(Command::ZSetAdd { key: zset.clone(), member: vec![4; 16], score: 1.5 });
+    run(Command::ListPush { key: list.clone(), member: vec![5; 16], left: false });
+    let mut written = 0;
+    for index in 0.. {
+        if written == store { break; }
+        let key = format!("filler-{index}");
+        if engine.routing_bucket_for_key(1, &key) == probe { continue; }
+        run(Command::StringSet { key, value: vec![6; 32] });
+        written += 1;
+    }
+    let visits = engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let released = release_bucket_blocks_preserving_inline_pages(shard, &[probe]);
+        assert_eq!(released.released_buckets, vec![probe], "{released:?}");
+        assert_eq!(shard.bucket_index.released_bucket_objects.get(&probe).map(Vec::len), Some(5),
+            "the release did not record the probe bucket's five objects");
+        super::RELOAD_WALKS_THE_SHARD_FOR_TEST.with(|cell| cell.set(plant));
+        assert!(reload_released_bucket(shard, 1, probe));
+        super::RELOAD_WALKS_THE_SHARD_FOR_TEST.with(|cell| cell.set(false));
+        assert!(!shard.bucket_index.released_bucket_objects.contains_key(&probe), "a reload left its object list behind");
+        super::LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get)
+    });
+    assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+        command: Command::HashGet { key: hash, field: "field".into() } }).response,
+        CommandResponse::Bytes { value: Some(vec![2; 64]) });
+    assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+        command: Command::StringGet { key: "probe-string".into() } }).response,
+        CommandResponse::Bytes { value: Some(vec![1; 64]) });
+    visits
+}
+
+#[test]
+fn a_released_bucket_reloads_from_its_own_objects_at_a_cost_the_store_does_not_move() {
+    let small = reload_visits_at(1_000, false);
+    let large = reload_visits_at(10_000, false);
+    assert!(small > 0, "the reload visited nothing, so it measured nothing");
+    assert_eq!(small, large, "the reload visited {small} addresses at 1,000 keys and {large} at 10,000");
+    // AND THE COST IS THE BUCKET'S: the probe bucket holds five objects, so a reload that visits
+    // more than a few dozen addresses at a store of 1,000 keys is reading more than its own objects.
+    assert!(small <= 50, "the reload of a five-object bucket visited {small} addresses");
+    let planted_small = reload_visits_at(1_000, true);
+    let planted_large = reload_visits_at(10_000, true);
+    assert!(
+        planted_large > planted_small * 5,
+        "PLANT: the whole-shard reload visited {planted_small} then {planted_large}, so this test cannot see a store walk"
+    );
+}
+
 fn open(root: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(1 << 20,
         root.join("cache"), root.join("blocks"), root.join("indexes"));
@@ -116,7 +198,7 @@ fn inline_release_survives_wal_reopen_and_a_later_dump_clears_retained_flags() {
 }
 
 #[test]
-fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_entry() {
+fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_every_owner() {
     for mismatch in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let engine = open(root.path());
@@ -132,25 +214,25 @@ fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_an_unnamed_e
             }).status.ok);
         }
         let bucket = engine.routing_bucket_for_key(1, "key-0");
+        if mismatch {
+            // A SECOND OWNER in the same bucket, written through the engine so it is filed through
+            // the one door that adds an owner entry. The release records both objects and the reload
+            // restores both, and the scoped reload is checked against a walk of the shard on the way.
+            let second = (0..128).map(|i| format!("second-{i}"))
+                .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
+            assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: second, value: vec![8; 16] } }).status.ok);
+        }
         engine.shards.with_state_mut(1, |state| {
             let shard = state.unwrap();
-            if mismatch {
-                let ghost = (0..128).map(|i| format!("ghost-{i}"))
-                    .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
-                let mut slot = shard.strings()["key-0"].clone();
-                slot.set_address(&ElementEntry::from_parts(9, 999, 3, Some(0), Some(1)));
-                shard.strings_mut().insert(ghost.into(), slot);
-            }
             let count = shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len();
             let states = shard.strings().iter().map(|(key, slot)| (key.clone(), slot.record)).collect::<BTreeMap<_, _>>();
             let outcome = release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
             if mismatch {
-                // The release is local to the bucket: an entry the model maps hold that the bucket's
-                // block list does not name is not found by walking the store. A reload rebuilds the
-                // list from the model maps, so that entry comes back with the rest.
+                // Every owner of the bucket is released and every owner comes back.
                 assert_eq!(outcome.released_buckets, vec![bucket], "{outcome:?}");
                 assert!(reload_released_bucket(shard, 1, bucket));
-                assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count + 1);
+                assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count);
                 // A released inline page is marked dirty; every address is unchanged.
                 let after = shard.strings().iter().map(|(key, slot)| (key.clone(), format!("{:?}", slot.record.address()))).collect::<BTreeMap<_, _>>();
                 assert_eq!(after, states.iter().map(|(key, record)| (key.clone(), format!("{:?}", record.address()))).collect::<BTreeMap<_, _>>());
@@ -191,7 +273,7 @@ fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
                 .map(|(bucket, node)| (*bucket, node.block_index.resident_heap_bytes()))
                 .collect::<BTreeMap<_, _>>()
             });
-            let report = engine.apply_storage_eviction(1, 0, 1, dump_fallback, false);
+            let report = engine.apply_storage_eviction(1, 0, 1, dump_fallback);
             assert_eq!(report.bucket_index_buckets_released, 1, "{report:?}");
             assert_eq!(EVICTION_RELEASE_RETRY_LOCKS.with(|count| count.get()), retry_locks_before);
             assert_eq!(EVICTION_RELEASE_WINDOWS.with(|count| count.get()), windows_before + 1);
@@ -274,7 +356,7 @@ fn unsupported_mixed_owners_stay_resident_and_recover_after_dump_fallback() {
         }).status.ok);
         engine.use_sampled_eviction_for_test();
         let mixed = engine.routing_bucket_for_key(1, "key-0");
-        let report = engine.apply_storage_eviction(1, 0, 0, dump_fallback, false);
+        let report = engine.apply_storage_eviction(1, 0, 0, dump_fallback);
         assert!(report.bucket_index_buckets_released > 0, "{report:?}");
         assert_eq!(report.dropped_object_count, 0);
         assert_eq!(report.dump_manifest_ids.is_empty(), !dump_fallback, "{report:?}");
@@ -428,7 +510,7 @@ fn a_dirty_hash_bucket_evicted_with_no_dump_is_captured_by_the_next_dump_and_sur
     engine.use_sampled_eviction_for_test();
     let frontier = engine.storage_dump_wal_sequence(1);
     crate::engine::reset_bucket_dump_manifest_io_counts();
-    let report = engine.apply_storage_eviction(1, 0, 0, true, false);
+    let report = engine.apply_storage_eviction(1, 0, 0, true);
     assert!(report.bucket_index_buckets_released > 0, "{report:?}");
     assert!(report.dump_manifest_ids.is_empty(), "a dirty hash bucket was dumped before eviction: {report:?}");
     assert_eq!(crate::engine::bucket_dump_manifest_io_counts().file_writes, 0);
@@ -459,4 +541,44 @@ fn a_dirty_hash_bucket_evicted_with_no_dump_is_captured_by_the_next_dump_and_sur
         root.path().join("fresh-cache"), root.path().join("blocks"), root.path().join("indexes"));
     load(&reopened);
     verify_hashes(&reopened);
+}
+
+/// A ROW THE BUCKET NEVER HELD A BLOCK FOR IS NOT RESTORED BY A RELOAD, AND IS NOT LOST BY A RELEASE.
+///
+/// Two production paths leave a model-map row with an address and no bucket entry: a replayed context
+/// node (it installs only the hash element) and a string reconstructed with no filing evidence. The
+/// release names blocks from the bucket's block list, so it never drops them, and a reload restores
+/// what the release dropped: the block count comes back unchanged and the row still reads.
+#[test]
+fn a_row_with_no_block_in_the_bucket_is_neither_dropped_by_a_release_nor_invented_by_a_reload() {
+    for context_node in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        let bucket = engine.routing_bucket_for_key(1, "key-0");
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            let unfiled = (0..128).map(|i| format!("unfiled-{i}"))
+                .find(|key| block_routing_bucket(key, 0, 7) == bucket).unwrap();
+            let address = ElementEntry::from_parts(9, 999, 3, Some(0), Some(1));
+            if context_node {
+                shard.bucket_index.hashes.replay_install_element(&unfiled, Arc::from("meta"), address.clone());
+            } else {
+                let mut slot = shard.strings()["key-0"].clone();
+                slot.set_address(&address);
+                shard.strings_mut().insert(unfiled.as_str().into(), slot);
+                shard.strings_mut().unverify_string(&unfiled);
+            }
+            let count = shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len();
+            let outcome = release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
+            assert_eq!(outcome.released_buckets, vec![bucket], "{outcome:?}");
+            assert!(reload_released_bucket(shard, 1, bucket));
+            assert_eq!(shard.bucket_index.bucket_map.get(&bucket).unwrap().block_index.len(), count,
+                "a reload changed the bucket's block count (context_node={context_node})");
+            if context_node {
+                assert!(shard.bucket_index.hashes.get(&unfiled).is_some(), "the replayed row is gone");
+            } else {
+                assert_eq!(shard.string_address(&unfiled).map(|a| format!("{a:?}")), Some(format!("{address:?}")));
+            }
+        });
+    }
 }

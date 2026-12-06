@@ -148,10 +148,10 @@ fn round_trip(record: &IndexDeltaRecord) -> IndexDeltaRecord {
 }
 
 #[test]
-fn legacy_protobuf_encoder_rejects_keyed_snapshots() {
+fn the_protobuf_encoder_carries_keyed_snapshots() {
     let mut original = record(Vec::new());
     original.upsert = crate::index_log::IndexDeltaApplyMode::keyed_snapshots(vec!["empty".into()]).unwrap();
-    assert!(encode_delta_record(&original).is_err());
+    assert_eq!(round_trip(&original), original);
     assert!(crate::index_log::delta_record_carries_content_of(&original));
 }
 
@@ -359,7 +359,7 @@ fn what_the_schema_costs_against_the_positional_row() {
         relocated_from: Vec::new(),
         relocated_elements: Vec::new(),
     };
-    let positional = encode_index_payload(&record, INDEX_LOG_SHAPE_DELTA).expect("encode").len();
+    let positional = encode_index_payload(&record).expect("encode").len();
     let protobuf = encode_delta_record(&record).expect("encode").len();
     println!("  eight-item delta: positional {positional} B, protobuf {protobuf} B");
     assert!(

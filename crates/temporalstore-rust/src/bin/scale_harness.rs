@@ -571,6 +571,13 @@ enum ScaleObjectStore {
 
 #[async_trait]
 impl ObjectStore for ScaleObjectStore {
+    async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
+        match self {
+            Self::File(store) => store.object_length(key).await,
+            Self::MatrixObject(store) => store.object_length(key).await,
+        }
+    }
+
     async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
         match self {
             Self::File(store) => store.put(key, bytes).await,

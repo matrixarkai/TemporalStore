@@ -59,7 +59,7 @@ fn every_maintenance_phase_is_enabled_under_the_shipped_default() {
     assert!(disabled.is_empty(),
         "phases disabled under shipped options: {disabled:?}");
     let eviction = report.eviction.as_ref().expect("enabled eviction reports its decision");
-    assert_eq!(eviction.skipped_reason, "no_memory_limit");
+    assert_eq!(eviction.skipped_reason, "index_resident_below_bound");
     assert!(!eviction.pressure_gate_open);
     assert!(eviction.selected_victims.is_empty());
     assert_eq!(eviction.bucket_index_buckets_released, 0);
@@ -2777,6 +2777,36 @@ fn runtime_rejects_background_work_when_background_queue_is_full() {
 /// module that owns them.
 #[test]
 fn a_metrics_reap_collects_the_counters_it_says_it_did() {
+    // A hang here blocks the whole library suite, so the body runs on its own thread and this test
+    // waits for it a bounded time. A hang then fails by name and says which step it was in.
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let step = std::sync::Arc::new(AtomicU8::new(0));
+    let body_step = std::sync::Arc::clone(&step);
+    let (done, finished) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        a_metrics_reap_collects_the_counters_it_says_it_did_body(&body_step);
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(()) => body.join().expect("the reap test body panicked after it finished"),
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "the metrics reap test did not finish in 120 s; it was in step {} \
+             (0 = building the runtime, 1 = writing three keys, 2 = the round with the reap on, \
+             3 = the round with the reap off)",
+            step.load(Ordering::SeqCst)
+        ),
+        // The body panicked before it could send: hand its own assertion message on.
+        Err(RecvTimeoutError::Disconnected) => match body.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("the body finished without sending"),
+        },
+    }
+}
+
+fn a_metrics_reap_collects_the_counters_it_says_it_did_body(step: &std::sync::atomic::AtomicU8) {
+    use std::sync::atomic::Ordering;
+    step.store(0, Ordering::SeqCst);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new(
@@ -2787,6 +2817,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
             max_background_queue_depth: 8,
         },
     );
+    step.store(1, Ordering::SeqCst);
     for key in ["reap-a", "reap-b", "reap-c"] {
         assert!(
             runtime
@@ -2802,6 +2833,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
         );
     }
 
+    step.store(2, Ordering::SeqCst);
     let report = runtime.run_storage_manager_once(
         1,
         StorageManagerOptions {
@@ -2831,6 +2863,7 @@ fn a_metrics_reap_collects_the_counters_it_says_it_did() {
     );
 
     // Disabled: nothing collected, and the cycle says which it was.
+    step.store(3, Ordering::SeqCst);
     let off = runtime.run_storage_manager_once(
         1,
         StorageManagerOptions {
@@ -3630,7 +3663,7 @@ fn the_periodic_loop_can_evict_when_the_operator_asks() {
     let default_report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
     assert!(default_report.status.ok, "{:?}", default_report.status);
     let default_eviction = default_report.eviction.as_ref().unwrap();
-    assert_eq!(default_eviction.skipped_reason, "no_memory_limit");
+    assert_eq!(default_eviction.skipped_reason, "index_resident_below_bound");
     assert!(!default_eviction.pressure_gate_open);
     assert!(default_eviction.selected_victims.is_empty());
     assert_eq!(default_eviction.bucket_index_buckets_released, 0);
@@ -8600,6 +8633,7 @@ fn an_idle_shard_stops_accumulating_slabs() {
     const KEYS: usize = 400;
     const ROUNDS: usize = 10;
 
+    let _physical = crate::engine::value_once_in_test(false);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -8610,10 +8644,10 @@ fn an_idle_shard_stops_accumulating_slabs() {
             max_background_queue_depth: 2,
         },
     );
-    {
+    let sealed_source = {
         let engine = runtime.engine();
         for index in 0..KEYS {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
                     key: format!("idleslabs-{index:05}"),
@@ -8621,8 +8655,15 @@ fn an_idle_shard_stops_accumulating_slabs() {
                     value: vec![b'v'; 64],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
-        // Roll, then rewrite HALF: the first slab is left holed -- some live blocks, some dead --
+        let live = engine.live_block_slab_ids_all_shards();
+        assert!(!live.is_empty(), "the idle-compaction seed needs actual physical blocks");
+        assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
+            "the idle-compaction seed must not remain in the WAL");
+        // Roll, then rewrite three quarters: keep live records to relocate while taking the
+        // sealed slab strictly below the default 50% utility gate, not exactly onto its boundary.
+        // The first slab is left holed -- some live blocks, some dead --
         // which is a stale slab for a few hundred records instead of the gigabyte a natural roll
         // would need, and is a slab compaction can still do something about.
         //
@@ -8631,14 +8672,14 @@ fn an_idle_shard_stops_accumulating_slabs() {
         // compaction to relocate off it, and the relocation hint now correctly declines the round.
         // The assertion this test exists for is unchanged; its denominator
         // (`compacted_rounds > 0`) is what stopped being reachable on the old fixture.
-        engine
+        let rolled = engine
             .block_store()
             // The SHARD'S writer: shard 1 appends through its own writer, so rolling the store's
             // legacy writer would leave the writes above on the shard's still-open slab.
             .roll_slab_for_shard(1)
             .expect("rolling a slab should succeed");
-        for index in 0..KEYS / 2 {
-            engine.execute(ExecuteRequest {
+        for index in 0..KEYS * 3 / 4 {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::HashSet {
                     key: format!("idleslabs-{index:05}"),
@@ -8646,8 +8687,15 @@ fn an_idle_shard_stops_accumulating_slabs() {
                     value: vec![b'w'; 72],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
-    }
+        let live = engine.live_block_slab_ids_all_shards();
+        assert!(live.contains(&rolled.previous_block_slab_id),
+            "the sealed source must still contain live records to relocate");
+        assert!(live.contains(&rolled.new_block_slab_id),
+            "the overwritten records must occupy the successor slab");
+        rolled.previous_block_slab_id
+    };
 
     let slabs_before = runtime
         .engine()
@@ -8656,15 +8704,29 @@ fn an_idle_shard_stops_accumulating_slabs() {
         .map(|ids| ids.len())
         .unwrap_or(0);
     let options = StorageManagerOptions::default();
+    let pick = runtime.engine().block_store().pick_reclaim_victim(
+        1, options.compaction_space_utility_threshold_basis_points,
+    );
+    assert!(pick.gate.ready, "the fixture needs an actual live-byte tally: {pick:?}");
+    assert!(pick.gate.due && pick.victim.is_some(),
+        "the fixture must select a physical victim under the shipped utility gate: {pick:?}");
+    assert_eq!(pick.victim, Some(sealed_source));
     let mut compacted_rounds = 0usize;
     for _ in 0..ROUNDS {
         let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(report.status.ok, "{:?}; executed={:?}; skipped={:?}",
+            report.status, report.executed_stages, report.skipped_stages);
         if report
             .executed_stages
             .iter()
             .any(|stage| stage == "reclaim_page_relocate")
         {
-            compacted_rounds += 1;
+            let compacted = report.compaction_report.as_ref()
+                .expect("the detailed relocation round must retain its actual compaction report");
+            assert!(compacted.status.ok, "{:?}", compacted.status);
+            if compacted.relocated_bytes > 0 && compacted.compacted_objects > 0 {
+                compacted_rounds += 1;
+            }
         }
     }
     let slabs_after = runtime
@@ -9884,7 +9946,7 @@ fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     let defaults = StorageManagerOptions::default();
     assert!(defaults.enable_evict);
     assert_eq!(defaults.eviction_memory_pressure_threshold, 0);
-    assert_eq!(defaults.index_resident_limit_bytes, 0);
+    assert_eq!(defaults.index_resident_limit_bytes, 1_073_741_824);
     let dir = tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(16 << 20,
         dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"));
@@ -9903,7 +9965,7 @@ fn enabling_eviction_without_a_limit_does_not_open_its_gate() {
     assert!(resident > 1);
     for enabled in [false, true] {
         let round = runtime.run_storage_manager_once(1, StorageManagerOptions {
-            enable_evict: enabled, ..Default::default()
+            enable_evict: enabled, index_resident_limit_bytes: 0, ..Default::default()
         });
         assert!(round.status.ok, "{:?}", round.status);
         if enabled {
@@ -12527,11 +12589,12 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
     const KEYSPACE: usize = 100;
 
     // One fixture builder, called twice, so the two arms differ in the BUDGET and nothing else.
-    // Seeded the way `can_the_block_gc_garbage_floor_bind` seeds: repeated writes over a small
-    // keyspace with a maintenance round after each batch, which is what leaves behind slabs no
-    // live block points at. Block GC is OFF while seeding so those slabs accumulate instead of
-    // being taken by the same rounds that create them.
+    // Repeated physical writes over a small keyspace, with an explicit owner roll after each
+    // completed seed round. The next batch overwrites all live references on that sealed slab.
+    // This creates the supply independently of the store size threshold and Dump page policy.
+    // Block GC stays off while seeding so that the supply accumulates.
     let seeded = || {
+        let _physical = crate::engine::value_once_in_test(false);
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -12547,19 +12610,28 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
             ..StorageManagerOptions::default()
         };
         let mut written = 0usize;
-        for _ in 0..ROUNDS {
+        for round in 0..ROUNDS {
             let engine = runtime.engine();
             for index in 0..BATCH {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("budget-{:06}", (written + index) % KEYSPACE),
-                        value: vec![b'v'; 96],
+                        value: vec![b'a' + round as u8; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += BATCH;
-            runtime.run_storage_manager_once(1, seed_options.clone());
+            let report = runtime.run_storage_manager_once(1, seed_options.clone());
+            assert!(report.status.ok, "{:?}", report.status);
+            let live = engine.live_block_slab_ids_all_shards();
+            assert!(!live.is_empty(), "physical seed has no live slabs");
+            assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
+                "the budget control needs physical slabs, not log-resident values");
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the actual shard writer between overwrite batches");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
         }
         runtime
     };

@@ -16,6 +16,13 @@ pub fn slab_live_publish_fallbacks() -> u64 {
 
 #[cfg(test)]
 thread_local! {
+    /// PLANT: an install that does not ask whether the shard still holds an index log.
+    pub(crate) static INSTALL_SKIPS_THE_INDEX_LOG_CHECK_FOR_PLANT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Calls of the all-shard publish on this thread, so a test can tell the walk from a read of
     /// the kept table.
     static ALL_SHARD_PUBLISH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -77,9 +84,11 @@ fn visit_compaction_addresses(
 mod compaction_slices;
 pub(crate) use compaction_slices::PassSlot;
 #[allow(unused_imports)]
-pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS};
+pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS, COMPACTION_ROUND_OBJECTS};
 #[cfg(test)]
-pub(crate) use compaction_slices::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
+pub(crate) use compaction_slices::{
+    ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT, ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT,
+};
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{RelocateCursor, RelocateStep};
 #[allow(unused_imports)]
@@ -145,6 +154,9 @@ fn note_compaction_flush_publish() {
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// PLANT: a slab-collection round's barrier syncs every shard's writer again, the store-wide
+    /// shape it replaced. `a_finishing_slab_round_runs_no_store_wide_barrier` must fail with it on.
+    pub(crate) static ROUND_BARRIER_IS_STORE_WIDE_FOR_PLANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Make the next compaction durability barrier on this thread fail once.
@@ -688,12 +700,20 @@ impl TemporalEngine {
     /// Writes the stamp BEFORE the index, so a crash between the two leaves a stamp with no index --
     /// which reads as "no on-disk state", the harmless order. The reverse leaves an index with no
     /// stamp, which is refused.
+    ///
+    /// REFUSES A SHARD THAT STILL HOLDS AN INDEX LOG, and changes nothing when it does. A load folds
+    /// every bucket record in the log that is stamped above the base's anchor and starts its replay
+    /// at the log's recorded frontier, so a base installed over a log that belongs to an earlier life
+    /// of the shard is overlaid with that life's records and replays from the wrong place. The
+    /// install is for a shard with no index log; the check runs before the stamp or the base is
+    /// written.
     pub fn install_index_bytes(
         &self,
         shard_id: ShardId,
         bytes: &[u8],
         routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
     ) -> Result<(), std::io::Error> {
+        self.refuse_an_install_over_an_index_log(shard_id)?;
         self.checkpoint_publications.publish_current(shard_id, || {
             fs::create_dir_all(&self.index_dir)?;
             crate::engine::routing_range_stamp::write_routing_range_stamp(
@@ -703,6 +723,30 @@ impl TemporalEngine {
             )?;
             atomic_write_bytes(&self.index_path(shard_id), bytes)
         })
+    }
+
+    /// Asked the way a load asks whether a shard is a fresh source: the index log's last sequence is
+    /// zero. Every install entry point asks it before it writes or appends anything.
+    pub(crate) fn refuse_an_install_over_an_index_log(&self, shard_id: ShardId) -> Result<(), std::io::Error> {
+        #[cfg(test)]
+        if INSTALL_SKIPS_THE_INDEX_LOG_CHECK_FOR_PLANT.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        let last_record = self.index_log_store.stats(shard_id).last_sequence;
+        if last_record != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "shard {shard_id} still holds an index log (its last record is number {last_record}) in {logs}; \
+                     a load folds every record of a leftover log over an installed base, so a log left by an \
+                     earlier life of the shard would overwrite what is installed. Stop the node, remove the \
+                     files named shard-{shard_id}.indexlog.* and shard-{shard_id}.indexmark from {logs}, \
+                     and install again",
+                    logs = self.index_dir.join("indexlogs").display(),
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub fn storage_recovery_report(&self, shard_id: ShardId) -> StorageRecoveryReport {
@@ -1081,11 +1125,7 @@ impl TemporalEngine {
         // crash-recovered shard has no base file yet -- the durable served index is the base
         // folded with the index-log deltas, whose reconstructed size we report (via the
         // served-index funnel) so recovery diagnostics reflect real durable state.
-        let base_index_bytes = self
-            .index_path(shard_id)
-            .metadata()
-            .map(|metadata| metadata.len())
-            .unwrap_or_default();
+        let base_index_bytes = self.base_index_bytes_on_disk(shard_id);
         let index_bytes = if base_index_bytes == 0 {
             self.load_served_index_bytes(shard_id)
                 .map(|bytes| bytes.len() as u64)
@@ -1970,7 +2010,10 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
-        self.sweep_expired_records_with_budget_mode(request, false)
+        let shard_id = request.shard_id;
+        let outcome = self.sweep_expired_records_with_budget_mode(request, false, None);
+        self.wal_store.request_background_flush(shard_id);
+        outcome
     }
 
     /// Maintenance budgets disable a residency class at zero; explicit sweeps remain unbounded.
@@ -2003,11 +2046,20 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
+        self.sweep_expired_records_in_capped_holds_at(request, now_ms())
+    }
+
+    fn sweep_expired_records_in_capped_holds_at(
+        &self,
+        request: ShardExpirySweepRequest,
+        round_now: u64,
+    ) -> Result<ShardExpirySweepReport, Status> {
+        // Every capped hold in the round uses the same expiry cutoff.
         let hot_limit = request.max_hot_buckets_per_round;
         let cold_limit = request.max_cold_buckets_per_round;
         if hot_limit == 0 {
             // The cold class alone, or neither: one hold, as before.
-            return self.sweep_expired_records_with_budget_mode(request, true);
+            return self.sweep_expired_records_with_budget_mode(request, true, Some(round_now));
         }
         let mut total = ShardExpirySweepReport {
             shard_id: request.shard_id,
@@ -2024,6 +2076,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     ..request.clone()
                 },
                 true,
+                Some(round_now),
             )?;
             hot_left = hot_left.saturating_sub(slice.hot_buckets_scanned);
             total.expired_records_removed =
@@ -2039,6 +2092,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let cold = self.sweep_expired_records_with_budget_mode(
                 ShardExpirySweepRequest { max_hot_buckets_per_round: 0, ..request },
                 true,
+                Some(round_now),
             )?;
             total.expired_records_removed =
                 total.expired_records_removed.saturating_add(cold.expired_records_removed);
@@ -2054,9 +2108,10 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
         zero_disables: bool,
+        round_now: Option<u64>,
     ) -> Result<ShardExpirySweepReport, Status> {
         let shard_id = request.shard_id;
-        let outcome = self.sweep_expired_records_with_request_uncounted(request, zero_disables);
+        let outcome = self.sweep_expired_records_with_request_uncounted(request, zero_disables, round_now);
         if let Err(status) = &outcome {
             // The runtime drops this error and moves to the next shard, so without a count a
             // sweep that fails every tick is indistinguishable from one with nothing due.
@@ -2075,6 +2130,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
         zero_disables: bool,
+        round_now: Option<u64>,
     ) -> Result<ShardExpirySweepReport, Status> {
         if zero_disables && request.max_hot_buckets_per_round == 0
             && request.max_cold_buckets_per_round == 0
@@ -2094,7 +2150,9 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let Some(shard) = shard else {
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
             };
-            let now = now_ms();
+            let now = round_now.unwrap_or_else(now_ms);
+            #[cfg(test)]
+            expiry_round_clock_tests::observe_cutoff(now);
             let hot_limit = request.max_hot_buckets_per_round;
             let cold_limit = request.max_cold_buckets_per_round;
             let scan_budget = Self::expiry_scan_budget(hot_limit.max(cold_limit));
@@ -2537,6 +2595,24 @@ fn expiry_scan_budget(limit: usize) -> usize {
             return Err(std::io::Error::other("injected barrier failure").into());
         }
         self.block_store.sync_durable()
+    }
+
+    /// The barrier one shard's slab-collection round needs: that shard's writer and the shared
+    /// legacy writer, and no other shard's. The round's records and image name blocks the shard's
+    /// own writer appended, so the store-wide barrier made a finishing round take every other
+    /// shard's writer lock (to stage and to finish the sync) and fsync their slabs, stalling
+    /// appends on shards that were not collecting. Same injected-failure seam as
+    /// [`Self::compaction_barrier`].
+    fn compaction_barrier_for_shard(&self, shard_id: ShardId) -> Result<(), crate::block_store::BlockStoreError> {
+        #[cfg(test)]
+        if FAIL_NEXT_BARRIER.with(|cell| cell.replace(false)) {
+            return Err(std::io::Error::other("injected barrier failure").into());
+        }
+        #[cfg(test)]
+        if ROUND_BARRIER_IS_STORE_WIDE_FOR_PLANT.with(std::cell::Cell::get) {
+            return self.block_store.sync_durable();
+        }
+        self.block_store.sync_durable_shard(shard_id)
     }
 
     fn clear_unpublished_compaction(&self, shard_id: ShardId) {
@@ -3838,5 +3914,150 @@ mod sealed_census_tests {
         let before_full = full_reads();
         engine.block_store.slab_block_counts().unwrap();
         assert!(full_reads() > before_full, "CONTROL: the full census did not read the grown writer slab");
+    }
+}
+
+#[cfg(test)]
+mod expiry_round_clock_tests {
+    use super::*;
+
+    thread_local! {
+        static CUTOFFS: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe_cutoff(now: u64) {
+        CUTOFFS.with(|slot| {
+            if let Some(values) = slot.borrow_mut().as_mut() {
+                values.push(now);
+            }
+        });
+    }
+
+    fn engine_at(root: &std::path::Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024, root.join("cache"), root.join("blocks"), root.join("indexes"),
+        );
+        engine.load_shard(1);
+        engine
+    }
+
+    #[test]
+    fn one_expiry_round_keeps_its_cutoff_across_hot_holds_and_cold_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_at(dir.path());
+        let keys: Vec<_> = (0..EXPIRE_DUE_ENTRIES_PER_HOLD * 2 + 1)
+            .map(|index| format!("round-clock-hot-{index:04}"))
+            .collect();
+        let hot_buckets: std::collections::BTreeSet<_> = keys.iter()
+            .map(|key| engine.routing_bucket_for_key(1, key)).collect();
+        let later = "round-clock-later".to_string();
+        let later_bucket = engine.routing_bucket_for_key(1, &later);
+        let cold = (0..100_000).map(|index| format!("round-clock-cold-{index}"))
+            .find(|key| {
+                let bucket = engine.routing_bucket_for_key(1, key);
+                bucket != later_bucket && !hot_buckets.contains(&bucket)
+            })
+            .expect("a separate cold bucket");
+        let commands: Vec<_> = keys.iter().chain([&cold, &later]).map(|key| {
+            Command::StringSetEx { key: key.clone(), value: key.as_bytes().to_vec(), ttl_ms: 600_000 }
+        }).collect();
+        for chunk in commands.chunks(500) {
+            assert!(engine.batch_execute(crate::types::BatchExecuteRequest {
+                shard_id: 1, commands: chunk.to_vec(),
+            }).status.ok);
+        }
+        // Future cutoffs make the two rounds deterministic, without sleeping or changing the
+        // process clock. Accepted deletion records, not an elapsed-clock read, drive replay.
+        let cutoff = now_ms().saturating_add(120_000);
+        engine.shards.with_state_mut(1, |shard| {
+            let shard = shard.unwrap();
+            for key in keys.iter().chain([&cold]) {
+                crate::engine::set_expiry(shard, key.clone(), cutoff);
+            }
+            crate::engine::set_expiry(shard, later.clone(), cutoff + 1);
+        });
+        // The deadline control changed only memory. A completing dump records those exact TTLs
+        // for recovery; create-only capture plus a manual clear does not persist them.
+        let dump = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+        drop(dump);
+        let cold_bucket = engine.routing_bucket_for_key(1, &cold);
+        assert_ne!(cold_bucket, engine.routing_bucket_for_key(1, &later));
+        engine.shards.with_state_mut(1, |shard| {
+            let released = super::super::storage_bucket_internals::release_bucket_blocks(
+                shard.unwrap(), &[cold_bucket],
+            );
+            assert_eq!(released.released_buckets, vec![cold_bucket]);
+        });
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { CUTOFFS.with(|slot| { slot.borrow_mut().take(); }); }
+        }
+        assert!(CUTOFFS.with(|slot| slot.borrow_mut().replace(Vec::new())).is_none());
+        let reset = Reset;
+        let report = engine.sweep_expired_records_in_capped_holds_at(ShardExpirySweepRequest {
+            shard_id: 1, max_hot_buckets_per_round: 2048, max_cold_buckets_per_round: 2048,
+            load_cold_buckets: true,
+        }, cutoff);
+        let cutoffs = CUTOFFS.with(|slot| slot.borrow_mut().take().unwrap());
+        drop(reset);
+        let report = report.unwrap();
+        assert!(cutoffs.len() >= 3, "multiple hot holds and the cold hold must run: {cutoffs:?}");
+        assert!(cutoffs.iter().all(|observed| *observed == cutoff));
+        assert_eq!(report.expired_records_removed, keys.len() + 1);
+        assert_eq!(report.loaded_for_expire, 1);
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            for key in keys.iter().chain([&cold]) {
+                assert!(!shard.strings().contains_key(key.as_str()));
+            }
+            assert!(shard.strings().contains_key(later.as_str()));
+            assert_eq!(shard.expires_at_ms().get(later.as_str()), Some(&(cutoff + 1)));
+        });
+        engine.write_ahead_log_store().flush(1).unwrap();
+        drop(engine);
+        let reopened = engine_at(dir.path());
+        assert_eq!(reopened.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: later.clone() },
+        }).response, CommandResponse::Bytes { value: Some(later.as_bytes().to_vec()) });
+        for key in keys.iter().chain([&cold]) {
+            assert_eq!(reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.clone() },
+            }).response, CommandResponse::Bytes { value: None });
+        }
+        reopened.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            assert_eq!(shard.expires_at_ms().get(later.as_str()), Some(&(cutoff + 1)),
+                "recovery must use the dumped deadline, not the original 600-second WAL TTL");
+            assert_eq!(hot_expiry_bucket_cursor(shard), None);
+            assert_eq!(cold_expiry_bucket_cursor(shard), None);
+        });
+        let request = ShardExpirySweepRequest {
+            shard_id: 1, max_hot_buckets_per_round: 2048, max_cold_buckets_per_round: 2048,
+            load_cold_buckets: true,
+        };
+        let not_due = reopened.sweep_expired_records_in_capped_holds_at(request.clone(), cutoff).unwrap();
+        assert_eq!(not_due.expired_records_removed, 0, "the recovered deadline is still one tick ahead");
+        assert!(not_due.hot_buckets_scanned > 0 && not_due.cold_buckets_scanned > 0);
+        reopened.shards.with_state(1, |shard| {
+            assert_eq!(shard.unwrap().expires_at_ms().get(later.as_str()), Some(&(cutoff + 1)));
+        });
+        // A cursor reaching the end wraps on the next empty pass, not inside the same round.
+        let wrap = reopened.sweep_expired_records_in_capped_holds_at(request.clone(), cutoff).unwrap();
+        assert_eq!(wrap.expired_records_removed, 0);
+        assert_eq!(wrap.hot_buckets_scanned, 0);
+        assert_eq!(wrap.cold_buckets_scanned, 0);
+        reopened.shards.with_state(1, |shard| {
+            let shard = shard.unwrap();
+            assert_eq!(hot_expiry_bucket_cursor(shard), None);
+            assert_eq!(cold_expiry_bucket_cursor(shard), None);
+        });
+        let next = reopened.sweep_expired_records_in_capped_holds_at(request, cutoff + 1).unwrap();
+        assert_eq!(next.expired_records_removed, 1);
+        reopened.write_ahead_log_store().flush(1).unwrap();
+        drop(reopened);
+        let final_reopen = engine_at(dir.path());
+        assert_eq!(final_reopen.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: later },
+        }).response, CommandResponse::Bytes { value: None });
     }
 }

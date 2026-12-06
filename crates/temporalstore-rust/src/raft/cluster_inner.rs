@@ -1158,6 +1158,34 @@ impl RaftClusterInner {
             .count()
     }
 
+    /// Confirmed holders of this entry, not configured-alive peers. This reports a timeout;
+    /// it does not grant a commit or change the proposal-admission liveness check.
+    pub(super) fn replication_quorum_progress(&self, index: u64) -> (usize, usize) {
+        let matched = |node: &RaftNode| {
+            if node.id == self.leader_id {
+                node_last_log_or_snapshot_index(node) >= index
+            } else {
+                node.pipeline_state.match_index >= index
+            }
+        };
+        if let Some(joint) = &self.joint_membership {
+            for voters in [&joint.old_voters, &joint.new_voters] {
+                let live = voters.iter()
+                    .filter_map(|id| self.nodes.get(id))
+                    .filter(|node| matched(node))
+                    .count();
+                let required = majority(voters.len());
+                if live < required {
+                    return (live, required);
+                }
+            }
+        }
+        let live = self.nodes.values()
+            .filter(|node| node.replica_role.participates_in_quorum() && matched(node))
+            .count();
+        (live, self.required_majority())
+    }
+
     pub(super) fn required_majority(&self) -> usize {
         self.joint_membership
             .as_ref()

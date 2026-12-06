@@ -3085,6 +3085,12 @@ pub struct PeriodicIndexGcTiming {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageIndexGcReport {
+    /// Physical frames decoded by periodic pressure preparation, not by retirement.
+    #[serde(skip)]
+    pub index_preparation_frames: usize,
+    /// Internal stage accounting, never part of the report wire format.
+    #[serde(skip)]
+    pub active_validation_frames: usize,
     pub shard_id: ShardId,
     pub enabled: bool,
     pub applied: bool,
@@ -3513,8 +3519,9 @@ pub struct StorageManagerCycleRequest {
 ///
 /// A round's cost is the bound TIMES the loop rate, so these values and the loop interval are one
 /// setting. At a 1,000 ms interval a round of 200 index-log records is 200 records a second;
-/// the same bounds on a 30 ms loop would be 6,660. The data server ships a 30,000 ms interval
-/// (`MATRIXARK_STORAGE_MANAGER_INTERVAL_MS`), where the same round is under 7 records a second. Changing one without the other changes
+/// the same bounds on a 30 ms loop would be 6,660. The data server runs a 30 ms tick
+/// (`MATRIXARK_STORAGE_MANAGER_TICK_MS`), where the same round is that 6,660 records a second, and
+/// each stage's own gate decides whether a tick has work. Changing one without the other changes
 /// the maintenance throughput by that ratio, which is the thing to check before either moves.
 pub const DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND: usize = 200;
 /// Removable index-log bytes below which a sweep is not worth running. The quantity is the bytes
@@ -3539,8 +3546,12 @@ pub const DEFAULT_EXPIRE_ROUND_BUDGET_MICROS: u64 = 0;
 /// Buckets evicted per round once the cache is over its memory pressure threshold.
 pub const DEFAULT_EVICTION_BATCH_LIMIT: usize = 10;
 
-/// No implicit resident-index limit. A configured nonzero limit enables pressure checks.
-pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 0;
+/// The default resident-index bound: 1 GiB of a shard's own bucket index. The evict stage is enabled by
+/// default and acts only above this; a limit of 0 means no limit and the stage declines before it reads
+/// anything. The figure is the stock `maxmemory` the Redis bridge reports, 1,073,741,824 bytes. The
+/// quantity differs: that figure counts process memory, this one counts the shard's resident bucket
+/// index bytes, which is the memory a release frees.
+pub const DEFAULT_INDEX_RESIDENT_LIMIT_BYTES: u64 = 1_073_741_824;
 
 pub(crate) fn configured_eviction_memory_limit(pressure_limit: u64, index_limit: u64) -> Option<u64> {
     match (pressure_limit, index_limit) {

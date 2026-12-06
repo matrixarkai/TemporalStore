@@ -24,6 +24,7 @@
 //! against one node (the proxy already pins a client to a node for a session).
 
 use super::*;
+use crate::served_storage as storage;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use std::io::{Read as _, Seek as _};
@@ -71,9 +72,100 @@ fn valid_upload_token(token: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn hash_payload(
+    reader: &mut impl std::io::Read,
+    mut visit: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<(u64, u64)> {
+    let mut hash = hashing::stable_object_hash_begin();
+    let mut size = 0u64;
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let bytes = &buffer[..read];
+        hashing::stable_object_hash_update(&mut hash, bytes);
+        visit(bytes)?;
+        size += read as u64;
+    }
+    // Mix in the length, including for repeating data.
+    hashing::stable_object_hash_update_u64_decimal(&mut hash, size);
+    Ok((size, hash))
+}
+
+pub(crate) fn import_local_resources(index_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let local_root = index_dir.join("resources");
+    let tenants = match std::fs::read_dir(local_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let remote_root = index_dir.join("indexlogs/resources");
+    let imported = remote_root.join(".local-import-complete");
+    match storage::metadata(&imported) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
+    }
+    for tenant in tenants {
+        let tenant = tenant?;
+        if !tenant.file_type()?.is_dir() {
+            continue;
+        }
+        let name = tenant.file_name();
+        let Some(tenant_name) = name.to_str() else { continue; };
+        for source in std::fs::read_dir(tenant.path())? {
+            let source = source?;
+            let name = source.file_name();
+            let Some(hash_name) = name.to_str().and_then(|name| name.strip_suffix(".bin")) else {
+                continue;
+            };
+            let uri = format!("{RESOURCE_BLOB_URI_PREFIX}{tenant_name}/{hash_name}");
+            let Some((_, expected_hash)) = parse_resource_blob_uri(&uri) else { continue; };
+            if !source.file_type()?.is_file() {
+                continue;
+            }
+            let parent = remote_root.join(tenant_name);
+            let remote = parent.join(name);
+            match storage::metadata(&remote) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
+            }
+            let staging = remote_root.join(STAGING_DIR);
+            storage::create_dir_all(&staging)?;
+            storage::create_dir_all(&parent)?;
+            let temp = staging.join(format!("{}.part", uuid::Uuid::new_v4()));
+            let result = (|| {
+                let mut source_file = std::fs::File::open(source.path())?;
+                let mut destination = storage::create_new(&temp)?;
+                let (_, actual_hash) = hash_payload(&mut source_file, |bytes| destination.write_all(bytes))?;
+                if actual_hash != expected_hash {
+                    return Err(Error::new(ErrorKind::InvalidData, format!("resource payload hash mismatch: {uri}")));
+                }
+                destination.sync_all()?;
+                storage::rename(&temp, &remote)
+            })();
+            if result.is_err() {
+                let _ = storage::remove(&temp);
+            }
+            result?;
+        }
+    }
+    super::atomic_write_bytes(&imported, b"1")
+}
+
 impl TemporalEngine {
     fn resource_blob_root(&self) -> PathBuf {
-        self.index_dir.join("resources")
+        let index_log_root = self.index_dir.join("indexlogs");
+        if storage::is_served(&index_log_root) {
+            index_log_root.join("resources")
+        } else {
+            self.index_dir.join("resources")
+        }
     }
 
     fn resource_blob_path(&self, tenant_hash: u64, content_hash: u64) -> PathBuf {
@@ -98,8 +190,8 @@ impl TemporalEngine {
             now_ms(),
         );
         let path = self.resource_blob_staging_path(&token);
-        std::fs::create_dir_all(path.parent().expect("staging path has a parent"))?;
-        std::fs::File::create(&path)?;
+        storage::create_dir_all(path.parent().expect("staging path has a parent"))?;
+        storage::create_new(&path)?;
         Ok(token)
     }
 
@@ -113,7 +205,7 @@ impl TemporalEngine {
             ));
         }
         let path = self.resource_blob_staging_path(token);
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
+        let mut file = storage::open_append_existing(&path)?;
         file.write_all(bytes)?;
         Ok(file.metadata()?.len())
     }
@@ -134,31 +226,14 @@ impl TemporalEngine {
             ));
         }
         let staged = self.resource_blob_staging_path(token);
-        let mut file = std::fs::File::open(&staged)?;
-        let mut hash = hashing::stable_object_hash_begin();
-        let mut size = 0u64;
-        let mut buffer = vec![0u8; 256 * 1024];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            hashing::stable_object_hash_update(&mut hash, &buffer[..read]);
-            size += read as u64;
-        }
-        // Mix the length in so a truncation of a repeating payload cannot collide with the
-        // original.
-        hashing::stable_object_hash_update_u64_decimal(&mut hash, size);
-        drop(file);
+        let (size, hash) = hash_payload(&mut storage::open_read(&staged)?, |_| Ok(()))?;
         let final_path = self.resource_blob_path(tenant_hash, hash);
-        std::fs::create_dir_all(final_path.parent().expect("blob path has a parent"))?;
-        let file = std::fs::File::open(&staged)?;
+        storage::create_dir_all(final_path.parent().expect("blob path has a parent"))?;
+        let file = storage::open_read(&staged)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&staged, &final_path)?;
-        if let Ok(dir) = std::fs::File::open(final_path.parent().expect("blob path has a parent")) {
-            let _ = dir.sync_all();
-        }
+        storage::rename(&staged, &final_path)?;
+        let _ = storage::sync_dir(final_path.parent().expect("blob path has a parent"));
         Ok((format_resource_blob_uri(tenant_hash, hash), size, hash))
     }
 
@@ -183,7 +258,7 @@ impl TemporalEngine {
         length: u64,
     ) -> std::io::Result<(Vec<u8>, u64, bool)> {
         let path = self.resource_blob_path(tenant_hash, content_hash);
-        let mut file = std::fs::File::open(&path)?;
+        let mut file = storage::open_read(&path)?;
         let total = file.metadata()?.len();
         if offset >= total {
             return Ok((Vec::new(), total, true));
@@ -212,7 +287,7 @@ impl TemporalEngine {
     ) -> std::io::Result<(u64, u64)> {
         let now = now_ms();
         let old_enough = |path: &std::path::Path| -> bool {
-            std::fs::metadata(path)
+            storage::metadata(path)
                 .and_then(|meta| meta.modified())
                 .ok()
                 .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
@@ -222,7 +297,7 @@ impl TemporalEngine {
         let mut scanned = 0u64;
         let mut deleted = 0u64;
         let tenant_dir = self.resource_blob_root().join(format!("{tenant_hash:016x}"));
-        if let Ok(entries) = std::fs::read_dir(&tenant_dir) {
+        if let Ok(entries) = storage::list(&tenant_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -236,18 +311,18 @@ impl TemporalEngine {
                 };
                 scanned += 1;
                 if !referenced.contains(&content_hash) && old_enough(&path) {
-                    if std::fs::remove_file(&path).is_ok() {
+                    if storage::remove(&path).is_ok() {
                         deleted += 1;
                     }
                 }
             }
         }
         let staging_dir = self.resource_blob_root().join(STAGING_DIR);
-        if let Ok(entries) = std::fs::read_dir(&staging_dir) {
+        if let Ok(entries) = storage::list(&staging_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 scanned += 1;
-                if old_enough(&path) && std::fs::remove_file(&path).is_ok() {
+                if old_enough(&path) && storage::remove(&path).is_ok() {
                     deleted += 1;
                 }
             }

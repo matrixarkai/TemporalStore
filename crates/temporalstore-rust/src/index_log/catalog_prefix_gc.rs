@@ -18,16 +18,35 @@ use std::sync::{Arc, Weak};
 /// ordinary effects. A committed catalog can also supersede older catalog rows.
 #[derive(Debug)]
 pub(crate) struct CatalogIndexGc {
-    store: Weak<IndexStreams>,
-    shard_id: ShardId,
+    pub(super) store: Weak<IndexStreams>,
+    pub(super) shard_id: ShardId,
     origin: PrefixRoot,
     origin_sequence: u64,
     wal_anchor: u64,
     retain_from: u64,
+    pub(super) active_validation: Arc<super::active_validation::ActiveValidation>,
 }
 
 #[derive(Debug)]
 enum PrefixRoot {
+    /// The real dump's durable meta follows its bucket records. Only ordinary
+    /// physical deltas below its claims frontier can retire; snapshot/meta rows stay.
+    BucketFrontier {
+        path: PathBuf,
+        identity: CapturedPieceIdentity,
+        writer_epoch: Arc<()>,
+        scan_epoch: Option<ManifestScanEpoch>,
+        index_frontier: u64,
+    },
+    /// This file was just atomically persisted by the captured owner's publisher.
+    /// Its namespace is protected by that publication state/revision at adoption;
+    /// idle base grants retain no FD. The active extent has its own capped FD.
+    Base {
+        path: PathBuf,
+        identity: CapturedPieceIdentity,
+        scan_epoch: Option<ManifestScanEpoch>,
+        relocations: Option<Arc<super::CapturedRelocations>>,
+    },
     Catalog {
         file: StorageFile,
         committed_end: u64,
@@ -88,6 +107,7 @@ impl CatalogIndexGc {
             origin_sequence: catalog_sequence,
             wal_anchor,
             retain_from: catalog_sequence.min(captured_through.saturating_add(1)),
+            active_validation: Default::default(),
         })
     }
 
@@ -120,16 +140,124 @@ impl CatalogIndexGc {
             origin_sequence: index_sequence,
             wal_anchor,
             retain_from: index_sequence.saturating_add(1),
+            active_validation: Default::default(),
+        })
+    }
+
+    /// The caller has durably published this complete base from an owner capture.
+    /// `index_sequence` was sampled BEFORE that capture, never from its later tail.
+    pub(crate) fn published_base(
+        store: &LocalIndexLogStore, shard_id: ShardId, path: PathBuf,
+        wal_anchor: u64, index_sequence: u64,
+    ) -> Option<Self> {
+        let metadata = storage::metadata(&path).ok()?;
+        if !cfg!(unix) || !metadata.is_file() || wal_anchor == 0 || index_sequence == 0 {
+            return None;
+        }
+        Some(Self {
+            store: Arc::downgrade(&store.streams), shard_id,
+            origin: PrefixRoot::Base {
+                path, identity: CapturedPieceIdentity::of(&metadata).ok()?, scan_epoch: None,
+                relocations: None,
+            },
+            origin_sequence: index_sequence, wal_anchor,
+            retain_from: index_sequence.saturating_add(1), active_validation: Default::default(),
         })
     }
 
     pub(crate) fn is_manifest(&self) -> bool {
-        matches!(&self.origin, PrefixRoot::Manifest { .. })
+        matches!(&self.origin, PrefixRoot::Manifest { .. } | PrefixRoot::Base { .. })
+    }
+
+    pub(crate) fn is_periodic_root(&self) -> bool {
+        self.is_manifest() || matches!(&self.origin, PrefixRoot::BucketFrontier { .. })
+    }
+
+    /// Only the actual whole-state base publisher grants the load fold's full
+    /// model/TTL coverage. A bucket frontier does not prove those opaque effects.
+    /// Catalog metadata and conditional placements remain in the replacement.
+    pub(crate) fn reflects_survivor_record(&self, record: &IndexDeltaRecord, wal: u64) -> bool {
+        if record.meta.is_some() { return false; }
+        if record.items.iter().chain(&record.relocated_from)
+            .any(|item| !super::MODEL_ID_NUMBERS.contains(&item.model_id.as_str())) { return false; }
+        if !record.relocated_from.is_empty() || !record.relocated_elements.is_empty() {
+            return matches!(&self.origin, PrefixRoot::Base { relocations: Some(capture), .. }
+                if super::is_relocation_record(record) && record.sequence <= capture.through_sequence);
+        }
+        let scope = matches!(&self.origin, PrefixRoot::Base { .. })
+            || covered_manifest_record(record);
+        scope && delta_record_is_reflected_by(record, wal)
+    }
+
+    pub(super) fn covers_superseded_meta(&self, record: &IndexDeltaRecord, wal: u64) -> bool {
+        // Both metadata readers choose the last record (the catalog reader the
+        // last NONEMPTY catalog). The cursor retains both of those actual rows.
+        // Mixed effects and uncovered WAL anchors are not metadata-only debt.
+        record.meta.is_some() && record.items.is_empty() && record.key_states.is_empty()
+            && record.relocated_from.is_empty() && record.relocated_elements.is_empty()
+            && record.upsert.replacement_keys().is_none()
+            && (record.applied_wal_sequence.is_none()
+                || (matches!(&self.origin, PrefixRoot::Base { .. })
+                    && record.applied_wal_sequence.is_some_and(|anchor| anchor <= wal)))
+    }
+
+    /// The caller consumed these exact conditional placements before publication
+    /// and proved the owned capture already contained the adopted placements:
+    /// folding changed zero live placements. Snapshot-only moves grant no cleanup.
+    pub(crate) fn with_consumed_relocations(mut self, capture: Arc<super::CapturedRelocations>) -> Self {
+        if capture.store == self.store.as_ptr() as usize && capture.shard_id == self.shard_id {
+            if let PrefixRoot::Base { relocations, .. } = &mut self.origin {
+                *relocations = Some(capture);
+            }
+        }
+        self
+    }
+
+    fn preserves_survivor_scope(&self, prior: &Self) -> bool {
+        match (&self.origin, &prior.origin) {
+            (PrefixRoot::Base { relocations: next, .. }, PrefixRoot::Base { relocations: old, .. }) =>
+                old.as_ref().is_none_or(|old|
+                    next.as_ref().is_some_and(|next| next.through_sequence >= old.through_sequence)),
+            (_, PrefixRoot::Base { .. }) => false,
+            _ => true,
+        }
+    }
+
+    /// Called only with the actual result of the durable dumped-frontier append.
+    pub(super) fn recorded_frontier(
+        store: &Arc<IndexStreams>, shard: ShardId, file: &StorageFile,
+        path: &std::path::Path, epoch: &Arc<()>, sequence: u64, wal: u64, index: u64, end: u64,
+    ) -> Option<Self> {
+        if !cfg!(unix) || wal == 0 || index == 0 {
+            return None;
+        }
+        let metadata = file.metadata().ok()?;
+        let identity = CapturedPieceIdentity::of(&metadata).ok()?;
+        if identity.len != end { return None; }
+        Some(Self {
+            store: Arc::downgrade(store), shard_id: shard,
+            origin: PrefixRoot::BucketFrontier {
+                path: path.to_path_buf(), identity, writer_epoch: Arc::clone(epoch), scan_epoch: None,
+                index_frontier: index,
+            },
+            origin_sequence: sequence, wal_anchor: wal,
+            retain_from: sequence.min(index.saturating_add(1)),
+            active_validation: Default::default(),
+        })
+    }
+
+    pub(super) fn frontier_record(&self) -> Option<(u64, u64, u64)> {
+        match &self.origin {
+            PrefixRoot::BucketFrontier { index_frontier, .. } =>
+                Some((self.origin_sequence, self.wal_anchor, *index_frontier)),
+            _ => None,
+        }
     }
 
     fn manifest_scan_epoch(&self) -> Option<&ManifestScanEpoch> {
         match &self.origin {
-            PrefixRoot::Manifest { scan_epoch, .. } => scan_epoch.as_ref(),
+            PrefixRoot::Manifest { scan_epoch, .. } | PrefixRoot::Base { scan_epoch, .. }
+                | PrefixRoot::BucketFrontier { scan_epoch, .. } => scan_epoch.as_ref(),
             PrefixRoot::Catalog { .. } => None,
         }
     }
@@ -141,12 +269,23 @@ impl CatalogIndexGc {
             .filter(|prior| {
                 self.store.ptr_eq(&prior.store) && self.shard_id == prior.shard_id
                     && self.cut().covers(prior.cut())
+                    && self.preserves_survivor_scope(prior)
             })
             .and_then(Self::manifest_scan_epoch)
             .cloned();
-        if let PrefixRoot::Manifest { scan_epoch, .. } = &mut self.origin {
+        if let PrefixRoot::Manifest { scan_epoch, .. } | PrefixRoot::Base { scan_epoch, .. }
+            | PrefixRoot::BucketFrontier { scan_epoch, .. } = &mut self.origin {
+            if inherited.is_some() {
+                if let Some(prior) = previous {
+                    self.active_validation = Arc::clone(&prior.active_validation);
+                }
+            }
             *scan_epoch = Some(inherited.unwrap_or_else(|| ManifestScanEpoch(Arc::new(()))));
         }
+    }
+
+    pub(crate) fn shares_active_validation(&self, prior: &Self) -> bool {
+        Arc::ptr_eq(&self.active_validation, &prior.active_validation)
     }
 
     pub(crate) fn cut(&self) -> IndexPrefixCut {
@@ -160,7 +299,7 @@ impl CatalogIndexGc {
         self.wal_anchor
     }
 
-    fn origin_is_retained(&self, inner: &IndexLogInner) -> bool {
+    pub(super) fn origin_is_retained(&self, inner: &IndexLogInner) -> bool {
         // File-descriptor identity, never just a sequence in a sealed name.
         let identity = |path: &std::path::Path| {
             storage::metadata(&path)
@@ -168,6 +307,24 @@ impl CatalogIndexGc {
                 .and_then(|meta| CapturedPieceIdentity::of(&meta).ok())
         };
         let (file, committed_end) = match &self.origin {
+            PrefixRoot::BucketFrontier { path, identity: committed, writer_epoch, .. } => {
+                if inner.truncated_before_by_shard.get(&self.shard_id).copied().unwrap_or(0) > self.origin_sequence {
+                    return false;
+                }
+                if Arc::ptr_eq(writer_epoch, &inner.active_piece_epoch)
+                    && identity(path).is_some_and(|visible| committed.permits_append(&visible)) {
+                    return true;
+                }
+                // A normal seal changes the name, not the captured physical inode.
+                // Replacement at either name still fails this exact identity check.
+                return inner.sealed_ledger_by_shard.get(&self.shard_id)
+                    .and_then(|ledger| ledger.containing(self.origin_sequence))
+                    .and_then(|piece| identity(&piece.path))
+                    .is_some_and(|visible| committed.permits_append(&visible));
+            }
+            PrefixRoot::Base { path, identity: committed, .. } => {
+                return identity(path).is_some_and(|visible| &visible == committed);
+            }
             PrefixRoot::Manifest {
                 path,
                 file,
@@ -202,11 +359,7 @@ impl CatalogIndexGc {
             .sealed_ledger_by_shard
             .get(&self.shard_id)
             .and_then(|sealed| {
-                sealed.iter().find(|piece| {
-                    piece.span.is_some_and(|span| {
-                        span.start <= self.origin_sequence && self.origin_sequence < span.end
-                    })
-                })
+                sealed.containing(self.origin_sequence)
             })
             .and_then(|piece| identity(&piece.path))
             .is_some_and(|found| found == origin)
@@ -251,6 +404,22 @@ pub(crate) enum CatalogPrefixStep {
     Stale,
     Pending,
     Removed(IndexLogGcReport),
+    Active(super::active_validation::ActiveValidationStep),
+}
+
+impl CatalogPrefixStep {
+    pub(crate) fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending | Self::Active(super::active_validation::ActiveValidationStep::Pending { .. }
+            | super::active_validation::ActiveValidationStep::Busy))
+    }
+
+    pub(crate) fn physical_frames(&self) -> usize {
+        match self {
+            Self::Active(super::active_validation::ActiveValidationStep::Pending { physical_frames }
+                | super::active_validation::ActiveValidationStep::Complete { physical_frames, .. }) => *physical_frames,
+            _ => 0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -312,7 +481,7 @@ impl Drop for PrefixWriterProbe {
     }
 }
 
-fn covered_manifest_record(record: &IndexDeltaRecord) -> bool {
+pub(super) fn covered_manifest_record(record: &IndexDeltaRecord) -> bool {
     record.applied_wal_sequence.is_some()
         && record.meta.is_none()
         && record.key_states.is_empty()
@@ -406,7 +575,7 @@ impl LocalIndexLogStore {
             let mut cursor = PrefixCursor {
                 origin_sequence: authority.origin_sequence,
                 cut,
-                retains_catalog: authority.is_manifest(),
+                retains_catalog: authority.is_periodic_root(),
                 manifest_scan_epoch: authority.manifest_scan_epoch().cloned(),
                 path: first.path.clone(),
                 span,
@@ -464,6 +633,9 @@ impl LocalIndexLogStore {
             }
             let (sequence, needs_relocation_proof) = if payload_says_it_is_not_a_delta(&payload) {
                 let head: IndexRecordHead = decode_index_payload(&payload)?;
+                if matches!(&authority.origin, PrefixRoot::BucketFrontier { .. }) {
+                    return Ok(PreparedCatalogPrefix::Blocked);
+                }
                 if head.shard_id != shard_id {
                     return Ok(PreparedCatalogPrefix::Blocked);
                 }
@@ -477,7 +649,7 @@ impl LocalIndexLogStore {
                 if record.shard_id != shard_id
                     || (!relocation && (!record.relocated_from.is_empty()
                         || !delta_record_is_reflected_by(&record, authority.wal_anchor)
-                        || (authority.is_manifest() && !covered_manifest_record(&record))))
+                        || (authority.is_periodic_root() && !covered_manifest_record(&record))))
                 {
                     return Ok(PreparedCatalogPrefix::Blocked);
                 }
@@ -544,7 +716,7 @@ impl LocalIndexLogStore {
         let eligible = authority.store.ptr_eq(&Arc::downgrade(&self.streams))
             && inner.sealed_catalog_inventory_verified
             && cursor.origin_sequence == authority.origin_sequence
-            && cursor.retains_catalog == authority.is_manifest()
+            && cursor.retains_catalog == authority.is_periodic_root()
             && cursor.manifest_scan_epoch.as_ref() == authority.manifest_scan_epoch()
             && cursor.cut.wal_through <= authority.wal_anchor
             && cursor.span.end <= cursor.cut.retain_index_from
@@ -580,6 +752,7 @@ impl LocalIndexLogStore {
         let active_bytes = storage::metadata(&active).map_or(0, |meta| meta.len());
         let bytes_before = inner.verified_sealed_bytes.saturating_add(active_bytes);
         inner.catalog_prefix_cursor = None;
+        inner.recovery_epoch = Arc::new(());
         let removed =
             storage::remove(&cursor.path).and_then(|()| sync_index_gc_parent(&cursor.path));
         match removed {
@@ -627,7 +800,7 @@ impl LocalIndexLogStore {
 }
 
 impl IndexLogInner {
-    fn verify_catalog_inventory(&mut self) -> Result<(), IndexLogError> {
+    pub(super) fn verify_catalog_inventory(&mut self) -> Result<(), IndexLogError> {
         let shard_id = self.shard_id;
         if self.sealed_catalog_inventory_verified
             && self.sealed_ledger_by_shard.contains_key(&shard_id)
