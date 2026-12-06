@@ -12543,11 +12543,12 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
     const KEYSPACE: usize = 100;
 
     // One fixture builder, called twice, so the two arms differ in the BUDGET and nothing else.
-    // Seeded the way `can_the_block_gc_garbage_floor_bind` seeds: repeated writes over a small
-    // keyspace with a maintenance round after each batch, which is what leaves behind slabs no
-    // live block points at. Block GC is OFF while seeding so those slabs accumulate instead of
-    // being taken by the same rounds that create them.
+    // Repeated physical writes over a small keyspace, with an explicit owner roll after each
+    // completed seed round. The next batch overwrites all live references on that sealed slab.
+    // This creates the supply independently of the store size threshold and Dump page policy.
+    // Block GC stays off while seeding so that the supply accumulates.
     let seeded = || {
+        let _physical = crate::engine::value_once_in_test(false);
         let engine = TemporalEngine::default();
         engine.load_shard(1);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -12563,19 +12564,28 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
             ..StorageManagerOptions::default()
         };
         let mut written = 0usize;
-        for _ in 0..ROUNDS {
+        for round in 0..ROUNDS {
             let engine = runtime.engine();
             for index in 0..BATCH {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("budget-{:06}", (written + index) % KEYSPACE),
-                        value: vec![b'v'; 96],
+                        value: vec![b'a' + round as u8; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += BATCH;
-            runtime.run_storage_manager_once(1, seed_options.clone());
+            let report = runtime.run_storage_manager_once(1, seed_options.clone());
+            assert!(report.status.ok, "{:?}", report.status);
+            let live = engine.live_block_slab_ids_all_shards();
+            assert!(!live.is_empty(), "physical seed has no live slabs");
+            assert!(live.iter().all(|id| !crate::wal_record::is_wal_resident(*id)),
+                "the budget control needs physical slabs, not log-resident values");
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the actual shard writer between overwrite batches");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
         }
         runtime
     };
