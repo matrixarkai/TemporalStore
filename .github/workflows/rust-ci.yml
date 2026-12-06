@@ -3351,6 +3351,18 @@ jobs:
             grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/cache-wal-placement.log
           done
 
+      - name: Slowest tick owner checks
+        run: |
+          set -o pipefail
+          for t in \
+            data_node::tests::each_loaded_shard_ticks_on_its_own_loop::the_slowest_tick_names_the_stage_that_owned_it \
+            data_node::tests::each_loaded_shard_ticks_on_its_own_loop::the_slab_tally_refresh_is_timed_as_a_row_of_the_tick; do
+            cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/slowest-tick-owner.log
+            grep -q '^running 1 test$' /tmp/slowest-tick-owner.log
+            grep -Fq 'test result: ok. 1 passed; 0 failed;' /tmp/slowest-tick-owner.log
+          done
+
       - name: Source naming checks
         run: |
           set -o pipefail

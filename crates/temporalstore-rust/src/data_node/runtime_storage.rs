@@ -2906,7 +2906,10 @@ fn record_pressure_phases(
             let kept_table_used = super::stage_lock_measurements::measure(shard_id, "slab_tally_refresh", || {
                 self.inner.engine.refresh_block_slab_live_bytes()
             });
+            #[cfg(test)]
+            tick_probe::stage_delay(shard_id, "slab_tally_refresh");
             let took_us = started.elapsed().as_micros() as u64;
+            timed.push(("slab_tally_refresh", took_us));
             state.last_slab_tally_publish = Some(std::time::Instant::now());
             let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
             stats.storage_manager_slab_tally_publishes += u64::from(!kept_table_used);
@@ -2981,6 +2984,8 @@ fn record_pressure_phases(
         if options.enable_metrics_reap && !stop.load(Ordering::Relaxed) {
             let started = std::time::Instant::now();
             let reap = super::stage_lock_measurements::measure(shard_id, "reap_metrics", || {
+                #[cfg(test)]
+                tick_probe::stage_delay(shard_id, "reap_metrics");
                 self.metrics_reap_step(shard_id, options)
             });
             // THE REAP PUBLISHES WHAT IT READ, ON EVERY TICK. The backlog gauges a scrape exports
@@ -3014,6 +3019,17 @@ fn record_pressure_phases(
         stats.storage_manager_round_runs += 1;
         stats.storage_manager_round_us_total = stats.storage_manager_round_us_total.saturating_add(tick_us);
         stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(tick_us);
+        // THE SLOWEST TICK NAMES ITS OWNER: the longest timed piece of that tick, so a tail in the
+        // whole-tick series is attributed to a row instead of guessed from stage means. What no row
+        // timed is kept beside it, so a tick the rows do not tile shows as a number.
+        if tick_us > stats.storage_manager_slowest_tick_us {
+            let timed_us: u64 = timed.iter().map(|(_, us)| *us).sum();
+            let owner = timed.iter().max_by_key(|(_, us)| *us);
+            stats.storage_manager_slowest_tick_us = tick_us;
+            stats.storage_manager_slowest_tick_owner = owner.map_or(String::new(), |(stage, _)| (*stage).to_string());
+            stats.storage_manager_slowest_tick_owner_us = owner.map_or(0, |(_, us)| *us);
+            stats.storage_manager_slowest_tick_unattributed_us = tick_us.saturating_sub(timed_us);
+        }
         for (stage, us) in timed {
             let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
             timing.rounds_executed += 1;
@@ -7522,6 +7538,23 @@ pub(crate) mod tick_probe {
 
     pub(crate) fn ticks(shard_id: ShardId) -> u64 {
         TICKS.lock().unwrap().as_ref().and_then(|ticks| ticks.get(&shard_id).copied()).unwrap_or(0)
+    }
+
+    /// A delay a test plants inside one named step of one shard's tick, so the step really takes
+    /// the time and the tick's own clocks have to report it.
+    static STAGE_DELAY: Mutex<Option<(ShardId, &'static str, Duration)>> = Mutex::new(None);
+
+    pub(crate) fn plant_stage_delay(plant: Option<(ShardId, &'static str, Duration)>) {
+        *STAGE_DELAY.lock().unwrap() = plant;
+    }
+
+    pub(crate) fn stage_delay(shard_id: ShardId, stage: &str) {
+        let plant = *STAGE_DELAY.lock().unwrap();
+        if let Some((planted_shard, planted_stage, delay)) = plant {
+            if planted_shard == shard_id && planted_stage == stage {
+                std::thread::sleep(delay);
+            }
+        }
     }
 
     /// The shard a test plants as fenced, if any: its tick behaves as if its log were fenced.

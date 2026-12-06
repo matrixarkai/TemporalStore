@@ -317,6 +317,18 @@ pub struct DataNodeRuntimeStats {
     /// included), one per whole round on the whole-round loop.
     #[serde(default)]
     pub storage_manager_round_runs: u64,
+    /// The slowest single TICK of the tick loop, and who owned it: the longest timed piece of that
+    /// tick (a stage or a periodic step, by its row name), that piece's time, and the part of the
+    /// tick that no row timed. Empty and zero until a tick has run. A whole-round loop does not
+    /// write these.
+    #[serde(default)]
+    pub storage_manager_slowest_tick_us: u64,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_owner: String,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_owner_us: u64,
+    #[serde(default)]
+    pub storage_manager_slowest_tick_unattributed_us: u64,
     /// Per stage, summed over rounds: how many rounds ran it, the time in it, the longest. The
     /// per-round report carries these, and the scheduler drops the report, so a running server
     /// could not say which stage its round time went to.
@@ -2562,6 +2574,10 @@ struct MutableRuntimeStats {
     storage_manager_round_us_total: u64,
     storage_manager_round_us_max: u64,
     storage_manager_round_runs: u64,
+    storage_manager_slowest_tick_us: u64,
+    storage_manager_slowest_tick_owner: String,
+    storage_manager_slowest_tick_owner_us: u64,
+    storage_manager_slowest_tick_unattributed_us: u64,
     storage_manager_stage_timing: std::collections::BTreeMap<String, StorageManagerStageTiming>,
     storage_manager_dump_buckets: u64,
     storage_manager_dump_logical_bytes: u64,

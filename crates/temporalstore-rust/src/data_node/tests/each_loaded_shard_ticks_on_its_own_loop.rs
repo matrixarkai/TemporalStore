@@ -342,3 +342,49 @@ fn a_reloaded_shard_ticks_again_after_a_fence() {
     assert!(while_fenced <= 2, "CONTROL: the fenced shard must have stopped: {while_fenced}");
     assert!(after >= while_fenced + 5, "the reloaded shard ticked {after} times: its loop was not started again");
 }
+
+/// What one slowed tick of `shard` reports about its slowest tick, with `stage` planted to take 150 ms.
+fn slowest_tick_with_delay_in(shard: u64, stage: &'static str) -> crate::data_node::DataNodeRuntimeStats {
+    use crate::data_node::round_budget::ShardRoundState;
+    let engine = TemporalEngine::default();
+    engine.load_shard(shard);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 8);
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+    tick_probe::plant_stage_delay(Some((shard, stage, Duration::from_millis(150))));
+    runtime.run_storage_manager_tick(shard, &options, &mut state, period);
+    tick_probe::plant_stage_delay(None);
+    runtime.stats()
+}
+
+/// THE SLOWEST TICK NAMES THE STAGE THAT OWNED IT. A 150 ms delay planted inside the metrics reap
+/// makes that tick the slowest, and the stats name `reap_metrics` as its owner with at least the
+/// planted time, and the tick's untimed remainder is well under the delay. Planted fault: an owner
+/// taken from the first row instead of the longest turns this red.
+#[test]
+fn the_slowest_tick_names_the_stage_that_owned_it() {
+    let stats = slowest_tick_with_delay_in(11, "reap_metrics");
+    assert_eq!(stats.storage_manager_slowest_tick_owner, "reap_metrics");
+    assert!(stats.storage_manager_slowest_tick_owner_us >= 150_000, "{stats:?}");
+    assert!(stats.storage_manager_slowest_tick_us >= stats.storage_manager_slowest_tick_owner_us);
+    assert!(
+        stats.storage_manager_slowest_tick_unattributed_us < 150_000,
+        "the planted delay was not inside any timed row: {} us untimed",
+        stats.storage_manager_slowest_tick_unattributed_us
+    );
+}
+
+/// THE ONCE-A-SECOND SLAB TALLY REFRESH IS A ROW OF THE TICK, so the rows tile the tick. A delay
+/// planted inside it makes it the owner of the slowest tick and gives it a stage row of its own.
+/// Planted fault: leaving the refresh out of the timed rows names a different owner (or none) and
+/// leaves the delay in the untimed remainder, and turns this red.
+#[test]
+fn the_slab_tally_refresh_is_timed_as_a_row_of_the_tick() {
+    let stats = slowest_tick_with_delay_in(12, "slab_tally_refresh");
+    assert_eq!(stats.storage_manager_slowest_tick_owner, "slab_tally_refresh", "{stats:?}");
+    assert!(stats.storage_manager_slowest_tick_owner_us >= 150_000);
+    assert!(stats.storage_manager_slowest_tick_unattributed_us < 150_000);
+    let row = &stats.storage_manager_stage_timing["slab_tally_refresh"];
+    assert_eq!((row.rounds_executed, row.max_us >= 150_000), (1, true));
+}
