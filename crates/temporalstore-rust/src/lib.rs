@@ -62,11 +62,14 @@ pub mod flush_gate;
 pub mod memory_trim;
 pub mod engine;
 pub mod env_flag;
+pub mod hash_lane_wire;
 pub mod http;
 pub mod index_log;
 pub mod ingestion;
 pub mod llm_context;
 pub mod durable_log;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod ceph_store;
 pub(crate) mod served_storage;
 pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;

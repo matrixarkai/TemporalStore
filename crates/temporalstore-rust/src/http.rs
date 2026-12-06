@@ -383,23 +383,8 @@ pub fn json_response<T: Serialize>(status: u16, value: &T) -> (u16, Vec<u8>) {
     )
 }
 
-pub fn msgpack_response<T: Serialize>(status: u16, value: &T) -> (u16, Vec<u8>) {
-    let body = rmp_serde::to_vec_named(value).unwrap_or_else(|_| {
-        rmp_serde::to_vec_named(&serde_json::json!({"ok": false})).unwrap_or_default()
-    });
-    (status, body)
-}
-
 pub fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpError> {
     Ok(serde_json::from_slice(body)?)
-}
-
-pub fn parse_msgpack<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpError> {
-    rmp_serde::from_slice(body).map_err(|err| HttpError::BadResponse(err.to_string()))
-}
-
-pub fn parse_msgpack_borrowed<'a, T: serde::Deserialize<'a>>(body: &'a [u8]) -> Result<T, HttpError> {
-    rmp_serde::from_slice(body).map_err(|err| HttpError::BadResponse(err.to_string()))
 }
 
 /// Like `parse_json`, but for a request type that BORROWS from the body.
@@ -570,13 +555,20 @@ fn handle_stream(
                 // Fall back to the buffered handler: assemble the full body, run
                 // the handler, write the coalesced header+body response.
                 let body = transfer.into_buffered_body()?;
+                let protobuf_route = head.path.ends_with(crate::hash_lane_wire::ROUTE_SUFFIX);
                 let request = HttpRequest {
                     method: head.method,
                     path: head.path,
                     body,
                 };
                 let (status, body) = handler(request);
-                write_buffered_response(&mut stream, status, &body, head.keep_alive)?;
+                write_buffered_response(
+                    &mut stream,
+                    status,
+                    &body,
+                    head.keep_alive,
+                    protobuf_route && status == 200,
+                )?;
                 if !head.keep_alive {
                     return Ok(());
                 }
@@ -592,18 +584,27 @@ fn write_buffered_response(
     status: u16,
     body: &[u8],
     keep_alive: bool,
+    protobuf: bool,
 ) -> Result<(), HttpError> {
-    write_buffered_response_to(stream, status, body, keep_alive)
+    write_buffered_response_to(stream, status, body, keep_alive, protobuf)
 }
 
+/// `protobuf` is the route's claim, not a guess from the body: a protobuf message can begin with
+/// any byte, so the first byte settles nothing. Only a successful reply carries the claim, since
+/// a refusal is a JSON `Status` whatever the route was.
 fn write_buffered_response_to<W: Write>(
     writer: &mut W,
     status: u16,
     body: &[u8],
     keep_alive: bool,
+    protobuf: bool,
 ) -> Result<(), HttpError> {
     let status_text = if status == 200 { "OK" } else { "ERROR" };
-    let content_type = buffered_content_type(body);
+    let content_type = if protobuf {
+        crate::hash_lane_wire::CONTENT_TYPE
+    } else {
+        buffered_content_type(body)
+    };
     let connection = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
         "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
@@ -638,11 +639,6 @@ fn write_header_and_body<W: Write>(
 fn buffered_content_type(body: &[u8]) -> &'static str {
     if body.starts_with(b"# HELP ") || body.starts_with(b"# TYPE ") {
         "text/plain; version=0.0.4"
-    } else if matches!(
-        body.first(),
-        Some(&first) if (0x80..=0x8f).contains(&first) || first == 0xde || first == 0xdf
-    ) {
-        "application/msgpack"
     } else {
         "application/json"
     }
@@ -1317,7 +1313,7 @@ mod tests {
             max_write: 17,
             vectored_calls: 0,
         };
-        write_buffered_response_to(&mut writer, 200, body, true).unwrap();
+        write_buffered_response_to(&mut writer, 200, body, true, false).unwrap();
 
         let expected_header = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
@@ -1415,7 +1411,7 @@ mod tests {
             vectored_calls: 0,
         };
         let probe = crate::alloc_probe::Probe::start();
-        write_buffered_response_to(&mut writer, 200, &body, true).unwrap();
+        write_buffered_response_to(&mut writer, 200, &body, true, false).unwrap();
         let spent = probe.stop();
 
         assert_eq!(writer.vectored_calls, 1);
@@ -1429,90 +1425,62 @@ mod tests {
     }
 
     #[test]
-    fn msgpack_response_is_named_binary_with_the_binary_content_type() {
-        let expected = crate::types::Status::ok();
-        let (status, body) = msgpack_response(200, &expected);
-        assert_eq!(status, 200);
-        assert_eq!(buffered_content_type(&body), "application/msgpack");
-        assert_eq!(rmp_serde::from_slice::<crate::types::Status>(&body).unwrap(), expected);
+    fn a_protobuf_route_is_labelled_by_its_name_and_not_by_its_first_byte() {
+        // A message can begin with any byte, including one that reads as JSON text, so the
+        // label comes from the route.
+        let body = [b'{', 0x01, 0x02];
+        let mut labelled: Vec<u8> = Vec::new();
+        write_buffered_response_to(&mut labelled, 200, &body, true, true).unwrap();
+        let head = String::from_utf8_lossy(&labelled[..labelled.len() - body.len()]).to_string();
+        assert!(head.contains("Content-Type: application/x-protobuf\r\n"), "{head}");
+
+        // The same bytes on a route that makes no such claim are still named by their body.
+        let mut sniffed: Vec<u8> = Vec::new();
+        write_buffered_response_to(&mut sniffed, 200, &body, true, false).unwrap();
+        let head = String::from_utf8_lossy(&sniffed[..sniffed.len() - body.len()]).to_string();
+        assert!(head.contains("Content-Type: application/json\r\n"), "{head}");
     }
 
     #[test]
-    fn msgpack_request_keeps_binary_command_values() {
-        struct Binary<'a>(&'a [u8]);
-        impl serde::Serialize for Binary<'_> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_bytes(self.0)
-            }
-        }
-
-        #[derive(serde::Serialize)]
-        struct BinaryCommand<'a> {
-            kind: &'a str,
-            key: &'a str,
-            entries: Vec<(&'a str, Binary<'a>)>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct BinaryRequest<'a> {
-            shard_id: u64,
-            commands: Vec<BinaryCommand<'a>>,
-        }
-
-        let payload = [0, 1, 2, 127, 128, 255];
-        let body = rmp_serde::to_vec_named(&BinaryRequest {
+    fn a_batch_request_keeps_binary_command_values() {
+        use crate::sdk::v1;
+        use prost::Message;
+        let payload = vec![0_u8, 1, 2, 127, 128, 255];
+        let body = v1::BatchExecuteRequest {
             shard_id: 7,
-            commands: vec![BinaryCommand {
-                kind: "hash_multi_set",
-                key: "entity",
-                entries: vec![("sequence", Binary(&payload))],
-            }],
-        })
-        .unwrap();
-        let request = parse_msgpack::<crate::types::BatchExecuteRequest>(&body).unwrap();
+            commands: vec![
+                v1::Command {
+                    kind: Some(v1::command::Kind::HashMultiSet(v1::HashMultiSet {
+                        key: "entity".to_string(),
+                        entries: vec![v1::HashEntry {
+                            field: "sequence".to_string(),
+                            value: payload.clone(),
+                        }],
+                    })),
+                },
+                v1::Command {
+                    kind: Some(v1::command::Kind::FeatureAppend(v1::FeatureAppend {
+                        key: "history".to_string(),
+                        points: vec![v1::FeaturePoint {
+                            timestamp_ms: 123,
+                            value: payload.clone(),
+                        }],
+                    })),
+                },
+            ],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let request = crate::hash_lane_wire::decode_batch_request(&body).unwrap();
         assert_eq!(request.shard_id, 7);
         match &request.commands[0] {
             crate::types::Command::HashMultiSet { key, entries } => {
                 assert_eq!(key, "entity");
-                assert_eq!(entries, &vec![("sequence".to_string(), payload.to_vec())]);
+                assert_eq!(entries, &vec![("sequence".to_string(), payload.clone())]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
-
-        #[derive(serde::Serialize)]
-        struct BinaryPoint<'a> {
-            timestamp_ms: u64,
-            value: Binary<'a>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct BinaryFeatureCommand<'a> {
-            kind: &'a str,
-            key: &'a str,
-            points: Vec<BinaryPoint<'a>>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct BinaryFeatureRequest<'a> {
-            shard_id: u64,
-            commands: Vec<BinaryFeatureCommand<'a>>,
-        }
-
-        let body = rmp_serde::to_vec_named(&BinaryFeatureRequest {
-            shard_id: 8,
-            commands: vec![BinaryFeatureCommand {
-                kind: "feature_append",
-                key: "history",
-                points: vec![BinaryPoint {
-                    timestamp_ms: 123,
-                    value: Binary(&payload),
-                }],
-            }],
-        })
-        .unwrap();
-        let request = parse_msgpack::<crate::types::BatchExecuteRequest>(&body).unwrap();
-        assert_eq!(request.shard_id, 8);
-        match &request.commands[0] {
+        match &request.commands[1] {
             crate::types::Command::FeatureAppend { key, points } => {
                 assert_eq!(key, "history");
                 assert_eq!(points[0].timestamp_ms, 123);
@@ -1520,6 +1488,12 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_batch_body_that_is_not_protobuf_is_refused_by_name() {
+        let error = crate::hash_lane_wire::decode_batch_request(&[0x0a, 0x7f]).unwrap_err();
+        assert!(error.starts_with("invalid protobuf body"), "{error}");
     }
 
     #[test]

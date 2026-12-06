@@ -23,6 +23,9 @@ use crate::engine::TemporalEngine;
 use crate::sdk::{self, v1};
 use crate::types::{Command, ExecuteRequest, ShardId, Status};
 
+mod shard_streams;
+pub(crate) use shard_streams::AcquiredShardStreams;
+
 #[derive(Debug, Error)]
 pub enum SharedStoreReplicationError {
     #[error("object store error: {0}")]
@@ -1104,6 +1107,7 @@ where
                 last_block_id: slab.last_block_id,
                 created_unix_ms: slab.created_unix_ms,
                 updated_unix_ms: slab.updated_unix_ms,
+                owner_shard_id: Some(manifest.shard_id),
             })
         }).collect::<Result<Vec<_>, std::io::Error>>()?;
         block_store.install_lazy_checkpoint_slabs(&lazy_slabs)?;
@@ -1343,6 +1347,18 @@ where
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Acquire the durable lease before issuing the shard's bound stream context.
+    /// This does not activate stream storage in an existing engine.
+    pub(crate) async fn acquire_shard_streams(
+        &self,
+        shard_id: ShardId,
+        load_version: u64,
+        owner: impl Into<String>,
+        options: crate::durable_log::LogOptions,
+    ) -> Result<AcquiredShardStreams, SharedStoreReplicationError> {
+        AcquiredShardStreams::acquire(self, shard_id, load_version, owner.into(), options).await
     }
 
     /// Re-read the durable lease and confirm it still records `load_version`. Any other value
@@ -3897,6 +3913,7 @@ where
                     last_block_id: slab.last_block_id,
                     created_unix_ms: slab.created_unix_ms,
                     updated_unix_ms: slab.updated_unix_ms,
+                    owner_shard_id: Some(manifest.shard_id),
                 })
                 .collect();
             block_store.install_lazy_checkpoint_slabs(&lazy_slabs)?;

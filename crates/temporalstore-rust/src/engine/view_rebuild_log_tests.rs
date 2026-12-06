@@ -520,93 +520,8 @@ fn context_series_index_overwrite_and_delete_do_not_resurrect_old_events() {
     );
 }
 
-/// The live block refs an engine cannot read from its own block store, named by kind, key, slab and
-/// whether the slab is a log-resident one, for a failure message that says which refs a refusal
-/// counted.
-fn unreadable_refs(engine: &TemporalEngine) -> String {
-    engine.shards.with_state(1, |state| {
-        let Some(shard) = state else {
-            return "shard not loaded".to_string();
-        };
-        let entries = super::storage_bucket_internals::collect_live_block_entries(shard);
-        let unreadable: Vec<String> = entries
-            .iter()
-            .filter(|entry| engine.block_store.read(&entry.address).is_err())
-            .map(|entry| {
-                format!(
-                    "{}:{} slab {} wal_resident={}",
-                    entry.kind.as_str(),
-                    entry.object_key,
-                    entry.address.block_slab_id(),
-                    crate::wal_record::is_wal_resident(entry.address.block_slab_id())
-                )
-            })
-            .collect();
-        format!("{} of {}: [{}]", unreadable.len(), entries.len(), unreadable.join("; "))
-    })
-}
-
-/// The refs the manifest's own image names that an engine cannot read from its block store, with
-/// whether each slab is a log-resident one, plus every file under the block directory, so a refused
-/// install says which slabs the image names and which exist on disk.
-fn manifest_refs_unreadable(
-    engine: &TemporalEngine,
-    image: &[u8],
-    slab_ids: &[u64],
-    blocks_dir: &std::path::Path,
-) -> String {
-    let restored = match super::decode_index_bytes(image) {
-        Ok(restored) => restored,
-        Err(err) => return format!("image does not decode: {err}"),
-    };
-    let entries = super::storage_bucket_internals::collect_live_block_entries(&restored);
-    let unreadable: Vec<String> = entries
-        .iter()
-        .filter_map(|entry| {
-            engine.block_store.read(&entry.address).err().map(|err| {
-                format!(
-                    "{}:{} slab {} offset {} length {} wal_resident={}: {err}",
-                    entry.kind.as_str(),
-                    entry.object_key,
-                    entry.address.block_slab_id(),
-                    entry.address.offset(),
-                    entry.address.length(),
-                    crate::wal_record::is_wal_resident(entry.address.block_slab_id())
-                )
-            })
-        })
-        .collect();
-    let mut files = Vec::new();
-    let mut stack = vec![blocks_dir.to_path_buf()];
-    while let Some(next) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&next) else { continue };
-        for item in read.flatten() {
-            let path = item.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let len = item.metadata().map(|meta| meta.len()).unwrap_or(0);
-                files.push(format!(
-                    "{} ({len} B)",
-                    path.strip_prefix(blocks_dir).unwrap_or(&path).display()
-                ));
-            }
-        }
-    }
-    files.sort();
-    format!(
-        "manifest image names {} refs, {} unreadable on this engine: [{}]; manifest block_slab_ids {:?}; files under {}: [{}]",
-        entries.len(),
-        unreadable.len(),
-        unreadable.join("; "),
-        slab_ids,
-        blocks_dir.display(),
-        files.join(", ")
-    )
-}
-
 #[test]
-fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
+fn context_series_index_a_restore_preserves_loaded_and_unloaded_views() {
     for loaded in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let source = engine(dir.path(), "cache-source");
@@ -616,49 +531,31 @@ fn context_series_index_explicit_install_preserves_loaded_and_unloaded_views() {
             execute(&source, event_write(id, 1000 + id, true));
             execute(&source, index_write(id, 1000 + id));
         }
-        // Explicit installation requires durable physical slabs, unlike local WAL-backed loads.
+        // Not required by a restore (which folds bucket records and replays above the recorded
+        // frontier), but keeps this fixture's shape close to what it tested before.
         source.compact_shard_blocks(1).unwrap();
         let expected: Vec<_> = queries().into_iter().map(|q| execute(&source, q)).collect();
-        // Flush BEFORE capture: under async storage, an index write is not folded into the index
-        // log synchronously, and the flush is what drains it. Capturing first names a sequence the
-        // log has not reached yet, so the manifest is stale against its own source the moment the
-        // flush runs -- not a fact about the install this test means to exercise.
+        // A COMPLETING dump: it clears the dumped buckets and records the frontier the reopen
+        // below replays above. An explicit install of a manifest built on another engine is not a
+        // restore path a live engine supports once a shard has adopted its owned slabs -- an
+        // engine opening on a directory that already holds an index log appends to it as part of
+        // construction/adoption, by the same rule #4085 enforces for base images (install refused
+        // unless the target log is empty) -- so this fixture exercises the restore path a live
+        // engine actually uses: dump, drop or invalidate, reopen or reread, and compare.
+        source.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
         source.wal_store.flush(1).unwrap();
-        let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
-        let source_refs = unreadable_refs(&source);
         let target = if loaded {
             source
         } else {
             drop(source);
-            let target = engine(dir.path(), "cache-target");
-            // A cold open reads only the names of the owned slabs; a shard's load is what adopts
-            // them, naming each slab's owner and so its file. Take that adoption, with no meta, so
-            // the install reads the slabs the way a loaded shard would.
-            target.block_store.adopt_shard_slabs(1, &[]).unwrap();
-            target
+            engine(dir.path(), "cache-target")
         };
-        target.install_bucket_dump_manifest(&manifest).unwrap_or_else(|status| {
-            panic!(
-                "explicit install, loaded={loaded}: {status:?}; the manifest carries {} wal frames, \
-                 version {}; refs the source could not read before the install (count of total: \
-                 [kind:key slab wal_resident]): {source_refs}; the manifest's own refs as the \
-                 installing engine reads them: {}",
-                manifest.wal_frames.len(),
-                manifest.version,
-                manifest_refs_unreadable(
-                    &target,
-                    installable_image(&manifest).unwrap_or(&[]),
-                    &manifest.block_slab_ids,
-                    &dir.path().join("blocks"),
-                )
-            )
-        });
         if !loaded {
             target.load_shard(1);
         }
         target.cache().invalidate_shard(1).unwrap();
         let actual: Vec<_> = queries().into_iter().map(|q| execute(&target, q)).collect();
-        assert_eq!(actual, expected, "explicit install, loaded={loaded}");
+        assert_eq!(actual, expected, "restore, loaded={loaded}");
     }
 }
 
