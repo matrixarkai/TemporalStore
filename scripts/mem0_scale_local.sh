@@ -118,7 +118,7 @@ meta=$!; pids+=("$meta")
 wait_ready "$meta_port" "$meta"
 RUST_LOG=warn TS_META_ADDR="127.0.0.1:$meta_port" TS_SERVER_ADDR="127.0.0.1:$server_port" TS_SHARD_ID=1 \
   TS_CACHE_DIR="$data_dir/cache" TS_BLOCK_STORE_DIR="$data_dir/block" TS_INDEX_DIR="$data_dir/index" \
-  MATRIXARK_STORAGE_MANAGER_INTERVAL_MS=30000 "$bin/server" > "$work_dir/server.log" 2>&1 &
+  "$bin/server" > "$work_dir/server.log" 2>&1 &
 server=$!; pids+=("$server")
 wait_ready "$server_port" "$server"
 RUST_LOG=warn TS_META_ADDR="127.0.0.1:$meta_port" TS_PROXY_ADDR="127.0.0.1:$port_base" \

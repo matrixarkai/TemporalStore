@@ -24,7 +24,7 @@ impl BlockStore {
 fn old_slab(store: &BlockStore, root: &Path) {
     store.install_slab(0, b"old payload").unwrap();
     store.install_slab(1, b"active").unwrap();
-    File::open(slab_path(root, 0))
+    std::fs::File::open(slab_path(root, 0))
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
         .unwrap();

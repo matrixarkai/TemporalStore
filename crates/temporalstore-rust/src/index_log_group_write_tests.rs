@@ -467,3 +467,276 @@ fn failed_index_truncation_fences_ack_and_retries_only_the_original_file() {
     assert_eq!(rows.iter().map(|row| (row.sequence, row.applied_wal_sequence)).collect::<Vec<_>>(),
         [(1, Some(1)), (2, Some(2)), (3, Some(3)), (4, Some(4))]);
 }
+
+/// Park a flush of shard 1 at its encode, append one more record to the SAME stream from another
+/// thread, and say whether that append finished while the flush was parked. With `plant` the flush
+/// keeps the stream lock through the encode, as every flush did before the encode moved out of it.
+/// Either way every record must be on disk, in order, once the flush is released, and after a reopen.
+fn a_writer_finishes_while_a_flush_is_parked_at_its_encode(plant: bool) -> bool {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    assert_eq!(append(&store, 1, "first", 1), 1);
+    assert_eq!(append(&store, 1, "second", 2), 2);
+
+    let (arrive, parked) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    let flushing = store.clone();
+    let worker = std::thread::spawn(move || {
+        BEFORE_PENDING_INDEX_ENCODE.with(|slot| *slot.borrow_mut() = Some((arrive, proceed)));
+        ENCODE_UNDER_THE_LOCK.with(|cell| cell.set(plant));
+        flushing.capture_checkpoint_relocations(1, 0, |_| {})
+    });
+    parked.recv_timeout(Duration::from_secs(5)).expect("the flush reached its encode");
+
+    let writing = store.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _group = group_write_in_test(true);
+        let _inactive = flusher_in_test(false);
+        done_tx
+            .send(writing.append_delta(1, vec![item(1, "third")], Vec::new(), Some(3), None, false, false))
+            .ok()
+    });
+    let waited = if plant { Duration::from_secs(1) } else { Duration::from_secs(3) };
+    let early = done_rx.recv_timeout(waited);
+    let finished_early = early.is_ok();
+    resume.send(()).unwrap();
+    assert!(worker.join().unwrap().is_ok());
+    writer.join().unwrap();
+    let third = match early {
+        Ok(result) => result,
+        Err(_) => done_rx.recv().expect("the writer finishes once the flush is released"),
+    };
+    assert_eq!(third.expect("the append is accepted"), 3);
+
+    let sequences = |store: &LocalIndexLogStore| {
+        store.read_delta_records(1, 0).unwrap().into_iter().map(|row| row.sequence).collect::<Vec<_>>()
+    };
+    assert_eq!(sequences(&store), [1, 2, 3]);
+    drop(store);
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert_eq!(sequences(&reopened), [1, 2, 3], "after a reopen");
+    finished_early
+}
+
+/// rust-internal: a writer to a stream is not held while another flush encodes its batch
+#[test]
+fn a_flush_encodes_without_the_stream_lock_so_a_writer_to_the_same_stream_is_not_held() {
+    assert!(
+        a_writer_finishes_while_a_flush_is_parked_at_its_encode(false),
+        "a writer waited for a flush's encode"
+    );
+}
+
+/// rust-internal: the instrument above can see a flush that encodes under the lock
+#[test]
+fn a_flush_that_encodes_under_the_lock_holds_a_writer_back() {
+    assert!(
+        !a_writer_finishes_while_a_flush_is_parked_at_its_encode(true),
+        "the planted flush did not hold the lock; the held-lock test above proves nothing"
+    );
+}
+
+/// What a writer and a reader of one stream see while a flush is parked just before its file write.
+struct ParkedAtTheWrite {
+    writer_finished_early: bool,
+    reader_finished_early: bool,
+}
+
+/// Park a flush of shard 1 just before its file write, append one more record to the SAME stream
+/// from a second thread, and read the stream from a third. With `plant` the flush keeps the stream
+/// lock through the write, as every flush did before the write moved out of it. With `fail` the
+/// write stops part-way and is cut back. Either way every record is on disk in order once the flush
+/// is released, and after a reopen.
+fn parked_at_the_write(plant: bool, fail: bool) -> ParkedAtTheWrite {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    assert_eq!(append(&store, 1, "first", 1), 1);
+    assert_eq!(append(&store, 1, "second", 2), 2);
+
+    let (arrive, parked) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    let flushing = store.clone();
+    let worker = std::thread::spawn(move || {
+        BEFORE_INDEX_BATCH_WRITE.with(|slot| *slot.borrow_mut() = Some((arrive, proceed)));
+        WRITE_UNDER_THE_LOCK.with(|cell| cell.set(plant));
+        if fail {
+            FAIL_PARTIAL_FRAME_WRITE.with(|fault| fault.set(Some(40)));
+        }
+        flushing.capture_checkpoint_relocations(1, 0, |_| {})
+    });
+    parked.recv_timeout(Duration::from_secs(5)).expect("the flush reached its write");
+
+    let writing = store.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _group = group_write_in_test(true);
+        let _inactive = flusher_in_test(false);
+        done_tx
+            .send(writing.append_delta(1, vec![item(1, "third")], Vec::new(), Some(3), None, false, false))
+            .ok()
+    });
+    let reading = store.clone();
+    let (read_tx, read_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        read_tx
+            .send(reading.read_delta_records(1, 0).map(|rows| rows.into_iter().map(|row| row.sequence).collect::<Vec<_>>()))
+            .ok()
+    });
+    let waited = if plant { Duration::from_secs(1) } else { Duration::from_secs(3) };
+    let early_write = done_rx.recv_timeout(waited);
+    let early_read = read_rx.recv_timeout(Duration::from_millis(500));
+    let outcome = ParkedAtTheWrite {
+        writer_finished_early: early_write.is_ok(),
+        reader_finished_early: early_read.is_ok(),
+    };
+    resume.send(()).unwrap();
+    let flushed = worker.join().unwrap();
+    assert_eq!(flushed.is_err(), fail, "only the planted write fault fails the flush");
+    writer.join().unwrap();
+    reader.join().unwrap();
+    let third = match early_write {
+        Ok(result) => result,
+        Err(_) => done_rx.recv().expect("the writer finishes once the flush is released"),
+    };
+    assert_eq!(third.expect("the append is accepted"), 3);
+    let seen = match early_read {
+        Ok(rows) => rows,
+        Err(_) => read_rx.recv().expect("the reader finishes once the flush is released"),
+    };
+    // A reader that arrived while a batch was in flight waited for it, then wrote what was queued:
+    // it sees every record. A failed write was cut back and retried whole before anything newer.
+    let seen = seen.expect("the read succeeds");
+    if plant {
+        // Which of the two blocked threads gets the lock first is not fixed here.
+        assert!([vec![1, 2], vec![1, 2, 3]].contains(&seen), "{seen:?}");
+    } else {
+        assert_eq!(seen, [1, 2, 3]);
+    }
+    let sequences = |store: &LocalIndexLogStore| {
+        store.read_delta_records(1, 0).unwrap().into_iter().map(|row| row.sequence).collect::<Vec<_>>()
+    };
+    assert_eq!(sequences(&store), [1, 2, 3]);
+    drop(store);
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert_eq!(sequences(&reopened), [1, 2, 3], "after a reopen");
+    outcome
+}
+
+/// rust-internal: neither a writer nor the lock waits for a flush's file write; a reader waits for it
+#[test]
+fn a_flush_writes_without_the_stream_lock_and_a_reader_waits_for_the_batch_in_flight() {
+    let seen = parked_at_the_write(false, false);
+    assert!(seen.writer_finished_early, "a writer waited for a flush's file write");
+    assert!(!seen.reader_finished_early, "a reader did not wait for the batch in flight");
+}
+
+/// rust-internal: the instrument above can see a flush that writes under the lock
+#[test]
+fn a_flush_that_writes_under_the_lock_holds_a_writer_back() {
+    let seen = parked_at_the_write(true, false);
+    assert!(!seen.writer_finished_early, "the planted flush did not hold the lock; the test above proves nothing");
+}
+
+/// rust-internal: a write that fails outside the lock is cut back and retried whole before a record
+/// queued meanwhile
+#[test]
+fn a_write_that_fails_outside_the_lock_is_retried_whole_before_a_record_queued_meanwhile() {
+    let seen = parked_at_the_write(false, true);
+    assert!(seen.writer_finished_early, "a writer waited for a flush's file write");
+}
+
+fn disk_sequences(store: &LocalIndexLogStore) -> Vec<u64> {
+    store.read_delta_records(1, 0).unwrap().into_iter().map(|row| row.sequence).collect()
+}
+
+/// rust-internal: a kill inside the unlocked write leaves a partial frame; the reader cuts it
+#[test]
+fn a_partial_frame_at_the_tail_after_a_kill_inside_the_write_is_cut_and_appends_continue() {
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    // The bytes a third record would have written, from a twin store that wrote all three.
+    let other = tempfile::tempdir().unwrap();
+    let twin = LocalIndexLogStore::new(other.path());
+    for (index, key) in ["first", "second", "third"].into_iter().enumerate() {
+        append(&twin, 1, key, index as u64 + 1);
+    }
+    assert_eq!(disk_sequences(&twin), [1, 2, 3]);
+    let twin_bytes = fs::read(active_index_log(other.path(), 1).0).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    append(&store, 1, "first", 1);
+    append(&store, 1, "second", 2);
+    assert_eq!(disk_sequences(&store), [1, 2]);
+    let piece = active_index_log(dir.path(), 1).0;
+    let whole = fs::metadata(&piece).unwrap().len() as usize;
+    drop(store);
+
+    // The write was killed part-way: half of the third frame reached the file, nothing cut it back.
+    let third = &twin_bytes[whole..];
+    assert!(third.len() > 8, "the third frame must be long enough to tear");
+    let mut file = fs::OpenOptions::new().append(true).open(&piece).unwrap();
+    file.write_all(&third[..third.len() / 2]).unwrap();
+    drop(file);
+
+    let reopened = LocalIndexLogStore::new(dir.path());
+    assert_eq!(disk_sequences(&reopened), [1, 2], "the earlier records survive and the torn frame is cut");
+    assert_eq!(append(&reopened, 1, "third", 3), 3, "numbering continues after the last whole record");
+    assert_eq!(disk_sequences(&reopened), [1, 2, 3]);
+    drop(reopened);
+    let again = LocalIndexLogStore::new(dir.path());
+    assert_eq!(disk_sequences(&again), [1, 2, 3], "a later append survives a reopen");
+}
+
+/// rust-internal: a commit that returns covers every record queued before it was called
+#[test]
+fn a_commit_returns_only_after_the_batch_in_flight_is_on_disk() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let _group = group_write_in_test(true);
+    let _inactive = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalIndexLogStore::new(dir.path());
+    assert_eq!(append(&store, 1, "first", 1), 1);
+    assert_eq!(append(&store, 1, "second", 2), 2);
+
+    let (arrive, parked) = mpsc::channel();
+    let (resume, proceed) = mpsc::channel();
+    let flushing = store.clone();
+    let worker = std::thread::spawn(move || {
+        BEFORE_INDEX_BATCH_WRITE.with(|slot| *slot.borrow_mut() = Some((arrive, proceed)));
+        flushing.capture_checkpoint_relocations(1, 0, |_| {})
+    });
+    parked.recv_timeout(Duration::from_secs(5)).expect("the flush reached its write");
+    // A record queued while the first batch is in flight, then a commit that covers it.
+    assert_eq!(append(&store, 1, "third", 3), 3);
+    let committing = store.clone();
+    let (done, finished) = mpsc::channel();
+    let committer = std::thread::spawn(move || done.send(committing.commit_queued(1)).ok());
+    assert!(
+        finished.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a commit returned while the batch in flight was not on disk"
+    );
+    resume.send(()).unwrap();
+    assert!(worker.join().unwrap().is_ok());
+    committer.join().unwrap();
+    finished
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the commit returns once the batches are written")
+        .expect("the commit succeeds");
+    // Everything queued before the commit is in the file: a second store reads it from disk.
+    let on_disk = LocalIndexLogStore::new(dir.path());
+    assert_eq!(disk_sequences(&on_disk), [1, 2, 3]);
+}

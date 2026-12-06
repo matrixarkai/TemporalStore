@@ -998,6 +998,10 @@ pub(super) type ReleasedBlockAddress = (u64, u64, u64, Option<u64>, Option<u64>)
 /// One released container block's kept state: model id, object key, address, dirty, deleted.
 pub(super) type ReleasedBlockState = (&'static str, Arc<str>, ReleasedBlockAddress, bool, bool);
 
+/// One object a released bucket held a block of: its stored kind and its key, as the release
+/// named it. The key is the one the block was filed under (a context entity's is composed).
+pub(super) type ReleasedObject = (super::storage_bucket_internals::StoredModelKind, Arc<str>);
+
 #[derive(Debug, Clone)]
 pub(super) struct CoreIndex {
     pub(super) bucket_map: BucketMap,
@@ -1174,6 +1178,13 @@ pub(super) struct CoreIndex {
     /// deleted). Emptied for a bucket whenever its release marker goes. Memory only, like the
     /// marker it belongs to.
     pub(super) released_block_states: BTreeMap<u32, Vec<ReleasedBlockState>>,
+    /// Per released bucket, the objects whose blocks the release dropped, sorted and distinct. A
+    /// reload rebuilds the bucket from these objects' model-map rows alone, so its cost is the
+    /// bucket's own objects and not the shard. No object can join a released bucket without
+    /// reloading it first, so the list is complete for as long as the marker stands. A released
+    /// bucket with no list (none is kept across a reconstruct that drops its marker) reloads by
+    /// walking the shard. Emptied for a bucket whenever its release marker goes; memory only.
+    pub(super) released_bucket_objects: BTreeMap<u32, Vec<ReleasedObject>>,
     /// Per bucket, the objects that hold a block ref in it. See `bucket_owners`.
     ///
     /// Derived and not persisted, built when a shard is installed, kept current by the one door that
@@ -1309,6 +1320,7 @@ impl Default for CoreIndex {
             object_element_name_block_refs: Some(0),
             released_buckets: BTreeSet::default(),
             released_block_states: BTreeMap::default(),
+            released_bucket_objects: BTreeMap::default(),
             bucket_owners: super::bucket_owners::OwnersCell::default(),
         }
     }
@@ -2744,7 +2756,12 @@ pub fn reset_bucket_node_scan_visits() {
 /// A `OnceLock` so a read through `&self` can fill it and a `&mut self` operation can drop it.
 #[derive(Debug, Default)]
 pub(super) struct BucketMap {
-    nodes: BTreeMap<u32, BucketNode>,
+    /// SHARED NODES. A checkpoint capture takes a pointer to each node instead of copying it, so the
+    /// capture's hold on the shard is the number of buckets and not their size. A node is copied
+    /// by the first write that reaches it while a capture still holds it (`Arc::make_mut`); with no
+    /// capture alive the count is one and a write copies nothing. Every mutable path below goes
+    /// through `make_mut`, so a captured node can never change under the capture.
+    nodes: BTreeMap<u32, Arc<BucketNode>>,
     dirty: std::sync::OnceLock<BTreeSet<u32>>,
     /// THE SAME DIRTY BUCKETS, ORDERED BY THEIR CLAIM: `(first_dirty_wal_sequence, routing_bucket)`.
     ///
@@ -2800,9 +2817,52 @@ impl Clone for BucketMap {
     }
 }
 
+/// A walk over shared nodes that hands out plain `&BucketNode`, so callers read a node the same
+/// way whether or not a capture also holds it.
+pub(super) struct NodeRefs<I>(I);
+
+impl<'a, K: 'a, I: Iterator<Item = (K, &'a Arc<BucketNode>)>> Iterator for NodeRefs<I> {
+    type Item = (K, &'a BucketNode);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, node)| (key, &**node))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K: 'a, I: DoubleEndedIterator<Item = (K, &'a Arc<BucketNode>)>> DoubleEndedIterator for NodeRefs<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|(key, node)| (key, &**node))
+    }
+}
+
+impl<'a, K: 'a, I: ExactSizeIterator<Item = (K, &'a Arc<BucketNode>)>> ExactSizeIterator for NodeRefs<I> {}
+
+/// As [`NodeRefs`], for the values alone.
+pub(super) struct NodeValues<I>(I);
+
+impl<'a, I: Iterator<Item = &'a Arc<BucketNode>>> Iterator for NodeValues<I> {
+    type Item = &'a BucketNode;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|node| &**node)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, I: DoubleEndedIterator<Item = &'a Arc<BucketNode>>> DoubleEndedIterator for NodeValues<I> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|node| &**node)
+    }
+}
+
+impl<'a, I: ExactSizeIterator<Item = &'a Arc<BucketNode>>> ExactSizeIterator for NodeValues<I> {}
+
 impl BucketMap {
     pub(super) fn get(&self, routing_bucket: &u32) -> Option<&BucketNode> {
-        self.nodes.get(routing_bucket)
+        self.nodes.get(routing_bucket).map(|node| &**node)
     }
 
     pub(super) fn contains_key(&self, routing_bucket: &u32) -> bool {
@@ -2824,24 +2884,24 @@ impl BucketMap {
     pub(super) fn range_after(
         &self,
         after: Option<u32>,
-    ) -> std::collections::btree_map::Range<'_, u32, BucketNode> {
+    ) -> NodeRefs<std::collections::btree_map::Range<'_, u32, Arc<BucketNode>>> {
         use std::ops::Bound;
-        match after {
+        NodeRefs(match after {
             Some(bucket) => self.nodes.range((Bound::Excluded(bucket), Bound::Unbounded)),
             None => self.nodes.range(..),
-        }
+        })
     }
 
-    pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, u32, BucketNode> {
-        self.nodes.iter()
+    pub(super) fn iter(&self) -> NodeRefs<std::collections::btree_map::Iter<'_, u32, Arc<BucketNode>>> {
+        NodeRefs(self.nodes.iter())
     }
 
-    pub(super) fn keys(&self) -> std::collections::btree_map::Keys<'_, u32, BucketNode> {
+    pub(super) fn keys(&self) -> std::collections::btree_map::Keys<'_, u32, Arc<BucketNode>> {
         self.nodes.keys()
     }
 
-    pub(super) fn values(&self) -> std::collections::btree_map::Values<'_, u32, BucketNode> {
-        self.nodes.values()
+    pub(super) fn values(&self) -> NodeValues<std::collections::btree_map::Values<'_, u32, Arc<BucketNode>>> {
+        NodeValues(self.nodes.values())
     }
 
     /// THE DIRTY BUCKETS, in ascending order. The set when it is held; otherwise one walk, kept.
@@ -2870,7 +2930,8 @@ impl BucketMap {
     }
 
     pub(super) fn get_mut(&mut self, routing_bucket: &u32) -> Option<BucketMut<'_>> {
-        let node = self.nodes.get_mut(routing_bucket)?;
+        // The first write to a node a capture still holds copies that node, once.
+        let node = Arc::make_mut(self.nodes.get_mut(routing_bucket)?);
         let was_block_heap = self.resident_block_heap.get()
             .map(|_| node.block_index.resident_heap_bytes()).unwrap_or_default();
         Some(BucketMut {
@@ -2900,8 +2961,8 @@ impl BucketMap {
     pub(super) fn range<R: std::ops::RangeBounds<u32>>(
         &self,
         bounds: R,
-    ) -> std::collections::btree_map::Range<'_, u32, BucketNode> {
-        self.nodes.range(bounds)
+    ) -> NodeRefs<std::collections::btree_map::Range<'_, u32, Arc<BucketNode>>> {
+        NodeRefs(self.nodes.range(bounds))
     }
 
     /// The only entry shape the engine uses: find the bucket or file a new one.
@@ -2913,7 +2974,7 @@ impl BucketMap {
         let now_dirty = node.dirty();
         let now_claim = node.first_dirty_wal_sequence;
         let block_heap = node.block_index.resident_heap_bytes();
-        let replaced = self.nodes.insert(routing_bucket, node);
+        let replaced = self.nodes.insert(routing_bucket, Arc::new(node)).map(unshare_node);
         if let Some(order) = self.dirty_by_claim.get_mut() {
             if let Some(old) = replaced.as_ref().filter(|old| old.dirty()) {
                 order.remove(&(old.first_dirty_wal_sequence, routing_bucket));
@@ -2938,7 +2999,7 @@ impl BucketMap {
     }
 
     pub(super) fn remove(&mut self, routing_bucket: &u32) -> Option<BucketNode> {
-        let removed = self.nodes.remove(routing_bucket);
+        let removed = self.nodes.remove(routing_bucket).map(unshare_node);
         if let (Some(order), Some(old)) = (self.dirty_by_claim.get_mut(), removed.as_ref()) {
             if old.dirty() {
                 order.remove(&(old.first_dirty_wal_sequence, *routing_bucket));
@@ -2965,21 +3026,21 @@ impl BucketMap {
     /// node and this type does not see which.
     pub(super) fn values_mut(
         &mut self,
-    ) -> std::collections::btree_map::ValuesMut<'_, u32, BucketNode> {
+    ) -> impl Iterator<Item = &mut BucketNode> + '_ {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.values_mut()
+        self.nodes.values_mut().map(Arc::make_mut)
     }
 
     /// As [`BucketMap::values_mut`], with the keys.
     pub(super) fn iter_mut(
         &mut self,
-    ) -> std::collections::btree_map::IterMut<'_, u32, BucketNode> {
+    ) -> impl Iterator<Item = (&u32, &mut BucketNode)> + '_ {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.iter_mut()
+        self.nodes.iter_mut().map(|(key, node)| (&*key, Arc::make_mut(node)))
     }
 
     /// The maintained order (filled if absent) and the order a walk of the flags derives now.
@@ -2992,7 +3053,8 @@ impl BucketMap {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.retain(keep);
+        let mut keep = keep;
+        self.nodes.retain(|key, node| keep(key, Arc::make_mut(node)));
     }
 }
 
@@ -3016,14 +3078,20 @@ impl<'a> BucketEntry<'a> {
 
 impl<'a> IntoIterator for &'a BucketMap {
     type Item = (&'a u32, &'a BucketNode);
-    type IntoIter = std::collections::btree_map::Iter<'a, u32, BucketNode>;
+    type IntoIter = NodeRefs<std::collections::btree_map::Iter<'a, u32, Arc<BucketNode>>>;
     fn into_iter(self) -> Self::IntoIter {
-        self.nodes.iter()
+        NodeRefs(self.nodes.iter())
     }
 }
 
 /// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
-pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, BucketNode>) -> BTreeSet<(u64, u32)> {
+/// A node taken out of the map: moved out when this is the only holder, copied when a capture still
+/// holds it.
+fn unshare_node(node: Arc<BucketNode>) -> BucketNode {
+    Arc::try_unwrap(node).unwrap_or_else(|shared| (*shared).clone())
+}
+
+pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, Arc<BucketNode>>) -> BTreeSet<(u64, u32)> {
     nodes
         .iter()
         .filter(|(_routing_bucket, node)| node.dirty())
@@ -4815,6 +4883,10 @@ pub(super) struct BlockSlabLiveIndex {
     /// read the shard's live bytes without walking the map. Charged and discharged in the same
     /// two functions that move `by_slab`, and rebuilt by the two that replace it.
     total_live_bytes: u64,
+    /// Exact sum of the per-slab reference tallies, including released buckets.
+    /// Keep overflow debt so a later discharge has the same saturated answer as
+    /// the previous per-slab fold. This is pressure metadata, not a GC grant.
+    total_block_refs: u128,
     /// The store-wide table every change to `by_slab` is forwarded to, as the exact difference it
     /// made. Set only on the index of a shard state the registry holds; see [`SlabLiveSink`].
     sink: SlabLiveSink,
@@ -4867,6 +4939,16 @@ impl Drop for BlockSlabLiveIndex {
 /// stays true on a box that is busy.
 pub static BLOCK_SLAB_LIVE_CHARGES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static INDEX_LIVE_ITEM_BUCKETS_VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_index_live_item_bucket_visits_for_test() -> u64 {
+    INDEX_LIVE_ITEM_BUCKETS_VISITED.with(|count| count.replace(0))
+}
 
 pub fn block_slab_live_charges() -> u64 {
     BLOCK_SLAB_LIVE_CHARGES.load(std::sync::atomic::Ordering::Relaxed)
@@ -4963,6 +5045,7 @@ impl BlockSlabLiveIndex {
     #[cfg(test)]
     pub(super) fn drop_slab_for_test(&mut self, block_slab_id: u64) {
         if let Some(before) = self.by_slab.remove(&block_slab_id) {
+            self.total_block_refs = self.total_block_refs.saturating_sub(u128::from(before.block_refs));
             self.forward(block_slab_id, before, SlabLiveTally::default());
         }
     }
@@ -4984,6 +5067,7 @@ impl BlockSlabLiveIndex {
         tally.bytes = tally.bytes.saturating_add(address.length());
         let after = *tally;
         self.total_live_bytes = self.total_live_bytes.saturating_add(address.length());
+        self.total_block_refs += u128::from(after.block_refs - before.block_refs);
         self.forward(block_slab_id, before, after);
     }
 
@@ -5030,6 +5114,7 @@ impl BlockSlabLiveIndex {
         tally.bytes = tally.bytes.saturating_sub(address.length());
         let after = *tally;
         self.total_live_bytes = self.total_live_bytes.saturating_sub(discharged);
+        self.total_block_refs = self.total_block_refs.saturating_sub(u128::from(before.block_refs - after.block_refs));
         if tally.block_refs == 0 && tally.bytes == 0 {
             // A slab nothing points at any more is ABSENT, not zero. Keeping the entry would grow
             // this map with every slab the store ever rolled, and the caller that wants a zero for
@@ -5228,9 +5313,7 @@ impl BlockSlabLiveIndex {
     }
 
     pub(super) fn total_block_refs(&self) -> u64 {
-        self.by_slab
-            .values()
-            .fold(0_u64, |sum, tally| sum.saturating_add(tally.block_refs))
+        u64::try_from(self.total_block_refs).unwrap_or(u64::MAX)
     }
 
     /// Declare the tally derived, without replacing it.
@@ -5262,6 +5345,7 @@ impl BlockSlabLiveIndex {
             self.forward(block_slab_id, before, SlabLiveTally::default());
         }
         self.total_live_bytes = 0;
+        self.total_block_refs = 0;
         self.stale.clear();
         self.stale_bytes_by_cause = [0; 3];
         self.stale_slabs_pruned = 0;
@@ -5280,6 +5364,7 @@ impl BlockSlabLiveIndex {
     /// to it would delete true records every time the drift check ran. `clear` is how the retired
     /// set is emptied, and it is called where the index is actually replaced.
     pub(super) fn reset_from(&mut self, tallies: BTreeMap<u64, SlabLiveTally>) {
+        self.total_block_refs = tallies.values().map(|tally| u128::from(tally.block_refs)).sum::<u128>();
         self.total_live_bytes = tallies
             .values()
             .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
@@ -9711,6 +9796,9 @@ impl CoreIndex {
             // is the only record of the dirty and deleted bits of released container blocks. Kept
             // below for the buckets the rebuild still has released. ----
             released_block_states: _,
+            // Kept from here likewise: the reconstruct starts it empty, and it is what lets a
+            // still-released bucket reload from its own objects.
+            released_bucket_objects: _,
             // ---- CARRIED: durable, and the reconstruct has no way to derive it. ----
             // CARRIED TOO, AND FOR THE SAME REASON `objects` IS: these four are the DURABLE
             // authority for which container objects exist and what elements they hold. A
@@ -9757,6 +9845,7 @@ impl CoreIndex {
         // bucket is still released after the reconstruct.
         let still_released = &self.released_buckets;
         self.released_block_states.retain(|bucket, _| still_released.contains(bucket));
+        self.released_bucket_objects.retain(|bucket, _| still_released.contains(bucket));
         self.bucket_owners = super::bucket_owners::OwnersCell::default();
         // THE RECONSTRUCT'S OWN FILINGS MOVE INTO THE ROWS THEY BELONG TO. Without this the fold
         // is undone by every rebuild: the rows would be back but every ref would sit in the
@@ -13632,19 +13721,26 @@ impl ShardState {
         self.dirty_objects.contains(object_key)
     }
 
-    /// The index items the shard holds: every block its resident buckets index. What the
-    /// index-log collection's trigger weighs against the log's length.
+    /// The block references the shard holds, including released buckets when the
+    /// existing all-model tally is ready. Used only to weigh Index-log pressure.
     ///
-    /// One pass over the buckets -- no total is maintained yet, so the collection asks for this
-    /// only past its cheap exits (a log under the byte threshold, an unknown floor). A RELEASED
-    /// bucket's blocks are not in memory and are not counted, which reads the log as less live
-    /// than it is: the round may come sooner than it needs to, never remove more, because what it
-    /// removes is still bounded by the retain floor.
+    /// A release empties resident block indexes but does not retire their references.
+    /// Ready pressure therefore cannot shrink merely because memory was released.
+    /// An unknown tally retains the existing resident walk rather than treating
+    /// its default zero as a known empty shard. TTL-only rows are not counted by
+    /// this block/reference estimate; neither path grants retirement authority.
     pub(crate) fn index_live_item_count(&self) -> u64 {
+        if self.bucket_index.block_slab_live.is_ready() {
+            return self.bucket_index.block_slab_live.total_block_refs();
+        }
         self.bucket_index
             .bucket_map
             .iter()
-            .map(|(_, bucket)| bucket.block_index.len() as u64)
+            .map(|(_, bucket)| {
+                #[cfg(test)]
+                INDEX_LIVE_ITEM_BUCKETS_VISITED.with(|count| count.set(count.get().saturating_add(1)));
+                bucket.block_index.len() as u64
+            })
             .sum()
     }
 

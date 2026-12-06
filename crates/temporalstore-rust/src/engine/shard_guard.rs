@@ -114,6 +114,35 @@ pub fn hold_report() -> (Vec<ShardLockHold>, u64) {
     (report, SITES_DROPPED.load(Ordering::Relaxed))
 }
 
+/// The hold report as JSON: whether the probe is on, how many sites did not fit the table, and one
+/// entry per call site (longest max hold first). Pure over its arguments so a test can pin the shape.
+pub fn render_hold_report(probe_on: bool, report: &[ShardLockHold], dropped: u64) -> String {
+    let sites: Vec<serde_json::Value> = report
+        .iter()
+        .map(|site| {
+            serde_json::json!({
+                "file": site.file,
+                "line": site.line,
+                "kind": if site.write { "write" } else { "read" },
+                "count": site.count,
+                "total_ns": site.total_ns,
+                "max_ns": site.max_ns,
+                "p50_ns": site.p50_ns,
+                "p99_ns": site.p99_ns,
+                "entries_total": site.entries_total,
+                "entries_max": site.entries_max,
+            })
+        })
+        .collect();
+    serde_json::json!({ "probe_on": probe_on, "dropped_sites": dropped, "sites": sites }).to_string()
+}
+
+/// [`render_hold_report`] of the live table.
+pub fn hold_report_json() -> String {
+    let (report, dropped) = hold_report();
+    render_hold_report(hold_probe_on(), &report, dropped)
+}
+
 struct SiteStats {
     file: &'static str,
     line: u32,
@@ -224,15 +253,17 @@ impl EntriesVisited {
 }
 
 pub use super::shard_state_registry::diagnostics::{
-    measure_shard_locks, ShardLockDiagnostics, ShardLockSite, ShardLockTimes,
+    measure_shard_locks, measure_shard_locks_if_unmeasured,
+    ShardLockDiagnostics, ShardLockSite, ShardLockTimes,
 };
+pub(crate) use super::shard_state_registry::diagnostics::{DiagnosticMutex, DiagnosticMutexGuard};
 use super::shard_state_registry::{ShardStateHandle, ShardStateRegistry};
 
 pub(super) type ShardHandle = ShardStateHandle<ShardState>;
 
 pub(super) struct ShardsLock {
     owners: ShardStateRegistry<ShardState>,
-    gauges: std::sync::RwLock<BTreeMap<ShardId, std::sync::Arc<ShardGauges>>>,
+    gauges: super::shard_table::ShardTable<std::sync::Arc<ShardGauges>>,
     /// The block store's per-slab live table. Every state this registry holds has its live tally
     /// attached to it; a state that leaves takes its contribution with it when it drops.
     slab_live: std::sync::OnceLock<std::sync::Arc<crate::block_store::SlabLiveStats>>,
@@ -374,11 +405,24 @@ impl ShardsLock {
     /// The shard's gauges, created on first use. Kept across a reload of the shard: the next
     /// write publishes the new state's figures.
     pub(crate) fn gauges(&self, shard_id: ShardId) -> std::sync::Arc<ShardGauges> {
-        if let Some(gauges) = self.gauges.read().expect("gauges lock poisoned").get(&shard_id) {
-            return std::sync::Arc::clone(gauges);
+        if let Some(gauges) = self.gauges.get(shard_id) {
+            return gauges;
         }
-        let mut all = self.gauges.write().expect("gauges lock poisoned");
-        std::sync::Arc::clone(all.entry(shard_id).or_default())
+        self.gauges.update(|all| std::sync::Arc::clone(all.entry(shard_id).or_default()))
+    }
+
+    pub(crate) fn published_gauges(&self, shard_id: ShardId) -> Option<std::sync::Arc<ShardGauges>> {
+        self.gauges.get(shard_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_handle_count_for_test(&self) -> usize {
+        self.gauges.read().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_gauge_directory_for_test(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gauges.hold_writer_for_test()
     }
 
     fn publish(&self, shard_id: ShardId, state: &ShardState) {
@@ -430,6 +474,22 @@ impl ShardsLock {
         handle.with_read(|state| {
             let _held = state.is_some().then(|| observation.enter());
             read(state)
+        })
+    }
+
+    #[track_caller]
+    pub(crate) fn with_handle_shard<R>(
+        &self,
+        handle: &ShardHandle,
+        read: impl FnOnce(Option<&ShardState>, &EntriesVisited) -> R,
+    ) -> R {
+        let observation = OwnerObservation::new(Location::caller(), false);
+        handle.with_read(|state| {
+            let _held = state.is_some().then(|| observation.enter());
+            let visited = EntriesVisited::default();
+            let result = read(state, &visited);
+            observation.note_entries(visited.get());
+            result
         })
     }
 

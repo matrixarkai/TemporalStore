@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use temporalstore_rust::hash_lane_wire;
 use temporalstore_rust::env_flag::{env_bool, env_value};
 use temporalstore_rust::context_workflow::{
     context_pipeline_manage_report, context_workflow_state_report, default_context_model_providers,
@@ -25,7 +26,7 @@ use temporalstore_rust::data_node::{
 use temporalstore_rust::engine::reports::{StorageManagerCycleReport, StorageManagerCycleRequest};
 use temporalstore_rust::engine::TemporalEngine;
 use temporalstore_rust::http::{
-    get_bytes_with_headers, json_response, msgpack_response, parse_json, parse_msgpack, parse_msgpack_borrowed, post_json,
+    get_bytes_with_headers, json_response, parse_json, post_json,
     post_json_with_options_and_headers, serve_with_stream_handler, HttpRequest,
     HttpRequestOptions, StreamAction, StreamTransfer,
 };
@@ -41,8 +42,7 @@ use temporalstore_rust::raft::{
     RaftSnapshotPublishReport, RaftSnapshotTriggerReport, ReadIndexResponse,
 };
 use temporalstore_rust::types::{
-    BatchExecuteRequest, BatchHashMultiGetRequest, BatchHashMultiSetRequest,
-    BorrowedHashTimestampRequest, ExecuteRequest, ExecuteResponse, ReplicatedBatchExecuteRequest,
+    BatchExecuteRequest, ExecuteRequest, ExecuteResponse, ReplicatedBatchExecuteRequest,
     ReplicatedExecuteRequest, ShardId, Status,
 };
 use temporalstore_rust::{
@@ -108,8 +108,32 @@ struct BlobReceipt {
 mod blob_staging;
 #[path = "temporalstore_data_server/lmcache_blob_inventory.rs"]
 mod lmcache_blob_inventory;
+#[path = "temporalstore_data_server/shared_blob.rs"]
+mod shared_blob;
+
+#[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+#[path = "support/navy_shutdown.rs"]
+mod navy_shutdown;
 
 fn main() {
+    // Off unless asked for: the probe records every shard-lock hold by call site.
+    if std::env::var("TS_HOLD_PROBE").as_deref() == Ok("1") {
+        temporalstore_rust::engine::shard_guard::set_hold_probe(true);
+    }
+    let navy_recovery_requested = env_bool("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED", false);
+    // Block termination signals before spawning any workers so they inherit the mask.
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    let shutdown = if navy_recovery_requested {
+        match navy_shutdown::Termination::install() {
+            Ok(shutdown) => Some(shutdown),
+            Err(err) => {
+                eprintln!("could not install Navy shutdown handling: {err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     // Before telemetry and before any thread that allocates: the cap only governs arenas created
     // after it, and the server's resident memory otherwise drifts up with every write.
     let arena_cap = temporalstore_rust::memory_trim::cap_malloc_arenas();
@@ -183,7 +207,15 @@ fn main() {
     // Kept alongside the backend so /metrics can publish why this node chose it. The log
     // line below is not reachable from a portal, an operator's browser, or a dashboard.
     let storage_reason = storage_decision.reason.clone();
-    let disk_cache_tier = storage_backend.wants_disk_cache_tier();
+    let serve_roots = temporalstore_rust::served_roots::serving_enabled(
+        matches!(storage_backend, StorageBackend::MatrixObject { .. } | StorageBackend::SharedPath { .. }),
+        std::env::var("TS_SERVED_ROOTS").ok().as_deref(),
+    );
+    let disk_cache_tier = !serve_roots && storage_backend.wants_disk_cache_tier();
+    if serve_roots && navy_recovery_requested {
+        eprintln!("refusing to start: Navy recovery requires locally served slabs");
+        std::process::exit(2);
+    }
     // What SHAPE this node runs in, as opposed to where its bytes live. One box
     // and a raft member resolve the same backend and hold the same tiers, so the
     // backend line alone announces a single process as "raft-replication" and
@@ -197,15 +229,72 @@ fn main() {
     );
     info!(
         profile = deployment_profile.describe(),
-        tiers = deployment_profile.durable_tiers(),
+        tiers = if serve_roots { "memory + shared store" } else { deployment_profile.durable_tiers() },
         scaled = deployment_profile.is_scaled(),
         backend = %storage_backend.describe(),
         disk_cache_tier,
         "deployment profile - cache tier follows the storage backend"
     );
+    // SERVED ROOTS, opt in (`TS_SERVED_ROOTS=1`, on a shared backend). The node then keeps no
+    // durable copy of its own: its write-ahead log, index log and slabs are objects in the shared
+    // store, so a restart on an empty disk reads them back. The three are served together, BEFORE
+    // the engine opens them, and the old mirror (a second copy written after the local commit, and
+    // a restore that replayed it) is off, because a node that restored a checkpoint and then
+    // loaded the served log would apply the log's tail twice. Without the setting nothing changes.
+    let networked_target = matrixobject_networked_target();
+
+    if serve_roots && env_bool("TS_SERVER_RAFT", false) {
+        eprintln!("refusing to start: TS_SERVED_ROOTS=1 on a shared backend requires TS_SERVER_RAFT=false");
+        std::process::exit(2);
+    }
+    let mut shared_blob_store = None;
+    if serve_roots {
+        let roots = temporalstore_rust::served_roots::SharedRoots::under(
+            std::path::Path::new(&index_dir),
+            std::path::Path::new(&block_store_dir),
+        );
+        let store: Arc<dyn temporalstore_snapshot::object_store::ObjectStore> = match &storage_backend {
+            StorageBackend::MatrixObject { .. } => match &networked_target {
+                Some((mode, target)) => match connect_networked_store(*mode, target) {
+                    Ok(store) => Arc::new(store),
+                    Err(err) => {
+                        eprintln!("refusing to start: cannot reach the shared store: {err}");
+                        std::process::exit(2);
+                    }
+                },
+                None => {
+                    eprintln!(
+                        "refusing to start: the matrixobject storage backend ({}) needs a MatrixObject cluster; \
+                         set TS_SHARED_STORE_URI (gateway) or TS_MATRIXOBJECT_META (direct). There is no \
+                         node-local MatrixObject store.",
+                        storage_decision.reason
+                    );
+                    std::process::exit(2);
+                }
+            },
+            StorageBackend::SharedPath { root, .. } => Arc::new(FileObjectStore::new(root.clone())),
+            StorageBackend::RaftReplication => unreachable!("serving is off on local storage"),
+        };
+        let cluster_id = match &storage_backend {
+            StorageBackend::MatrixObject { cluster_id, .. } | StorageBackend::SharedPath { cluster_id, .. } => cluster_id.clone(),
+            StorageBackend::RaftReplication => String::new(),
+        };
+        let namespace = temporalstore_rust::served_roots::namespace(
+            &cluster_id,
+            node_id,
+            std::env::var("TS_SERVED_NAMESPACE").ok().as_deref(),
+        );
+        if let Err(err) = temporalstore_rust::served_roots::serve_shared_roots(&roots, Arc::clone(&store), &namespace) {
+            eprintln!("refusing to start: cannot serve the node's roots from the shared store: {err}");
+            std::process::exit(2);
+        }
+        shared_blob_store = Some(Arc::new(shared_blob::SharedBlobStore::new(store, namespace.clone())));
+        info!(%namespace, "the node's write-ahead log, index log and slabs are served from the shared store");
+    }
     // ONE RESIDENT STORE PER LOADED SHARD: a command locks only its own shard's store. Each store is
     // memory only, with `TS_CACHE_MEMORY_BYTES` as its own ceiling (nothing is divided among the
     // shards); blocks read from slabs are cached by the block cache attached below, not here.
+    let recovery_root = navy_recovery_requested.then(|| std::path::PathBuf::from(&block_store_dir));
     let engine = match cache_tiers::engine_cache_options(
         std::path::Path::new(&cache_dir),
         cache_memory_bytes,
@@ -227,11 +316,22 @@ fn main() {
     // ONE BLOCK CACHE FOR THE PROCESS, OFF UNLESS `TS_BLOCK_CACHE_ENABLED` TURNS IT ON. It caches
     // the blocks client reads fetch from slabs and nothing else; the raft replica's store is
     // handed the same cache below.
-    let block_cache = match temporalstore_rust::block_store::block_cache::BlockCacheConfig::from_env(
-        std::path::Path::new(&cache_dir).join("block-cache"),
-    )
-    .and_then(|config| temporalstore_rust::block_store::block_cache::BlockCache::open(&config))
-    {
+    use temporalstore_rust::block_store::block_cache::{BlockCache, BlockCacheConfig};
+    let block_cache_dir = std::path::Path::new(&cache_dir).join("block-cache");
+    let block_cache = if serve_roots {
+        BlockCacheConfig::from_env(block_cache_dir).and_then(|mut config| {
+            config.pmem_bytes = 0;
+            config.ssd_bytes = 0;
+            BlockCache::open(&config)
+        })
+    } else {
+        open_server_block_cache(
+            block_cache_dir,
+            recovery_root.as_deref(),
+            navy_recovery_requested && env_bool("TS_SERVER_RAFT", false),
+        )
+    };
+    let block_cache = match block_cache {
         Ok(block_cache) => block_cache,
         Err(message) => {
             error!(%message, "could not open the block cache");
@@ -239,9 +339,12 @@ fn main() {
         }
     };
     if let Some(block_cache) = block_cache.as_ref() {
-        engine.block_store().attach_block_cache(Arc::clone(block_cache));
+        if !engine.block_store().attach_block_cache(Arc::clone(block_cache)) && navy_recovery_requested {
+            error!("could not attach recoverable Navy to its BlockStore root");
+            std::process::exit(2);
+        }
     }
-    info!(enabled = block_cache.is_some(), "block cache");
+    info!(enabled = block_cache.is_some(), recoverable_navy = navy_recovery_requested, "block cache");
     // Join-empty mode (TS_SERVER_JOIN_EMPTY): register as a server but load and
     // self-register no shard, waiting for the metaserver to place shards here via
     // `/load`. This is the clean path for metaserver-driven placement onto a fresh
@@ -257,10 +360,11 @@ fn main() {
     // then loads (observing it), then replays the shared WAL tail on top. Every other
     // startup — no shared URI, or a node with intact local state, or join-empty
     // placement — loads here exactly as before, so default behavior is unchanged.
-    let networked_uri = matrixobject_networked_target();
+    // A node that serves its roots has no second copy to restore or mirror.
+    let networked_uri = if serve_roots { None } else { networked_target };
     // The MatrixObject backend IS the cluster: with no gateway and no metadata group named there
     // is nothing for it to talk to, and there is no node-local store to run on instead.
-    if matches!(storage_backend, StorageBackend::MatrixObject { .. }) && networked_uri.is_none() {
+    if matches!(storage_backend, StorageBackend::MatrixObject { .. }) && networked_uri.is_none() && !serve_roots {
         eprintln!(
             "refusing to start: the matrixobject storage backend ({}) needs a MatrixObject cluster; \
              set TS_SHARED_STORE_URI (gateway) or TS_MATRIXOBJECT_META (direct). There is no node-local \
@@ -273,7 +377,7 @@ fn main() {
         error!(%err, "cannot inspect saved lazy checkpoints");
         std::process::exit(1);
     });
-    if has_lazy_checkpoints && networked_uri.is_none() {
+    if has_lazy_checkpoints && networked_uri.is_none() && !serve_roots {
         let StorageBackend::SharedPath { root, cluster_id } = &storage_backend else {
             error!("refusing startup: saved lazy checkpoints require their configured shared backend");
             std::process::exit(1);
@@ -356,47 +460,43 @@ fn main() {
     // avoided this by spawning a reclaim thread of its own, which is why it had not been felt
     // here.
     //
-    // Thirty seconds, where the design being followed loops every thirty MILLISECONDS. That is
-    // three orders of magnitude apart and deliberate: their prepare phase does almost nothing,
-    // while ours builds its plan by reading every live block in the shard. One such pass every
-    // thirty seconds is a few milliseconds of work; thirty-three per second would be the
-    // dominant cost of running the server. The interval is what makes the survey affordable, and
-    // it is the survey that would have to change before this could go faster.
-    //
-    // Zero disables it, for a deployment whose control plane drives maintenance itself.
-    let storage_manager_interval_ms = std::env::var("MATRIXARK_STORAGE_MANAGER_INTERVAL_MS")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(30_000);
-    //
-    // MATRIXARK_STORAGE_MANAGER_TICK_MS sets the short TICK (30 ms unless set) that does the
-    // cheap work and then every heavy stage that has work, in stage order, sleeping a full tick
-    // after each tick. The write-ahead-log and memory stages run on their own thresholds, read from
-    // counters, on every tick; the others still fall due once per `interval` above, the five spread
-    // across it. 0 runs the whole-round loop once per interval.
+    // MATRIXARK_STORAGE_MANAGER_TICK_MS is the one switch for this maintenance: the length of the
+    // short TICK, 30 ms unless set. Every tick does the cheap work and then calls every stage in
+    // the round's order, sleeping a full tick after it, and each stage answers from its own
+    // counters whether it has work. How often the loop runs is the tick. Zero turns the
+    // maintenance off, for a deployment whose control plane drives it itself.
     let storage_manager_tick_ms = temporalstore_rust::data_node::storage_manager_tick_ms(
         std::env::var("MATRIXARK_STORAGE_MANAGER_TICK_MS")
             .ok()
             .as_deref(),
     );
-    let _storage_manager_scheduler = (storage_manager_interval_ms > 0).then(|| {
+    // The evict stage is enabled by default and acts only above the resident-index bound
+    // (`DEFAULT_INDEX_RESIDENT_LIMIT_BYTES`, the shard's own bucket index bytes).
+    // MATRIXARK_STORAGE_MANAGER_DISABLE_EVICT=1 turns the stage off, and
+    // MATRIXARK_STORAGE_MANAGER_INDEX_RESIDENT_LIMIT_BYTES sets the bound (0 means no limit).
+    let storage_manager_options = temporalstore_rust::data_node::StorageManagerOptions {
+        enable_evict: !matches!(
+            std::env::var("MATRIXARK_STORAGE_MANAGER_DISABLE_EVICT").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on")
+        ),
+        index_resident_limit_bytes: std::env::var("MATRIXARK_STORAGE_MANAGER_INDEX_RESIDENT_LIMIT_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(temporalstore_rust::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES),
+        ..temporalstore_rust::data_node::StorageManagerOptions::default()
+    };
+    let _storage_manager_scheduler = (storage_manager_tick_ms > 0).then(|| {
         eprintln!(
-            "matrixark_storage_manager_scheduler interval_ms={storage_manager_interval_ms} \
-             tick_ms={storage_manager_tick_ms} \
-             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc"
+            "matrixark_storage_manager_scheduler tick_ms={storage_manager_tick_ms} \
+             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc \
+             evict_enabled={} index_resident_limit_bytes={}",
+            storage_manager_options.enable_evict, storage_manager_options.index_resident_limit_bytes
         );
-        if storage_manager_tick_ms == 0 {
-            runtime.start_storage_manager_scheduler_for_all_shards(
-                std::time::Duration::from_millis(storage_manager_interval_ms),
-                temporalstore_rust::data_node::StorageManagerOptions::default(),
-            )
-        } else {
-            runtime.start_storage_manager_tick_scheduler_for_all_shards(
-                std::time::Duration::from_millis(storage_manager_tick_ms),
-                std::time::Duration::from_millis(storage_manager_interval_ms),
-                temporalstore_rust::data_node::StorageManagerOptions::default(),
-            )
-        }
+        runtime.start_storage_manager_tick_scheduler_for_all_shards(
+            std::time::Duration::from_millis(storage_manager_tick_ms),
+            std::time::Duration::from_secs(30),
+            storage_manager_options.clone(),
+        )
     });
 
     // Async embedding drainer (gated by MATRIXARK_EMBED_DRAINER, default off).
@@ -777,6 +877,7 @@ fn main() {
     // the socket and the object store (no full-body buffering). Everything else
     // is Declined and falls through to the buffered handler below.
     let stream_blob_store = Arc::clone(&blob_store);
+    let stream_shared_blob_store = shared_blob_store.clone();
     let stream_blob_runtime = Arc::clone(&blob_runtime);
     let stream_blob_peer_addrs = blob_peer_addrs.clone();
     let stream_blob_peer_timeout_ms = blob_peer_timeout_ms;
@@ -788,8 +889,20 @@ fn main() {
     let raft_peer_token = raft_groups.as_ref()
         .and_then(|groups| groups.primary().runtime.peer_auth_token())
         .map(str::to_owned);
-    if let Err(err) = serve_with_stream_handler(
+    let dump_controller = if serve_roots {
+        RequestController { timeout_ms: env_u64("TS_SHARED_DUMP_TIMEOUT_MS", 30_000) }
+    } else {
+        RequestController::default()
+    };
+    let execute_controller = if serve_roots {
+        RequestController { timeout_ms: env_u64("TS_SHARED_EXECUTE_TIMEOUT_MS", 5_000) }
+    } else {
+        RequestController::default()
+    };
+    if let Err(err) = serve_data_connections(
         &addr,
+        #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+        shutdown.as_ref(),
         move |head, transfer| {
             let scoped_raft_route = head.path.strip_prefix("/raft/shards/")
                 .and_then(|path| path.split_once('/')).map(|(_, endpoint)| endpoint);
@@ -825,6 +938,7 @@ fn main() {
                 head,
                 transfer,
                 &stream_blob_store,
+                stream_shared_blob_store.as_deref(),
                 &stream_blob_runtime,
                 stream_chunk_bytes,
                 stream_blob_peer_addrs.as_deref().map(Vec::as_slice),
@@ -847,13 +961,17 @@ fn main() {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/health") => json_response(200, &Status::ok()),
             ("POST", "/lmcache_blob_inventory") => {
-                lmcache_blob_inventory::handle(&request.body, &blob_store)
+                if let Some(store) = shared_blob_store.as_deref() {
+                    handler_block_runtime.block_on(lmcache_blob_inventory::handle_shared(&request.body, &blob_store, store))
+                } else {
+                    lmcache_blob_inventory::handle(&request.body, &blob_store)
+                }
             }
             ("POST", "/batch_probe_blobs") => {
-                handle_blob_batch_probe(&request.body, &blob_store)
+                handle_blob_batch_probe(&request.body, &blob_store, shared_blob_store.as_deref(), &handler_block_runtime)
             }
             ("POST", "/batch_delete_blobs") => {
-                handle_blob_batch_delete(&request.body, &blob_store, &handler_block_runtime)
+                handle_blob_batch_delete(&request.body, &blob_store, shared_blob_store.as_deref(), &handler_block_runtime)
             }
 
             ("GET", "/metrics") => {
@@ -866,6 +984,9 @@ fn main() {
                     metrics.push_str(&raft_state.runtime.cluster().prometheus_metrics());
                 }
                 (200, metrics.into_bytes())
+            }
+            ("GET", "/server/lock_holds") => {
+                (200, temporalstore_rust::engine::shard_guard::hold_report_json().into_bytes())
             }
             ("GET", "/server/info") => json_response(200, &engine.loaded_shard_stats()),
             ("GET", "/server/runtime_stats") => json_response(200, &runtime.stats()),
@@ -1179,7 +1300,7 @@ fn main() {
             ("POST", "/async_execute") => match parse_json::<ExecuteRequest>(&request.body) {
                 Ok(req) => json_response(
                     200,
-                    &runtime.submit_execute(req, RequestController::default()),
+                    &runtime.submit_execute(req, execute_controller),
                 ),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
@@ -1187,7 +1308,7 @@ fn main() {
                 match parse_json::<CheckedExecuteRequest>(&request.body) {
                     Ok(req) => json_response(
                         200,
-                        &runtime.submit_checked_execute(req, RequestController::default()),
+                        &runtime.submit_checked_execute(req, execute_controller),
                     ),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
@@ -1196,23 +1317,20 @@ fn main() {
                 Ok(req) => json_response(200, &runtime.batch_execute(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
-            ("POST", "/batch_execute_msgpack") => {
-                match parse_msgpack::<BatchExecuteRequest>(&request.body) {
-                    Ok(req) => msgpack_response(200, &runtime.batch_execute(req)),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+            ("POST", "/batch_execute_protobuf") => {
+                match hash_lane_wire::decode_batch_request(&request.body) {
+                    Ok(req) => (200, hash_lane_wire::encode_batch_response(runtime.batch_execute(req))),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_multi_get_msgpack") => {
-                match parse_msgpack::<BatchHashMultiGetRequest>(&request.body) {
+            ("POST", "/batch_hash_multi_get_protobuf") => {
+                match hash_lane_wire::decode_get_request(&request.body) {
                     Ok(req)
                         if req.keys.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.keys.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        msgpack_response(200, &runtime.batch_hash_multi_get(req))
+                        (200, runtime.batch_hash_multi_get_compact_protobuf(req))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1221,46 +1339,17 @@ fn main() {
                             "shared-field hash batch exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_multi_get_compact_msgpack") => {
-                match parse_msgpack::<BatchHashMultiGetRequest>(&request.body) {
-                    Ok(req)
-                        if req.keys.len() <= 4096
-                            && req.fields.len() <= 4096
-                            && req.keys.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
-                    {
-                        (
-                            200,
-                            runtime.batch_hash_multi_get_compact_msgpack(req),
-                        )
-                    }
-                    Ok(_) => json_response(
-                        400,
-                        &Status::error(
-                            "batch_too_large",
-                            "shared-field hash batch exceeds the expansion limit",
-                        ),
-                    ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
-                }
-            }
-            ("POST", "/batch_hash_multi_set_msgpack")
-            | ("POST", "/batch_hash_multi_set_ttl_msgpack") => {
-                match parse_msgpack::<BatchHashMultiSetRequest>(&request.body) {
+            ("POST", "/batch_hash_multi_set_protobuf") => {
+                match hash_lane_wire::decode_set_request(&request.body) {
                     Ok(req)
                         if req.rows.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.rows.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        msgpack_response(200, &runtime.batch_hash_multi_set(req))
+                        (200, hash_lane_wire::encode_write_response(&runtime.batch_hash_multi_set(req)))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1269,25 +1358,23 @@ fn main() {
                             "shared-field hash write exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_hash_timestamp_set_msgpack")
-            | ("POST", "/batch_hash_timestamp_set_ttl_msgpack")
-            | ("POST", "/batch_hash_timestamp_set_interleaved_msgpack") => {
-                match parse_msgpack_borrowed::<BorrowedHashTimestampRequest<'_>>(&request.body) {
+            ("POST", "/batch_hash_timestamp_set_protobuf")
+            | ("POST", "/batch_hash_timestamp_set_interleaved_protobuf") => {
+                match hash_lane_wire::decode_timestamp_request(&request.body) {
                     Ok(req)
                         if req.rows.len() <= 4096
                             && req.fields.len() <= 4096
                             && req.rows.len().saturating_mul(req.fields.len()) <= 1_000_000 =>
                     {
-                        let response = if request.path == "/batch_hash_timestamp_set_interleaved_msgpack" {
+                        let response = if request.path == "/batch_hash_timestamp_set_interleaved_protobuf" {
                             runtime.batch_hash_timestamp_set_borrowed_interleaved(req)
-                        } else { runtime.batch_hash_timestamp_set_borrowed(req) };
-                        msgpack_response(200, &response)
+                        } else {
+                            runtime.batch_hash_timestamp_set_borrowed(req)
+                        };
+                        (200, hash_lane_wire::encode_conditional_response(&response))
                     }
                     Ok(_) => json_response(
                         400,
@@ -1296,19 +1383,13 @@ fn main() {
                             "conditional hash write exceeds the expansion limit",
                         ),
                     ),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
-            ("POST", "/batch_write_msgpack") => {
-                match parse_msgpack::<BatchExecuteRequest>(&request.body) {
-                    Ok(req) => msgpack_response(200, &runtime.batch_write(req)),
-                    Err(err) => json_response(
-                        400,
-                        &Status::error("bad_request", err.to_string()),
-                    ),
+            ("POST", "/batch_write_protobuf") => {
+                match hash_lane_wire::decode_batch_request(&request.body) {
+                    Ok(req) => (200, hash_lane_wire::encode_write_response(&runtime.batch_write(req))),
+                    Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
             ("POST", "/batch_write") => match parse_json::<BatchExecuteRequest>(&request.body) {
@@ -1380,7 +1461,7 @@ fn main() {
             }
             ("POST", "/dump") => match parse_json::<DumpShardRequest>(&request.body) {
                 Ok(req) => {
-                    json_response(200, &runtime.submit_dump(req, RequestController::default()))
+                    json_response(200, &runtime.submit_dump(req, dump_controller))
                 }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
@@ -1473,6 +1554,74 @@ fn main() {
         error!(%err, "server serve loop exited");
         std::process::exit(1);
     }
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    if navy_recovery_requested {
+        if let Some(cache) = block_cache.as_ref() {
+            if let Err(err) = cache.shutdown_matrixcache_navy_recovery() {
+                error!(%err, "could not persist the Navy cache after serving stopped");
+            }
+        }
+    }
+}
+
+fn serve_data_connections<S, H>(
+    addr: &str,
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    shutdown: Option<&navy_shutdown::Termination>,
+    stream_handler: S,
+    handler: H,
+) -> Result<(), temporalstore_rust::http::HttpError>
+where
+    S: Fn(&temporalstore_rust::http::RequestHead, &mut StreamTransfer) -> StreamAction
+        + Send
+        + Sync
+        + 'static,
+    H: Fn(HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
+{
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    if let Some(shutdown) = shutdown {
+        return shutdown.serve(addr, stream_handler, handler);
+    }
+    serve_with_stream_handler(addr, stream_handler, handler)
+}
+
+fn open_server_block_cache(
+    default_dir: std::path::PathBuf,
+    recovery_root: Option<&std::path::Path>,
+    raft_enabled: bool,
+) -> Result<Option<Arc<temporalstore_rust::block_store::block_cache::BlockCache>>, String> {
+    use temporalstore_rust::block_store::block_cache::BlockCache;
+    let Some(root) = recovery_root else {
+        return BlockCache::open_from_env(default_dir);
+    };
+    if raft_enabled {
+        return Err("Navy recovery requires a dedicated BlockStore cache; TS_SERVER_RAFT shares one cache between replica roots".into());
+    }
+    #[cfg(not(all(feature = "navy-recovery", target_os = "linux")))]
+    {
+        let _ = (root, default_dir);
+        Err("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED requires a Linux build with navy-recovery".into())
+    }
+    #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
+    {
+        use temporalstore_rust::block_store::block_cache::BlockCacheConfig;
+        use temporalstore_rust::env_flag::env_value;
+        let config = BlockCacheConfig::from_env(default_dir)?;
+        if !config.enabled
+            || env_value("TS_BLOCK_CACHE_BACKEND").as_deref() != Some("matrixcache")
+            || !matches!(
+                env_value("TS_BLOCK_CACHE_MATRIXCACHE_SSD_BACKEND").as_deref(),
+                None | Some("navy")
+            )
+        {
+            return Err("TS_BLOCK_CACHE_NAVY_RECOVERY_ENABLED requires an enabled MatrixCache Navy block cache".into());
+        }
+        let library = env_value("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
+            .ok_or("TS_BLOCK_CACHE_CACHELIB_LIBRARY must name the Navy bridge")?;
+        BlockCache::open_matrixcache_navy_recovery_from_env(
+            &config, std::path::Path::new(&library), root,
+        )
+    }
 }
 
 fn handle_ping_route(request: &HttpRequest) -> Option<(u16, Vec<u8>)> {
@@ -1504,6 +1653,7 @@ struct BlobDeleteBatchRequest {
 fn handle_blob_batch_delete(
     body: &[u8],
     blob_store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
     runtime: &tokio::runtime::Runtime,
 ) -> (u16, Vec<u8>) {
     if body.len() > MAX_BLOB_DELETE_BATCH_BODY {
@@ -1530,7 +1680,14 @@ fn handle_blob_batch_delete(
     let deleted = runtime.block_on(async {
         let mut deleted = Vec::with_capacity(request.keys.len());
         for key in request.keys {
-            deleted.push(!key.is_empty() && blob_store.delete(&key).await.is_ok());
+            let removed = if key.is_empty() || blob_store.object_path(&key).is_err() {
+                false
+            } else if let Some(shared) = shared {
+                shared.delete(&key).await.is_ok()
+            } else {
+                blob_store.delete(&key).await.is_ok()
+            };
+            deleted.push(removed);
         }
         deleted
     });
@@ -1552,7 +1709,12 @@ const MAX_BLOB_BATCH_BODY: usize = MAX_BLOB_READ_BATCH_BODY;
 const MAX_BLOB_BATCH_PAYLOAD: usize = MAX_BLOB_READ_BATCH_PAYLOAD;
 type BlobBatchItem = BlobBatchReadItem;
 
-fn handle_blob_batch_probe(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8>) {
+fn handle_blob_batch_probe(
+    body: &[u8],
+    store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
+    runtime: &tokio::runtime::Runtime,
+) -> (u16, Vec<u8>) {
     if body.len() > MAX_BLOB_BATCH_BODY {
         return json_response(
             413,
@@ -1576,6 +1738,13 @@ fn handle_blob_batch_probe(body: &[u8], store: &FileObjectStore) -> (u16, Vec<u8
                 return json_response(400, &Status::error("bad_request", "invalid blob probe key"))
             }
         };
+        if let Some(shared) = shared {
+            match runtime.block_on(shared.open(&item.key)) {
+                Ok(manifest) => found.push(manifest.is_some_and(|manifest| manifest.length == item.length as u64)),
+                Err(_) => return json_response(500, &Status::error("blob_probe_failed", "unable to inspect shared blob")),
+            }
+            continue;
+        }
         match fs::symlink_metadata(path) {
             Ok(meta) => found.push(meta.is_file() && meta.len() == item.length as u64),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => found.push(false),
@@ -1607,6 +1776,8 @@ fn read_blob_body_exact(
 fn stream_blob_batch_write(
     transfer: &mut StreamTransfer,
     store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
+    runtime: &tokio::runtime::Runtime,
     chunk_bytes: usize,
 ) -> std::io::Result<()> {
     let mut encoded_length = [0u8; 4];
@@ -1640,7 +1811,7 @@ fn stream_blob_batch_write(
                 if item.key.is_empty() || !names.insert(item.key.as_str()) {
                     return None;
                 }
-                Some((store.object_path(&item.key).ok()?, item.length))
+                Some((store.object_path(&item.key).ok()?, item.key.clone(), item.length))
             })
             .collect::<Option<Vec<_>>>()
     });
@@ -1654,16 +1825,21 @@ fn stream_blob_batch_write(
         return Ok(());
     };
 
-    let largest = paths.iter().map(|(_, length)| *length).max().unwrap_or(0);
+    let largest = paths.iter().map(|(_, _, length)| *length).max().unwrap_or(0);
     let mut buffer = vec![0; largest.min(chunk_bytes.max(1))];
     let mut statuses = Vec::with_capacity(paths.len());
-    for (path, length) in paths {
+    for (path, key, length) in paths {
         let mut remaining = length;
-        let result = replace_blob_with_buffer(&path, length, &mut buffer, |out| {
+        let read = |out: &mut [u8]| {
             let count = transfer.read_body(out)?;
             remaining -= count;
-            Ok(count)
-        });
+            Ok::<_, std::io::Error>(count)
+        };
+        let saved = if let Some(shared) = shared {
+            runtime.block_on(shared.put(&key, length, chunk_bytes, read)).is_ok()
+        } else {
+            replace_blob_with_buffer(&path, length, &mut buffer, read).is_ok()
+        };
         // A filesystem error can occur before all bytes for this entry arrive.
         // Consume the rest of that entry before beginning the next file.
         while remaining > 0 {
@@ -1671,7 +1847,7 @@ fn stream_blob_batch_write(
             read_blob_body_exact(transfer, &mut buffer[..count])?;
             remaining -= count;
         }
-        statuses.push(u8::from(result.is_ok()));
+        statuses.push(u8::from(saved));
     }
 
     transfer.send_head(200, "application/octet-stream", statuses.len())?;
@@ -1682,6 +1858,8 @@ fn stream_blob_batch_write(
 fn stream_blob_batch_read(
     transfer: &mut StreamTransfer,
     store: &FileObjectStore,
+    shared: Option<&shared_blob::SharedBlobStore>,
+    runtime: &tokio::runtime::Runtime,
     chunk_bytes: usize,
 ) -> std::io::Result<()> {
     if transfer.body_len() > MAX_BLOB_READ_BATCH_BODY {
@@ -1732,6 +1910,33 @@ fn stream_blob_batch_read(
             ),
         );
         return Ok(());
+    }
+
+    if let Some(shared) = shared {
+        let mut statuses = Vec::with_capacity(items.len());
+        let mut manifests = Vec::with_capacity(items.len());
+        for item in items {
+            let status = if item.key.is_empty() || store.object_path(&item.key).is_err() {
+                2
+            } else {
+                match runtime.block_on(shared.open(&item.key)) {
+                    Ok(Some(manifest)) if manifest.length == item.length as u64 => {
+                        manifests.push(manifest);
+                        1
+                    }
+                    Ok(None) => 0,
+                    _ => 2,
+                }
+            };
+            statuses.push(status);
+        }
+        let length = statuses.len() + manifests.iter().map(|manifest| manifest.length as usize).sum::<usize>();
+        transfer.send_head(200, "application/octet-stream", length)?;
+        transfer.write_chunk(&statuses)?;
+        for manifest in manifests {
+            write_shared_blob(transfer, shared, runtime, &manifest)?;
+        }
+        return transfer.flush();
     }
 
     // Status table followed by the successful payloads in input order.
@@ -1821,6 +2026,7 @@ fn handle_blob_stream(
     head: &temporalstore_rust::http::RequestHead,
     transfer: &mut StreamTransfer,
     blob_store: &Arc<FileObjectStore>,
+    shared_blob_store: Option<&shared_blob::SharedBlobStore>,
     runtime: &Arc<tokio::runtime::Runtime>,
     chunk_bytes: usize,
     peer_addrs: Option<&[String]>,
@@ -1843,7 +2049,7 @@ fn handle_blob_stream(
                 transfer.send_head(200, "application/octet-stream", 0)?;
                 transfer.flush()
             }),
-            "POST" => stream_blob_batch_write(transfer, blob_store, chunk_bytes),
+            "POST" => stream_blob_batch_write(transfer, blob_store, shared_blob_store, runtime, chunk_bytes),
             _ => return StreamAction::Declined,
         };
         if let Err(error) = result {
@@ -1853,7 +2059,7 @@ fn handle_blob_stream(
         return StreamAction::Handled;
     }
     if head.method == "POST" && head.path == "/batch_read_blobs" {
-        if let Err(error) = stream_blob_batch_read(transfer, blob_store, chunk_bytes) {
+        if let Err(error) = stream_blob_batch_read(transfer, blob_store, shared_blob_store, runtime, chunk_bytes) {
             debug!(%error, "blob batch read ended early");
             transfer.abort_response();
         }
@@ -1874,7 +2080,16 @@ fn handle_blob_stream(
                 return StreamAction::Handled;
             }
             let key = key.to_string();
-            match stream_blob_upload(transfer, blob_store, chunk_bytes, &key) {
+            let uploaded = if let Some(store) = shared_blob_store {
+                let length = transfer.body_len();
+                blob_store.object_path(&key).map_err(std::io::Error::other).and_then(|_| {
+                    runtime.block_on(store.put(&key, length, chunk_bytes, |out| transfer.read_body(out)))
+                        .map(|chunks| (length as u64, length as u64, chunks))
+                })
+            } else {
+                stream_blob_upload(transfer, blob_store, chunk_bytes, &key)
+            };
+            match uploaded {
                 Ok((bytes_written, object_length, chunks)) => write_stream_json(
                     transfer,
                     200,
@@ -1906,7 +2121,16 @@ fn handle_blob_stream(
                 );
                 return StreamAction::Handled;
             }
-            match stream_blob_download(transfer, blob_store, chunk_bytes, key) {
+            let downloaded = if let Some(store) = shared_blob_store {
+                if blob_store.object_path(key).is_ok() {
+                    stream_shared_blob_download(transfer, store, runtime, key)
+                } else {
+                    Ok(false)
+                }
+            } else {
+                stream_blob_download(transfer, blob_store, chunk_bytes, key)
+            };
+            match downloaded {
                 Ok(true) => {}
                 Ok(false) => {
                     // Local miss. Try cross-peer fetch unless this request is
@@ -1956,7 +2180,13 @@ fn handle_blob_stream(
                 );
                 return StreamAction::Handled;
             }
-            match runtime.block_on(blob_store.delete(key)) {
+            let removed = if let Some(store) = shared_blob_store {
+                blob_store.object_path(key).map_err(std::io::Error::other)
+                    .and_then(|_| runtime.block_on(store.delete(key)))
+            } else {
+                runtime.block_on(blob_store.delete(key)).map_err(std::io::Error::other)
+            };
+            match removed {
                 Ok(()) => write_stream_json(transfer, 200, &Status::ok()),
                 Err(err) => write_stream_json(
                     transfer,
@@ -2347,6 +2577,35 @@ fn stream_blob_download(
     transfer.write_file(file, length as u64)?;
     transfer.flush()?;
     Ok(true)
+}
+
+fn stream_shared_blob_download(
+    transfer: &mut StreamTransfer,
+    store: &shared_blob::SharedBlobStore,
+    runtime: &tokio::runtime::Runtime,
+    key: &str,
+) -> std::io::Result<bool> {
+    let Some(manifest) = runtime.block_on(store.open(key))? else {
+        return Ok(false);
+    };
+    let length = usize::try_from(manifest.length).map_err(std::io::Error::other)?;
+    transfer.send_head(200, "application/octet-stream", length)?;
+    write_shared_blob(transfer, store, runtime, &manifest)?;
+    transfer.flush()?;
+    Ok(true)
+}
+
+fn write_shared_blob(
+    transfer: &mut StreamTransfer,
+    store: &shared_blob::SharedBlobStore,
+    runtime: &tokio::runtime::Runtime,
+    manifest: &shared_blob::BlobManifest,
+) -> std::io::Result<()> {
+    for index in 0..manifest.chunk_count() {
+        let bytes = runtime.block_on(store.read_chunk(manifest, index))?;
+        transfer.write_chunk(&bytes)?;
+    }
+    Ok(())
 }
 
 /// Cross-peer blob availability read-through. On a local `GET /blob/<key>` MISS,
@@ -2973,6 +3232,8 @@ fn block_store_dir_from_env() -> String {
 fn block_store_options_from_env() -> BlockStoreOptions {
     let defaults = BlockStoreOptions::default();
     BlockStoreOptions {
+        // Not read from the environment yet: the slab log mode covers the legacy writer only.
+        slab_log: false,
         compression_enabled: temporalstore_rust::env_flag::env_bool_first(
             &["TS_BLOCK_STORE_COMPRESSION_ENABLED"],
             defaults.compression_enabled,
@@ -3583,6 +3844,17 @@ fn send_heartbeat(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn navy_recovery_rejects_a_server_cache_shared_across_raft_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_directory = root.path().join("cache");
+        let result = super::open_server_block_cache(
+            cache_directory.clone(), Some(root.path()), true,
+        );
+        assert!(result.unwrap_err().contains("replica roots"));
+        assert!(!cache_directory.exists());
+    }
+
+    #[test]
     fn shared_wal_replays_repeated_hash_fields_in_append_order() {
         use temporalstore_rust::shared_store::SharedStoreWalAppendMode;
         let dir = tempdir().unwrap();
@@ -3871,11 +4143,11 @@ mod tests {
             &serde_json::json!({"keys": vec!["valid"; MAX_BLOB_DELETE_BATCH_KEYS + 1]}),
         )
         .unwrap();
-        assert_eq!(400, handle_blob_batch_delete(&oversized, &store, &runtime).0);
+        assert_eq!(400, handle_blob_batch_delete(&oversized, &store, None, &runtime).0);
         assert!(root.join("valid").is_file());
 
         let request = br#"{"keys":["valid","missing","../outside","","valid"]}"#;
-        let (status, reply) = handle_blob_batch_delete(request, &store, &runtime);
+        let (status, reply) = handle_blob_batch_delete(request, &store, None, &runtime);
         assert_eq!(200, status);
         let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(

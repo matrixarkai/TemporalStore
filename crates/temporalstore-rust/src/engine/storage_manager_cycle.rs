@@ -616,13 +616,6 @@ impl TemporalEngine {
                     request.eviction_memory_pressure_threshold,
                     request.eviction_batch_limit,
                     request.eviction_dump_before_evict,
-                    // NEVER, and the request no longer carries a field that could make it true --
-                    // the same reading as the periodic loop's (`data_node/runtime_storage.rs`).
-                    // `delete_drop` deletes the model-map entry that is the only thing pointing at
-                    // a record's payload block, and writes a tombstone so the deletion survives
-                    // replay. No memory-pressure stage may reach it. The literal is the route's
-                    // absence.
-                    false,
                 )
             })
         } else {

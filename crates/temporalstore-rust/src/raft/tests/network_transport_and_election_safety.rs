@@ -1585,21 +1585,77 @@ fn deployed_quorum_recovery_defers_an_unreachable_uncompacted_peer() {
     follower.set_local_node_id(2);
     let transport = FlakyTransport {
         cluster: follower.clone(),
-        failures_left: Arc::new(Mutex::new(1)),
+        // Keep the follower unreachable throughout the proposal. A timer can
+        // otherwise consume a one-shot failure before the foreground append.
+        failures_left: Arc::new(Mutex::new(usize::MAX)),
     };
     let _timer = leader.register_data_commit_timer();
     let result = leader.propose_distributed_with_admission(
         Command::StringSet { key: "during-loss".to_owned(), value: vec![0, 255] },
         &transport,
     );
-    assert!(matches!(result, Err(RaftError::NoMajority { live: 1, required: 2 })));
+    // Only the local voter acknowledged this proposal. Keep the transport
+    // unreachable until the proposal and its commit/log checks have finished.
+    assert!(matches!(result, Err(RaftError::NoMajority { live: 1, required: 2 })), "{result:?}");
     assert_eq!(leader.commit_index(1).unwrap(), 0);
     assert_eq!(follower.local_status(2).unwrap().last_log_index, 0);
 
+    *transport.failures_left.lock().unwrap() = 0;
     let request = leader.build_capped_append_entries_request(2, 1).unwrap();
     assert_eq!(request.entries.len(), 1);
     assert!(transport.append_entries(request).unwrap().success);
     assert_eq!(follower.local_status(2).unwrap().last_log_index, 1);
+}
+
+fn quorum_report_cluster(nodes: Vec<RaftNodeId>) -> RaftCluster {
+    let cluster = RaftCluster::new_single_shard(7, nodes);
+    cluster.set_local_node_id(1);
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        let leader = inner.nodes.get_mut(&1).unwrap();
+        let entry = RaftLogEntry {
+            leader_time_ms: 1, term: leader.current_term, index: 1, shard_id: 7,
+            command: Command::StringSet { key: "pending-count".to_string(), value: vec![7] },
+        };
+        append_entry(leader, entry);
+    }
+    cluster
+}
+
+#[test]
+fn a_replication_timeout_counts_confirmed_voters_not_alive_shadows() {
+    let cluster = quorum_report_cluster(vec![1, 2, 3]);
+    let mut inner = cluster.inner.write().unwrap();
+    assert_eq!(inner.live_quorum_participants(), 3);
+    assert_eq!(inner.replication_quorum_progress(1), (1, 2));
+    inner.nodes.get_mut(&2).unwrap().pipeline_state.match_index = 1;
+    assert_eq!(inner.replication_quorum_progress(1), (2, 2));
+    assert_eq!(inner.leader_commit_index(), 0, "diagnostic counting must not advance commit");
+    inner.nodes.get_mut(&2).unwrap().replica_role = RaftReplicaRole::Learner;
+    assert_eq!(inner.replication_quorum_progress(1), (1, 2));
+    inner.nodes.get_mut(&3).unwrap().replica_role = RaftReplicaRole::Witness;
+    inner.nodes.get_mut(&3).unwrap().pipeline_state.match_index = 1;
+    assert_eq!(inner.replication_quorum_progress(1), (2, 2));
+}
+
+#[test]
+fn a_joint_replication_timeout_names_the_voting_set_missing_its_own_majority() {
+    let cluster = quorum_report_cluster(vec![1, 2, 3, 4, 5]);
+    let mut inner = cluster.inner.write().unwrap();
+    inner.joint_membership = Some(JointConsensusMembership {
+        old_voters: vec![1, 2, 3], new_voters: vec![3, 4, 5],
+    });
+    inner.nodes.get_mut(&2).unwrap().pipeline_state.match_index = 1;
+    assert_eq!(inner.replication_quorum_progress(1), (0, 2), "old majority is not a new majority");
+    inner.nodes.get_mut(&3).unwrap().pipeline_state.match_index = 1;
+    assert_eq!(inner.replication_quorum_progress(1), (1, 2));
+    inner.nodes.get_mut(&4).unwrap().pipeline_state.match_index = 1;
+    assert_eq!(inner.replication_quorum_progress(1), (4, 2));
+    inner.nodes.get_mut(&2).unwrap().pipeline_state.match_index = 0;
+    inner.nodes.get_mut(&3).unwrap().pipeline_state.match_index = 0;
+    inner.nodes.get_mut(&5).unwrap().pipeline_state.match_index = 1;
+    assert_eq!(inner.replication_quorum_progress(1), (1, 2), "new majority is not an old majority");
+    assert_eq!(inner.leader_commit_index(), 0);
 }
 
 #[test]
