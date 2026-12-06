@@ -118,7 +118,7 @@ jobs:
             engine::view_rebuild_log_tests::context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries \
             engine::view_rebuild_log_tests::context_series_index_append_publication_is_bounded_at_longer_histories \
             engine::view_rebuild_log_tests::context_series_index_overwrite_and_delete_do_not_resurrect_old_events \
-            engine::view_rebuild_log_tests::context_series_index_explicit_install_preserves_loaded_and_unloaded_views \
+            engine::view_rebuild_log_tests::context_series_index_a_restore_preserves_loaded_and_unloaded_views \
             engine::view_rebuild_log_tests::view_rebuild_log_empty_base_and_checked_loaders_return_no_state \
             engine::view_rebuild_log_tests::view_rebuild_log_contexts_survive_base_and_manifest_recovery \
             engine::bucket_dump_manifest_methods::prune_failure_tests::prune_stops_before_unlink_when_any_detach_write_fails \
