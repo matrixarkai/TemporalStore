@@ -643,6 +643,46 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Local log streams keep independent file writers
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/stream-file-writers
+          count=0
+          for test_name in \
+            durable_log::tests::file_stream_writers_leave_the_directory_and_other_streams_free \
+            durable_log::tests::file_stream_replacement_invalidates_its_cached_descriptor_and_keeps_the_peer \
+            durable_log::tests::file_stream_seal_delete_and_missing_appends_do_not_leave_writer_slots \
+            durable_log::tests::file_stream_idle_cleanup_keeps_waiters_and_reaps_the_last_alias \
+            durable_log::tests::file_stream_append_retries_a_failed_installed_directory_barrier_before_writing \
+            durable_log::tests::file_stream_stale_idle_cleanup_preserves_a_later_directory_barrier \
+            durable_log::tests::records_written_and_committed_read_back_in_order_from_both_stores \
+            durable_log::tests::a_log_copied_to_another_name_and_another_store_keeps_every_id \
+            durable_log::tests::an_unfinished_record_at_the_tail_is_still_only_a_torn_tail \
+            durable_log::tests::a_failed_close_keeps_admission_fenced_and_retries_on_a_new_segment \
+            durable_log::tests::a_stale_fence_stops_the_writer_at_its_next_metadata_step
+          do
+            log=/tmp/stream-file-writers/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 11 ]
+
+      - name: Retain stream file writer controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-file-writers
+          path: /tmp/stream-file-writers/
+          if-no-files-found: warn
+
       - name: Dump capture stays with its admitted shard owner
         timeout-minutes: 10
         run: |
@@ -897,6 +937,7 @@ jobs:
             served_roots::tests::a_node_on_a_file_backed_store_loses_no_key_when_its_disk_is_wiped \
             served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants \
             block_store::durable_slab_backend::tests::a_cold_reader_does_not_publish_its_old_view_over_a_new_slab_writer \
+            block_store::durable_slab_backend::tests::removing_a_cached_reader_releases_the_table_before_its_final_drop \
             block_store::slab_log_crash_tests::a_killed_slab_writer_keeps_its_durable_prefix_without_flushing_its_buffer_on_drop \
             block_store::slab_log_crash_tests::a_killed_slab_writer_keeps_every_record_after_the_completed_sync \
             block_store::slab_log_crash_tests::a_slab_store_reopens_every_address_after_an_incomplete_log_record
@@ -912,7 +953,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 7 ]
+          [ "$passed_tests" = 8 ]
 
       - name: Retain shared roots disk-loss results
         if: always()
