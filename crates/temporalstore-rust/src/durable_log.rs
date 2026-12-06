@@ -94,9 +94,9 @@ pub struct LogOptions {
     pub reclaim_min_age: Duration,
     /// ... and the truncation mark is at least this far past its end.
     pub reclaim_min_gap: u64,
-    /// Buffered records are flushed by a background loop this often (`None`: commit only).
+    /// Buffered records are flushed this often (`None` disables the periodic timer).
     pub flush_interval: Option<Duration>,
-    /// An append flushes inline once the first record-delimited prefix reaches this size.
+    /// An append schedules a flush once the first record-delimited prefix reaches this size.
     pub flush_batch_bytes: usize,
 }
 
@@ -444,6 +444,8 @@ struct State {
     /// `buffer` always starts at `durable.length`. Zero: no flush in flight.
     inflight: usize,
     inflight_end: Position,
+    /// Reserves the sole flusher while its continuation is queued on the executor.
+    continuation_scheduled: Option<Position>,
     buffer: Vec<u8>,
     delimiters: std::collections::VecDeque<Position>,
     /// Published together; readers retain the immutable directory without copying every entry.
@@ -490,6 +492,8 @@ struct Inner {
     #[cfg(test)]
     append_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    continuation_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     roll_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     waiting_flushes: std::sync::atomic::AtomicUsize,
@@ -530,6 +534,7 @@ fn open_log(
             durable: Position::default(),
             inflight: 0,
             inflight_end: Position::default(),
+            continuation_scheduled: None,
             buffer: Vec::new(),
             delimiters: std::collections::VecDeque::new(),
             segments: Arc::from([]),
@@ -537,6 +542,8 @@ fn open_log(
         flushed: Condvar::new(),
         #[cfg(test)]
         append_gate: Mutex::new(None),
+        #[cfg(test)]
+        continuation_gate: Mutex::new(None),
         #[cfg(test)]
         roll_gate: Mutex::new(None),
         #[cfg(test)]
@@ -552,6 +559,8 @@ fn open_log(
         inner.load_read_only()?;
     } else {
         inner.load_writer()?;
+        // Initialize the existing executor outside stream state and storage guards.
+        let _ = object_runtime();
         if let Some(interval) = interval {
             spawn_flush_loop(Arc::downgrade(&inner), interval);
         }
@@ -560,23 +569,28 @@ fn open_log(
 }
 
 /// Buffered records are flushed this often even if nobody commits, so a record nobody
-/// commits still reaches the store within one interval. It ends when the log is dropped or closed.
+/// commits is periodically offered to storage. It ends when the log is dropped or closed.
 fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
-    std::thread::Builder::new()
-        .name("log-flush".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            let Some(inner) = inner.upgrade() else { return };
-            let state = inner.lock();
-            if state.close_state != CloseState::Open {
-                return;
+    object_runtime().spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            {
+                let Some(inner) = inner.upgrade() else { return };
+                let state = match inner.state.try_lock() {
+                    Ok(state) => state,
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("log state poisoned"),
+                };
+                if state.close_state != CloseState::Open {
+                    return;
+                }
+                if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0
+                    && state.continuation_scheduled.is_none() {
+                    inner.schedule_ready_flush(state);
+                }
             }
-            if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0 {
-                let target = state.flush_end().length;
-                let _ = inner.flush(state, target);
-            }
-        })
-        .expect("the log flush thread starts");
+        }
+    });
 }
 
 impl Inner {
@@ -835,16 +849,57 @@ impl Inner {
     /// for it and looks again, and leads the next one if its bytes were not covered. The bytes in
     /// flight stay at the front of `buffer` until published, so a reader of the tail still sees
     /// them. Sealing and installing a successor uses the same in-flight reservation off-lock.
-    fn flush<'a>(&'a self, mut state: MutexGuard<'a, State>, mut target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+    fn flush<'a>(self: &'a Arc<Self>, state: MutexGuard<'a, State>, target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+        self.flush_until(state, target, false, None)
+    }
+
+    fn schedule_ready_flush(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
+        state.continuation_scheduled = Some(state.flush_end());
+        let inner = Arc::clone(self);
+        let owner = ScheduledFlushGuard { inner: Arc::clone(self), armed: true };
+        drop(state);
+        // One task drains the ready tail. It owns the reservation even while queued;
+        // no thread is created per commit, and object futures run on the async workers.
+        object_runtime().spawn_blocking(move || {
+            let mut owner = owner;
+            #[cfg(test)]
+            {
+                let gate = inner.continuation_gate.lock().expect("gate poisoned").clone();
+                if let Some(gate) = gate { gate(); }
+            }
+            let mut state = inner.lock();
+            let end = state.continuation_scheduled.take().expect("the worker owns its queued prefix");
+            if state.stale || state.close_state == CloseState::Closed {
+                owner.armed = false;
+                inner.flushed.notify_all();
+                return;
+            }
+            let (_state, _result) = inner.flush_until(state, end.length, true, Some(end));
+            owner.armed = false;
+            inner.flushed.notify_all();
+        });
+    }
+
+    fn flush_until<'a>(self: &'a Arc<Self>, mut state: MutexGuard<'a, State>, mut target: u64,
+        drain_ready: bool, mut reserved_end: Option<Position>) -> (MutexGuard<'a, State>, LogResult<()>) {
         let mut failures = 0_usize;
         loop {
+            if state.durable.length >= target {
+                if !drain_ready && !state.stale && state.close_state == CloseState::Open && state.inflight == 0
+                    && state.continuation_scheduled.is_none() && !state.buffer.is_empty()
+                    && state.flush_size() >= self.options.flush_batch_bytes {
+                    self.schedule_ready_flush(state);
+                    return (self.lock(), Ok(()));
+                }
+                return (state, Ok(()));
+            }
             if state.stale {
                 return (state, Err(LogError::Stale));
             }
-            if state.durable.length >= target || state.buffer.is_empty() {
+            if state.buffer.is_empty() {
                 return (state, Ok(()));
             }
-            if state.inflight > 0 {
+            if state.inflight > 0 || state.continuation_scheduled.is_some() {
                 #[cfg(test)]
                 self.waiting_flushes.fetch_add(1, std::sync::atomic::Ordering::Release);
                 state = self.flushed.wait(state).expect("log state poisoned");
@@ -852,8 +907,9 @@ impl Inner {
                 self.waiting_flushes.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 continue;
             }
-            let end = state.flush_end();
-            let size = state.flush_size();
+            let end = reserved_end.take().unwrap_or_else(|| state.flush_end());
+            let size = usize::try_from(end.length - state.durable.length)
+                .expect("the reserved prefix belongs to the buffered address range");
             let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
             let written_since_header = state.segment_physical - data_start;
             let roll = (state.roll_required || failures > 0 || (written_since_header > 0
@@ -919,9 +975,9 @@ impl Inner {
                         state.delimiters.pop_front();
                     }
                     failures = 0;
-                    // Continue a full ready prefix, without making unrelated later
-                    // bytes part of the caller's captured commit target.
-                    if state.flush_size() >= self.options.flush_batch_bytes {
+                    // Only the background owner extends its drain. A commit retains
+                    // its captured endpoint even when a later prefix is ready.
+                    if drain_ready && state.flush_size() >= self.options.flush_batch_bytes {
                         target = target.max(state.flush_end().length);
                     }
                     self.flushed.notify_all();
@@ -934,6 +990,7 @@ impl Inner {
                 }
                 Err(error) => {
                     state.roll_required = true;
+                    reserved_end = Some(state.inflight_end);
                     self.flushed.notify_all();
                     failures += 1;
                     if failures >= FLUSH_ATTEMPTS {
@@ -1195,6 +1252,23 @@ impl Inner {
 struct InflightGuard<'a> {
     inner: &'a Inner,
     armed: bool,
+}
+
+struct ScheduledFlushGuard {
+    inner: Arc<Inner>,
+    armed: bool,
+}
+
+impl Drop for ScheduledFlushGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.continuation_scheduled = None;
+            state.stale = true;
+            self.inner.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.inner.flushed.notify_all();
+        }
+    }
 }
 
 struct CloseGuard<'a> {
@@ -1463,6 +1537,8 @@ impl DurableLog {
         self.inner.fenced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Buffer a record and schedule any ready prefix without waiting for storage.
+    /// `commit` is the durability and asynchronous-error boundary.
     pub fn append_parts(&self, parts: &[&[u8]]) -> LogResult<u64> {
         if self.inner.options.read_only {
             return Err(LogError::ReadOnly);
@@ -1475,10 +1551,9 @@ impl DurableLog {
             return Err(LogError::Stale);
         }
         let id = self.inner.frame(&mut state, parts);
-        if state.flush_size() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
-            let target = state.flush_end().length;
-            let (_state, result) = self.inner.flush(state, target);
-            result?;
+        if state.flush_size() >= self.inner.options.flush_batch_bytes && state.inflight == 0
+            && state.continuation_scheduled.is_none() {
+            self.inner.schedule_ready_flush(state);
         }
         Ok(id)
     }
@@ -1810,6 +1885,12 @@ struct StreamFileWriter {
 
 type StreamFileWriterSlot = Mutex<StreamFileWriter>;
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_IDLE_FILE_WRITER_RETIRE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub struct FileSegments {
     root: PathBuf,
     /// One current segment per stream. The directory never covers file I/O.
@@ -1853,11 +1934,25 @@ impl FileSegments {
     /// All operation aliases are counted under the same directory lock. A waiter keeps its
     /// slot installed; an idle closer drops the last cached descriptor after unlocking.
     fn retire_idle_writer(&self, stream: &Path, slot: Arc<StreamFileWriterSlot>) {
+        #[cfg(test)]
+        BEFORE_IDLE_FILE_WRITER_RETIRE.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
         let mut writers = self.writer.lock().expect("segment writer map poisoned");
         if writers.get(stream).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
             if Arc::strong_count(&slot) != 2 {
                 // The directory and another operation still own this slot. Release this
                 // disposable alias before a second finisher can inspect the count.
+                drop(slot);
+                return;
+            }
+            // Idleness was sampled before releasing the operation guard. A later
+            // operation may have installed a writer or left a directory barrier owed.
+            let idle = slot.try_lock().map(|writer| {
+                writer.current.is_none() && !writer.directory_dirty
+            }).unwrap_or(false);
+            if !idle {
                 drop(slot);
                 return;
             }
