@@ -808,6 +808,41 @@ jobs:
           path: /tmp/pending-record-buffers/
           if-no-files-found: warn
 
+      - name: Compaction candidate admission checks
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/compaction-candidate-admission"
+          count=0
+          for t in \
+            data_node::compaction_stage::compaction_idle_walk_tests::idle_ticks_with_nothing_relocatable_read_no_directory \
+            data_node::compaction_stage::compaction_idle_walk_tests::with_the_memory_answer_planted_away_every_idle_tick_walks \
+            data_node::compaction_stage::compaction_idle_walk_tests::an_unnamed_dead_slab_keeps_the_authoritative_candidate_scan \
+            data_node::compaction_stage::compaction_idle_walk_tests::a_partially_dead_slab_still_reaches_the_relocation_plan
+          do
+            log="$RUNNER_TEMP/compaction-candidate-admission/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 4 ]
+
+      - name: Retain compaction candidate admission checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compaction-candidate-admission
+          path: ${{ runner.temp }}/compaction-candidate-admission/
+          if-no-files-found: error
+
       - name: Cold Index publication feedback controls
         timeout-minutes: 10
         run: |
