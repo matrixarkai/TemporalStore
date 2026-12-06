@@ -202,9 +202,9 @@ fn shared_field_hash_batch_keeps_requested_order_duplicates_and_missing_values()
             "b".to_string(),
         ],
     };
-    let _ = runtime.batch_hash_multi_get_compact_msgpack(direct_request.clone());
+    let _ = runtime.batch_hash_multi_get_compact_protobuf(direct_request.clone());
     crate::engine::reset_hash_field_binary_search_count_for_test();
-    let _ = runtime.batch_hash_multi_get_compact_msgpack(BatchHashMultiGetRequest {
+    let _ = runtime.batch_hash_multi_get_compact_protobuf(BatchHashMultiGetRequest {
         shard_id: 1,
         keys: direct_request.keys.clone(),
         fields: Vec::new(),
@@ -213,8 +213,8 @@ fn shared_field_hash_batch_keeps_requested_order_duplicates_and_missing_values()
     crate::engine::reset_hash_field_binary_search_count_for_test();
     crate::engine::reset_routing_bucket_derivations();
     crate::engine::reset_index_presence_reset_count_for_test();
-    let direct = runtime.batch_hash_multi_get_compact_msgpack(direct_request);
-    let decoded = rmp_serde::from_slice::<BatchHashMultiGetResponse>(&direct)
+    let direct = runtime.batch_hash_multi_get_compact_protobuf(direct_request);
+    let decoded = crate::hash_lane_wire::decode_get_response(&direct)
         .expect("direct compact response must retain the established wire shape");
     assert_eq!(decoded, compact);
     assert_eq!(
@@ -485,9 +485,9 @@ fn direct_compact_encoding_does_not_copy_each_feature_value_first() {
         keys: (0..ROWS).map(|index| format!("entity-{index:02}")).collect(),
         fields: vec!["embedding".to_string()],
     };
-    let warm = runtime.batch_hash_multi_get_compact_msgpack(request.clone());
+    let warm = runtime.batch_hash_multi_get_compact_protobuf(request.clone());
     assert_eq!(
-        rmp_serde::from_slice::<BatchHashMultiGetResponse>(&warm)
+        crate::hash_lane_wire::decode_get_response(&warm)
             .expect("warm direct response")
             .rows
             .len(),
@@ -496,11 +496,11 @@ fn direct_compact_encoding_does_not_copy_each_feature_value_first() {
 
     let control_probe = crate::alloc_probe::Probe::start();
     let control_response = runtime.batch_hash_multi_get_compact(request.clone());
-    let control_body = rmp_serde::to_vec_named(&control_response).expect("encode owned response");
+    let control_body = crate::hash_lane_wire::encode_get_response(&control_response);
     let control = control_probe.stop();
 
     let direct_probe = crate::alloc_probe::Probe::start();
-    let direct_body = runtime.batch_hash_multi_get_compact_msgpack(request);
+    let direct_body = runtime.batch_hash_multi_get_compact_protobuf(request);
     let direct = direct_probe.stop();
 
     assert_eq!(direct_body, control_body);
@@ -540,7 +540,7 @@ fn absent_compact_rows_do_not_allocate_one_null_vector_per_entity() {
         let owned_probe = crate::alloc_probe::Probe::start();
         let owned_response = runtime.batch_hash_multi_get_compact(owned_request);
         let candidate_owned_body =
-            rmp_serde::to_vec_named(&owned_response).expect("encode owned absent response");
+            crate::hash_lane_wire::encode_get_response(&owned_response);
         let owned_cost = owned_probe.stop();
         if owned_cost.allocs < owned_best {
             owned_best = owned_cost.allocs;
@@ -549,7 +549,7 @@ fn absent_compact_rows_do_not_allocate_one_null_vector_per_entity() {
 
         let direct_request = request();
         let direct_probe = crate::alloc_probe::Probe::start();
-        let candidate_direct_body = runtime.batch_hash_multi_get_compact_msgpack(direct_request);
+        let candidate_direct_body = runtime.batch_hash_multi_get_compact_protobuf(direct_request);
         let direct_cost = direct_probe.stop();
         if direct_cost.allocs < direct_best {
             direct_best = direct_cost.allocs;
@@ -558,7 +558,7 @@ fn absent_compact_rows_do_not_allocate_one_null_vector_per_entity() {
     }
 
     assert_eq!(direct_body, owned_body);
-    let decoded = rmp_serde::from_slice::<BatchHashMultiGetResponse>(&direct_body)
+    let decoded = crate::hash_lane_wire::decode_get_response(&direct_body)
         .expect("decode absent compact response");
     assert!(decoded.status.ok, "{decoded:?}");
     assert_eq!(decoded.rows.len(), ROWS);

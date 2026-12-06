@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
-use crate::http::parse_msgpack_borrowed;
+use crate::hash_lane_wire::{decode_timestamp_request, encode_timestamp_request};
 use crate::types::{BatchHashMultiSetValue, BatchHashTimestampSetRow};
 use crate::types::{borrowed_value_materializations_for_test, reset_borrowed_value_materializations_for_test};
 use std::borrow::Cow;
@@ -36,8 +36,8 @@ fn open(dir: &std::path::Path, asynchronous: bool) -> DataNodeRuntime {
 }
 
 fn apply(runtime: &DataNodeRuntime, owned: &BatchHashTimestampSetRequest) -> BatchConditionalWriteResponse {
-    let mut wire = rmp_serde::to_vec_named(owned).unwrap();
-    let borrowed = parse_msgpack_borrowed::<BorrowedHashTimestampRequest<'_>>(&wire).unwrap();
+    let mut wire = encode_timestamp_request(owned);
+    let borrowed = decode_timestamp_request(&wire).unwrap();
     let response = runtime.batch_hash_timestamp_set_borrowed(borrowed);
     wire.fill(0xa5);
     response
@@ -57,8 +57,8 @@ fn verify(runtime: &DataNodeRuntime, wanted: &BatchHashTimestampSetRequest) {
 #[test]
 fn borrowed_timestamp_payloads_binary_values_point_into_the_request() {
     let owned = request(20, 128, 20, 1024);
-    let wire = rmp_serde::to_vec_named(&owned).unwrap();
-    let borrowed: BorrowedHashTimestampRequest<'_> = parse_msgpack_borrowed(&wire).unwrap();
+    let wire = encode_timestamp_request(&owned);
+    let borrowed: BorrowedHashTimestampRequest<'_> = decode_timestamp_request(&wire).unwrap();
     let start = wire.as_ptr() as usize;
     let end = start + wire.len();
     let mut count = 0;
@@ -71,27 +71,18 @@ fn borrowed_timestamp_payloads_binary_values_point_into_the_request() {
         }
     }
     assert_eq!(count, 128 * 21);
-    assert_eq!(rmp_serde::to_vec_named(&borrowed).unwrap(), wire);
     reset_borrowed_value_materializations_for_test();
     assert_eq!(borrowed.into_owned(), owned);
     assert_eq!(borrowed_value_materializations_for_test(), 128 * 21);
 }
 
 #[test]
-fn borrowed_timestamp_payloads_keep_legacy_byte_shapes_and_decode_errors() {
-    for payload in [serde_json::json!("AAH/"), serde_json::json!([0, 1, 255])] {
-        let value = serde_json::json!({"shard_id":1, "fields":["ts"], "timestamp_field":"ts",
-            "rows":[["key",20,0,[payload]]]});
-        let wire = rmp_serde::to_vec_named(&value).unwrap();
-        let borrowed: BorrowedHashTimestampRequest<'_> = parse_msgpack_borrowed(&wire).unwrap();
-        assert!(matches!(borrowed.rows[0].3[0].0, Cow::Owned(_)));
-        let owned: BatchHashTimestampSetRequest = rmp_serde::from_slice(&wire).unwrap();
-        assert_eq!(borrowed.into_owned(), owned);
-    }
-    let wire = rmp_serde::to_vec_named(&serde_json::json!({"shard_id":1,"fields":["ts"],
-        "timestamp_field":"ts","rows":[["key",20,0,["not base64!"]]]})).unwrap();
-    assert!(parse_msgpack_borrowed::<BorrowedHashTimestampRequest<'_>>(&wire).is_err());
-    assert!(rmp_serde::from_slice::<BatchHashTimestampSetRequest>(&wire).is_err());
+fn borrowed_timestamp_payloads_refuse_a_body_that_is_not_a_request() {
+    let good = encode_timestamp_request(&request(20, 2, 2, 64));
+    // Cut inside the first row: the row's length now runs past the end of the body.
+    assert!(decode_timestamp_request(&good[..good.len() / 2]).is_err());
+    // A value for the shard id that never ends.
+    assert!(decode_timestamp_request(&[0x08, 0x80]).is_err());
 }
 
 #[test]
