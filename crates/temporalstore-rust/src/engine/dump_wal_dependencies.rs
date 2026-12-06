@@ -1887,7 +1887,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (source, state, entries, anchor, first, second) = two_bucket_log_resident_capture(root.path());
         assert_ne!(first, second);
-        let addresses: Vec<_> = entries.iter().map(|entry| entry.address).collect();
+        let addresses: Vec<_> = entries.iter().map(|entry| entry.address.clone()).collect();
         assert_eq!(addresses.len(), 2);
         assert!(addresses.iter().all(|address|
             crate::wal_record::is_wal_resident(address.block_slab_id())));
