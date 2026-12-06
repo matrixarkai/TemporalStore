@@ -62,6 +62,7 @@ pub mod flush_gate;
 pub mod memory_trim;
 pub mod engine;
 pub mod env_flag;
+pub mod hash_lane_wire;
 pub mod http;
 pub mod index_log;
 pub mod ingestion;

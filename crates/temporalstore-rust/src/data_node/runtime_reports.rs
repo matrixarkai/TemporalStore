@@ -118,6 +118,11 @@ impl DataNodeRuntime {
             storage_manager_round_us_total: stats.storage_manager_round_us_total,
             storage_manager_round_us_max: stats.storage_manager_round_us_max,
             storage_manager_round_runs: stats.storage_manager_round_runs,
+            storage_manager_slowest_tick_us: stats.storage_manager_slowest_tick_us,
+            storage_manager_slowest_tick_owner: stats.storage_manager_slowest_tick_owner.clone(),
+            storage_manager_slowest_tick_owner_us: stats.storage_manager_slowest_tick_owner_us,
+            storage_manager_slowest_tick_unattributed_us: stats
+                .storage_manager_slowest_tick_unattributed_us,
             storage_manager_stage_timing: stats.storage_manager_stage_timing.clone(),
             expiry_sweep_failures: self.inner.engine.expiry_sweep_failures(),
             storage_manager_dump_buckets: stats.storage_manager_dump_buckets,
