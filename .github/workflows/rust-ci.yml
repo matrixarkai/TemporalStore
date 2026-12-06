@@ -675,6 +675,16 @@ jobs:
             -- --exact --test-threads=1 | tee /tmp/placement-sdk-routing.log
           grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/placement-sdk-routing.log
 
+      - name: Proxy point-read stream controls
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p temporalstore-rust --lib \
+            'client::protobuf_transport::tests::point_read_stream_' \
+            -- --test-threads=1 --color never 2>&1 | tee /tmp/proxy-point-read-stream.log
+          grep -q '^test client::protobuf_transport::tests::point_read_stream_frames_match_the_service_wire_format \.\.\. ok$' /tmp/proxy-point-read-stream.log
+          grep -q '^test client::protobuf_transport::tests::point_read_stream_reuses_connection_and_preserves_trace_ids \.\.\. ok$' /tmp/proxy-point-read-stream.log
+          grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' /tmp/proxy-point-read-stream.log
+
       - name: Rust SDK routes to advertised placement groups
         run: |
           set -euo pipefail
