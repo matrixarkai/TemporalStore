@@ -211,6 +211,8 @@ fn a_real_log_open_failure_after_page_sync_cannot_publish_the_dump() {
     assert!(anchor > 0 && pending > 0);
     assert!(store.durable_sequence_for_test(1) < anchor);
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
+    let before_dump = recorded_dump_state(&engine);
+    assert_eq!(before_dump.2, 0);
     let writer = store.existing_shard_writer(1).unwrap();
     let path = {
         let mut inner = writer.lock_inner_raw();
@@ -229,9 +231,12 @@ fn a_real_log_open_failure_after_page_sync_cannot_publish_the_dump() {
     assert!(store.durable_sequence_for_test(1) < anchor);
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
     assert_eq!(store.undumped_len_since_dump(1), pending);
+    assert_eq!(recorded_dump_state(&engine), before_dump);
     let manifest = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     assert!(manifest.wal_sequence >= anchor && manifest.index_log_sequence > 0);
-    assert!(!engine.list_bucket_dump_manifests(1).is_empty());
+    let completed = recorded_dump_state(&engine);
+    assert!(completed.0 > before_dump.0 && completed.2 > before_dump.2);
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
     drop(writer);
     drop(engine);
     drop(store);
@@ -295,6 +300,8 @@ fn a_page_cursor_failure_after_log_completion_cannot_publish_the_dump() {
     assert!(anchor > 0 && pending > 0);
     assert!(store.durable_sequence_for_test(1) < anchor);
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
+    let before_dump = recorded_dump_state(&engine);
+    assert_eq!(before_dump.2, 0);
     store.inner.background_flush_disabled.store(false, AtomicOrdering::Relaxed);
     let waiting = store.clone();
     let pages = engine.block_store().clone();
@@ -323,9 +330,13 @@ fn a_page_cursor_failure_after_log_completion_cannot_publish_the_dump() {
     assert!(store.durable_sequence_for_test(1) >= anchor);
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
     assert_eq!(store.undumped_len_since_dump(1), pending);
+    assert_eq!(recorded_dump_state(&engine), before_dump);
     let late = late.borrow_mut().take().expect("the selected physical writer was not made dirty");
     let manifest = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     assert!(manifest.wal_sequence >= anchor && manifest.index_log_sequence > 0);
+    let completed = recorded_dump_state(&engine);
+    assert!(completed.0 > before_dump.0 && completed.2 > before_dump.2);
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
     drop(engine);
     drop(store);
     let reopened = crate::engine::TemporalEngine::with_local_dirs(
@@ -339,4 +350,11 @@ fn a_page_cursor_failure_after_log_completion_cannot_publish_the_dump() {
         assert!(read.status.ok);
         assert_eq!(read.response, crate::types::CommandResponse::Bytes { value: Some(vec![7; 64]) });
     }
+}
+
+fn recorded_dump_state(engine: &crate::engine::TemporalEngine) -> (u64, Option<(u64, u64)>, usize) {
+    let log = engine.index_log_store();
+    let mut buckets = 0;
+    log.for_each_bucket_dump_record(1, |_| buckets += 1).unwrap();
+    (log.stats_without_rescan(1).last_sequence, log.dumped_wal_sequence(1).unwrap(), buckets)
 }
