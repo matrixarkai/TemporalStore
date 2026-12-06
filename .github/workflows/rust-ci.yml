@@ -643,36 +643,6 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
-      - name: Distributed rebalance survives metadata leader loss
-        timeout-minutes: 4
-        run: |
-          set -euo pipefail
-          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
-            --metaserver target/release/matrixark_rust_metaserver --fail-meta --mute-meta \
-            --scoped-raft-rpc --extra-raft-shard --retire-secondary-leader
-          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
-            --extra-raft-shard --secondary-move-only --retire-secondary-leader
-          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
-            --extra-raft-shard --secondary-move-only --retire-secondary-leader --mixed-secondary-handoff
-          python3 tools/test_rebalance_round.py target/release/matrixark_rust_datanode \
-            target/release/matrixark_rust_metaserver --reported-replicas --offline-owners \
-            --task-interval-ms 500 --fail-on-first-joint
-          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
-            target/release/matrixark_rust_metaserver --fail-spare-after-move --distinct-hosts
-
-      - name: Same-host spare preserves the existing placement
-        timeout-minutes: 2
-        run: |
-          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
-            target/release/matrixark_rust_metaserver --unconfigured-spare --reject-same-host-spare
-
-      - name: Secondary-zone rebalance preserves the primary preference
-        timeout-minutes: 2
-        run: |
-          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
-            target/release/matrixark_rust_metaserver --secondary-zone-spare \
-            --fail-spare-after-move --distinct-hosts
-
       - name: Set up Python for multi-unit placement coverage
         id: placement-python
         uses: actions/setup-python@v5
@@ -705,34 +675,44 @@ jobs:
             -- --exact --test-threads=1 | tee /tmp/placement-sdk-routing.log
           grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/placement-sdk-routing.log
 
-      - name: cargo test (pending owner and durable recovery, four named tests, hard gate)
-        timeout-minutes: 20
+      - name: Rust SDK routes to advertised placement groups
         run: |
           set -euo pipefail
-          export CARGO_TERM_COLOR=never
-          passed_tests=0
-          for t in \
-            engine::tests::expiry_command_boundaries::first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd \
-            engine::tests::expiry_command_boundaries::first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders \
-            engine::tests::a_dump_records_its_frontier_in_the_index_log::a_bucket_record_above_an_older_base_is_folded_and_not_replayed \
-            engine::tests::a_dump_records_its_frontier_in_the_index_log::a_remove_and_an_overwrite_between_two_dumps_survive_a_trim_and_a_reload
-          do
-            cargo test --locked --release -p temporalstore-rust --lib "$t" \
-              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pending-owner-durable-image-gate.log
-            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/pending-owner-durable-image-gate.log || true)
-            one=$(grep -Fxc 'running 1 test' /tmp/pending-owner-durable-image-gate.log || true)
-            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/pending-owner-durable-image-gate.log || true)
-            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/pending-owner-durable-image-gate.log || true)
-            summaries=$(grep -Ec '^test result:' /tmp/pending-owner-durable-image-gate.log || true)
-            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/pending-owner-durable-image-gate.log || true)
-            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
-              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
-              echo "::error::$t: expected one named passing test with zero failed, ignored or measured tests"
-              exit 1
-            fi
-            passed_tests=$((passed_tests + 1))
-          done
-          [ "$passed_tests" -eq 4 ] || { echo '::error::expected all four owner and durable recovery controls'; exit 1; }
+          cargo test --locked --release -p temporalstore-rust --lib \
+            client::tests::part2::grpc_primary_uses_the_advertised_encoded_group_across_refresh \
+            -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/placement-sdk-routing.log
+          grep -q '^test client::tests::part2::grpc_primary_uses_the_advertised_encoded_group_across_refresh \.\.\. ok$' /tmp/placement-sdk-routing.log
+          grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' /tmp/placement-sdk-routing.log
+
+      - name: Distributed rebalance survives metadata leader loss
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
+            --metaserver target/release/matrixark_rust_metaserver --fail-meta --mute-meta \
+            --scoped-raft-rpc --extra-raft-shard --retire-secondary-leader
+          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
+            --extra-raft-shard --secondary-move-only --retire-secondary-leader
+          python3 tools/test_rebalance_failover.py target/release/matrixark_rust_datanode \
+            --extra-raft-shard --secondary-move-only --retire-secondary-leader --mixed-secondary-handoff
+          python3 tools/test_rebalance_round.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --reported-replicas --offline-owners \
+            --task-interval-ms 500 --fail-on-first-joint
+          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --fail-spare-after-move --distinct-hosts
+
+      - name: Same-host spare preserves the existing placement
+        timeout-minutes: 2
+        run: |
+          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --unconfigured-spare --reject-same-host-spare
+
+      - name: Secondary-zone rebalance preserves the primary preference
+        timeout-minutes: 2
+        run: |
+          python3 tools/test_rebalance_spare.py target/release/matrixark_rust_datanode \
+            target/release/matrixark_rust_metaserver --secondary-zone-spare \
+            --fail-spare-after-move --distinct-hosts
 
       - name: cargo test (shard resident cache isolation, hard gate)
         timeout-minutes: 20
@@ -770,6 +750,35 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-roll.log \
               || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (pending owner and durable recovery, four named tests, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          passed_tests=0
+          for t in \
+            engine::tests::expiry_command_boundaries::first_index_rebuild_keeps_ttl_owner_through_later_exists_and_real_readd \
+            engine::tests::expiry_command_boundaries::first_index_rebuild_preserves_real_batch_ttl_and_exists_in_both_orders \
+            engine::tests::a_dump_records_its_frontier_in_the_index_log::a_bucket_record_above_an_older_base_is_folded_and_not_replayed \
+            engine::tests::a_dump_records_its_frontier_in_the_index_log::a_remove_and_an_overwrite_between_two_dumps_survive_a_trim_and_a_reload
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pending-owner-durable-image-gate.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/pending-owner-durable-image-gate.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/pending-owner-durable-image-gate.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/pending-owner-durable-image-gate.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/pending-owner-durable-image-gate.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/pending-owner-durable-image-gate.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/pending-owner-durable-image-gate.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected one named passing test with zero failed, ignored or measured tests"
+              exit 1
+            fi
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" -eq 4 ] || { echo '::error::expected all four owner and durable recovery controls'; exit 1; }
+
       - name: Native object backend boundary controls
         timeout-minutes: 10
         run: |
@@ -4937,6 +4946,7 @@ jobs:
             engine::tests::an_ordered_zset_read_pays_for_its_answer::a_score_update_reorders_an_ordered_read \
             engine::tests::an_ordered_zset_read_pays_for_its_answer::popping_takes_the_extreme_and_leaves_the_rest_in_order \
             engine::tests::a_bounded_distinct_and_a_bounded_sequence_add::a_high_cardinality_distinct_is_bounded_by_default \
+              data_node::compaction_stage::compaction_idle_walk_tests::a_zero_live_slab_is_skipped_by_the_drain_set_but_is_not_authorized_as_stale \
             engine::compaction::compaction_selection_tests::a_pass_drains_the_one_slab_with_the_least_live_data \
             engine::tests::a_bounded_distinct_and_a_bounded_sequence_add::an_explicit_opt_out_restores_exact_members_at_any_cardinality ; do
             echo "--- $t ---"

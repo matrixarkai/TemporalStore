@@ -402,7 +402,9 @@ impl TemporalStoreTable {
         if route.read_stream_unsupported.load(Ordering::Relaxed) {
             return None;
         }
-        let mut cached = route.read_stream.try_lock().ok()?;
+        // A reply belongs to the caller holding that stream's slot. If every
+        // stream is busy, the caller can still use the unary path.
+        let mut cached = route.read_streams.iter().find_map(|slot| slot.try_lock().ok())?;
         // Keep the stream out of the cache until its reply is consumed. If
         // this future is cancelled, the next read must open a fresh stream.
         let previous = cached.take();

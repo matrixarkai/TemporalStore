@@ -66,6 +66,33 @@ impl RaftCluster {
         Ok(engine.execute(ExecuteRequest { shard_id, command }))
     }
 
+    /// Execute a point read when the local leader has applied its committed frontier.
+    /// Capture the checked engine under one guard and let the caller handle lag
+    /// and other errors through the ordinary read path.
+    pub fn try_read_point_from_ready_leader(
+        &self,
+        node_id: RaftNodeId,
+        command: Command,
+    ) -> Result<crate::types::ExecuteResponse, Command> {
+        if !matches!(command, Command::StringGet { .. }) {
+            return Err(command);
+        }
+        let (shard_id, engine) = {
+            let inner = self.inner.read().expect("raft cluster lock poisoned");
+            if inner.leader_id != node_id {
+                return Err(command);
+            }
+            let Ok(node) = readable_replica(&inner, node_id) else {
+                return Err(command);
+            };
+            if node.role != RaftRole::Leader {
+                return Err(command);
+            }
+            (inner.shard_id, node.engine.clone())
+        };
+        Ok(engine.execute(ExecuteRequest { shard_id, command }))
+    }
+
     /// Read an ordered batch from a replica that has applied the leader's commit frontier.
     /// The engine handle keeps a retired snapshot alive until all reads finish.
     pub fn read_batch_from_replica(

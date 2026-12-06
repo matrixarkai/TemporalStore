@@ -124,12 +124,13 @@ dedicated cache directory.
 
 Both MatrixCache Navy and direct CacheLib with an SSD tier accept
 `TS_BLOCK_CACHE_NAVY_IO_ALIGNMENT=512`, `1024`, `2048` or `4096`.
-Set `TS_BLOCK_CACHE_NAVY_REINSERTION_HITS=2` on a temporary MatrixCache Navy
+Set `TS_BLOCK_CACHE_NAVY_REINSERTION_HITS=2` on a MatrixCache Navy
 cache to keep frequently hit SSD entries eligible for reinsertion when their
 region is reclaimed. The threshold accepts 0 through 255 and defaults to 0
 (disabled). A nonzero threshold requires a bridge exporting
 `ts_navy_v1_open_reinsertion`. Reinsertion can trade additional SSD traffic for
-fewer misses. Recoverable Navy caches require a threshold of 0.
+fewer misses. Clean Navy recovery preserves the index hit counts, and Navy
+uses the configured threshold after reopening the cache.
 
 Set `TS_BLOCK_CACHE_NAVY_DIRECT_FLUSH=true` to let MatrixCache's Navy
 backend write directly from its aligned region buffer on flush.
