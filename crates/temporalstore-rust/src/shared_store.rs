@@ -23,6 +23,9 @@ use crate::engine::TemporalEngine;
 use crate::sdk::{self, v1};
 use crate::types::{Command, ExecuteRequest, ShardId, Status};
 
+mod shard_streams;
+pub(crate) use shard_streams::AcquiredShardStreams;
+
 #[derive(Debug, Error)]
 pub enum SharedStoreReplicationError {
     #[error("object store error: {0}")]
@@ -1344,6 +1347,18 @@ where
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Acquire the durable lease before issuing the shard's bound stream context.
+    /// This does not activate stream storage in an existing engine.
+    pub(crate) async fn acquire_shard_streams(
+        &self,
+        shard_id: ShardId,
+        load_version: u64,
+        owner: impl Into<String>,
+        options: crate::durable_log::LogOptions,
+    ) -> Result<AcquiredShardStreams, SharedStoreReplicationError> {
+        AcquiredShardStreams::acquire(self, shard_id, load_version, owner.into(), options).await
     }
 
     /// Re-read the durable lease and confirm it still records `load_version`. Any other value
