@@ -53,6 +53,8 @@ mod failure_detector;
 #[path = "meta/meta_location.rs"]
 mod location;
 mod placement_rebalance;
+pub(crate) mod placement_units;
+pub use placement_units::{PlacementUnit, TablePlacementUnits, assign_placement_domains};
 mod raft_failover;
 mod shard_check;
 #[path = "meta/meta_retention.rs"]
@@ -988,8 +990,8 @@ pub struct GetTableTopologyRequest {
     #[serde(default)]
     pub old_topology_version: u64,
     /// Where the caller is, in the same hierarchical form as a server's
-    /// location. Used only to order each shard's replicas nearest-first; an
-    /// empty value leaves the order exactly as it was.
+    /// location. Selects the nearest explicit placement unit and orders its
+    /// replicas nearest-first. An empty value uses the first configured unit.
     #[serde(default)]
     pub client_location: String,
 }
@@ -1403,6 +1405,10 @@ pub enum MetaMutation {
     RegisterProxy(RegisterProxyRequest),
     AddNamespace(AddNamespaceRequest),
     AddTable(AddTableRequest),
+    AddTableWithPlacementUnits {
+        table: AddTableRequest,
+        placement: TablePlacementUnits,
+    },
     DeleteTable(DeleteTableRequest),
     UpdateTable(UpdateTableRequest),
     FreezeTable(DeleteTableRequest),
@@ -1835,6 +1841,8 @@ impl MetaCounters {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct TableRecord {
     info: TableMetaInfo,
+    #[serde(default)]
+    placement_units: Option<TablePlacementUnits>,
 }
 
 impl MetaState {
@@ -2009,6 +2017,8 @@ pub struct MetaSnapshot {
     /// The table identity for each shard known to use data Raft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data_raft_shards: BTreeMap<ShardId, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_placement_units: BTreeMap<u64, TablePlacementUnits>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2414,7 +2424,8 @@ impl SingleNodeMeta {
             MetaMutation::AddNamespace(request) => {
                 Self::reserved_name_refusal_in(state, &request.namespace, None)
             }
-            MetaMutation::AddTable(request) => {
+            MetaMutation::AddTable(request)
+            | MetaMutation::AddTableWithPlacementUnits { table: request, .. } => {
                 Self::reserved_name_refusal_in(state, &request.namespace, Some(&request.table_name))
             }
             MetaMutation::SetNamespaceState(request, MetaEntityState::Dropped) => {
@@ -2645,7 +2656,10 @@ impl SingleNodeMeta {
             }
             MetaMutation::RegisterProxy(request) => self.apply_register_proxy(request).status,
             MetaMutation::AddNamespace(request) => self.apply_add_namespace(request).status,
-            MetaMutation::AddTable(request) => self.apply_add_table(request).status,
+            MetaMutation::AddTable(request) => self.apply_add_table(request, None).status,
+            MetaMutation::AddTableWithPlacementUnits { table, placement } => {
+                self.apply_add_table(table, Some(placement)).status
+            }
             MetaMutation::DeleteTable(request) => self.apply_delete_table(request, at_ms).status,
             MetaMutation::UpdateTable(request) => self.apply_update_table(request).status,
             MetaMutation::FreezeTable(request) => {

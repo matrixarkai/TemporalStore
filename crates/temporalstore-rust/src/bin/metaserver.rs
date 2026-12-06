@@ -1442,7 +1442,7 @@ fn initialize_raft_rebalance_candidate(
     http: HttpRequestOptions,
     now_ms: u64,
     limit: usize,
-    attempted_by_table: &mut std::collections::BTreeMap<u64, usize>,
+    attempted_by_table: &mut std::collections::BTreeMap<(u64, Option<u32>), usize>,
     servers: &std::collections::BTreeMap<u64, String>,
     distinct_replica_hosts: bool,
     bootstrap_pending: &mut bool,
@@ -1471,7 +1471,10 @@ fn initialize_raft_rebalance_candidate(
     let Some(table) = topology.table.filter(|table| topology.status.ok && table.state == MetaEntityState::Normal) else {
         return false;
     };
-    let attempts = attempted_by_table.entry(table.table_id).or_default();
+    let unit = cluster.initial_shard_placement_unit(shard_id).map(|_| {
+        temporalstore_rust::partition_id::PartitionId::from_raw(shard_id).partition_index()
+    });
+    let attempts = attempted_by_table.entry((table.table_id, unit)).or_default();
     if *attempts >= limit {
         return false;
     }
@@ -1734,7 +1737,20 @@ fn admit_raft_rebalance_move(
         return false;
     };
     match runtime.persist_shard_rebalance_scheduler_state(expected_generation, next) {
-        Ok(status) => status.ok,
+        Ok(status) if status.ok => {
+            // Dispatch the first due task from the committed generation. If
+            // leadership changed, the successor will resume it on its next tick.
+            if runtime.leader_endpoint().map(|(leader, _)| leader) == Some(runtime.local_node_id()) {
+                let candidates = [topology.shard_id].into_iter().collect();
+                if let Ok(committed) = runtime.shard_rebalance_scheduler_states(&candidates) {
+                    if let Some(state) = committed.get(&topology.shard_id) {
+                        dispatch_raft_rebalance_state(runtime, state, true, now_ms, http_options);
+                    }
+                }
+            }
+            true
+        }
+        Ok(_) => false,
         Err(error) => {
             debug!(%error, shard_id = topology.shard_id, "rebalance move admission interrupted");
             false
@@ -2652,9 +2668,22 @@ fn handle(
             backend_call!(meta, set_reserved_names, req)
         }),
         ("GET", "/namespaces") => json_response(200, &backend_call!(meta, list_namespaces)),
-        ("POST", "/tables") => parse_or(&request.body, |req: AddTableRequest| {
-            backend_call!(meta, add_table, req)
-        }),
+        ("POST", "/tables") => {
+            #[derive(serde::Deserialize)]
+            struct CreateTable {
+                #[serde(flatten)]
+                table: AddTableRequest,
+                placement_units: Option<Vec<temporalstore_rust::meta::PlacementUnit>>,
+            }
+            parse_or(&request.body, |req: CreateTable| {
+                if let Some(units) = req.placement_units {
+                    backend_call!(meta, add_table_with_placement_units, req.table,
+                        temporalstore_rust::meta::TablePlacementUnits { units })
+                } else {
+                    backend_call!(meta, add_table, req.table)
+                }
+            })
+        }
         ("POST", "/tables/delete") | ("DELETE", "/tables") => {
             parse_or(&request.body, |req: DeleteTableRequest| {
                 backend_call!(meta, delete_table, req)
@@ -2676,7 +2705,7 @@ fn handle(
             &backend_call!(meta, list_shards, ListShardsRequest::default()),
         ),
         ("POST", "/shards/list") => parse_or(&request.body, |req: ListShardsRequest| {
-            json_response(200, &backend_call!(meta, list_shards, req))
+            backend_call!(meta, list_shards, req)
         }),
         ("GET", "/tables") => json_response(200, &backend_call!(meta, list_tables)),
         ("POST", "/tables/topology") | ("POST", "/table_topology") => {

@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from threading import Event
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import grpc
 from temporalstore.v1.temporalstore_pb2_grpc import (
@@ -180,6 +180,20 @@ class TableClientTest(unittest.TestCase):
                                       (4, (13, None)), (6, (None, 13))]:
                     clock.return_value = now
                     self.assertEqual(table.table_identity(), identity)
+
+    def test_table_location_is_preserved_across_topology_refresh(self):
+        metadata = Mock()
+        topology = TableTopology("ns", "table", 7, 73, 1, (Shard(73, "a", (), 1, "a"),))
+        metadata.table_topology.return_value = topology
+        with patch("temporalstore_sdk.table.monotonic", return_value=0) as clock:
+            with TableClient(metadata, "ns", "table", location="region/west", topology_ttl_seconds=1) as table:
+                table.table_identity()
+                clock.return_value = 2
+                table.table_identity()
+        self.assertEqual(metadata.table_topology.call_args_list, [
+            call("ns", "table", location="region/west"),
+            call("ns", "table", location="region/west", previous=topology),
+        ])
 
     def test_expiry_validates_version_but_route_failure_forces_full_refresh(self):
         metadata = Mock()

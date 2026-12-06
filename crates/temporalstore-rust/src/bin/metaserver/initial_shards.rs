@@ -77,7 +77,8 @@ fn provision_round(
         random: RandomState::new(),
     };
     for (shard_id, table) in candidates {
-        let Some(nodes) = placement.choose_voters(shard_id, &servers, &table, &pending, &assigned)
+        let unit = meta.initial_shard_placement_unit(shard_id);
+        let Some(nodes) = placement.choose_voters(shard_id, &servers, &table, unit.as_ref(), &pending, &assigned)
         else {
             continue;
         };
@@ -110,6 +111,8 @@ fn provision_round(
             continue;
         }
         let preferred_location = &table.serving_options.preferred_location;
+        let explicit_unit = meta.initial_shard_placement_unit(shard_id).is_some();
+        let preferred_domain = temporalstore_rust::meta::Location::parse(preferred_location);
         let preferred: BTreeSet<_> = assignment
             .nodes
             .iter()
@@ -118,7 +121,12 @@ fn provision_round(
                     && servers.iter().any(|server| {
                         server.node_id == node.node_id
                             && server.server_addr == node.addr
-                            && &server.location == preferred_location
+                            && if explicit_unit {
+                                temporalstore_rust::meta::Location::parse(&server.location)
+                                    .belongs_to(&preferred_domain)
+                            } else {
+                                &server.location == preferred_location
+                            }
                     })
             })
             .map(|node| node.node_id)
@@ -146,6 +154,7 @@ impl InitialPlacement {
         shard_id: u64,
         servers: &[&ServerMetaInfo],
         table: &TableMetaInfo,
+        unit: Option<&temporalstore_rust::meta::PlacementUnit>,
         pending: &BTreeMap<u64, InitialShardAssignment>,
         assigned: &BTreeMap<RaftNodeId, usize>,
     ) -> Option<Vec<ProductionRaftNode>> {
@@ -162,7 +171,7 @@ impl InitialPlacement {
                 *table_assignments.entry(node.node_id).or_insert(0) += 1;
             }
         }
-        let scored: Vec<_> = servers
+        let mut scored: Vec<_> = servers
             .iter()
             .filter_map(|server| {
                 let (host, _) = server.server_addr.rsplit_once(':')?;
@@ -186,12 +195,48 @@ impl InitialPlacement {
                 Some((*server, domain, table_load, total_load))
             })
             .collect();
+        let preferred = &table.serving_options.preferred_location;
+        if let Some(unit) = unit {
+            use temporalstore_rust::meta::{Location, assign_placement_domains};
+            let preference = Location::parse(preferred);
+            scored.sort_by_key(|(server, _, table_load, total_load)| {
+                (!Location::parse(&server.location).belongs_to(&preference), *table_load, *total_load, server.node_id)
+            });
+            let mut seen_nodes = BTreeSet::new();
+            scored.retain(|(server, _, _, _)| seen_nodes.insert(server.node_id));
+            let mut domains = BTreeMap::new();
+            let candidates = scored.iter().map(|(server, domain, _, _)| {
+                let next = domains.len();
+                let domain = *domains.entry(*domain).or_insert(next);
+                (*server, domain, Location::parse(&server.location))
+            }).collect::<Vec<_>>();
+            let mut servers_for_slot = Vec::new();
+            let mut domains_for_slot = Vec::new();
+            for slot in &unit.placement_set {
+                let pattern = Location::parse(slot);
+                let mut servers = BTreeMap::new();
+                let mut domains = Vec::new();
+                for (server, domain, location) in &candidates {
+                    if location.belongs_to(&pattern) && !servers.contains_key(domain) {
+                        servers.insert(*domain, *server);
+                        domains.push(*domain);
+                    }
+                }
+                servers_for_slot.push(servers);
+                domains_for_slot.push(domains);
+            }
+            return assign_placement_domains(&domains_for_slot).map(|chosen| {
+                chosen.into_iter().zip(servers_for_slot).map(|(domain, servers)| {
+                    let server = servers[&domain];
+                    ProductionRaftNode { node_id: server.node_id, addr: server.server_addr.clone() }
+                }).collect()
+            });
+        }
         let mut voters = Vec::new();
         let mut ids = BTreeSet::new();
         let mut domains = BTreeSet::new();
         let mut locations = BTreeSet::new();
         for replica in 0..table.replica_count {
-            let preferred = &table.serving_options.preferred_location;
             let mut candidates: Vec<_> = scored
                 .iter()
                 .copied()

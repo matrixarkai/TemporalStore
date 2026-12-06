@@ -117,7 +117,11 @@ pub(super) fn cache_budgets_for_server(
             if !shard.loaded || shard.readonly {
                 return None;
             }
-            let table = &table_for_shard(state, shard.shard_id)?.info;
+            let record = table_for_shard(state, shard.shard_id)?;
+            if record.placement_units.is_some() {
+                return None;
+            }
+            let table = &record.info;
             let options = &table.serving_options;
             if !options.cache_class
                 || options.cache_budget_bytes == 0
@@ -164,6 +168,7 @@ pub(super) fn cache_budgets_for_server(
 pub(super) fn build_shards(
     state: &MetaState,
     table: &TableMetaInfo,
+    placement_units: Option<&TablePlacementUnits>,
     client_location: &str,
     require_registered_owner: bool,
 ) -> Vec<TableShard> {
@@ -241,6 +246,18 @@ pub(super) fn build_shards(
         .map(|candidate| Location::parse(candidate.location))
         .collect::<Vec<_>>();
     let caller = Location::parse(client_location);
+    let unit_index = placement_units.and_then(|layout| {
+        layout.units.iter().enumerate().max_by_key(|(ordinal, unit)| {
+            let primary = Location::parse(&unit.primary_preference);
+            let proximity = unit.placement_set.iter()
+                .map(|location| caller.shared_prefix_len(&Location::parse(location)))
+                .max().unwrap_or(0);
+            (proximity, caller.shared_prefix_len(&primary), std::cmp::Reverse(*ordinal))
+        }).map(|(ordinal, _)| ordinal)
+    });
+    let unit_partition_index = placement_units.zip(unit_index).and_then(|(layout, ordinal)| {
+        placement_units::placement_unit_offsets(&layout.units).ok()?.get(ordinal).copied()
+    });
     // The locations above, reachable by address, so ranking a shard's replicas
     // does not parse them again for every shard.
     let location_of = normal_servers
@@ -254,7 +271,15 @@ pub(super) fn build_shards(
     let bucket_count = 1_u64 << 30;
     let mut shards = Vec::new();
     for offset in 0..table.shard_count {
-        let shard_id = table_shard_id(table, offset).unwrap_or(table.first_shard_id + offset);
+        let shard_id = match unit_partition_index {
+            Some(index) => {
+                let Ok(group) = placement_units::placement_unit_group_id(
+                    table.table_id, offset, index, u64::from(table.partition_version),
+                ) else { break };
+                group.id()
+            }
+            None => table_shard_id(table, offset).unwrap_or(table.first_shard_id + offset),
+        };
         let start_bucket = bucket_count * offset / table.shard_count;
         let end_bucket = (bucket_count * (offset + 1) / table.shard_count).saturating_sub(1);
         let mut replicas = Vec::new();
@@ -268,8 +293,9 @@ pub(super) fn build_shards(
             .shards
             .get(&shard_id)
             .map(|location| location.state == MetaEntityState::Normal)
-            .unwrap_or(!require_registered_owner);
-        if !serving {
+            .unwrap_or(!require_registered_owner && placement_units.is_none());
+        let route = serving.then(|| data_raft_route(state, table, shard_id)).flatten();
+        if !serving || (placement_units.is_some() && route.is_none()) {
             shards.push(TableShard {
                 raft_route: None,
                 shard_id,
@@ -292,7 +318,7 @@ pub(super) fn build_shards(
             .shards
             .get(&shard_id)
             .filter(|location| owner_is_serving(state, &location.server_addr));
-        if let Some((route, term)) = data_raft_route(state, table, shard_id) {
+        if let Some((route, term)) = route {
             let mut voters = state.data_raft_reporters.get(&shard_id).into_iter().flatten()
                 .filter_map(|addr| {
                     let server = state.servers.get(addr)?;

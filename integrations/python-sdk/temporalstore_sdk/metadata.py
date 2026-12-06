@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Namespace and table topology from the TemporalStore metaserver."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPSConnection
 import json
 from time import monotonic
@@ -69,11 +69,23 @@ class TableTopology:
     shard_count: int
     shards: tuple[Shard, ...]
     table_id: Optional[int] = None
+    _encoded_groups: bool = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        first = self.shards[0].shard_id if self.shards else 0
+        object.__setattr__(self, "_encoded_groups", (
+            self.table_id is not None and self.table_id > 0 and first >> 40 == self.table_id
+            and ((first >> 24) & 0xffff) == 0
+            and len(self.shards) == self.shard_count
+            and all(shard.shard_id == first + (index << 24) for index, shard in enumerate(self.shards))
+        ))
 
     def shard_for_key(self, key: str) -> Shard:
         if self.shard_count <= 0:
             raise MetadataError("invalid_topology", "table has no shards")
         position = 0 if self.shard_count == 1 else _bucket_for_key(key) % self.shard_count
+        if self._encoded_groups:
+            return self.shards[position]
         shard_id = self.first_shard_id + position
         if position >= len(self.shards) or self.shards[position].shard_id != shard_id:
             raise MetadataError("invalid_topology", f"table is missing shard {shard_id}")
