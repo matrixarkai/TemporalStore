@@ -289,13 +289,24 @@ fn replacement_between_entry_handle_and_checkpoint_capture_keeps_new_owner_pendi
 fn replacement_before_page_generation_keeps_container_and_control_work_with_the_new_owner() {
     const HASH_KEY: &str = "replacement-prework-hash";
     const CONTROL_KEY: &str = "replacement-prework-control";
+    fn exact_counter_state(engine: &TemporalEngine, boundary: &str) {
+        let raw = engine.shards.with_state(1, |state| {
+            state.expect("the replacement owner is loaded").control_state().get(CONTROL_KEY).cloned()
+        });
+        assert_eq!(raw, Some(BTreeMap::from([(7, 9)])),
+            "the accepted counter must remain in the owner at {boundary}");
+        let config = engine.configs.get(1).unwrap_or_default();
+        assert!(config.feature_max_size > 0, "detail reads require a positive configured limit");
+    }
     fn exact_models(engine: &TemporalEngine) {
+        exact_counter_state(engine, "before model reads");
         let hash = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::HashGet { key: HASH_KEY.into(), field: "f".into() },
         });
         assert!(hash.status.ok, "{:?}", hash.status);
         assert_eq!(hash.response, CommandResponse::Bytes { value: Some(b"replacement-hash".to_vec()) });
+        exact_counter_state(engine, "after the unrelated hash read");
         let control = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateDetail {
@@ -340,7 +351,9 @@ fn replacement_before_page_generation_keeps_container_and_control_work_with_the_
                 let response = concurrent.execute(ExecuteRequest { shard_id: 1, command });
                 assert!(response.status.ok, "{:?}", response.status);
             }
+            exact_counter_state(&concurrent, "after both accepted writes, before WAL flush");
             concurrent.wal_store.flush(1).unwrap();
+            exact_counter_state(&concurrent, "after WAL flush, before model reads");
             exact_models(&concurrent);
             let snapshot = current.with_read(|state| {
                 let shard = state.unwrap();
