@@ -94,9 +94,9 @@ pub struct LogOptions {
     pub reclaim_min_age: Duration,
     /// ... and the truncation mark is at least this far past its end.
     pub reclaim_min_gap: u64,
-    /// Buffered records are flushed by a background loop this often (`None`: commit only).
+    /// Buffered records are flushed this often (`None` disables the periodic timer).
     pub flush_interval: Option<Duration>,
-    /// An append flushes inline once this much is buffered.
+    /// An append schedules a flush once the first record-delimited prefix reaches this size.
     pub flush_batch_bytes: usize,
 }
 
@@ -444,9 +444,23 @@ struct State {
     /// `buffer` always starts at `durable.length`. Zero: no flush in flight.
     inflight: usize,
     inflight_end: Position,
+    /// Reserves the sole flusher while its continuation is queued on the executor.
+    continuation_scheduled: Option<Position>,
     buffer: Vec<u8>,
+    delimiters: std::collections::VecDeque<Position>,
     /// Published together; readers retain the immutable directory without copying every entry.
     segments: Arc<[LogSegment]>,
+}
+
+impl State {
+    fn flush_end(&self) -> Position {
+        self.delimiters.front().copied().unwrap_or(self.incoming)
+    }
+
+    fn flush_size(&self) -> usize {
+        usize::try_from(self.flush_end().length - self.durable.length)
+            .expect("a flush prefix belongs to the buffered address range")
+    }
 }
 
 struct InstalledSegment {
@@ -477,6 +491,8 @@ struct Inner {
     /// A test holds the storage append open here, outside the state lock.
     #[cfg(test)]
     append_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    continuation_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     roll_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
@@ -518,12 +534,16 @@ fn open_log(
             durable: Position::default(),
             inflight: 0,
             inflight_end: Position::default(),
+            continuation_scheduled: None,
             buffer: Vec::new(),
+            delimiters: std::collections::VecDeque::new(),
             segments: Arc::from([]),
         }),
         flushed: Condvar::new(),
         #[cfg(test)]
         append_gate: Mutex::new(None),
+        #[cfg(test)]
+        continuation_gate: Mutex::new(None),
         #[cfg(test)]
         roll_gate: Mutex::new(None),
         #[cfg(test)]
@@ -539,6 +559,8 @@ fn open_log(
         inner.load_read_only()?;
     } else {
         inner.load_writer()?;
+        // Initialize the existing executor outside stream state and storage guards.
+        let _ = object_runtime();
         if let Some(interval) = interval {
             spawn_flush_loop(Arc::downgrade(&inner), interval);
         }
@@ -547,23 +569,28 @@ fn open_log(
 }
 
 /// Buffered records are flushed this often even if nobody commits, so a record nobody
-/// commits still reaches the store within one interval. It ends when the log is dropped or closed.
+/// commits is periodically offered to storage. It ends when the log is dropped or closed.
 fn spawn_flush_loop(inner: Weak<Inner>, interval: Duration) {
-    std::thread::Builder::new()
-        .name("log-flush".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(interval);
-            let Some(inner) = inner.upgrade() else { return };
-            let state = inner.lock();
-            if state.close_state != CloseState::Open {
-                return;
+    object_runtime().spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            {
+                let Some(inner) = inner.upgrade() else { return };
+                let state = match inner.state.try_lock() {
+                    Ok(state) => state,
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(_)) => panic!("log state poisoned"),
+                };
+                if state.close_state != CloseState::Open {
+                    return;
+                }
+                if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0
+                    && state.continuation_scheduled.is_none() {
+                    inner.schedule_ready_flush(state);
+                }
             }
-            if state.buffer.len() > state.inflight && !state.stale && state.inflight == 0 {
-                let target = state.incoming.length;
-                let _ = inner.flush(state, target);
-            }
-        })
-        .expect("the log flush thread starts");
+        }
+    });
 }
 
 impl Inner {
@@ -822,16 +849,57 @@ impl Inner {
     /// for it and looks again, and leads the next one if its bytes were not covered. The bytes in
     /// flight stay at the front of `buffer` until published, so a reader of the tail still sees
     /// them. Sealing and installing a successor uses the same in-flight reservation off-lock.
-    fn flush<'a>(&'a self, mut state: MutexGuard<'a, State>, mut target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+    fn flush<'a>(self: &'a Arc<Self>, state: MutexGuard<'a, State>, target: u64) -> (MutexGuard<'a, State>, LogResult<()>) {
+        self.flush_until(state, target, false, None)
+    }
+
+    fn schedule_ready_flush(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
+        state.continuation_scheduled = Some(state.flush_end());
+        let inner = Arc::clone(self);
+        let owner = ScheduledFlushGuard { inner: Arc::clone(self), armed: true };
+        drop(state);
+        // One task drains the ready tail. It owns the reservation even while queued;
+        // no thread is created per commit, and object futures run on the async workers.
+        object_runtime().spawn_blocking(move || {
+            let mut owner = owner;
+            #[cfg(test)]
+            {
+                let gate = inner.continuation_gate.lock().expect("gate poisoned").clone();
+                if let Some(gate) = gate { gate(); }
+            }
+            let mut state = inner.lock();
+            let end = state.continuation_scheduled.take().expect("the worker owns its queued prefix");
+            if state.stale || state.close_state == CloseState::Closed {
+                owner.armed = false;
+                inner.flushed.notify_all();
+                return;
+            }
+            let (_state, _result) = inner.flush_until(state, end.length, true, Some(end));
+            owner.armed = false;
+            inner.flushed.notify_all();
+        });
+    }
+
+    fn flush_until<'a>(self: &'a Arc<Self>, mut state: MutexGuard<'a, State>, mut target: u64,
+        drain_ready: bool, mut reserved_end: Option<Position>) -> (MutexGuard<'a, State>, LogResult<()>) {
         let mut failures = 0_usize;
         loop {
+            if state.durable.length >= target {
+                if !drain_ready && !state.stale && state.close_state == CloseState::Open && state.inflight == 0
+                    && state.continuation_scheduled.is_none() && !state.buffer.is_empty()
+                    && state.flush_size() >= self.options.flush_batch_bytes {
+                    self.schedule_ready_flush(state);
+                    return (self.lock(), Ok(()));
+                }
+                return (state, Ok(()));
+            }
             if state.stale {
                 return (state, Err(LogError::Stale));
             }
-            if state.durable.length >= target || state.buffer.is_empty() {
+            if state.buffer.is_empty() {
                 return (state, Ok(()));
             }
-            if state.inflight > 0 {
+            if state.inflight > 0 || state.continuation_scheduled.is_some() {
                 #[cfg(test)]
                 self.waiting_flushes.fetch_add(1, std::sync::atomic::Ordering::Release);
                 state = self.flushed.wait(state).expect("log state poisoned");
@@ -839,7 +907,9 @@ impl Inner {
                 self.waiting_flushes.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 continue;
             }
-            let size = state.buffer.len();
+            let end = reserved_end.take().unwrap_or_else(|| state.flush_end());
+            let size = usize::try_from(end.length - state.durable.length)
+                .expect("the reserved prefix belongs to the buffered address range");
             let data_start = state.segments.last().map(|p| p.data_start).unwrap_or(0);
             let written_since_header = state.segment_physical - data_start;
             let roll = (state.roll_required || failures > 0 || (written_since_header > 0
@@ -849,9 +919,9 @@ impl Inner {
                     durable: state.durable, data_start,
                 });
             state.inflight = size;
-            state.inflight_end = state.incoming;
+            state.inflight_end = end;
             let key = state.segment_key.clone();
-            let bytes = state.buffer.clone();
+            let bytes = state.buffer[..size].to_vec();
             drop(state);
             // If the append panics, the flush in flight must still end, or every waiter hangs.
             let in_flight = InflightGuard { inner: self, armed: true };
@@ -901,11 +971,14 @@ impl Inner {
                     state.durable = Position { truncated, ..end };
                     state.segment_physical += size as u64;
                     state.buffer.drain(..size);
+                    while state.delimiters.front().is_some_and(|point| point.length <= end.length) {
+                        state.delimiters.pop_front();
+                    }
                     failures = 0;
-                    // Bytes buffered during the flush that already make a full batch go out now:
-                    // nothing else would send them when no flush loop runs.
-                    if state.buffer.len() >= self.options.flush_batch_bytes {
-                        target = target.max(state.incoming.length);
+                    // Only the background owner extends its drain. A commit retains
+                    // its captured endpoint even when a later prefix is ready.
+                    if drain_ready && state.flush_size() >= self.options.flush_batch_bytes {
+                        target = target.max(state.flush_end().length);
                     }
                     self.flushed.notify_all();
                 }
@@ -917,6 +990,7 @@ impl Inner {
                 }
                 Err(error) => {
                     state.roll_required = true;
+                    reserved_end = Some(state.inflight_end);
                     self.flushed.notify_all();
                     failures += 1;
                     if failures >= FLUSH_ATTEMPTS {
@@ -955,6 +1029,11 @@ impl Inner {
             id = self.frame_across_blocks(state, &all, header.len() + size);
         }
         state.incoming.sequence += 1;
+        let previous = state.delimiters.back().map_or(state.durable.length, |point| point.length);
+        if state.incoming.length - previous >= BS {
+            let point = state.incoming;
+            state.delimiters.push_back(point);
+        }
         id
     }
 
@@ -1173,6 +1252,23 @@ impl Inner {
 struct InflightGuard<'a> {
     inner: &'a Inner,
     armed: bool,
+}
+
+struct ScheduledFlushGuard {
+    inner: Arc<Inner>,
+    armed: bool,
+}
+
+impl Drop for ScheduledFlushGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.continuation_scheduled = None;
+            state.stale = true;
+            self.inner.fenced.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.inner.flushed.notify_all();
+        }
+    }
 }
 
 struct CloseGuard<'a> {
@@ -1441,6 +1537,8 @@ impl DurableLog {
         self.inner.fenced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Buffer a record and schedule any ready prefix without waiting for storage.
+    /// `commit` is the durability and asynchronous-error boundary.
     pub fn append_parts(&self, parts: &[&[u8]]) -> LogResult<u64> {
         if self.inner.options.read_only {
             return Err(LogError::ReadOnly);
@@ -1453,10 +1551,9 @@ impl DurableLog {
             return Err(LogError::Stale);
         }
         let id = self.inner.frame(&mut state, parts);
-        if state.buffer.len() >= self.inner.options.flush_batch_bytes && state.inflight == 0 {
-            let target = state.incoming.length;
-            let (_state, result) = self.inner.flush(state, target);
-            result?;
+        if state.flush_size() >= self.inner.options.flush_batch_bytes && state.inflight == 0
+            && state.continuation_scheduled.is_none() {
+            self.inner.schedule_ready_flush(state);
         }
         Ok(id)
     }

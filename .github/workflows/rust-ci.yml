@@ -643,6 +643,41 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Queued close preserves the captured durable cut
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p "$RUNNER_TEMP/stream-captured-cut-controls"
+          count=0
+          for mode in default alloc; do
+            feature_args=()
+            if [ "$mode" = alloc ]; then feature_args=(--features alloc-probe); fi
+          for selector in durable_log::tests::close_drains_a_reserved_continuation_before_its_worker_starts
+          do
+            log="$RUNNER_TEMP/stream-captured-cut-controls/$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib "${feature_args[@]}" "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" -eq 1
+            test "$(grep -Fxc 'running 1 test' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" -eq 1
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result:' "$log" || true)" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" -eq 1
+            count=$((count + 1))
+          done
+          done
+          test "$count" -eq 2
+
+      - name: Retain queued close cut controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-captured-cut-controls
+          path: ${{ runner.temp }}/stream-captured-cut-controls/
+          if-no-files-found: error
+
       - name: Local log streams keep independent file writers
         timeout-minutes: 10
         run: |
@@ -750,6 +785,48 @@ jobs:
         with:
           name: acquired-shard-streams
           path: /tmp/acquired-shard-streams/
+          if-no-files-found: warn
+
+      - name: Log flushes preserve record-delimited prefix positions
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/stream-prefix-flushes
+          count=0
+          for test_name in \
+            durable_log::tests::stream_flushes_publish_only_the_record_delimited_prefix_in_flight \
+            durable_log::tests::stream_prefix_failure_does_not_publish_the_unwritten_suffix \
+            durable_log::tests::stream_small_records_share_one_prefix_without_changing_their_ids \
+            durable_log::tests::buffering_a_ready_prefix_returns_before_its_storage_append_finishes \
+            durable_log::tests::a_queued_partial_prefix_keeps_its_captured_end_and_metadata \
+            durable_log::tests::a_covered_commit_returns_while_a_later_ready_prefix_continues \
+            durable_log::tests::close_drains_a_reserved_continuation_before_its_worker_starts \
+            durable_log::tests::an_unwinding_queued_continuation_revokes_its_reservation_and_wakes_commit \
+            durable_log::tests::a_later_continuation_unwind_preserves_the_completed_commit_and_reopen_prefix \
+            durable_log::tests::a_writer_that_only_buffers_returns_while_a_flush_is_inside_the_storage_call \
+            durable_log::tests::a_commit_that_finds_a_flush_in_flight_rides_it_instead_of_starting_another \
+            durable_log::tests::a_tail_reader_sees_the_inflight_prefix_and_later_buffer_without_waiting_for_storage \
+            durable_log::tests::follower_tail_restore_does_not_lower_a_durable_truncation_mark
+          do
+            log=/tmp/stream-prefix-flushes/test-$count.log
+            cargo test --locked -p temporalstore-rust --lib --release "$test_name" -- --exact --test-threads=1 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^running 1 test$' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test [^ ]+ \.\.\. (ok|FAILED|ignored)' "$log")" -eq 1 ]
+            [ "$(grep -Fxc "test $test_name ... ok" "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result:' "$log")" -eq 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" -eq 13 ]
+
+      - name: Retain record prefix flush controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-prefix-flushes
+          path: /tmp/stream-prefix-flushes/
           if-no-files-found: warn
 
       - name: Dump capture stays with its admitted shard owner

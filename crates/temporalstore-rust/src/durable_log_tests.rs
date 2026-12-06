@@ -1400,3 +1400,435 @@ fn a_bounded_snapshot_reads_records_on_both_sides_of_actual_header_padding() {
         assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first, prefix.clone()), (second, b"x".to_vec())]);
     });
 }
+
+#[test]
+fn stream_flushes_publish_only_the_record_delimited_prefix_in_flight() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "prefixes/", options.clone()).unwrap();
+        let peer = logs.open_log(&LogFence::default(), "peer-prefix/", quiet()).unwrap();
+        let mut expected = Vec::new();
+        let mut ends = Vec::new();
+        for (i, length) in [BLOCK_SIZE + 17, 2 * BLOCK_SIZE + 29, BLOCK_SIZE + 43].into_iter().enumerate() {
+            let payload = vec![i as u8 + 1; length];
+            let id = log.append_parts(&[&payload]).unwrap();
+            expected.push((id, payload));
+            ends.push(log.stats().length);
+            if i == 0 { log.truncate_before(ends[0]).unwrap(); }
+        }
+        assert_eq!(log.inner.lock().delimiters.len(), 3, "{store}: actual framed records need three prefixes");
+        let (entered, release) = hold_appends(&log);
+        std::thread::scope(|scope| {
+            let committer = scope.spawn(|| log.commit());
+            struct Release(std::sync::mpsc::Sender<()>);
+            impl Drop for Release {
+                fn drop(&mut self) { for _ in 0..3 { let _ = self.0.send(()); } }
+            }
+            let release = Release(release);
+            for i in 0..3 {
+                entered.recv_timeout(Duration::from_secs(5)).expect("the next prefix reached storage");
+                let prior = if i == 0 { 0 } else { ends[i - 1] };
+                {
+                    let state = log.inner.lock();
+                    assert_eq!(state.durable.length, prior, "{store}: unwritten suffix became durable");
+                    assert_eq!(state.inflight as u64, ends[i] - prior, "{store}: storage received more than the first prefix");
+                    assert_eq!(state.inflight_end.length, ends[i]);
+                    assert_eq!(state.inflight_end.sequence, i as u64 + 1);
+                    assert_eq!(state.inflight_end.truncated, if i == 0 { 0 } else { ends[0] });
+                }
+                let (done, finished) = std::sync::mpsc::channel();
+                let log_ref = &log;
+                let peer_ref = &peer;
+                let expected_ref = &expected;
+                let reader = scope.spawn(move || {
+                    for (id, bytes) in expected_ref { assert_eq!(&log_ref.read_record(*id).unwrap(), bytes); }
+                    let id = peer_ref.append_durable(b"peer makes progress").unwrap();
+                    assert_eq!(peer_ref.read_record(id).unwrap(), b"peer makes progress");
+                    done.send(()).unwrap();
+                });
+                finished.recv_timeout(Duration::from_secs(3)).expect("reads and peer commit must finish before release");
+                reader.join().unwrap();
+                release.0.send(()).unwrap();
+            }
+            committer.join().unwrap().unwrap();
+            *log.inner.append_gate.lock().unwrap() = None;
+            assert!(entered.try_recv().is_err());
+        });
+        assert_eq!(log.stats().durable_length, *ends.last().unwrap());
+        assert_eq!(log.stats().first_live_offset, ends[0]);
+        assert_eq!(log.records(0, u64::MAX).unwrap(), expected);
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "prefixes/", options).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), expected);
+        assert_eq!(reopened.stats().first_live_offset, ends[0]);
+    });
+}
+
+struct ReleaseStreamGate(std::sync::mpsc::Sender<()>);
+impl Drop for ReleaseStreamGate {
+    fn drop(&mut self) { for _ in 0..4 { let _ = self.0.send(()); } }
+}
+
+#[test]
+fn a_queued_partial_prefix_keeps_its_captured_end_and_metadata() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: 1, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "queued-partial/", options.clone()).unwrap();
+        let first = b"first queued partial block".to_vec();
+        let later = vec![6; BLOCK_SIZE + 37];
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
+        let queued_tx = Mutex::new(queued_tx);
+        let dispatch_rx = Mutex::new(dispatch_rx);
+        *log.inner.continuation_gate.lock().unwrap() = Some(Arc::new(move || {
+            queued_tx.lock().unwrap().send(()).unwrap();
+            dispatch_rx.lock().unwrap().recv_timeout(Duration::from_secs(15)).expect("release partial prefix dispatch");
+        }));
+        let (entered, storage_tx) = hold_appends(&log);
+        std::thread::scope(|scope| {
+            let dispatch = ReleaseStreamGate(dispatch_tx);
+            let storage = ReleaseStreamGate(storage_tx);
+            let first_id = log.append_parts(&[&first]).unwrap();
+            queued_rx.recv_timeout(Duration::from_secs(5)).expect("the partial prefix is reserved");
+            let captured = log.inner.lock().continuation_scheduled.unwrap();
+            assert!(captured.length < BLOCK_SIZE as u64);
+            assert_eq!(captured.sequence, 1);
+            assert_eq!(captured.truncated, 0);
+            log.truncate_before(captured.length).unwrap();
+            let later_id = log.append_parts(&[&later]).unwrap();
+            let waiter_log = Arc::clone(&log);
+            let waiter = scope.spawn(move || waiter_log.commit());
+            *log.inner.continuation_gate.lock().unwrap() = None;
+            dispatch.0.send(()).unwrap();
+            entered.recv_timeout(Duration::from_secs(5)).expect("the captured partial prefix reached storage");
+            {
+                let state = log.inner.lock();
+                assert_eq!(state.inflight as u64, captured.length, "{store}: later bytes changed the reserved append");
+                assert_eq!(state.inflight_end.length, captured.length);
+                assert_eq!(state.inflight_end.sequence, captured.sequence);
+                assert_eq!(state.inflight_end.block_crc, captured.block_crc);
+                assert_eq!(state.inflight_end.truncated, captured.truncated);
+            }
+            storage.0.send(()).unwrap();
+            entered.recv_timeout(Duration::from_secs(5)).expect("the later prefix continues");
+            assert_eq!(log.stats().durable_length, captured.length);
+            assert_eq!(log.inner.lock().durable.sequence, 1);
+            *log.inner.append_gate.lock().unwrap() = None;
+            storage.0.send(()).unwrap();
+            waiter.join().unwrap().unwrap();
+            log.close().unwrap();
+            let reopened = logs.open_log(&LogFence::default(), "queued-partial/", options).unwrap();
+            assert_eq!(reopened.stats().first_live_offset, captured.length);
+            assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first_id, first.clone()), (later_id, later.clone())]);
+        });
+    });
+}
+
+#[test]
+fn buffering_a_ready_prefix_returns_before_its_storage_append_finishes() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: 1, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "ready-append/", options.clone()).unwrap();
+        let (entered, release) = hold_appends(&log);
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let release = ReleaseStreamGate(release);
+            let writer_log = Arc::clone(&log);
+            let writer = scope.spawn(move || {
+                accepted_tx.send(writer_log.append_parts(&[b"buffered before physical completion"])).unwrap();
+            });
+            entered.recv_timeout(Duration::from_secs(5)).expect("the ready prefix reached storage");
+            let id = accepted_rx.recv_timeout(Duration::from_secs(3))
+                .expect("buffer-only append must not wait for its storage call").unwrap();
+            writer.join().unwrap();
+            assert_eq!(log.stats().durable_length, 0, "{store}");
+            assert_eq!(log.read_record(id).unwrap(), b"buffered before physical completion");
+            release.0.send(()).unwrap();
+            log.commit().unwrap();
+            *log.inner.append_gate.lock().unwrap() = None;
+            log.close().unwrap();
+            let reopened = logs.open_log(&LogFence::default(), "ready-append/", options).unwrap();
+            assert_eq!(reopened.read_record(id).unwrap(), b"buffered before physical completion");
+        });
+    });
+}
+
+#[test]
+fn a_covered_commit_returns_while_a_later_ready_prefix_continues() {
+    on_both(|store, logs| {
+        for (name, interval) in [("no-timer", None), ("timer", Some(Duration::from_secs(60)))] {
+            let options = LogOptions { flush_interval: interval, flush_batch_bytes: 2 * BLOCK_SIZE, ..quiet() };
+            let prefix = format!("captured-{name}/");
+            let log = logs.open_log(&LogFence::default(), &prefix, options.clone()).unwrap();
+            let peer = logs.open_log(&LogFence::default(), &format!("peer-{name}/"), quiet()).unwrap();
+            let first = vec![5; BLOCK_SIZE + 17];
+            let later = vec![9; 2 * BLOCK_SIZE + 31];
+            let first_id = log.append_parts(&[&first]).unwrap();
+            let first_end = log.stats().length;
+            assert_eq!(log.stats().durable_length, 0);
+            assert!(log.inner.lock().flush_size() < options.flush_batch_bytes);
+            let (entered, release) = hold_appends(&log);
+            let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let release = ReleaseStreamGate(release);
+                let original = Arc::clone(&log);
+                let committer = scope.spawn(move || {
+                    let result = original.commit();
+                    committed_tx.send(result.clone()).unwrap();
+                    result
+                });
+                entered.recv_timeout(Duration::from_secs(5)).expect("first prefix is in actual storage");
+                let (buffered_tx, buffered_rx) = std::sync::mpsc::channel();
+                let log_ref = &log;
+                let peer_ref = &peer;
+                let later_ref = &later;
+                let writer = scope.spawn(move || {
+                    let id = log_ref.append_parts(&[later_ref]).unwrap();
+                    let peer_id = peer_ref.append_durable(b"independent stream").unwrap();
+                    assert_eq!(peer_ref.read_record(peer_id).unwrap(), b"independent stream");
+                    buffered_tx.send(id).unwrap();
+                });
+                let later_id = buffered_rx.recv_timeout(Duration::from_secs(3))
+                    .expect("buffering and peer progress must precede first release");
+                writer.join().unwrap();
+                release.0.send(()).unwrap();
+                entered.recv_timeout(Duration::from_secs(5))
+                    .expect("the later ready prefix must continue without another commit or timer");
+                committed_rx.recv_timeout(Duration::from_secs(3))
+                    .expect("the original commit must not wait for later storage").unwrap();
+                assert_eq!(log.stats().durable_length, first_end, "{store}/{name}");
+                assert_eq!(log.inner.lock().inflight_end.sequence, 2);
+                assert_eq!(log.read_record(later_id).unwrap(), later);
+                release.0.send(()).unwrap();
+                committer.join().unwrap().unwrap();
+                log.commit().unwrap();
+                assert!(entered.try_recv().is_err(), "only the two actual prefixes were appended");
+                *log.inner.append_gate.lock().unwrap() = None;
+                log.close().unwrap();
+                let reopened = logs.open_log(&LogFence::default(), &prefix, options).unwrap();
+                assert_eq!(reopened.records(0, u64::MAX).unwrap(),
+                    vec![(first_id, first.clone()), (later_id, later.clone())]);
+            });
+        }
+    });
+}
+
+#[test]
+fn close_drains_a_reserved_continuation_before_its_worker_starts() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: 2 * BLOCK_SIZE, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "queued-close/", options.clone()).unwrap();
+        let first = vec![3; BLOCK_SIZE + 17];
+        let later = vec![7; 2 * BLOCK_SIZE + 31];
+        let first_id = log.append_parts(&[&first]).unwrap();
+        let first_end = log.stats().length;
+        let (entered, first_release) = hold_appends(&log);
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel();
+        let queued_tx = Mutex::new(queued_tx);
+        let dispatch_rx = Mutex::new(dispatch_rx);
+        *log.inner.continuation_gate.lock().unwrap() = Some(Arc::new(move || {
+            queued_tx.lock().unwrap().send(()).unwrap();
+            dispatch_rx.lock().unwrap().recv_timeout(Duration::from_secs(15)).expect("release queued continuation");
+        }));
+        std::thread::scope(|scope| {
+            let first_release = ReleaseStreamGate(first_release);
+            let dispatch = ReleaseStreamGate(dispatch_tx);
+            let original = Arc::clone(&log);
+            let committer = scope.spawn(move || original.commit());
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let later_id = log.append_parts(&[&later]).unwrap();
+            first_release.0.send(()).unwrap();
+            queued_rx.recv_timeout(Duration::from_secs(5)).expect("continuation is reserved before dispatch");
+            committer.join().unwrap().unwrap();
+            *log.inner.append_gate.lock().unwrap() = None;
+            let reserved = {
+                let state = log.inner.lock();
+                assert!(state.continuation_scheduled.is_some());
+                assert_eq!(state.inflight, 0);
+                assert_eq!(state.durable.length, first_end);
+                assert_eq!(state.continuation_scheduled.unwrap().truncated, 0);
+                state.continuation_scheduled.unwrap()
+            };
+            log.truncate_before(log.stats().length).unwrap();
+            let closing = Arc::clone(&log);
+            let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+            let close = scope.spawn(move || { closed_tx.send(closing.close()).unwrap(); });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while log.inner.waiting_flushes.load(std::sync::atomic::Ordering::Acquire) == 0
+                && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+            assert!(log.inner.waiting_flushes.load(std::sync::atomic::Ordering::Acquire) > 0,
+                "{store}: close must wait for the actual reserved continuation");
+            assert!(matches!(closed_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+            assert_eq!(log.append_parts(&[b"refused after close"]), Err(LogError::Closed));
+            assert_eq!(log.read_record(later_id).unwrap(), later);
+            dispatch.0.send(()).unwrap();
+            closed_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            close.join().unwrap();
+            *log.inner.continuation_gate.lock().unwrap() = None;
+            assert_eq!(log.stats().first_live_offset, log.stats().length,
+                "the live statistic retains the later accepted truncation request");
+            {
+                let state = log.inner.lock();
+                assert_eq!((state.durable.length, state.durable.sequence, state.durable.block_crc,
+                    state.durable.truncated),
+                    (reserved.length, reserved.sequence, reserved.block_crc, reserved.truncated),
+                    "a later truncation cannot change the reserved durable prefix snapshot");
+            }
+            assert_eq!(log.export_tail().truncated_offset, 0);
+            let reopened = logs.open_log(&LogFence::default(), "queued-close/", options).unwrap();
+            assert_eq!(reopened.stats().first_live_offset, 0);
+            assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first_id, first.clone()), (later_id, later.clone())]);
+        });
+    });
+}
+
+#[test]
+fn an_unwinding_queued_continuation_revokes_its_reservation_and_wakes_commit() {
+    on_both(|store, logs| {
+        struct UnwindCleanup(Arc<DurableLog>);
+        impl Drop for UnwindCleanup {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut state = self.0.inner.state.lock().unwrap_or_else(|error| error.into_inner());
+                    state.stale = true;
+                    state.continuation_scheduled = None;
+                    self.0.inner.flushed.notify_all();
+                }
+            }
+        }
+        let options = LogOptions { flush_batch_bytes: 1, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "queued-unwind/", options.clone()).unwrap();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let arrived_tx = Mutex::new(arrived_tx);
+        let release_rx = Mutex::new(release_rx);
+        *log.inner.continuation_gate.lock().unwrap() = Some(Arc::new(move || {
+            arrived_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(15)).expect("release queued unwind");
+            panic!("injected unwind before continuation reservation transfer");
+        }));
+        std::thread::scope(|scope| {
+            let release = ReleaseStreamGate(release_tx);
+            let _cleanup = UnwindCleanup(Arc::clone(&log));
+            let id = log.append_parts(&[b"accepted but not durable"]).unwrap();
+            arrived_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let waiter_log = Arc::clone(&log);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(move || { done_tx.send(waiter_log.commit()).unwrap(); });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while log.inner.waiting_flushes.load(std::sync::atomic::Ordering::Acquire) == 0
+                && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+            assert!(log.inner.waiting_flushes.load(std::sync::atomic::Ordering::Acquire) > 0,
+                "{store}: commit must actually wait on the queued reservation");
+            release.0.send(()).unwrap();
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(3)).unwrap(), Err(LogError::Stale));
+            waiter.join().unwrap();
+            assert!(log.is_fenced());
+            assert!(log.inner.lock().continuation_scheduled.is_none());
+            assert_eq!(log.stats().durable_length, 0);
+            *log.inner.continuation_gate.lock().unwrap() = None;
+            log.close().unwrap();
+            let reopened = logs.open_log(&LogFence::default(), "queued-unwind/", options).unwrap();
+            assert!(reopened.records(0, u64::MAX).unwrap().is_empty());
+            assert!(reopened.read_record(id).is_err());
+            let next = reopened.append_durable(b"healthy after queued unwind").unwrap();
+            assert_eq!(reopened.read_record(next).unwrap(), b"healthy after queued unwind");
+        });
+    });
+}
+
+#[test]
+fn a_later_continuation_unwind_preserves_the_completed_commit_and_reopen_prefix() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: 2 * BLOCK_SIZE, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "late-unwind/", options.clone()).unwrap();
+        let first = vec![2; BLOCK_SIZE + 17];
+        let later = vec![8; 2 * BLOCK_SIZE + 31];
+        let first_id = log.append_parts(&[&first]).unwrap();
+        let first_end = log.stats().length;
+        let (entered, release) = hold_appends(&log);
+        std::thread::scope(|scope| {
+            let release = ReleaseStreamGate(release);
+            let original = Arc::clone(&log);
+            let committer = scope.spawn(move || original.commit());
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let later_id = log.append_parts(&[&later]).unwrap();
+            *log.inner.append_gate.lock().unwrap() = Some(Arc::new(|| panic!("injected later continuation unwind")));
+            release.0.send(()).unwrap();
+            committer.join().unwrap().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !log.is_fenced() && std::time::Instant::now() < deadline { std::thread::yield_now(); }
+            assert!(log.is_fenced(), "{store}: the failed continuation must wake and fence its stream");
+            assert_eq!(log.stats().durable_length, first_end);
+            assert_eq!(log.commit(), Err(LogError::Stale));
+            *log.inner.append_gate.lock().unwrap() = None;
+            log.close().unwrap();
+            let reopened = logs.open_log(&LogFence::default(), "late-unwind/", options).unwrap();
+            assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first_id, first.clone())]);
+            assert!(reopened.read_record(later_id).is_err());
+            let next = reopened.append_durable(b"recovered continuation").unwrap();
+            assert_eq!(reopened.read_record(next).unwrap(), b"recovered continuation");
+        });
+    });
+}
+
+#[test]
+fn stream_prefix_failure_does_not_publish_the_unwritten_suffix() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "prefix-failure/", options.clone()).unwrap();
+        let first = vec![7; BLOCK_SIZE + 17];
+        let first_id = log.append_parts(&[&first]).unwrap();
+        let first_end = log.stats().length;
+        let second = vec![9; BLOCK_SIZE + 31];
+        let second_id = log.append_parts(&[&second]).unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = entered.clone();
+        *log.inner.append_gate.lock().unwrap() = Some(Arc::new(move || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                panic!("injected second-prefix storage unwind");
+            }
+        }));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.commit()));
+        assert!(failed.is_err(), "{store}: second physical append was not exercised");
+        assert_eq!(entered.load(std::sync::atomic::Ordering::SeqCst), 2);
+        *log.inner.append_gate.lock().unwrap() = None;
+        assert!(log.is_fenced());
+        assert_eq!(log.stats().durable_length, first_end);
+        assert_eq!(log.records(0, u64::MAX).unwrap(), vec![(first_id, first.clone())]);
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "prefix-failure/", options).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), vec![(first_id, first)]);
+        assert!(reopened.read_record(second_id).is_err());
+        let next = reopened.append_durable(b"after failed prefix").unwrap();
+        assert!(next >= first_end);
+        assert_eq!(reopened.read_record(next).unwrap(), b"after failed prefix");
+    });
+}
+
+#[test]
+fn stream_small_records_share_one_prefix_without_changing_their_ids() {
+    on_both(|store, logs| {
+        let options = LogOptions { flush_batch_bytes: usize::MAX, ..quiet() };
+        let log = logs.open_log(&LogFence::default(), "small-prefix/", options.clone()).unwrap();
+        let mut expected = Vec::new();
+        for value in 0..3u8 {
+            let payload = vec![value; 1024];
+            expected.push((log.append_parts(&[&payload]).unwrap(), payload));
+        }
+        assert!(log.inner.lock().delimiters.is_empty());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        *log.inner.append_gate.lock().unwrap() = Some(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        log.commit().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "{store}");
+        *log.inner.append_gate.lock().unwrap() = None;
+        assert_eq!(log.records(0, u64::MAX).unwrap(), expected);
+        log.close().unwrap();
+        let reopened = logs.open_log(&LogFence::default(), "small-prefix/", options).unwrap();
+        assert_eq!(reopened.records(0, u64::MAX).unwrap(), expected);
+    });
+}
