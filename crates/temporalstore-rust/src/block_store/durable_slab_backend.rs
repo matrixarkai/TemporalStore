@@ -59,6 +59,7 @@ pub(crate) mod plants {
     /// A test holds a read-only open here, after the handle lock is released.
     pub(crate) static READER_OPEN_GATE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
     pub(crate) static READER_PUBLISH_GATE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
+    pub(crate) static READER_DROP_GATE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>> = std::sync::Mutex::new(None);
 
     pub(crate) fn armed(plant: &'static std::thread::LocalKey<Cell<bool>>) -> bool {
         plant.with(Cell::get)
@@ -349,12 +350,20 @@ impl SlabBackend for DurableSlabBackend {
     }
 
     fn remove(&self, slab_id: u64) -> io::Result<()> {
-        let slot = {
+        let (slot, retired_reader) = {
             let mut handles = self.handles.lock().expect("slab log handles");
-            handles.readers.remove(&slab_id);
+            let retired_reader = handles.readers.remove(&slab_id);
             handles.known.remove(&slab_id);
-            handles.writers.get(&slab_id).cloned()
+            (handles.writers.get(&slab_id).cloned(), retired_reader)
         };
+        // The read-only stream can close its descriptor on final drop.
+        // Only detach it while holding the shared handle table.
+        #[cfg(test)]
+        if retired_reader.is_some() {
+            let gate = plants::READER_DROP_GATE.lock().expect("reader drop gate").clone();
+            if let Some(gate) = gate { gate(self as *const Self as usize); }
+        }
+        drop(retired_reader);
         // Hold the writer's slot across the drop and the delete: a writer that comes for this slab
         // meanwhile waits, then finds no writer and opens a fresh log, and never appends to the log
         // being deleted.
