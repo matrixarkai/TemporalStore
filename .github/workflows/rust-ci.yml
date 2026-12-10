@@ -730,6 +730,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Dump rows retain their captured bucket filing
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          i=0
+          for selector in \
+            engine::bucket_dump_manifest_methods::filed_record_tests::a_dump_record_uses_captured_filing_when_a_later_range_routes_elsewhere \
+            engine::bucket_dump_manifest_methods::filed_record_tests::dump_items_do_not_include_a_peer_bucket_named_in_the_key_filter \
+            engine::bucket_dump_manifest_methods::filed_record_tests::an_absent_dump_bucket_cannot_borrow_a_keys_other_filing
+          do
+            i=$((i + 1))
+            cargo test --release -p temporalstore-rust --lib "$selector" -- --exact --test-threads=1 2>&1 | tee "/tmp/dump-filed-record-$i.log"
+            test "$(grep -c '^running 1 test$' "/tmp/dump-filed-record-$i.log")" = 1
+            grep -Fx "test $selector ... ok" "/tmp/dump-filed-record-$i.log"
+            test "$(grep -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "/tmp/dump-filed-record-$i.log")" = 1
+          done
+
+      - name: Retain Dump filed record controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-filed-record-controls
+          path: /tmp/dump-filed-record-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Capped Dump preserves every unselected placement
         timeout-minutes: 15
         run: |
