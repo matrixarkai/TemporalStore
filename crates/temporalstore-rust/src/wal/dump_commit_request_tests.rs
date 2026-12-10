@@ -6,6 +6,34 @@ thread_local! {
     static AFTER_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
         std::cell::RefCell::new(None)
     };
+    static REQUEST_TRACE: std::cell::RefCell<Option<Vec<(usize, ShardId, u64)>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub(crate) fn note_request_for_test(store: &LocalWriteAheadLogStore, shard: ShardId, sequence: u64) {
+    REQUEST_TRACE.with(|trace| {
+        if let Some(rows) = trace.borrow_mut().as_mut() {
+            rows.push((Arc::as_ptr(&store.inner) as usize, shard, sequence));
+        }
+    });
+}
+
+fn request_sequences(store: &LocalWriteAheadLogStore) -> Vec<u64> {
+    let owner = Arc::as_ptr(&store.inner) as usize;
+    REQUEST_TRACE.with(|trace| trace.borrow().as_ref().unwrap().iter()
+        .filter_map(|(id, shard, sequence)| (*id == owner && *shard == 1).then_some(*sequence)).collect())
+}
+
+fn with_request_trace(run: impl FnOnce()) {
+    struct Reset(Option<Vec<(usize, ShardId, u64)>>);
+    impl Drop for Reset {
+        fn drop(&mut self) { REQUEST_TRACE.with(|trace| *trace.borrow_mut() = self.0.take()); }
+    }
+    let old = REQUEST_TRACE.with(|trace| trace.replace(Some(Vec::new())));
+    let _reset = Reset(old);
+    assert!(_reset.0.is_none(), "nested request trace");
+    run();
 }
 
 pub(crate) fn after_dump_dispatch_for_test() {
@@ -416,4 +444,75 @@ fn recorded_dump_state(engine: &crate::engine::TemporalEngine) -> (u64, Option<(
     let mut buckets = 0;
     log.for_each_bucket_dump_record(1, |_| buckets += 1).unwrap();
     (log.stats_without_rescan(1).last_sequence, log.dumped_wal_sequence(1).unwrap(), buckets)
+}
+
+#[test]
+fn a_dump_requests_its_newer_captured_cut_before_waiting_on_pages() {
+    use crate::control::{Config, SetConfigRequest};
+    use crate::types::{CommandResponse, ExecuteRequest};
+    let root = tempfile::tempdir().unwrap();
+    let engine = Arc::new(crate::engine::TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    ));
+    engine.load_shard(1);
+    let store = engine.write_ahead_log_store();
+    store.disable_background_flush_for_test();
+    assert!(engine.execute_durable(ExecuteRequest { shard_id: 1, command: command("physical") }).status.ok);
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+    }).ok);
+    assert!(engine.execute(ExecuteRequest { shard_id: 1, command: command("early") }).status.ok);
+    let early = store.stats_without_rescan(1).last_sequence;
+    assert!(store.durable_sequence_for_test(1) < early);
+    let late = std::rc::Rc::new(std::cell::Cell::new(0));
+    let prepared_late = late.clone();
+    let observed_late = late.clone();
+    let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reached = observed.clone();
+    let serving = engine.clone();
+    let initial_store = store.clone();
+    let final_store = store.clone();
+    let pages = engine.block_store().clone();
+    let mut result = None;
+    with_request_trace(|| {
+        engine.block_store().with_during_next_sync_for_test(move || {
+            let captured = observed_late.get();
+            assert!(captured > early, "no accepted write advanced the captured cut");
+            assert_eq!(request_sequences(&final_store), vec![early, captured],
+                "the page recipient waited before the captured WAL cut was requested");
+            assert!(final_store.durable_sequence_for_test(1) < captured,
+                "the stopped-flusher fixture must distinguish a request from a receipt");
+            reached.set(true);
+        }, || {
+            with_after_dispatch(move || {
+                assert_eq!(request_sequences(&initial_store), vec![early]);
+                initial_store.commit_barrier(1, early).unwrap();
+                assert!(serving.execute(ExecuteRequest { shard_id: 1, command: command("late") }).status.ok);
+                let captured = initial_store.stats_without_rescan(1).last_sequence;
+                assert!(captured > early);
+                assert!(initial_store.durable_sequence_for_test(1) < captured);
+                prepared_late.set(captured);
+                pages.append_block_of_object_for_shard(1, b"dirty page recipient", None, None, 0).unwrap();
+            }, || {
+                result = Some(engine.create_bucket_dump_manifest_and_clear(1, [], true));
+            });
+        });
+    });
+    assert!(observed.get(), "the actual dirty page recipient was not reached");
+    let manifest = result.unwrap().unwrap();
+    assert_eq!(manifest.wal_sequence, late.get());
+    assert!(store.durable_sequence_for_test(1) >= late.get(), "the final join was omitted");
+    assert!(!store.background_flush_started_for_test());
+    drop(engine);
+    drop(store);
+    let reopened = crate::engine::TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    reopened.load_shard(1);
+    for key in ["physical", "early", "late"] {
+        let read = reopened.execute(ExecuteRequest { shard_id: 1,
+            command: Command::StringGet { key: key.into() } });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+    }
 }

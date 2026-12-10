@@ -2654,6 +2654,8 @@ impl LocalWriteAheadLogStore {
     /// Start ordinary loop-flusher work while another storage recipient commits.
     /// This request certifies nothing; the caller must still join `commit_barrier`.
     pub(crate) fn request_commit_barrier(&self, shard_id: ShardId, required_sequence: u64) -> bool {
+        #[cfg(test)]
+        dump_commit_request_tests::note_request_for_test(self, shard_id, required_sequence);
         if required_sequence == 0 {
             return false;
         }
