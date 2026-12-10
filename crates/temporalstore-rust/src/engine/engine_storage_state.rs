@@ -6620,6 +6620,18 @@ fn names_the_only_slot(element_name: Option<&str>) -> bool {
 }
 
 impl ObjectBlockLookup {
+    pub(super) fn capture_for_keys(&self, keys: &BTreeSet<ModelKey>) -> Self {
+        let mut by_model = BTreeMap::new();
+        for (kind, rows) in &self.by_model {
+            let captured: BTreeMap<_, _> = keys.iter().filter_map(|key| {
+                rows.get_key_value(key.as_ref())
+                    .map(|(canonical, refs)| (canonical.clone(), refs.clone()))
+            }).collect();
+            if !captured.is_empty() { by_model.insert(kind.clone(), captured); }
+        }
+        Self { by_model }
+    }
+
     pub(super) fn get(&self, model_id: &str, object_key: &str) -> Option<&BlockRefs> {
         self.by_model.get(model_id)?.get(object_key)
     }
@@ -11979,6 +11991,103 @@ pub(super) enum SideTableData {
     U64s(BTreeMap<ModelKey, u64>),
     /// One retry ring per object key, ordered for the same reason.
     Rings(BTreeMap<ModelKey, super::cell_retry_ring::RetryRing>),
+}
+
+impl SideTableData {
+    /// Capture exact stored keys; composite-key expansion belongs to the caller.
+    pub(super) fn capture_for_keys(&self, keys: &BTreeSet<ModelKey>) -> Self {
+        macro_rules! capture {
+            ($table:expr) => {
+                keys.iter().filter_map(|key| {
+                    $table.get_key_value(key.as_ref())
+                        .map(|(canonical, value)| (canonical.clone(), value.clone()))
+                }).collect()
+            };
+        }
+        match self {
+            Self::Addresses(table) => Self::Addresses(capture!(table)),
+            Self::Counters(table) => Self::Counters(capture!(table)),
+            Self::U64s(table) => Self::U64s(capture!(table)),
+            Self::Rings(table) => Self::Rings(capture!(table)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod selected_side_table_capture_tests {
+    use super::*;
+
+    #[test]
+    fn selected_lookup_capture_keeps_exact_canonical_refs_without_missing_rows() {
+        let key: ModelKey = Arc::from("selected-lookup");
+        let peer: ModelKey = Arc::from("other-lookup");
+        let kind: Arc<str> = Arc::from("context_events");
+        let mut source = ObjectBlockLookup::default();
+        source.file(&kind, &key, BlockLookupRef { routing_bucket: 7, block_ref_key: 11 });
+        source.file(&kind, &key, BlockLookupRef { routing_bucket: 19, block_ref_key: 13 });
+        source.file(&kind, &peer, BlockLookupRef { routing_bucket: 23, block_ref_key: 17 });
+        let captured = source.capture_for_keys(&BTreeSet::from([key.clone(), Arc::from("absent")]));
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.model_count(), 1);
+        assert_eq!(captured.get(&kind, &key), source.get(&kind, &key));
+        assert_eq!(captured.key_ptr(&kind, &key), source.key_ptr(&kind, &key));
+        assert!(captured.get(&kind, &peer).is_none());
+        assert!(captured.get("missing-kind", &key).is_none());
+        source.remove(&kind, &key);
+        assert!(captured.get(&kind, &key).is_some());
+        assert!(source.get(&kind, &key).is_none());
+    }
+
+    #[test]
+    fn selected_capture_preserves_every_side_table_shape_value_and_shared_key() {
+        let canonical: ModelKey = Arc::from("selected-metadata");
+        let keys = BTreeSet::from([canonical.clone(), Arc::from("absent")]);
+        macro_rules! check {
+            ($variant:ident, $value:expr) => {{
+                let value = $value;
+                let source = SideTableData::$variant([
+                    (canonical.clone(), value.clone()),
+                    (Arc::from("other-metadata"), value.clone()),
+                ].into_iter().collect());
+                let captured = source.capture_for_keys(&keys);
+                let SideTableData::$variant(table) = captured else { panic!("side table shape changed") };
+                assert_eq!(table.len(), 1);
+                let (held, copy) = table.get_key_value(canonical.as_ref()).unwrap();
+                assert!(Arc::ptr_eq(held, &canonical));
+                assert_eq!(copy, &value);
+                assert!(!table.contains_key("absent"));
+                assert!(!table.contains_key("other-metadata"));
+                let empty = source.capture_for_keys(&BTreeSet::new());
+                let SideTableData::$variant(empty) = empty else { panic!("empty shape changed") };
+                assert!(empty.is_empty());
+                let SideTableData::$variant(original) = source else { unreachable!() };
+                assert_eq!(original.len(), 2);
+                assert_eq!(original.get(canonical.as_ref()), Some(&value));
+            }};
+        }
+        check!(Addresses, ElementEntry::from_parts(7, 64, 32, Some(3), Some(8)));
+        check!(Counters, BTreeMap::from([(1u64, -3i64), (2, 17)]));
+        check!(Counters, BTreeMap::<u64, i64>::new());
+        check!(U64s, 0u64);
+        let mut ring = super::super::cell_retry_ring::RetryRing::new();
+        ring.record(19, super::super::cell_retry_ring::RetryReceipt {
+            samples_written: 5, cells_created: 2, cells_merged: 3,
+        }).unwrap();
+        check!(Rings, ring);
+    }
+
+    #[test]
+    fn selected_capture_does_not_infer_a_composite_metadata_key() {
+        let stored: ModelKey = Arc::from("base\u{1}token");
+        let source = SideTableData::U64s(BTreeMap::from([(stored.clone(), 0)]));
+        let SideTableData::U64s(logical) = source.capture_for_keys(&BTreeSet::from([Arc::from("base")]))
+            else { unreachable!() };
+        assert!(logical.is_empty());
+        let SideTableData::U64s(exact) = source.capture_for_keys(&BTreeSet::from([stored.clone()]))
+            else { unreachable!() };
+        assert_eq!(exact.get(stored.as_ref()), Some(&0));
+        assert!(Arc::ptr_eq(exact.first_key_value().unwrap().0, &stored));
+    }
 }
 
 /// One domain's ADDRESS table, created on first use, reached through the map rather than through

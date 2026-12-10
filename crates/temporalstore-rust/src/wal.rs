@@ -4400,7 +4400,8 @@ impl LocalWriteAheadLogStore {
             return Err(DumpRetentionUnavailable::Busy);
         }
         let floor = inner.block_retention_floor_by_shard.get(&shard_id).copied().into_iter()
-            .chain(readers.registrations.floor_for_shard(shard_id)).min();
+            .chain(readers.registrations.floor_for_shard(shard_id))
+            .chain(readers.floor()).min();
         let lease = floor.map(|sequence| self.register_read_lease(&writer.coordinator, &mut readers, sequence));
         let growth = through.and_then(|through| Self::dump_fence_from_writer(&writer, &inner, shard_id, through));
         Ok((CapturedDumpRetention {

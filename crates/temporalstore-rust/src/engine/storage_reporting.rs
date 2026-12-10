@@ -485,6 +485,10 @@ pub(super) struct LiveListing {
 }
 
 impl LiveListing {
+    pub(super) fn into_parts(self) -> (Vec<LiveBlockEntry>, BucketSummaryMetadata) {
+        (self.entries, BucketSummaryMetadata { facts: self.facts })
+    }
+
     pub(super) fn empty() -> Self {
         LiveListing {
             entries: Vec::new(),
@@ -580,13 +584,11 @@ pub(super) fn capture_live_listing_for(
     buckets: &BTreeSet<u32>,
 ) -> LiveListing {
     let mut entries = Vec::new();
-    visit_bucket_nodes_live_block_entries(
+    let selected: Vec<_> = buckets.iter().copied().collect();
+    super::storage_bucket_internals::visit_selected_bucket_nodes_live_block_entries(
         shard,
-        buckets
-            .iter()
-            .filter_map(|routing_bucket| {
-                shard.bucket_index.bucket_map.get(routing_bucket).map(|node| (routing_bucket, node))
-            }),
+        buckets.iter().filter_map(|bucket| shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))),
+        &selected,
         |entry| entries.push(entry),
     );
     LiveListing {

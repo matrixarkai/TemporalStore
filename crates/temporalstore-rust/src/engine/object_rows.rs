@@ -159,6 +159,35 @@ impl Extend<(ModelKey, ObjectSlot)> for ObjectRows {
 }
 
 impl ObjectRows {
+    /// Capture named rows without changing their filing or verification state.
+    pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
+        match self {
+            Self::Flat(rows) => {
+                let mut captured = ObjectTable::new();
+                for key in keys {
+                    if captured.contains_key(key) { continue; }
+                    if let Some((canonical, slot)) = rows.get_key_value(key) {
+                        captured.insert(canonical.clone(), slot.clone());
+                    }
+                }
+                Self::Flat(captured)
+            }
+            Self::String { bounds, rows, unverified } => {
+                let mut captured = FiledStringRows::default();
+                let mut pending = BTreeSet::new();
+                for key in keys {
+                    let routed = block_routing_bucket(key, bounds.0, bounds.1);
+                    if captured.get_key_value(key, routed).is_some() { continue; }
+                    if let Some((canonical, slot)) = rows.get_key_value(key, routed) {
+                        captured.insert(canonical.clone(), routed, rows.filed_owner(key, routed), slot.clone());
+                        if unverified.contains(key) { pending.insert(canonical.clone()); }
+                    }
+                }
+                Self::String { bounds: *bounds, rows: captured, unverified: pending }
+            }
+        }
+    }
+
     pub(super) fn string(bounds: Bounds) -> Self {
         Self::String { bounds, rows: FiledStringRows::default(), unverified: BTreeSet::new() }
     }
@@ -491,6 +520,56 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn selected_capture_preserves_string_filing_and_unverified_rows() {
+        let mut rows = ObjectRows::string((0, 1023));
+        let key: ModelKey = Arc::from("selected-filed-string");
+        let pending: ModelKey = Arc::from("selected-unverified-string");
+        let routed = block_routing_bucket(&key, 0, 1023);
+        let filed = (routed + 1) % 1024;
+        let mut slot = ObjectSlot::default();
+        slot.set_address(&crate::ElementEntry::from_parts(3, 128, 64, Some(11), Some(22)));
+        slot.set_logical_size(91);
+        rows.insert(key.clone(), slot.clone());
+        assert!(rows.file_string(&key, filed));
+        rows.insert(pending.clone(), slot.clone());
+        rows.insert(Arc::from("not-selected"), slot.clone());
+        let original = rmp_serde::to_vec_named(&rows).unwrap();
+        let captured = rows.capture_for_keys([key.as_ref(), key.as_ref(), "missing"]);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.selected_strings(routed).unwrap().count(), 0);
+        let (canonical, copy) = captured.selected_strings(filed).unwrap().next().unwrap();
+        assert!(Arc::ptr_eq(canonical, &key));
+        assert_eq!(copy.address(), slot.address());
+        assert_eq!(copy.logical_size(), slot.logical_size());
+        let captured = rows.capture_for_keys([key.as_ref(), pending.as_ref()]);
+        assert_eq!(captured.len(), 2);
+        assert!(captured.selected_strings(filed).is_none());
+        assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), original);
+        let ObjectRows::String { unverified, .. } = captured else { panic!("String shape lost") };
+        assert_eq!(unverified, BTreeSet::from([pending]));
+    }
+
+    #[test]
+    fn selected_capture_preserves_flat_slots_and_does_not_create_missing_rows() {
+        let key: ModelKey = Arc::from("selected-flat-row");
+        let mut slot = ObjectSlot::default();
+        slot.set_address(&crate::ElementEntry::from_parts(7, 64, 32, Some(5), Some(9)));
+        slot.set_logical_size(71);
+        let mut rows = ObjectRows::default();
+        rows.insert(key.clone(), slot);
+        rows.insert(Arc::from("other"), ObjectSlot::default());
+        let captured = rows.capture_for_keys([key.as_ref(), "absent", key.as_ref()]);
+        assert!(captured.flat().is_some());
+        assert_eq!(captured.len(), 1);
+        let (canonical, slot) = captured.get_key_value(&key).unwrap();
+        assert!(Arc::ptr_eq(canonical, &key));
+        assert_eq!(rmp_serde::to_vec_named(slot).unwrap(), rmp_serde::to_vec_named(rows.get(&key).unwrap()).unwrap());
+        assert!(!captured.contains_key("absent"));
+        assert!(!captured.contains_key("other"));
+        assert!(rows.capture_for_keys(std::iter::empty()).is_empty());
+    }
 
     fn reset_adoption_key_work() {
         crate::engine::hashing::reset_object_id_derivations();
