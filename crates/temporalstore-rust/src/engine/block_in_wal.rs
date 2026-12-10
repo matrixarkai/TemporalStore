@@ -1084,6 +1084,14 @@ pub(super) struct RegistrationRetirement {
     location: Registration,
 }
 
+impl RegistrationRetirement {
+    pub(super) fn object_id(&self) -> u64 {
+        match &self.block {
+            RetirementKey::Logical((object, _)) | RetirementKey::Physical((object, _)) => *object,
+        }
+    }
+}
+
 enum RetirementKey {
     Logical(BlockKey),
     Physical(physical::PhysicalKey),
