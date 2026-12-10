@@ -4488,8 +4488,10 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // THE FIXTURE SIZES ITSELF. It used to write a fixed 24,000 records, sized from a measured
     // record width, so a narrower on-disk record would leave the log under the 1 MiB floor, the
     // stage would correctly do nothing, and the test would read `N before, N after` with nothing
-    // to say why. Now it writes until the log is a quarter past the floor the dump is forced at,
-    // max(1 MiB, last image), and the CONTROL writes exactly as many records.
+    // to say why. Now it writes until the index log is a quarter past its collection floor,
+    // and the CONTROL writes exactly as many records. Dump cadence is independent: the
+    // byte-only default declines this small WAL, while this collector fixture explicitly opts
+    // into the supported record trigger. Neither index-collection threshold is lowered.
     const WRITE_CHUNK: usize = 1_000;
     const MAX_RECORDS: usize = 400_000;
     fn write_records(engine: &TemporalEngine, from: usize, to: usize) {
@@ -4538,7 +4540,15 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         (runtime, before, written)
     }
 
-    // The forced dump fires at max(floor, last image); a fresh shard has no image, so the floor.
+    fn collector_cadence() -> StorageManagerOptions {
+        StorageManagerOptions {
+            min_undumped_wal_records: 1,
+            min_undumped_wal_bytes: 0,
+            ..StorageManagerOptions::default()
+        }
+    }
+
+    // The index collector's shipped byte floor remains unchanged.
     let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
     assert!(floor > 0, "the shipped byte floor is what this test exercises");
     let target = floor + floor / 4;
@@ -4554,6 +4564,16 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
              the 1 MiB floor = {dump_at} before the rounds, or the stage has nothing to do"
         );
     }
+    let shipped = StorageManagerOptions::default();
+    let undumped = runtime.engine().undumped_wal_bytes_above_oldest_dirty(1);
+    assert!(shipped.min_undumped_wal_bytes > undumped,
+        "PRECONDITION: the collector fixture must not cross the default Dump byte gate");
+    let default_round = runtime.run_storage_manager_once(1, shipped);
+    assert!(default_round.lifecycle_report.as_ref()
+        .and_then(|lifecycle| lifecycle.dump_manifest.as_ref()).is_none(),
+        "index-log pressure must not release a Dump below its default byte gate");
+    assert!(index_log_records(&runtime.engine(), 1) >= before,
+        "the unreflected fixture must not be reclaimed by the default round");
     // What each round did, kept for the failure message: which stages ran and what they dumped.
     // HOW MANY ROUNDS THE COLLECTOR NEEDS, FROM ITS OWN BUDGET. It reads at most
     // `DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND` frames of the oldest sealed piece per round and
@@ -4578,8 +4598,10 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     let mut reclaimed_at = None;
     let mut round = 0usize;
     while round < max_rounds {
-        let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        let report = runtime.run_storage_manager_once(1, collector_cadence());
         if round == 0 {
+            assert_eq!(report.pressure.dirty_bucket_count, default_round.pressure.dirty_bucket_count,
+                "the below-byte-gate round must preserve the pending bucket set");
             let drain_rounds = report.pressure.dirty_bucket_count.div_ceil(dump_cap);
             assert!(drain_rounds > 0, "PRECONDITION: the fixture left no dirty bucket to dump");
             due_by += drain_rounds;
@@ -4652,22 +4674,30 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // "the log shrank" could be the dump, the prune or the roll-forward, and the assertion above
     // would pass while proving nothing about index GC.
     let (control, control_before, _) = runtime_with_records(Err(written));
+    let original_sequences = control.engine().index_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+        .map(|record| record.sequence).collect::<Vec<_>>();
+    assert_eq!(original_sequences.len(), control_before);
+    let original_tail = *original_sequences.last().expect("positive original record denominator");
     for _ in 0..3 {
         control.run_storage_manager_once(
             1,
             StorageManagerOptions {
                 enable_index_gc: false,
-                ..StorageManagerOptions::default()
+                ..collector_cadence()
             },
         );
     }
     let control_engine = control.engine();
     let control_after = index_log_records(&control_engine, 1);
-    assert_eq!(
-        control_after, control_before,
-        "with index GC off nothing may truncate the index log: {control_before} before, \
-         {control_after} after -- if this moved, the stage under test is not the one responsible"
-    );
+    assert!(control_after >= control_before,
+        "with index GC off the original prefix cannot shrink; Dumps may append their records");
+    let retained_original = control_engine.index_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+        .filter(|record| record.sequence <= original_tail)
+        .map(|record| record.sequence).collect::<Vec<_>>();
+    assert_eq!(retained_original, original_sequences,
+        "disabling index GC must retain every original record despite later Dump appends");
 }
 
 
