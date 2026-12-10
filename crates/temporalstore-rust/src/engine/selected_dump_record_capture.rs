@@ -361,15 +361,27 @@ mod tests {
                 command: Command::StringSet { key: key_at(23, &format!("unrelated-{index}")), value: vec![3; 64] },
             }).status.ok);
         }
+        for bucket in (0..64).filter(|bucket| *bucket != 7 && *bucket != 19) {
+            assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: key_at(bucket, "dirty-peer"), value: vec![5; 64] },
+            }).status.ok);
+        }
         engine.shards.with_state_mut(1, |state| state.unwrap().bucket_index.ensure_bucket_owners());
         engine.shards.with_state(1, |state| {
             let state = state.unwrap();
             let selected = BTreeSet::from([7, 19]);
-            let ((warm, warm_visits), warm_builds) = super::super::super::state::measure_block_identity_builds_for_test(|| {
-                super::super::super::state::measure_block_identity_visits_for_test(|| {
-                    super::super::super::storage_reporting::capture_live_listing_for(state, &selected)
-                })
-            });
+            assert_eq!(state.dirty_objects.bucket_counts().count(), 64,
+                "the metadata-work control needs real unrelated dirty owners");
+            let (((warm, warm_visits), warm_builds), dirty_counts) =
+                super::super::super::state::measure_dirty_bucket_count_work_for_test(|| {
+                    super::super::super::state::measure_block_identity_builds_for_test(|| {
+                        super::super::super::state::measure_block_identity_visits_for_test(|| {
+                            super::super::super::storage_reporting::capture_live_listing_for(state, &selected)
+                        })
+                    })
+                });
+            assert_eq!(dirty_counts, (selected.len(), 0),
+                "selected metadata must probe selected owners without enumerating dirty peers");
             assert_eq!(warm_builds, 1);
             assert!((3..=8).contains(&warm_visits), "unselected objects were inverted: {warm_visits}");
             struct RestoreOwners;
