@@ -674,6 +674,32 @@ jobs:
           cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver \
             --bin matrixark_rust_datanode --bin matrixark_rust_proxy --bin matrixark_rust_service_proxy
 
+      - name: Completing Dump retirement stays within selected owners
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          i=0
+          for selector in \
+            engine::bucket_dump_manifest_methods::selected_retirement_tests::completing_one_bucket_keeps_the_other_buckets_fallback_and_floor \
+            engine::bucket_dump_manifest_methods::selected_retirement_tests::a_reused_owner_identity_outside_the_selection_is_not_retired
+          do
+            i=$((i + 1))
+            cargo test --release -p temporalstore-rust --lib "$selector" -- --exact --test-threads=1 2>&1 | tee "/tmp/dump-selected-retirement-$i.log"
+            test "$(grep -c '^running 1 test$' "/tmp/dump-selected-retirement-$i.log")" = 1
+            grep -Fx "test $selector ... ok" "/tmp/dump-selected-retirement-$i.log"
+            test "$(grep -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "/tmp/dump-selected-retirement-$i.log")" = 1
+          done
+
+      - name: Retain selected Dump retirement controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-selected-retirement-controls
+          path: /tmp/dump-selected-retirement-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Set up Python for multi-unit placement coverage
         id: placement-python
         uses: actions/setup-python@v5

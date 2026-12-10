@@ -409,15 +409,54 @@ pub(super) fn retirement_tally_in_test() -> RetirementTally {
     TALLY_IN_TEST.with(|cell| cell.get())
 }
 
+/// Restrict work by the captured owner inventory, never by a newly computed key route.
+fn selected_retirement_objects(
+    snapshot: &ShardState,
+    selected: &BTreeSet<u32>,
+) -> std::collections::HashSet<u64> {
+    let mut objects = std::collections::HashSet::new();
+    for bucket in selected {
+        if let Some(node) = snapshot.bucket_index.bucket_map.get(bucket) {
+            objects.extend(node.object_index.iter().copied());
+            objects.extend(node.deleted_object_index.iter().copied());
+        }
+    }
+    // A shared or reused identity outside the selection cannot qualify scoped work.
+    for (bucket, node) in &snapshot.bucket_index.bucket_map {
+        if !selected.contains(bucket) {
+            for object in node.object_index.iter().chain(node.deleted_object_index.iter()) {
+                objects.remove(object);
+            }
+        }
+    }
+    objects
+}
+
 impl TemporalEngine {
     /// Remove only fallback placements that the captured physical image makes redundant.
     pub(super) fn prepare_checkpoint_wal_retirements(
         &self,
         shard_id: ShardId,
         snapshot: &mut ShardState,
-        mut retained_objects: std::collections::HashSet<u64>,
+        retained_objects: std::collections::HashSet<u64>,
         described_wal_blocks: usize,
     ) -> Vec<block_in_wal::RegistrationRetirement> {
+        self.prepare_checkpoint_wal_retirements_scoped(
+            shard_id, snapshot, retained_objects, described_wal_blocks, None,
+        )
+    }
+
+    fn prepare_checkpoint_wal_retirements_scoped(
+        &self,
+        shard_id: ShardId,
+        snapshot: &mut ShardState,
+        mut retained_objects: std::collections::HashSet<u64>,
+        described_wal_blocks: usize,
+        selected_objects: Option<&std::collections::HashSet<u64>>,
+    ) -> Vec<block_in_wal::RegistrationRetirement> {
+        if selected_objects.is_some_and(|objects| objects.is_empty()) {
+            return Vec::new();
+        }
         let mut retirements = if bulk_ingest_mode() {
             Vec::new()
         } else {
@@ -469,6 +508,9 @@ impl TemporalEngine {
                 .is_some_and(|placement| placement.log_id == retirement.log_id
                     && placement.sequence == retirement.sequence)
         });
+        if let Some(objects) = selected_objects {
+            retirements.retain(|retirement| objects.contains(&retirement.object_id()));
+        }
         if !retirements.is_empty() {
             // A legacy or unnameable index is not proof that a frame is unused.
             let mut visited = 0;
@@ -686,6 +728,11 @@ impl TemporalEngine {
                     "bulk dump image does not cover the current owner and WAL tail"));
             }
         }
+        dump_phases.enter("dump: select retirement owners");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: select retirement owners");
+        let retirement_objects = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
+            .then(|| selected_retirement_objects(&dump_index_state, &selected_buckets));
         let (empty_owners, mut retired_keys) = if completion.is_some() && !bulk_capture {
             qualified_empty_owners::normalize_selected(&mut dump_index_state, &selected_buckets)
         } else {
@@ -750,8 +797,9 @@ impl TemporalEngine {
         dump_phases.enter("dump: WAL-resident retirements");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: WAL-resident retirements");
-        let retirements = self.prepare_checkpoint_wal_retirements(
+        let retirements = self.prepare_checkpoint_wal_retirements_scoped(
             shard_id, &mut dump_index_state, retained_objects, described_wal_blocks,
+            retirement_objects.as_ref(),
         );
         if !retirements.is_empty() {
             captured_bytes = None;
@@ -3094,6 +3142,96 @@ fn phase_key(phase: &str) -> String {
 
 thread_local! {
     static LAST_DUMP_PHASES: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod selected_retirement_tests {
+    use super::*;
+
+    fn engine(root: &Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+        );
+        assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, table_name: "selected-retirement".into(), shard_uri: "local://selected-retirement/1".into(),
+            start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+            load_version: 1, local_node_id: Some(1),
+        }).status.ok);
+        engine
+    }
+
+    fn key_at(bucket: u32) -> String {
+        (0..10_000).map(|i| format!("selected-retirement-{i}"))
+            .find(|key| super::super::hashing::block_routing_bucket(key, 0, 63) == bucket).unwrap()
+    }
+
+    fn put(engine: &TemporalEngine, key: &str, value: u8) {
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![value; 64] },
+        }).status.ok);
+    }
+
+    #[test]
+    fn completing_one_bucket_keeps_the_other_buckets_fallback_and_floor() {
+        let _placement = super::super::value_once_in_test(false);
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path());
+        let keys = [key_at(7), key_at(19)];
+        put(&source, &keys[0], 31);
+        put(&source, &keys[1], 32);
+        let folded = keys.each_ref().map(|key| super::super::block_in_wal::wal_resident_key(
+            stable_block_object_id(1, "string", key), None,
+        ));
+        let placements = source.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            folded.map(|key| *state.wal_resident_blocks.get(&key).expect("physical write must have a fallback"))
+        });
+        assert_eq!(source.registration_count_for_test(1), 2);
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 7).is_none());
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 19).is_none());
+        let store = source.write_ahead_log_store();
+        assert_eq!(store.registered_block_floor(source.block_store.store_id(), 1), Some(placements[0].sequence));
+        source.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 7).is_some());
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 19).is_none());
+        source.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            assert!(!state.wal_resident_blocks.contains_key(&folded[0]));
+            assert_eq!(state.wal_resident_blocks.get(&folded[1]), Some(&placements[1]));
+            assert!(state.bucket_index.bucket_map.get(&19).unwrap().dirty());
+        });
+        assert_eq!(source.registration_count_for_test(1), 1);
+        assert_eq!(store.registered_block_floor(source.block_store.store_id(), 1), Some(placements[1].sequence));
+        source.create_bucket_dump_manifest_and_clear(1, [19], true).unwrap();
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 19).is_some());
+        assert_eq!(source.registration_count_for_test(1), 0);
+        assert_eq!(store.registered_block_floor(source.block_store.store_id(), 1), None);
+        drop(store);
+        drop(source);
+        let reopened = engine(dir.path());
+        for (key, value) in keys.iter().zip([31, 32]) {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.clone() },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
+        }
+    }
+
+    #[test]
+    fn a_reused_owner_identity_outside_the_selection_is_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path());
+        put(&source, &key_at(7), 11);
+        put(&source, &key_at(19), 12);
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        let object = *snapshot.bucket_index.bucket_map.get(&7).unwrap().object_index.iter().next().unwrap();
+        assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([7])).contains(&object));
+        snapshot.bucket_index.bucket_map.get_mut(&19).unwrap().object_index.insert(object);
+        assert!(!selected_retirement_objects(&snapshot, &BTreeSet::from([7])).contains(&object));
+        assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([7, 19])).contains(&object));
+        assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([63])).is_empty());
+    }
 }
 
 /// The phases of the last dump this thread ran, in order, and clears them.
