@@ -933,11 +933,12 @@ jobs:
           count=0
           for t in \
             wal::read_retention_tests::dump_retention_capture_keeps_old_record_roots_after_live_registration_moves \
-            wal::read_retention_tests::dump_retention_capture_refuses_unknown_missing_and_collecting_sources \
+            wal::read_retention_tests::dump_retention_capture_pins_unknown_and_refuses_missing_and_collecting_sources \
+            wal::read_retention_tests::unknown_dump_capture_keeps_original_frames_after_retention_becomes_known \
             wal::read_retention_tests::dump_retention_capture_declines_busy_shard_locks_without_waiting_or_holding_a_peer \
             wal::read_retention_tests::dump_retention_capture_includes_all_same_shard_scopes_and_owns_its_original_source \
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_owns_real_rows_and_metadata_without_unselected_models \
-            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_refuses_unreconstructed_and_unknown_inputs_without_publication \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_refuses_unreconstructed_and_pins_unknown_inputs_without_publication \
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_rejects_a_retired_same_id_owner_handle \
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_does_not_allocate_the_full_model_snapshot \
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_wal_rows_match_the_scoped_verifier_and_keep_sources_after_owner_drop \
@@ -955,7 +956,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             count=$((count + 1))
           done
-          [ "$count" = 11 ]
+          [ "$count" = 12 ]
 
       - name: Retain selected Dump capture input controls
         if: always()

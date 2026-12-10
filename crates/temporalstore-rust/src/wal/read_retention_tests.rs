@@ -52,7 +52,7 @@ fn dump_retention_capture_keeps_old_record_roots_after_live_registration_moves()
 }
 
 #[test]
-fn dump_retention_capture_refuses_unknown_missing_and_collecting_sources() {
+fn dump_retention_capture_pins_unknown_and_refuses_missing_and_collecting_sources() {
     let dir = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(dir.path());
     let before: BTreeSet<_> = std::fs::read_dir(dir.path()).unwrap()
@@ -61,8 +61,13 @@ fn dump_retention_capture_refuses_unknown_missing_and_collecting_sources() {
     assert_eq!(store.try_capture_dump_inputs(9, 0).unwrap_err(), DumpRetentionUnavailable::Unknown);
     assert!(store.existing_shard_writer(9).is_none());
     store.mark_block_retention_floor_unknown(1);
-    assert_eq!(store.try_capture_dump_retention(1).unwrap_err(), DumpRetentionUnavailable::Unknown);
-    assert_eq!(store.try_capture_dump_inputs(1, 0).unwrap_err(), DumpRetentionUnavailable::Unknown);
+    let capture = store.try_capture_dump_retention(1).unwrap();
+    let (inputs, _) = store.try_capture_dump_inputs(1, 0).unwrap();
+    assert_eq!(capture.floor(), Some(0));
+    assert_eq!(inputs.floor(), Some(0));
+    assert!(store.shard_writer(1).lock_inner_raw().block_retention_floor_unknown.contains(&1));
+    drop(capture);
+    drop(inputs);
     let coordinator = store.group_commit_coordinator(1);
     assert!(coordinator.read_retention.lock().unwrap().slots.iter().all(Option::is_none));
     store.clear_block_retention_floor(1);
@@ -75,6 +80,36 @@ fn dump_retention_capture_refuses_unknown_missing_and_collecting_sources() {
     let after: BTreeSet<_> = std::fs::read_dir(dir.path()).unwrap()
         .map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(after, before, "metadata capture created WAL files");
+}
+
+#[test]
+fn unknown_dump_capture_keeps_original_frames_after_retention_becomes_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(dir.path());
+    let mut positions = Vec::new();
+    for seed in 1..=4 {
+        let (record, log_id) = store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
+            object_id: seed, element_name: None, bytes: vec![seed as u8; 128],
+        }], false).unwrap();
+        positions.push((record.sequence, log_id));
+    }
+    store.mark_block_retention_floor_unknown(1);
+    let before = store.stats_without_rescan(1);
+    let (capture, _) = store.try_capture_dump_inputs(1, positions[3].0).unwrap();
+    assert_eq!(capture.floor(), Some(0));
+    let after = store.stats_without_rescan(1);
+    assert_eq!((before.reads, before.writes), (after.reads, after.writes));
+    store.clear_block_retention_floor(1);
+    let held = store.gc_before_sequence_unchecked(1, positions[3].0).unwrap();
+    assert_eq!(held.records_after, 4);
+    for &(_, log_id) in &positions {
+        assert!(store.read_frame_at_log_id(1, log_id).unwrap().is_some());
+    }
+    drop(capture);
+    let reclaimed = store.gc_before_sequence_unchecked(1, positions[3].0).unwrap();
+    assert_eq!(reclaimed.records_after, 1);
+    assert!(store.read_frame_at_log_id(1, positions[0].1).unwrap().is_none());
+    assert!(store.read_frame_at_log_id(1, positions[3].1).unwrap().is_some());
 }
 
 #[test]
