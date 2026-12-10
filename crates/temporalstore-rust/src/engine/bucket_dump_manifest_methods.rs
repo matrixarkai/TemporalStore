@@ -3335,6 +3335,19 @@ mod selected_retirement_tests {
 mod filed_record_tests {
     use super::*;
 
+    fn encoded(dump: &crate::index_log::BucketDump) -> Vec<u8> {
+        use crate::index_log::IndexEncode as _;
+        crate::index_log::BucketDumpRecord {
+            shard_id: 1,
+            sequence: 1,
+            routing_bucket: dump.routing_bucket,
+            dumped_wal_sequence: dump.dumped_wal_sequence,
+            applied_wal_sequence: None,
+            items: dump.items.clone(),
+            key_states: dump.key_states.clone(),
+        }.encode_body().unwrap()
+    }
+
     fn key_at(bucket: u32, label: &str) -> String {
         (0..10_000).map(|index| format!("dump-filed-{label}-{index}"))
             .find(|key| super::super::hashing::block_routing_bucket(key, 0, 63) == bucket).unwrap()
@@ -3377,7 +3390,7 @@ mod filed_record_tests {
             assert!(original.items.iter().any(|item| item.object_key.as_ref() == keys[1]
                 && item.model_id == "hash" && item.entry.is_some()));
             let later_range = build_bucket_dump(state, 7, anchor, &selected, 64, 127);
-            assert_eq!(serde_json::to_vec(&later_range).unwrap(), serde_json::to_vec(&original).unwrap());
+            assert_eq!(encoded(&later_range), encoded(&original));
             assert!(later_range.items.iter().all(|item| item.routing_bucket == 7));
             assert!(super::super::collect_command_index_items(state, &selected, 64, 127).is_empty(),
                 "ordinary command deltas must retain their requested-range selection");
