@@ -47,7 +47,7 @@ jobs:
     # On push we only spend the fast compile gate; PRs / nightly run the full
     # build+test job below instead.
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -516,7 +516,7 @@ jobs:
     # Runs on pull requests, the nightly schedule, and manual dispatch -- NOT on
     # push, so post-merge pushes to a busy main do not each pay the ~45-min run.
     if: github.event_name != 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -6979,7 +6979,7 @@ jobs:
 
   sdk-rust:
     name: cargo build / test / package (client SDK)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: sdk/rust/temporalstore
