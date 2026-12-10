@@ -643,6 +643,18 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Async WAL admission and committed-prefix recovery
+        timeout-minutes: 10
+        run: bash scripts/check_async_wal_admission.sh
+
+      - name: Retain async WAL admission controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: async-wal-admission
+          path: ${{ runner.temp }}/async-wal-admission
+          if-no-files-found: warn
+
       - name: Dump log dispatch precedes page preparation
         timeout-minutes: 10
         run: |
