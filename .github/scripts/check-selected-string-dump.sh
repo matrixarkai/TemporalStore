@@ -8,6 +8,7 @@ unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
 mkdir -p "$RUNNER_TEMP/dump-selected-completion"
 count=0
 for t in \
+  engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_wal_rows_take_owned_node_storage_without_copying_it_again \
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::a_dirty_string_record_does_not_reverify_clean_values_in_the_same_owner \
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::completing_one_dirty_string_verifies_one_frame_and_reopens_all_clean_values \
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::completing_a_dirty_string_refuses_a_tampered_frame_before_clearing_and_retries \
@@ -25,4 +26,4 @@ do
   [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
   count=$((count + 1))
 done
-[ "$count" = 5 ]
+[ "$count" = 6 ]
