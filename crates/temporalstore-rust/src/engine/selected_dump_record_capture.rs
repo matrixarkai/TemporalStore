@@ -286,7 +286,19 @@ mod tests {
     #[test]
     fn selected_wal_rows_match_the_scoped_verifier_and_keep_sources_after_owner_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let (engine, _) = resident_source(dir.path());
+        let (engine, keys) = resident_source(dir.path());
+        let list = key_at(7, "logical-list");
+        for command in [
+            Command::HashSet { key: keys[1].clone(), field: "second-field".into(), value: vec![47; 64] },
+            Command::SetAdd { key: key_at(7, "logical-set"), member: vec![0xff, 0, 7] },
+            Command::ZSetAdd { key: key_at(7, "logical-zset"), member: vec![0, 0x80, 9], score: -7.5 },
+            Command::ListPush { key: list.clone(), member: b"head".to_vec(), left: true },
+            Command::ListPush { key: list, member: b"tail".to_vec(), left: false },
+        ] {
+            assert!(engine.execute(ExecuteRequest { shard_id: 1, command }).status.ok);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        engine.refresh_wal_retention_floor(1).unwrap();
         let selected = BTreeSet::from([7]);
         let owner = engine.shards.handle(1).unwrap();
         let capture = engine.capture_selected_dump_records_for_owner(&owner, &selected).unwrap();
@@ -294,13 +306,17 @@ mod tests {
         let retained_floor = capture.retention.floor().expect("real captured source floor");
         let snapshot = engine.capture_bucket_dump_checkpoint(1).unwrap().0;
         let entries = super::super::super::storage_bucket_internals::collect_live_block_entries(&snapshot);
+        let kinds: BTreeSet<_> = entries.iter().filter(|entry| entry.filed_bucket() == Some(7)
+            && crate::wal_record::is_wal_resident(entry.address.block_slab_id()))
+            .map(|entry| entry.kind.as_str()).collect();
+        assert_eq!(kinds, BTreeSet::from(["hash", "list", "set", "string", "zset"]));
         let full = engine.prepare_local_dump_wal_dependencies_scoped(
             1, anchor, &snapshot, &entries,
             super::super::super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
             Some(&selected),
         ).unwrap().verify().unwrap().expect("positive full-capture WAL denominator");
         let expected = full.commitments.clone();
-        assert!(expected.len() >= 2, "selected String and Hash must each have an actual frame");
+        assert!(expected.len() >= 5, "each selected model must carry real frame evidence");
         drop(full);
         drop(entries);
         drop(snapshot);
