@@ -8246,11 +8246,9 @@ fn append_record_locked_on(
         file.write_all(&bytes)?;
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
-            // Without preallocation the file is opened for append, so the footer needs its own
-            // positioned handle: a footer belongs at a computed offset, never at the end.
+            // The short remainder before the footer must exist even on append-only storage.
             let mut positioned = crate::served_storage::open_write(path.as_path())?;
-            positioned.seek(SeekFrom::Start(*at))?;
-            positioned.write_all(slot)?;
+            append_short_tail_footer(&mut positioned, *at, slot)?;
             positioned.flush()?;
         }
         file.write_all(&bytes)?;
@@ -8342,6 +8340,27 @@ fn append_record_locked_on(
         persistent_bytes,
     })
 }
+
+fn append_short_tail_footer(
+    file: &mut StorageFile,
+    at: u64,
+    slot: &[u8],
+) -> Result<(), WriteAheadLogError> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let padding = at.checked_sub(end)
+        .filter(|count| *count <= packed_frames::HEADER_BYTES as u64)
+        .ok_or_else(|| WriteAheadLogError::Corruption(
+            "WAL footer does not follow the short record tail".into()))?;
+    if padding != 0 {
+        file.write_all(&[0; packed_frames::HEADER_BYTES][..padding as usize])?;
+    }
+    file.write_all(slot)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "wal/append_footer_tests.rs"]
+mod append_footer_tests;
 
 /// Read the reclaim-base header, returning `(base_offset, header_len_bytes)`.
 ///

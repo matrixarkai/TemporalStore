@@ -643,6 +643,16 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Append-only WAL footer geometry and reopen
+        run: bash scripts/check_wal_append_footer.sh
+      - name: Retain append-only WAL footer controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-append-footer-controls
+          path: ${{ runner.temp }}/wal-append-footer/
+          if-no-files-found: warn
+
       - name: Dump log dispatch precedes page preparation
         timeout-minutes: 10
         run: |
