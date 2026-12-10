@@ -5901,6 +5901,27 @@ fn collect_command_index_items_for(
     end_routing_bucket: u32,
     only: Option<(&str, Option<&str>)>,
 ) -> Vec<crate::index_log::IndexItem> {
+    collect_index_items_for_filed_bucket(
+        shard, command_keys, start_routing_bucket, end_routing_bucket, only, None,
+    )
+}
+
+fn collect_bucket_dump_index_items(
+    shard: &ShardState,
+    routing_bucket: u32,
+    keys: &[String],
+) -> Vec<crate::index_log::IndexItem> {
+    collect_index_items_for_filed_bucket(shard, keys, 0, 0, None, Some(routing_bucket))
+}
+
+fn collect_index_items_for_filed_bucket(
+    shard: &ShardState,
+    command_keys: &[String],
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    only: Option<(&str, Option<&str>)>,
+    filed_bucket: Option<u32>,
+) -> Vec<crate::index_log::IndexItem> {
     use std::collections::BTreeSet;
     // A REMOVAL THAT NAMES ITS ELEMENT STATES NO ROW, so nothing below can emit one. Every block of
     // the object is filtered out when a name is asked for (see the filter in the walk), and the
@@ -5921,10 +5942,12 @@ fn collect_command_index_items_for(
     let Some(shard_id) = shard.shard_id() else {
         return Vec::new();
     };
-    let buckets: BTreeSet<u32> = keys
-        .iter()
-        .map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
-        .collect();
+    let buckets: BTreeSet<u32> = match filed_bucket {
+        Some(bucket) => BTreeSet::from([bucket]),
+        None => keys.iter()
+            .map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
+            .collect(),
+    };
     // THE IDENTITY COMES FROM BESIDE THE BLOCK, AND THE INVERSION IS HOISTED OUT OF THE WALK.
     //
     // Every row below states an object key and an object id derived from it. The entry is losing

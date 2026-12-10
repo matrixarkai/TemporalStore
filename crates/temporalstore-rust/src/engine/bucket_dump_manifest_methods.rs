@@ -374,13 +374,14 @@ pub(super) fn build_bucket_dump(
     routing_bucket: u32,
     dumped_wal_sequence: u64,
     keys: &[String],
-    start: u32,
-    end: u32,
+    _start: u32,
+    _end: u32,
 ) -> crate::index_log::BucketDump {
     crate::index_log::BucketDump {
         routing_bucket,
         dumped_wal_sequence,
-        items: super::collect_command_index_items(state, keys, start, end),
+        // The record owns this captured filing, not a later key-to-range projection.
+        items: super::collect_bucket_dump_index_items(state, routing_bucket, keys),
         key_states: {
             // AND EVERY ELEMENT ROW OF EACH CONTAINER KEY. The fold restores a
             // hash's fields and a set's, sorted set's or list's members from the
@@ -3327,6 +3328,94 @@ mod selected_retirement_tests {
         assert!(!selected_retirement_objects(&snapshot, &BTreeSet::from([7])).contains(&object));
         assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([7, 19])).contains(&object));
         assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([63])).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod filed_record_tests {
+    use super::*;
+
+    fn key_at(bucket: u32, label: &str) -> String {
+        (0..10_000).map(|index| format!("dump-filed-{label}-{index}"))
+            .find(|key| super::super::hashing::block_routing_bucket(key, 0, 63) == bucket).unwrap()
+    }
+
+    fn source(root: &Path) -> (TemporalEngine, [String; 3]) {
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+        );
+        assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, table_name: "dump-filed".into(), shard_uri: "local://dump-filed/1".into(),
+            start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+            load_version: 1, local_node_id: Some(1),
+        }).status.ok);
+        let keys = [key_at(7, "string"), key_at(7, "hash"), key_at(19, "peer")];
+        for (key, value) in [(&keys[0], 11), (&keys[2], 12)] {
+            assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: key.clone(), value: vec![value; 64] },
+            }).status.ok);
+        }
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::HashSet { key: keys[1].clone(), field: "field".into(), value: vec![13; 64] },
+        }).status.ok);
+        (engine, keys)
+    }
+
+    #[test]
+    fn a_dump_record_uses_captured_filing_when_a_later_range_routes_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, keys) = source(dir.path());
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let selected = state.dirty_objects.keys_in_bucket(7);
+            assert!(selected.contains(&keys[0]) && selected.contains(&keys[1]));
+            assert!(!selected.contains(&keys[2]));
+            let anchor = state.checkpoint_wal_sequence().unwrap();
+            let original = build_bucket_dump(state, 7, anchor, &selected, 0, 63);
+            assert!(original.items.iter().any(|item| item.object_key.as_ref() == keys[0]
+                && item.model_id == "string" && item.entry.is_some()));
+            assert!(original.items.iter().any(|item| item.object_key.as_ref() == keys[1]
+                && item.model_id == "hash" && item.entry.is_some()));
+            let later_range = build_bucket_dump(state, 7, anchor, &selected, 64, 127);
+            assert_eq!(serde_json::to_vec(&later_range).unwrap(), serde_json::to_vec(&original).unwrap());
+            assert!(later_range.items.iter().all(|item| item.routing_bucket == 7));
+            assert!(super::super::collect_command_index_items(state, &selected, 64, 127).is_empty(),
+                "ordinary command deltas must retain their requested-range selection");
+        });
+        let read = engine.execute(ExecuteRequest { shard_id: 1,
+            command: Command::HashGet { key: keys[1].clone(), field: "field".into() },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![13; 64]) });
+    }
+
+    #[test]
+    fn dump_items_do_not_include_a_peer_bucket_named_in_the_key_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, keys) = source(dir.path());
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let command = super::super::collect_command_index_items(state, &keys, 0, 63);
+            assert!(command.iter().any(|item| item.routing_bucket == 7));
+            assert!(command.iter().any(|item| item.routing_bucket == 19));
+            let selected = super::super::collect_bucket_dump_index_items(state, 7, &keys);
+            assert!(!selected.is_empty());
+            assert!(selected.iter().all(|item| item.routing_bucket == 7 && item.object_key.as_ref() != keys[2]));
+            assert!(selected.iter().any(|item| item.object_key.as_ref() == keys[0]));
+            assert!(selected.iter().any(|item| item.object_key.as_ref() == keys[1]));
+        });
+    }
+
+    #[test]
+    fn an_absent_dump_bucket_cannot_borrow_a_keys_other_filing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, keys) = source(dir.path());
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            assert!(!state.bucket_index.bucket_map.contains_key(&63));
+            assert!(!super::super::collect_command_index_items(state, &keys, 0, 63).is_empty());
+            assert!(super::super::collect_bucket_dump_index_items(state, 63, &keys).is_empty());
+        });
     }
 }
 
