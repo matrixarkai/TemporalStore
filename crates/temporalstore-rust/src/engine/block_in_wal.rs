@@ -1116,6 +1116,14 @@ pub(super) fn has_registrations(
     logical || physical::has_entries(block_store, shard_id)
 }
 
+/// Try-only admission; an unknown answer cannot qualify the selected capture.
+pub(super) fn try_has_physical_registrations(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+) -> Option<bool> {
+    physical::try_has_entries(block_store, shard_id)
+}
+
 /// A false answer makes the physical retirement pass empty. Unknown keeps the pass.
 pub(super) fn has_physical_registrations(
     block_store: &crate::block_store::BlockStore,

@@ -10,11 +10,28 @@ mod selected_dump_record_capture;
 #[path = "selected_dump_wal_rows.rs"]
 mod selected_dump_wal_rows;
 
+/// Both capture forms join the same durable-record and conditional-clear protocol.
+struct CompletingDumpCapture<'a> {
+    shard_id: ShardId,
+    owner: &'a shard_guard::ShardHandle,
+    publication: &'a checkpoint_publication::CheckpointPublication,
+    captured_growth: &'a Option<crate::wal::WalDumpFence>,
+    manifest: &'a BucketDumpManifest,
+    captured_wal_floor: Option<u64>,
+    image_wal_anchor: Option<u64>,
+    empty_owners: &'a qualified_empty_owners::Prepared,
+    bucket_dumps: Vec<crate::index_log::BucketDump>,
+    bulk_capture: bool,
+    mark_items_dumped: bool,
+}
+
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DUMP_WAL_INVENTORY_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     static DUMP_FLOOR_IMAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FORCE_FULL_COMPLETING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SELECTED_COMPLETING_CAPTURE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn captured_dump_wal_floor(
@@ -826,6 +843,23 @@ impl TemporalEngine {
         } else {
             self.index_log_store.stats_without_rescan(shard_id).last_sequence
         };
+        if let Some(mark_items_dumped) = completion.filter(|_| !bulk_capture && !selected_buckets.is_empty()) {
+            #[cfg(test)]
+            let force_full = FORCE_FULL_COMPLETING_CAPTURE.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let force_full = false;
+            if !force_full {
+                // Only capture eligibility falls back. A frame or recipient refusal after
+                // admission propagates, leaving the original dirty work for a retry.
+                if let Ok(capture) = self.capture_retained_string_dump_records_for_owner(&owner, &selected_buckets) {
+                    #[cfg(test)]
+                    SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(|count| count.set(count.get() + 1));
+                    return capture.complete_retained_strings(
+                        self, index_log_sequence, mark_items_dumped, request_wal_commit, &mut dump_phases,
+                    );
+                }
+            }
+        }
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
             let publication = self.shards.with_handle_state(&owner, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
@@ -980,50 +1014,9 @@ impl TemporalEngine {
         // while the barrier runs; capturing afterwards could publish data it did not cover.
         // Preparation can advance the capture beyond the early request. Queue that exact
         // final cut before waiting on pages; the durable join below remains mandatory.
-        if request_wal_commit && request_before_pages {
-            self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
-        }
-        dump_phases.enter("dump: block store sync_durable");
-        #[cfg(test)]
-        super::writer_stall_probe::set_phase("dump: block store sync_durable");
-        // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
-        self.block_store.sync_durable_shard(shard_id).map_err(|err| {
-            Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
-        })?;
-        dump_phases.enter("dump: wal flush");
-        #[cfg(test)]
-        super::writer_stall_probe::set_phase("dump: wal flush");
-        // THE LOG IS DURABLE UP TO WHAT THE IMAGE COVERS, NOT UP TO ITS TAIL. The record published
-        // below claims the log records at or below the image's anchor, and only those; a record
-        // after the anchor is replayed from the log, so its durability is its writer's business.
-        //
-        // This used to flush the whole tail: it waited for any group write in flight, then synced
-        // the active piece while holding the group-commit lock every writer on the shard needs.
-        // Under load that wait and that sync were most of a dump's time (85% of the capture in a
-        // 100k run), and the writers stalled behind it.
-        //
-        // The barrier joins the ordinary group commit. A synchronous write is durable before it
-        // is acknowledged, but it is applied before that -- under the shard lock, with its barrier
-        // after the lock is released -- so the anchor can be a record whose group write is still
-        // in flight. The barrier then waits for that write and syncs nothing of its own. When
-        // everything up to the anchor is already durable it returns at once.
-        #[cfg(test)]
-        let (skip_barrier, sync_the_tail) = (
-            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
-            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
-        );
-        #[cfg(not(test))]
-        let (skip_barrier, sync_the_tail) = (false, false);
-        if sync_the_tail {
-            self.wal_store.flush(shard_id).map(|_| ())
-        } else if skip_barrier {
-            Ok(())
-        } else {
-            self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
-        }
-        .map_err(|err| {
-            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
-        })?;
+        self.join_captured_dump_recipients(
+            shard_id, image_wal_anchor, request_wal_commit, request_before_pages, &mut dump_phases,
+        )?;
         // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
         // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
         // every resident entry's log frame -- used to be charged to it, so a round dominated by the
@@ -1237,120 +1230,240 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("after the dump (rest of the round)");
         if let Some(mark_items_dumped) = completion {
-            // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
-            // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
-            // is retried; after the clear it would leave them clean with no record, and the next dump's
-            // frontier would let the log behind them go. A record for a bucket the clear then skips
-            // (its generation moved) is harmless: a record is authoritative as of its stamp and the
-            // bucket is recorded again later. An owner already superseded appends nothing: its stamp is old
-            // and would fold after the newer owner's records. The check is made outside the hold, so an
-            // owner superseded between the check and the append can still append one such record.
-            #[cfg(test)]
-            let defer_records = SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get)
-                || DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT.with(std::cell::Cell::get);
-            #[cfg(not(test))]
-            let defer_records = false;
-            #[cfg(test)]
-            let append_fails = DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(std::cell::Cell::get);
-            #[cfg(test)]
-            let append_after_the_clear = DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(std::cell::Cell::get);
-            #[cfg(not(test))]
-            let append_after_the_clear = false;
-            let mut bucket_records_durable = false;
-            let deferred_records = if defer_records || append_after_the_clear {
-                Some(bucket_dumps)
-            } else {
-                if !bucket_dumps.is_empty() && publication.is_completed_for_captured_owner() {
-                    #[cfg(test)]
-                    if append_fails {
-                        return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
-                    }
-                    let records_appended = bucket_dumps.len();
-                    let sequences = self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
-                        Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
-                    })?;
-                    bucket_records_durable = sequences.len() == records_appended
-                        && sequences.iter().all(|sequence| *sequence > 0);
-                    tracing::debug!(shard_id, records_appended, "dump: records appended before the clear");
+            self.finish_completing_dump_records(CompletingDumpCapture {
+                shard_id, owner: &owner, publication: &publication,
+                captured_growth: &captured_growth, manifest: &manifest,
+                captured_wal_floor, image_wal_anchor, empty_owners: &empty_owners,
+                bucket_dumps, bulk_capture, mark_items_dumped,
+            })?;
+
+        }
+        Ok(manifest)
+    }
+
+    fn join_captured_dump_recipients(
+        &self,
+        shard_id: ShardId,
+        image_wal_anchor: Option<u64>,
+        request_wal_commit: bool,
+        request_before_pages: bool,
+        dump_phases: &mut DumpPhases,
+    ) -> Result<(), Status> {
+        if request_wal_commit && request_before_pages {
+            self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
+        }
+        dump_phases.enter("dump: block store sync_durable");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: block store sync_durable");
+        // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
+        self.block_store.sync_durable_shard(shard_id).map_err(|err| {
+            Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
+        })?;
+        dump_phases.enter("dump: wal flush");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: wal flush");
+        // THE LOG IS DURABLE UP TO WHAT THE IMAGE COVERS, NOT UP TO ITS TAIL. The record published
+        // below claims the log records at or below the image's anchor, and only those; a record
+        // after the anchor is replayed from the log, so its durability is its writer's business.
+        //
+        // This used to flush the whole tail: it waited for any group write in flight, then synced
+        // the active piece while holding the group-commit lock every writer on the shard needs.
+        // Under load that wait and that sync were most of a dump's time (85% of the capture in a
+        // 100k run), and the writers stalled behind it.
+        //
+        // The barrier joins the ordinary group commit. A synchronous write is durable before it
+        // is acknowledged, but it is applied before that -- under the shard lock, with its barrier
+        // after the lock is released -- so the anchor can be a record whose group write is still
+        // in flight. The barrier then waits for that write and syncs nothing of its own. When
+        // everything up to the anchor is already durable it returns at once.
+        #[cfg(test)]
+        let (skip_barrier, sync_the_tail) = (
+            SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get),
+            DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get),
+        );
+        #[cfg(not(test))]
+        let (skip_barrier, sync_the_tail) = (false, false);
+        if sync_the_tail {
+            self.wal_store.flush(shard_id).map(|_| ())
+        } else if skip_barrier {
+            Ok(())
+        } else {
+            self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
+        }
+        .map_err(|err| {
+            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
+        })?;
+        Ok(())
+    }
+
+    fn finish_completing_dump_records(&self, capture: CompletingDumpCapture<'_>) -> Result<(), Status> {
+        let CompletingDumpCapture { shard_id, owner, publication, captured_growth, manifest,
+            captured_wal_floor, image_wal_anchor, empty_owners, bucket_dumps,
+            bulk_capture, mark_items_dumped } = capture;
+        // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
+        // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
+        // is retried; after the clear it would leave them clean with no record, and the next dump's
+        // frontier would let the log behind them go. A record for a bucket the clear then skips
+        // (its generation moved) is harmless: a record is authoritative as of its stamp and the
+        // bucket is recorded again later. An owner already superseded appends nothing: its stamp is old
+        // and would fold after the newer owner's records. The check is made outside the hold, so an
+        // owner superseded between the check and the append can still append one such record.
+        #[cfg(test)]
+        let defer_records = SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get)
+            || DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let defer_records = false;
+        #[cfg(test)]
+        let append_fails = DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(std::cell::Cell::get);
+        #[cfg(test)]
+        let append_after_the_clear = DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let append_after_the_clear = false;
+        let mut bucket_records_durable = false;
+        let deferred_records = if defer_records || append_after_the_clear {
+            Some(bucket_dumps)
+        } else {
+            if !bucket_dumps.is_empty() && publication.is_completed_for_captured_owner() {
+                #[cfg(test)]
+                if append_fails {
+                    return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                 }
-                None
-            };
-            #[cfg(test)]
-            BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
-                let hook = cell.borrow_mut().take();
-                if let Some(hook) = hook { hook(); }
-            });
-            // Through the shard lock's writer, so the gauges publish the buckets this clears.
-            let (retired_owners, recorded_frontier) = self.shards.with_handle_state_mut(&owner, |state| {
-                let Some(shard) = state else { return (Vec::new(), None); };
-                if !publication.is_completed_for_captured_owner() {
+                let records_appended = bucket_dumps.len();
+                let sequences = self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                    Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
+                })?;
+                bucket_records_durable = sequences.len() == records_appended
+                    && sequences.iter().all(|sequence| *sequence > 0);
+                tracing::debug!(shard_id, records_appended, "dump: records appended before the clear");
+            }
+            None
+        };
+        #[cfg(test)]
+        BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        // Through the shard lock's writer, so the gauges publish the buckets this clears.
+        let (retired_owners, recorded_frontier) = self.shards.with_handle_state_mut(&owner, |state| {
+            let Some(shard) = state else { return (Vec::new(), None); };
+            if !publication.is_completed_for_captured_owner() {
+                return (Vec::new(), None);
+            }
+            // The exported bulk image can trail the owner's current pending work.
+            // Its generation match cannot authorize clearing work outside that image.
+            let bulk_tail = if bulk_capture {
+                let Some(anchor) = image_wal_anchor else { return (Vec::new(), None); };
+                if shard.checkpoint_wal_sequence() != Some(anchor) {
                     return (Vec::new(), None);
                 }
-                // The exported bulk image can trail the owner's current pending work.
-                // Its generation match cannot authorize clearing work outside that image.
-                let bulk_tail = if bulk_capture {
-                    let Some(anchor) = image_wal_anchor else { return (Vec::new(), None); };
-                    if shard.checkpoint_wal_sequence() != Some(anchor) {
-                        return (Vec::new(), None);
+                let tail = self.wal_store.stats_without_rescan(shard_id).last_sequence;
+                if tail != anchor { return (Vec::new(), None); }
+                Some(tail)
+            } else { None };
+            let retired = empty_owners.retire_matching(shard);
+            // A refused empty-owner proposal retains all its claims and deletion IDs.
+            self.clear_dumped_bucket_dirty_state_for_owner_except(shard, &manifest, &empty_owners.ids);
+            if mark_items_dumped
+                && bulk_tail.unwrap_or_else(|| {
+                    self.wal_store.stats_without_rescan(shard_id).last_sequence
+                }) == wal_sequence
+            {
+                shard.mark_items_dumped();
+            }
+            // The frontier the clear above just recorded: the ONE computation, handed out so
+            // it can be made durable after this hold is released.
+            (retired, shard.dumped_log_frontier)
+        });
+        drop(retired_owners);
+        // THE DUMPED LOG ID, MADE DURABLE: one meta record in the shard's index log, appended
+        // after the dump's blocks and manifest are durable and outside the shard's write hold.
+        // A frontier the claims could not answer is not recorded; the last one recorded stays,
+        // and it is below every record a bucket still dirty now has written.
+        if let Some(frontier) = recorded_frontier {
+            #[cfg(test)]
+            if SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get) {
+                return Ok(());
+            }
+            // THE BASE IMAGE IS THE DURABLE STATE A LOAD STARTS FROM, so it is made durable here,
+            // and the recorded frontier is capped by exactly the bytes that were: no higher than
+            // their replay anchor, and below the oldest log record they still name. Truncation
+            // is bounded by this frontier, so a crash that brings back these bytes finds every
+            // record they need to replay or to read.
+            // A DUMP WRITES NO BASE. What it dumped is in its bucket records, which the load folds
+            // and the index collector keeps; the recorded frontier is the dumped log id, capped by
+            // the oldest log record the captured state still names (below), which covers every
+            // value the records leave in the log.
+            // THE LOG FLOOR. A bucket record can name a value that is still log-resident (a
+            // value-once string or hash the dump did not move), and the base no longer bounds
+            // the frontier, so this term is what keeps a trim off those records: the captured
+            // state is the whole shard, and every placement a folded record names that no newer
+            // record supersedes is still named by it.
+            #[cfg(test)]
+            let captured_wal_floor =
+                if DROP_THE_CAPTURED_LOG_FLOOR.with(std::cell::Cell::get) { None } else { captured_wal_floor };
+            // AND NEVER PAST WHAT THE DUMP CAPTURED. The frontier comes from the claims at the
+            // clear, which runs after the capture: a write landing between the two is in no
+            // record, so a frontier above the capture's own position would let the log be trimmed
+            // past it. The dumped log id is where the dump started.
+            // An unknown capture position blocks the trim, as the records it wrote say 0.
+            let capture_cap = image_wal_anchor.unwrap_or(0);
+            let wal_sequence = frontier.wal_sequence
+                .min(capture_cap)
+                .min(captured_wal_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
+            // The dumped buckets' own records, then the meta: the order the storage manager
+            // keeps, each slot's index record before the dumped log id.
+            if let Some(bucket_dumps) = deferred_records {
+                #[cfg(test)]
+                if append_fails {
+                    return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
+                }
+                self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                    Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
+                })?;
+            }
+            tracing::debug!(
+                shard_id,
+                frontier = "recorded",
+                recorded_wal_sequence = wal_sequence,
+                claims_frontier_wal_sequence = frontier.wal_sequence,
+                "dump: records appended"
+            );
+            let published = self.checkpoint_publications.publish_dump_frontier(&publication, || {
+                let (sequence, root) = self.index_log_store.set_dumped_frontier_for_gc(
+                    shard_id, wal_sequence, frontier.index_log_sequence,
+                ).map_err(|err| std::io::Error::other(err.to_string()))?;
+                // Both bucket records and the frontier are durable. This callback already
+                // fences the captured owner, and runs outside the shard state guard.
+                if !bulk_capture && bucket_records_durable {
+                    if let Some(growth) = &captured_growth {
+                        #[cfg(test)]
+                        BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
+                            let hook = cell.borrow_mut().take();
+                            if let Some(hook) = hook { hook(); }
+                        });
+                        self.wal_store.mark_dumped_through(growth);
                     }
-                    let tail = self.wal_store.stats_without_rescan(shard_id).last_sequence;
-                    if tail != anchor { return (Vec::new(), None); }
-                    Some(tail)
-                } else { None };
-                let retired = empty_owners.retire_matching(shard);
-                // A refused empty-owner proposal retains all its claims and deletion IDs.
-                self.clear_dumped_bucket_dirty_state_for_owner_except(shard, &manifest, &empty_owners.ids);
-                if mark_items_dumped
-                    && bulk_tail.unwrap_or_else(|| {
-                        self.wal_store.stats_without_rescan(shard_id).last_sequence
-                    }) == wal_sequence
-                {
-                    shard.mark_items_dumped();
                 }
-                // The frontier the clear above just recorded: the ONE computation, handed out so
-                // it can be made durable after this hold is released.
-                (retired, shard.dumped_log_frontier)
-            });
-            drop(retired_owners);
-            // THE DUMPED LOG ID, MADE DURABLE: one meta record in the shard's index log, appended
-            // after the dump's blocks and manifest are durable and outside the shard's write hold.
-            // A frontier the claims could not answer is not recorded; the last one recorded stays,
-            // and it is below every record a bucket still dirty now has written.
-            if let Some(frontier) = recorded_frontier {
-                #[cfg(test)]
-                if SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get) {
-                    return Ok(manifest);
-                }
-                // THE BASE IMAGE IS THE DURABLE STATE A LOAD STARTS FROM, so it is made durable here,
-                // and the recorded frontier is capped by exactly the bytes that were: no higher than
-                // their replay anchor, and below the oldest log record they still name. Truncation
-                // is bounded by this frontier, so a crash that brings back these bytes finds every
-                // record they need to replay or to read.
-                // A DUMP WRITES NO BASE. What it dumped is in its bucket records, which the load folds
-                // and the index collector keeps; the recorded frontier is the dumped log id, capped by
-                // the oldest log record the captured state still names (below), which covers every
-                // value the records leave in the log.
-                // THE LOG FLOOR. A bucket record can name a value that is still log-resident (a
-                // value-once string or hash the dump did not move), and the base no longer bounds
-                // the frontier, so this term is what keeps a trim off those records: the captured
-                // state is the whole shard, and every placement a folded record names that no newer
-                // record supersedes is still named by it.
-                #[cfg(test)]
-                let captured_wal_floor =
-                    if DROP_THE_CAPTURED_LOG_FLOOR.with(std::cell::Cell::get) { None } else { captured_wal_floor };
-                // AND NEVER PAST WHAT THE DUMP CAPTURED. The frontier comes from the claims at the
-                // clear, which runs after the capture: a write landing between the two is in no
-                // record, so a frontier above the capture's own position would let the log be trimmed
-                // past it. The dumped log id is where the dump started.
-                // An unknown capture position blocks the trim, as the records it wrote say 0.
-                let capture_cap = image_wal_anchor.unwrap_or(0);
-                let wal_sequence = frontier.wal_sequence
-                    .min(capture_cap)
-                    .min(captured_wal_floor.map_or(u64::MAX, |floor| floor.saturating_sub(1)));
-                // The dumped buckets' own records, then the meta: the order the storage manager
-                // keeps, each slot's index record before the dumped log id.
-                if let Some(bucket_dumps) = deferred_records {
-                    #[cfg(test)]
+                Ok((sequence, root))
+            }).map_err(|err| Status::error("slot_dump_failed", format!(
+                "dumped frontier could not be recorded in the index log: {err}"
+            )))?;
+            if published.is_none() {
+                // Preserve the old conservative record path after an unrelated publication;
+                // it must not confer a new owner/root authority from the old capture.
+                self.index_log_store.set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
+                    .map_err(|err| Status::error("slot_dump_failed", format!(
+                        "dumped frontier could not be recorded in the index log: {err}"
+                    )))?;
+            }
+        } else {
+            // NO FRONTIER ANSWERED: the records were appended before the clear (above), so they
+            // are written whatever the claims could say. The frontier stays unrecorded; the last
+            // one recorded stands. Only the planted old order defers them to here, and only the
+            // plant that appends after the clear writes them now.
+            #[cfg(test)]
+            if let Some(bucket_dumps) = deferred_records {
+                if append_after_the_clear && !bucket_dumps.is_empty() {
                     if append_fails {
                         return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                     }
@@ -1358,63 +1471,12 @@ impl TemporalEngine {
                         Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                     })?;
                 }
-                tracing::debug!(
-                    shard_id,
-                    frontier = "recorded",
-                    recorded_wal_sequence = wal_sequence,
-                    claims_frontier_wal_sequence = frontier.wal_sequence,
-                    "dump: records appended"
-                );
-                let published = self.checkpoint_publications.publish_dump_frontier(&publication, || {
-                    let (sequence, root) = self.index_log_store.set_dumped_frontier_for_gc(
-                        shard_id, wal_sequence, frontier.index_log_sequence,
-                    ).map_err(|err| std::io::Error::other(err.to_string()))?;
-                    // Both bucket records and the frontier are durable. This callback already
-                    // fences the captured owner, and runs outside the shard state guard.
-                    if !bulk_capture && bucket_records_durable {
-                        if let Some(growth) = &captured_growth {
-                            #[cfg(test)]
-                            BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
-                                let hook = cell.borrow_mut().take();
-                                if let Some(hook) = hook { hook(); }
-                            });
-                            self.wal_store.mark_dumped_through(growth);
-                        }
-                    }
-                    Ok((sequence, root))
-                }).map_err(|err| Status::error("slot_dump_failed", format!(
-                    "dumped frontier could not be recorded in the index log: {err}"
-                )))?;
-                if published.is_none() {
-                    // Preserve the old conservative record path after an unrelated publication;
-                    // it must not confer a new owner/root authority from the old capture.
-                    self.index_log_store.set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)
-                        .map_err(|err| Status::error("slot_dump_failed", format!(
-                            "dumped frontier could not be recorded in the index log: {err}"
-                        )))?;
-                }
-            } else {
-                // NO FRONTIER ANSWERED: the records were appended before the clear (above), so they
-                // are written whatever the claims could say. The frontier stays unrecorded; the last
-                // one recorded stands. Only the planted old order defers them to here, and only the
-                // plant that appends after the clear writes them now.
-                #[cfg(test)]
-                if let Some(bucket_dumps) = deferred_records {
-                    if append_after_the_clear && !bucket_dumps.is_empty() {
-                        if append_fails {
-                            return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
-                        }
-                        self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
-                            Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
-                        })?;
-                    }
-                }
-                #[cfg(not(test))]
-                let _ = deferred_records;
-                tracing::debug!(shard_id, frontier = "not answered by the claims", "dump: frontier not recorded");
             }
+            #[cfg(not(test))]
+            let _ = deferred_records;
+            tracing::debug!(shard_id, frontier = "not answered by the claims", "dump: frontier not recorded");
         }
-        Ok(manifest)
+        Ok(())
     }
 
     /// Derive a transfer image from a committed local dump. The sender must keep

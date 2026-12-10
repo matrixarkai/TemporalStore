@@ -10,6 +10,7 @@ use super::super::storage_bucket_internals::{LiveBlockEntry, ModelWalkTally};
 pub(super) enum SelectedWalRowsUnavailable {
     CrossBucketReference,
     UnverifiedStringRows,
+    RecordedStringProjection,
 }
 
 pub(super) struct SelectedWalRows {
@@ -39,6 +40,93 @@ fn named_rows<V: Clone>(
 }
 
 impl SelectedWalRows {
+    /// Restrict only this private proof input, never the serving index or a full image.
+    pub(super) fn restrict_to_recorded_strings(
+        &mut self,
+        records: &[crate::index_log::BucketDump],
+    ) -> Result<(), SelectedWalRowsUnavailable> {
+        let keys: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
+            .filter(|item| item.model_id == "string" && item.entry.as_ref()
+                .is_some_and(|entry| entry.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
+            .map(|item| Arc::clone(&item.object_key)).collect();
+        if keys.is_empty() { return Err(SelectedWalRowsUnavailable::RecordedStringProjection); }
+        self.entries.retain(|entry| keys.contains(&entry.object_key));
+        let captured: BTreeSet<_> = self.entries.iter().map(|entry| Arc::clone(&entry.object_key)).collect();
+        if captured != keys { return Err(SelectedWalRowsUnavailable::RecordedStringProjection); }
+        let addresses = self.entries.iter()
+            .map(|entry| entry.filed_bucket().map(|bucket| (bucket, live_block_key(&entry.address))))
+            .collect::<Option<BTreeSet<_>>>()
+            .ok_or(SelectedWalRowsUnavailable::RecordedStringProjection)?;
+        let placements: BTreeSet<_> = self.entries.iter().flat_map(|entry| {
+            let object = expected_live_block_object_id(self.shard, entry);
+            [block_in_wal::wal_resident_key(object, None),
+                block_in_wal::wal_resident_address_key(object, live_block_key(&entry.address))]
+        }).collect();
+        // These cloned block maps have no serving observer. Retention accounting below
+        // belongs solely to the default, detached proof fragment.
+        let index = &mut self.rows.bucket_index;
+        let (buckets, live) = (&mut index.bucket_map, &mut index.block_slab_live);
+        let bucket_ids: Vec<_> = buckets.keys().copied().collect();
+        for bucket in bucket_ids {
+            let Some(mut node) = buckets.get_mut(&bucket) else { continue; };
+            node.block_index.retain(live, super::super::state::StaleCause::Removed,
+                |_, block| addresses.contains(&(bucket, live_block_key(&block.address))));
+            // Keep the original object-slot ordinals. This fragment omits clean
+            // blocks, not the filing coordinates its retained blocks still use.
+        }
+        index.objects = index.objects.iter().filter_map(|(kind, table)| {
+            let kept = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+            (!kept.is_empty()).then_some((*kind, kept))
+        }).collect();
+        index.object_block_lookup = index.object_block_lookup.capture_for_keys(&keys);
+        self.rows.wal_resident_blocks.retain(|key, _| placements.contains(key));
+        self.rows.seen = named_rows(&self.rows.seen, &keys);
+        self.rows.buckets = named_rows(&self.rows.buckets, &keys);
+        self.rows.control_state_changes = named_rows(&self.rows.control_state_changes, &keys);
+        self.rows.control_state_selection = named_rows(&self.rows.control_state_selection, &keys);
+        self.rows.side_tables = self.rows.side_tables.iter()
+            .map(|(kind, table)| (*kind, table.capture_for_keys(&keys))).collect();
+        Ok(())
+    }
+
+    pub(super) fn completing_report_parts(
+        &self,
+        metadata: super::super::storage_reporting::BucketSummaryMetadata,
+        selected: &BTreeSet<u32>,
+    ) -> (Vec<BucketStorageSummary>, StorageObjectLifecycleReport) {
+        let (start, end) = self.rows.routing_range();
+        let mut lifecycle = ObjectLifecycleAccumulator::default();
+        for entry in &self.entries { lifecycle.observe(self.shard, entry); }
+        let lifecycle = lifecycle.finish(&self.rows, selected,
+            |key| super::super::hashing::block_routing_bucket(key, start, end));
+        (metadata.summaries_from_entries(start, end, &self.entries), lifecycle)
+    }
+
+    pub(super) fn only_retained_strings(&self, nodes: &[(u32, BucketNode)]) -> bool {
+        if self.entries.is_empty() || self.entries.iter().any(|entry| entry.deleted
+            || entry.kind.as_str() != "string"
+            || entry.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
+        {
+            return false;
+        }
+        if self.rows.bucket_index.objects.iter().any(|(kind, table)|
+            *kind != super::super::storage_bucket_internals::StoredModelKind::String && !table.is_empty())
+            || !self.rows.bucket_index.hashes.is_empty() || !self.rows.bucket_index.sets.is_empty()
+            || !self.rows.bucket_index.zsets.is_empty() || !self.rows.bucket_index.lists.is_empty()
+        {
+            return false;
+        }
+        let retained: std::collections::HashSet<_> = self.entries.iter()
+            .map(|entry| expected_live_block_object_id(self.shard, entry)).collect();
+        nodes.iter().all(|(_, node)| !node.deleted() && !node.loading()
+            && !node.block_index.is_empty() && node.deleted_object_index.is_empty()
+            && node.tombstone_elements.is_empty()
+            && node.object_index.iter().all(|object| retained.contains(object))
+            && node.block_index.values().all(|block| !block.deleted()
+                && block.model_id().as_str() == "string"
+                && block.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
+    }
+
     /// The caller holds the captured serving owner. No frame or file is read here.
     pub(super) fn capture(
         shard: ShardId,

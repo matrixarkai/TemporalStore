@@ -383,6 +383,13 @@ fn retained_frame_folds(
     retained
 }
 
+/// Try-only capture admission. Busy or poisoned state cannot certify an empty registry.
+pub(super) fn try_has_entries(blocks: &crate::block_store::BlockStore, shard: ShardId) -> Option<bool> {
+    let Some(cell) = cell(blocks.store_id(), shard) else { return Some(false); };
+    let state = cell.try_lock().ok()?;
+    Some(state.len != 0)
+}
+
 /// Whether this shard has any physical registration. The same test `retirements` opens with: when
 /// this is false it returns nothing, so a caller may skip the walk it would otherwise run first.
 /// A poisoned lock reads as "yes", which keeps the walk.
