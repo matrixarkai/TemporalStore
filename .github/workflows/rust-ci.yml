@@ -643,6 +643,32 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Dump log dispatch precedes page preparation
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          i=0
+          for selector in \
+            wal::dump_commit_request_tests::a_dump_requests_its_log_before_preparing_container_pages \
+            wal::dump_commit_request_tests::a_real_log_open_failure_after_page_sync_cannot_publish_the_dump \
+            wal::dump_commit_request_tests::a_page_cursor_failure_after_log_completion_cannot_publish_the_dump
+          do
+            i=$((i + 1))
+            cargo test --release -p temporalstore-rust --lib "$selector" -- --exact --test-threads=1 2>&1 | tee "/tmp/dump-prework-$i.log"
+            test "$(grep -c '^running 1 test$' "/tmp/dump-prework-$i.log")" = 1
+            grep -Fx "test $selector ... ok" "/tmp/dump-prework-$i.log"
+            test "$(grep -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "/tmp/dump-prework-$i.log")" = 1
+          done
+
+      - name: Retain Dump prework controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-prework-controls
+          path: /tmp/dump-prework-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Set up Python for multi-unit placement coverage
         id: placement-python
         uses: actions/setup-python@v5

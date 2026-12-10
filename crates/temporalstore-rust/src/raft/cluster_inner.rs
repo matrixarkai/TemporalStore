@@ -1201,32 +1201,6 @@ impl RaftClusterInner {
             .and_then(|membership| joint_majority_failure(&self.nodes, membership))
     }
 
-    pub(super) fn replication_quorum_progress(&self, index: u64) -> (usize, usize) {
-        let matched = |node: &RaftNode| {
-            if node.id == self.leader_id {
-                node_last_log_or_snapshot_index(node) >= index
-            } else {
-                node.pipeline_state.match_index >= index
-            }
-        };
-        if let Some(joint) = &self.joint_membership {
-            for voters in [&joint.old_voters, &joint.new_voters] {
-                let live = voters.iter()
-                    .filter_map(|id| self.nodes.get(id))
-                    .filter(|node| matched(node))
-                    .count();
-                let required = majority(voters.len());
-                if live < required {
-                    return (live, required);
-                }
-            }
-        }
-        let live = self.nodes.values()
-            .filter(|node| node.replica_role.participates_in_quorum() && matched(node))
-            .count();
-        (live, self.required_majority())
-    }
-
     pub(super) fn renew_leader_lease(&mut self) {
         self.leader_lease_deadline_ms = if self.config.lease_duration_ms == 0 {
             u64::MAX

@@ -595,6 +595,19 @@ impl TemporalEngine {
         // Summaries and physical coverage must describe the same captured image, including
         // when bulk export reads an older base instead of the live owner.
         let bulk_capture = bulk_ingest_mode();
+        #[cfg(test)]
+        let request_wal_commit = !SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get)
+            && !DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let request_wal_commit = true;
+        let request_before_pages = completion.is_some() && !bulk_capture;
+        if request_wal_commit && request_before_pages {
+            let prefix = owner.with_read(|state| state.and_then(ShardState::checkpoint_wal_sequence))
+                .unwrap_or(0);
+            self.wal_store.request_commit_barrier(shard_id, prefix);
+            #[cfg(test)]
+            crate::wal::dump_commit_request_tests::after_dump_dispatch_for_test();
+        }
         // THE DUMPED BUCKETS' LOG-RESIDENT CONTAINER ELEMENTS MOVE INTO BLOCKS FIRST, so the image
         // captured below names a block address for each of them, and the log record stops being
         // their only copy once this manifest is published. Only a completing dump moves, and only
@@ -654,14 +667,9 @@ impl TemporalEngine {
         #[cfg(test)]
         super::dump_growth_tests::after_capture()?;
         let image_wal_anchor = dump_index_state.applied_wal_sequence;
-        // Let the captured log prefix progress while preparing this image's metadata.
-        // Enqueueing is not completion; the exact barrier below still gates publication.
-        #[cfg(test)]
-        let request_wal_commit = !SKIP_THE_DUMP_LOG_BARRIER.with(std::cell::Cell::get)
-            && !DUMP_SYNCS_THE_WHOLE_LOG_TAIL.with(std::cell::Cell::get);
-        #[cfg(not(test))]
-        let request_wal_commit = true;
-        if request_wal_commit {
+        // Exports use their captured image's prefix. Completing Dumps already requested
+        // progress before page preparation; the final barrier still joins this image's cut.
+        if request_wal_commit && !request_before_pages {
             self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
             #[cfg(test)]
             crate::wal::dump_commit_request_tests::after_dump_dispatch_for_test();
