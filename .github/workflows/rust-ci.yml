@@ -923,6 +923,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Owned Dump frame decoding controls
+        timeout-minutes: 15
+        run: bash scripts/check_owned_dump_frames.sh
+
+      - name: Retain owned Dump frame decoding controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owned-dump-frame-decoding
+          path: ${{ runner.temp }}/owned-dump-frame-decoding/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Selected Dump capture input controls
         timeout-minutes: 20
         run: |

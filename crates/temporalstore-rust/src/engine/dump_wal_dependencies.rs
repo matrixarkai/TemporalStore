@@ -148,12 +148,12 @@ pub(super) fn verify_hot_tombstone(
     }
 }
 
-fn packed_hash_selectors(block: &crate::wal::StagedBlock)
+fn packed_hash_selectors(bytes: &[u8])
     -> Option<(String, BTreeSet<String>)>
 {
     use super::container_blocks::{decode_container_block, ContainerBlockDecode, ElementKeySpelling};
     let ContainerBlockDecode::Framed { spelling: ElementKeySpelling::Utf8, items, .. } =
-        decode_container_block(&block.bytes)
+        decode_container_block(bytes)
     else {
         return None;
     };
@@ -178,7 +178,7 @@ fn verify_dump_atomic_group(
     carrier_id: u64,
     carrier_end: crate::wal::ReplayPosition,
     carrier_bytes: &[u8],
-    carrier: &crate::wal::WriteAheadLogRecord,
+    carrier: &crate::wal_proto::DumpWalRecord,
     after_previous_group: Option<crate::wal::ReplayPosition>,
 ) -> Result<(u64, Vec<DumpWalFrameCommitment>), Status> {
     let bad = || Status::error(
@@ -639,7 +639,8 @@ impl PreparedDumpWal<'_> {
         let complete = store.visit_frames_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
                 let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
                 if *id != log_id { return Err(bad("resident frame is missing")); }
-                let record = crate::wal::decode_wal_line(&bytes)
+                let bytes = bytes::Bytes::from(bytes);
+                let record = crate::wal::decode_dump_wal_record(bytes.clone())
                     .map_err(|_| bad("resident frame does not decode"))?;
                 if record.shard_id != shard_id {
                     return Err(bad("resident frame belongs to another shard"));
@@ -675,7 +676,9 @@ impl PreparedDumpWal<'_> {
                         }
                     }
                 }
-                let bindings = block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
+                let bindings = block_in_wal::outcome_block_bindings_with(
+                    &record.outcomes, &record.staged_blocks, |block| (block.object_id, block.bytes.len()),
+                );
                 let outcomes = OutcomesByAddress::of(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
@@ -701,14 +704,14 @@ impl PreparedDumpWal<'_> {
                         }).count();
                         if matches != 1 || block.element_name.as_deref() != Some(name)
                             || !super::container_blocks::tombstone_block(kind, name)
-                                .is_some_and(|bytes| bytes == block.bytes)
+                                .is_some_and(|bytes| bytes.as_slice() == block.bytes.as_ref())
                         {
                             return Err(bad("resident tombstone has no exact WAL outcome and block"));
                         }
                         continue;
                     }
                     let packed = if *kind == "hash" && block.element_name.is_none() {
-                        Some(packed_hashes.entry(*row).or_insert_with(|| packed_hash_selectors(block))
+                        Some(packed_hashes.entry(*row).or_insert_with(|| packed_hash_selectors(&block.bytes))
                             .as_ref().ok_or_else(|| bad("invalid packed Hash field inventory"))?)
                     } else {
                         None
@@ -734,8 +737,9 @@ impl PreparedDumpWal<'_> {
                             && field.as_deref().is_some_and(|field| timestamps.contains(field))
                     } else { match packed {
                         Some((_, names)) => field.as_deref().is_some_and(|field| names.contains(field)),
-                        None => block_in_wal::block_has_exact_manifest_element(
-                            &record, block, kind, field.as_deref(),
+                        None => block_in_wal::block_has_exact_manifest_element_from_parts(
+                            &record.outcomes, block.object_id, &block.element_name, &block.bytes,
+                            kind, field.as_deref(),
                         ),
                     }};
                     let score = if *kind == "zset" {
