@@ -92,6 +92,15 @@ impl SlabLiveRow {
 }
 
 impl TemporalEngine {
+    #[cfg(test)]
+    pub(crate) fn forget_slab_live_tally_for_test(&self, shard_id: ShardId) -> bool {
+        self.shards.with_state_mut(shard_id, |state| {
+            let Some(state) = state else { return false; };
+            state.bucket_index.block_slab_live.forget_for_test();
+            true
+        })
+    }
+
     #[allow(dead_code)] // read by the compaction stage's drain-set choice once it decides from memory
     /// The sealed, owned, non-writer slabs of a shard with their live figures, from memory only.
     /// `None` on the same conditions as [`Self::storage_slab_figures_in_memory`]: the tally is not
