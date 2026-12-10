@@ -700,6 +700,36 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Dump captured state and retention floor controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          i=0
+          for selector in \
+            engine::state::checkpoint_capture::dump_recency_capture_tests::bucket_dump_capture_does_not_copy_read_recency_or_change_encoded_state \
+            engine::state::checkpoint_capture::dump_recency_capture_tests::bucket_dump_without_recency_keeps_real_model_and_wal_capture \
+            engine::bucket_dump_manifest_methods::wal_inventory_tests::a_completing_dump_reuses_its_verified_whole_image_floor \
+            engine::bucket_dump_manifest_methods::wal_inventory_tests::an_unproved_physical_dump_keeps_its_image_floor_scan \
+            engine::dump_wal_dependencies::tests::a_scoped_proof_reads_only_the_selected_buckets_frames_and_keeps_the_whole_floor \
+            engine::dump_wal_dependencies::tests::a_scoped_proof_still_refuses_a_replaced_frame_of_a_selected_bucket
+          do
+            i=$((i + 1))
+            cargo test --release -p temporalstore-rust --lib "$selector" -- --exact --test-threads=1 2>&1 | tee "/tmp/dump-capture-floor-$i.log"
+            test "$(grep -c '^running 1 test$' "/tmp/dump-capture-floor-$i.log")" = 1
+            grep -Fx "test $selector ... ok" "/tmp/dump-capture-floor-$i.log"
+            test "$(grep -c '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "/tmp/dump-capture-floor-$i.log")" = 1
+          done
+
+      - name: Retain Dump captured state and floor controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-capture-floor-controls
+          path: /tmp/dump-capture-floor-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Set up Python for multi-unit placement coverage
         id: placement-python
         uses: actions/setup-python@v5
