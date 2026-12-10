@@ -401,7 +401,11 @@ mod tests {
         let reopened = TemporalEngine::with_local_dirs(
             16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
         );
-        reopened.load_shard(1);
+        assert!(reopened.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, table_name: "selected-record".into(), shard_uri: "local://selected-record/1".into(),
+            start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+            load_version: 1, local_node_id: Some(1),
+        }).status.ok, "reopen must use the original routing range");
         for (index, key) in keys.into_iter().enumerate() {
             let got = reopened.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key } });
             assert!(got.status.ok);
