@@ -17,7 +17,22 @@ fn dump_retention_capture_keeps_old_record_roots_after_live_registration_moves()
     // An older durable bucket record, no longer represented by the live registration.
     store.adopt_manifest_floor(1, positions[0].0);
     store.replace_block_location(19, 1, positions[1].0, 1, 128, None);
-    let capture = store.try_capture_dump_retention(1).unwrap();
+    let original_growth = store.capture_dump_fence(1, positions[3].0).unwrap();
+    let before = store.stats_without_rescan(1);
+    let (capture, growth) = store.try_capture_dump_inputs(1, positions[3].0).unwrap();
+    let growth = growth.expect("the captured cut covers the actual known tail");
+    assert!(std::sync::Weak::ptr_eq(&growth.writer, &original_growth.writer));
+    assert_eq!((growth.shard_id, growth.sequence, growth.appended_bytes, growth.seed_revision),
+        (original_growth.shard_id, original_growth.sequence, original_growth.appended_bytes,
+         original_growth.seed_revision));
+    assert_eq!((growth.position.bytes, growth.position.objects),
+        (original_growth.position.bytes, original_growth.position.objects));
+    let after = store.stats_without_rescan(1);
+    assert_eq!((after.reads, after.writes), (before.reads, before.writes));
+    let (older, growth) = store.try_capture_dump_inputs(1, positions[2].0).unwrap();
+    assert_eq!(older.floor(), Some(positions[0].0));
+    assert!(growth.is_none(), "an earlier image must not credit the newer tail");
+    drop(older);
     assert_eq!(capture.floor(), Some(positions[0].0));
     assert_eq!(capture.manifest_revision(), store.manifest_floor_revision(1));
     store.replace_block_location(19, 1, positions[2].0, 1, 128,
@@ -43,14 +58,17 @@ fn dump_retention_capture_refuses_unknown_missing_and_collecting_sources() {
     let before: BTreeSet<_> = std::fs::read_dir(dir.path()).unwrap()
         .map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(store.try_capture_dump_retention(9).unwrap_err(), DumpRetentionUnavailable::Unknown);
+    assert_eq!(store.try_capture_dump_inputs(9, 0).unwrap_err(), DumpRetentionUnavailable::Unknown);
     assert!(store.existing_shard_writer(9).is_none());
     store.mark_block_retention_floor_unknown(1);
     assert_eq!(store.try_capture_dump_retention(1).unwrap_err(), DumpRetentionUnavailable::Unknown);
+    assert_eq!(store.try_capture_dump_inputs(1, 0).unwrap_err(), DumpRetentionUnavailable::Unknown);
     let coordinator = store.group_commit_coordinator(1);
     assert!(coordinator.read_retention.lock().unwrap().slots.iter().all(Option::is_none));
     store.clear_block_retention_floor(1);
     let running = GcRunning::begin(Arc::clone(&coordinator)).unwrap();
     assert_eq!(store.try_capture_dump_retention(1).unwrap_err(), DumpRetentionUnavailable::Busy);
+    assert_eq!(store.try_capture_dump_inputs(1, 0).unwrap_err(), DumpRetentionUnavailable::Busy);
     assert!(coordinator.read_retention.lock().unwrap().slots.iter().all(Option::is_none));
     drop(running);
     assert_eq!(store.try_capture_dump_retention(1).unwrap().floor(), None);
@@ -69,7 +87,7 @@ fn dump_retention_capture_declines_busy_shard_locks_without_waiting_or_holding_a
     let (send, receive) = std::sync::mpsc::channel();
     let copy = store.clone();
     let worker = std::thread::spawn(move || {
-        let capture = copy.try_capture_dump_retention(1);
+        let capture = copy.try_capture_dump_inputs(1, 5);
         let peer = copy.append_batch_as_one_record_at(2, Vec::new(), vec![StagedBlock {
             object_id: 7, element_name: None, bytes: vec![7; 128],
         }], false);
@@ -87,7 +105,7 @@ fn dump_retention_capture_declines_busy_shard_locks_without_waiting_or_holding_a
     let (send, receive) = std::sync::mpsc::channel();
     let copy = store.clone();
     let worker = std::thread::spawn(move || {
-        let _ = send.send(copy.try_capture_dump_retention(1));
+        let _ = send.send(copy.try_capture_dump_inputs(1, 5));
     });
     let before_release = receive.recv_timeout(std::time::Duration::from_secs(3));
     let writer_free = writer.inner.try_lock().is_ok();
