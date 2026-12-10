@@ -27,6 +27,10 @@ use crate::wal::{StagedBlock, WalOutcomeItem, WriteAheadLogRecord, WriteAheadLog
 #[path = "wal_indexed.rs"]
 pub(crate) mod indexed;
 
+#[path = "wal_proto_dump_view.rs"]
+mod dump_view;
+pub(crate) use dump_view::{decode as decode_dump_view, DumpWalRecord};
+
 /// Marks a payload as protobuf.
 ///
 /// A text payload always starts with `{`, so one byte separates the two and a log written before
@@ -1364,27 +1368,28 @@ pub(crate) fn decode_carried_blocks(payload: &[u8]) -> Result<Vec<StagedBlock>, 
 }
 
 fn decode_message(payload: &[u8]) -> Result<v1::EngineWalRecord, String> {
-    let body = &payload[1..];
+    let bytes = decoded_message_payload(payload)?;
+    v1::EngineWalRecord::decode(bytes.as_ref()).map_err(|err| err.to_string())
+}
+
+fn decoded_message_payload(payload: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    use std::borrow::Cow;
+    let body = payload.get(1..).ok_or("missing WAL payload marker")?;
     let marker = payload.first().copied();
     let escaped = marker == Some(BINARY_PAYLOAD_MARKER)
         || marker == Some(COMPRESSED_ESCAPED_PAYLOAD_MARKER);
     let compressed = marker == Some(COMPRESSED_RAW_PAYLOAD_MARKER)
         || marker == Some(COMPRESSED_ESCAPED_PAYLOAD_MARKER);
-    let unescaped;
-    let framed: &[u8] = if escaped {
-        unescaped = unescape_newlines(body)?;
-        unescaped.as_slice()
+    let framed = if escaped {
+        Cow::Owned(unescape_newlines(body)?)
     } else {
-        body
+        Cow::Borrowed(body)
     };
-    let inflated;
-    let bytes: &[u8] = if compressed {
-        inflated = decompress_payload(framed)?;
-        inflated.as_slice()
+    if compressed {
+        Ok(Cow::Owned(decompress_payload(framed.as_ref())?))
     } else {
-        framed
-    };
-    v1::EngineWalRecord::decode(bytes).map_err(|err| err.to_string())
+        Ok(framed)
+    }
 }
 
 fn record_control_from_proto(

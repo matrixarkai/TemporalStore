@@ -148,12 +148,12 @@ pub(super) fn verify_hot_tombstone(
     }
 }
 
-fn packed_hash_selectors(block: &crate::wal::StagedBlock)
+fn packed_hash_selectors(bytes: &[u8])
     -> Option<(String, BTreeSet<String>)>
 {
     use super::container_blocks::{decode_container_block, ContainerBlockDecode, ElementKeySpelling};
     let ContainerBlockDecode::Framed { spelling: ElementKeySpelling::Utf8, items, .. } =
-        decode_container_block(&block.bytes)
+        decode_container_block(bytes)
     else {
         return None;
     };
@@ -178,7 +178,7 @@ fn verify_dump_atomic_group(
     carrier_id: u64,
     carrier_end: crate::wal::ReplayPosition,
     carrier_bytes: &[u8],
-    carrier: &crate::wal::WriteAheadLogRecord,
+    carrier: &crate::wal_proto::DumpWalRecord,
     after_previous_group: Option<crate::wal::ReplayPosition>,
 ) -> Result<(u64, Vec<DumpWalFrameCommitment>), Status> {
     let bad = || Status::error(
@@ -639,7 +639,8 @@ impl PreparedDumpWal<'_> {
         let complete = store.visit_frames_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
                 let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
                 if *id != log_id { return Err(bad("resident frame is missing")); }
-                let record = crate::wal::decode_wal_line(&bytes)
+                let bytes = bytes::Bytes::from(bytes);
+                let record = crate::wal::decode_dump_wal_record(bytes.clone())
                     .map_err(|_| bad("resident frame does not decode"))?;
                 if record.shard_id != shard_id {
                     return Err(bad("resident frame belongs to another shard"));
@@ -675,7 +676,9 @@ impl PreparedDumpWal<'_> {
                         }
                     }
                 }
-                let bindings = block_in_wal::outcome_block_bindings(&record.outcomes, &record.staged_blocks);
+                let bindings = block_in_wal::outcome_block_bindings_with(
+                    &record.outcomes, &record.staged_blocks, |block| (block.object_id, block.bytes.len()),
+                );
                 let outcomes = OutcomesByAddress::of(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
@@ -701,14 +704,14 @@ impl PreparedDumpWal<'_> {
                         }).count();
                         if matches != 1 || block.element_name.as_deref() != Some(name)
                             || !super::container_blocks::tombstone_block(kind, name)
-                                .is_some_and(|bytes| bytes == block.bytes)
+                                .is_some_and(|bytes| bytes.as_slice() == block.bytes.as_ref())
                         {
                             return Err(bad("resident tombstone has no exact WAL outcome and block"));
                         }
                         continue;
                     }
                     let packed = if *kind == "hash" && block.element_name.is_none() {
-                        Some(packed_hashes.entry(*row).or_insert_with(|| packed_hash_selectors(block))
+                        Some(packed_hashes.entry(*row).or_insert_with(|| packed_hash_selectors(&block.bytes))
                             .as_ref().ok_or_else(|| bad("invalid packed Hash field inventory"))?)
                     } else {
                         None
@@ -734,8 +737,9 @@ impl PreparedDumpWal<'_> {
                             && field.as_deref().is_some_and(|field| timestamps.contains(field))
                     } else { match packed {
                         Some((_, names)) => field.as_deref().is_some_and(|field| names.contains(field)),
-                        None => block_in_wal::block_has_exact_manifest_element(
-                            &record, block, kind, field.as_deref(),
+                        None => block_in_wal::block_has_exact_manifest_element_from_parts(
+                            &record.outcomes, block.object_id, &block.element_name, &block.bytes,
+                            kind, field.as_deref(),
                         ),
                     }};
                     let score = if *kind == "zset" {
@@ -871,17 +875,20 @@ mod tests {
         let read_carrier = || engine.wal_store.read_frames_with_ends(1, &[id]).unwrap()
             .pop().unwrap().unwrap();
         let (bytes, end) = read_carrier();
+        let last_view = crate::wal::decode_dump_wal_record(bytes::Bytes::from(bytes.clone())).unwrap();
+        assert_eq!(last_view.sequence, last.sequence);
+        assert_eq!(last_view.metadata, last.metadata);
         let (floor, hashes) = verify_dump_atomic_group(
-            &engine.wal_store, 1, last.sequence, id, end, &bytes, last, None,
+            &engine.wal_store, 1, last.sequence, id, end, &bytes, &last_view, None,
         ).unwrap();
         assert_eq!(floor, first);
         assert_eq!(hashes.len(), 2);
         assert_eq!(hashes[1].log_id, id);
         assert_eq!(hashes[1].sha256, sha256_hex_bytes(&bytes));
         assert!(verify_dump_atomic_group(
-            &engine.wal_store, 1, first, id, end, &bytes, last, None,
+            &engine.wal_store, 1, first, id, end, &bytes, &last_view, None,
         ).is_err(), "the carrier must be within the captured anchor");
-        let mut wrong = last.clone();
+        let mut wrong = crate::wal::decode_dump_wal_record(bytes::Bytes::from(bytes.clone())).unwrap();
         wrong.metadata.as_mut().unwrap().batch_id = Some(u64::MAX);
         assert!(verify_dump_atomic_group(
             &engine.wal_store, 1, last.sequence, id, end, &bytes, &wrong, None,
@@ -896,7 +903,7 @@ mod tests {
         assert_eq!((retained.as_slice(), retained_end), (bytes.as_slice(), end),
                    "the carrier's address and contents survive prefix reclaim");
         assert!(verify_dump_atomic_group(
-            &engine.wal_store, 1, last.sequence, id, retained_end, &retained, last, None,
+            &engine.wal_store, 1, last.sequence, id, retained_end, &retained, &last_view, None,
         ).is_err(), "a retained carrier does not prove the missing prefix");
     }
 
@@ -926,6 +933,9 @@ mod tests {
         assert!(end.log_id() - id > crate::stream_format::BLOCK_SIZE as u64,
                 "packed carrier must cross a footer");
         assert_eq!(end.log_id() - id, bytes.len() as u64, "the reader retains transport bytes");
+        let last_view = crate::wal::decode_dump_wal_record(bytes::Bytes::from(bytes.clone())).unwrap();
+        assert_eq!(last_view.sequence, last.sequence);
+        assert_eq!(last_view.metadata, last.metadata);
         let (next_records, next_carrier) = engine.wal_store.append_batch_atomic_recorded(
             1, vec![command("next-first", 222), command("next-carrier", 444)], true,
             Vec::new(), Vec::new(),
@@ -934,6 +944,9 @@ mod tests {
         let next_last = next_records.last().unwrap();
         let (next_bytes, next_end) = engine.wal_store.read_frames_with_ends(1, &[next_id]).unwrap()
             .pop().unwrap().unwrap();
+        let next_view = crate::wal::decode_dump_wal_record(bytes::Bytes::from(next_bytes.clone())).unwrap();
+        assert_eq!(next_view.sequence, next_last.sequence);
+        assert_eq!(next_view.metadata, next_last.metadata);
         let (_, unrelated) = engine.wal_store.append_batch_atomic_recorded(
             1, vec![Command::StringSet { key: "later".into(), value: vec![1] }],
             true, Vec::new(), Vec::new(),
@@ -948,13 +961,13 @@ mod tests {
         writer.sync_all().unwrap();
         let length = writer.metadata().unwrap().len();
         let (floor, hashes) = verify_dump_atomic_group(
-            &engine.wal_store, 1, last.sequence, id, end, &bytes, last, None,
+            &engine.wal_store, 1, last.sequence, id, end, &bytes, &last_view, None,
         ).unwrap();
         assert_eq!(floor, records[0].sequence);
         assert_eq!(hashes.len(), 2);
         let before = engine.wal_store.stats_without_rescan(1).bytes_read;
         let (next_floor, next_hashes) = verify_dump_atomic_group(
-            &engine.wal_store, 1, next_last.sequence, next_id, next_end, &next_bytes, next_last,
+            &engine.wal_store, 1, next_last.sequence, next_id, next_end, &next_bytes, &next_view,
             Some(end),
         ).unwrap();
         let forward_bytes = engine.wal_store.stats_without_rescan(1).bytes_read - before;

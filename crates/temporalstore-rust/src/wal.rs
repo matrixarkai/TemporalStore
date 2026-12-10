@@ -239,6 +239,34 @@ pub fn decode_wal_line(line: &[u8]) -> Result<WriteAheadLogRecord, WriteAheadLog
     decode_wal_payload(line, crate::wal_proto::decode)
 }
 
+pub(crate) fn decode_dump_wal_record(
+    line: bytes::Bytes,
+) -> Result<crate::wal_proto::DumpWalRecord, WriteAheadLogError> {
+    let line = if line.first() == Some(&packed_frames::MAGIC) {
+        bytes::Bytes::from(packed_frames::unpack(&mut std::io::Cursor::new(line.as_ref()))?
+            .ok_or_else(|| WriteAheadLogError::Corruption("packed WAL frame is incomplete".to_string()))?.bytes)
+    } else {
+        line
+    };
+    let payload = crate::log_framing::decode_line(&line)?;
+    if !known_wal_payload(payload) {
+        return Err(WriteAheadLogError::Corruption(format!(
+            "engine wal record names no known encoding: first byte {:?}", payload.first(),
+        )));
+    }
+    let payload = line.slice_ref(payload);
+    crate::wal_proto::decode_dump_view(payload).map_err(|error| {
+        WriteAheadLogError::Corruption(format!("engine wal record decode failed: {error}"))
+    })
+}
+
+fn known_wal_payload(payload: &[u8]) -> bool {
+    matches!(payload.first(), Some(&crate::wal_proto::BINARY_PAYLOAD_MARKER)
+        | Some(&crate::wal_proto::RAW_PAYLOAD_MARKER)
+        | Some(&crate::wal_proto::COMPRESSED_RAW_PAYLOAD_MARKER)
+        | Some(&crate::wal_proto::COMPRESSED_ESCAPED_PAYLOAD_MARKER))
+}
+
 fn decode_wal_sequence(line: &[u8]) -> Result<u64, WriteAheadLogError> {
     decode_wal_payload(line, crate::wal_proto::decode_sequence)
 }
@@ -267,11 +295,7 @@ fn decode_wal_payload<T>(
     // Which protobuf shape a payload is in is a property of the payload, never of configuration: a
     // log written across a flag change still reads end to end. A payload that names none of them is
     // refused, because there is no other encoding of a record.
-    if payload.first() == Some(&crate::wal_proto::BINARY_PAYLOAD_MARKER)
-        || payload.first() == Some(&crate::wal_proto::RAW_PAYLOAD_MARKER)
-        || payload.first() == Some(&crate::wal_proto::COMPRESSED_RAW_PAYLOAD_MARKER)
-        || payload.first() == Some(&crate::wal_proto::COMPRESSED_ESCAPED_PAYLOAD_MARKER)
-    {
+    if known_wal_payload(payload) {
         return decode(payload).map_err(|err| {
             WriteAheadLogError::Corruption(format!("engine wal record decode failed: {err}"))
         });

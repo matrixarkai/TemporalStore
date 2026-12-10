@@ -279,21 +279,35 @@ pub(super) fn block_has_exact_manifest_element(
     kind: &str,
     expected: Option<&str>,
 ) -> bool {
+    block_has_exact_manifest_element_from_parts(
+        &record.outcomes, block.object_id, &block.element_name, &block.bytes, kind, expected,
+    )
+}
+
+pub(super) fn block_has_exact_manifest_element_from_parts(
+    outcomes: &[crate::wal::WalOutcomeItem],
+    object_id: u64,
+    element_name: &Option<std::sync::Arc<str>>,
+    bytes: &[u8],
+    kind: &str,
+    expected: Option<&str>,
+) -> bool {
     use super::container_blocks::{
         decode_container_block, element_name_from_element_key, ContainerBlockDecode, ElementKeySpelling,
     };
-    let packed = record.outcomes.iter()
+    let packed = outcomes.iter()
         .filter(|item| item.kind == "hash" && !item.deleted)
         .map(|item| item.object_id)
         .collect();
-    let names = registration_names(block, &packed, &mut std::collections::HashSet::new());
+    let names = registration_names_from_parts(object_id, element_name, bytes, &packed,
+        &mut std::collections::HashSet::new());
     if names.iter().filter(|name| name.as_deref() == expected).count() != 1 {
         return false;
     }
     if let Some(spelling) = ElementKeySpelling::for_kind(kind) {
         let Some(expected) = expected else { return false; };
         let ContainerBlockDecode::Framed { spelling: actual, items, .. } =
-            decode_container_block(&block.bytes)
+            decode_container_block(bytes)
         else { return false; };
         return spelling == actual && items.iter().filter(|item| {
             !item.deleted && element_name_from_element_key(spelling, &item.key).as_deref() == Some(expected)
@@ -307,10 +321,20 @@ fn registration_names(
     packed: &std::collections::HashSet<u64>,
     pool: &mut std::collections::HashSet<std::sync::Arc<str>>,
 ) -> Vec<Option<std::sync::Arc<str>>> {
-    let mut names = vec![block.element_name.clone()];
-    if block.element_name.is_none() && packed.contains(&block.object_id) {
+    registration_names_from_parts(block.object_id, &block.element_name, &block.bytes, packed, pool)
+}
+
+fn registration_names_from_parts(
+    object_id: u64,
+    element_name: &Option<std::sync::Arc<str>>,
+    bytes: &[u8],
+    packed: &std::collections::HashSet<u64>,
+    pool: &mut std::collections::HashSet<std::sync::Arc<str>>,
+) -> Vec<Option<std::sync::Arc<str>>> {
+    let mut names = vec![element_name.clone()];
+    if element_name.is_none() && packed.contains(&object_id) {
         if let super::container_blocks::ContainerBlockDecode::Framed { spelling, items, .. } =
-            super::container_blocks::decode_container_block(&block.bytes)
+            super::container_blocks::decode_container_block(bytes)
         {
             for item in items.iter().filter(|item| !item.deleted) {
                 let name = if spelling == super::container_blocks::ElementKeySpelling::Utf8 {
@@ -373,6 +397,14 @@ pub(super) fn outcome_block_bindings(
     outcomes: &[crate::wal::WalOutcomeItem],
     blocks: &[StagedBlock],
 ) -> HashMap<(u64, super::LiveBlockKey), usize> {
+    outcome_block_bindings_with(outcomes, blocks, |block| (block.object_id, block.bytes.len()))
+}
+
+pub(super) fn outcome_block_bindings_with<B>(
+    outcomes: &[crate::wal::WalOutcomeItem],
+    blocks: &[B],
+    info: impl Fn(&B) -> (u64, usize),
+) -> HashMap<(u64, super::LiveBlockKey), usize> {
     // Appends stage blocks and their outcomes in the same order. Older records can repeat
     // an address per field, so pair only distinct addresses with the carried frames.
     let mut addresses = HashMap::<u64, Vec<(super::LiveBlockKey, bool)>>::new();
@@ -388,8 +420,9 @@ pub(super) fn outcome_block_bindings(
     }
     let mut staged = HashMap::<u64, Vec<usize>>::new();
     for (index, block) in blocks.iter().enumerate() {
-        if addresses.contains_key(&block.object_id) {
-            staged.entry(block.object_id).or_default().push(index);
+        let (object_id, _) = info(block);
+        if addresses.contains_key(&object_id) {
+            staged.entry(object_id).or_default().push(index);
         }
     }
     let mut bindings = HashMap::new();
@@ -397,7 +430,7 @@ pub(super) fn outcome_block_bindings(
         let Some(staged) = staged.get(&object_id) else { continue };
         if addresses.len() != staged.len()
             || addresses.iter().zip(staged).any(|((address, synthetic), index)|
-                *synthetic && address.2 != blocks[*index].bytes.len() as u64)
+                *synthetic && address.2 != info(&blocks[*index]).1 as u64)
         {
             continue;
         }
