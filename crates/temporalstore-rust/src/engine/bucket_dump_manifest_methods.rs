@@ -948,6 +948,11 @@ impl TemporalEngine {
         }
         // Capture first, then sync, then publish. A writer can advance the served index
         // while the barrier runs; capturing afterwards could publish data it did not cover.
+        // Preparation can advance the capture beyond the early request. Queue that exact
+        // final cut before waiting on pages; the durable join below remains mandatory.
+        if request_wal_commit && request_before_pages {
+            self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
+        }
         dump_phases.enter("dump: block store sync_durable");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
