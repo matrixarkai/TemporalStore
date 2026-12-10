@@ -1497,6 +1497,7 @@ jobs:
           for t in \
             data_node::compaction_stage::compaction_idle_walk_tests::idle_ticks_with_nothing_relocatable_read_no_directory \
             data_node::compaction_stage::compaction_idle_walk_tests::with_the_memory_answer_planted_away_every_idle_tick_walks \
+            data_node::compaction_stage::compaction_idle_walk_tests::a_zero_live_slab_is_skipped_by_the_drain_set_but_is_not_authorized_as_stale \
             data_node::compaction_stage::compaction_idle_walk_tests::an_unnamed_dead_slab_keeps_the_authoritative_candidate_scan \
             data_node::compaction_stage::compaction_idle_walk_tests::a_partially_dead_slab_still_reaches_the_relocation_plan
           do
@@ -1511,7 +1512,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             count=$((count + 1))
           done
-          [ "$count" = 4 ]
+          [ "$count" = 5 ]
 
       - name: Retain compaction candidate admission checks
         if: always()
