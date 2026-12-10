@@ -416,6 +416,12 @@ pub(super) fn build_bucket_dump(
 /// Most fallback retirements a dump applies under one write hold of the shard.
 pub(super) const RETIREMENTS_PER_HOLD: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_RETAINED_OWNER_REGISTRY_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RETAINED_OWNER_RETIREMENT_SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(not(test))]
 fn retirements_per_hold() -> usize {
     RETIREMENTS_PER_HOLD
@@ -562,6 +568,23 @@ impl TemporalEngine {
     ) -> Vec<block_in_wal::RegistrationRetirement> {
         if selected_objects.is_some_and(|objects| objects.is_empty()) {
             return Vec::new();
+        }
+        // Logical proposals require an object absent from retained_objects. If every
+        // selected object is retained and there are no physical registrations, the
+        // final selected-object filter cannot leave any proposal. No registry walk
+        // or model fallback is needed to derive that same empty result.
+        if selected_objects.is_some_and(|objects| objects.iter().all(|id| retained_objects.contains(id)))
+            && !block_in_wal::has_physical_registrations(&self.block_store, shard_id)
+        {
+            #[cfg(test)]
+            let force_scan = FORCE_RETAINED_OWNER_REGISTRY_SCAN.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let force_scan = false;
+            if !force_scan {
+                #[cfg(test)]
+                RETAINED_OWNER_RETIREMENT_SKIPS.with(|count| count.set(count.get() + 1));
+                return Vec::new();
+            }
         }
         let mut retirements = if bulk_ingest_mode() {
             Vec::new()
@@ -3346,6 +3369,124 @@ mod selected_retirement_tests {
         assert!(!selected_retirement_objects(&snapshot, &BTreeSet::from([7])).contains(&object));
         assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([7, 19])).contains(&object));
         assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([63])).is_empty());
+    }
+
+    fn retained_ids(snapshot: &ShardState) -> (std::collections::HashSet<u64>, usize) {
+        let mut objects = std::collections::HashSet::new();
+        let mut blocks = 0;
+        visit_live_block_entries(snapshot, |entry| {
+            if crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
+                objects.insert(expected_live_block_object_id(1, &entry));
+                if !snapshot.bucket_index.released_buckets.contains(&entry.filed_routing_bucket) {
+                    blocks += 1;
+                }
+            }
+        });
+        (objects, blocks)
+    }
+
+    #[test]
+    fn retained_wal_owners_skip_registry_enumeration_and_reopen_exactly() {
+        let _placement = super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        let selected_key = key_at(7);
+        let mut keys = vec![selected_key.clone()];
+        keys.extend((0..100_000).map(|index| format!("retained-owner-peer-{index}"))
+            .filter(|key| super::super::hashing::block_routing_bucket(key, 0, 63) == 19).take(128));
+        assert_eq!(keys.len(), 129);
+        for (index, key) in keys.iter().enumerate() { put(&source, key, index as u8); }
+        assert!(!block_in_wal::has_physical_registrations(&source.block_store, 1));
+        assert!(source.registration_count_for_test(1) >= keys.len());
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        let (retained, described) = retained_ids(&snapshot);
+        assert_eq!(described, keys.len(), "workload must contain real resident rows");
+        let selected = selected_retirement_objects(&snapshot, &BTreeSet::from([7]));
+        assert!(!selected.is_empty() && selected.iter().all(|id| retained.contains(id)));
+        let original = snapshot.wal_resident_blocks.clone();
+        let before = block_in_wal::registration_query_visits_for_test();
+        let proposals = source.prepare_checkpoint_wal_retirements_scoped(
+            1, &mut snapshot, retained.clone(), described, Some(&selected));
+        assert!(proposals.is_empty());
+        assert_eq!(block_in_wal::registration_query_visits_for_test() - before, 0,
+            "retained WAL owners must not enumerate registrations");
+        assert_eq!(snapshot.wal_resident_blocks, original);
+        // Removing the scope forces the unchanged full pass as an independent empty oracle.
+        let before = block_in_wal::registration_query_visits_for_test();
+        let legacy = source.prepare_checkpoint_wal_retirements_scoped(
+            1, &mut snapshot, retained, described, None);
+        assert!(legacy.is_empty());
+        assert!(block_in_wal::registration_query_visits_for_test() - before >= keys.len());
+        assert_eq!(snapshot.wal_resident_blocks, original);
+        let before_skips = RETAINED_OWNER_RETIREMENT_SKIPS.with(std::cell::Cell::get);
+        let completed = source.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert!(completed.index_bytes.is_empty());
+        assert_eq!(RETAINED_OWNER_RETIREMENT_SKIPS.with(std::cell::Cell::get), before_skips + 1,
+            "the real completing caller must use the same shortcut");
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 7).is_some());
+        assert!(source.index_log_store.latest_noted_bucket_record(1, 19).is_none());
+        assert!(source.shards.with_state(1, |state| state.unwrap()
+            .bucket_index.bucket_map.get(&19).unwrap().dirty()));
+        assert_eq!(source.registration_count_for_test(1), keys.len());
+        drop(source);
+        let reopened = engine(root.path());
+        reopened.cache().invalidate_shard(1).unwrap();
+        for (index, key) in keys.iter().enumerate() {
+            let response = reopened.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key: key.clone() } });
+            assert!(response.status.ok);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![index as u8; 64]) });
+        }
+    }
+
+    #[test]
+    fn a_physical_registration_keeps_the_full_retirement_pass() {
+        let _placement = super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        let feature_key = key_at(7);
+        put(&source, &key_at(19), 42);
+        let response = source.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::FeatureAppend { key: feature_key.clone(), points: vec![crate::types::FeaturePoint {
+                timestamp_ms: 1, value: vec![7; 64],
+            }] } });
+        assert!(response.status.ok);
+        assert!(block_in_wal::has_physical_registrations(&source.block_store, 1),
+            "the veto must exercise an actual accepted physical frame registration");
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        let mut full = snapshot.clone_for_bucket_dump();
+        let (mut retained, described) = retained_ids(&snapshot);
+        let selected = selected_retirement_objects(&snapshot, &BTreeSet::from([7]));
+        assert!(!selected.is_empty());
+        // Logical retention cannot decide whether an independently keyed physical frame is unused.
+        retained.extend(selected.iter().copied());
+        let before_skips = RETAINED_OWNER_RETIREMENT_SKIPS.with(std::cell::Cell::get);
+        let scoped = source.prepare_checkpoint_wal_retirements_scoped(
+            1, &mut snapshot, retained.clone(), described, Some(&selected));
+        assert_eq!(RETAINED_OWNER_RETIREMENT_SKIPS.with(std::cell::Cell::get), before_skips);
+        assert!(!scoped.is_empty(), "physical retirement must not be silently deferred");
+        assert!(scoped.iter().all(|row| selected.contains(&row.object_id())));
+        let legacy = source.prepare_checkpoint_wal_retirements_scoped(
+            1, &mut full, retained, described, None);
+        let identity = |rows: &[block_in_wal::RegistrationRetirement]| {
+            let mut result = rows.iter().map(|row| (row.object_id(), row.folded_key, row.log_id, row.sequence))
+                .collect::<Vec<_>>();
+            result.sort_unstable();
+            result
+        };
+        assert_eq!(identity(&scoped), identity(&legacy));
+        assert_eq!(snapshot.wal_resident_blocks, full.wal_resident_blocks);
+    }
+
+    #[test]
+    #[should_panic(expected = "retained WAL owners must not enumerate registrations")]
+    fn retained_owner_work_control_rejects_the_old_global_scan() {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { FORCE_RETAINED_OWNER_REGISTRY_SCAN.with(|flag| flag.set(self.0)); }
+        }
+        let _restore = Restore(FORCE_RETAINED_OWNER_REGISTRY_SCAN.with(|flag| flag.replace(true)));
+        retained_wal_owners_skip_registry_enumeration_and_reopen_exactly();
     }
 }
 

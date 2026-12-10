@@ -69,6 +69,11 @@ pub(super) fn oldest_registered_scans_for_test() -> u64 {
     OLDEST_REGISTERED_SCANS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+pub(super) fn registration_query_visits_for_test() -> usize {
+    REGISTRATION_QUERY_VISITS.with(std::cell::Cell::get)
+}
+
 thread_local! {
     /// Blocks produced by the write currently executing on this thread.
     static STAGED: RefCell<Vec<StagedBlock>> = const { RefCell::new(Vec::new()) };
@@ -1109,6 +1114,14 @@ pub(super) fn has_registrations(
         Some(cell) => cell.lock().map(|entries| counted_entries(&entries).next().is_some()).unwrap_or(true),
     };
     logical || physical::has_entries(block_store, shard_id)
+}
+
+/// A false answer makes the physical retirement pass empty. Unknown keeps the pass.
+pub(super) fn has_physical_registrations(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+) -> bool {
+    physical::has_entries(block_store, shard_id)
 }
 
 pub(super) fn unreferenced_physical_registrations(
