@@ -110,6 +110,7 @@ fn ordered_frame_visit_keeps_its_original_descriptor_while_the_writer_rolls() {
         seen.push(Some((bytes, end)));
         if seen.len() == 257 {
             let copy = store.clone();
+            let root_path = root.path().to_path_buf();
             let (send, receive) = std::sync::mpsc::channel();
             peer = Some(std::thread::spawn(move || {
                 struct Reset;
@@ -117,11 +118,14 @@ fn ordered_frame_visit_keeps_its_original_descriptor_while_the_writer_rolls() {
                     fn drop(&mut self) { set_wal_segment_bytes_for_test(None); }
                 }
                 let _reset = Reset;
-                set_wal_segment_bytes_for_test(Some(0));
+                set_wal_segment_bytes_for_test(Some(1));
                 let value = seed(&copy, 1, 1);
-                send.send(value).unwrap();
+                send.send((value, wal_segment_paths(&root_path, 1).len())).unwrap();
             }));
-            peer_finished_before_resume = receive.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+            peer_finished_before_resume = match receive.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok((value, pieces)) => value.len() == 1 && pieces >= 2,
+                Err(_) => false,
+            };
             if !peer_finished_before_resume { return Err("writer waited for frame visitor"); }
         }
         Ok(())
