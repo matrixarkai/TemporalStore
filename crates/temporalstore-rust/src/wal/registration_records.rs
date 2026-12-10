@@ -129,6 +129,13 @@ pub(super) struct RegistrationRecords {
 }
 
 impl RegistrationRecords {
+    pub(super) fn floor_for_shard(&self, shard: ShardId) -> Option<u64> {
+        self.scopes.iter()
+            .filter(|((_, scope_shard), _)| *scope_shard == shard)
+            .filter_map(|(_, scope)| scope.records.first_key_value().map(|(sequence, _)| *sequence))
+            .min()
+    }
+
     fn add(&mut self, owner: usize, shard: ShardId, sequence: u64, expected: usize, bytes: u64) {
         self.scopes
             .entry((owner, shard))
@@ -279,13 +286,7 @@ impl LocalWriteAheadLogStore {
             .read_retention
             .lock()
             .expect("registration records lock poisoned");
-        retention
-            .registrations
-            .scopes
-            .iter()
-            .filter(|((_, scope_shard), _)| *scope_shard == shard)
-            .filter_map(|(_, scope)| scope.records.first_key_value().map(|(sequence, _)| *sequence))
-            .min()
+        retention.registrations.floor_for_shard(shard)
     }
 
     pub(crate) fn registered_block_span_has_holes(&self, owner: usize, shard: ShardId) -> bool {
