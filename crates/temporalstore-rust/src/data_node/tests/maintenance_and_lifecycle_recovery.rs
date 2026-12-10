@@ -4674,11 +4674,10 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // "the log shrank" could be the dump, the prune or the roll-forward, and the assertion above
     // would pass while proving nothing about index GC.
     let (control, control_before, _) = runtime_with_records(Err(written));
-    let original_sequences = control.engine().index_log_store()
-        .scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-        .map(|record| record.sequence).collect::<Vec<_>>();
-    assert_eq!(original_sequences.len(), control_before);
-    let original_tail = *original_sequences.last().expect("positive original record denominator");
+    let original_records = control.engine().index_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).unwrap();
+    assert_eq!(original_records.len(), control_before);
+    let original_tail = original_records.last().expect("positive original record denominator").0;
     for _ in 0..3 {
         control.run_storage_manager_once(
             1,
@@ -4694,9 +4693,8 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         "with index GC off the original prefix cannot shrink; Dumps may append their records");
     let retained_original = control_engine.index_log_store()
         .scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-        .filter(|record| record.sequence <= original_tail)
-        .map(|record| record.sequence).collect::<Vec<_>>();
-    assert_eq!(retained_original, original_sequences,
+        .filter(|(offset, _)| *offset <= original_tail).collect::<Vec<_>>();
+    assert_eq!(retained_original, original_records,
         "disabling index GC must retain every original record despite later Dump appends");
 }
 
