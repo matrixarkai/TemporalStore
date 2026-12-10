@@ -4613,8 +4613,9 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             .and_then(|lifecycle| lifecycle.dump_manifest.as_ref())
             .map(|manifest| manifest.bucket_ids.len());
         let held = index_log_records(&runtime.engine(), 1);
+        let collection = super::super::runtime_storage::take_index_collection_result_for_test();
         rounds.push(format!(
-            "round {round}: ran={:?} dumped_buckets={dumped:?} records={held}",
+            "round {round}: ran={:?} dumped_buckets={dumped:?} records={held} collection={collection:?}",
             report.executed_stages
         ));
         if held < before {
