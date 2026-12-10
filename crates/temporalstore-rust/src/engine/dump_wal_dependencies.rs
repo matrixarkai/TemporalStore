@@ -633,13 +633,12 @@ impl PreparedDumpWal<'_> {
         // physical cursor, so later groups do not rescan the same WAL prefix.
         let mut after_previous_group = None;
         let mut commitments = std::collections::BTreeMap::new();
-        let requirements: Vec<_> = requirements.into_iter().collect();
-        for batch in requirements.chunks(256) {
-            let ids = batch.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-            let frames = store.read_frames_with_ends(shard_id, &ids).map_err(|_| bad("dump contains an unsupported or inconsistent resident binding"))?;
-            if frames.len() != batch.len() { return Err(bad("dump contains an unsupported or inconsistent resident binding")); }
-            for ((id, wants), frame) in batch.iter().zip(frames) {
-                let (bytes, frame_end) = frame.ok_or_else(|| bad("resident frame is missing"))?;
+        let original_source = leases.pop().ok_or_else(|| bad("resident source lease is missing"))?;
+        let ids: Vec<_> = requirements.keys().copied().collect();
+        let mut requested = requirements.iter();
+        let complete = store.visit_frames_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
+                let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
+                if *id != log_id { return Err(bad("resident frame is missing")); }
                 let record = crate::wal::decode_wal_line(&bytes)
                     .map_err(|_| bad("resident frame does not decode"))?;
                 if record.shard_id != shard_id {
@@ -788,8 +787,13 @@ impl PreparedDumpWal<'_> {
                         )));
                     }
                 }
-            }
-        }
+                Ok(())
+        }).map_err(|error| match error {
+            crate::wal::FrameVisitError::Read(_) => bad("dump contains an unsupported or inconsistent resident binding"),
+            crate::wal::FrameVisitError::Visitor(status) => status,
+        })?;
+        if !complete || requested.next().is_some() { return Err(bad("resident frame is missing")); }
+        leases.push(original_source);
         if committed_frames.is_some_and(|frames| *frames != commitments) {
             return Err(bad("resident frame commitments differ from verified coverage"));
         }

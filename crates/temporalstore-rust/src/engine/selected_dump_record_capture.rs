@@ -341,6 +341,75 @@ mod tests {
     }
 
     #[test]
+    fn dense_selected_wal_verification_reuses_the_open_extent_and_still_refuses_tampering() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        const COUNT: usize = 768;
+        // A fixed large piece isolates repeated admission for one physical extent.
+        // This is a reader work control, not a changed deployment default or timing.
+        struct ResetPiece;
+        impl Drop for ResetPiece {
+            fn drop(&mut self) { crate::wal::set_wal_segment_bytes_for_test(None); }
+        }
+        let _piece = ResetPiece;
+        crate::wal::set_wal_segment_bytes_for_test(Some(64 << 20));
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _) = resident_source(dir.path());
+        let keys: Vec<_> = (0..COUNT).map(|index| key_at(7, &format!("dense-{index}"))).collect();
+        for (index, key) in keys.iter().enumerate() {
+            assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: key.clone(), value: vec![index as u8; 64] },
+            }).status.ok);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        engine.refresh_wal_retention_floor(1).unwrap();
+        let owner = engine.shards.handle(1).unwrap();
+        let capture = engine.capture_selected_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
+        let prepared = capture.prepare_wal(&engine).unwrap();
+        let before = crate::wal::frame_layout_captures_for_test();
+        let verified = prepared.verify().unwrap();
+        assert!(verified.commitments().len() >= COUNT, "every dense owner value needs a real carrier");
+        assert_eq!(crate::wal::frame_layout_captures_for_test() - before, 1,
+            "a single physical extent must not be reopened at each 256-frame boundary");
+        drop(verified);
+
+        let object = stable_block_object_id(1, "string", &keys[COUNT / 2]);
+        let folded = block_in_wal::wal_resident_key(object, None);
+        let log_id = owner.with_read(|state| state.unwrap().wal_resident_blocks[&folded].log_id);
+        let prepared = capture.prepare_wal(&engine).unwrap();
+        let index_sequence = engine.index_log_store.last_sequence_unflushed(1);
+        let offset = engine.write_ahead_log_store().resolve_log_id(1, log_id).unwrap().unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true)
+            .open(dir.path().join("indexes/wals/shard-1.wal.bin")).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut original = [0; 16];
+        file.read_exact(&mut original).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        file.sync_all().unwrap();
+        let refusal = prepared.verify().err().expect("each new verification must read actual frame bytes");
+        assert_eq!(refusal.code, "slot_dump_invalid_wal_binding");
+        assert_eq!(engine.index_log_store.last_sequence_unflushed(1), index_sequence);
+        assert!(!owner.with_read(|state| state.unwrap().dirty_objects.is_empty()));
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&original).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        drop(capture);
+        drop(owner);
+        drop(engine);
+
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for (index, key) in keys.into_iter().enumerate() {
+            let got = reopened.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key } });
+            assert!(got.status.ok);
+            assert_eq!(got.response, CommandResponse::Bytes { value: Some(vec![index as u8; 64]) });
+        }
+    }
+
+    #[test]
     fn selected_wal_rows_refuse_a_later_frame_replacement_without_publishing() {
         use std::io::{Seek, SeekFrom, Write};
         let dir = tempfile::tempdir().unwrap();

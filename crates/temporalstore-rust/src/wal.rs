@@ -1322,6 +1322,12 @@ pub(crate) struct WriteAheadLogReadLease {
     sequence: u64,
 }
 
+#[derive(Debug)]
+pub(crate) enum FrameVisitError<E> {
+    Read(WriteAheadLogError),
+    Visitor(E),
+}
+
 /// Pins existing durable-record and live-registration retention across a detached capture.
 /// This neither validates frame bytes nor proves that a selected image covers any owner.
 #[derive(Debug)]
@@ -1448,6 +1454,10 @@ mod floor_reader_tests;
 #[cfg(test)]
 #[path = "wal/read_retention_tests.rs"]
 mod read_retention_tests;
+
+#[cfg(test)]
+#[path = "wal/frame_visit_tests.rs"]
+mod frame_visit_tests;
 
 #[cfg(test)]
 #[path = "wal/gc_hold_tests.rs"]
@@ -4617,6 +4627,78 @@ impl LocalWriteAheadLogStore {
         })
     }
 
+    /// Visit ordered captured frames with one payload resident at a time. An existing
+    /// same-shard source lease remains borrowed throughout. Reuse only descriptors
+    /// already opened under the writer, and never extend their captured extents.
+    pub(crate) fn visit_frames_with_ends<E>(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        lease: &WriteAheadLogReadLease,
+        mut visit: impl FnMut(u64, Vec<u8>, ReplayPosition) -> Result<(), E>,
+    ) -> Result<bool, FrameVisitError<E>> {
+        let invalid = |message| FrameVisitError::Read(WriteAheadLogError::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, message),
+        ));
+        if !log_ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(invalid("frame visit requires strictly ordered log ids"));
+        }
+        if !lease.same_log(self) {
+            return Err(invalid("frame visit requires the original log lease"));
+        }
+        let writer = self.shard_writer(shard_id);
+        if !std::sync::Weak::ptr_eq(&lease.coordinator, &Arc::downgrade(&writer.coordinator)) {
+            return Err(invalid("frame visit requires the selected shard lease"));
+        }
+        let read_error = |error: std::io::Error| FrameVisitError::Read(error.into());
+        let (mut reads, mut bytes_read) = (0, 0);
+        let result = (|| {
+            let mut at = 0;
+            while at < log_ids.len() {
+                let admitted = at;
+                let end = at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(log_ids.len());
+                let (mut spans, floor) = {
+                    let inner = writer.lock_inner();
+                    let (spans, _) = open_log_frames_locked(&inner.root, shard_id, &log_ids[at..end])
+                        .map_err(FrameVisitError::Read)?;
+                    (spans, inner.floor)
+                };
+                #[cfg(test)]
+                after_log_frames_opened();
+                while at < log_ids.len() {
+                    let log_id = log_ids[at];
+                    if floor.hides_log_id(log_id) { return Ok(false); }
+                    let after = spans.partition_point(|span| span.base <= log_id);
+                    let Some(index) = after.checked_sub(1)
+                        .filter(|&index| log_id - spans[index].base < spans[index].holds)
+                    else { return Ok(false); };
+                    let span = &mut spans[index];
+                    let Some(file) = span.file.as_mut() else { break; };
+                    file.seek(SeekFrom::Start(span.header_len + (log_id - span.base))).map_err(&read_error)?;
+                    let mut reader = BufReader::with_capacity(1024, file);
+                    let Some(record) = read_raw_record(&mut reader).map_err(&read_error)? else { return Ok(false); };
+                    reads += 1;
+                    bytes_read += record.physical_bytes;
+                    if record.physical_bytes > span.holds - (log_id - span.base) {
+                        return Err(invalid("WAL frame exceeds its captured extent"));
+                    }
+                    let record_end = log_id.checked_add(record.physical_bytes)
+                        .ok_or_else(|| invalid("WAL frame end overflows log coordinates"))?;
+                    visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
+                        .map_err(FrameVisitError::Visitor)?;
+                    at += 1;
+                }
+                // No descriptor escapes this iteration. Close them before another
+                // writer admission, including when a roll changed the named active file.
+                drop(spans);
+                if at == admitted { return Err(invalid("frame visit made no progress")); }
+            }
+            Ok(true)
+        })();
+        if reads != 0 { writer.count_log_reads(reads, bytes_read); }
+        result
+    }
+
     fn read_frames_mapped<T>(
         &self,
         shard_id: ShardId,
@@ -6853,6 +6935,12 @@ thread_local! {
     /// the shard lock and before it reads a byte.
     pub(crate) static AFTER_LOG_FRAMES_OPENED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static LOG_FRAME_LAYOUTS_FOR_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn frame_layout_captures_for_test() -> u64 {
+    LOG_FRAME_LAYOUTS_FOR_TEST.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -6865,6 +6953,7 @@ fn after_log_frames_opened() {
 /// How many pieces one hold of the shard lock opens for a batch frame read. The ids after the
 /// last one that fits are resolved under the next hold; the first id always fits.
 const LOG_FRAME_OPENS_PER_HOLD: usize = 64;
+const LOG_FRAME_IDS_PER_HOLD: usize = 256;
 
 /// One non-empty log piece as a batch frame read sees it, with a descriptor when an id lands in it.
 struct LogFrameSpan {
@@ -6889,6 +6978,8 @@ fn open_log_frames_locked(
     shard_id: ShardId,
     log_ids: &[u64],
 ) -> Result<(Vec<LogFrameSpan>, Vec<Option<usize>>), WriteAheadLogError> {
+    #[cfg(test)]
+    LOG_FRAME_LAYOUTS_FOR_TEST.with(|count| count.set(count.get() + 1));
     let mut spans: Vec<(PathBuf, LogFrameSpan)> = Vec::new();
     for piece in wal_segment_pieces(root, shard_id) {
         if !crate::served_storage::exists(&piece.path) {
