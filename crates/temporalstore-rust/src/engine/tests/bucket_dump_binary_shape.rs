@@ -139,6 +139,10 @@ fn a_real_manifest() -> Real {
         !manifest.index_bytes.is_empty() && !manifest.bucket_summaries.is_empty(),
         "the fixture manifest is empty, so every assertion below would be about nothing"
     );
+    let path = bucket_dump_manifest_path(&engine.index_dir, SHARD, &manifest.manifest_id);
+    assert!(!path.exists(), "capture must not implicitly persist a manifest");
+    engine.persist_bucket_dump_manifest(&manifest).expect("explicit fixture manifest writer");
+    assert_eq!(std::fs::read(&path).unwrap(), encode_bucket_dump_manifest(&manifest));
     Real {
         _dir: dir,
         engine,
