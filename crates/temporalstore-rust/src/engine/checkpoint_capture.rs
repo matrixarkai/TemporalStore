@@ -171,7 +171,7 @@ impl ShardState {
                 // records one, and a copy left at `None` falls back to the claims if it is ever
                 // read.
                 let Self { wal_resident_blocks, bucket_index, dirty_objects,
-                    expiry_by_bucket, expiry_scan_positions, dumped_log_frontier: _,
+                    expiry_by_bucket, expiry_scan_positions, bucket_recency, dumped_log_frontier: _,
                     $($field),* } = self;
                 let (core, buckets, lookup) = capture_core(bucket_index);
                 ShardCheckpointCapture {
@@ -185,6 +185,10 @@ impl ShardState {
                         expiry_scan_positions: if include_expiry_scheduler {
                             expiry_scan_positions.clone()
                         } else { [None, None] },
+                        // Read policy is not part of a Dump's durable page or key state.
+                        bucket_recency: if include_expiry_scheduler {
+                            bucket_recency.clone()
+                        } else { HashMap::new() },
                         dumped_log_frontier: None,
                         $($field: $field.clone()),*
                     },
@@ -219,7 +223,6 @@ impl ShardState {
             file_restore_frontier,
             captured_relocation_sequence,
             wal_apply_discontinuous,
-            bucket_recency,
             blockless_owners,
             index_flush_countdown,
             publish_index_flush_countdown,
@@ -274,3 +277,65 @@ impl ShardCheckpointCapture {
 #[cfg(test)]
 #[path = "checkpoint_capture_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dump_recency_capture_tests {
+    use super::*;
+    use crate::engine::{serialize_index, TemporalEngine};
+    use crate::types::{Command, ExecuteRequest};
+
+    #[test]
+    fn bucket_dump_capture_does_not_copy_read_recency_or_change_encoded_state() {
+        let mut shard = ShardState::default();
+        for bucket in 0..25_000 {
+            shard.bucket_recency.insert(bucket, u64::from(bucket) + 1);
+        }
+        let before = serialize_index(&shard);
+        let capture = shard.capture_for_bucket_dump_checkpoint();
+        assert!(capture.rest.bucket_recency.is_empty());
+        let snapshot = capture.finish();
+        assert!(snapshot.bucket_recency.is_empty());
+        assert_eq!(serialize_index(&snapshot), before);
+        assert_eq!(shard.bucket_recency.len(), 25_000);
+        assert_eq!(shard.bucket_recency.get(&17_021), Some(&17_022));
+        let checkpoint = shard.capture_for_checkpoint().finish();
+        assert_eq!(checkpoint.bucket_recency, shard.bucket_recency);
+    }
+
+    #[test]
+    fn bucket_dump_without_recency_keeps_real_model_and_wal_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        for (key, value) in [("recency-first", 13), ("recency-second", 14)] {
+            assert!(engine.execute_durable(ExecuteRequest {
+                shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![value; 64] },
+            }).status.ok);
+        }
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            state.bucket_recency.insert(7, 99);
+            let full = state.capture_for_checkpoint().finish();
+            let dump = state.capture_for_bucket_dump_checkpoint().finish();
+            assert!(!full.bucket_recency.is_empty());
+            assert!(dump.bucket_recency.is_empty());
+            assert_eq!(serialize_index(&dump), serialize_index(&full));
+            assert!(!full.wal_resident_blocks.is_empty());
+            assert!(full.checkpoint_wal_sequence().is_some_and(|sequence| sequence > 0));
+            assert_eq!(dump.wal_resident_blocks, full.wal_resident_blocks);
+            assert_eq!(dump.checkpoint_wal_sequence(), full.checkpoint_wal_sequence());
+            assert_eq!(dump.dirty_objects.bucket_counts().collect::<Vec<_>>(),
+                full.dirty_objects.bucket_counts().collect::<Vec<_>>());
+            assert_eq!(state.bucket_recency.get(&7), Some(&99));
+        });
+        let captured = engine.capture_bucket_dump_checkpoint(1).unwrap().0;
+        assert!(captured.bucket_recency.is_empty());
+        for (key, value) in [("recency-first", 13), ("recency-second", 14)] {
+            assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key: key.into() },
+            }).response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
+        }
+    }
+}

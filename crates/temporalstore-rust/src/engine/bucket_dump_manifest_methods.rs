@@ -8,6 +8,35 @@ use super::*;
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DUMP_WAL_INVENTORY_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static DUMP_FLOOR_IMAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn captured_dump_wal_floor(
+    image: &ShardState,
+    proof: Option<&super::dump_wal_dependencies::VerifiedDumpWal>,
+) -> Option<u64> {
+    // The successful proof validates every resident placement and computes the whole-image
+    // floor even when only selected buckets need frame reads. Its read lease is still live.
+    // Call after that same proof has removed unused placements from this capture.
+    if let Some(floor) = proof.and_then(|proof| proof.floor()) {
+        return Some(floor);
+    }
+    #[cfg(test)]
+    DUMP_FLOOR_IMAGE_SCANS.with(|scans| scans.set(scans.get() + 1));
+    super::storage_lifecycle_methods::wal_floor_of_index_image(image)
+}
+
+#[cfg(test)]
+fn measure_dump_floor_scans<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DUMP_FLOOR_IMAGE_SCANS.with(|scans| scans.set(self.0));
+        }
+    }
+    let _restore = Restore(DUMP_FLOOR_IMAGE_SCANS.with(|scans| scans.replace(0)));
+    let result = run();
+    (result, DUMP_FLOOR_IMAGE_SCANS.with(std::cell::Cell::get))
 }
 
 struct DumpWalInventory {
@@ -145,6 +174,76 @@ mod wal_inventory_tests {
             super::super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
         ).unwrap().unwrap();
         assert_eq!(proof.commitments.len(), 3);
+    }
+
+    #[test]
+    fn a_completing_dump_reuses_its_verified_whole_image_floor() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        let baseline = engine.create_bucket_dump_manifest(1, []).unwrap();
+        let mut image = decode_index_bytes(installable_image(&baseline).unwrap()).unwrap();
+        let entries = collect_live_block_entries(&image);
+        let later_bucket = engine.routing_bucket_for_key(1, "resident-b");
+        assert_ne!(later_bucket, engine.routing_bucket_for_key(1, "resident-a"));
+        let proof = engine.read_local_dump_wal_dependencies_scoped(
+            1, baseline.wal_sequence, &image, &entries,
+            super::super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
+            Some(&BTreeSet::from([later_bucket])),
+        ).unwrap().unwrap();
+        assert_eq!(proof.commitments.len(), 1);
+        proof.prune_capture_placements(&mut image);
+        let expected = super::super::storage_lifecycle_methods::wal_floor_of_index_image(&image)
+            .into_iter().chain(proof.floor()).min();
+        assert!(expected.is_some_and(|floor| floor > 0));
+        let later_object = stable_block_object_id(1, "string", "resident-b");
+        let later_key = super::super::block_in_wal::wal_resident_key(later_object, None);
+        assert!(expected.unwrap() < image.wal_resident_blocks[&later_key].sequence,
+            "the verified floor must still protect the earlier unselected owner");
+        let (floor, scans) = measure_dump_floor_scans(|| captured_dump_wal_floor(&image, Some(&proof)));
+        assert_eq!(floor, expected);
+        assert_eq!(scans, 0);
+        let (fallback, scans) = measure_dump_floor_scans(|| captured_dump_wal_floor(&image, None));
+        assert_eq!(fallback, expected);
+        assert_eq!(scans, 1);
+        drop(proof);
+        let (dump, scans) = measure_dump_floor_scans(||
+            engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap());
+        assert_eq!(scans, 0, "the actual Dump must use its verified floor");
+        assert_eq!(dump.wal_frames, baseline.wal_frames);
+        assert_eq!(dump.block_slab_ids, baseline.block_slab_ids);
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for (key, value) in [("physical", 3), ("resident-a", 7), ("resident-b", 7)] {
+            let read = reopened.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
+        }
+    }
+
+    #[test]
+    fn an_unproved_physical_dump_keeps_its_image_floor_scan() {
+        let _placement = super::super::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: "physical-only".into(), value: vec![19; 64] },
+        }).status.ok);
+        let (dump, scans) = measure_dump_floor_scans(||
+            engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap());
+        assert_eq!(dump.version, 3);
+        assert!(dump.wal_frames.is_empty());
+        assert_eq!(scans, 1);
+        assert_eq!(engine.execute(ExecuteRequest { shard_id: 1,
+            command: Command::StringGet { key: "physical-only".into() },
+        }).response, CommandResponse::Bytes { value: Some(vec![19; 64]) });
     }
 }
 
@@ -985,10 +1084,7 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: sha256 of the image");
         let index_sha256 = sha256_hex_bytes(&index_bytes);
-        let captured_wal_floor =
-            super::storage_lifecycle_methods::wal_floor_of_index_image(&dump_index_state);
-        let captured_wal_floor = wal_proof.as_ref()
-            .and_then(|proof| proof.floor()).into_iter().chain(captured_wal_floor).min();
+        let captured_wal_floor = captured_dump_wal_floor(&dump_index_state, wal_proof.as_ref());
         // The v4 report describes live objects. Keep the legacy v3 report
         // shape for physical images and existing readers.
         if wal_proof.is_none() {
