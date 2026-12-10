@@ -4455,6 +4455,20 @@ fn the_periodic_loop_does_not_reclaim_when_the_trigger_weighs_bytes_below_the_fl
 
 #[test]
 fn the_periodic_loop_actually_reclaims_the_index_log() {
+    // Collection needs superseded items, not merely empty sequence-claim records.
+    // Default command records carry no items; one subsequent Dump then contains
+    // the only item copy and correctly stays above the live-density trigger.
+    // Use the existing full-record fixture mode for this collector control only.
+    struct FullRecordReset(bool);
+    impl Drop for FullRecordReset {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let _full_records = FullRecordReset(
+        crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.replace(true)),
+    );
+    assert!(crate::engine::command_index_record_is_foldable());
     // #1470 gave this loop its write-ahead log reclaim and left the index log open, because
     // `storage_index_gc_report` is engine-internal and takes a cycle request for its thresholds.
     // Until this, the index log was truncated only by the cycle endpoint, an explicit /gc request,
@@ -4575,6 +4589,9 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     let target = floor + floor / 4;
     let (runtime, before, written) = runtime_with_records(Ok(target));
     assert!(before > 0, "the fixture must write index-log records, got {before}");
+    let seeded_items = runtime.engine().index_log_store().appended_item_totals(1);
+    assert!(seeded_items.items >= written as u64,
+        "PRECONDITION: collector seed must contain real item copies: {seeded_items:?}, writes {written}");
     let original_records = records_by_sequence(&runtime.engine());
     assert_eq!(original_records.len(), before);
     let original_tail = original_records.last().unwrap().0;
