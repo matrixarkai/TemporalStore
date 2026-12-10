@@ -1322,6 +1322,34 @@ pub(crate) struct WriteAheadLogReadLease {
     sequence: u64,
 }
 
+/// Pins existing durable-record and live-registration retention across a detached capture.
+/// This neither validates frame bytes nor proves that a selected image covers any owner.
+#[derive(Debug)]
+pub(crate) struct CapturedDumpRetention {
+    // Release the lease while its strong source owner is still alive.
+    _lease: Option<WriteAheadLogReadLease>,
+    store: LocalWriteAheadLogStore,
+    shard: ShardId,
+    floor: Option<u64>,
+    manifest_revision: u64,
+}
+
+impl CapturedDumpRetention {
+    pub(crate) fn floor(&self) -> Option<u64> { self.floor }
+
+    pub(crate) fn matches(&self, store: &LocalWriteAheadLogStore, shard: ShardId) -> bool {
+        self.shard == shard && self.store.same_log(store)
+    }
+
+    pub(crate) fn manifest_revision(&self) -> u64 { self.manifest_revision }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DumpRetentionUnavailable {
+    Busy,
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 struct ReadRetentions {
     slots: Vec<Option<u64>>,
@@ -4327,6 +4355,41 @@ impl LocalWriteAheadLogStore {
             return None;
         }
         Some(self.register_read_lease(&coordinator, &mut readers, sequence))
+    }
+
+    /// Caller holds the serving owner's capture view. Busy/unknown requires retry or a full
+    /// capture; an absent writer never certifies empty retention. No file is opened or flushed.
+    pub(crate) fn try_capture_dump_retention(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<CapturedDumpRetention, DumpRetentionUnavailable> {
+        let writer = self.existing_shard_writer(shard_id)
+            .ok_or(DumpRetentionUnavailable::Unknown)?;
+        // Same writer -> retention order as GC planning, but never wait while owning a
+        // serving view. The collector reserves retention before taking the writer.
+        let inner = match writer.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(DumpRetentionUnavailable::Busy),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("write-ahead log lock poisoned"),
+        };
+        if inner.block_retention_floor_unknown.contains(&shard_id) {
+            return Err(DumpRetentionUnavailable::Unknown);
+        }
+        let mut readers = match writer.coordinator.read_retention.try_lock() {
+            Ok(readers) => readers,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(DumpRetentionUnavailable::Busy),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("read retention lock poisoned"),
+        };
+        if readers.collecting {
+            return Err(DumpRetentionUnavailable::Busy);
+        }
+        let floor = inner.block_retention_floor_by_shard.get(&shard_id).copied().into_iter()
+            .chain(readers.registrations.floor_for_shard(shard_id)).min();
+        let lease = floor.map(|sequence| self.register_read_lease(&writer.coordinator, &mut readers, sequence));
+        Ok(CapturedDumpRetention {
+            _lease: lease, store: self.clone(), shard: shard_id, floor,
+            manifest_revision: inner.manifest_floor_revision,
+        })
     }
 
     pub(crate) fn manifest_floor_revision(&self, shard_id: ShardId) -> u64 {

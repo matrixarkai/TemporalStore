@@ -4,6 +4,9 @@
 //! Bucket-dump manifest lifecycle methods for TemporalEngine, split from engine.rs.
 use super::*;
 
+#[path = "selected_dump_record_capture.rs"]
+mod selected_dump_record_capture;
+
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
