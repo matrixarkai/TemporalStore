@@ -4363,6 +4363,22 @@ impl LocalWriteAheadLogStore {
         &self,
         shard_id: ShardId,
     ) -> Result<CapturedDumpRetention, DumpRetentionUnavailable> {
+        self.try_capture_dump_inputs_at(shard_id, None).map(|(retention, _)| retention)
+    }
+
+    pub(crate) fn try_capture_dump_inputs(
+        &self,
+        shard_id: ShardId,
+        through: u64,
+    ) -> Result<(CapturedDumpRetention, Option<WalDumpFence>), DumpRetentionUnavailable> {
+        self.try_capture_dump_inputs_at(shard_id, Some(through))
+    }
+
+    fn try_capture_dump_inputs_at(
+        &self,
+        shard_id: ShardId,
+        through: Option<u64>,
+    ) -> Result<(CapturedDumpRetention, Option<WalDumpFence>), DumpRetentionUnavailable> {
         let writer = self.existing_shard_writer(shard_id)
             .ok_or(DumpRetentionUnavailable::Unknown)?;
         // Same writer -> retention order as GC planning, but never wait while owning a
@@ -4386,10 +4402,11 @@ impl LocalWriteAheadLogStore {
         let floor = inner.block_retention_floor_by_shard.get(&shard_id).copied().into_iter()
             .chain(readers.registrations.floor_for_shard(shard_id)).min();
         let lease = floor.map(|sequence| self.register_read_lease(&writer.coordinator, &mut readers, sequence));
-        Ok(CapturedDumpRetention {
+        let growth = through.and_then(|through| Self::dump_fence_from_writer(&writer, &inner, shard_id, through));
+        Ok((CapturedDumpRetention {
             _lease: lease, store: self.clone(), shard: shard_id, floor,
             manifest_revision: inner.manifest_floor_revision,
-        })
+        }, growth))
     }
 
     pub(crate) fn manifest_floor_revision(&self, shard_id: ShardId) -> u64 {
@@ -5217,12 +5234,21 @@ impl LocalWriteAheadLogStore {
     pub(crate) fn capture_dump_fence(&self, shard_id: ShardId, through: u64) -> Option<WalDumpFence> {
         let writer = self.existing_shard_writer(shard_id)?;
         let inner = writer.lock_inner_raw();
+        Self::dump_fence_from_writer(&writer, &inner, shard_id, through)
+    }
+
+    fn dump_fence_from_writer(
+        writer: &Arc<ShardWriter>,
+        inner: &WriteAheadLogInner,
+        shard_id: ShardId,
+        through: u64,
+    ) -> Option<WalDumpFence> {
         let sequence = *inner.last_sequence_by_shard.get(&shard_id)?;
         if sequence > through || inner.growth_seed_revision == u64::MAX {
             return None;
         }
         Some(WalDumpFence {
-            writer: Arc::downgrade(&writer),
+            writer: Arc::downgrade(writer),
             shard_id,
             position: DumpGrowthPosition {
                 bytes: inner.dumped_growth.bytes.checked_add(u128::from(

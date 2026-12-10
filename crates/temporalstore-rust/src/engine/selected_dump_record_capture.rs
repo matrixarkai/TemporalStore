@@ -52,10 +52,9 @@ impl TemporalEngine {
                     return Err(Unavailable::EmptyOwnerRetirement);
                 }
             }
-            let retention = self.wal_store.try_capture_dump_retention(shard_id)
+            let (retention, growth) = self.wal_store.try_capture_dump_inputs(shard_id, anchor)
                 .map_err(Unavailable::Retention)?;
             let publication = self.checkpoint_publications.capture(shard_id);
-            let growth = self.wal_store.capture_dump_fence(shard_id, anchor);
             let mut nodes = Vec::with_capacity(selected.len());
             let mut records = Vec::with_capacity(selected.len());
             for &bucket in selected {
