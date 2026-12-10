@@ -10,12 +10,17 @@ pub(super) struct CapturedBucketDumpRecords {
     growth: Option<crate::wal::WalDumpFence>,
     retention: Arc<crate::wal::CapturedDumpRetention>,
     wal_rows: super::selected_dump_wal_rows::SelectedWalRows,
-    summary_metadata: super::super::storage_reporting::BucketSummaryMetadata,
+    summary_metadata: Option<super::super::storage_reporting::BucketSummaryMetadata>,
     anchor: u64,
     selected: BTreeSet<u32>,
     nodes: Vec<(u32, BucketNode)>,
     records: Vec<crate::index_log::BucketDump>,
 }
+
+pub(super) struct RetainedStringDumpCapture(
+    CapturedBucketDumpRecords,
+    (Vec<BucketStorageSummary>, StorageObjectLifecycleReport),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelectedRecordCaptureUnavailable {
@@ -25,6 +30,7 @@ pub(super) enum SelectedRecordCaptureUnavailable {
     IncompleteApplication,
     ReleasedBucket,
     EmptyOwnerRetirement,
+    RequiresFullCapture,
     Retention(crate::wal::DumpRetentionUnavailable),
     ModelRows(super::selected_dump_wal_rows::SelectedWalRowsUnavailable),
 }
@@ -36,6 +42,30 @@ impl TemporalEngine {
         &self,
         owner: &shard_guard::ShardHandle,
         selected: &BTreeSet<u32>,
+    ) -> Result<CapturedBucketDumpRecords, SelectedRecordCaptureUnavailable> {
+        self.capture_selected_dump_records_inner(owner, selected, false)
+    }
+
+    pub(super) fn capture_retained_string_dump_records_for_owner(
+        &self,
+        owner: &shard_guard::ShardHandle,
+        selected: &BTreeSet<u32>,
+    ) -> Result<RetainedStringDumpCapture, SelectedRecordCaptureUnavailable> {
+        let mut capture = self.capture_selected_dump_records_inner(owner, selected, true)?;
+        let metadata = capture.summary_metadata.take().expect("capture supplies summary metadata once");
+        let report = capture.wal_rows.completing_report_parts(metadata, &capture.selected);
+        // Drop excluded owned rows after the serving view has been released. The original
+        // whole-source lease stays owned by capture across the narrower frame verification.
+        capture.wal_rows.restrict_to_recorded_strings(&capture.records)
+            .map_err(SelectedRecordCaptureUnavailable::ModelRows)?;
+        Ok(RetainedStringDumpCapture(capture, report))
+    }
+
+    fn capture_selected_dump_records_inner(
+        &self,
+        owner: &shard_guard::ShardHandle,
+        selected: &BTreeSet<u32>,
+        retained_strings_only: bool,
     ) -> Result<CapturedBucketDumpRecords, SelectedRecordCaptureUnavailable> {
         use SelectedRecordCaptureUnavailable as Unavailable;
         if selected.is_empty() { return Err(Unavailable::EmptySelection); }
@@ -55,9 +85,6 @@ impl TemporalEngine {
                     return Err(Unavailable::EmptyOwnerRetirement);
                 }
             }
-            let (retention, growth) = self.wal_store.try_capture_dump_inputs(shard_id, anchor)
-                .map_err(Unavailable::Retention)?;
-            let publication = self.checkpoint_publications.capture(shard_id);
             let mut nodes = Vec::with_capacity(selected.len());
             let mut records = Vec::with_capacity(selected.len());
             for &bucket in selected {
@@ -72,13 +99,111 @@ impl TemporalEngine {
             let (wal_rows, summary_metadata) = super::selected_dump_wal_rows::SelectedWalRows::capture(
                 shard_id, state, selected, anchor, &nodes,
             ).map_err(Unavailable::ModelRows)?;
+            if retained_strings_only && (nodes.len() != selected.len() || records.len() != selected.len()
+                || !wal_rows.only_retained_strings(&nodes)
+                || block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false))
+            {
+                return Err(Unavailable::RequiresFullCapture);
+            }
+            // Pin the still-serving source before releasing the owner's read view.
+            let (retention, growth) = self.wal_store.try_capture_dump_inputs(shard_id, anchor)
+                .map_err(Unavailable::Retention)?;
+            // Eligibility is checked before reserving a publication identity.
+            let publication = self.checkpoint_publications.capture(shard_id);
             Ok(CapturedBucketDumpRecords {
                 owner: owner.clone(), publication, growth, retention: Arc::new(retention), anchor,
-                wal_rows, summary_metadata,
+                wal_rows, summary_metadata: Some(summary_metadata),
                 selected: selected.clone(), nodes, records,
             })
         })
     }
+}
+
+impl RetainedStringDumpCapture {
+    /// A noninstallable result only; the selected fragment never becomes image bytes.
+    pub(super) fn complete_retained_strings(
+        self,
+        engine: &TemporalEngine,
+        index_log_sequence: u64,
+        mark_items_dumped: bool,
+        request_wal_commit: bool,
+        dump_phases: &mut DumpPhases,
+    ) -> Result<BucketDumpManifest, Status> {
+        let Self(capture, (bucket_summaries, object_lifecycle)) = self;
+        let CapturedBucketDumpRecords { owner, publication, growth, retention, wal_rows, summary_metadata: _,
+            anchor, selected: _, nodes, records } = capture;
+        let shard_id = owner.shard_id();
+        #[cfg(test)]
+        super::super::dump_growth_tests::after_capture()?;
+        dump_phases.enter("dump: summaries walk of the captured copy");
+        let prepared = wal_rows.prepare(engine, Arc::clone(&retention))?;
+        // Both inputs are detached. Release their allocations before payload verification.
+        drop(wal_rows);
+        drop(nodes);
+        engine.join_captured_dump_recipients(
+            shard_id, Some(anchor), request_wal_commit, true, dump_phases,
+        )?;
+        dump_phases.enter("dump: wal dependency proof");
+        #[cfg(test)]
+        super::super::writer_stall_probe::set_phase("dump: wal dependency proof");
+        let mut proof = prepared.verify()?;
+        if proof.commitments().is_empty() || proof.floor().is_none() {
+            return Err(Status::error("slot_dump_invalid_wal_binding",
+                "resident selected capture has no verified original WAL dependency"));
+        }
+        let captured_wal_floor = proof.floor();
+        let parent = latest_bucket_dump_manifest_at(&engine.index_dir, shard_id);
+        let created_unix_ms = publication.allocate_dump_time_ms(
+            now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
+        ).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
+        let mut manifest = BucketDumpManifest {
+            version: 4, wal_frames: proof.commitments().to_vec(), shard_id,
+            manifest_id: format!("{shard_id}-{index_log_sequence}-{created_unix_ms}"),
+            manifest_kind: "slot_dump".to_owned(), dump_generation_id: String::new(),
+            source_manifest_ids: Vec::new(), source_manifest_coverage: Vec::new(),
+            parent_manifest_id: parent.map(|manifest| manifest.manifest_id),
+            base_manifest_id: None, load_version_handoff: None, created_unix_ms,
+            bucket_ids: bucket_summaries.iter().map(|summary| summary.routing_bucket).collect(),
+            // A completing result installs no whole image. These are its selected rows.
+            block_slab_ids: vec![super::super::HOT_BLOCK_SLAB_ID],
+            wal_sequence: anchor, index_log_sequence,
+            live_block_refs: bucket_summaries.iter().map(|summary| summary.block_ref_count).sum(),
+            logical_bytes: bucket_summaries.iter().map(|summary| summary.logical_bytes).sum(),
+            physical_bytes: bucket_summaries.iter().map(|summary| summary.physical_bytes).sum(),
+            bucket_summaries, object_lifecycle, index_bytes: Vec::new(),
+            index_sha256: sha256_hex_bytes(&[]), checksum: String::new(),
+        };
+        manifest.dump_generation_id = bucket_dump_generation_id(&manifest);
+        manifest.checksum = bucket_dump_manifest_checksum_in_place(&mut manifest)?;
+        dump_phases.enter("dump: persist manifest + mark_dumped");
+        #[cfg(test)]
+        super::super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
+        let published = engine.checkpoint_publications.publish_dump_capture(&publication, || {
+            proof.arm_adoption();
+            Ok(None::<std::fs::Metadata>)
+        }).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
+        if published.is_none() {
+            return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
+        }
+        // No metadata identity is installed. Existing Index records retain unselected state.
+        // Eligibility proved the selected retirement set empty, not a permission to purge it.
+        #[cfg(test)]
+        RETAINED_OWNER_RETIREMENT_SKIPS.with(|count| count.set(count.get() + 1));
+        dump_phases.enter("after the dump (rest of the round)");
+        #[cfg(test)]
+        super::super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+        let empty_owners = qualified_empty_owners::Prepared::default();
+        engine.finish_completing_dump_records(CompletingDumpCapture {
+            shard_id, owner: &owner, publication: &publication, captured_growth: &growth,
+            manifest: &manifest, captured_wal_floor, image_wal_anchor: Some(anchor),
+            empty_owners: &empty_owners, bucket_dumps: records, bulk_capture: false, mark_items_dumped,
+        })?;
+        // The proof and its original retention remain alive through the durable tail above.
+        drop(proof);
+        drop(retention);
+        Ok(manifest)
+    }
+
 }
 
 impl CapturedBucketDumpRecords {
@@ -281,6 +406,263 @@ mod tests {
         engine.write_ahead_log_store().flush(1).unwrap();
         engine.refresh_wal_retention_floor(1).unwrap();
         (engine, keys)
+    }
+
+    fn dirty_string_source(root: &Path) -> (TemporalEngine, Vec<String>) {
+        let engine = TemporalEngine::with_local_dirs(16 << 20,
+            root.join("cache"), root.join("blocks"), root.join("indexes"));
+        assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, table_name: "dirty-frame-scope".into(), shard_uri: "local://dirty-frame-scope/1".into(),
+            start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+            load_version: 1, local_node_id: Some(1),
+        }).status.ok);
+        let keys: Vec<_> = (0..128).map(|index| key_at(7, &format!("clean-value-{index}"))).collect();
+        for (index, key) in keys.iter().enumerate() {
+            assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: key.clone(), value: vec![index as u8; 64] },
+            }).status.ok);
+        }
+        engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(engine.dirty_bucket_count(1), 0);
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: keys[64].clone(), value: vec![231; 64] },
+        }).status.ok);
+        engine.refresh_wal_retention_floor(1).unwrap();
+        (engine, keys)
+    }
+
+    fn assert_dirty_string_values(engine: &TemporalEngine, keys: &[String]) {
+        engine.cache().invalidate_shard(1).unwrap();
+        for (index, key) in keys.iter().enumerate() {
+            let response = engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key: key.clone() } });
+            assert!(response.status.ok, "{key}: {:?}", response.status);
+            let expected = if index == 64 { 231 } else { index as u8 };
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![expected; 64]) });
+        }
+    }
+
+    fn reopen_dirty_strings(root: &Path) -> TemporalEngine {
+        let engine = TemporalEngine::with_local_dirs(16 << 20,
+            root.join("cache"), root.join("blocks"), root.join("indexes"));
+        let result = engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, table_name: "dirty-frame-scope".into(), shard_uri: "local://dirty-frame-scope/1".into(),
+            start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+            load_version: 1, local_node_id: Some(1),
+        });
+        assert!(result.status.ok, "{:?}", result.status);
+        engine
+    }
+
+    #[test]
+    fn a_dirty_string_record_does_not_reverify_clean_values_in_the_same_owner() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let owner = engine.shards.handle(1).unwrap();
+        let capture = engine.capture_retained_string_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
+        assert_eq!(capture.0.records.len(), 1);
+        let recorded_keys: BTreeSet<_> = capture.0.records[0].items.iter()
+            .map(|item| item.object_key.to_string()).collect();
+        assert_eq!(recorded_keys, BTreeSet::from([keys[64].clone()]));
+        let snapshot = engine.capture_bucket_dump_checkpoint(1).unwrap().0;
+        let (start, end) = snapshot.routing_range();
+        let expected = build_bucket_dump(&snapshot, 7, capture.0.anchor,
+            &snapshot.dirty_objects.keys_in_bucket(7), start, end);
+        assert_eq!(encoded(&capture.0.records[0]), encoded(&expected),
+            "selected work must keep the actual full-state bucket record bytes");
+        let summaries: Vec<_> = engine.bucket_storage_summaries(1).into_iter()
+            .filter(|summary| summary.routing_bucket == 7).collect();
+        assert_eq!(capture.1.0, summaries,
+            "the completing report still describes the whole selected owner");
+        drop(snapshot);
+        let input = capture.0;
+        let captured_floor = input.retention.floor().expect("clean durable values still require their original source");
+        assert!(captured_floor < input.anchor);
+        let before = engine.wal_store.stats_without_rescan(1).reads;
+        let verified = input.prepare_wal(&engine).unwrap().verify().unwrap();
+        assert_eq!(verified.commitments().len(), 1,
+            "one dirty key must not reverify the owner's clean values");
+        assert_eq!(engine.wal_store.stats_without_rescan(1).reads - before, 1);
+        assert_eq!(verified.floor(), Some(captured_floor),
+            "narrow frame work must not advance the captured whole-source floor");
+        drop(verified);
+        drop(input);
+        assert_dirty_string_values(&engine, &keys);
+    }
+
+    #[test]
+    fn completing_one_dirty_string_verifies_one_frame_and_reopens_all_clean_values() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let index_before = engine.index_log_store.last_sequence_unflushed(1);
+        let reads = engine.wal_store.stats_without_rescan(1).reads;
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
+        assert_eq!(engine.wal_store.stats_without_rescan(1).reads - reads, 1);
+        assert_eq!(report.wal_frames.len(), 1);
+        assert!(report.index_bytes.is_empty());
+        assert_eq!(report.bucket_ids, vec![7]);
+        assert_eq!(engine.dirty_bucket_count(1), 0);
+        let mut records = Vec::new();
+        engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+            if record.sequence > index_before { records.push(record); }
+        }).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].routing_bucket, 7);
+        assert_eq!(records[0].dumped_wal_sequence, report.wal_sequence);
+        assert_eq!(records[0].items.iter().map(|item| item.object_key.to_string()).collect::<BTreeSet<_>>(),
+            BTreeSet::from([keys[64].clone()]));
+        let mut meta = None;
+        engine.index_log_store.for_each_delta_record(1, 0, |record| {
+            if let Some(item) = record.meta { meta = Some((record.sequence, item)); }
+        }).unwrap();
+        let (sequence, meta) = meta.expect("completion must publish real Index metadata");
+        assert!(sequence > records[0].sequence);
+        assert!(meta.dumped_wal_sequence < report.wal_sequence,
+            "clean values retain their older source even though only one dirty frame was verified");
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: keys[64].clone(), value: vec![231; 64] },
+        }).status.ok);
+        struct ResetFull(bool);
+        impl Drop for ResetFull {
+            fn drop(&mut self) { FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.set(self.0)); }
+        }
+        let before_control = engine.wal_store.stats_without_rescan(1).reads;
+        let control = {
+            let _reset = ResetFull(FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.replace(true)));
+            engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap()
+        };
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1,
+            "the positive denominator must use the actual complete caller");
+        assert_eq!(control.wal_frames.len(), keys.len());
+        assert!(engine.wal_store.stats_without_rescan(1).reads - before_control >= keys.len() as u64);
+        assert_eq!(engine.dirty_bucket_count(1), 0);
+        assert_dirty_string_values(&engine, &keys);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+    }
+
+    #[test]
+    fn completing_a_dirty_string_refuses_a_tampered_frame_before_clearing_and_retries() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let object = stable_block_object_id(1, "string", &keys[64]);
+        let folded = block_in_wal::wal_resident_key(object, None);
+        let log_id = engine.shards.handle(1).unwrap().with_read(|state|
+            state.unwrap().wal_resident_blocks[&folded].log_id);
+        let offset = engine.wal_store.resolve_log_id(1, log_id).unwrap().unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true)
+            .open(root.path().join("indexes/wals/shard-1.wal.bin")).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut original = [0; 16];
+        file.read_exact(&mut original).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        file.sync_all().unwrap();
+        let sequence = engine.index_log_store.last_sequence_unflushed(1);
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let error = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap_err();
+        assert_eq!(error.code, "slot_dump_invalid_wal_binding");
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
+        assert_eq!(engine.index_log_store.last_sequence_unflushed(1), sequence);
+        assert_eq!(engine.dirty_bucket_count(1), 1);
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&original).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(report.wal_frames.len(), 1);
+        assert_eq!(engine.dirty_bucket_count(1), 0);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+    }
+
+    #[test]
+    fn selected_string_completion_keeps_an_unselected_physical_owner_live() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let peer = key_at(19, "physical-peer");
+        {
+            let _physical = super::super::super::value_once_in_test(false);
+            assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: peer.clone(), value: vec![43; 64] },
+            }).status.ok);
+        }
+        engine.create_bucket_dump_manifest_and_clear(1, [19], true).unwrap();
+        let physical: Vec<_> = engine.live_block_slab_ids(1).into_iter()
+            .filter(|id| !crate::wal_record::is_wal_resident(*id)).collect();
+        assert!(!physical.is_empty(), "the peer must own actual physical storage");
+        assert_eq!(block_in_wal::try_has_physical_registrations(&engine.block_store, 1), Some(false));
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
+        assert_eq!(report.block_slab_ids, vec![super::super::super::HOT_BLOCK_SLAB_ID]);
+        let plan = engine.storage_block_gc_dependency_plan(1, physical.clone(),
+            Vec::<StorageBlockGcReplayCursor>::new(), Vec::<BucketDumpRaftSnapshotRef>::new(),
+            None, None, 0);
+        assert!(!plan.safe_to_reclaim);
+        assert!(plan.reclaimable_block_slab_ids.is_empty());
+        for id in physical {
+            assert!(plan.dependency_blocks.iter().any(|block|
+                block.block_slab_id == id && block.dependency == "live_block_ref"));
+        }
+        assert!(report.index_bytes.is_empty());
+        assert!(engine.validate_bucket_dump_manifest(&report).is_err(),
+            "a selected completing report must never become an installable image");
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+        let value = reopened.execute(ExecuteRequest { shard_id: 1,
+            command: Command::StringGet { key: peer } });
+        assert!(value.status.ok, "{:?}", value.status);
+        assert_eq!(value.response, CommandResponse::Bytes { value: Some(vec![43; 64]) });
+    }
+
+    #[test]
+    fn selected_string_completion_does_not_clear_a_later_same_owner_write() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let engine = Arc::new(engine);
+        let copy = Arc::clone(&engine);
+        let changed = keys[64].clone();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| { slot.borrow_mut().take(); }); }
+        }
+        let _reset = Reset;
+        BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            assert!(copy.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: changed, value: vec![222; 64] },
+            }).status.ok);
+        })));
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
+        assert_eq!(report.wal_frames.len(), 1);
+        assert_eq!(engine.dirty_bucket_count(1), 1,
+            "a record captured before the hook cannot clear its later write");
+        let retry = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(retry.wal_frames.len(), 1);
+        assert_eq!(engine.dirty_bucket_count(1), 0);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        reopened.cache().invalidate_shard(1).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let response = reopened.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key } });
+            assert!(response.status.ok, "{:?}", response.status);
+            let expected = if index == 64 { 222 } else { index as u8 };
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![expected; 64]) });
+        }
     }
 
     #[test]

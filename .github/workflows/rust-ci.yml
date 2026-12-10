@@ -796,6 +796,20 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Selected completing String Dump controls
+        timeout-minutes: 15
+        run: |
+          bash .github/scripts/check-selected-string-dump.sh
+
+      - name: Retain selected completing String Dump controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-selected-completion
+          path: ${{ runner.temp }}/dump-selected-completion/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Retained Dump owner retirement controls
         timeout-minutes: 15
         run: |
