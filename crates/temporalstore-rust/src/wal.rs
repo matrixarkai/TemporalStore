@@ -4369,8 +4369,9 @@ impl LocalWriteAheadLogStore {
         Some(self.register_read_lease(&coordinator, &mut readers, sequence))
     }
 
-    /// Caller holds the serving owner's capture view. Busy/unknown requires retry or a full
-    /// capture; an absent writer never certifies empty retention. No file is opened or flushed.
+    /// Caller holds the serving owner's capture view. Busy requires retry or a full capture;
+    /// an absent writer never certifies empty retention. Unknown live roots are pinned in full.
+    /// No file is opened or flushed.
     pub(crate) fn try_capture_dump_retention(
         &self,
         shard_id: ShardId,
@@ -4400,9 +4401,7 @@ impl LocalWriteAheadLogStore {
             Err(std::sync::TryLockError::WouldBlock) => return Err(DumpRetentionUnavailable::Busy),
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("write-ahead log lock poisoned"),
         };
-        if inner.block_retention_floor_unknown.contains(&shard_id) {
-            return Err(DumpRetentionUnavailable::Unknown);
-        }
+        let unknown_floor = inner.block_retention_floor_unknown.contains(&shard_id).then_some(0);
         let mut readers = match writer.coordinator.read_retention.try_lock() {
             Ok(readers) => readers,
             Err(std::sync::TryLockError::WouldBlock) => return Err(DumpRetentionUnavailable::Busy),
@@ -4412,6 +4411,9 @@ impl LocalWriteAheadLogStore {
             return Err(DumpRetentionUnavailable::Busy);
         }
         let floor = inner.block_retention_floor_by_shard.get(&shard_id).copied().into_iter()
+            // Keep the unknown state unchanged. This lease preserves every existing record
+            // even if a concurrent root refresh subsequently makes retention known.
+            .chain(unknown_floor)
             .chain(readers.registrations.floor_for_shard(shard_id))
             .chain(readers.floor()).min();
         let lease = floor.map(|sequence| self.register_read_lease(&writer.coordinator, &mut readers, sequence));

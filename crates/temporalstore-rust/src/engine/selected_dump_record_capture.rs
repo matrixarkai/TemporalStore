@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_record_capture_refuses_unreconstructed_and_unknown_inputs_without_publication() {
+    fn selected_record_capture_refuses_unreconstructed_and_pins_unknown_inputs_without_publication() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, _) = source(dir.path());
         let owner = engine.shards.handle(1).unwrap();
@@ -329,8 +329,10 @@ mod tests {
         });
         engine.wal_store.mark_block_retention_floor_unknown(1);
         let before = engine.wal_store.stats_without_rescan(1);
-        assert!(matches!(engine.capture_selected_dump_records_for_owner(&owner, &selection),
-            Err(SelectedRecordCaptureUnavailable::Retention(crate::wal::DumpRetentionUnavailable::Unknown))));
+        let capture = engine.capture_selected_dump_records_for_owner(&owner, &selection).unwrap();
+        assert_eq!(capture.retention.floor(), Some(0));
+        assert!(!capture.publication.is_completed_for_captured_owner());
+        assert_eq!(capture.records.len(), 1);
         let after = engine.wal_store.stats_without_rescan(1);
         assert_eq!((after.reads, after.writes), (before.reads, before.writes));
     }
