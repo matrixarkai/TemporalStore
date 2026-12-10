@@ -4548,12 +4548,39 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         }
     }
 
+    fn physical_frames(path: &std::path::Path) -> usize {
+        let mut reader = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let mut frames = 0;
+        while crate::log_framing::read_frame(&mut reader).unwrap().is_some() {
+            frames += 1;
+        }
+        frames
+    }
+
+    fn records_by_sequence(engine: &TemporalEngine) -> Vec<(u64, Vec<u8>)> {
+        let records: Vec<_> = engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX)
+            .unwrap().into_iter().map(|(_, raw)| {
+                let payload = crate::log_framing::decode_line(&raw).unwrap();
+                let head: crate::index_log::IndexRecordHead = crate::index_log::decode_index_payload(payload).unwrap();
+                assert_eq!(head.shard_id, 1);
+                (head.sequence, raw)
+            }).collect();
+        assert!(records.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        records
+    }
+
     // The index collector's shipped byte floor remains unchanged.
     let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
     assert!(floor > 0, "the shipped byte floor is what this test exercises");
     let target = floor + floor / 4;
     let (runtime, before, written) = runtime_with_records(Ok(target));
     assert!(before > 0, "the fixture must write index-log records, got {before}");
+    let original_records = records_by_sequence(&runtime.engine());
+    assert_eq!(original_records.len(), before);
+    let original_tail = original_records.last().unwrap().0;
+    let first_piece = runtime.engine().index_log_store().validation_sealed_paths_for_test(1)
+        .first().expect("the fixture must seal an original piece").clone();
+    let first_piece_bytes = std::fs::metadata(&first_piece).unwrap().len();
     {
         let engine = runtime.engine();
         let dump_at = floor;
@@ -4575,11 +4602,9 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     assert!(index_log_records(&runtime.engine(), 1) >= before,
         "the unreflected fixture must not be reclaimed by the default round");
     // What each round did, kept for the failure message: which stages ran and what they dumped.
-    // HOW MANY ROUNDS THE COLLECTOR NEEDS, FROM ITS OWN BUDGET. It reads at most
-    // `DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND` frames of the oldest sealed piece per round and
-    // unlinks a piece only once it has read all of it, so the first unlink is due after
-    // ceil(records per piece / budget) collecting rounds -- plus the round that dumps. A fixed
-    // three rounds was shorter than that at a 64 KiB piece, and read as "never reclaims".
+    // A sealed piece is read twice: complete typed validation, then survivor rewrite from the
+    // same descriptor. Both passes spend the physical-frame budget. Count the actual first
+    // piece rather than averaging pieces with differently sized records.
     //
     // AND HOW MANY THE DUMP NEEDS. The reclaim_index stage writes no dump: every dump is the
     // reclaim_wal stage's, capped at `max_dump_buckets_per_round` buckets a round, and the
@@ -4588,14 +4613,15 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // round's pressure (taken at the START of the round, so it is the fixture's own dirty set).
     let budget = crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND;
     let dump_cap = StorageManagerOptions::default().max_dump_buckets_per_round.max(1);
-    let per_piece = {
-        let gate = runtime.engine().index_log_store().gate_summary(1, 0);
-        gate.records / gate.pieces.max(1)
-    };
-    let mut due_by = per_piece.div_ceil(budget.max(1)) + 2;
+    let per_piece = physical_frames(&first_piece);
+    assert!(per_piece > 0);
+    let rewrite_rounds = 2 * per_piece.div_ceil(budget.max(1));
+    let mut due_by = rewrite_rounds + 2;
     let mut max_rounds = 64usize;
     let mut rounds = Vec::new();
     let mut reclaimed_at = None;
+    let mut original_held = before;
+    let mut post_dump_deadline = false;
     let mut round = 0usize;
     while round < max_rounds {
         let report = runtime.run_storage_manager_once(1, collector_cadence());
@@ -4612,12 +4638,37 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             .as_ref()
             .and_then(|lifecycle| lifecycle.dump_manifest.as_ref())
             .map(|manifest| manifest.bucket_ids.len());
-        let held = index_log_records(&runtime.engine(), 1);
+        if !post_dump_deadline && dumped.is_none() && report.pressure.dirty_bucket_count == 0 {
+            // Pressure preparation reads the fixed active extent before retirement can start.
+            // Once Dumps drain, this fixture has no writer extending that extent. Its final
+            // decode step yields; the next round consumes the completed scalar pressure view.
+            let active = runtime.engine().index_log_store().active_validation_path_for_test(1);
+            let pressure_rounds = physical_frames(&active).div_ceil(budget.max(1)) + 1;
+            due_by = round + pressure_rounds + rewrite_rounds + 2;
+            max_rounds = max_rounds.max(due_by + 1);
+            post_dump_deadline = true;
+        }
+        let held_records = records_by_sequence(&runtime.engine());
+        let held = held_records.len();
+        original_held = held_records.iter().filter(|(offset, _)| *offset <= original_tail).count();
+        let collection = super::super::runtime_storage::take_index_collection_result_for_test();
         rounds.push(format!(
-            "round {round}: ran={:?} dumped_buckets={dumped:?} records={held}",
+            "round {round}: ran={:?} dumped_buckets={dumped:?} records={held} original_records={original_held} collection={collection:?}",
             report.executed_stages
         ));
-        if held < before {
+        if original_held < before {
+            let bytes = match std::fs::metadata(&first_piece) {
+                Ok(metadata) => metadata.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => panic!("original piece metadata: {error}"),
+            };
+            assert!(bytes < first_piece_bytes,
+                "original records disappeared without shrinking their actual source piece");
+            for record in held_records.iter().filter(|(offset, _)| *offset <= original_tail) {
+                let original = original_records.binary_search_by_key(&record.0, |(offset, _)| *offset)
+                    .expect("collection invented an original-prefix record");
+                assert_eq!(record, &original_records[original], "collection changed a retained original record");
+            }
             reclaimed_at = Some(round);
             break;
         }
@@ -4625,7 +4676,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     }
     let runtime_engine = runtime.engine();
     let after = index_log_records(&runtime_engine, 1);
-    if after >= before {
+    if reclaimed_at.is_none() {
         // WHY THE COLLECTOR DECLINED, in the message itself, so a red run names the cause.
         // The same inputs the periodic collector decides from, read without changing anything:
         // the write-ahead plan's retain floor and verdict, and the log's gate summary against
@@ -4639,7 +4690,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
         let usage_bp = crate::engine::live_share_basis_points(gate.removable_bytes, gate.bytes);
         panic!(
             "the periodic loop must reclaim index-log records within {max_rounds} rounds: {before} before, \
-             {after} after ({per_piece} records a piece, budget {budget}, due by round {due_by})\n\
+             {after} after, {original_held} original records retained ({per_piece} physical frames a piece, two passes, budget {budget}, due by round {due_by})\n\
              {}\n\
              wal_plan: safe_to_reclaim={} retain_from_index_log_sequence={} blockers={:?}\n\
              index log: last_sequence={}\n\
@@ -4661,11 +4712,11 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
             ),
         );
     }
-    let reclaimed_at = reclaimed_at.expect("the loop above breaks exactly when the log shrank");
+    let reclaimed_at = reclaimed_at.expect("the loop breaks only after original-prefix and source-byte removal");
     assert!(
         reclaimed_at <= due_by,
         "the first sealed piece went at round {reclaimed_at}, later than its budget allows \
-         ({per_piece} records a piece at {budget} a round, due by round {due_by}): the collector's \
+         ({per_piece} physical frames a piece, two passes at {budget} a round, due by round {due_by}): the collector's \
          cursor is not resuming across rounds\n{}",
         rounds.join("\n")
     );
@@ -4674,11 +4725,10 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     // "the log shrank" could be the dump, the prune or the roll-forward, and the assertion above
     // would pass while proving nothing about index GC.
     let (control, control_before, _) = runtime_with_records(Err(written));
-    let original_records = control.engine().index_log_store()
-        .scan(1, 0, u64::MAX, u64::MAX).unwrap();
+    let original_records = records_by_sequence(&control.engine());
     assert_eq!(original_records.len(), control_before);
     let original_tail = original_records.last().expect("positive original record denominator").0;
-    for _ in 0..3 {
+    for _ in 0..=reclaimed_at {
         control.run_storage_manager_once(
             1,
             StorageManagerOptions {
@@ -4691,8 +4741,7 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     let control_after = index_log_records(&control_engine, 1);
     assert!(control_after >= control_before,
         "with index GC off the original prefix cannot shrink; Dumps may append their records");
-    let retained_original = control_engine.index_log_store()
-        .scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+    let retained_original = records_by_sequence(&control_engine).into_iter()
         .filter(|(offset, _)| *offset <= original_tail).collect::<Vec<_>>();
     assert_eq!(retained_original, original_records,
         "disabling index GC must retain every original record despite later Dump appends");
