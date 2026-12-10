@@ -730,6 +730,87 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Capped Dump preserves every unselected placement
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/capped-dump-retirement"
+          t=engine::tests::part2::a_capped_dump_still_reclaims
+          log="$RUNNER_TEMP/capped-dump-retirement/control.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+
+      - name: Retain capped Dump retirement control
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capped-dump-retirement
+          path: ${{ runner.temp }}/capped-dump-retirement/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Periodic Index collection uses explicit Dump cadence
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/periodic-index-cadence"
+          t=data_node::tests::part3::the_periodic_loop_actually_reclaims_the_index_log
+          log="$RUNNER_TEMP/periodic-index-cadence/control.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+
+      - name: Retain periodic-index-cadence control
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: periodic-index-cadence
+          path: ${{ runner.temp }}/periodic-index-cadence/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Periodic Index collection rejects the planted trigger
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/periodic-index-trigger-refusal"
+          t=data_node::tests::part3::the_periodic_loop_does_not_reclaim_when_the_trigger_weighs_bytes_below_the_floor
+          log="$RUNNER_TEMP/periodic-index-trigger-refusal/control.log"
+          cargo test --locked --release -p temporalstore-rust --lib "$t" \
+            -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc "test $t - should panic ... ok" "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+
+      - name: Retain periodic-index-trigger-refusal control
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: periodic-index-trigger-refusal
+          path: ${{ runner.temp }}/periodic-index-trigger-refusal/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Set up Python for multi-unit placement coverage
         id: placement-python
         uses: actions/setup-python@v5

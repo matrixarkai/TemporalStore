@@ -3203,6 +3203,12 @@ fn a_capped_dump_still_reclaims() {
         let before = claims(engine);
         assert!(!before.is_empty());
         assert!(before.values().all(|&(wal, index)| wal > 0 && index > 0));
+        let before_registrations = engine.wal_resident_block_count(1);
+        let before_placements = engine.shards.with_state(1, |state| {
+            state.unwrap().wal_resident_blocks.iter()
+                .map(|(&key, placement)| (key, (placement.log_id, placement.sequence)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
         let mut ranked = before.iter().map(|(&bucket, &(wal, _))| (wal, bucket))
             .collect::<Vec<_>>();
         ranked.sort_unstable();
@@ -3233,14 +3239,30 @@ fn a_capped_dump_still_reclaims() {
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(persisted_buckets, selected, "every selected bucket must have recovery coverage");
         assert_eq!(persisted.len(), selected.len(), "one record per selected bucket");
+        let mut retired_placements = std::collections::BTreeSet::new();
         for record in &persisted {
             assert_eq!(record.dumped_wal_sequence, manifest.wal_sequence);
             assert_eq!(record.items.len(), 1, "one live string per selected bucket");
             let item = &record.items[0];
             assert!(item.object_key.starts_with("capped-"));
             assert_eq!(engine.routing_bucket_for_key(1, &item.object_key), record.routing_bucket);
+            let placement = super::super::block_in_wal::wal_resident_key(item.object_id, None);
+            assert!(before_placements.contains_key(&placement), "selected owner had no fallback to retire");
+            assert!(retired_placements.insert(placement), "selected owners must have distinct identities");
         }
-        assert_eq!(engine.wal_resident_block_count(1), 0);
+        assert_eq!(retired_placements.len(), selected.len());
+        let expected_placements = before_placements.into_iter()
+            .filter(|(key, _)| !retired_placements.contains(key))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let after_placements = engine.shards.with_state(1, |state| {
+            state.unwrap().wal_resident_blocks.iter()
+                .map(|(&key, placement)| (key, (placement.log_id, placement.sequence)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+        assert_eq!(after_placements, expected_placements,
+            "a capped Dump must retire its selected placements and preserve every other log ID and sequence");
+        assert_eq!(engine.wal_resident_block_count(1), before_registrations.checked_sub(selected.len()).unwrap(),
+            "only selected owners may lose fallback registrations");
         assert_eq!(engine.persisted_images_wal_floor(1).unwrap(), None);
 
         let mut expected = before;
