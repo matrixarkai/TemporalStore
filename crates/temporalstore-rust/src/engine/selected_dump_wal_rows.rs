@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! Private model rows for frame binding, never a complete or serializable checkpoint.
+use super::*;
+use super::super::dump_wal_dependencies::{DumpWalSource, PreparedDumpWal, VerifiedDumpWal};
+use super::super::storage_bucket_internals::{LiveBlockEntry, ModelWalkTally};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectedWalRowsUnavailable {
+    CrossBucketReference,
+    UnverifiedStringRows,
+}
+
+pub(super) struct SelectedWalRows {
+    shard: ShardId,
+    anchor: u64,
+    // This fragment is reachable only by the existing frame-binding verifier below.
+    rows: ShardState,
+    entries: Vec<LiveBlockEntry>,
+}
+
+pub(super) struct PreparedSelectedDumpWal {
+    prepared: PreparedDumpWal<'static>,
+    retention: Arc<crate::wal::CapturedDumpRetention>,
+}
+
+pub(super) struct VerifiedSelectedDumpWal {
+    proof: Option<VerifiedDumpWal>,
+    retention: Arc<crate::wal::CapturedDumpRetention>,
+}
+
+fn named_rows<V: Clone>(
+    source: &HashMap<Arc<str>, V>,
+    keys: &BTreeSet<Arc<str>>,
+) -> HashMap<Arc<str>, V> {
+    keys.iter().filter_map(|key| source.get_key_value(key.as_ref())
+        .map(|(canonical, value)| (canonical.clone(), value.clone()))).collect()
+}
+
+impl SelectedWalRows {
+    /// The caller holds the captured serving owner. No frame or file is read here.
+    pub(super) fn capture(
+        shard: ShardId,
+        source: &ShardState,
+        selected: &BTreeSet<u32>,
+        anchor: u64,
+        nodes: &[(u32, BucketNode)],
+    ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
+        let listing = super::super::storage_reporting::capture_live_listing_for(source, selected);
+        let (entries, metadata) = listing.into_parts();
+        let mut keys: BTreeSet<Arc<str>> = entries.iter().map(|entry| entry.object_key.clone()).collect();
+        if let Some(strings) = source.bucket_index.objects.get(&super::super::storage_bucket_internals::StoredModelKind::String) {
+            for bucket in selected {
+                let filed = strings.selected_strings(*bucket)
+                    .ok_or(SelectedWalRowsUnavailable::UnverifiedStringRows)?;
+                keys.extend(filed.map(|(key, _)| key.clone()));
+            }
+        }
+        for bucket in selected {
+            keys.extend(source.dirty_objects.keys_in_bucket(*bucket).into_iter().map(Arc::from));
+        }
+        let mut rows = ShardState::default();
+        rows.routing_range_start = source.routing_range_start;
+        rows.routing_range_end = source.routing_range_end;
+        rows.routing_range_known = source.routing_range_known;
+        rows.index_format_version = source.index_format_version;
+        rows.applied_wal_sequence = Some(anchor);
+        rows.source_owner_range = source.source_owner_range;
+        for (bucket, node) in nodes { rows.bucket_index.bucket_map.insert(*bucket, node.clone()); }
+        rows.bucket_index.objects = source.bucket_index.objects.iter().filter_map(|(kind, table)| {
+            let captured = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+            (!captured.is_empty()).then_some((*kind, captured))
+        }).collect();
+        rows.bucket_index.object_block_lookup = source.bucket_index.object_block_lookup.capture_for_keys(&keys);
+        rows.bucket_index.hashes = source.bucket_index.hashes.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+        rows.bucket_index.sets = source.bucket_index.sets.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+        rows.bucket_index.zsets = source.bucket_index.zsets.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+        rows.bucket_index.lists = source.bucket_index.lists.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+        rows.side_tables = source.side_tables.iter().map(|(kind, table)| (*kind, table.capture_for_keys(&keys))).collect();
+        rows.seen = named_rows(&source.seen, &keys);
+        rows.buckets = named_rows(&source.buckets, &keys);
+        rows.control_state_changes = named_rows(&source.control_state_changes, &keys);
+        rows.control_state_selection = named_rows(&source.control_state_selection, &keys);
+
+        let outside = |refs: &super::super::state::BlockRefs| {
+            refs.iter().any(|reference| !selected.contains(&reference.routing_bucket))
+        };
+        if rows.bucket_index.objects.values().any(|table| table.iter()
+            .any(|(_, slot)| slot.refs().is_some_and(&outside)))
+            || rows.bucket_index.object_block_lookup.iter().any(|(_, _, refs)| outside(refs))
+            || rows.bucket_index.hashes.rows_holding_refs().any(|(_, refs)| outside(refs))
+            || rows.bucket_index.sets.rows_holding_refs().any(|(_, refs)| outside(refs))
+            || rows.bucket_index.zsets.rows_holding_refs().any(|(_, refs)| outside(refs))
+            || rows.bucket_index.lists.rows_holding_refs().any(|(_, refs)| outside(refs))
+        {
+            return Err(SelectedWalRowsUnavailable::CrossBucketReference);
+        }
+
+        let mut placements = BTreeSet::new();
+        {
+            let mut remember = |kind: &str, key: &str, field: Option<&str>, address: &ElementEntry| {
+                let object = stable_block_object_id(shard, kind, key);
+                placements.insert(block_in_wal::wal_resident_key(object, field));
+                placements.insert(block_in_wal::wal_resident_address_key(object, live_block_key(address)));
+            };
+            super::super::storage_bucket_internals::visit_model_live_blocks(
+                &rows, ModelWalkTally::WholeShardEntries,
+                |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
+                |kind, key, field, address| remember(kind.as_str(), key.as_str(),
+                    if kind.as_str() == "feature" { None } else { field }, address),
+            );
+            // Container page enumeration collapses element names. Preserve the logical
+            // selectors separately, using the same canonical names as frame verification.
+            for (key, fields) in &rows.bucket_index.hashes {
+                for (field, address) in fields.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    remember("hash", key, Some(field.as_ref()), address);
+                }
+            }
+            for (key, members) in &rows.bucket_index.sets {
+                for (member, address) in members.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    let name = super::super::execute_on_shard::set_element_name(member);
+                    remember("set", key, Some(&name), address);
+                }
+            }
+            for (key, members) in &rows.bucket_index.zsets {
+                for (member, (_, address)) in members.iter().filter(|(_, (_, address))| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    let name = super::super::execute_on_shard::zset_element_name(member);
+                    remember("zset", key, Some(&name), address);
+                }
+            }
+            for (key, elements) in &rows.bucket_index.lists {
+                for (sequence, address) in elements.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    let sequence = (*sequence as u64).wrapping_sub(i64::MIN as u64);
+                    let name = format!("{sequence:016x}");
+                    remember("list", key, Some(&name), address);
+                }
+            }
+        }
+        for (_, node) in nodes {
+            for row in node.tombstone_elements.iter().filter(|row| crate::wal_record::is_wal_resident(row.block.0)) {
+                let object = stable_block_object_id(shard, row.model_id.as_str(), &row.object_key);
+                placements.insert(block_in_wal::wal_resident_key(object, Some(&row.element_name)));
+                placements.insert(block_in_wal::wal_resident_address_key(object, row.block));
+            }
+        }
+        rows.wal_resident_blocks = placements.into_iter().filter_map(|key| {
+            source.wal_resident_blocks.get(&key).map(|placement| (key, placement.clone()))
+        }).collect();
+        Ok((Self { shard, anchor, rows, entries }, metadata))
+    }
+
+    pub(super) fn prepare(
+        &self,
+        engine: &TemporalEngine,
+        retention: Arc<crate::wal::CapturedDumpRetention>,
+    ) -> Result<PreparedSelectedDumpWal, Status> {
+        if !retention.matches(&engine.wal_store, self.shard) {
+            return Err(Status::error("slot_dump_invalid_wal_binding", "selected capture has another WAL source"));
+        }
+        let prepared = engine.prepare_local_dump_wal_dependencies_scoped(
+            self.shard, self.anchor, &self.rows, &self.entries, DumpWalSource::RecoveryCapture, None,
+        )?.bind_captured_retention(&retention)?;
+        Ok(PreparedSelectedDumpWal { prepared, retention })
+    }
+}
+
+impl PreparedSelectedDumpWal {
+    pub(super) fn verify(self) -> Result<VerifiedSelectedDumpWal, Status> {
+        let Self { prepared, retention } = self;
+        let proof = prepared.verify()?;
+        Ok(VerifiedSelectedDumpWal { proof, retention })
+    }
+}
+
+impl VerifiedSelectedDumpWal {
+    pub(super) fn floor(&self) -> Option<u64> {
+        self.retention.floor().into_iter().chain(self.proof.as_ref().and_then(VerifiedDumpWal::floor)).min()
+    }
+
+    pub(super) fn commitments(&self) -> &[DumpWalFrameCommitment] {
+        self.proof.as_ref().map_or(&[], |proof| proof.commitments.as_slice())
+    }
+
+    pub(super) fn arm_adoption(&mut self) {
+        if let Some(proof) = &mut self.proof { proof.arm_adoption(); }
+    }
+}

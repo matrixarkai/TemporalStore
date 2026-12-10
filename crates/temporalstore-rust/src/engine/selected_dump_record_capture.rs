@@ -8,7 +8,9 @@ pub(super) struct CapturedBucketDumpRecords {
     owner: shard_guard::ShardHandle,
     publication: checkpoint_publication::CheckpointPublication,
     growth: Option<crate::wal::WalDumpFence>,
-    retention: crate::wal::CapturedDumpRetention,
+    retention: Arc<crate::wal::CapturedDumpRetention>,
+    wal_rows: super::selected_dump_wal_rows::SelectedWalRows,
+    summary_metadata: super::super::storage_reporting::BucketSummaryMetadata,
     anchor: u64,
     selected: BTreeSet<u32>,
     nodes: Vec<(u32, BucketNode)>,
@@ -24,6 +26,7 @@ pub(super) enum SelectedRecordCaptureUnavailable {
     ReleasedBucket,
     EmptyOwnerRetirement,
     Retention(crate::wal::DumpRetentionUnavailable),
+    ModelRows(super::selected_dump_wal_rows::SelectedWalRowsUnavailable),
 }
 
 impl TemporalEngine {
@@ -66,11 +69,24 @@ impl TemporalEngine {
                     records.push(build_bucket_dump(state, bucket, anchor, &keys, start, end));
                 }
             }
+            let (wal_rows, summary_metadata) = super::selected_dump_wal_rows::SelectedWalRows::capture(
+                shard_id, state, selected, anchor, &nodes,
+            ).map_err(Unavailable::ModelRows)?;
             Ok(CapturedBucketDumpRecords {
-                owner: owner.clone(), publication, growth, retention, anchor,
+                owner: owner.clone(), publication, growth, retention: Arc::new(retention), anchor,
+                wal_rows, summary_metadata,
                 selected: selected.clone(), nodes, records,
             })
         })
+    }
+}
+
+impl CapturedBucketDumpRecords {
+    pub(super) fn prepare_wal(
+        &self,
+        engine: &TemporalEngine,
+    ) -> Result<super::selected_dump_wal_rows::PreparedSelectedDumpWal, Status> {
+        self.wal_rows.prepare(engine, Arc::clone(&self.retention))
     }
 }
 
@@ -246,5 +262,170 @@ mod tests {
         assert!(selected.records[0].items.iter().all(|item| item.routing_bucket == 7));
         drop(selected);
         drop(full);
+    }
+
+    fn resident_source(root: &Path) -> (TemporalEngine, [String; 3]) {
+        let (engine, keys) = source(root);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        for (key, value) in [(&keys[0], 44), (&keys[2], 46)] {
+            assert!(engine.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: key.clone(), value: vec![value; 64] },
+            }).status.ok);
+        }
+        assert!(engine.execute(ExecuteRequest { shard_id: 1,
+            command: Command::HashSet { key: keys[1].clone(), field: "field".into(), value: vec![45; 64] },
+        }).status.ok);
+        engine.write_ahead_log_store().flush(1).unwrap();
+        engine.refresh_wal_retention_floor(1).unwrap();
+        (engine, keys)
+    }
+
+    #[test]
+    fn selected_wal_rows_match_the_scoped_verifier_and_keep_sources_after_owner_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, keys) = resident_source(dir.path());
+        let list = key_at(7, "logical-list");
+        for command in [
+            Command::HashSet { key: keys[1].clone(), field: "second-field".into(), value: vec![47; 64] },
+            Command::SetAdd { key: key_at(7, "logical-set"), member: vec![0xff, 0, 7] },
+            Command::ZSetAdd { key: key_at(7, "logical-zset"), member: vec![0, 0x80, 9], score: -7.5 },
+            Command::ListPush { key: list.clone(), member: b"head".to_vec(), left: true },
+            Command::ListPush { key: list, member: b"tail".to_vec(), left: false },
+        ] {
+            assert!(engine.execute(ExecuteRequest { shard_id: 1, command }).status.ok);
+        }
+        engine.write_ahead_log_store().flush(1).unwrap();
+        engine.refresh_wal_retention_floor(1).unwrap();
+        let selected = BTreeSet::from([7]);
+        let owner = engine.shards.handle(1).unwrap();
+        let capture = engine.capture_selected_dump_records_for_owner(&owner, &selected).unwrap();
+        let anchor = capture.anchor;
+        let retained_floor = capture.retention.floor().expect("real captured source floor");
+        let snapshot = engine.capture_bucket_dump_checkpoint(1).unwrap().0;
+        let entries = super::super::super::storage_bucket_internals::collect_live_block_entries(&snapshot);
+        let kinds: BTreeSet<_> = entries.iter().filter(|entry| entry.filed_bucket() == Some(7)
+            && crate::wal_record::is_wal_resident(entry.address.block_slab_id()))
+            .map(|entry| entry.kind.as_str()).collect();
+        assert_eq!(kinds, BTreeSet::from(["hash", "list", "set", "string", "zset"]));
+        let full = engine.prepare_local_dump_wal_dependencies_scoped(
+            1, anchor, &snapshot, &entries,
+            super::super::super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
+            Some(&selected),
+        ).unwrap().verify().unwrap().expect("positive full-capture WAL denominator");
+        let expected = full.commitments.clone();
+        assert!(expected.len() >= 5, "each selected model must carry real frame evidence");
+        drop(full);
+        drop(entries);
+        drop(snapshot);
+        let before = engine.write_ahead_log_store().stats_without_rescan(1);
+        let prepared = capture.prepare_wal(&engine).unwrap();
+        let after = engine.write_ahead_log_store().stats_without_rescan(1);
+        assert_eq!((after.reads, after.writes), (before.reads, before.writes));
+        let store = engine.write_ahead_log_store().clone();
+        drop(capture);
+        drop(owner);
+        drop(engine);
+        store.clear_block_retention_floor(1);
+        let held = store.gc_before_sequence_unchecked(1, anchor).unwrap();
+        assert!(held.effective_retain_from_sequence <= retained_floor);
+        let verified = prepared.verify().unwrap();
+        assert_eq!(verified.commitments(), expected.as_slice());
+        assert!(verified.floor().is_some_and(|floor| floor <= retained_floor));
+        drop(verified);
+        let released = store.gc_before_sequence_unchecked(1, anchor).unwrap();
+        assert!(released.effective_retain_from_sequence > retained_floor,
+            "the detached selected proof's last original-source lease must release");
+    }
+
+    #[test]
+    fn selected_wal_rows_refuse_a_later_frame_replacement_without_publishing() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, keys) = resident_source(dir.path());
+        let owner = engine.shards.handle(1).unwrap();
+        let capture = engine.capture_selected_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
+        let object = stable_block_object_id(1, "string", &keys[0]);
+        let folded = block_in_wal::wal_resident_key(object, None);
+        let log_id = owner.with_read(|state| state.unwrap().wal_resident_blocks[&folded].log_id);
+        let before = engine.write_ahead_log_store().stats_without_rescan(1).reads;
+        let index_sequence = engine.index_log_store.last_sequence_unflushed(1);
+        let prepared = capture.prepare_wal(&engine).unwrap();
+        assert_eq!(engine.write_ahead_log_store().stats_without_rescan(1).reads, before);
+        let offset = engine.write_ahead_log_store().resolve_log_id(1, log_id).unwrap().unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true)
+            .open(dir.path().join("indexes/wals/shard-1.wal.bin")).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        drop(capture);
+        let error = prepared.verify().err().expect("selected preparation must not certify unread frames");
+        assert_eq!(error.code, "slot_dump_invalid_wal_binding");
+        assert_eq!(engine.index_log_store.last_sequence_unflushed(1), index_sequence);
+        assert!(!engine.shards.with_handle_state(&owner, |state| state.unwrap().dirty_objects.is_empty()));
+    }
+
+    #[test]
+    fn selected_listing_builds_one_owned_inversion_with_one_complete_cold_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _) = source(dir.path());
+        for index in 0..256 {
+            assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: key_at(23, &format!("unrelated-{index}")), value: vec![3; 64] },
+            }).status.ok);
+        }
+        engine.shards.with_state_mut(1, |state| state.unwrap().bucket_index.ensure_bucket_owners());
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let selected = BTreeSet::from([7, 19]);
+            let ((warm, warm_visits), warm_builds) = super::super::super::state::measure_block_identity_builds_for_test(|| {
+                super::super::super::state::measure_block_identity_visits_for_test(|| {
+                    super::super::super::storage_reporting::capture_live_listing_for(state, &selected)
+                })
+            });
+            assert_eq!(warm_builds, 1);
+            assert!((3..=8).contains(&warm_visits), "unselected objects were inverted: {warm_visits}");
+            struct RestoreOwners;
+            impl Drop for RestoreOwners {
+                fn drop(&mut self) { super::super::super::state::disable_bucket_owners_for_test(false); }
+            }
+            let reset = RestoreOwners;
+            super::super::super::state::disable_bucket_owners_for_test(true);
+            let ((cold, cold_visits), cold_builds) = super::super::super::state::measure_block_identity_builds_for_test(|| {
+                super::super::super::state::measure_block_identity_visits_for_test(|| {
+                    super::super::super::storage_reporting::capture_live_listing_for(state, &selected)
+                })
+            });
+            drop(reset);
+            assert_eq!(cold_builds, 1, "a cold fallback must not invert the shard once per selected bucket");
+            assert!(cold_visits >= 256, "missing real whole-inventory comparison denominator");
+            let (mut warm, _) = warm.into_parts();
+            let (mut cold, _) = cold.into_parts();
+            let mut complete = super::super::super::storage_bucket_internals::collect_live_block_entries(state)
+                .into_iter().filter(|entry| entry.filed_bucket().is_some_and(|bucket| selected.contains(&bucket)))
+                .collect::<Vec<_>>();
+            let key = |entry: &super::super::super::storage_bucket_internals::LiveBlockEntry| {
+                (entry.filed_bucket(), entry.kind.as_str(), entry.object_key.clone(), live_block_key(&entry.address))
+            };
+            warm.sort_by_key(&key);
+            cold.sort_by_key(&key);
+            complete.sort_by_key(&key);
+            assert_eq!(warm.len(), 3);
+            assert_eq!(warm.len(), cold.len());
+            assert_eq!(warm.len(), complete.len());
+            for ((warm, cold), full) in warm.iter().zip(&cold).zip(&complete) {
+                assert_eq!(key(warm), key(full));
+                assert_eq!(key(cold), key(full));
+                assert_eq!(warm.address, full.address);
+                assert_eq!(cold.address, full.address);
+                assert_eq!((warm.dirty, warm.deleted, warm.log_backed, &warm.element_name),
+                    (full.dirty, full.deleted, full.log_backed, &full.element_name));
+                assert_eq!((cold.dirty, cold.deleted, cold.log_backed, &cold.element_name),
+                    (full.dirty, full.deleted, full.log_backed, &full.element_name));
+            }
+        });
     }
 }

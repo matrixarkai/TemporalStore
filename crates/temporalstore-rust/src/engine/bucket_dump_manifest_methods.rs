@@ -7,6 +7,9 @@ use super::*;
 #[path = "selected_dump_record_capture.rs"]
 mod selected_dump_record_capture;
 
+#[path = "selected_dump_wal_rows.rs"]
+mod selected_dump_wal_rows;
+
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

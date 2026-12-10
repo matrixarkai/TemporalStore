@@ -1029,6 +1029,19 @@ pub(super) trait RemovableElementMap: ElementMap {
 // ---------------------------------------------------------------------------------------------
 
 impl<K: RecordedKind> RecordedMap<K> {
+    /// Keep the complete selected row, including refs on an element-empty row.
+    pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut captured = Self::default();
+        for key in keys {
+            if captured.entries.contains_key(key) { continue; }
+            if let Some((canonical, row)) = self.entries.get_key_value(key) {
+                captured.live_rows += usize::from(!row.is_vacant());
+                captured.entries.insert(canonical.clone(), row.clone());
+            }
+        }
+        captured
+    }
+
     /// Move this object's entry onto the shared key handle the block index owns, returning whether
     /// anything moved.
     ///
@@ -2621,6 +2634,60 @@ mod live_row_count_tests {
         assert!(map.set_refs(key, crate::engine::state::BlockRefs::One(
             crate::engine::state::BlockLookupRef { routing_bucket: 3, block_ref_key: handle },
         )));
+    }
+
+    #[test]
+    fn selected_capture_keeps_live_and_ref_only_rows_without_counting_other_rows() {
+        let mut map = RecordedMap::<HashKind>::default();
+        for i in 0..1024 {
+            keep_ref(&mut map, &format!("other-{i}"), i + 1);
+        }
+        keep_ref(&mut map, "live", 2000);
+        keep_ref(&mut map, "retained", 2001);
+        map.insert_element_for_test("live", "field".into(), address());
+        let live = map.shared_key("live").unwrap();
+        let retained = map.shared_key("retained").unwrap();
+        ROW_LIVENESS_VISITS.with(|visits| visits.set(0));
+        let captured = map.capture_for_keys(["live", "retained", "absent", "live"]);
+        assert_eq!(ROW_LIVENESS_VISITS.with(std::cell::Cell::get), 2);
+        assert_eq!(captured.entries.len(), 2);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.get("live"), map.get("live"));
+        assert!(captured.get("retained").is_none());
+        assert_eq!(captured.refs("live"), map.refs("live"));
+        assert_eq!(captured.refs("retained"), map.refs("retained"));
+        assert!(std::sync::Arc::ptr_eq(&live, &captured.shared_key("live").unwrap()));
+        assert!(std::sync::Arc::ptr_eq(&retained, &captured.shared_key("retained").unwrap()));
+        assert!(!captured.has_row("absent"));
+        assert!(!captured.has_row("other-0"));
+        assert_eq!(map.entries.len(), 1026);
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn selected_capture_preserves_ref_only_rows_for_every_container_kind() {
+        fn check<K: RecordedKind>() {
+            let mut map = RecordedMap::<K>::default();
+            map.ensure_row("retained");
+            map.ensure_row("other");
+            assert!(map.set_refs("retained", crate::engine::state::BlockRefs::One(
+                crate::engine::state::BlockLookupRef { routing_bucket: 7, block_ref_key: 19 },
+            )));
+            assert!(map.set_refs("other", crate::engine::state::BlockRefs::One(
+                crate::engine::state::BlockLookupRef { routing_bucket: 8, block_ref_key: 20 },
+            )));
+            let captured = map.capture_for_keys(["retained", "missing", "retained"]);
+            assert_eq!(captured.entries.len(), 1);
+            assert!(captured.is_empty());
+            assert!(captured.has_row("retained"));
+            assert_eq!(captured.refs("retained"), map.refs("retained"));
+            assert!(!captured.has_row("other"));
+            assert!(!captured.has_row("missing"));
+        }
+        check::<HashKind>();
+        check::<SetKind>();
+        check::<ZSetKind>();
+        check::<ListKind>();
     }
 
     #[test]

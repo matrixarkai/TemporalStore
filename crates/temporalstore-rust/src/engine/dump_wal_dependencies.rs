@@ -602,6 +602,23 @@ impl TemporalEngine {
 }
 
 impl PreparedDumpWal<'_> {
+    /// The caller keeps this exact original-source guard through verification and publication.
+    pub(super) fn bind_captured_retention(
+        mut self,
+        retention: &crate::wal::CapturedDumpRetention,
+    ) -> Result<Self, Status> {
+        if let PreparedDumpWalState::Frames { store, shard_id, floor, .. } = &mut self.state {
+            if !retention.matches(store, *shard_id) {
+                return Err(Status::error("slot_dump_invalid_wal_binding", "captured WAL source differs"));
+            }
+            let captured = retention.floor().ok_or_else(|| Status::error(
+                "slot_dump_invalid_wal_binding", "resident rows have no captured source floor",
+            ))?;
+            *floor = (*floor).min(captured);
+        }
+        Ok(self)
+    }
+
     pub(super) fn verify(self) -> Result<Option<VerifiedDumpWal>, Status> {
         let (store, shard_id, anchor, mut floor, mut leases, requirements, zset_scores,
             expected_placements, committed_frames) = match self.state {

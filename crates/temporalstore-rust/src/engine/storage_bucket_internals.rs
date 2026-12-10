@@ -3021,15 +3021,24 @@ pub(super) fn visit_owned_bucket_live_block_entries(
     visit: impl FnMut(LiveBlockEntry),
 ) {
     visit_bucket_nodes_live_block_entries_inner(
-        shard, std::iter::once((routing_bucket, bucket)), Some(*routing_bucket), visit,
+        shard, std::iter::once((routing_bucket, bucket)), Some(&[*routing_bucket]), visit,
     );
+}
+
+pub(super) fn visit_selected_bucket_nodes_live_block_entries<'a>(
+    shard: &ShardState,
+    buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
+    selected: &[u32],
+    visit: impl FnMut(LiveBlockEntry),
+) {
+    visit_bucket_nodes_live_block_entries_inner(shard, buckets, Some(selected), visit);
 }
 
 #[track_caller]
 fn visit_bucket_nodes_live_block_entries_inner<'a>(
     shard: &ShardState,
     buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
-    scoped_bucket: Option<u32>,
+    scoped_bucket: Option<&[u32]>,
     mut visit: impl FnMut(LiveBlockEntry),
 ) {
     #[cfg(test)]
@@ -3041,13 +3050,13 @@ fn visit_bucket_nodes_live_block_entries_inner<'a>(
     let mut from_index = 0usize;
     // THE IDENTITY COMES FROM BESIDE THE BLOCK, once for the walk. `shard` is immutable here.
     let identities = match scoped_bucket {
-        Some(bucket) => crate::engine::state::BlockKeysByPosition::from_homes_for_owned_buckets(
+        Some(buckets) => crate::engine::state::BlockKeysByPosition::from_homes_for_owned_buckets(
             &shard.bucket_index.objects, &shard.bucket_index.object_block_lookup,
             &shard.bucket_index.hashes,
             &shard.bucket_index.sets,
             &shard.bucket_index.zsets,
             &shard.bucket_index.lists,
-            shard.bucket_index.bucket_owners.get(), &[bucket],
+            shard.bucket_index.bucket_owners.get(), buckets,
         ),
         None => shard.bucket_index.block_identities(),
     };

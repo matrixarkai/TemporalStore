@@ -757,6 +757,45 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Selected model row capture controls
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/selected-model-rows"
+          count=0
+          for t in \
+            engine::object_rows::tests::selected_capture_preserves_string_filing_and_unverified_rows \
+            engine::object_rows::tests::selected_capture_preserves_flat_slots_and_does_not_create_missing_rows \
+            engine::recorded_map::live_row_count_tests::selected_capture_keeps_live_and_ref_only_rows_without_counting_other_rows \
+            engine::recorded_map::live_row_count_tests::selected_capture_preserves_ref_only_rows_for_every_container_kind \
+            engine::state::selected_side_table_capture_tests::selected_capture_preserves_every_side_table_shape_value_and_shared_key \
+            engine::state::selected_side_table_capture_tests::selected_capture_does_not_infer_a_composite_metadata_key \
+            engine::state::selected_side_table_capture_tests::selected_lookup_capture_keeps_exact_canonical_refs_without_missing_rows
+          do
+            log="$RUNNER_TEMP/selected-model-rows/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 7 ]
+
+      - name: Retain selected model row capture controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selected-model-rows
+          path: ${{ runner.temp }}/selected-model-rows/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Selected Dump capture input controls
         timeout-minutes: 20
         run: |
@@ -773,7 +812,10 @@ jobs:
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_owns_real_rows_and_metadata_without_unselected_models \
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_refuses_unreconstructed_and_unknown_inputs_without_publication \
             engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_rejects_a_retired_same_id_owner_handle \
-            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_does_not_allocate_the_full_model_snapshot
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_record_capture_does_not_allocate_the_full_model_snapshot \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_wal_rows_match_the_scoped_verifier_and_keep_sources_after_owner_drop \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_wal_rows_refuse_a_later_frame_replacement_without_publishing \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_listing_builds_one_owned_inversion_with_one_complete_cold_fallback
           do
             log="$RUNNER_TEMP/selected-dump-capture-inputs/test-$count.log"
             cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
@@ -786,7 +828,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             count=$((count + 1))
           done
-          [ "$count" = 8 ]
+          [ "$count" = 11 ]
 
       - name: Retain selected Dump capture input controls
         if: always()

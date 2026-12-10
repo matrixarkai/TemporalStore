@@ -135,6 +135,13 @@ fn dump_retention_capture_includes_all_same_shard_scopes_and_owns_its_original_s
     let earlier = store.try_capture_dump_retention(1).unwrap();
     assert_eq!(earlier.floor(), Some(3));
     drop(earlier);
+    let producer = store.retain_read_sequence(1, 2);
+    let inherited = store.try_capture_dump_retention(1).unwrap();
+    assert_eq!(inherited.floor(), Some(2), "the original in-flight source is older than live registrations");
+    drop(producer);
+    assert_eq!(store.block_retention_floor(1), Some(2), "capture lost the transferred source floor");
+    drop(inherited);
+    assert_eq!(store.block_retention_floor(1), Some(3), "dropping capture must release only its own lease");
     drop(store);
     assert!(identity.is_live(), "detached capture lost its original WAL owner");
     drop(capture);
