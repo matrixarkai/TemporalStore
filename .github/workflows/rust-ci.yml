@@ -796,6 +796,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Completing Dump Index queue controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/dump-index-queue"
+          count=0
+          for t in \
+            engine::dump_growth_tests::completing_dump_capture_keeps_queued_claims_until_the_final_index_append \
+            engine::dump_growth_tests::exported_dump_keeps_the_flushed_index_bound_and_complete_image \
+            engine::dump_growth_tests::a_refused_final_index_append_keeps_pending_claims_and_dirty_state_for_retry
+          do
+            log="$RUNNER_TEMP/dump-index-queue/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 3 ]
+
+      - name: Retain completing Dump Index queue controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-index-queue
+          path: ${{ runner.temp }}/dump-index-queue/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Open WAL frame visitor controls
         timeout-minutes: 20
         run: |
