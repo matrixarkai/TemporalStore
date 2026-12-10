@@ -102,7 +102,22 @@ impl SelectedWalRows {
         (metadata.summaries_from_entries(start, end, &self.entries), lifecycle)
     }
 
-    pub(super) fn only_retained_strings(&self, nodes: &[(u32, BucketNode)]) -> bool {
+    pub(super) fn node_count(&self) -> usize {
+        self.rows.bucket_index.bucket_map.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn captured_node_ids_for_test(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.bucket_index.bucket_map.keys().copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn owned_node_block_pointer_for_test(&self, bucket: u32) -> Option<usize> {
+        self.rows.bucket_index.bucket_map.get(&bucket)?
+            .block_index.values().next().map(|block| block as *const _ as usize)
+    }
+
+    pub(super) fn only_retained_strings(&self) -> bool {
         if self.entries.is_empty() || self.entries.iter().any(|entry| entry.deleted
             || entry.kind.as_str() != "string"
             || entry.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
@@ -118,7 +133,7 @@ impl SelectedWalRows {
         }
         let retained: std::collections::HashSet<_> = self.entries.iter()
             .map(|entry| expected_live_block_object_id(self.shard, entry)).collect();
-        nodes.iter().all(|(_, node)| !node.deleted() && !node.loading()
+        self.rows.bucket_index.bucket_map.iter().all(|(_, node)| !node.deleted() && !node.loading()
             && !node.block_index.is_empty() && node.deleted_object_index.is_empty()
             && node.tombstone_elements.is_empty()
             && node.object_index.iter().all(|object| retained.contains(object))
@@ -133,7 +148,7 @@ impl SelectedWalRows {
         source: &ShardState,
         selected: &BTreeSet<u32>,
         anchor: u64,
-        nodes: &[(u32, BucketNode)],
+        nodes: Vec<(u32, BucketNode)>,
     ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
         let listing = super::super::storage_reporting::capture_live_listing_for(source, selected);
         let (entries, metadata) = listing.into_parts();
@@ -155,7 +170,7 @@ impl SelectedWalRows {
         rows.index_format_version = source.index_format_version;
         rows.applied_wal_sequence = Some(anchor);
         rows.source_owner_range = source.source_owner_range;
-        for (bucket, node) in nodes { rows.bucket_index.bucket_map.insert(*bucket, node.clone()); }
+        for (bucket, node) in nodes { rows.bucket_index.bucket_map.insert(bucket, node); }
         rows.bucket_index.objects = source.bucket_index.objects.iter().filter_map(|(kind, table)| {
             let captured = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
             (!captured.is_empty()).then_some((*kind, captured))
@@ -225,7 +240,7 @@ impl SelectedWalRows {
                 }
             }
         }
-        for (_, node) in nodes {
+        for (_, node) in &rows.bucket_index.bucket_map {
             for row in node.tombstone_elements.iter().filter(|row| crate::wal_record::is_wal_resident(row.block.0)) {
                 let object = stable_block_object_id(shard, row.model_id.as_str(), &row.object_key);
                 placements.insert(block_in_wal::wal_resident_key(object, Some(&row.element_name)));

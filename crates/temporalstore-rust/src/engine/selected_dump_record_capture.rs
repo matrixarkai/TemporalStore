@@ -13,7 +13,6 @@ pub(super) struct CapturedBucketDumpRecords {
     summary_metadata: Option<super::super::storage_reporting::BucketSummaryMetadata>,
     anchor: u64,
     selected: BTreeSet<u32>,
-    nodes: Vec<(u32, BucketNode)>,
     records: Vec<crate::index_log::BucketDump>,
 }
 
@@ -97,10 +96,10 @@ impl TemporalEngine {
                 }
             }
             let (wal_rows, summary_metadata) = super::selected_dump_wal_rows::SelectedWalRows::capture(
-                shard_id, state, selected, anchor, &nodes,
+                shard_id, state, selected, anchor, nodes,
             ).map_err(Unavailable::ModelRows)?;
-            if retained_strings_only && (nodes.len() != selected.len() || records.len() != selected.len()
-                || !wal_rows.only_retained_strings(&nodes)
+            if retained_strings_only && (wal_rows.node_count() != selected.len() || records.len() != selected.len()
+                || !wal_rows.only_retained_strings()
                 || block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false))
             {
                 return Err(Unavailable::RequiresFullCapture);
@@ -113,7 +112,7 @@ impl TemporalEngine {
             Ok(CapturedBucketDumpRecords {
                 owner: owner.clone(), publication, growth, retention: Arc::new(retention), anchor,
                 wal_rows, summary_metadata: Some(summary_metadata),
-                selected: selected.clone(), nodes, records,
+                selected: selected.clone(), records,
             })
         })
     }
@@ -131,15 +130,14 @@ impl RetainedStringDumpCapture {
     ) -> Result<BucketDumpManifest, Status> {
         let Self(capture, (bucket_summaries, object_lifecycle)) = self;
         let CapturedBucketDumpRecords { owner, publication, growth, retention, wal_rows, summary_metadata: _,
-            anchor, selected: _, nodes, records } = capture;
+            anchor, selected: _, records } = capture;
         let shard_id = owner.shard_id();
         #[cfg(test)]
         super::super::dump_growth_tests::after_capture()?;
         dump_phases.enter("dump: summaries walk of the captured copy");
         let prepared = wal_rows.prepare(engine, Arc::clone(&retention))?;
-        // Both inputs are detached. Release their allocations before payload verification.
+        // Release the detached capture before payload verification.
         drop(wal_rows);
-        drop(nodes);
         engine.join_captured_dump_recipients(
             shard_id, Some(anchor), request_wal_commit, true, dump_phases,
         )?;
@@ -263,8 +261,7 @@ mod tests {
         let owner = engine.shards.handle(1).unwrap();
         let capture = engine.capture_selected_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
         assert_eq!(capture.selected, BTreeSet::from([7]));
-        assert_eq!(capture.nodes.len(), 1);
-        assert_eq!(capture.nodes[0].0, 7);
+        assert_eq!(capture.wal_rows.captured_node_ids_for_test().collect::<Vec<_>>(), vec![7]);
         assert_eq!(capture.records.len(), 1);
         let original = encoded(&capture.records[0]);
         let snapshot = engine.capture_bucket_dump_checkpoint(1).unwrap().0;
@@ -357,7 +354,7 @@ mod tests {
         assert!(matches!(engine.capture_selected_dump_records_for_owner(&capture.owner, &BTreeSet::from([7])),
             Err(SelectedRecordCaptureUnavailable::OwnerGone)));
         assert_eq!(capture.records.len(), 1);
-        assert_eq!(capture.nodes[0].0, 7);
+        assert_eq!(capture.wal_rows.captured_node_ids_for_test().collect::<Vec<_>>(), vec![7]);
         assert!(!capture.publication.is_completed_for_captured_owner());
     }
 
@@ -381,7 +378,7 @@ mod tests {
         let selected = engine.capture_selected_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
         let (_, selected_bytes) = probe.stop_with_bytes();
         assert_eq!(selected.records.len(), 1);
-        assert_eq!(selected.nodes.len(), 1);
+        assert_eq!(selected.wal_rows.node_count(), 1);
         assert!(selected_bytes < full_bytes / 2,
             "selected capture copied unrelated model state: {selected_bytes} vs {full_bytes}");
         assert!(selected.records[0].items.iter().all(|item| item.routing_bucket == 7));
@@ -452,6 +449,55 @@ mod tests {
         });
         assert!(result.status.ok, "{:?}", result.status);
         engine
+    }
+
+    #[test]
+    fn selected_wal_rows_take_owned_node_storage_without_copying_it_again() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let owner = engine.shards.handle(1).unwrap();
+        let selected = BTreeSet::from([7]);
+        let (rows, pointer, retention) = owner.with_read(|state| {
+            let state = state.unwrap();
+            let source = state.bucket_index.bucket_map.get(&7).unwrap();
+            assert!(source.block_index.len() > 1, "a heap-backed node is the copy denominator");
+            let source_pointer = source.block_index.values().next().unwrap() as *const _ as usize;
+            let node = source.clone();
+            let pointer = node.block_index.values().next().unwrap() as *const _ as usize;
+            assert_ne!(pointer, source_pointer, "serving node storage must remain independent");
+            let anchor = state.checkpoint_wal_sequence().unwrap();
+            let (retention, _) = engine.wal_store.try_capture_dump_inputs(1, anchor).unwrap();
+            let (rows, _) = super::super::selected_dump_wal_rows::SelectedWalRows::capture(
+                1, state, &selected, anchor, vec![(7, node)],
+            ).unwrap();
+            (rows, pointer, Arc::new(retention))
+        });
+        assert_eq!(rows.node_count(), 1);
+        assert_eq!(rows.captured_node_ids_for_test().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(rows.owned_node_block_pointer_for_test(7), Some(pointer),
+            "the owned node's existing buffer must move, not be copied a second time");
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: keys[64].clone(), value: vec![222; 64] },
+        }).status.ok);
+        assert_eq!(rows.owned_node_block_pointer_for_test(7), Some(pointer));
+        let proof = rows.prepare(&engine, Arc::clone(&retention)).unwrap().verify().unwrap();
+        assert_eq!(proof.commitments().len(), keys.len(),
+            "the independently owned pre-write view must still verify its original frames");
+        drop(proof);
+        drop(retention);
+        drop(rows);
+        drop(owner);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        reopened.cache().invalidate_shard(1).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let response = reopened.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key } });
+            assert!(response.status.ok, "{:?}", response.status);
+            let expected = if index == 64 { 222 } else { index as u8 };
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![expected; 64]) });
+        }
     }
 
     #[test]
