@@ -1465,6 +1465,10 @@ mod tests {
             state.unwrap().string_address("selected").unwrap()
         });
         assert!(crate::wal_record::is_wal_resident(resident.block_slab_id()));
+        let resident_sequence = super::super::block_in_wal::min_registered_sequence(
+            &source.block_store, 1, &source.wal_store,
+        ).expect("the actual String frame must have a live registration");
+        assert!(resident_sequence > 0);
         let runtime = DataNodeRuntime::new_without_workers_with_options(source.clone(), DataNodeRuntimeOptions {
             worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
         });
@@ -1488,7 +1492,21 @@ mod tests {
         let floor = source.wal_store.block_retention_floor(1);
         let floor_sequence = floor.expect("the string's log frame must pin a retention floor");
         let frontier = recorded.0.map_or(0, |(wal_sequence, _)| wal_sequence);
-        assert!(frontier < floor_sequence, "the frontier {frontier} reaches the string's frame at {floor_sequence}");
+        // The retained floor can conservatively be zero before root discovery. It is not
+        // the String's frame identity; the live registration above supplies that sequence.
+        assert!(floor_sequence <= resident_sequence);
+        assert!(frontier < resident_sequence,
+            "the frontier {frontier} reaches the string's frame at {resident_sequence}");
+        let durable = crate::wal::DurableIndexAnchor::proven_durable_through(1, frontier);
+        let requested = source.wal_store.stats_without_rescan(1).last_sequence.saturating_add(1);
+        let reclaim = source.wal_store.gc_before_sequence(1, requested, &durable).unwrap();
+        assert_eq!(reclaim.records_removed, 0, "a retained String's frame was reclaimed");
+        source.cache.invalidate_shard(1).unwrap();
+        let read = source.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "selected".into() },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
         for _ in 0..32 {
             let idle = runtime.run_wal_reclaim_slot_for_test(1, &options);
             assert!(idle.status.ok);
