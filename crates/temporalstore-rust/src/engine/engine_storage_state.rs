@@ -6952,6 +6952,33 @@ pub(super) struct DirtyObjectIndex {
     by_bucket: BTreeMap<u32, DirtyKeySet>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIRTY_BUCKET_COUNT_WORK: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn note_dirty_bucket_count_probe_for_test(iterated: bool) {
+    DIRTY_BUCKET_COUNT_WORK.with(|work| {
+        if let Some((points, listed)) = work.get() {
+            work.set(Some((points + usize::from(!iterated), listed + usize::from(iterated))));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn measure_dirty_bucket_count_work_for_test<T>(run: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    struct Reset(Option<(usize, usize)>);
+    impl Drop for Reset {
+        fn drop(&mut self) { DIRTY_BUCKET_COUNT_WORK.with(|work| work.set(self.0)); }
+    }
+    let old = DIRTY_BUCKET_COUNT_WORK.with(|work| work.replace(Some((0, 0))));
+    let _reset = Reset(old);
+    assert!(old.is_none(), "nested dirty-bucket count observation");
+    let result = run();
+    (result, DIRTY_BUCKET_COUNT_WORK.with(|work| work.get().unwrap()))
+}
+
 /// WHY THIS IS TWO TREES AND NOT A BOUNDED RING OF INTEGER IDS.
 ///
 /// A fixed-capacity, pre-allocated ring of `u64` ids beside the dirty bits this engine already
@@ -7301,7 +7328,11 @@ impl DirtyObjectIndex {
     pub(super) fn bucket_counts(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.by_bucket
             .iter()
-            .map(|(routing_bucket, keys)| (*routing_bucket, keys.len() as u64))
+            .map(|(routing_bucket, keys)| {
+                #[cfg(test)]
+                note_dirty_bucket_count_probe_for_test(true);
+                (*routing_bucket, keys.len() as u64)
+            })
     }
 
     /// The dirty keys of one routing bucket, in key order: what a dump of that bucket captures.
@@ -7334,10 +7365,15 @@ impl DirtyObjectIndex {
 
     /// How many dirty objects this routing bucket holds. One ordered-map lookup.
     pub(super) fn bucket_count(&self, routing_bucket: u32) -> u64 {
+        self.bucket_count_if_present(routing_bucket).unwrap_or(0)
+    }
+
+    pub(super) fn bucket_count_if_present(&self, routing_bucket: u32) -> Option<u64> {
+        #[cfg(test)]
+        note_dirty_bucket_count_probe_for_test(false);
         self.by_bucket
             .get(&routing_bucket)
             .map(|keys| keys.len() as u64)
-            .unwrap_or(0)
     }
 
     /// How many buckets sit in each arm of `DirtyKeySet`: (Empty, One, Many).

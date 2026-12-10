@@ -607,10 +607,10 @@ pub(super) fn capture_live_listing_for(
                     })
                 })
                 .collect(),
-            dirty_object_counts: shard
-                .dirty_objects
-                .bucket_counts()
-                .filter(|(routing_bucket, _)| buckets.contains(routing_bucket))
+            dirty_object_counts: buckets
+                .iter()
+                .filter_map(|bucket| shard.dirty_objects.bucket_count_if_present(*bucket)
+                    .map(|count| (*bucket, count)))
                 .collect(),
         },
     }
