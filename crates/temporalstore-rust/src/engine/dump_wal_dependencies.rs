@@ -875,17 +875,20 @@ mod tests {
         let read_carrier = || engine.wal_store.read_frames_with_ends(1, &[id]).unwrap()
             .pop().unwrap().unwrap();
         let (bytes, end) = read_carrier();
+        let last_view = crate::wal::decode_dump_wal_record(bytes::Bytes::from(bytes.clone())).unwrap();
+        assert_eq!(last_view.sequence, last.sequence);
+        assert_eq!(last_view.metadata, last.metadata);
         let (floor, hashes) = verify_dump_atomic_group(
-            &engine.wal_store, 1, last.sequence, id, end, &bytes, last, None,
+            &engine.wal_store, 1, last.sequence, id, end, &bytes, &last_view, None,
         ).unwrap();
         assert_eq!(floor, first);
         assert_eq!(hashes.len(), 2);
         assert_eq!(hashes[1].log_id, id);
         assert_eq!(hashes[1].sha256, sha256_hex_bytes(&bytes));
         assert!(verify_dump_atomic_group(
-            &engine.wal_store, 1, first, id, end, &bytes, last, None,
+            &engine.wal_store, 1, first, id, end, &bytes, &last_view, None,
         ).is_err(), "the carrier must be within the captured anchor");
-        let mut wrong = last.clone();
+        let mut wrong = crate::wal::decode_dump_wal_record(bytes::Bytes::from(bytes.clone())).unwrap();
         wrong.metadata.as_mut().unwrap().batch_id = Some(u64::MAX);
         assert!(verify_dump_atomic_group(
             &engine.wal_store, 1, last.sequence, id, end, &bytes, &wrong, None,
@@ -900,7 +903,7 @@ mod tests {
         assert_eq!((retained.as_slice(), retained_end), (bytes.as_slice(), end),
                    "the carrier's address and contents survive prefix reclaim");
         assert!(verify_dump_atomic_group(
-            &engine.wal_store, 1, last.sequence, id, retained_end, &retained, last, None,
+            &engine.wal_store, 1, last.sequence, id, retained_end, &retained, &last_view, None,
         ).is_err(), "a retained carrier does not prove the missing prefix");
     }
 
@@ -930,6 +933,9 @@ mod tests {
         assert!(end.log_id() - id > crate::stream_format::BLOCK_SIZE as u64,
                 "packed carrier must cross a footer");
         assert_eq!(end.log_id() - id, bytes.len() as u64, "the reader retains transport bytes");
+        let last_view = crate::wal::decode_dump_wal_record(bytes::Bytes::from(bytes.clone())).unwrap();
+        assert_eq!(last_view.sequence, last.sequence);
+        assert_eq!(last_view.metadata, last.metadata);
         let (next_records, next_carrier) = engine.wal_store.append_batch_atomic_recorded(
             1, vec![command("next-first", 222), command("next-carrier", 444)], true,
             Vec::new(), Vec::new(),
@@ -938,6 +944,9 @@ mod tests {
         let next_last = next_records.last().unwrap();
         let (next_bytes, next_end) = engine.wal_store.read_frames_with_ends(1, &[next_id]).unwrap()
             .pop().unwrap().unwrap();
+        let next_view = crate::wal::decode_dump_wal_record(bytes::Bytes::from(next_bytes.clone())).unwrap();
+        assert_eq!(next_view.sequence, next_last.sequence);
+        assert_eq!(next_view.metadata, next_last.metadata);
         let (_, unrelated) = engine.wal_store.append_batch_atomic_recorded(
             1, vec![Command::StringSet { key: "later".into(), value: vec![1] }],
             true, Vec::new(), Vec::new(),
@@ -952,13 +961,13 @@ mod tests {
         writer.sync_all().unwrap();
         let length = writer.metadata().unwrap().len();
         let (floor, hashes) = verify_dump_atomic_group(
-            &engine.wal_store, 1, last.sequence, id, end, &bytes, last, None,
+            &engine.wal_store, 1, last.sequence, id, end, &bytes, &last_view, None,
         ).unwrap();
         assert_eq!(floor, records[0].sequence);
         assert_eq!(hashes.len(), 2);
         let before = engine.wal_store.stats_without_rescan(1).bytes_read;
         let (next_floor, next_hashes) = verify_dump_atomic_group(
-            &engine.wal_store, 1, next_last.sequence, next_id, next_end, &next_bytes, next_last,
+            &engine.wal_store, 1, next_last.sequence, next_id, next_end, &next_bytes, &next_view,
             Some(end),
         ).unwrap();
         let forward_bytes = engine.wal_store.stats_without_rescan(1).bytes_read - before;
