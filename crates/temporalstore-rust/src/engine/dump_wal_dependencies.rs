@@ -261,6 +261,21 @@ type DumpWalRequirement = (
     u64, u32, u64, &'static str, std::sync::Arc<str>, Option<String>, LiveBlockKey, bool,
 );
 
+type DumpSelectors<'a> = BTreeMap<
+    (&'static str, &'a str, LiveBlockKey), Vec<std::borrow::Cow<'a, str>>,
+>;
+
+fn add_dump_selector<'a>(
+    selectors: &mut DumpSelectors<'a>,
+    kind: &'static str,
+    key: &'a str,
+    name: std::borrow::Cow<'a, str>,
+    address: &crate::block_store::ElementEntry,
+) {
+    selectors.entry((kind, key, live_block_key(address)))
+        .or_default().push(name);
+}
+
 /// Checked inventory and original source pins, not a verified frame or publication authority.
 /// It borrows no shard state or live-entry inventory. Frame bytes are read only by `verify`.
 pub(super) struct PreparedDumpWal<'a> {
@@ -402,22 +417,20 @@ impl TemporalEngine {
         }
 
         use super::timestamped_series::TimestampedSeries;
-        let mut selectors = std::collections::BTreeMap::<_, Vec<_>>::new();
-        let mut add = |kind, key: &str, name, address: &crate::block_store::ElementEntry| {
-            selectors.entry((kind, key.to_owned(), live_block_key(address)))
-                .or_default().push(name);
-        };
+        use std::borrow::Cow;
+        let mut selectors = DumpSelectors::new();
         for (key, fields) in &restored.bucket_index.hashes {
             for (field, address) in fields.iter() {
                 if is_wal_resident(address.block_slab_id()) {
-                    add("hash", key, field.to_string(), address);
+                    add_dump_selector(&mut selectors, "hash", key, Cow::Borrowed(field.as_ref()), address);
                 }
             }
         }
         for (key, members) in &restored.bucket_index.sets {
             for (member, address) in members.iter() {
                 if is_wal_resident(address.block_slab_id()) {
-                    add("set", key, super::execute_on_shard::set_element_name(member), address);
+                    add_dump_selector(&mut selectors, "set", key,
+                        Cow::Owned(super::execute_on_shard::set_element_name(member)), address);
                 }
             }
         }
@@ -431,7 +444,7 @@ impl TemporalEngine {
                     if zset_scores.insert(identity, score.to_be_bytes()).is_some() {
                         return Err(bad("ambiguous resident Zset member score"));
                     }
-                    add("zset", key, name, address);
+                    add_dump_selector(&mut selectors, "zset", key, Cow::Owned(name), address);
                 }
             }
         }
@@ -439,14 +452,15 @@ impl TemporalEngine {
             for (sequence, address) in elements.iter() {
                 if is_wal_resident(address.block_slab_id()) {
                     let sequence = (*sequence as u64).wrapping_sub(i64::MIN as u64);
-                    add("list", key, format!("{sequence:016x}"), address);
+                    add_dump_selector(&mut selectors, "list", key, Cow::Owned(format!("{sequence:016x}")), address);
                 }
             }
         }
         for (key, series) in restored.features() {
             for (timestamp, address) in series.points() {
                 if is_wal_resident(address.block_slab_id()) {
-                    add("feature", key, super::packed_blocks::timestamped_element_name(timestamp, None), address);
+                    add_dump_selector(&mut selectors, "feature", key,
+                        Cow::Owned(super::packed_blocks::timestamped_element_name(timestamp, None)), address);
                 }
             }
         }
@@ -465,14 +479,14 @@ impl TemporalEngine {
                 let entry = &entries[index];
                 let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
                 if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
-                    if let Some(names) = selectors.remove(&(kind, key.to_owned(), locator)) {
+                    if let Some(names) = selectors.remove(&(kind, key, locator)) {
                         for name in names {
                             models.push((owner, kind, key, Some(name), locator));
                         }
                     }
                     return;
                 }
-                models.push((owner, kind, key, field.map(str::to_owned), locator));
+                models.push((owner, kind, key, field.map(|name| Cow::Owned(name.to_owned())), locator));
             },
         );
         if unfiled_model {
@@ -515,7 +529,7 @@ impl TemporalEngine {
                     .ok_or_else(|| bad("resident model has no captured key"))?;
                 requirements.entry(placement.log_id).or_default().push(
                     (placement.sequence, owner, object, kind,
-                        std::sync::Arc::clone(&entries[*index].object_key), field, locator, false));
+                        std::sync::Arc::clone(&entries[*index].object_key), field.map(Cow::into_owned), locator, false));
             }
         }
         for (owner, kind, row, locator) in tombstone_blocks {
@@ -2166,6 +2180,104 @@ mod tests {
         let proof = plan.verify().unwrap().unwrap();
         assert_eq!(proof.commitments.len(), 1);
         assert_eq!(proof.floor(), Some(floor));
+    }
+
+    #[test]
+    fn selected_hash_names_are_owned_before_the_capture_is_dropped() {
+        let root = tempfile::tempdir().unwrap();
+        let source = engine_at(root.path());
+        source.load_shard(1);
+        assert!(source.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        let first = "selector-hash-first";
+        let first_bucket = source.routing_bucket_for_key(1, first);
+        let second = (0..256).map(|index| format!("selector-hash-second-{index}"))
+            .find(|key| source.routing_bucket_for_key(1, key) != first_bucket).unwrap();
+        let field = format!("field-{}", "f".repeat(4096));
+        for key in [first, second.as_str()] {
+            assert!(source.execute(ExecuteRequest { shard_id: 1,
+                command: Command::HashSet { key: key.into(), field: field.clone(), value: vec![17; 64] },
+            }).status.ok);
+        }
+        source.wal_store.flush(1).unwrap();
+        let (state, _) = source.capture_shard_checkpoint(1).unwrap();
+        let entries = super::super::storage_bucket_internals::collect_live_block_entries(&state);
+        assert_eq!(entries.len(), 2);
+        let floor = state.wal_resident_blocks.values().map(|row| row.sequence).min().unwrap();
+        let selected = &entries.iter().find(|entry| entry.object_key.as_ref() == second).unwrap().object_key;
+        let plan = source.prepare_local_dump_wal_dependencies_scoped(
+            1, state.checkpoint_wal_sequence().unwrap(), &state, &entries,
+            DumpWalSource::RecoveryCapture, Some(&BTreeSet::from([source.routing_bucket_for_key(1, &second)])),
+        ).unwrap();
+        let PreparedDumpWalState::Frames { requirements, .. } = &plan.state else {
+            panic!("selected Hash must keep its frame requirement");
+        };
+        assert_eq!(requirements.values().map(Vec::len).sum::<usize>(), 1);
+        let requirement = requirements.values().next().unwrap().first().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&requirement.4, selected));
+        assert_eq!(requirement.5.as_deref(), Some(field.as_str()));
+        drop(entries);
+        drop(state);
+        drop(source);
+        let proof = plan.verify().unwrap().unwrap();
+        assert_eq!(proof.commitments.len(), 1);
+        assert_eq!(proof.floor(), Some(floor));
+    }
+
+    #[cfg(feature = "alloc-probe")]
+    #[test]
+    fn container_selector_inventory_borrows_owner_and_hash_field_bytes() {
+        const COUNT: usize = 256;
+        let root = tempfile::tempdir().unwrap();
+        let source = engine_at(root.path());
+        source.load_shard(1);
+        source.wal_store.disable_background_flush_for_test();
+        assert!(source.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        let field = format!("field-{}", "f".repeat(4096));
+        for item in 0..COUNT {
+            assert!(source.execute(ExecuteRequest { shard_id: 1,
+                command: Command::HashSet {
+                    key: format!("selector-{item:04}-{}", "k".repeat(4096)),
+                    field: field.clone(), value: vec![7; 64],
+                },
+            }).status.ok);
+        }
+        source.wal_store.flush(1).unwrap();
+        let (state, _) = source.capture_shard_checkpoint(1).unwrap();
+        let entries = super::super::storage_bucket_internals::collect_live_block_entries(&state);
+        assert_eq!(entries.len(), COUNT);
+        assert!(entries.iter().all(|entry| entry.kind.as_str() == "hash"
+            && crate::wal_record::is_wal_resident(entry.address.block_slab_id())));
+        let names_bytes: usize = entries.iter().map(|entry| entry.object_key.len() + field.len()).sum();
+        let control = crate::alloc_probe::ThreadAllocationProbe::start();
+        let owned: Vec<_> = entries.iter().map(|entry| (entry.object_key.to_string(), field.clone())).collect();
+        std::hint::black_box(&owned);
+        let (_, owned_bytes) = control.stop_with_bytes();
+        assert!(owned_bytes >= names_bytes as u64);
+        assert_eq!(owned.len(), COUNT);
+        let no_frames = BTreeSet::new();
+        let before = source.wal_store.stats_without_rescan(1).reads;
+        let probe = crate::alloc_probe::ThreadAllocationProbe::start();
+        let plan = source.prepare_local_dump_wal_dependencies_scoped(
+            1, state.checkpoint_wal_sequence().unwrap(), &state, &entries,
+            DumpWalSource::RecoveryCapture, Some(&no_frames),
+        ).unwrap();
+        let (_, borrowed_bytes) = probe.stop_with_bytes();
+        assert!(borrowed_bytes < names_bytes as u64,
+            "selector preparation copied owner/field bytes: {borrowed_bytes} >= {names_bytes}");
+        let PreparedDumpWalState::Frames { requirements, .. } = &plan.state else {
+            panic!("unselected rows must still carry the whole-image floor");
+        };
+        assert!(requirements.is_empty());
+        drop(entries);
+        drop(state);
+        let proof = plan.verify().unwrap().unwrap();
+        assert!(proof.floor().is_some());
+        assert!(proof.commitments.is_empty());
+        assert_eq!(source.wal_store.stats_without_rescan(1).reads, before);
     }
 
     #[cfg(feature = "alloc-probe")]
