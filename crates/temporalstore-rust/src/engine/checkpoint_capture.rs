@@ -281,6 +281,8 @@ mod tests;
 #[cfg(test)]
 mod dump_recency_capture_tests {
     use super::*;
+    use crate::engine::{serialize_index, TemporalEngine};
+    use crate::types::{Command, ExecuteRequest};
 
     #[test]
     fn bucket_dump_capture_does_not_copy_read_recency_or_change_encoded_state() {
