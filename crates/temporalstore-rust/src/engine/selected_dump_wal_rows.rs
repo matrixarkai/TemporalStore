@@ -110,6 +110,32 @@ impl SelectedWalRows {
                 |kind, key, field, address| remember(kind.as_str(), key.as_str(),
                     if kind.as_str() == "feature" { None } else { field }, address),
             );
+            // Container page enumeration collapses element names. Preserve the logical
+            // selectors separately, using the same canonical names as frame verification.
+            for (key, fields) in &rows.bucket_index.hashes {
+                for (field, address) in fields.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    remember("hash", key, Some(field.as_ref()), address);
+                }
+            }
+            for (key, members) in &rows.bucket_index.sets {
+                for (member, address) in members.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    let name = super::super::execute_on_shard::set_element_name(member);
+                    remember("set", key, Some(&name), address);
+                }
+            }
+            for (key, members) in &rows.bucket_index.zsets {
+                for (member, (_, address)) in members.iter().filter(|(_, (_, address))| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    let name = super::super::execute_on_shard::zset_element_name(member);
+                    remember("zset", key, Some(&name), address);
+                }
+            }
+            for (key, elements) in &rows.bucket_index.lists {
+                for (sequence, address) in elements.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    let sequence = (*sequence as u64).wrapping_sub(i64::MIN as u64);
+                    let name = format!("{sequence:016x}");
+                    remember("list", key, Some(&name), address);
+                }
+            }
         }
         for (_, node) in nodes {
             for row in node.tombstone_elements.iter().filter(|row| crate::wal_record::is_wal_resident(row.block.0)) {
