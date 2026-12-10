@@ -257,6 +257,31 @@ pub(super) enum DumpWalSource<'a> {
     Committed(&'a std::collections::BTreeMap<u64, String>),
 }
 
+type DumpWalRequirement = (
+    u64, u32, u64, &'static str, std::sync::Arc<str>, Option<String>, LiveBlockKey, bool,
+);
+
+/// Checked inventory and original source pins, not a verified frame or publication authority.
+/// It borrows no shard state or live-entry inventory. Frame bytes are read only by `verify`.
+pub(super) struct PreparedDumpWal<'a> {
+    state: PreparedDumpWalState<'a>,
+}
+
+enum PreparedDumpWalState<'a> {
+    Ready(Option<VerifiedDumpWal>),
+    Frames {
+        store: crate::wal::LocalWriteAheadLogStore,
+        shard_id: ShardId,
+        anchor: u64,
+        floor: u64,
+        leases: Vec<crate::wal::WriteAheadLogReadLease>,
+        requirements: BTreeMap<u64, Vec<DumpWalRequirement>>,
+        zset_scores: BTreeMap<(u64, LiveBlockKey, String), [u8; 8]>,
+        expected_placements: BTreeSet<u64>,
+        committed_frames: Option<&'a BTreeMap<u64, String>>,
+    },
+}
+
 impl TemporalEngine {
     /// Check dependencies in the local WAL without rehydrating its registry.
     pub(super) fn read_local_dump_wal_dependencies(
@@ -287,6 +312,20 @@ impl TemporalEngine {
         source: DumpWalSource<'_>,
         scope: Option<&BTreeSet<u32>>,
     ) -> Result<Option<VerifiedDumpWal>, Status> {
+        self.prepare_local_dump_wal_dependencies_scoped(
+            shard_id, anchor, restored, entries, source, scope,
+        )?.verify()
+    }
+
+    pub(super) fn prepare_local_dump_wal_dependencies_scoped<'a>(
+        &self,
+        shard_id: ShardId,
+        anchor: u64,
+        restored: &ShardState,
+        entries: &[LiveBlockEntry],
+        source: DumpWalSource<'a>,
+        scope: Option<&BTreeSet<u32>>,
+    ) -> Result<PreparedDumpWal<'a>, Status> {
         use crate::engine::{live_block_key, storage_bucket_internals::ModelWalkTally};
         use crate::wal_record::is_wal_resident;
 
@@ -444,7 +483,7 @@ impl TemporalEngine {
         }
         let mut found = BTreeSet::new();
         let mut expected_placements = BTreeSet::new();
-        let mut requirements = std::collections::BTreeMap::<u64, Vec<_>>::new();
+        let mut requirements = std::collections::BTreeMap::<u64, Vec<DumpWalRequirement>>::new();
         let mut floor = u64::MAX;
         for (owner, kind, key, field, locator) in models {
             let object = stable_block_object_id(shard_id, kind, key);
@@ -472,8 +511,11 @@ impl TemporalEngine {
             found.insert((kind, key, locator));
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
+                let (_, index) = filed.get(&(kind, key, locator))
+                    .ok_or_else(|| bad("resident model has no captured key"))?;
                 requirements.entry(placement.log_id).or_default().push(
-                    (placement.sequence, owner, object, kind, key, field, locator, false));
+                    (placement.sequence, owner, object, kind,
+                        std::sync::Arc::clone(&entries[*index].object_key), field, locator, false));
             }
         }
         for (owner, kind, row, locator) in tombstone_blocks {
@@ -502,7 +544,7 @@ impl TemporalEngine {
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
                 requirements.entry(placement.log_id).or_default().push((
-                    placement.sequence, owner, object, kind, key,
+                    placement.sequence, owner, object, kind, std::sync::Arc::clone(&row.object_key),
                     Some(field.to_owned()), locator, true,
                 ));
             }
@@ -519,16 +561,43 @@ impl TemporalEngine {
             if committed_frames.is_some_and(|frames| !frames.is_empty()) {
                 return Err(bad("metadata-only image carries unexpected WAL commitments"));
             }
-            return Ok((!raw_tombstones.is_empty()).then(|| VerifiedDumpWal {
+            return Ok(PreparedDumpWal { state: PreparedDumpWalState::Ready((!raw_tombstones.is_empty()).then(|| VerifiedDumpWal {
                 commitments: Vec::new(), floor: u64::MAX, store: self.wal_store.clone(),
                 shard: shard_id, _leases: Vec::new(), placements: expected_placements, adopt: false,
                 depends: false,
-            }));
+            })) });
         }
         // A sealed-segment GC already in flight planned its unlinks before this new lease.
         let lease = self.wal_store.try_retain_unprotected_read_sequence(shard_id, floor)
             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
-        let mut leases = vec![lease];
+        {
+            let needed: BTreeSet<_> = requirements.values().flatten()
+                .filter_map(|(_, _, object, kind, _, field, locator, deleted)| {
+                    (*kind == "zset" && !*deleted).then(|| field.as_deref()
+                        .map(|name| (*object, *locator, name))).flatten()
+                }).collect();
+            zset_scores.retain(|(object, locator, name), _| {
+                needed.contains(&(*object, *locator, name.as_str()))
+            });
+        }
+        Ok(PreparedDumpWal { state: PreparedDumpWalState::Frames {
+            store: self.wal_store.clone(), shard_id, anchor, floor, leases: vec![lease],
+            requirements, zset_scores, expected_placements, committed_frames,
+        } })
+    }
+}
+
+impl PreparedDumpWal<'_> {
+    pub(super) fn verify(self) -> Result<Option<VerifiedDumpWal>, Status> {
+        let (store, shard_id, anchor, mut floor, mut leases, requirements, zset_scores,
+            expected_placements, committed_frames) = match self.state {
+            PreparedDumpWalState::Ready(proof) => return Ok(proof),
+            PreparedDumpWalState::Frames { store, shard_id, anchor, floor, leases,
+                requirements, zset_scores, expected_placements, committed_frames,
+            } => (store, shard_id, anchor, floor, leases, requirements, zset_scores,
+                expected_placements, committed_frames),
+        };
+        let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
         // Requirements are ordered by log id. A proved group leaves a verified
         // physical cursor, so later groups do not rescan the same WAL prefix.
         let mut after_previous_group = None;
@@ -536,7 +605,7 @@ impl TemporalEngine {
         let requirements: Vec<_> = requirements.into_iter().collect();
         for batch in requirements.chunks(256) {
             let ids = batch.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-            let frames = self.wal_store.read_frames_with_ends(shard_id, &ids).map_err(|_| bad("dump contains an unsupported or inconsistent resident binding"))?;
+            let frames = store.read_frames_with_ends(shard_id, &ids).map_err(|_| bad("dump contains an unsupported or inconsistent resident binding"))?;
             if frames.len() != batch.len() { return Err(bad("dump contains an unsupported or inconsistent resident binding")); }
             for ((id, wants), frame) in batch.iter().zip(frames) {
                 let (bytes, frame_end) = frame.ok_or_else(|| bad("resident frame is missing"))?;
@@ -560,12 +629,12 @@ impl TemporalEngine {
                         .filter(|first| *first > 0)
                         .ok_or_else(|| bad("resident atomic group has an invalid start"))?;
                     if first < floor {
-                        let lease = self.wal_store.try_retain_unprotected_read_sequence(shard_id, first)
+                        let lease = store.try_retain_unprotected_read_sequence(shard_id, first)
                             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
                         leases.push(lease);
                     }
                     let (start, group) = verify_dump_atomic_group(
-                        &self.wal_store, shard_id, anchor, *id, frame_end, &bytes, &record,
+                        &store, shard_id, anchor, *id, frame_end, &bytes, &record,
                         after_previous_group,
                     )?;
                     after_previous_group = Some(frame_end);
@@ -581,6 +650,7 @@ impl TemporalEngine {
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
                 for (sequence, owner, object, kind, key, field, locator, deleted) in wants {
+                    let key = &key.as_ref();
                     if record.sequence != *sequence {
                         return Err(bad("dump contains an unsupported or inconsistent resident binding"));
                     }
@@ -695,11 +765,14 @@ impl TemporalEngine {
         Ok(Some(VerifiedDumpWal {
             commitments: commitments.into_iter()
                 .map(|(log_id, sha256)| DumpWalFrameCommitment { log_id, sha256 }).collect(),
-            floor, store: self.wal_store.clone(), shard: shard_id, _leases: leases,
+            floor, store, shard: shard_id, _leases: leases,
             placements: expected_placements, adopt: false, depends: true,
         }))
     }
 
+}
+
+impl TemporalEngine {
     pub(super) fn verify_committed_dump_wal(
         &self, manifest: &BucketDumpManifest, restored: &ShardState, entries: &[LiveBlockEntry],
     ) -> Result<Option<VerifiedDumpWal>, Status> {
@@ -1968,6 +2041,131 @@ mod tests {
         assert_eq!(work, (1, 0), "the refused proof must use the retained inventory");
         assert_eq!(error.code, "slot_dump_invalid_wal_binding");
         assert_eq!(source.wal_resident_block_count(1), 2);
+    }
+
+    #[test]
+    fn prepared_inputs_outlive_the_capture_and_keep_original_wal_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, entries, anchor, _, second) = two_bucket_log_resident_capture(root.path());
+        let expected_floor = state.wal_resident_blocks.values().map(|row| row.sequence).min().unwrap();
+        let plan = source.prepare_local_dump_wal_dependencies_scoped(
+            1, anchor, &state, &entries, DumpWalSource::RecoveryCapture,
+            Some(&BTreeSet::from([second])),
+        ).unwrap();
+        let store = source.wal_store.clone();
+        drop(entries);
+        drop(state);
+        drop(source);
+        // The former engine's persistent-image floor is not the source under test.
+        // Isolate the plan's real read lease after its last live owner has gone away.
+        store.clear_block_retention_floor(1);
+        let durable = crate::wal::DurableIndexAnchor::proven_durable_through(1, anchor);
+        let retained = store.gc_before_sequence(1, anchor, &durable).unwrap();
+        assert!(retained.effective_retain_from_sequence <= expected_floor);
+        let proof = plan.verify().unwrap().unwrap();
+        assert_eq!(proof.floor(), Some(expected_floor));
+        assert_eq!(proof.commitments.len(), 1);
+        drop(proof);
+        let released = store.gc_before_sequence(1, anchor, &durable).unwrap();
+        assert!(released.effective_retain_from_sequence > expected_floor);
+    }
+
+    #[test]
+    fn preparation_reads_no_frames_and_verification_refuses_later_tampering() {
+        use std::io::{Seek, SeekFrom, Write};
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, entries, anchor, _, second) = two_bucket_log_resident_capture(root.path());
+        let id = state.wal_resident_blocks.values().map(|row| row.log_id).max().unwrap();
+        let before = source.wal_store.stats_without_rescan(1).reads;
+        let plan = source.prepare_local_dump_wal_dependencies_scoped(
+            1, anchor, &state, &entries, DumpWalSource::RecoveryCapture,
+            Some(&BTreeSet::from([second])),
+        ).unwrap();
+        assert_eq!(source.wal_store.stats_without_rescan(1).reads, before);
+        let offset = source.wal_store.resolve_log_id(1, id).unwrap().unwrap();
+        let mut file = std::fs::OpenOptions::new().read(true).write(true)
+            .open(root.path().join("indexes/wals/shard-1.wal.bin")).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0xff; 16]).unwrap();
+        file.sync_all().unwrap();
+        drop(entries);
+        drop(state);
+        assert_eq!(plan.verify().err().expect("preparation must not certify unread bytes").code,
+            "slot_dump_invalid_wal_binding");
+    }
+
+    #[test]
+    fn prepared_inputs_allow_same_owner_writes_before_frame_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, state, entries, anchor, first, _) = two_bucket_log_resident_capture(root.path());
+        let source = std::sync::Arc::new(source);
+        let plan = source.prepare_local_dump_wal_dependencies_scoped(
+            1, anchor, &state, &entries, DumpWalSource::RecoveryCapture,
+            Some(&BTreeSet::from([first])),
+        ).unwrap();
+        drop(entries);
+        drop(state);
+        let writer = std::sync::Arc::clone(&source);
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = writer.execute_durable(ExecuteRequest { shard_id: 1,
+                command: Command::StringSet { key: "scoped-a".into(), value: vec![55; 64] },
+            });
+            let _ = send.send(result);
+        });
+        let progress = receive.recv_timeout(std::time::Duration::from_secs(3));
+        let verified = if progress.is_ok() { Some(plan.verify()) } else { drop(plan); None };
+        worker.join().unwrap();
+        assert!(progress.expect("prepared inputs retained a serving or file-writer guard").status.ok);
+        let proof = verified.unwrap().unwrap().unwrap();
+        assert_eq!(proof.commitments.len(), 1);
+        let read = source.execute(ExecuteRequest { shard_id: 1,
+            command: Command::StringGet { key: "scoped-a".into() },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![55; 64]) });
+    }
+
+    #[test]
+    fn prepared_inputs_keep_only_selected_scores_and_share_captured_key_handles() {
+        let root = tempfile::tempdir().unwrap();
+        let source = engine_at(root.path());
+        source.load_shard(1);
+        assert!(source.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        let first = "planned-rank-a";
+        let first_bucket = source.routing_bucket_for_key(1, first);
+        let second = (0..256).map(|index| format!("planned-rank-b{index}"))
+            .find(|key| source.routing_bucket_for_key(1, key) != first_bucket).unwrap();
+        for (key, score) in [(first, -7.5), (second.as_str(), 1.25)] {
+            assert!(source.execute(ExecuteRequest { shard_id: 1,
+                command: Command::ZSetAdd { key: key.into(), member: b"member".to_vec(), score },
+            }).status.ok);
+        }
+        source.wal_store.flush(1).unwrap();
+        let (state, _) = source.capture_shard_checkpoint(1).unwrap();
+        let entries = super::super::storage_bucket_internals::collect_live_block_entries(&state);
+        let floor = state.wal_resident_blocks.values().map(|row| row.sequence).min().unwrap();
+        let selected_key = &entries.iter().find(|row| row.object_key.as_ref() == second).unwrap().object_key;
+        let selected_object = stable_block_object_id(1, "zset", &second);
+        let plan = source.prepare_local_dump_wal_dependencies_scoped(
+            1, state.checkpoint_wal_sequence().unwrap(), &state, &entries,
+            DumpWalSource::RecoveryCapture, Some(&BTreeSet::from([source.routing_bucket_for_key(1, &second)])),
+        ).unwrap();
+        let PreparedDumpWalState::Frames { requirements, zset_scores, .. } = &plan.state else {
+            panic!("selected resident rank must prepare a frame read");
+        };
+        assert_eq!(requirements.values().map(Vec::len).sum::<usize>(), 1);
+        let requirement = requirements.values().next().unwrap().first().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&requirement.4, selected_key));
+        assert_eq!(zset_scores.len(), 1);
+        assert!(zset_scores.keys().all(|(object, _, _)| *object == selected_object));
+        drop(entries);
+        drop(state);
+        let proof = plan.verify().unwrap().unwrap();
+        assert_eq!(proof.commitments.len(), 1);
+        assert_eq!(proof.floor(), Some(floor));
     }
 
     #[cfg(feature = "alloc-probe")]
