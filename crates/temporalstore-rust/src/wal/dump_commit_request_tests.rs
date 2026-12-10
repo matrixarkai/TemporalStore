@@ -165,6 +165,65 @@ fn a_dump_requests_its_log_before_the_page_barrier_returns() {
 }
 
 #[test]
+fn a_dump_requests_its_log_before_preparing_container_pages() {
+    use crate::control::{Config, SetConfigRequest};
+    use crate::types::{CommandResponse, ExecuteRequest};
+    let root = tempfile::tempdir().unwrap();
+    let engine = Arc::new(crate::engine::TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    ));
+    engine.load_shard(1);
+    let store = engine.write_ahead_log_store();
+    store.disable_background_flush_for_test();
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+    }).ok);
+    assert!(engine.execute(ExecuteRequest { shard_id: 1, command: Command::HashSet {
+        key: "container".into(), field: "field".into(), value: vec![9; 64],
+    }}).status.ok);
+    assert!(engine.wal_resident_block_count(1) > 0, "the fixture must prepare a resident container");
+    let anchor = store.stats_without_rescan(1).last_sequence;
+    let page_bytes = engine.block_store().stats().bytes_written;
+    assert!(store.durable_sequence_for_test(1) < anchor);
+    store.inner.background_flush_disabled.store(false, AtomicOrdering::Relaxed);
+    let waiting = store.clone();
+    let serving = engine.clone();
+    with_after_dispatch(move || {
+        wait_for_durable(&waiting, anchor);
+        assert_eq!(serving.block_store().stats().bytes_written, page_bytes,
+            "page preparation ran before the log dispatch");
+        let (done, finished) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let response = serving.execute_durable(ExecuteRequest {
+                shard_id: 1, command: command("concurrent"),
+            });
+            let _ = done.send(response.status);
+        });
+        assert!(finished.recv_timeout(std::time::Duration::from_secs(3))
+            .expect("the owner writer remained locked during dispatch").ok);
+        writer.join().unwrap();
+    }, || {
+        engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    });
+    assert_eq!(engine.wal_resident_block_count(1), 0, "the container pages were not materialized");
+    assert!(engine.block_store().stats().bytes_written > page_bytes);
+    drop(engine);
+    drop(store);
+    let reopened = crate::engine::TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+    );
+    reopened.load_shard(1);
+    let hash = reopened.execute(ExecuteRequest { shard_id: 1,
+        command: Command::HashGet { key: "container".into(), field: "field".into() } });
+    assert!(hash.status.ok);
+    assert_eq!(hash.response, CommandResponse::Bytes { value: Some(vec![9; 64]) });
+    let peer = reopened.execute(ExecuteRequest { shard_id: 1,
+        command: Command::StringGet { key: "concurrent".into() } });
+    assert!(peer.status.ok);
+    assert_eq!(peer.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+}
+
+#[test]
 fn a_real_log_open_failure_after_page_sync_cannot_publish_the_dump() {
     use crate::control::{Config, SetConfigRequest};
     use crate::types::ExecuteRequest;

@@ -16,6 +16,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+thread_local! {
+    static LAST_INDEX_COLLECTION_RESULT: std::cell::RefCell<Option<crate::engine::reports::StorageIndexGcReport>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn take_index_collection_result_for_test() -> Option<crate::engine::reports::StorageIndexGcReport> {
+    LAST_INDEX_COLLECTION_RESULT.with(|result| result.borrow_mut().take())
+}
+
 /// Every input the loop's WAL-reclaim stage reads cheaply before it decides whether a reclaim
 /// could do anything.
 ///
@@ -2319,6 +2329,8 @@ fn record_pressure_phases(
                 record_index_stage_phase(&self.inner, "gc_plan", index_gc_timing.lifecycle_plan);
                 record_index_stage_phase(&self.inner, "wal_plan", index_gc_timing.wal_plan);
                 record_index_stage_phase(&self.inner, "collect", index_gc_timing.collect);
+                #[cfg(test)]
+                LAST_INDEX_COLLECTION_RESULT.with(|result| *result.borrow_mut() = Some(index_gc.clone()));
                 if index_gc.applied {
                     tracing::debug!(
                         shard_id,
@@ -2361,6 +2373,8 @@ fn record_pressure_phases(
             record_index_stage_phase(&self.inner, "gc_plan", index_gc_timing.lifecycle_plan);
             record_index_stage_phase(&self.inner, "wal_plan", index_gc_timing.wal_plan);
             record_index_stage_phase(&self.inner, "collect", index_gc_timing.collect);
+            #[cfg(test)]
+            LAST_INDEX_COLLECTION_RESULT.with(|result| *result.borrow_mut() = Some(index_gc.clone()));
             if index_gc.applied {
                 tracing::debug!(
                     shard_id,

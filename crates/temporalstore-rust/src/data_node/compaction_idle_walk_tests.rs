@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! Known full slabs need no candidate scan; unknown slabs retain the authoritative fallback.
+//! Known full and zero-live slabs need no relocation scan; an underived tally keeps the fallback.
 //!
 //! The forced gate is a supported option, so fully live sealed slabs reach the candidate check
-//! without inventing dead space. Their memory answer avoids directory walks. An unnamed dead
-//! slab still requires the authoritative plan, and a partially live slab must remain relocatable.
+//! without inventing dead space. Their memory answer avoids directory walks. An underived live
+//! tally still requires the authoritative plan, and a partially live slab must remain relocatable.
 
 use super::*;
 use crate::types::{Command, ExecuteRequest};
@@ -167,6 +167,13 @@ fn a_zero_live_slab_is_skipped_by_the_drain_set_but_is_not_authorized_as_stale()
         engine.storage_slab_figures_in_memory(1).is_none(),
         "the in-memory slab figures answered for a slab the tally omits, so a stale slab could be named from the tally"
     );
+    assert!(compaction_space_utility_due(&runtime, &options()));
+    assert!(!rows.iter().any(|row| row.is_relocatable()), "fully replaced slabs must have no live work to relocate");
+    let slabs = engine.block_store().slab_ids().unwrap();
+    let (walks, chosen) = walks_over(&runtime, &options(), 5, false);
+    assert_eq!(walks, 0, "a known zero-live slab must not force a relocation candidate scan");
+    assert_eq!(chosen, None);
+    assert_eq!(engine.block_store().slab_ids().unwrap(), slabs);
 }
 
 /// PLANT: the memory answer declines, so the same ticks take the directory walk each time. Without
@@ -186,17 +193,26 @@ fn an_unnamed_dead_slab_keeps_the_authoritative_candidate_scan() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime_with_a_dead_slab(dir.path());
     assert!(compaction_space_utility_due(&runtime, &options()));
+    assert!(runtime.inner.engine.forget_slab_live_tally_for_test(1));
+    assert!(runtime.inner.engine.sealed_slab_live_rows_for_drain(1).is_none(),
+        "PRECONDITION: the drain tally must actually be unknown, not a known zero-live row");
     assert!(runtime.inner.engine.sealed_slab_live_rows(1).is_none(),
         "absence from the live tally must not become a known dead row");
     let slabs = runtime.inner.engine.block_store().slab_ids().unwrap();
     let plan = runtime.inner.engine.storage_slab_pressure(1, false, false);
     let expected = (crate::engine::compaction_relocatable_block_refs(&plan.reclaim_candidates) > 0)
         .then(|| crate::engine::compaction_drain_block_slab_ids(&plan.reclaim_candidates));
+    assert!(runtime.inner.engine.sealed_slab_live_rows_for_drain(1).is_none());
     let (walks, chosen) = walks_over(&runtime, &options(), 5, false);
     assert!(walks >= 5, "unknown slabs must reach the authoritative plan");
     assert_eq!(chosen, expected, "unknown liveness must preserve the real plan's decision");
     assert_eq!(runtime.inner.engine.block_store().slab_ids().unwrap(), slabs,
         "candidate admission must not remove a slab");
+    let read = runtime.inner.engine.execute(ExecuteRequest { shard_id: 1,
+        command: Command::HashGet { key: "hash-0".into(), field: "f-0".into() },
+    });
+    assert!(read.status.ok);
+    assert_eq!(read.response, crate::types::CommandResponse::Bytes { value: Some(vec![2; 64]) });
 }
 
 #[test]
