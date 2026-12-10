@@ -1300,6 +1300,7 @@ impl TemporalEngine {
         let CompletingDumpCapture { shard_id, owner, publication, captured_growth, manifest,
             captured_wal_floor, image_wal_anchor, empty_owners, bucket_dumps,
             bulk_capture, mark_items_dumped } = capture;
+        let wal_sequence = image_wal_anchor.unwrap_or(0);
         // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
         // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
         // is retried; after the clear it would leave them clean with no record, and the next dump's
