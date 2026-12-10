@@ -322,3 +322,124 @@ fn a_frozen_bulk_image_does_not_retire_growth_it_never_captured() {
     assert_eq!(engine.wal_store.undumped_len_since_dump(1), bytes);
     assert_eq!(engine.wal_store.undumped_objects_since_dump(1), objects);
 }
+
+fn engine_with_queued_dump_claims(root: &std::path::Path) -> (TemporalEngine, String) {
+    let engine = TemporalEngine::with_local_dirs(
+        1 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+    );
+    engine.load_shard(1);
+    let key = "queued-dump-capture".to_string();
+    for value in 1..=4 {
+        let response = engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: key.clone(), value: vec![value; 64] },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    assert!(engine.index_log_store().queued_records_for_test(1) >= 4);
+    assert!(engine.index_log_store().last_sequence_unflushed(1) > 0);
+    (engine, key)
+}
+
+fn assert_queued_dump_reopens_exactly(root: &std::path::Path, key: &str) {
+    let reopened = TemporalEngine::with_local_dirs(
+        1 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+    );
+    reopened.load_shard(1);
+    let response = reopened.execute(ExecuteRequest { shard_id: 1,
+        command: Command::StringGet { key: key.into() },
+    });
+    assert!(response.status.ok);
+    assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![4; 64]) });
+}
+
+#[test]
+fn completing_dump_capture_keeps_queued_claims_until_the_final_index_append() {
+    let _group = crate::index_log::group_write_in_test(true);
+    let _flusher = crate::index_log::flusher_in_test(false);
+    let _physical = value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let (engine, key) = engine_with_queued_dump_claims(root.path());
+    let queued = engine.index_log_store().queued_records_for_test(1);
+    let assigned = engine.index_log_store().last_sequence_unflushed(1);
+    let bytes = engine.index_log_store().log_len_bytes_unflushed(1);
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = observed.clone();
+    let copy = engine.clone();
+    let _hook = arm(move || {
+        assert_eq!(copy.index_log_store().queued_records_for_test(1), queued,
+            "capture must not perform the command queue's Index writes");
+        assert_eq!(copy.index_log_store().log_len_bytes_unflushed(1), bytes);
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let bucket = engine.routing_bucket_for_key(1, &key);
+    let report = engine.create_bucket_dump_manifest_and_clear(1, [bucket], false).unwrap();
+    assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(report.index_log_sequence, assigned);
+    assert!(report.index_bytes.is_empty(), "this sequence is not an installable image bound");
+    assert_eq!(engine.index_log_store().queued_records_for_test(1), 0);
+    assert_eq!(engine.dirty_bucket_count(1), 0);
+    let mut records = Vec::new();
+    engine.index_log_store().for_each_bucket_dump_record(1, |record| records.push(record)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].routing_bucket, bucket);
+    assert_eq!(records[0].dumped_wal_sequence, report.wal_sequence);
+    assert!(records[0].items.iter().any(|item| item.object_key.as_ref() == key));
+    drop(engine);
+    assert_queued_dump_reopens_exactly(root.path(), &key);
+}
+
+#[test]
+fn exported_dump_keeps_the_flushed_index_bound_and_complete_image() {
+    let _group = crate::index_log::group_write_in_test(true);
+    let _flusher = crate::index_log::flusher_in_test(false);
+    let _physical = value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let (engine, _) = engine_with_queued_dump_claims(root.path());
+    let assigned = engine.index_log_store().last_sequence_unflushed(1);
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = observed.clone();
+    let copy = engine.clone();
+    let _hook = arm(move || {
+        assert_eq!(copy.index_log_store().queued_records_for_test(1), 0,
+            "an exported image retains its existing flushed bound");
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(manifest.index_log_sequence, assigned);
+    assert!(!manifest.index_bytes.is_empty());
+    engine.validate_bucket_dump_manifest(&manifest).unwrap();
+}
+
+#[test]
+fn a_refused_final_index_append_keeps_pending_claims_and_dirty_state_for_retry() {
+    use super::bucket_dump_manifest_methods::DUMP_RECORD_APPEND_FAILS_FOR_TEST;
+    let _group = crate::index_log::group_write_in_test(true);
+    let _flusher = crate::index_log::flusher_in_test(false);
+    let _physical = value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let (engine, key) = engine_with_queued_dump_claims(root.path());
+    let queued = engine.index_log_store().queued_records_for_test(1);
+    let bytes = engine.index_log_store().log_len_bytes_unflushed(1);
+    let bucket = engine.routing_bucket_for_key(1, &key);
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|flag| flag.set(self.0)); }
+    }
+    let fault = Restore(DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|flag| flag.replace(true)));
+    let error = engine.create_bucket_dump_manifest_and_clear(1, [bucket], false).unwrap_err();
+    drop(fault);
+    assert_eq!(error.code, "slot_dump_failed");
+    assert!(error.message.contains("bucket dump records could not be written"));
+    assert_eq!(engine.index_log_store().queued_records_for_test(1), queued);
+    assert_eq!(engine.index_log_store().log_len_bytes_unflushed(1), bytes);
+    assert!(engine.dirty_bucket_count(1) > 0, "a failed append must not clear pending owners");
+    let report = engine.create_bucket_dump_manifest_and_clear(1, [bucket], false).unwrap();
+    assert!(report.index_bytes.is_empty());
+    assert_eq!(engine.index_log_store().queued_records_for_test(1), 0);
+    assert_eq!(engine.dirty_bucket_count(1), 0);
+    drop(engine);
+    assert_queued_dump_reopens_exactly(root.path(), &key);
+}

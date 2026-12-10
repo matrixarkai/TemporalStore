@@ -795,7 +795,14 @@ impl TemporalEngine {
         dump_phases.enter("dump: capture checkpoint (clone under read guard)");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: capture checkpoint (clone under read guard)");
-        let index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
+        // A completing report installs no image and confers no Index read bound.
+        // Number it without draining the command queue before the recipient joins.
+        // The mandatory final bucket-record append still flushes and commits it.
+        let index_log_sequence = if completion.is_some() && !bulk_capture {
+            self.index_log_store.last_sequence_unflushed(shard_id)
+        } else {
+            self.index_log_store.stats_without_rescan(shard_id).last_sequence
+        };
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
             let publication = self.shards.with_handle_state(&owner, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
