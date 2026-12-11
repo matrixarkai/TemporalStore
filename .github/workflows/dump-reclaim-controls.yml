@@ -1,0 +1,53 @@
+name: Dump Reclaim Controls
+
+on:
+  pull_request:
+    paths:
+      - 'crates/temporalstore-rust/src/engine/tests/a_dump_writes_its_records_without_a_frontier.rs'
+      - 'Cargo.lock'
+      - '.github/workflows/dump-reclaim-controls.yml'
+      - 'scripts/check_dump_reclaim.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dump-reclaim-controls-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  controls:
+    name: Failed Dump reclaim and planted-loss controls
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
+      - name: Install Rust
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Check all targets
+        run: cargo check --locked -p temporalstore-rust --all-targets
+      - name: Execute exact reclaim controls
+        run: bash scripts/check_dump_reclaim.sh
+      - name: Retain reclaim execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-reclaim-controls
+          path: ${{ runner.temp }}/dump-reclaim-controls/
+          if-no-files-found: warn
