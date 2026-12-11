@@ -329,7 +329,8 @@ impl TemporalEngine {
             last_sequence
         };
         snapshot.applied_wal_sequence = Some(last_sequence);
-        self.install_index_bytes(shard_id, &serialize_index(&snapshot), routing_range)
+        // The check was made before the tail was appended; asking again would find the tail.
+        self.write_installed_index_bytes(shard_id, &serialize_index(&snapshot), routing_range)
     }
 
     // The image and watermark share one guarded view. Encode the owned snapshot only
