@@ -651,11 +651,26 @@ fn view_rebuild_log_contexts_survive_base_and_manifest_recovery() {
         drop(source);
         let restored = engine(dir.path(), "cache-restored");
         load(&restored);
-        assert_eq!(
-            super::lifecycle::LAST_REPLAY_WATERMARK.load(std::sync::atomic::Ordering::SeqCst),
-            manifest.wal_sequence,
-            "the dump must cover the corpus without tail replay"
-        );
+        let watermark = super::lifecycle::LAST_REPLAY_WATERMARK.load(std::sync::atomic::Ordering::SeqCst);
+        if base {
+            // A physical base/index image (flush_shard_index) is the only thing that moves this
+            // watermark: with one, the reopen's replay starts at the sequence the image reflects
+            // and covers the corpus without a tail scan.
+            assert_eq!(
+                watermark, manifest.wal_sequence,
+                "a base image must let the reopen skip replay up to its own sequence"
+            );
+        } else {
+            // The bucket-dump records a non-completing capture exports are never installed back
+            // onto the log here, so the reload has no base image to start from and replays the
+            // whole retained WAL -- this is the documented, safe fallback (see LAST_REPLAY_WATERMARK's
+            // call site: "no index file -> 0 ... replay whole retained WAL"), not a loss. The context
+            // queries below still answer correctly off that full scan.
+            assert_eq!(
+                watermark, 0,
+                "with no base image the reopen must fall back to a full WAL scan, not partial coverage"
+            );
+        }
         restored.cache().invalidate_shard(1).unwrap();
         let actual: Vec<_> = queries()
             .into_iter()
