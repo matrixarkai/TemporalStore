@@ -252,6 +252,14 @@ fn failed_append_then_a_later_dump_and_a_trim(plant: bool) -> (usize, usize) {
         m::DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.with(|cell| cell.set(false));
         assert!(failed.is_err(), "CONTROL: the injected append failure did not fail the dump");
         // A LATER DUMP of another bucket succeeds. Its frontier is computed over the buckets still dirty.
+        // Failed publication keeps a conservative source floor until real discovery runs.
+        // Use the same persisted-image and live-registration refresh as WAL reclamation.
+        let retained_before_refresh = engine.write_ahead_log_store().block_retention_floor(SHARD);
+        engine.refresh_wal_retention_floor(SHARD).expect("source retention discovery failed");
+        let retained_after_refresh = engine.write_ahead_log_store().block_retention_floor(SHARD);
+        println!("SOURCE FLOOR before {retained_before_refresh:?} after {retained_after_refresh:?}");
+        assert!(retained_after_refresh.is_some_and(|floor| floor > 1),
+            "CONTROL: actual retained sources still prevent productive prefix reclamation");
         let before = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
         engine.create_bucket_dump_manifest_and_clear(SHARD, vec![filler_bucket], true).unwrap();
         let after = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
