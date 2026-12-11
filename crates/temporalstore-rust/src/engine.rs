@@ -32,6 +32,8 @@ mod all_shard_walk_tests;
 #[cfg(test)]
 mod dump_growth_tests;
 #[cfg(test)]
+mod async_stream_tests;
+#[cfg(test)]
 mod view_rebuild_log_tests;
 mod index_delta_plan;
 use index_delta_plan::{BatchIndexDeltaPlan, fold_planned_index_delta};
@@ -1547,6 +1549,7 @@ impl TemporalEngine {
         // write's durable barrier out of the `shards` lock (TS_ENGINE_CONCURRENT_COMMIT).
         // The barrier is awaited AFTER the lock is released, just before the ack.
         let mut pending_barrier_seq: Option<u64> = None;
+        let mut background_wal_flush = false;
         // The sequence this write took, whichever append path assigned it. Separate from
         // `pending_barrier_seq`, which means "the barrier for this sequence is deferred" and is
         // set on only one of the two paths.
@@ -1804,7 +1807,9 @@ impl TemporalEngine {
                         folded, crate::engine::state::WalResidentBlock { log_id, sequence: record.sequence },
                     )));
                 };
-                let append_result = if concurrent_commit {
+                // Async writes reserve through the same stream buffer. Only a synchronous
+                // caller receives a barrier to await before returning its response.
+                let append_result = if concurrent_commit || (!sync && !bulk_ingest_mode()) {
                     self.wal_store
                         .append_for_group_commit_with_location(
                             request.shard_id,
@@ -1819,7 +1824,7 @@ impl TemporalEngine {
                         )
                         .map(|(record, log_id)| {
                             register_appended(&record, log_id);
-                            Some(record.sequence)
+                            concurrent_commit.then_some(record.sequence)
                         })
                 } else {
                     self.wal_store
@@ -1884,6 +1889,7 @@ impl TemporalEngine {
                         // barrier is awaited after the `shards` lock is dropped (below). The ack
                         // is returned strictly AFTER that barrier succeeds -- never before.
                         pending_barrier_seq = deferred_seq;
+                        background_wal_flush = !sync && appended_sequence.is_some() && !bulk_ingest_mode();
                     }
                     Err(err) => {
                     if sync {
@@ -2050,13 +2056,17 @@ impl TemporalEngine {
             }
         }
         Ok((pending_barrier_seq,
+            background_wal_flush,
             writes_string_block, context_embedding_command, outcome.response))
         });
-        let (pending_barrier_seq,
+        let (pending_barrier_seq, background_wal_flush,
             writes_string_block, context_embedding_command, response) = match mutation {
             Ok(deferred) => deferred,
             Err(response) => return response,
         };
+        if background_wal_flush {
+            self.wal_store.request_background_flush(request.shard_id);
+        }
         // Release the shard owner before the durable barrier. A concurrent same-shard
         // writer can now acquire it, mutate + reserve its own WAL sequence, and enter the
         // group-commit queue WHILE this writer's fdatasync is in flight -- the coalescing window
