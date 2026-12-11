@@ -4509,6 +4509,22 @@ jobs:
           done
           [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
+      - name: cargo test (a snapshot install reads every key back, nine tests, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          log=/tmp/snapshot-install-read-back.log
+          # Eight data models read back every key after a snapshot is exported and installed, plus the
+          # test that the model table and the guard list agree. The eight ownership tests of the same
+          # module stay ignored here. A renamed or dropped test changes the count.
+          cargo test --locked --release -p temporalstore-rust --lib raft::tests::every_key_reads_back_after_a_snapshot_install:: \
+            -- --test-threads=1 --color never 2>&1 | tee "$log"
+          [ "$(grep -Fxc 'running 17 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test raft::tests::every_key_reads_back_after_a_snapshot_install::[a-z_]+(::[a-z_]+)? \.\.\. ok$' "$log" || true)" = 9 ]
+          [ "$(grep -Ec '^test result: ok\. 9 passed; 0 failed; 8 ignored;' "$log" || true)" = 1 ]
+
       - name: cargo test (an unfetched lazy slab is never picked for reclaim, planted, hard gate)
         timeout-minutes: 20
         run: |
