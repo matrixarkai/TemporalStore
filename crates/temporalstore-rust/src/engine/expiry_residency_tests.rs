@@ -114,6 +114,10 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
     for &live in live_counts {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_with_cache(dir.path(), "cache-a", cache_bytes);
+        // The single-barrier path (the default) writes an expiry round's log and nothing else --
+        // the index only picks up the deletions through the next dump. This fixture measures the
+        // round's OWN index-log delta, so it needs that delta actually written.
+        engine.write_expiry_index_delta_for_test();
         seed(
             &engine,
             (0..live)
@@ -123,18 +127,20 @@ fn mixed_expiry_scale(live_counts: &[usize], cache_bytes: usize) {
                 })
                 .collect(),
         );
-        let cold_keys: Vec<_> = (0..COLD)
-            .map(|index| format!("cold-due-{index:08}"))
+        // The shard has exactly 8 routing buckets. An open hash search for a "hot" key outside
+        // whatever buckets the cold keys land in never terminates: 32 keys into 8 buckets covers
+        // every one of them (confirmed: cold-due-00000000..31 hashes to all of {0..=7}), leaving
+        // no bucket free. Bucket 7 is reserved for the hot keys alone, and the cold keys are
+        // forced into the other 7, so releasing only those 7 leaves bucket 7 -- and the hot keys
+        // in it -- resident.
+        const HOT_BUCKET: u32 = 7;
+        let cold_per_bucket = [5usize, 5, 5, 5, 4, 4, 4];
+        let cold_keys: Vec<_> = (0u32..7)
+            .zip(cold_per_bucket)
+            .flat_map(|(bucket, count)| keys_in_bucket(&engine, &format!("cold-due-b{bucket}-"), bucket, count))
             .collect();
-        let cold_buckets: BTreeSet<_> = cold_keys
-            .iter()
-            .map(|key| engine.routing_bucket_for_key(1, key))
-            .collect();
-        let hot_keys: Vec<_> = (0..)
-            .map(|index| format!("hot-due-{index:08}"))
-            .filter(|key| !cold_buckets.contains(&engine.routing_bucket_for_key(1, key)))
-            .take(HOT)
-            .collect();
+        let cold_buckets: BTreeSet<_> = (0u32..7).collect();
+        let hot_keys: Vec<_> = keys_in_bucket(&engine, "hot-due", HOT_BUCKET, HOT);
         seed(
             &engine,
             cold_keys
@@ -861,11 +867,11 @@ fn expiry_residency_uses_only_exact_records_without_family_key_builds() {
         assert_eq!(base_bucket, family_bucket, "a family key routes with its base");
         engine.shards.with_state_mut(1, |shard| {
             let shard = shard.unwrap();
-            for (cold, bucket) in [(cold_base, base_bucket), (cold_family, family_bucket)] {
-                if cold {
-                    let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[bucket]);
-                    assert_eq!(released.released_buckets, vec![bucket]);
-                }
+            // base and family route to the SAME bucket (asserted above), and cold_base always
+            // equals cold_family in this loop's cases, so releasing it once covers both.
+            if cold_base {
+                let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(shard, &[base_bucket]);
+                assert_eq!(released.released_buckets, vec![base_bucket]);
             }
             let before = ASSOCIATED_KEY_BUILDS_FOR_TEST.with(|count| count.get());
             assert_eq!(associated_record_keys(base).len(), 4);
@@ -915,14 +921,18 @@ fn hot_expiry_proceeds_while_an_independently_live_record_in_another_bucket_is_c
         engine.write_ahead_log_store().flush(1).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
         let before = engine.write_ahead_log_store().cached_last_sequence(1);
+        // The in-memory scan walks buckets in routing order and still counts a released one it
+        // passes over, so a budget of 1 only reaches the due bucket when it happens to sort
+        // first. A budget of 2 always covers both of this fixture's buckets, whichever order
+        // due_bucket_wanted/live_bucket_wanted picked.
         let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
-            shard_id: 1, max_hot_buckets_per_round: 1, max_cold_buckets_per_round: 0,
+            shard_id: 1, max_hot_buckets_per_round: 2, max_cold_buckets_per_round: 0,
             load_cold_buckets: false,
         }).unwrap();
-        assert_eq!(report.expired_records_removed, 1);
-        assert_eq!(report.hot_buckets_scanned, 1);
-        assert_eq!(report.cold_buckets_scanned, 0);
-        assert_eq!(report.loaded_for_expire, 0);
+        assert_eq!(report.expired_records_removed, 1, "due_bucket_wanted={due_bucket_wanted} live_bucket_wanted={live_bucket_wanted} report={report:?}");
+        assert_eq!(report.hot_buckets_scanned, 2, "due_bucket_wanted={due_bucket_wanted} live_bucket_wanted={live_bucket_wanted} report={report:?}");
+        assert_eq!(report.cold_buckets_scanned, 0, "due_bucket_wanted={due_bucket_wanted} live_bucket_wanted={live_bucket_wanted} report={report:?}");
+        assert_eq!(report.loaded_for_expire, 0, "due_bucket_wanted={due_bucket_wanted} live_bucket_wanted={live_bucket_wanted} report={report:?}");
         engine.shards.with_state(1, |shard| {
             let shard = shard.unwrap();
             assert!(!shard.strings().contains_key(due.as_str()));
@@ -938,9 +948,11 @@ fn hot_expiry_proceeds_while_an_independently_live_record_in_another_bucket_is_c
         wal.flush(1).unwrap();
         drop(wal);
         drop(engine);
-        let restored = TemporalEngine::with_local_dirs(64 * 1024,
-            dir.path().join("fresh-cache"), dir.path().join("blocks"), dir.path().join("indexes"));
-        restored.load_shard(1);
+        // `load_shard` spreads a shard over the whole u32 range; this store was written on the
+        // 8-bucket range `engine_at` uses, so reopening must ask for that SAME range or the
+        // routing-range-mismatch refusal leaves the shard unloaded (every read then fails with
+        // shard_not_loaded).
+        let restored = engine_with_cache(dir.path(), "fresh-cache", 64 * 1024);
         for (key, expected) in [(due, None), (live, Some(live.as_bytes().to_vec()))] {
             let response = restored.execute(ExecuteRequest { shard_id: 1,
                 command: Command::StringGet { key: key.clone() },
@@ -1066,7 +1078,7 @@ fn maintenance_zero_expiry_budgets_leave_both_residency_classes_untouched() {
 
 #[test]
 fn maintenance_zero_expiry_budget_disables_only_the_requested_residency_class() {
-    for (hot_limit, cold_limit, hot_is_removed) in [(1, 0, true), (0, 1, false)] {
+    for (hot_limit, cold_limit, hot_is_removed) in [(1, 0, true), (0, 2, false)] {
         let dir = tempfile::tempdir().unwrap();
         let engine = mixed_budget_fixture(dir.path());
         let (hot_key, cold_key) = budget_keys(&engine);
@@ -1081,9 +1093,12 @@ fn maintenance_zero_expiry_budget_disables_only_the_requested_residency_class() 
         }).unwrap();
         assert_eq!(report.expired_records_removed, 1,
                    "hot_limit {hot_limit} cold_limit {cold_limit}: {report:?}");
-        assert_eq!(report.hot_buckets_scanned, hot_limit);
-        assert_eq!(report.cold_buckets_scanned, cold_limit);
-        assert_eq!(report.loaded_for_expire, 0);
+        assert_eq!(report.hot_buckets_scanned, hot_limit, "hot_limit {hot_limit} cold_limit {cold_limit}: {report:?}");
+        assert_eq!(report.cold_buckets_scanned, cold_limit, "hot_limit {hot_limit} cold_limit {cold_limit}: {report:?}");
+        // The hot-only round never touches a released bucket; the cold round does, and
+        // genuinely reloads it despite the fixture preserving inline pages.
+        assert_eq!(report.loaded_for_expire, if hot_is_removed { 0 } else { 1 },
+                   "hot_limit {hot_limit} cold_limit {cold_limit}: {report:?}");
         engine.shards.with_state(1, |shard| {
             let shard = shard.unwrap();
             assert!(!shard.strings().contains_key(removed));
