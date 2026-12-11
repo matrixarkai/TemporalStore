@@ -3902,6 +3902,43 @@ jobs:
             fi
           done
 
+      - name: cargo test (served roots, hard gate)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          for t in \
+            served_roots::tests::a_bucket_dump_manifest_is_listed_after_local_disk_loss \
+            served_roots::tests::a_corrupt_shared_base_checkpoint_does_not_load_an_empty_shard \
+            served_roots::tests::a_node_on_a_file_backed_store_loses_no_key_when_its_disk_is_wiped \
+            served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped \
+            served_roots::tests::a_node_on_matrixobject_loses_no_key_when_its_disk_is_wiped_goes_red_under_its_plants \
+            served_roots::tests::a_node_that_does_not_opt_in_keeps_its_roots_on_the_local_disk_exactly_as_before \
+            served_roots::tests::a_shared_checkpoint_and_routing_stamp_survive_a_new_node_directory \
+            served_roots::tests::an_existing_ingestion_ledger_survives_upgrade_and_fresh_node_replay \
+            served_roots::tests::engine_resource_payloads_survive_a_new_node_directory \
+            served_roots::tests::serving_is_off_unless_the_operator_asks_for_it_on_a_shared_backend \
+            served_roots::tests::shared_bucket_dump_import_does_not_restore_a_pruned_manifest \
+            served_roots::tests::the_namespace_names_the_cluster_and_the_node_unless_the_operator_names_it \
+            served_roots::tests::the_roots_sit_where_the_engine_keeps_them \
+            served_roots::tests::upgrading_in_place_imports_local_checkpoints_without_replacing_shared_state \
+            served_roots::tests::upgrading_in_place_imports_published_resource_payloads
+          do
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee /tmp/served-roots.log
+            running=$(grep -Ec '^running [0-9]+ tests?$' /tmp/served-roots.log || true)
+            one=$(grep -Fxc 'running 1 test' /tmp/served-roots.log || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' /tmp/served-roots.log || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" /tmp/served-roots.log || true)
+            summaries=$(grep -Ec '^test result:' /tmp/served-roots.log || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' /tmp/served-roots.log || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named test to pass with zero failed, ignored or measured tests"
+              exit 1
+            fi
+          done
+
       - name: Batch WAL durability checks
         timeout-minutes: 30
         run: |
