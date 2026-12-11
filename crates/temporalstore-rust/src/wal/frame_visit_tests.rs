@@ -205,7 +205,9 @@ fn ordered_frame_visit_falls_back_for_a_legacy_piece_name_with_its_original_head
     let _pieces = SmallPieces::begin();
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
-    let ids = seed(&store, 1, 1);
+    let all = seed(&store, 1, 2);
+    assert_eq!(wal_segment_paths(root.path(), 1).len(), 2);
+    let ids = [all[0]];
     let expected = store.read_frames_with_ends(1, &ids).unwrap();
     let old_path = locate_log_id(root.path(), 1, ids[0]).unwrap().unwrap().0;
     let alias = sealed_wal_path(root.path(), 1, u64::MAX - 1);
@@ -245,9 +247,12 @@ fn ordered_frame_visit_keeps_the_established_cold_observer_layout_reader() {
     let _pieces = SmallPieces::begin();
     let root = tempfile::tempdir().unwrap();
     let writer = LocalWriteAheadLogStore::new(root.path());
-    let ids = seed(&writer, 1, 4);
+    let all = seed(&writer, 1, 4);
+    assert_eq!(wal_segment_paths(root.path(), 1).len(), 4);
+    let ids = [all[2]];
     let expected = writer.read_frames_with_ends(1, &ids).unwrap();
     let observer = LocalWriteAheadLogStore::new(root.path());
+    assert!(!observer.shard_writer(1).lock_inner_raw().append_lock_by_shard.contains_key(&1));
     let lease = observer.try_retain_unprotected_read_sequence(1, 1).unwrap();
     let before = WAL_SEGMENT_HEADER_READS.with(std::cell::Cell::get);
     let mut seen = Vec::new();
