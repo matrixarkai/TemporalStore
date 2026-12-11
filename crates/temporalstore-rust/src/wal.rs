@@ -5501,7 +5501,8 @@ impl LocalWriteAheadLogStore {
         // later: it moved the time, so the next call no longer matches whatever this one keeps.
         let modified = log_directory_modified(&self.inner.root);
         let writer = self.shard_writer(shard_id);
-        let mut inner = writer.lock_inner();
+        // Reading counters must not write an admitted async tail.
+        let mut inner = writer.lock_inner_raw();
         // CACHE FIRST, AND THE COUNTER ONLY MOVES WHEN A SCAN ACTUALLY HAPPENS. `stats`
         // increments `stats_full_scans` unconditionally; doing that here would report scans this
         // path no longer performs to the four probes that read the counter.
