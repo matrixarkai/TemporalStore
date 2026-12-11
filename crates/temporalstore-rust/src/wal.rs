@@ -8246,11 +8246,9 @@ fn append_record_locked_on(
         file.write_all(&bytes)?;
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
-            // Without preallocation the file is opened for append, so the footer needs its own
-            // positioned handle: a footer belongs at a computed offset, never at the end.
+            // The remaining data bytes must exist even on append-only storage.
             let mut positioned = crate::served_storage::open_write(path.as_path())?;
-            positioned.seek(SeekFrom::Start(*at))?;
-            positioned.write_all(slot)?;
+            append_block_tail_footer(&mut positioned, *at, slot)?;
             positioned.flush()?;
         }
         file.write_all(&bytes)?;
@@ -8342,6 +8340,27 @@ fn append_record_locked_on(
         persistent_bytes,
     })
 }
+
+fn append_block_tail_footer(
+    file: &mut StorageFile,
+    at: u64,
+    slot: &[u8],
+) -> Result<(), WriteAheadLogError> {
+    let end = file.seek(SeekFrom::End(0))?;
+    let padding = at.checked_sub(end)
+        .filter(|count| *count <= WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES)
+        .ok_or_else(|| WriteAheadLogError::Corruption(
+            "WAL footer does not follow the bounded record tail".into()))?;
+    let mut tail = Vec::with_capacity(padding as usize + slot.len());
+    tail.resize(padding as usize, 0);
+    tail.extend_from_slice(slot);
+    file.write_all(&tail)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "wal/append_footer_tests.rs"]
+mod append_footer_tests;
 
 /// Read the reclaim-base header, returning `(base_offset, header_len_bytes)`.
 ///
