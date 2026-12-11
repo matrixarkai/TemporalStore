@@ -151,3 +151,24 @@ fn killed_process_recovers_only_the_committed_prefix() {
     get(&reopened, "committed", Some(b"durable prefix".to_vec()));
     get(&reopened, "pending", None);
 }
+
+#[test]
+fn maintenance_stats_do_not_drain_the_async_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = engine_at(root.path(), true);
+    put(&engine, "observed-tail", b"still buffered");
+    assert_eq!(engine.wal_store.group_write_counts(), (0, 1));
+    for _ in 0..16 {
+        let stats = engine.wal_store.stats_without_rescan(1);
+        assert_eq!(stats.last_sequence, 1);
+        assert_eq!(stats.last_flushed_sequence, 0);
+        assert_eq!(engine.wal_store.durable_sequence_for_test(1), 0);
+        assert_eq!(engine.wal_store.group_write_counts(), (0, 1));
+    }
+    engine.wal_store.flush(1).unwrap();
+    assert_eq!(engine.wal_store.group_write_counts(), (1, 1));
+    assert_eq!(engine.wal_store.durable_sequence_for_test(1), 1);
+    drop(engine);
+    let reopened = engine_at(root.path(), true);
+    get(&reopened, "observed-tail", Some(b"still buffered".to_vec()));
+}

@@ -12,7 +12,8 @@ for t in \
     engine::async_stream_tests::explicit_dump_commits_the_pending_tail_and_reopens \
     engine::async_stream_tests::synchronous_write_keeps_its_durable_barrier \
     engine::async_stream_tests::crash_child \
-    engine::async_stream_tests::killed_process_recovers_only_the_committed_prefix
+    engine::async_stream_tests::killed_process_recovers_only_the_committed_prefix \
+    engine::async_stream_tests::maintenance_stats_do_not_drain_the_async_tail
 do
     log="$RUNNER_TEMP/async-wal-admission/test-$count.log"
     cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
@@ -25,4 +26,4 @@ do
     [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
     count=$((count + 1))
 done
-[ "$count" = 6 ]
+[ "$count" = 7 ]
