@@ -2833,13 +2833,13 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe wal::atomic_batch_cache_tests:: \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe wal::atomic_batch_cache_tests:: \
             -- --test-threads=1 2>&1 | tee /tmp/atomic-wal-batch-cache.log
           grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/atomic-wal-batch-cache.log
           for test in \
             wal::tests::no_append_ever_shortens_the_piece_it_is_appending_to \
             wal::tests::a_batch_append_after_a_crash_mid_roll_does_not_reuse_addresses; do
-            cargo test --locked -p temporalstore-rust --lib --features alloc-probe "$test" \
+            cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe "$test" \
               -- --exact --test-threads=1 2>&1 | tee /tmp/atomic-wal-batch-durability.log
             grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/atomic-wal-batch-durability.log
           done
@@ -2848,7 +2848,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe data_node::round_budget::tests:: \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe data_node::round_budget::tests:: \
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 7 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
@@ -3662,7 +3662,7 @@ jobs:
       - name: Direct mode over the shared client SDK (default build)
         run: |
           set -euo pipefail
-          cargo test --locked -p temporalstore-rust --lib matrixobject_direct \
+          cargo test -r --locked -p temporalstore-rust --lib matrixobject_direct \
             -- --test-threads=1 2>&1 | tee /tmp/direct-sdk-default.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' /tmp/direct-sdk-default.log
 
@@ -3695,7 +3695,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe llm_context::ollama::tests:: \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe llm_context::ollama::tests:: \
             -- --test-threads=1 2>&1 | tee /tmp/ollama-source-isolation.log
           grep -q 'test result: ok\. 10 passed; 0 failed;' /tmp/ollama-source-isolation.log
 
@@ -3703,10 +3703,10 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe retained_capacity_tests \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe retained_capacity_tests \
             -- --test-threads=1 2>&1 | tee /tmp/embedding-retention-gate.log
           grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/embedding-retention-gate.log
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe row_pages::tests:: \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe row_pages::tests:: \
             -- --test-threads=1 2>&1 | tee /tmp/embedding-row-pages-gate.log
           grep -q 'test result: ok\. 3 passed; 0 failed;' /tmp/embedding-row-pages-gate.log
 
@@ -3714,7 +3714,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe resource_chunk_tests \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe resource_chunk_tests \
             -- --test-threads=1 2>&1 | tee /tmp/resource-chunk-content.log
           grep -q 'test result: ok\. 8 passed; 0 failed;' /tmp/resource-chunk-content.log
 
@@ -3722,7 +3722,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test --locked -p temporalstore-rust --lib --features alloc-probe llm_context::embedding_index::tests:: \
+          cargo test -r --locked -p temporalstore-rust --lib --features alloc-probe llm_context::embedding_index::tests:: \
             -- --test-threads=1 2>&1 | tee /tmp/embedding-owner-search.log
           grep -q 'test result: ok\. 16 passed; 0 failed;' /tmp/embedding-owner-search.log
 
@@ -3730,7 +3730,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe inferred_memory_ \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe inferred_memory_ \
             -- --test-threads=1 2>&1 | tee /tmp/inferred-memory-gate.log
           grep -q 'test result: ok\. 15 passed; 0 failed;' /tmp/inferred-memory-gate.log
 
@@ -3738,7 +3738,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe memory_input_ \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe memory_input_ \
             -- --test-threads=1 2>&1 | tee /tmp/memory-input-gate.log
           grep -q 'test result: ok\. 7 passed; 0 failed;' /tmp/memory-input-gate.log
 
@@ -3746,7 +3746,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --bin mem0_scale_harness memory_add_receipt \
+          cargo test -r -p temporalstore-rust --bin mem0_scale_harness memory_add_receipt \
             -- --test-threads=1 2>&1 | tee /tmp/memory-source-count-gate.log
           grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/memory-source-count-gate.log
 
@@ -3754,7 +3754,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --bin server context_explicit_route \
+          cargo test -r -p temporalstore-rust --bin server context_explicit_route \
             -- --test-threads=1 2>&1 | tee /tmp/memory-protobuf-route-gate.log
           grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/memory-protobuf-route-gate.log
 
@@ -3906,7 +3906,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
             -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
           grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
 
@@ -3914,7 +3914,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe a_follower_catch_up \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe a_follower_catch_up \
             -- --test-threads=1 2>&1 | tee /tmp/follower-catch-up-gate.log
           grep -q 'test result: ok\. 2 passed; 0 failed;' /tmp/follower-catch-up-gate.log
 
@@ -3922,7 +3922,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe batch_delete_pages \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe batch_delete_pages \
             -- --test-threads=1 2>&1 | tee /tmp/memory-delete-pages-gate.log
           grep -q 'test result: ok\. 7 passed; 0 failed;' /tmp/memory-delete-pages-gate.log
 
@@ -3930,7 +3930,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe delete_cleanup_failure \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe delete_cleanup_failure \
             -- --test-threads=1 2>&1 | tee /tmp/memory-delete-cleanup-gate.log
           grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/memory-delete-cleanup-gate.log
 
@@ -3938,7 +3938,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --bin mem0_scale_harness crud::tests \
+          cargo test -r -p temporalstore-rust --bin mem0_scale_harness crud::tests \
             -- --test-threads=1 2>&1 | tee /tmp/memory-crud-gate.log
           grep -q 'test result: ok\. 6 passed; 0 failed;' /tmp/memory-crud-gate.log
 
@@ -3946,7 +3946,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe batch_delete_ack \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe batch_delete_ack \
             -- --test-threads=1 2>&1 | tee /tmp/memory-delete-ack-gate.log
           grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/memory-delete-ack-gate.log
 
@@ -3954,7 +3954,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe wal_resident_wire \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe wal_resident_wire \
             -- --test-threads=1 --nocapture 2>&1 | tee /tmp/wal-coordinate-gate.log
           grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/wal-coordinate-gate.log
 
@@ -3962,7 +3962,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          cargo test -p temporalstore-rust --lib --features alloc-probe affected_bucket_survivors \
+          cargo test -r -p temporalstore-rust --lib --features alloc-probe affected_bucket_survivors \
             -- --test-threads=1 --nocapture 2>&1 | tee /tmp/affected-bucket-gate.log
           grep -q 'test result: ok\. 5 passed; 0 failed;' /tmp/affected-bucket-gate.log
 
@@ -3973,7 +3973,7 @@ jobs:
           for spec in retention_work_tests:4 compaction_retention_tests:5 physical_wal_:5 block_owner_query_tests:3 record_frame_alloc_probe:1; do
             filter=${spec%:*}
             expected=${spec##*:}
-            cargo test -p temporalstore-rust --lib --features alloc-probe "$filter" \
+            cargo test -r -p temporalstore-rust --lib --features alloc-probe "$filter" \
               -- --test-threads=1 --nocapture 2>&1 | tee /tmp/wal-retention-gate.log
             grep -q "test result: ok\. $expected passed; 0 failed;" /tmp/wal-retention-gate.log \
               || { echo "::error::$filter: expected $expected passing tests"; exit 1; }
