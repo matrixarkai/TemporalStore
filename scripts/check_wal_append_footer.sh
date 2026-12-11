@@ -11,6 +11,8 @@ for t in \
     wal::append_footer_tests::append_only_footer_accepts_the_maximum_short_tail \
     wal::append_footer_tests::append_only_footer_accepts_an_exact_data_boundary \
     wal::append_footer_tests::local_footer_has_the_same_zero_tail \
+    wal::append_footer_tests::append_only_footer_keeps_a_delimited_frame_remainder \
+    wal::append_footer_tests::local_footer_keeps_a_delimited_frame_remainder \
     wal::append_footer_tests::invalid_footer_positions_do_not_mutate_the_append_only_file \
     wal::append_footer_tests::served_wal_frames_survive_multiple_pieces_and_owner_reopen
 do
@@ -25,4 +27,4 @@ do
     [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
     count=$((count + 1))
 done
-[ "$count" = 6 ]
+[ "$count" = 8 ]

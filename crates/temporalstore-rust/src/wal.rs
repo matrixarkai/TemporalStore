@@ -8246,9 +8246,9 @@ fn append_record_locked_on(
         file.write_all(&bytes)?;
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
-            // The short remainder before the footer must exist even on append-only storage.
+            // The remaining data bytes must exist even on append-only storage.
             let mut positioned = crate::served_storage::open_write(path.as_path())?;
-            append_short_tail_footer(&mut positioned, *at, slot)?;
+            append_block_tail_footer(&mut positioned, *at, slot)?;
             positioned.flush()?;
         }
         file.write_all(&bytes)?;
@@ -8341,18 +8341,21 @@ fn append_record_locked_on(
     })
 }
 
-fn append_short_tail_footer(
+fn append_block_tail_footer(
     file: &mut StorageFile,
     at: u64,
     slot: &[u8],
 ) -> Result<(), WriteAheadLogError> {
     let end = file.seek(SeekFrom::End(0))?;
-    let padding = at.checked_sub(end)
-        .filter(|count| *count <= packed_frames::HEADER_BYTES as u64)
+    let mut padding = at.checked_sub(end)
+        .filter(|count| *count <= WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES)
         .ok_or_else(|| WriteAheadLogError::Corruption(
-            "WAL footer does not follow the short record tail".into()))?;
-    if padding != 0 {
-        file.write_all(&[0; packed_frames::HEADER_BYTES][..padding as usize])?;
+            "WAL footer does not follow the bounded record tail".into()))?;
+    let zeros = [0; 4096];
+    while padding != 0 {
+        let count = padding.min(zeros.len() as u64) as usize;
+        file.write_all(&zeros[..count])?;
+        padding -= count as u64;
     }
     file.write_all(slot)?;
     Ok(())

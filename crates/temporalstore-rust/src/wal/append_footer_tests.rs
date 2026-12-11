@@ -25,7 +25,7 @@ fn check_tail(served: bool, padding: usize) {
     drop(file);
     let slot = encode_block_footer(0, before.len() as u32, 64, 7, 0);
     let mut file = crate::served_storage::open_write(&path).unwrap();
-    append_short_tail_footer(&mut file, at, &slot).unwrap();
+    append_block_tail_footer(&mut file, at, &slot).unwrap();
     file.sync_all().unwrap();
     drop(file);
     let bytes = crate::served_storage::read(&path).unwrap();
@@ -56,6 +56,12 @@ fn append_only_footer_accepts_an_exact_data_boundary() { check_tail(true, 0); }
 fn local_footer_has_the_same_zero_tail() { check_tail(false, 8); }
 
 #[test]
+fn append_only_footer_keeps_a_delimited_frame_remainder() { check_tail(true, 4097); }
+
+#[test]
+fn local_footer_keeps_a_delimited_frame_remainder() { check_tail(false, 4097); }
+
+#[test]
 fn invalid_footer_positions_do_not_mutate_the_append_only_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("wal");
@@ -67,9 +73,9 @@ fn invalid_footer_positions_do_not_mutate_the_append_only_file() {
     let mut file = crate::served_storage::open_append(&path).unwrap();
     file.write_all(b"unchanged").unwrap();
     drop(file);
-    for at in [8, 10 + packed_frames::HEADER_BYTES as u64] {
+    for at in [8, 10 + WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES] {
         let mut file = crate::served_storage::open_write(&path).unwrap();
-        assert!(matches!(append_short_tail_footer(&mut file, at, b"footer"),
+        assert!(matches!(append_block_tail_footer(&mut file, at, b"footer"),
             Err(WriteAheadLogError::Corruption(_))));
         assert_eq!(crate::served_storage::read(&path).unwrap(), b"unchanged");
     }
