@@ -3456,7 +3456,7 @@ impl LocalIndexLogStore {
         // extended while the stream lock is still held, so the compare-and-append below never
         // sees a record that is in the log and not yet in the ledger.
         inner = flush_queued_ok(&stream, inner)?;
-        self.append_bucket_dumps_locked(shard_id, &mut inner, dumps)
+        self.append_bucket_dumps_flushed(shard_id, &stream, inner, dumps)
     }
 
     /// The same append for ONE bucket's record, only if no newer record of that bucket is noted
@@ -3482,18 +3482,19 @@ impl LocalIndexLogStore {
         if self.latest_noted_bucket_record(shard_id, routing_bucket) != expected_latest {
             return Ok(None);
         }
-        let sequences = self.append_bucket_dumps_locked(shard_id, &mut inner, vec![dump])?;
+        let sequences = self.append_bucket_dumps_flushed(shard_id, &stream, inner, vec![dump])?;
         Ok(sequences.last().copied())
     }
 
-    fn append_bucket_dumps_locked(
+    fn append_bucket_dumps_flushed(
         &self,
         shard_id: ShardId,
-        inner: &mut IndexLogInner,
+        stream: &Mutex<IndexLogInner>,
+        mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
         dumps: Vec<BucketDump>,
     ) -> Result<Vec<u64>, IndexLogError> {
         inner.ensure_root()?;
-        let mut last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
+        let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
             Some(sequence) => sequence,
             None => {
                 let sequence = last_sequence_at(&inner.root, shard_id)?;
@@ -3502,18 +3503,20 @@ impl LocalIndexLogStore {
             }
         };
         let count = dumps.len();
+        let end_sequence = u64::try_from(count).ok().and_then(|count| last_sequence.checked_add(count))
+            .ok_or_else(|| IndexLogError::Encoding("bucket dump sequence range exhausted".into()))?;
+        // Reserve the complete ordered range before other writers can queue behind it.
+        inner.last_sequence_by_shard.insert(shard_id, end_sequence);
+        inner.flushing = true;
+        let mut flight = FlushFlag { stream, armed: true };
+        drop(inner);
         let mut sequences = Vec::with_capacity(count);
         let mut noted = Vec::with_capacity(count);
+        let mut bytes = Vec::new();
+        let mut frames = Vec::new();
+        let mut target = prepare_bucket_dump_batch(stream, shard_id)?;
         for (position, dump) in dumps.into_iter().enumerate() {
-            let (mut active, active_len) = active_index_log(&inner.root, shard_id);
-            let cached_span = active_span_at(&*inner, shard_id, &active, active_len);
-            let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
-            let rolled = sealed.is_some();
-            if let Some(span) = sealed {
-                inner.note_sealed_piece(shard_id, span, active_len);
-                active = active_index_log(&inner.root, shard_id).0;
-            }
-            let next_sequence = last_sequence.saturating_add(1);
+            let next_sequence = last_sequence + position as u64 + 1;
             let record_dumped_wal_sequence = dump.dumped_wal_sequence;
             let record_routing_bucket = dump.routing_bucket;
             let record = BucketDumpRecord {
@@ -3525,36 +3528,33 @@ impl LocalIndexLogStore {
                 items: dump.items,
                 key_states: dump.key_states,
             };
-            let bytes = crate::log_framing::encode_record(&encode_index_payload(&record)?);
-            // ONE durability barrier, on the last record: it covers every frame before it in
-            // the same file, and a roll seals the earlier piece before the next one opens.
-            let durable = position + 1 == count;
-            inner.write_active_frames(&active, if rolled { 0 } else { active_len }, &bytes, durable)?;
-            inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
+            let held = encode_under_the_lock_in_test().then(|| stream.lock().expect("index log lock poisoned"));
             #[cfg(test)]
-            probe::APPENDS_COMPLETED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            inner.counters.bytes_written.fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed);
-            inner
-                .appended_item_totals_by_shard
-                .entry(shard_id)
-                .or_default()
-                .note(bytes.len() as u64, record.items.len() as u64);
-            inner.last_sequence_by_shard.insert(shard_id, next_sequence);
-            note_active_append(
-                &mut *inner,
-                shard_id,
-                &active,
-                if rolled { 0 } else { active_len },
-                bytes.len() as u64,
-                next_sequence,
-                None,
-                true,
-            );
-            last_sequence = next_sequence;
+            if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
+                let _ = arrived.send(());
+                resume.recv_timeout(std::time::Duration::from_secs(10)).expect("bucket encode was not released");
+            }
+            let framed = crate::log_framing::encode_record(&encode_index_payload(&record)?);
+            drop(held);
+            frames.push(FrameMeta { sequence: next_sequence, applied_wal_sequence: None,
+                carries_content: true, len: framed.len() as u64, items: record.items.len() as u64 });
+            bytes.extend_from_slice(&framed);
             sequences.push(next_sequence);
             noted.push((record_routing_bucket, next_sequence, record_dumped_wal_sequence));
+            let last = position + 1 == count;
+            if last || bytes.len() >= target.limit {
+                write_bucket_dump_batch(stream, shard_id, &target, &bytes, &frames, last)?;
+                bytes.clear();
+                frames.clear();
+                if !last { target = prepare_bucket_dump_batch(stream, shard_id)?; }
+            }
         }
+        let mut inner = stream.lock().expect("index log lock poisoned");
         self.bucket_dump_slot(shard_id).lock().expect("bucket dump list poisoned").extend(noted);
+        flight.armed = false;
+        inner.flushing = false;
+        inner.flight.notify_all();
+        drop(inner);
         Ok(sequences)
     }
 
@@ -6087,7 +6087,7 @@ fn flush_queued<'a>(
                     let _ = arrived.send(());
                     let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
                 }
-                let written = write_batch_io(&target.active, target.base_len, &bytes);
+                let written = write_batch_io(&target.active, target.base_len, &bytes, None);
                 inner = match held {
                     Some(inner) => inner,
                     None => stream.lock().expect("index log lock poisoned"),
@@ -6158,7 +6158,9 @@ fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<
 ///
 /// A failed write cuts the piece back to where it started before returning, so the retry writes the
 /// same bytes over the same place and never leaves a torn record in front of a whole one.
-fn write_batch_io(path: &Path, base_len: u64, bytes: &[u8]) -> Result<StorageFile, BatchWriteFailure> {
+fn write_batch_io(
+    path: &Path, base_len: u64, bytes: &[u8], durability: Option<&IndexFileDurability>,
+) -> Result<StorageFile, BatchWriteFailure> {
     let mut file = storage::open_append(path)
         .map_err(|error| BatchWriteFailure { error: error.into(), unresolved: None })?;
     let written = (|| -> std::io::Result<()> {
@@ -6169,6 +6171,15 @@ fn write_batch_io(path: &Path, base_len: u64, bytes: &[u8]) -> Result<StorageFil
         }
         file.write_all(bytes)?;
         file.flush()?;
+        if let Some(active) = durability {
+            #[cfg(test)]
+            if FAIL_INDEX_APPEND_BARRIER.with(|fault| fault.replace(false)) {
+                return Err(std::io::Error::other("injected Index append barrier failure"));
+            }
+            crate::durability_metrics::record_barrier("engine_index_log_append");
+            file.sync_data()?;
+            active.sync_directory()?;
+        }
         Ok(())
     })();
     if let Err(error) = written {
@@ -6242,8 +6253,47 @@ fn write_frames_locked(
     frames: &[FrameMeta],
 ) -> Result<(), IndexLogError> {
     let target = prepare_batch_locked(inner, shard_id)?;
-    let written = write_batch_io(&target.active, target.base_len, bytes);
+    let written = write_batch_io(&target.active, target.base_len, bytes, None);
     finish_batch_locked(inner, shard_id, &target, bytes, frames, written)
+}
+
+const INDEX_DUMP_BATCH_BYTES: usize = 512 * 1024;
+
+struct DumpBatchTarget {
+    file: BatchTarget,
+    durability: Arc<IndexFileDurability>,
+    limit: usize,
+}
+
+fn prepare_bucket_dump_batch(
+    stream: &Mutex<IndexLogInner>, shard_id: ShardId,
+) -> Result<DumpBatchTarget, IndexLogError> {
+    let mut inner = stream.lock().expect("index log lock poisoned");
+    debug_assert!(inner.flushing);
+    let target = prepare_batch_locked(&mut inner, shard_id)?;
+    let threshold = index_log_segment_bytes(&inner.root);
+    let limit = if threshold == 0 { INDEX_DUMP_BATCH_BYTES } else {
+        threshold.saturating_sub(target.base_len).max(1).min(INDEX_DUMP_BATCH_BYTES as u64) as usize
+    };
+    let durability = inner.active_durability(&target.active);
+    Ok(DumpBatchTarget { file: target, durability, limit })
+}
+
+fn write_bucket_dump_batch(
+    stream: &Mutex<IndexLogInner>, shard_id: ShardId,
+    prepared: &DumpBatchTarget,
+    bytes: &[u8], frames: &[FrameMeta], durable: bool,
+) -> Result<(), IndexLogError> {
+    let DumpBatchTarget { file: target, durability, .. } = prepared;
+    let held = write_under_the_lock_in_test().then(|| stream.lock().expect("index log lock poisoned"));
+    #[cfg(test)]
+    if let Some((arrived, resume)) = BEFORE_INDEX_BATCH_WRITE.with(|slot| slot.borrow_mut().take()) {
+        let _ = arrived.send(());
+        resume.recv_timeout(std::time::Duration::from_secs(10)).expect("bucket batch was not released");
+    }
+    let written = write_batch_io(&target.active, target.base_len, bytes, durable.then_some(durability.as_ref()));
+    let mut inner = match held { Some(inner) => inner, None => stream.lock().expect("index log lock poisoned") };
+    finish_batch_locked(&mut inner, shard_id, target, bytes, frames, written)
 }
 
 fn write_under_the_lock_in_test() -> bool {
@@ -7099,6 +7149,10 @@ mod gate_records_tests;
 #[cfg(test)]
 #[path = "index_log_group_write_tests.rs"]
 mod index_log_group_write_tests;
+
+#[cfg(test)]
+#[path = "index_log_bucket_batch_tests.rs"]
+mod index_log_bucket_batch_tests;
 
 #[cfg(test)]
 #[path = "index_log_served_from_matrixobject_tests.rs"]

@@ -1,0 +1,54 @@
+name: Index Bucket Batch Controls
+
+on:
+  pull_request:
+    paths:
+      - 'crates/temporalstore-rust/src/index_log*'
+      - 'crates/temporalstore-rust/src/index_log/**'
+      - 'Cargo.lock'
+      - '.github/workflows/index-bucket-batches.yml'
+      - 'scripts/check_index_bucket_batches.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: index-bucket-batches-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  controls:
+    name: Index bucket batches and stream recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
+      - name: Install Rust
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Check all targets
+        run: cargo check --locked -p temporalstore-rust --all-targets --features alloc-probe
+      - name: Execute exact batch and stream controls
+        run: bash scripts/check_index_bucket_batches.sh
+      - name: Retain batch execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-bucket-batch-controls
+          path: ${{ runner.temp }}/index-bucket-batch-controls/
+          if-no-files-found: warn
