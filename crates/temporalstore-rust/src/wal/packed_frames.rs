@@ -301,6 +301,31 @@ pub(super) fn unpack(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>
     read_inner(reader, false)
 }
 
+fn output_length(length: u64, first: usize, keep_transport: bool) -> u64 {
+    if keep_transport {
+        let footers = (length - first as u64).div_ceil(DATA_BYTES as u64);
+        length + HEADER_BYTES as u64 + footers * WAL_BLOCK_FOOTER_BYTES
+    } else {
+        length
+    }
+}
+
+fn initial_capacity(length: u64, first: usize, keep_transport: bool) -> usize {
+    output_length(length, first, keep_transport)
+        .min(crate::log_framing::MAX_RESERVED_RECORD_BYTES as u64) as usize
+}
+
+fn reserve_chunk(bytes: &mut Vec<u8>, incoming: usize, total: u64) -> io::Result<()> {
+    let total = usize::try_from(total).map_err(|_| invalid("packed WAL frame is too large"))?;
+    let needed = bytes.len().checked_add(incoming).filter(|needed| *needed <= total)
+        .ok_or_else(|| invalid("packed WAL frame exceeds its declared layout"))?;
+    if needed > bytes.capacity() {
+        let target = bytes.capacity().saturating_mul(2).max(needed).min(total);
+        bytes.reserve_exact(target - bytes.len());
+    }
+    Ok(())
+}
+
 fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Option<ReadRecord>> {
     if reader.fill_buf()?.first() != Some(&MAGIC) {
         return crate::log_framing::read_raw_record(reader).map(|record| {
@@ -315,8 +340,8 @@ fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Opt
         return Ok(None);
     }
     let (length, first) = decode_header(&header)?;
-    let mut bytes =
-        Vec::with_capacity((length as usize).min(crate::log_framing::MAX_RESERVED_RECORD_BYTES));
+    let total = output_length(length, first, keep_transport);
+    let mut bytes = Vec::with_capacity(initial_capacity(length, first, keep_transport));
     if keep_transport {
         bytes.extend_from_slice(&header);
     }
@@ -324,6 +349,7 @@ fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Opt
     let mut logical_bytes = 0;
     let mut chunk = first;
     loop {
+        reserve_chunk(&mut bytes, chunk, total)?;
         let got = reader.by_ref().take(chunk as u64).read_to_end(&mut bytes)?;
         if got != chunk {
             return Ok(None);
@@ -351,8 +377,13 @@ fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Opt
         validate_footer(&slot, remaining, physical_bytes)?;
         physical_bytes += WAL_BLOCK_FOOTER_BYTES;
         if keep_transport {
+            reserve_chunk(&mut bytes, slot.len(), total)?;
             bytes.extend_from_slice(&slot);
         }
         chunk = DATA_BYTES.min(remaining as usize);
     }
 }
+
+#[cfg(test)]
+#[path = "packed_reservation_tests.rs"]
+mod reservation_tests;
