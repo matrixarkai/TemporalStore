@@ -646,6 +646,19 @@ fn view_rebuild_log_contexts_survive_base_and_manifest_recovery() {
         );
         if base {
             source.flush_shard_index(1);
+        } else {
+            // A non-completing capture (above) writes nothing durable: no bucket record, no
+            // frontier. The reopen below has nothing to skip past without one. The completing
+            // form -- the one a production dump actually runs -- is what "manifest recovery"
+            // means to exercise; nothing was written since the capture above, so it covers the
+            // same corpus at the same sequence.
+            let completed = source
+                .create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true)
+                .unwrap();
+            assert_eq!(
+                completed.wal_sequence, manifest.wal_sequence,
+                "the completing dump covers a different corpus than the capture just checked"
+            );
         }
         source.wal_store.flush(1).unwrap();
         drop(source);
@@ -654,7 +667,7 @@ fn view_rebuild_log_contexts_survive_base_and_manifest_recovery() {
         assert_eq!(
             super::lifecycle::LAST_REPLAY_WATERMARK.load(std::sync::atomic::Ordering::SeqCst),
             manifest.wal_sequence,
-            "the dump must cover the corpus without tail replay"
+            "the dump must cover the corpus without tail replay, base={base}"
         );
         restored.cache().invalidate_shard(1).unwrap();
         let actual: Vec<_> = queries()
