@@ -144,8 +144,8 @@ impl RetainedStringDumpCapture {
         dump_phases.enter("dump: wal dependency proof");
         #[cfg(test)]
         super::super::writer_stall_probe::set_phase("dump: wal dependency proof");
-        let mut proof = prepared.verify()?;
-        if proof.commitments().is_empty() || proof.floor().is_none() {
+        let mut proof = prepared.verify_record_bindings()?;
+        if proof.verified_frames() == 0 || proof.floor().is_none() {
             return Err(Status::error("slot_dump_invalid_wal_binding",
                 "resident selected capture has no verified original WAL dependency"));
         }
@@ -155,7 +155,7 @@ impl RetainedStringDumpCapture {
             now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
         ).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
         let mut manifest = BucketDumpManifest {
-            version: 4, wal_frames: proof.commitments().to_vec(), shard_id,
+            version: 4, wal_frames: Vec::new(), shard_id,
             manifest_id: format!("{shard_id}-{index_log_sequence}-{created_unix_ms}"),
             manifest_kind: "slot_dump".to_owned(), dump_generation_id: String::new(),
             source_manifest_ids: Vec::new(), source_manifest_coverage: Vec::new(),
@@ -550,7 +550,7 @@ mod tests {
         let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
         assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
         assert_eq!(engine.wal_store.stats_without_rescan(1).reads - reads, 1);
-        assert_eq!(report.wal_frames.len(), 1);
+        assert!(report.wal_frames.is_empty(), "completing reports carry no export commitments");
         assert!(report.index_bytes.is_empty());
         assert_eq!(report.bucket_ids, vec![7]);
         assert_eq!(engine.dirty_bucket_count(1), 0);
@@ -585,7 +585,7 @@ mod tests {
         };
         assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1,
             "the positive denominator must use the actual complete caller");
-        assert_eq!(control.wal_frames.len(), keys.len());
+        assert!(control.wal_frames.is_empty(), "completing reports carry no export commitments");
         assert!(engine.wal_store.stats_without_rescan(1).reads - before_control >= keys.len() as u64);
         assert_eq!(engine.dirty_bucket_count(1), 0);
         assert_dirty_string_values(&engine, &keys);
@@ -625,7 +625,7 @@ mod tests {
         file.sync_all().unwrap();
         drop(file);
         let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
-        assert_eq!(report.wal_frames.len(), 1);
+        assert!(report.wal_frames.is_empty(), "completing reports carry no export commitments");
         assert_eq!(engine.dirty_bucket_count(1), 0);
         drop(engine);
         let reopened = reopen_dirty_strings(root.path());
@@ -695,11 +695,11 @@ mod tests {
         let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
         let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
         assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
-        assert_eq!(report.wal_frames.len(), 1);
+        assert!(report.wal_frames.is_empty(), "completing reports carry no export commitments");
         assert_eq!(engine.dirty_bucket_count(1), 1,
             "a record captured before the hook cannot clear its later write");
         let retry = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
-        assert_eq!(retry.wal_frames.len(), 1);
+        assert!(retry.wal_frames.is_empty(), "completing reports carry no export commitments");
         assert_eq!(engine.dirty_bucket_count(1), 0);
         drop(engine);
         let reopened = reopen_dirty_strings(root.path());
@@ -943,4 +943,53 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn completing_records_keep_frame_validation_without_export_digests() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let reads = engine.wal_store.stats_without_rescan(1).reads;
+        super::super::super::dump_wal_dependencies::take_frame_digests_made();
+        let report = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(engine.wal_store.stats_without_rescan(1).reads - reads, 1);
+        assert_eq!(super::super::super::dump_wal_dependencies::take_frame_digests_made(), 0);
+        assert!(report.wal_frames.is_empty() && report.index_bytes.is_empty());
+        assert_eq!(engine.validate_bucket_dump_manifest(&report).unwrap_err().code,
+            "slot_dump_partial_manifest");
+        assert!(engine.index_log_store.latest_noted_bucket_record(1, 7).is_some());
+        assert_eq!(engine.dirty_bucket_count(1), 0);
+        assert_dirty_string_values(&engine, &keys);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+    }
+
+
+    #[test]
+    fn selected_record_bindings_check_mixed_models_without_export_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _) = resident_source(dir.path());
+        let owner = engine.shards.handle(1).unwrap();
+        let capture = engine.capture_selected_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
+        assert!(capture.records.iter().flat_map(|record| &record.items)
+            .any(|item| item.model_id == "hash"));
+        assert!(capture.records.iter().flat_map(|record| &record.items)
+            .any(|item| item.model_id == "string"));
+        super::super::super::dump_wal_dependencies::take_frame_digests_made();
+        let full = capture.prepare_wal(&engine).unwrap().verify().unwrap();
+        let expected = full.commitments().len();
+        assert!(expected >= 2, "both real model carriers must be present");
+        assert_eq!(super::super::super::dump_wal_dependencies::take_frame_digests_made(), expected);
+        let floor = full.floor();
+        drop(full);
+        let before = engine.index_log_store.last_sequence_unflushed(1);
+        let records = capture.prepare_wal(&engine).unwrap().verify_record_bindings().unwrap();
+        assert_eq!(records.verified_frames(), expected);
+        assert_eq!(records.floor(), floor);
+        assert_eq!(super::super::super::dump_wal_dependencies::take_frame_digests_made(), 0);
+        assert_eq!(engine.index_log_store.last_sequence_unflushed(1), before,
+            "verification alone grants no publication");
+    }
+
 }
