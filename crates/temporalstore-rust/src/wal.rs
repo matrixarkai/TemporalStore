@@ -4701,21 +4701,47 @@ impl LocalWriteAheadLogStore {
                         if at >= admitted + captured { break; }
                         return Ok(false);
                     };
+                    let next_base = spans.get(index + 1).map(|span| span.base);
                     let span = &mut spans[index];
+                    let (base, header, holds) = (span.base, span.header_len, span.holds);
                     let Some(file) = span.file.as_mut() else { break; };
-                    file.seek(SeekFrom::Start(span.header_len + (log_id - span.base))).map_err(&read_error)?;
-                    let mut reader = BufReader::with_capacity(1024, file);
-                    let Some(record) = read_raw_record(&mut reader).map_err(&read_error)? else { return Ok(false); };
-                    reads += 1;
-                    bytes_read += record.physical_bytes;
-                    if record.physical_bytes > span.holds - (log_id - span.base) {
-                        return Err(invalid("WAL frame exceeds its captured extent"));
+                    let physical = header + (log_id - base);
+                    file.seek(SeekFrom::Start(physical)).map_err(&read_error)?;
+                    #[cfg(test)]
+                    let file = FramePayloadReadCounter { file, position: physical };
+                    // Keep one block buffer for this captured file. Adjacent records
+                    // reuse it; a gap discards prefetched bytes and seeks directly.
+                    let mut reader = BufReader::with_capacity(WAL_BLOCK_BYTES as usize,
+                        std::io::Read::take(file, holds - (log_id - base)));
+                    loop {
+                        let log_id = log_ids[at];
+                        if floor.hides_log_id(log_id) { return Ok(false); }
+                        let Some(record) = read_raw_record(&mut reader).map_err(&read_error)? else { return Ok(false); };
+                        reads += 1;
+                        bytes_read += record.physical_bytes;
+                        if record.physical_bytes > holds - (log_id - base) {
+                            return Err(invalid("WAL frame exceeds its captured extent"));
+                        }
+                        let record_end = log_id.checked_add(record.physical_bytes)
+                            .ok_or_else(|| invalid("WAL frame end overflows log coordinates"))?;
+                        visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
+                            .map_err(FrameVisitError::Visitor)?;
+                        at += 1;
+                        let Some(&next) = log_ids.get(at) else { break; };
+                        if next - base >= holds
+                            || next_base.is_some_and(|boundary| next >= boundary)
+                        {
+                            break;
+                        }
+                        if next != record_end {
+                            let buffered = reader.buffer().len();
+                            reader.consume(buffered);
+                            let bounded = reader.get_mut();
+                            bounded.get_mut().seek(SeekFrom::Start(header + (next - base)))
+                                .map_err(&read_error)?;
+                            bounded.set_limit(holds - (next - base));
+                        }
                     }
-                    let record_end = log_id.checked_add(record.physical_bytes)
-                        .ok_or_else(|| invalid("WAL frame end overflows log coordinates"))?;
-                    visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
-                        .map_err(FrameVisitError::Visitor)?;
-                    at += 1;
                 }
                 // No descriptor escapes this iteration. Close them before another
                 // writer admission, including when a roll changed the named active file.
@@ -6984,6 +7010,43 @@ fn after_log_frames_opened() {
 /// last one that fits are resolved under the next hold; the first id always fits.
 const LOG_FRAME_OPENS_PER_HOLD: usize = 64;
 const LOG_FRAME_IDS_PER_HOLD: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_PAYLOAD_READS: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+fn take_frame_payload_reads_for_test() -> (u64, u64, u64) {
+    FRAME_PAYLOAD_READS.with(|counts| counts.replace((0, 0, 0)))
+}
+
+#[cfg(test)]
+struct FramePayloadReadCounter<'a> {
+    file: &'a mut StorageFile,
+    position: u64,
+}
+
+#[cfg(test)]
+impl std::io::Read for FramePayloadReadCounter<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(bytes)?;
+        self.position += read as u64;
+        FRAME_PAYLOAD_READS.with(|counts| {
+            let (calls, bytes, end) = counts.get();
+            counts.set((calls + 1, bytes + read as u64, end.max(self.position)));
+        });
+        Ok(read)
+    }
+}
+
+#[cfg(test)]
+impl std::io::Seek for FramePayloadReadCounter<'_> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        self.position = self.file.seek(from)?;
+        Ok(self.position)
+    }
+}
 
 /// One non-empty log piece as a batch frame read sees it, with a descriptor when an id lands in it.
 struct LogFrameSpan {

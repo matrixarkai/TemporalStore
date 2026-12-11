@@ -6,6 +6,10 @@ unset RUST_TEST_NOCAPTURE
 out="${RUNNER_TEMP:-/tmp}/dump-record-bindings"
 mkdir -p "$out"
 tests=(
+  wal::frame_visit_tests::adjacent_frame_reads_reuse_one_block_buffer_for_actual_file_reads
+  wal::frame_visit_tests::sparse_frame_reads_seek_without_scanning_the_gaps
+  wal::frame_visit_tests::buffered_prefetch_stays_inside_the_captured_extent_while_the_writer_grows_it
+  wal::frame_visit_tests::a_truncated_captured_file_is_not_a_successful_buffered_visit
   wal::frame_visit_tests::ordered_frame_visit_reuses_one_open_extent_and_keeps_exact_bytes_and_ends
   wal::frame_visit_tests::ordered_frame_visit_refuses_foreign_shard_and_unordered_inputs_and_reports_missing_frames
   wal::frame_visit_tests::ordered_frame_visit_preserves_callback_errors_without_reading_the_remaining_payloads
