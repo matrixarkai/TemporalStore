@@ -137,3 +137,249 @@ fn ordered_frame_visit_keeps_its_original_descriptor_while_the_writer_rolls() {
     assert_eq!(seen, expected);
     assert!(wal_segment_paths(root.path(), 1).len() >= 2, "the control must really roll");
 }
+
+struct SmallPieces;
+impl SmallPieces {
+    fn begin() -> Self {
+        set_wal_segment_bytes_for_test(Some(1));
+        Self
+    }
+}
+impl Drop for SmallPieces {
+    fn drop(&mut self) { set_wal_segment_bytes_for_test(None); }
+}
+
+#[test]
+fn ordered_frame_visit_reads_only_selected_piece_headers_across_bounded_holds() {
+    let _pieces = SmallPieces::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let all = seed(&store, 1, 384);
+    let ids = &all[128..256];
+    let expected: Vec<_> = store.read_frames_with_ends(1, ids).unwrap()
+        .into_iter().map(Option::unwrap).collect();
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    let headers_before = WAL_SEGMENT_HEADER_READS.with(std::cell::Cell::get);
+    let listings_before = WAL_SEGMENT_LISTINGS.with(std::cell::Cell::get);
+    let holds_before = frame_layout_captures_for_test();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, ids, &lease, |_, bytes, end| {
+        seen.push((bytes, end));
+        Ok::<_, ()>(())
+    }).unwrap());
+    assert_eq!(seen, expected);
+    assert_eq!(WAL_SEGMENT_HEADER_READS.with(std::cell::Cell::get) - headers_before, ids.len() as u64);
+    assert_eq!(WAL_SEGMENT_LISTINGS.with(std::cell::Cell::get) - listings_before, 1);
+    assert_eq!(frame_layout_captures_for_test() - holds_before, 2);
+}
+
+#[test]
+fn ordered_frame_visit_does_not_open_an_unselected_piece_header() {
+    let _pieces = SmallPieces::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let all = seed(&store, 1, 8);
+    let ids = &all[4..];
+    let expected: Vec<_> = store.read_frames_with_ends(1, ids).unwrap()
+        .into_iter().map(Option::unwrap).collect();
+    let unrelated = locate_log_id(root.path(), 1, all[0]).unwrap().unwrap().0;
+    assert!(unrelated.is_file());
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&unrelated).unwrap();
+        file.write_all(b"#tsb1 invalid\n").unwrap();
+        file.sync_all().unwrap();
+    }
+    assert!(read_wal_base(&unrelated).is_err());
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, ids, &lease, |_, bytes, end| {
+        seen.push((bytes, end));
+        Ok::<_, ()>(())
+    }).unwrap());
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn ordered_frame_visit_falls_back_for_a_legacy_piece_name_with_its_original_header() {
+    let _pieces = SmallPieces::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let all = seed(&store, 1, 2);
+    assert_eq!(wal_segment_paths(root.path(), 1).len(), 2);
+    let ids = [all[0]];
+    let expected = store.read_frames_with_ends(1, &ids).unwrap();
+    let old_path = locate_log_id(root.path(), 1, ids[0]).unwrap().unwrap().0;
+    let alias = sealed_wal_path(root.path(), 1, u64::MAX - 1);
+    assert!(old_path.is_file() && old_path != write_ahead_log_path(root.path(), 1) && !alias.exists());
+    std::fs::rename(&old_path, &alias).unwrap();
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, &ids, &lease, |_, bytes, end| {
+        seen.push(Some((bytes, end)));
+        Ok::<_, ()>(())
+    }).unwrap());
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn ordered_frame_visit_keeps_later_piece_identity_when_an_earlier_file_has_padding() {
+    let _pieces = SmallPieces::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let ids = seed(&store, 1, 4);
+    let first = locate_log_id(root.path(), 1, ids[0]).unwrap().unwrap().0;
+    let file = std::fs::OpenOptions::new().write(true).open(first).unwrap();
+    file.set_len(file.metadata().unwrap().len() + 65536).unwrap();
+    file.sync_all().unwrap();
+    let expected = store.read_frames_with_ends(1, &ids).unwrap();
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, &ids, &lease, |_, bytes, end| {
+        seen.push(Some((bytes, end)));
+        Ok::<_, ()>(())
+    }).unwrap());
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn ordered_frame_visit_keeps_the_established_cold_observer_layout_reader() {
+    let _pieces = SmallPieces::begin();
+    let root = tempfile::tempdir().unwrap();
+    let writer = LocalWriteAheadLogStore::new(root.path());
+    let all = seed(&writer, 1, 4);
+    assert_eq!(wal_segment_paths(root.path(), 1).len(), 4);
+    let ids = [all[2]];
+    let expected = writer.read_frames_with_ends(1, &ids).unwrap();
+    let observer = LocalWriteAheadLogStore::new(root.path());
+    assert!(!observer.shard_writer(1).lock_inner_raw().append_lock_by_shard.contains_key(&1));
+    let lease = observer.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    let before = WAL_SEGMENT_HEADER_READS.with(std::cell::Cell::get);
+    let mut seen = Vec::new();
+    assert!(observer.visit_frames_with_ends(1, &ids, &lease, |_, bytes, end| {
+        seen.push(Some((bytes, end)));
+        Ok::<_, ()>(())
+    }).unwrap());
+    assert!(WAL_SEGMENT_HEADER_READS.with(std::cell::Cell::get) - before > ids.len() as u64);
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn adjacent_frame_reads_reuse_one_block_buffer_for_actual_file_reads() {
+    let _piece = OnePiece::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let ids = seed(&store, 1, 1024);
+    let expected: Vec<_> = store.read_frames_with_ends(1, &ids).unwrap()
+        .into_iter().map(Option::unwrap).collect();
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    take_frame_payload_reads_for_test();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, &ids, &lease, |_, bytes, end| {
+        seen.push((bytes, end));
+        Ok::<_, ()>(())
+    }).unwrap());
+    let (calls, bytes, _) = take_frame_payload_reads_for_test();
+    assert_eq!(seen, expected);
+    assert!(calls > 0 && calls <= 8, "backend reads={calls} for {} frames", ids.len());
+    let extent = expected.last().unwrap().1.log_id() - ids[0];
+    assert!(bytes > 0 && bytes <= extent + WAL_BLOCK_BYTES);
+}
+
+#[test]
+fn sparse_frame_reads_seek_without_scanning_the_gaps() {
+    let _piece = OnePiece::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let all: Vec<_> = (0..512u64).map(|index| {
+        let mut state = index + 1;
+        let bytes = (0..2048).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as u8
+        }).collect();
+        store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
+            object_id: index + 1, element_name: None, bytes,
+        }], false).unwrap().1
+    }).collect();
+    store.flush(1).unwrap();
+    let ids = [all[0], all[256], all[511]];
+    let expected: Vec<_> = store.read_frames_with_ends(1, &ids).unwrap()
+        .into_iter().map(Option::unwrap).collect();
+    assert!(expected.last().unwrap().1.log_id() - ids[0] > 4 * WAL_BLOCK_BYTES);
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    take_frame_payload_reads_for_test();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, &ids, &lease, |_, bytes, end| {
+        seen.push((bytes, end));
+        Ok::<_, ()>(())
+    }).unwrap());
+    let (calls, bytes, _) = take_frame_payload_reads_for_test();
+    assert_eq!(seen, expected);
+    assert!(calls > 0 && calls <= 6);
+    assert!(bytes > 0 && bytes <= ids.len() as u64 * WAL_BLOCK_BYTES);
+}
+
+#[test]
+fn buffered_prefetch_stays_inside_the_captured_extent_while_the_writer_grows_it() {
+    let _piece = OnePiece::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let ids = seed(&store, 1, 1024);
+    let expected: Vec<_> = store.read_frames_with_ends(1, &ids).unwrap()
+        .into_iter().map(Option::unwrap).collect();
+    let (path, physical) = locate_log_id(root.path(), 1, *ids.last().unwrap()).unwrap().unwrap();
+    let captured_end = physical + (expected.last().unwrap().1.log_id() - ids[ids.len() - 1]);
+    {
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(captured_end).unwrap();
+        file.sync_all().unwrap();
+    }
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    take_frame_payload_reads_for_test();
+    let mut peer = None;
+    let mut progressed = false;
+    let mut seen = Vec::new();
+    let result = store.visit_frames_with_ends(1, &ids, &lease, |_, bytes, end| {
+        seen.push((bytes, end));
+        if seen.len() == 1 {
+            let copy = store.clone();
+            let path = path.clone();
+            let (send, receive) = std::sync::mpsc::channel();
+            peer = Some(std::thread::spawn(move || {
+                let _piece = OnePiece::begin();
+                seed(&copy, 1, 1);
+                send.send(std::fs::metadata(path).unwrap().len()).unwrap();
+            }));
+            progressed = receive.recv_timeout(std::time::Duration::from_secs(3))
+                .is_ok_and(|length| length > captured_end);
+            if !progressed { return Err("writer did not extend the file while its reader was active"); }
+        }
+        Ok(())
+    });
+    if let Some(peer) = peer { peer.join().unwrap(); }
+    assert!(result.unwrap());
+    assert!(progressed);
+    let (calls, bytes, end) = take_frame_payload_reads_for_test();
+    assert!(calls > 0 && bytes > 0 && end <= captured_end,
+        "prefetch reached {end} past captured physical end {captured_end}");
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn a_truncated_captured_file_is_not_a_successful_buffered_visit() {
+    let _piece = OnePiece::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let ids = seed(&store, 1, 4);
+    let (path, _) = locate_log_id(root.path(), 1, ids[0]).unwrap().unwrap();
+    AFTER_LOG_FRAMES_OPENED.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+        std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(0).unwrap();
+    })));
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    let mut calls = 0;
+    assert!(!store.visit_frames_with_ends(1, &ids, &lease, |_, _, _| {
+        calls += 1;
+        Ok::<_, ()>(())
+    }).unwrap());
+    assert_eq!(calls, 0);
+}
