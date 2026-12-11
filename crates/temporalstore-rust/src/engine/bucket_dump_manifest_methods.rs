@@ -11,6 +11,32 @@ mod selected_dump_record_capture;
 mod selected_dump_wal_rows;
 
 /// Both capture forms join the same durable-record and conditional-clear protocol.
+enum CapturedDumpWalProof {
+    Image(super::dump_wal_dependencies::VerifiedDumpWal),
+    Records(super::dump_wal_dependencies::VerifiedDumpRecordBindings),
+}
+
+impl CapturedDumpWalProof {
+    fn floor(&self) -> Option<u64> {
+        match self { Self::Image(proof) => proof.floor(), Self::Records(proof) => proof.floor() }
+    }
+
+    fn prune_capture_placements(&self, capture: &mut ShardState) -> bool {
+        match self {
+            Self::Image(proof) => proof.prune_capture_placements(capture),
+            Self::Records(proof) => proof.prune_capture_placements(capture),
+        }
+    }
+
+    fn arm_adoption(&mut self) {
+        match self { Self::Image(proof) => proof.arm_adoption(), Self::Records(proof) => proof.arm_adoption() }
+    }
+
+    fn image_commitments(&self) -> &[DumpWalFrameCommitment] {
+        match self { Self::Image(proof) => &proof.commitments, Self::Records(_) => &[] }
+    }
+}
+
 struct CompletingDumpCapture<'a> {
     shard_id: ShardId,
     owner: &'a shard_guard::ShardHandle,
@@ -36,12 +62,12 @@ thread_local! {
 
 fn captured_dump_wal_floor(
     image: &ShardState,
-    proof: Option<&super::dump_wal_dependencies::VerifiedDumpWal>,
+    proven_floor: Option<u64>,
 ) -> Option<u64> {
     // The successful proof validates every resident placement and computes the whole-image
     // floor even when only selected buckets need frame reads. Its read lease is still live.
     // Call after that same proof has removed unused placements from this capture.
-    if let Some(floor) = proof.and_then(|proof| proof.floor()) {
+    if let Some(floor) = proven_floor {
         return Some(floor);
     }
     #[cfg(test)]
@@ -154,7 +180,7 @@ mod wal_inventory_tests {
         let (dump, work) = measure_dump_wal_inventory(||
             engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap());
         assert_eq!(work, (1, 0));
-        assert_eq!(dump.wal_frames, baseline.wal_frames);
+        assert!(dump.wal_frames.is_empty(), "a completing report carries no export commitments");
         assert_eq!(dump.block_slab_ids, baseline.block_slab_ids);
         assert_eq!(engine.wal_store.block_retention_floor(1), floor);
         assert_eq!(engine.block_store.stats().bytes_written, writes);
@@ -222,7 +248,7 @@ mod wal_inventory_tests {
         let later_key = super::super::block_in_wal::wal_resident_key(later_object, None);
         assert!(expected.unwrap() < image.wal_resident_blocks[&later_key].sequence,
             "the verified floor must still protect the earlier unselected owner");
-        let (floor, scans) = measure_dump_floor_scans(|| captured_dump_wal_floor(&image, Some(&proof)));
+        let (floor, scans) = measure_dump_floor_scans(|| captured_dump_wal_floor(&image, proof.floor()));
         assert_eq!(floor, expected);
         assert_eq!(scans, 0);
         let (fallback, scans) = measure_dump_floor_scans(|| captured_dump_wal_floor(&image, None));
@@ -232,7 +258,7 @@ mod wal_inventory_tests {
         let (dump, scans) = measure_dump_floor_scans(||
             engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap());
         assert_eq!(scans, 0, "the actual Dump must use its verified floor");
-        assert_eq!(dump.wal_frames, baseline.wal_frames);
+        assert!(dump.wal_frames.is_empty(), "a completing report carries no export commitments");
         assert_eq!(dump.block_slab_ids, baseline.block_slab_ids);
         drop(engine);
         let reopened = TemporalEngine::with_local_dirs(
@@ -1086,14 +1112,15 @@ impl TemporalEngine {
             // Empty at the Dump API means every bucket, whereas an empty proof scope means none.
             let scope = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
                 .then_some(&selected_buckets);
-            let proof = self.read_local_dump_wal_dependencies_scoped(
-                shard_id,
-                wal_sequence,
-                &dump_index_state,
-                &entries,
-                super::dump_wal_dependencies::DumpWalSource::RecoveryCapture,
-                scope,
-            )?.ok_or_else(|| Status::error("slot_dump_invalid_wal_binding",
+            let prepared = self.prepare_local_dump_wal_dependencies_scoped(
+                shard_id, wal_sequence, &dump_index_state, &entries,
+                super::dump_wal_dependencies::DumpWalSource::RecoveryCapture, scope,
+            )?;
+            let proof = if completion.is_some() && !bulk_capture {
+                prepared.verify_record_bindings()?.map(CapturedDumpWalProof::Records)
+            } else {
+                prepared.verify()?.map(CapturedDumpWalProof::Image)
+            }.ok_or_else(|| Status::error("slot_dump_invalid_wal_binding",
                 "captured resident dump has no verified WAL dependencies"))?;
             Some(proof)
         } else {
@@ -1119,7 +1146,7 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: sha256 of the image");
         let index_sha256 = sha256_hex_bytes(&index_bytes);
-        let captured_wal_floor = captured_dump_wal_floor(&dump_index_state, wal_proof.as_ref());
+        let captured_wal_floor = captured_dump_wal_floor(&dump_index_state, wal_proof.as_ref().and_then(CapturedDumpWalProof::floor));
         // The v4 report describes live objects. Keep the legacy v3 report
         // shape for physical images and existing readers.
         if wal_proof.is_none() {
@@ -1133,7 +1160,7 @@ impl TemporalEngine {
 
         let mut manifest = BucketDumpManifest {
             version: if wal_proof.is_some() { 4 } else { 3 },
-            wal_frames: wal_proof.as_ref().map(|proof| proof.commitments.clone()).unwrap_or_default(),
+            wal_frames: wal_proof.as_ref().map(|proof| proof.image_commitments().to_vec()).unwrap_or_default(),
             shard_id,
             manifest_id,
             manifest_kind: "slot_dump".to_string(),

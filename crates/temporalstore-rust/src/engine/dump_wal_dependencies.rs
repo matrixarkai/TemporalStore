@@ -40,6 +40,45 @@ impl Drop for VerifiedDumpWal {
     }
 }
 
+/// Checked original frames for Index records, never an export commitment.
+pub(super) struct VerifiedDumpRecordBindings {
+    source: VerifiedDumpWal,
+    verified_frames: usize,
+}
+
+impl VerifiedDumpRecordBindings {
+    pub(super) fn floor(&self) -> Option<u64> { self.source.floor() }
+
+    pub(super) fn verified_frames(&self) -> usize { self.verified_frames }
+
+    pub(super) fn prune_capture_placements(&self, capture: &mut ShardState) -> bool {
+        self.source.prune_capture_placements(capture)
+    }
+
+    pub(super) fn arm_adoption(&mut self) { self.source.arm_adoption(); }
+}
+
+struct VerifiedDumpDependencies {
+    proof: VerifiedDumpWal,
+    verified_frames: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_DIGESTS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_frame_digests_made() -> usize {
+    FRAME_DIGESTS_MADE.with(|count| count.replace(0))
+}
+
+fn frame_sha256(bytes: &[u8]) -> String {
+    #[cfg(test)]
+    FRAME_DIGESTS_MADE.with(|count| count.set(count.get() + 1));
+    sha256_hex_bytes(bytes)
+}
+
 #[cfg(test)]
 thread_local! {
     static OUTCOMES_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -171,6 +210,12 @@ fn packed_hash_selectors(bytes: &[u8])
     Some((first?, names))
 }
 
+struct DumpFrameDigest {
+    log_id: u64,
+    sha256: Option<String>,
+}
+
+#[cfg(test)]
 fn verify_dump_atomic_group(
     store: &crate::wal::LocalWriteAheadLogStore,
     shard_id: ShardId,
@@ -181,6 +226,26 @@ fn verify_dump_atomic_group(
     carrier: &crate::wal_proto::DumpWalRecord,
     after_previous_group: Option<crate::wal::ReplayPosition>,
 ) -> Result<(u64, Vec<DumpWalFrameCommitment>), Status> {
+    verify_dump_atomic_group_with_mode(store, shard_id, anchor, carrier_id, carrier_end,
+        carrier_bytes, carrier, after_previous_group, true).map(|(floor, frames)| {
+            (floor, frames.into_iter().map(|frame| DumpWalFrameCommitment {
+                log_id: frame.log_id,
+                sha256: frame.sha256.expect("export verification computes each frame digest"),
+            }).collect())
+        })
+}
+
+fn verify_dump_atomic_group_with_mode(
+    store: &crate::wal::LocalWriteAheadLogStore,
+    shard_id: ShardId,
+    anchor: u64,
+    carrier_id: u64,
+    carrier_end: crate::wal::ReplayPosition,
+    carrier_bytes: &[u8],
+    carrier: &crate::wal_proto::DumpWalRecord,
+    after_previous_group: Option<crate::wal::ReplayPosition>,
+    hash_frames: bool,
+) -> Result<(u64, Vec<DumpFrameDigest>), Status> {
     let bad = || Status::error(
         "slot_dump_invalid_wal_binding",
         "resident atomic WAL group is incomplete or inconsistent",
@@ -229,9 +294,9 @@ fn verify_dump_atomic_group(
             }) {
                 return Err(bad());
             }
-            commitments.push(DumpWalFrameCommitment {
+            commitments.push(DumpFrameDigest {
                 log_id,
-                sha256: sha256_hex_bytes(&bytes),
+                sha256: hash_frames.then(|| frame_sha256(&bytes)),
             });
             if record_index == size {
                 if log_id != carrier_id || bytes != carrier_bytes {
@@ -620,19 +685,35 @@ impl PreparedDumpWal<'_> {
     }
 
     pub(super) fn verify(self) -> Result<Option<VerifiedDumpWal>, Status> {
+        self.verify_dependencies(true).map(|proof| proof.map(|verified| verified.proof))
+    }
+
+    pub(super) fn verify_record_bindings(self) -> Result<Option<VerifiedDumpRecordBindings>, Status> {
+        self.verify_dependencies(false).map(|proof| proof.map(|verified| VerifiedDumpRecordBindings {
+            source: verified.proof, verified_frames: verified.verified_frames,
+        }))
+    }
+
+    fn verify_dependencies(self, hash_frames: bool) -> Result<Option<VerifiedDumpDependencies>, Status> {
         let (store, shard_id, anchor, mut floor, mut leases, requirements, zset_scores,
             expected_placements, committed_frames) = match self.state {
-            PreparedDumpWalState::Ready(proof) => return Ok(proof),
+            PreparedDumpWalState::Ready(proof) => return Ok(proof.map(|proof| {
+                let verified_frames = proof.commitments.len();
+                VerifiedDumpDependencies { verified_frames, proof }
+            })),
             PreparedDumpWalState::Frames { store, shard_id, anchor, floor, leases,
                 requirements, zset_scores, expected_placements, committed_frames,
             } => (store, shard_id, anchor, floor, leases, requirements, zset_scores,
                 expected_placements, committed_frames),
         };
         let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
+        if !hash_frames && committed_frames.is_some() {
+            return Err(bad("committed image verification requires every frame digest"));
+        }
         // Requirements are ordered by log id. A proved group leaves a verified
         // physical cursor, so later groups do not rescan the same WAL prefix.
         let mut after_previous_group = None;
-        let mut commitments = std::collections::BTreeMap::new();
+        let mut commitments = std::collections::BTreeMap::<u64, Option<String>>::new();
         let original_source = leases.pop().ok_or_else(|| bad("resident source lease is missing"))?;
         let ids: Vec<_> = requirements.keys().copied().collect();
         let mut requested = requirements.iter();
@@ -648,7 +729,7 @@ impl PreparedDumpWal<'_> {
                 let batch = record.metadata.as_ref()
                     .map(|metadata| (metadata.batch_id, metadata.batch_size, metadata.batch_index));
                 if matches!(batch, None | Some((None, None, None))) {
-                    commitments.insert(*id, sha256_hex_bytes(&bytes));
+                    commitments.insert(*id, hash_frames.then(|| frame_sha256(&bytes)));
                 } else {
                     let Some((Some(_), Some(size), Some(index))) = batch else {
                         return Err(bad("resident frame has incomplete atomic metadata"));
@@ -664,9 +745,9 @@ impl PreparedDumpWal<'_> {
                             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
                         leases.push(lease);
                     }
-                    let (start, group) = verify_dump_atomic_group(
+                    let (start, group) = verify_dump_atomic_group_with_mode(
                         &store, shard_id, anchor, *id, frame_end, &bytes, &record,
-                        after_previous_group,
+                        after_previous_group, hash_frames,
                     )?;
                     after_previous_group = Some(frame_end);
                     floor = floor.min(start);
@@ -798,14 +879,27 @@ impl PreparedDumpWal<'_> {
         })?;
         if !complete || requested.next().is_some() { return Err(bad("resident frame is missing")); }
         leases.push(original_source);
-        if committed_frames.is_some_and(|frames| *frames != commitments) {
+        if committed_frames.is_some_and(|frames| frames.len() != commitments.len()
+            || frames.iter().zip(commitments.iter()).any(|((expected_id, expected), (id, digest))|
+                expected_id != id || digest.as_ref() != Some(expected))) {
             return Err(bad("resident frame commitments differ from verified coverage"));
         }
-        Ok(Some(VerifiedDumpWal {
-            commitments: commitments.into_iter()
-                .map(|(log_id, sha256)| DumpWalFrameCommitment { log_id, sha256 }).collect(),
-            floor, store, shard: shard_id, _leases: leases,
-            placements: expected_placements, adopt: false, depends: true,
+        let verified_frames = commitments.len();
+        let commitments = if hash_frames {
+            commitments.into_iter().map(|(log_id, sha256)| DumpWalFrameCommitment {
+                log_id, sha256: sha256.expect("image verification computes every frame digest"),
+            }).collect()
+        } else {
+            debug_assert!(commitments.values().all(Option::is_none));
+            drop(commitments);
+            Vec::new()
+        };
+        Ok(Some(VerifiedDumpDependencies {
+            verified_frames,
+            proof: VerifiedDumpWal {
+                commitments, floor, store, shard: shard_id, _leases: leases,
+                placements: expected_placements, adopt: false, depends: true,
+            },
         }))
     }
 
@@ -2059,9 +2153,13 @@ mod tests {
         ).unwrap().unwrap().commitments.clone();
         assert_eq!(expected.len(), 2);
         for _ in 0..2 {
+            let reads = source.wal_store.stats_without_rescan(1).reads;
+            take_frame_digests_made();
             let dump = source.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
-            assert_eq!(dump.wal_frames, expected,
-                "a whole-shard Dump failed to prove both retained log pages");
+            assert!(dump.wal_frames.is_empty(), "completing reports do not export frame digests");
+            assert_eq!(take_frame_digests_made(), 0);
+            assert!(source.wal_store.stats_without_rescan(1).reads - reads >= expected.len() as u64,
+                "every retained log page must still be read and checked");
             assert_eq!(source.block_store.stats().bytes_written, written,
                 "String Dump materialized redundant physical pages");
             assert_eq!(source.wal_resident_block_count(1), 2);
@@ -2377,3 +2475,7 @@ mod tests {
         assert_eq!(owned.len(), COUNT);
     }
 }
+
+#[cfg(test)]
+#[path = "dump_record_binding_tests.rs"]
+mod record_binding_tests;

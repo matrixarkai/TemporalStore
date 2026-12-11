@@ -3,7 +3,7 @@
 
 //! Private model rows for frame binding, never a complete or serializable checkpoint.
 use super::*;
-use super::super::dump_wal_dependencies::{DumpWalSource, PreparedDumpWal, VerifiedDumpWal};
+use super::super::dump_wal_dependencies::{DumpWalSource, PreparedDumpWal, VerifiedDumpWal, VerifiedDumpRecordBindings};
 use super::super::storage_bucket_internals::{LiveBlockEntry, ModelWalkTally};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,11 @@ pub(super) struct PreparedSelectedDumpWal {
 
 pub(super) struct VerifiedSelectedDumpWal {
     proof: Option<VerifiedDumpWal>,
+    retention: Arc<crate::wal::CapturedDumpRetention>,
+}
+
+pub(super) struct VerifiedSelectedDumpRecordBindings {
+    proof: Option<VerifiedDumpRecordBindings>,
     retention: Arc<crate::wal::CapturedDumpRetention>,
 }
 
@@ -269,6 +274,12 @@ impl SelectedWalRows {
 }
 
 impl PreparedSelectedDumpWal {
+    pub(super) fn verify_record_bindings(self) -> Result<VerifiedSelectedDumpRecordBindings, Status> {
+        let Self { prepared, retention } = self;
+        let proof = prepared.verify_record_bindings()?;
+        Ok(VerifiedSelectedDumpRecordBindings { proof, retention })
+    }
+
     pub(super) fn verify(self) -> Result<VerifiedSelectedDumpWal, Status> {
         let Self { prepared, retention } = self;
         let proof = prepared.verify()?;
@@ -283,6 +294,21 @@ impl VerifiedSelectedDumpWal {
 
     pub(super) fn commitments(&self) -> &[DumpWalFrameCommitment] {
         self.proof.as_ref().map_or(&[], |proof| proof.commitments.as_slice())
+    }
+
+    pub(super) fn arm_adoption(&mut self) {
+        if let Some(proof) = &mut self.proof { proof.arm_adoption(); }
+    }
+}
+
+impl VerifiedSelectedDumpRecordBindings {
+    pub(super) fn floor(&self) -> Option<u64> {
+        self.retention.floor().into_iter()
+            .chain(self.proof.as_ref().and_then(VerifiedDumpRecordBindings::floor)).min()
+    }
+
+    pub(super) fn verified_frames(&self) -> usize {
+        self.proof.as_ref().map_or(0, VerifiedDumpRecordBindings::verified_frames)
     }
 
     pub(super) fn arm_adoption(&mut self) {

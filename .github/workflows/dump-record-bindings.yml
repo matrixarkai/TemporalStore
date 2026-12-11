@@ -1,0 +1,58 @@
+name: Dump Record Binding Controls
+
+on:
+  pull_request:
+    paths:
+      - 'crates/temporalstore-rust/src/engine/dump_wal_dependencies.rs'
+      - 'crates/temporalstore-rust/src/engine/dump_record_binding_tests.rs'
+      - 'crates/temporalstore-rust/src/engine/selected_dump_record_capture.rs'
+      - 'crates/temporalstore-rust/src/engine/selected_dump_wal_rows.rs'
+      - 'crates/temporalstore-rust/src/engine/bucket_dump_manifest_methods.rs'
+      - 'crates/temporalstore-rust/src/engine/tests/a_dump_writes_its_records_without_a_frontier.rs'
+      - 'Cargo.lock'
+      - '.github/workflows/dump-record-bindings.yml'
+      - 'scripts/check_dump_record_bindings.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dump-record-bindings-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  controls:
+    name: Record bindings and image proof separation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
+      - name: Install Rust
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Check all targets
+        run: cargo check --locked -p temporalstore-rust --all-targets
+      - name: Execute exact record and image controls
+        run: bash scripts/check_dump_record_bindings.sh
+      - name: Retain record binding execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-record-bindings
+          path: ${{ runner.temp }}/dump-record-bindings/
+          if-no-files-found: warn
