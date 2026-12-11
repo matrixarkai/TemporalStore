@@ -643,6 +643,16 @@ jobs:
             ${{ runner.temp }}/series-generation-build/allocation-build.log
             ${{ runner.temp }}/series-generation-build/receipt.json
 
+      - name: Bounded WAL header reads and frame buffers
+        run: bash scripts/check_wal_reader_bounds.sh
+      - name: Retain WAL reader bound controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-reader-bounds
+          path: ${{ runner.temp }}/wal-reader-bounds/
+          if-no-files-found: warn
+
       - name: Append-only WAL footer geometry and reopen
         run: bash scripts/check_wal_append_footer.sh
       - name: Retain append-only WAL footer controls

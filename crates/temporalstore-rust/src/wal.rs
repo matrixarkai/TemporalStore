@@ -7613,17 +7613,17 @@ impl CountedWalFile<'_> {
         Ok(())
     }
 
-    /// Up to `buf.len()` bytes from the current position, stopping at end of file.
-    ///
-    /// Loops, because a SHORT READ IS NOT AN END OF FILE: a reader that took the first `read`'s
-    /// return value for the whole answer would see a truncated header on a file that has one, and
-    /// a header that fails to decode reads as a base of zero -- the silent direction.
-    fn read_window(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    /// Read a bounded prefix without filling the sequential object read-ahead buffer.
+    fn read_prefix(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut filled = 0usize;
         while filled < buf.len() {
-            match self.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(read) => filled += read,
+            match self.file.read_at(&mut buf[filled..], filled as u64) {
+                Ok(read) => {
+                    self.tally.bytes += read as u64;
+                    self.tally.reads += 1;
+                    if read == 0 { break; }
+                    filled += read;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
@@ -8435,7 +8435,7 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
     let mut window = [0u8; WAL_BASE_HEADER_PROBE_BYTES];
     let read = {
         let mut file = open_wal_read(path, &mut tally)?;
-        file.read_window(&mut window)?
+        file.read_prefix(&mut window)?
     };
     match decode_wal_base_probe(&window[..read])? {
         Some(base) => Ok(base),
@@ -18586,3 +18586,7 @@ mod writer_directory_tests {
 #[cfg(test)]
 #[path = "wal/dump_commit_request_tests.rs"]
 pub(crate) mod dump_commit_request_tests;
+
+#[cfg(test)]
+#[path = "wal/header_prefix_tests.rs"]
+mod header_prefix_tests;
