@@ -203,7 +203,7 @@ fn failed_append_then_a_later_dump_and_a_trim(plant: bool) -> (usize, usize) {
     {
         let engine = open(dir.path());
         let put = |key: &str, entries: usize| {
-            let response = engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: SHARD,
                 command: Command::HashMultiSet {
                     key: key.to_string(),
@@ -211,6 +211,16 @@ fn failed_append_then_a_later_dump_and_a_trim(plant: bool) -> (usize, usize) {
                 },
             });
             assert!(response.status.ok, "{:?}", response.status);
+            // Physical Hashes make this a reclaim test, not a retained-carrier test.
+            // Resident WAL carriers correctly pin their original source records.
+            engine.shards.with_state(SHARD, |state| {
+                let state = state.expect("the serving owner is loaded");
+                let fields = state.bucket_index.hashes.get(key).expect("the Hash was written");
+                assert_eq!(fields.len(), entries);
+                assert!(fields.values().all(|address| address.length() > 0
+                    && !crate::wal_record::is_wal_resident(address.block_slab_id())),
+                    "CONTROL: this fixture requires physical Hash fields");
+            });
         };
         // An early hash, dumped whole: this is the last recorded frontier, and the log below it is free.
         put("early-hash", FIELDS);
