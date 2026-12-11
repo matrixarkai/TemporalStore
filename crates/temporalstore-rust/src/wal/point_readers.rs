@@ -130,6 +130,17 @@ pub(super) struct Reader {
     reservation: Option<Reservation>,
 }
 
+impl Reader {
+    pub(super) fn into_frame_span(self) -> LogFrameSpan {
+        LogFrameSpan {
+            base: self.base,
+            header_len: self.header,
+            holds: self.length - self.header,
+            file: Some(self.file),
+        }
+    }
+}
+
 const CURRENT_SPELLING: usize = 0;
 const LEGACY_SPELLING: usize = 1;
 const FIRST_ALIAS: usize = 2;
@@ -300,6 +311,22 @@ impl Cache {
             self.directories = VecDeque::new();
             assert!(self.directory_queue.resize([0; 5]));
         }
+    }
+
+    pub(super) fn frame_name_bounds(
+        &mut self,
+        root: &Path,
+        shard: ShardId,
+        log_id: u64,
+    ) -> Result<Option<(Option<u64>, Option<u64>)>, WriteAheadLogError> {
+        let directory = self.directory(root, shard, false)?;
+        if !directory.aliases.is_empty() { return Ok(None); }
+        let after = directory.pieces.partition_point(|piece| piece.start <= log_id);
+        if after >= 2 && directory.pieces[after - 2].start == directory.pieces[after - 1].start {
+            return Ok(None);
+        }
+        Ok(Some((after.checked_sub(1).map(|index| directory.pieces[index].start),
+            directory.pieces.get(after).map(|piece| piece.start))))
     }
 
     pub(super) fn take(

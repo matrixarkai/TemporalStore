@@ -4683,11 +4683,11 @@ impl LocalWriteAheadLogStore {
             while at < log_ids.len() {
                 let admitted = at;
                 let end = at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(log_ids.len());
-                let (mut spans, floor) = {
-                    let inner = writer.lock_inner();
-                    let (spans, _) = open_log_frames_locked(&inner.root, shard_id, &log_ids[at..end])
+                let (mut spans, captured, floor) = {
+                    let mut inner = writer.lock_inner();
+                    let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, &log_ids[at..end])
                         .map_err(FrameVisitError::Read)?;
-                    (spans, inner.floor)
+                    (spans, captured, inner.floor)
                 };
                 #[cfg(test)]
                 after_log_frames_opened();
@@ -4697,7 +4697,10 @@ impl LocalWriteAheadLogStore {
                     let after = spans.partition_point(|span| span.base <= log_id);
                     let Some(index) = after.checked_sub(1)
                         .filter(|&index| log_id - spans[index].base < spans[index].holds)
-                    else { return Ok(false); };
+                    else {
+                        if at >= admitted + captured { break; }
+                        return Ok(false);
+                    };
                     let span = &mut spans[index];
                     let Some(file) = span.file.as_mut() else { break; };
                     file.seek(SeekFrom::Start(span.header_len + (log_id - span.base))).map_err(&read_error)?;
@@ -6988,6 +6991,66 @@ struct LogFrameSpan {
     header_len: u64,
     holds: u64,
     file: Option<StorageFile>,
+}
+
+// Capture only requested pieces through the existing bounded directory/reader cache.
+// Payloads remain uncached and are read after releasing the selected writer.
+fn open_dump_frames_locked(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    log_ids: &[u64],
+) -> Result<(Vec<LogFrameSpan>, usize), WriteAheadLogError> {
+    let active_base = match inner.base_by_shard.get(&shard_id) {
+        Some((base, _)) if inner.append_lock_by_shard.contains_key(&shard_id) => *base,
+        _ => {
+            let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, log_ids)?;
+            return Ok((spans, hits.len()));
+        }
+    };
+    let WriteAheadLogInner { root, point_readers, .. } = inner;
+    let mut spans: Vec<LogFrameSpan> = Vec::new();
+    let mut captured = 0;
+    for &log_id in log_ids {
+        if spans.last().is_some_and(|span| log_id >= span.base && log_id - span.base < span.holds) {
+            captured += 1;
+            continue;
+        }
+        if spans.len() == LOG_FRAME_OPENS_PER_HOLD { break; }
+        let bounds = match point_readers.frame_name_bounds(root, shard_id, log_id) {
+            Ok(Some(bounds)) => bounds,
+            Ok(None) | Err(_) => {
+                drop(spans);
+                let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
+                return Ok((spans, hits.len()));
+            }
+        };
+        let source = match point_readers.take(root, shard_id, log_id) {
+            Ok(Some(source)) => source.into_frame_span(),
+            // Retain the established layout reader for missing, legacy, or otherwise
+            // unqualified lookup shapes. Release partial captures before reopening.
+            Ok(None) | Err(_) => {
+                drop(spans);
+                let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
+                return Ok((spans, hits.len()));
+            }
+        };
+        let extent = source.base.checked_add(source.holds);
+        let limit = bounds.1.into_iter().chain((source.base < active_base).then_some(active_base)).min();
+        if source.base < bounds.0.unwrap_or(0) || source.base > active_base
+            || extent.is_none_or(|end| limit.is_some_and(|limit| end > limit))
+            || spans.last().is_some_and(|previous| previous.base >= source.base)
+        {
+            drop(source);
+            drop(spans);
+            let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
+            return Ok((spans, hits.len()));
+        }
+        spans.push(source);
+        captured += 1;
+    }
+    #[cfg(test)]
+    LOG_FRAME_LAYOUTS_FOR_TEST.with(|count| count.set(count.get() + 1));
+    Ok((spans, captured))
 }
 
 /// Lists the pieces and opens each one a requested id lands in, up to `LOG_FRAME_OPENS_PER_HOLD`,
