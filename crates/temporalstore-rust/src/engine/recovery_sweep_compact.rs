@@ -714,6 +714,18 @@ impl TemporalEngine {
         routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
     ) -> Result<(), std::io::Error> {
         self.refuse_an_install_over_an_index_log(shard_id)?;
+        self.write_installed_index_bytes(shard_id, bytes, routing_range)
+    }
+
+    /// The write half of an install, with no question about the index log. A caller that has
+    /// already asked it before it wrote anything else (the log-tail install asks before it appends
+    /// the tail) must not ask again here: the records it appended since are the log it would find.
+    pub(crate) fn write_installed_index_bytes(
+        &self,
+        shard_id: ShardId,
+        bytes: &[u8],
+        routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
+    ) -> Result<(), std::io::Error> {
         self.checkpoint_publications.publish_current(shard_id, || {
             fs::create_dir_all(&self.index_dir)?;
             crate::engine::routing_range_stamp::write_routing_range_stamp(
