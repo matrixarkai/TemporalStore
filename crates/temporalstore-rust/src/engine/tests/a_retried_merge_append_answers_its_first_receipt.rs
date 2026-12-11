@@ -539,7 +539,14 @@ fn a_replayed_log_tail_reaches_the_live_series_bytes_and_leaves_the_flushed_ring
     assert!(send(&live, &key, vec![adds(2)], None).status.ok);
     let (series, ring, summed) = (raw_series(&live, &key), ring_bytes(&live, &key), lanes(&live, &key));
     assert_eq!(vec![9, 3], summed);
-    assert!(live.write_ahead_log_store().stats(1).writes >= 3, "the log did not hold the writes");
+    let wal = live.write_ahead_log_store();
+    let tail_sequence = wal.cached_last_sequence(1).expect("the accepted tail has a sequence");
+    wal.flush(1).expect("make the accepted tail durable before restart");
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).expect("read the actual log records");
+    assert!(!truncated, "the fixture must inspect the complete log");
+    assert!(records.len() >= 3, "the log did not hold the accepted records");
+    assert_eq!(records.last().unwrap().1.sequence, tail_sequence, "the last write was not in the log");
+    assert!(wal.stats_without_rescan(1).last_flushed_sequence >= tail_sequence, "the tail was not made durable");
     drop(live);
 
     let replayed = restart_on("cache-b");
