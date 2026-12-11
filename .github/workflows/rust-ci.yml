@@ -4632,6 +4632,20 @@ jobs:
           done
           [ "$passed_tests" -eq 2 ] || { echo '::error::expected both owner and durable-image controls'; exit 1; }
 
+      - name: cargo test (expiry residency fixes, four named tests, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          for t in \
+            engine::expiry_residency_tests::expiry_residency_uses_only_exact_records_without_family_key_builds \
+            engine::expiry_residency_tests::hot_expiry_proceeds_while_an_independently_live_record_in_another_bucket_is_cold \
+            engine::expiry_residency_tests::maintenance_zero_expiry_budget_disables_only_the_requested_residency_class \
+            engine::expiry_residency_tests::mixed_hot_and_cold_expiry_keeps_due_work_independent_of_live_population
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/expiry-residency-fix-gate.log
+            grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/expiry-residency-fix-gate.log || { echo "guard did not run and pass: $t"; exit 1; }
+          done
+
       - name: cargo test (read-safety guards, hard gate)
         timeout-minutes: 20
         run: |
