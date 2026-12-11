@@ -25,9 +25,15 @@ fn check_tail(served: bool, padding: usize) {
     drop(file);
     let slot = encode_block_footer(0, before.len() as u32, 64, 7, 0);
     let mut file = crate::served_storage::open_write(&path).unwrap();
+    let requests = crate::served_storage::served_storage_root_counters(&root)
+        .map(|counters| counters.append_requests);
     append_block_tail_footer(&mut file, at, &slot).unwrap();
     file.sync_all().unwrap();
     drop(file);
+    if let Some(requests) = requests {
+        assert_eq!(crate::served_storage::served_storage_root_counters(&root).unwrap()
+            .append_requests - requests, 1);
+    }
     let bytes = crate::served_storage::read(&path).unwrap();
     assert_eq!(bytes.len() as u64, WAL_BLOCK_BYTES);
     assert_eq!(&bytes[..before.len()], before);

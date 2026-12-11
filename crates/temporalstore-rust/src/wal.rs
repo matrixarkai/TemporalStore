@@ -8347,17 +8347,14 @@ fn append_block_tail_footer(
     slot: &[u8],
 ) -> Result<(), WriteAheadLogError> {
     let end = file.seek(SeekFrom::End(0))?;
-    let mut padding = at.checked_sub(end)
+    let padding = at.checked_sub(end)
         .filter(|count| *count <= WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES)
         .ok_or_else(|| WriteAheadLogError::Corruption(
             "WAL footer does not follow the bounded record tail".into()))?;
-    let zeros = [0; 4096];
-    while padding != 0 {
-        let count = padding.min(zeros.len() as u64) as usize;
-        file.write_all(&zeros[..count])?;
-        padding -= count as u64;
-    }
-    file.write_all(slot)?;
+    let mut tail = Vec::with_capacity(padding as usize + slot.len());
+    tail.resize(padding as usize, 0);
+    tail.extend_from_slice(slot);
+    file.write_all(&tail)?;
     Ok(())
 }
 
