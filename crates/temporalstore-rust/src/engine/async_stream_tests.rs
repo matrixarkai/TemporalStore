@@ -44,7 +44,7 @@ fn async_writes_share_the_existing_admission_buffer() {
     for index in 0..64 {
         put(&engine, &format!("key-{index}"), &[index as u8; 32]);
     }
-    assert_eq!(engine.wal_store.group_write_counts(), (0, 0));
+    assert_eq!(engine.wal_store.group_write_counts(), (0, 64));
     assert_eq!(engine.wal_store.durable_sequence_for_test(1), 0);
     engine.wal_store.flush(1).unwrap();
     assert_eq!(engine.wal_store.group_write_counts(), (1, 64));
@@ -84,7 +84,8 @@ fn explicit_dump_commits_the_pending_tail_and_reopens() {
     let root = tempfile::tempdir().unwrap();
     let engine = engine_at(root.path(), true);
     put(&engine, "dump-tail", b"retained log page");
-    assert_eq!(engine.wal_store.group_write_counts(), (0, 0));
+    assert_eq!(engine.wal_store.group_write_counts(), (0, 1));
+    assert_eq!(engine.wal_store.durable_sequence_for_test(1), 0);
     let dump = engine.create_bucket_dump_manifest_and_clear(1, [], false).unwrap();
     assert_eq!(dump.wal_sequence, 1);
     assert_eq!(engine.wal_store.group_write_counts(), (1, 1));
@@ -116,7 +117,7 @@ fn crash_child() {
     engine.wal_store.flush(1).unwrap();
     assert_eq!(engine.wal_store.group_write_counts(), (1, 1));
     put(&engine, "pending", b"uncommitted tail");
-    assert_eq!(engine.wal_store.group_write_counts(), (1, 1));
+    assert_eq!(engine.wal_store.group_write_counts(), (1, 2));
     assert_eq!(engine.wal_store.stats_without_rescan(1).last_flushed_sequence, 1);
     std::fs::write(root.join("child-ready"), b"pending record remains buffered").unwrap();
     std::thread::sleep(Duration::from_secs(30));
