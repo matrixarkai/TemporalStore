@@ -2569,6 +2569,39 @@ jobs:
           name: dump-log-proof-scope
           path: /tmp/dump-log-proof-scope/
 
+      - name: Log floor per write family controls
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE
+          mkdir -p /tmp/log-floor-per-family
+          passed_tests=0
+          for name in \
+            every_write_family_moves_the_log_floor_off_the_start \
+            an_unclaimed_dirty_bucket_in_any_family_turns_the_check_red_by_name
+          do
+            t="engine::tests::the_log_floor_moves_off_the_start_in_every_write_family::$name"
+            log="/tmp/log-floor-per-family/$name.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 2 ]
+
+      - name: Retain log floor per family evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-floor-per-family
+          path: /tmp/log-floor-per-family/
+
       - name: Build maintenance worker lock measurement tests
         id: stage_lock_measurements_build
         timeout-minutes: 45
