@@ -25,6 +25,91 @@ pub(super) struct ReadRecord {
     pub physical_bytes: u64,
 }
 
+pub(super) struct OwnedProjection {
+    logical: bytes::Bytes,
+    transport: Option<ProjectionTransport>,
+}
+
+struct ProjectionTransport {
+    header: [u8; HEADER_BYTES],
+    first: usize,
+    footers: Vec<[u8; WAL_BLOCK_FOOTER_BYTES as usize]>,
+    physical_length: usize,
+}
+
+impl OwnedProjection {
+    pub(super) fn logical(&self) -> bytes::Bytes {
+        self.logical.clone()
+    }
+
+    // Atomic validation still compares the exact physical carrier, not only its body.
+    pub(super) fn original_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        let Some(transport) = &self.transport else {
+            return std::borrow::Cow::Borrowed(&self.logical);
+        };
+        let mut original = Vec::with_capacity(transport.physical_length);
+        original.extend_from_slice(&transport.header);
+        let mut at = 0;
+        let mut chunk = transport.first;
+        for footer in &transport.footers {
+            original.extend_from_slice(&self.logical[at..at + chunk]);
+            original.extend_from_slice(footer);
+            at += chunk;
+            chunk = DATA_BYTES.min(self.logical.len() - at);
+        }
+        original.extend_from_slice(&self.logical[at..]);
+        debug_assert_eq!(original.len(), transport.physical_length);
+        std::borrow::Cow::Owned(original)
+    }
+}
+
+/// Consume a complete physical frame and reuse its allocation for the integrity frame.
+/// Only transport headers/footers are retained separately; no payload cache is created.
+pub(super) fn project_owned(mut raw: Vec<u8>) -> io::Result<OwnedProjection> {
+    if raw.first() != Some(&MAGIC) {
+        return Ok(OwnedProjection { logical: bytes::Bytes::from(raw), transport: None });
+    }
+    let header: [u8; HEADER_BYTES] = raw.get(..HEADER_BYTES)
+        .ok_or_else(|| invalid("packed WAL frame header is incomplete"))?
+        .try_into().unwrap();
+    let (length, first) = decode_header(&header)?;
+    let length = usize::try_from(length)
+        .map_err(|_| invalid("packed WAL frame length is not representable"))?;
+    let physical_length = raw.len();
+    let mut footers = Vec::new();
+    let mut physical = HEADER_BYTES;
+    let mut logical = 0;
+    let mut chunk = first;
+    loop {
+        let end = physical.checked_add(chunk)
+            .filter(|end| *end <= raw.len())
+            .ok_or_else(|| invalid("packed WAL frame payload is incomplete"))?;
+        raw.copy_within(physical..end, logical);
+        physical = end;
+        logical += chunk;
+        let remaining = length - logical;
+        if remaining == 0 {
+            if physical != raw.len() {
+                return Err(invalid("packed WAL frame contains trailing bytes"));
+            }
+            raw.truncate(length);
+            return Ok(OwnedProjection {
+                logical: bytes::Bytes::from(raw),
+                transport: Some(ProjectionTransport { header, first, footers, physical_length }),
+            });
+        }
+        let end = physical.checked_add(WAL_BLOCK_FOOTER_BYTES as usize)
+            .filter(|end| *end <= raw.len())
+            .ok_or_else(|| invalid("packed WAL frame footer is incomplete"))?;
+        let footer: [u8; WAL_BLOCK_FOOTER_BYTES as usize] =
+            raw[physical..end].try_into().unwrap();
+        validate_footer(&footer, remaining as u64, physical as u64)?;
+        footers.push(footer);
+        physical = end;
+        chunk = DATA_BYTES.min(remaining);
+    }
+}
+
 pub(super) fn pack(frame: &[u8], offset: u64, header_len: u64, sequence: u64) -> Vec<u8> {
     let block_offset = ((offset - header_len) % WAL_BLOCK_BYTES) as usize;
     let first = DATA_BYTES - block_offset - HEADER_BYTES;
@@ -387,3 +472,7 @@ fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Opt
 #[cfg(test)]
 #[path = "packed_reservation_tests.rs"]
 mod reservation_tests;
+
+#[cfg(test)]
+#[path = "dump_projection_tests.rs"]
+mod dump_projection_tests;

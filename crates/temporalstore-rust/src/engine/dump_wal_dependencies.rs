@@ -720,16 +720,16 @@ impl PreparedDumpWal<'_> {
         let complete = store.visit_frames_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
                 let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
                 if *id != log_id { return Err(bad("resident frame is missing")); }
-                let bytes = bytes::Bytes::from(bytes);
-                let record = crate::wal::decode_dump_wal_record(bytes.clone())
+                let frame = crate::wal::decode_owned_dump_wal_frame(bytes, !hash_frames)
                     .map_err(|_| bad("resident frame does not decode"))?;
+                let record = &frame.record;
                 if record.shard_id != shard_id {
                     return Err(bad("resident frame belongs to another shard"));
                 }
                 let batch = record.metadata.as_ref()
                     .map(|metadata| (metadata.batch_id, metadata.batch_size, metadata.batch_index));
                 if matches!(batch, None | Some((None, None, None))) {
-                    commitments.insert(*id, hash_frames.then(|| frame_sha256(&bytes)));
+                    commitments.insert(*id, hash_frames.then(|| frame_sha256(&frame.original_bytes())));
                 } else {
                     let Some((Some(_), Some(size), Some(index))) = batch else {
                         return Err(bad("resident frame has incomplete atomic metadata"));
@@ -745,8 +745,9 @@ impl PreparedDumpWal<'_> {
                             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
                         leases.push(lease);
                     }
+                    let original = frame.original_bytes();
                     let (start, group) = verify_dump_atomic_group_with_mode(
-                        &store, shard_id, anchor, *id, frame_end, &bytes, &record,
+                        &store, shard_id, anchor, *id, frame_end, &original, record,
                         after_previous_group, hash_frames,
                     )?;
                     after_previous_group = Some(frame_end);
