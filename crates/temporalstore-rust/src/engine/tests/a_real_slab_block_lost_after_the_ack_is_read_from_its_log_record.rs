@@ -23,7 +23,12 @@ fn open(root: &std::path::Path) -> TemporalEngine {
         root.join("blocks"),
         root.join("indexes"),
     );
-    engine.load_shard(SHARD);
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: SHARD, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(loaded.status.ok, "shard load refused: {:?}", loaded.status);
     engine
 }
 
@@ -55,15 +60,21 @@ fn expected(index: usize) -> Vec<u8> {
     format!("value-{index:04}-").repeat(6).into_bytes()
 }
 
-/// Empty every block slab file: the bytes the deferred block fsync had not made durable.
+/// Lose deferred payload, preserving the owner header synced before the first append.
 fn lose_every_slab(engine: &TemporalEngine) -> usize {
+    use std::io::Read;
     let mut emptied = 0;
     let store = engine.block_store();
+    let header_len = crate::block_store::owned_slab_header_len_for_test() as u64;
     for id in store.slab_ids().unwrap() {
         let path = store.slab_file(id);
-        if std::fs::metadata(&path).unwrap().len() == 0 { continue; }
-        std::fs::write(&path, b"").unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        if std::fs::metadata(&path).unwrap().len() <= header_len { continue; }
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut header = vec![0; header_len as usize];
+        file.read_exact(&mut header).unwrap();
+        file.set_len(header_len).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), header_len);
+        assert_eq!(std::fs::read(&path).unwrap(), header);
         emptied += 1;
     }
     emptied
