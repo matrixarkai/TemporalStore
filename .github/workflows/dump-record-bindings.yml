@@ -5,6 +5,8 @@ on:
     paths:
       - 'crates/temporalstore-rust/src/wal.rs'
       - 'crates/temporalstore-rust/src/wal/point_readers.rs'
+      - 'crates/temporalstore-rust/src/wal/packed_frames.rs'
+      - 'crates/temporalstore-rust/src/wal/dump_projection_tests.rs'
       - 'crates/temporalstore-rust/src/wal/frame_visit_tests.rs'
       - 'crates/temporalstore-rust/src/engine/dump_wal_dependencies.rs'
       - 'crates/temporalstore-rust/src/engine/dump_record_binding_tests.rs'
