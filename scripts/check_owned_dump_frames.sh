@@ -23,7 +23,8 @@ for t in \
     wal::packed_frames::dump_projection_tests::projection_refuses_changed_transport_headers_and_footers \
     wal::packed_frames::dump_projection_tests::projection_refuses_truncated_and_extra_transport_bytes \
     wal::packed_frames::dump_projection_tests::binding_decode_keeps_staged_bytes_in_the_projected_frame \
-    wal::packed_frames::dump_projection_tests::binding_projection_still_rejects_an_inner_checksum_failure
+    wal::packed_frames::dump_projection_tests::binding_projection_still_rejects_an_inner_checksum_failure \
+    wal::packed_frames::dump_projection_tests::projection_refuses_a_second_transport_envelope
 do
     log="$RUNNER_TEMP/owned-dump-frame-decoding/test-$count.log"
     cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
@@ -36,4 +37,4 @@ do
     [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
     count=$((count + 1))
 done
-[ "$count" = 17 ]
+[ "$count" = 18 ]

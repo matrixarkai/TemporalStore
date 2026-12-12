@@ -290,6 +290,9 @@ pub(crate) fn decode_owned_dump_wal_frame(
         let bytes = bytes::Bytes::from(bytes);
         (bytes.clone(), DumpFrameBytes::Original(bytes))
     };
+    if project && logical.first() == Some(&packed_frames::MAGIC) {
+        return Err(WriteAheadLogError::Corruption("nested packed WAL frame".to_string()));
+    }
     let record = decode_dump_wal_record(logical)?;
     Ok(OwnedDumpWalFrame { record, bytes })
 }

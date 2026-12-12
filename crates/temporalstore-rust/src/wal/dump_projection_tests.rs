@@ -138,3 +138,15 @@ fn binding_projection_still_rejects_an_inner_checksum_failure() {
     assert!(decode_dump_wal_record(bytes::Bytes::from(raw.clone())).is_err());
     assert!(decode_owned_dump_wal_frame(raw, true).is_err());
 }
+
+#[test]
+fn projection_refuses_a_second_transport_envelope() {
+    let encoded = encode_wal_payload(&record(false)).unwrap();
+    let logical = crate::log_framing::encode_record(&encoded);
+    let once = packed(&logical);
+    assert!(decode_owned_dump_wal_frame(once.clone(), true).is_ok());
+    let nested = packed(&once);
+    assert!(decode_dump_wal_record(bytes::Bytes::from(nested.clone())).is_err());
+    assert!(decode_owned_dump_wal_frame(nested.clone(), true).is_err());
+    assert!(decode_owned_dump_wal_frame(nested, false).is_err());
+}
