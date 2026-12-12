@@ -56,15 +56,15 @@ fn expected(index: usize) -> Vec<u8> {
 }
 
 /// Empty every block slab file: the bytes the deferred block fsync had not made durable.
-fn lose_every_slab(root: &std::path::Path) -> usize {
+fn lose_every_slab(engine: &TemporalEngine) -> usize {
     let mut emptied = 0;
-    for entry in std::fs::read_dir(root.join("blocks")).unwrap().filter_map(Result::ok) {
-        let path = entry.path();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if name.starts_with("block_segment_") && name.ends_with(".seg") {
-            std::fs::write(&path, b"").unwrap();
-            emptied += 1;
-        }
+    let store = engine.block_store();
+    for id in store.slab_ids().unwrap() {
+        let path = store.slab_file(id);
+        if std::fs::metadata(&path).unwrap().len() == 0 { continue; }
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        emptied += 1;
     }
     emptied
 }
@@ -81,7 +81,7 @@ fn a_block_whose_slab_bytes_are_gone_is_read_from_its_log_record() {
         engine.registration_count_for_test(SHARD) > 0,
         "no registration was held, so the fallback under test cannot exist"
     );
-    assert!(lose_every_slab(dir.path()) > 0, "no slab file was found to empty");
+    assert!(lose_every_slab(&engine) > 0, "no nonempty bound slab file was found to empty");
     // The cache must not answer for the slab.
     engine.cache().invalidate_shard(SHARD).unwrap();
     for index in 0..KEYS {
@@ -102,7 +102,7 @@ fn a_crash_between_the_ack_and_the_next_dump_serves_every_acknowledged_key() {
             set(&engine, index);
         }
         // The process stops here: no unload, no dump. The slab bytes were never made durable.
-        assert!(lose_every_slab(dir.path()) > 0, "no slab file was found to empty");
+        assert!(lose_every_slab(&engine) > 0, "no nonempty bound slab file was found to empty");
     }
     let reopened = open(dir.path());
     let mut missing = Vec::new();
