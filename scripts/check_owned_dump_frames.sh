@@ -17,7 +17,13 @@ for t in \
     engine::dump_wal_dependencies::tests::a_scoped_proof_still_refuses_a_replaced_frame_of_a_selected_bucket \
     engine::dump_wal_dependencies::tests::preparation_reads_no_frames_and_verification_refuses_later_tampering \
     engine::dump_wal_dependencies::tests::committed_packed_hash_checks_each_field_and_reopens_exactly \
-    engine::dump_wal_dependencies::tests::periodic_string_dump_keeps_the_wal_frame_and_writes_no_blocks
+    engine::dump_wal_dependencies::tests::periodic_string_dump_keeps_the_wal_frame_and_writes_no_blocks \
+    wal::packed_frames::dump_projection_tests::projection_reuses_the_payload_allocation_and_restores_every_transport_byte \
+    wal::packed_frames::dump_projection_tests::an_unpacked_projection_borrows_its_original_bytes \
+    wal::packed_frames::dump_projection_tests::projection_refuses_changed_transport_headers_and_footers \
+    wal::packed_frames::dump_projection_tests::projection_refuses_truncated_and_extra_transport_bytes \
+    wal::packed_frames::dump_projection_tests::binding_decode_keeps_staged_bytes_in_the_projected_frame \
+    wal::packed_frames::dump_projection_tests::binding_projection_still_rejects_an_inner_checksum_failure
 do
     log="$RUNNER_TEMP/owned-dump-frame-decoding/test-$count.log"
     cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$t" \
@@ -30,4 +36,4 @@ do
     [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
     count=$((count + 1))
 done
-[ "$count" = 11 ]
+[ "$count" = 17 ]

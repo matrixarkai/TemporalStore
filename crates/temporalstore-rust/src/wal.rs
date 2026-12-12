@@ -260,6 +260,40 @@ pub(crate) fn decode_dump_wal_record(
     })
 }
 
+pub(crate) struct OwnedDumpWalFrame {
+    pub(crate) record: crate::wal_proto::DumpWalRecord,
+    bytes: DumpFrameBytes,
+}
+
+enum DumpFrameBytes {
+    Original(bytes::Bytes),
+    Projected(packed_frames::OwnedProjection),
+}
+
+impl OwnedDumpWalFrame {
+    pub(crate) fn original_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.bytes {
+            DumpFrameBytes::Original(bytes) => std::borrow::Cow::Borrowed(bytes),
+            DumpFrameBytes::Projected(frame) => frame.original_bytes(),
+        }
+    }
+}
+
+pub(crate) fn decode_owned_dump_wal_frame(
+    bytes: Vec<u8>,
+    project: bool,
+) -> Result<OwnedDumpWalFrame, WriteAheadLogError> {
+    let (logical, bytes) = if project {
+        let frame = packed_frames::project_owned(bytes)?;
+        (frame.logical(), DumpFrameBytes::Projected(frame))
+    } else {
+        let bytes = bytes::Bytes::from(bytes);
+        (bytes.clone(), DumpFrameBytes::Original(bytes))
+    };
+    let record = decode_dump_wal_record(logical)?;
+    Ok(OwnedDumpWalFrame { record, bytes })
+}
+
 fn known_wal_payload(payload: &[u8]) -> bool {
     matches!(payload.first(), Some(&crate::wal_proto::BINARY_PAYLOAD_MARKER)
         | Some(&crate::wal_proto::RAW_PAYLOAD_MARKER)
