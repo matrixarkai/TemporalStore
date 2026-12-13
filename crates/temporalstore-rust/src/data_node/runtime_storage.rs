@@ -2600,9 +2600,14 @@ fn record_pressure_phases(
             }
             Self::record_pressure_phases(&mut stats, &pressure_phases);
             for row in spans.rows.iter().filter(|row| row.executed) {
+                let stage = if record_whole_round {
+                    row.stage.clone()
+                } else {
+                    format!("reclaim_page.round.{}", row.stage)
+                };
                 let timing = stats
                     .storage_manager_stage_timing
-                    .entry(row.stage.clone())
+                    .entry(stage)
                     .or_default();
                 timing.rounds_executed += 1;
                 timing.total_us = timing.total_us.saturating_add(row.duration_us);
@@ -3048,6 +3053,9 @@ fn record_pressure_phases(
             stats.storage_manager_slowest_tick_unattributed_us = tick_us.saturating_sub(timed_us);
         }
         for (stage, us) in timed {
+            // Page collection publishes its inclusive timer from the stage itself.
+            // Keep it in `timed` for whole-tick attribution, not a second publication.
+            if stage == "reclaim_page" { continue; }
             let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
             timing.rounds_executed += 1;
             timing.total_us = timing.total_us.saturating_add(us);
@@ -3137,13 +3145,7 @@ fn record_pressure_phases(
             let context = StageContext { options, plan: None };
             let (_, report) = stage.run(shard_id, &mut state.cursors.page, &mut budget, &context);
             self.note_round_overrun(started.elapsed(), period);
-            let round_timed_itself = report
-                .stage_spans
-                .iter()
-                .any(|span| span.stage == "reclaim_page" && span.executed);
-            if !round_timed_itself {
-                timed.push(("reclaim_page", started.elapsed().as_micros() as u64));
-            }
+            timed.push(("reclaim_page", started.elapsed().as_micros() as u64));
             return slot_made_progress(slot, &report).then_some(report);
         }
         // INDEX-LOG COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
@@ -4699,6 +4701,26 @@ pub(crate) struct BlockGcStage<'a> {
 impl BlockGcStage<'_> {
     /// One bounded step, with the loop report the legacy tick also returns.
     pub(crate) fn run(
+        &self,
+        shard: ShardId,
+        cursor: &mut BlockGcCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> (StageStep, StorageManagerLoopReport) {
+        let started = std::time::Instant::now();
+        let result = self.run_inner(shard, cursor, budget, context);
+        let us = started.elapsed().as_micros() as u64;
+        {
+            let mut stats = self.runtime.inner.stats.lock().expect("runtime stats lock poisoned");
+            let timing = stats.storage_manager_stage_timing.entry("reclaim_page".to_string()).or_default();
+            timing.rounds_executed = timing.rounds_executed.saturating_add(1);
+            timing.total_us = timing.total_us.saturating_add(us);
+            timing.max_us = timing.max_us.max(us);
+        }
+        result
+    }
+
+    fn run_inner(
         &self,
         shard: ShardId,
         cursor: &mut BlockGcCursor,
