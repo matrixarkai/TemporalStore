@@ -73,6 +73,8 @@ mod record;
 /// work out the length its address will hold. Now that both spell the record the same way, two
 /// constants of one name in two modules is a thing to trip over rather than a bridge.
 pub(crate) use record::BLOCK_RECORD_HEADER_LEN;
+#[cfg(test)]
+pub(crate) fn owned_slab_header_len_for_test() -> usize { record::OWNED_SLAB_HEADER_LEN }
 
 /// The largest number of bytes a single block record can store: `encode_block_record` returns an
 /// error above it rather than writing a truncated one.

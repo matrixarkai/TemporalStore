@@ -2352,13 +2352,27 @@ fn an_acknowledged_row_keeps_its_fields_across_the_cache_budget() {
     );
 
     // --- NON-VACUITY 2: every command reached the log, which is the durable home while blocks lag.
-    let wal_writes = engine.write_ahead_log_store().stats(1).writes;
+    let wal = engine.write_ahead_log_store();
+    let tail_sequence = wal.cached_last_sequence(1);
+    assert!(tail_sequence > 0, "the accepted commands have a log sequence");
+    wal.flush(1).expect("make every accepted command durable before checking the log");
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 32 << 20)
+        .expect("decode the actual durable log records");
+    assert!(!truncated, "the bounded scan must cover the complete fixture log");
+    let wal_records = records.len() as u64;
     let commands = 2 * ROWS as u64;
     assert!(
-        wal_writes >= commands,
-        "NON-VACUITY: the log holds {wal_writes} of {commands} issued commands, so some write \
+        wal_records >= commands,
+        "NON-VACUITY: the log holds {wal_records} of {commands} issued commands, so some write \
          never became durable anywhere and a later read-back would be measuring the wrong thing"
     );
+    assert_eq!(records.last().map(|(_, record)| record.sequence), Some(tail_sequence),
+        "the decoded log must reach the exact accepted tail");
+    assert!(records.windows(2).all(|pair| pair[0].1.sequence < pair[1].1.sequence),
+        "duplicate or reordered records cannot satisfy the command population");
+    assert!(wal.stats(1).last_flushed_sequence >= tail_sequence,
+        "the inspected tail must have a completed durability barrier");
+    drop(records);
 
     // --- NON-VACUITY 2: the shard really is holding more than its budget.
     // --- NON-VACUITY 3: the budget really was crossed, and by a stated MARGIN. A guard whose

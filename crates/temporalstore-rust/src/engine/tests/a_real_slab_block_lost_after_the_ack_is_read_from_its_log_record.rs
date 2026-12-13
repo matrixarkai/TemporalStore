@@ -23,7 +23,12 @@ fn open(root: &std::path::Path) -> TemporalEngine {
         root.join("blocks"),
         root.join("indexes"),
     );
-    engine.load_shard(SHARD);
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: SHARD, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(loaded.status.ok, "shard load refused: {:?}", loaded.status);
     engine
 }
 
@@ -55,16 +60,22 @@ fn expected(index: usize) -> Vec<u8> {
     format!("value-{index:04}-").repeat(6).into_bytes()
 }
 
-/// Empty every block slab file: the bytes the deferred block fsync had not made durable.
-fn lose_every_slab(root: &std::path::Path) -> usize {
+/// Lose deferred payload, preserving the owner header synced before the first append.
+fn lose_every_slab(engine: &TemporalEngine) -> usize {
+    use std::io::Read;
     let mut emptied = 0;
-    for entry in std::fs::read_dir(root.join("blocks")).unwrap().filter_map(Result::ok) {
-        let path = entry.path();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if name.starts_with("block_segment_") && name.ends_with(".seg") {
-            std::fs::write(&path, b"").unwrap();
-            emptied += 1;
-        }
+    let store = engine.block_store();
+    let header_len = crate::block_store::owned_slab_header_len_for_test() as u64;
+    for id in store.slab_ids().unwrap() {
+        let path = store.slab_file(id);
+        if std::fs::metadata(&path).unwrap().len() <= header_len { continue; }
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut header = vec![0; header_len as usize];
+        file.read_exact(&mut header).unwrap();
+        file.set_len(header_len).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), header_len);
+        assert_eq!(std::fs::read(&path).unwrap(), header);
+        emptied += 1;
     }
     emptied
 }
@@ -81,7 +92,7 @@ fn a_block_whose_slab_bytes_are_gone_is_read_from_its_log_record() {
         engine.registration_count_for_test(SHARD) > 0,
         "no registration was held, so the fallback under test cannot exist"
     );
-    assert!(lose_every_slab(dir.path()) > 0, "no slab file was found to empty");
+    assert!(lose_every_slab(&engine) > 0, "no nonempty bound slab file was found to empty");
     // The cache must not answer for the slab.
     engine.cache().invalidate_shard(SHARD).unwrap();
     for index in 0..KEYS {
@@ -102,7 +113,7 @@ fn a_crash_between_the_ack_and_the_next_dump_serves_every_acknowledged_key() {
             set(&engine, index);
         }
         // The process stops here: no unload, no dump. The slab bytes were never made durable.
-        assert!(lose_every_slab(dir.path()) > 0, "no slab file was found to empty");
+        assert!(lose_every_slab(&engine) > 0, "no nonempty bound slab file was found to empty");
     }
     let reopened = open(dir.path());
     let mut missing = Vec::new();
