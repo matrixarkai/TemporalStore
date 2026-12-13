@@ -1389,7 +1389,7 @@ fn record_pressure_phases(
         options: StorageManagerOptions,
         detailed_report: bool,
     ) -> StorageManagerLoopReport {
-        self.run_storage_manager_round(shard_id, options, detailed_report, true).0
+        self.run_storage_manager_round(shard_id, options, detailed_report, true, true).0
     }
 
     fn run_storage_manager_round(
@@ -1398,6 +1398,7 @@ fn record_pressure_phases(
         options: StorageManagerOptions,
         detailed_report: bool,
         scan_page_slabs: bool,
+        record_whole_round: bool,
     ) -> (StorageManagerLoopReport, StageProgress) {
         // A SHARD STILL REPLAYING ITS LOG GETS NO ROUND. The all-shards scheduler visits every
         // key of `shards`, and a shard is inserted there BEFORE its replay and flagged
@@ -2590,11 +2591,13 @@ fn record_pressure_phases(
             if !status.ok {
                 stats.storage_manager_failed_rounds += 1;
             }
-            let round_us = spans.started.elapsed().as_micros() as u64;
-            stats.storage_manager_round_us_total =
-                stats.storage_manager_round_us_total.saturating_add(round_us);
-            stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
-            stats.storage_manager_round_runs += 1;
+            if record_whole_round {
+                let round_us = spans.started.elapsed().as_micros() as u64;
+                stats.storage_manager_round_us_total =
+                    stats.storage_manager_round_us_total.saturating_add(round_us);
+                stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
+                stats.storage_manager_round_runs += 1;
+            }
             Self::record_pressure_phases(&mut stats, &pressure_phases);
             for row in spans.rows.iter().filter(|row| row.executed) {
                 let timing = stats
@@ -4872,8 +4875,9 @@ impl BlockGcStage<'_> {
         }
         // The picker gate applies only to new slab collection. Eligible log
         // retirement and delayed destruction keep their own retention checks.
+        // This step owns its stage rows; the enclosing tick owns the whole-round series.
         let (report, cleanup_progress) = self.runtime
-            .run_storage_manager_round(shard, options, false, scan_page_slabs);
+            .run_storage_manager_round(shard, options, false, scan_page_slabs, false);
         // The round runs with every other stage masked off for this slot; those maskings are not
         // skips of the stages they name, so take them back out of the skip counts.
         self.runtime.uncount_slot_masked_skips(context.options, HeavySlot::PageGc, &report);
