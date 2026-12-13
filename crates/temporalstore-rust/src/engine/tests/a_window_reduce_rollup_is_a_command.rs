@@ -761,7 +761,7 @@ fn replaying_the_log_reaches_the_tiered_truncated_bytes_the_live_engine_reached(
     let flushed = engine.write_ahead_log_store().flush(1).expect("commit tiered rollup WAL");
     let (records, truncated) = engine
         .write_ahead_log_store()
-        .scan_bounded(1, 0, usize::MAX, usize::MAX)
+        .scan_bounded(1, 0, u64::MAX, u64::MAX)
         .expect("read accepted tiered rollup WAL records");
     assert!(!truncated);
     assert!(records.len() >= 2, "seed and tiered rollup must both reach the log");
