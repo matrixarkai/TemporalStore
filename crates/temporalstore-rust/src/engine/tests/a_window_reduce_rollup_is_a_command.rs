@@ -758,6 +758,22 @@ fn replaying_the_log_reaches_the_tiered_truncated_bytes_the_live_engine_reached(
     let landed = receipt(&rollup_response(&engine, &key, spec));
     assert_eq!([landed[0], landed[1]], [12, 5]);
     let live = series(&engine, &key);
+    let flushed = engine.write_ahead_log_store().flush(1).expect("commit tiered rollup WAL");
+    let (records, truncated) = engine
+        .write_ahead_log_store()
+        .scan_bounded(1, 0, usize::MAX, usize::MAX)
+        .expect("read accepted tiered rollup WAL records");
+    assert!(!truncated);
+    assert!(records.len() >= 2, "seed and tiered rollup must both reach the log");
+    let mut previous = 0;
+    for (_, bytes) in records {
+        let record = crate::wal::decode_wal_line(&bytes).expect("valid accepted WAL record");
+        assert_eq!(record.shard_id, 1);
+        assert!(record.sequence > previous);
+        assert!(record.sequence <= flushed.last_sequence);
+        previous = record.sequence;
+    }
+    assert_eq!(previous, flushed.last_sequence);
     drop(engine);
 
     let restarted = engine_with_cache(dir.path(), "cache-b", None);
