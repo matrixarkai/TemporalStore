@@ -265,7 +265,7 @@ fn assert_transferred_payloads(engine: &TemporalEngine) {
     let address = engine.shards.with_state(SHARD, |state| {
         let state = state.unwrap();
         let series = &state.features()[SERIES_KEY];
-        *series.get(ROW_TIMESTAMP_MS).expect("the accepted timestamp must survive")
+        series.get(ROW_TIMESTAMP_MS).expect("the accepted timestamp must survive").clone()
     });
     let bytes = engine.block_store.read(&address).expect("read the transferred Feature block");
     let crate::engine::state::PackedFeatureBlockDecode::Packed(points) =
