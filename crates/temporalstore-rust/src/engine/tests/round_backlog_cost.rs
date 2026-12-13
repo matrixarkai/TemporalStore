@@ -545,7 +545,7 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
                 let (objects, buckets) = dirty_state(engine);
                 let keys = engine.shards.with_state(1, |state| {
                     let state = state.expect("control shard remains loaded");
-                    observed_keys.iter().filter(|key| state.dirty_objects.claim(key).is_some())
+                    observed_keys.iter().filter(|key| state.dirty_objects.contains(key))
                         .cloned().collect::<Vec<_>>()
                 });
                 assert_eq!(objects, keys.len(), "unaccounted control owner at {boundary}");
@@ -591,7 +591,7 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
         "later stages must preserve the newly accepted deletion debt");
     let final_keys = control.shards.with_state(1, |state| {
         let state = state.expect("control shard remains loaded");
-        control_keys.iter().filter(|key| state.dirty_objects.claim(key).is_some())
+        control_keys.iter().filter(|key| state.dirty_objects.contains(key))
             .cloned().collect::<Vec<_>>()
     });
     assert_eq!(final_keys, expiry.3, "the exact post-expiry owners must remain dirty");
