@@ -1797,11 +1797,11 @@ impl TemporalEngine {
                 // by the append below, which is the first moment the log id exists.
                 let mut wal_resident_updates: Vec<(u64, crate::engine::state::WalResidentBlock)> =
                     Vec::new();
-                let mut register_appended = |record: &crate::wal::WriteAheadLogRecord, log_id| {
+                let mut register_appended = |record: &crate::wal::WriteAheadLogRecord, log_id,
+                    original: Option<&Arc<crate::wal::AcceptedStringAppend>>| {
                     appended_sequence = Some(record.sequence);
-                    let locations = block_in_wal::register_record_with_outcomes(
-                        &self.block_store, request.shard_id, &record.staged_blocks,
-                        &record.outcomes, log_id, record.sequence, &self.wal_store,
+                    let locations = block_in_wal::register_record_with_original(
+                        &self.block_store, request.shard_id, record, log_id, &self.wal_store, original,
                     );
                     wal_resident_updates.extend(locations.into_iter().map(|folded| (
                         folded, crate::engine::state::WalResidentBlock { log_id, sequence: record.sequence },
@@ -1811,7 +1811,7 @@ impl TemporalEngine {
                 // caller receives a barrier to await before returning its response.
                 let append_result = if concurrent_commit || (!sync && !bulk_ingest_mode()) {
                     self.wal_store
-                        .append_for_group_commit_with_location(
+                        .append_for_group_commit_with_original(
                             request.shard_id,
                             command,
                             std::mem::take(&mut staged_outcomes),
@@ -1822,8 +1822,8 @@ impl TemporalEngine {
                                 std::mem::take(&mut carried_blocks)
                             },
                         )
-                        .map(|(record, log_id)| {
-                            register_appended(&record, log_id);
+                        .map(|(record, log_id, original)| {
+                            register_appended(&record, log_id, original.as_ref());
                             concurrent_commit.then_some(record.sequence)
                         })
                 } else {
@@ -1844,7 +1844,7 @@ impl TemporalEngine {
                             std::mem::take(&mut staged_outcomes),
                         )
                         .map(|(record, log_id)| {
-                            register_appended(&record, log_id);
+                            register_appended(&record, log_id, None);
                             None
                         })
                 };

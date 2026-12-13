@@ -1051,7 +1051,7 @@ dependencies = [
 [[package]]
 name = "matrixobject-client"
 version = "0.1.0"
-source = "git+https://github.com/matrixarkai/MatrixObject.git?rev=305b313a664d522b5492411f4715f65b024d674d#305b313a664d522b5492411f4715f65b024d674d"
+source = "git+https://github.com/matrixarkai/MatrixObject.git?rev=c72137587df2be7fcd240e82ab736d6d8c31293d#c72137587df2be7fcd240e82ab736d6d8c31293d"
 dependencies = [
  "getrandom 0.2.17",
  "sha2",
@@ -1060,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "matrixobjectstore-rs"
 version = "0.1.0"
-source = "git+https://github.com/matrixarkai/MatrixObject.git?rev=305b313a664d522b5492411f4715f65b024d674d#305b313a664d522b5492411f4715f65b024d674d"
+source = "git+https://github.com/matrixarkai/MatrixObject.git?rev=c72137587df2be7fcd240e82ab736d6d8c31293d#c72137587df2be7fcd240e82ab736d6d8c31293d"
 dependencies = [
  "fs2",
  "imbl",

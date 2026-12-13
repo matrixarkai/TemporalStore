@@ -235,7 +235,9 @@ pub(super) fn take_staged() -> Vec<StagedBlock> {
 // (log, log id, sequence, expected count, block index in the record, block length in bytes)
 // The length is what the log's live-bytes tally counts; an index-only registration has not
 // read its block and records 0.
-type Registration = std::sync::Arc<(LocalWriteAheadLogStore, u64, u64, usize, Option<usize>, u64)>;
+// The optional final field comes from the original live append, never a reload.
+type Registration = std::sync::Arc<(LocalWriteAheadLogStore, u64, u64, usize, Option<usize>, u64,
+    Option<Arc<crate::wal::AcceptedStringAppend>>)>;
 
 fn track_location(owner: usize, shard: ShardId, location: &Registration, previous: Option<&Registration>) {
     location.0.replace_block_location(owner, shard, location.2, location.3, location.5,
@@ -785,7 +787,34 @@ pub(super) fn register_record_with_outcomes(
     sequence: u64,
     store: &LocalWriteAheadLogStore,
 ) -> Vec<u64> {
-    register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, None, false, None, None)
+    register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, None, false, None, None, None)
+}
+
+pub(super) fn register_record_with_original(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+    record: &crate::wal::WriteAheadLogRecord,
+    log_id: u64,
+    store: &LocalWriteAheadLogStore,
+    original: Option<&Arc<crate::wal::AcceptedStringAppend>>,
+) -> Vec<u64> {
+    register_record_locations(block_store, shard_id, &record.staged_blocks, &record.outcomes,
+        log_id, record.sequence, store, None, false, None, None, original)
+}
+
+/// Clone one current immutable append token, never scan another shard or retain a payload.
+pub(super) fn original_string_append(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+    object_id: u64,
+    address: &crate::block_store::ElementEntry,
+) -> Option<Arc<crate::wal::AcceptedStringAppend>> {
+    if let Some(Some(location)) = physical::lookup(block_store, shard_id, object_id, super::live_block_key(address)) {
+        return location.6.clone();
+    }
+    let cell = logical_cell(block_store.store_id(), shard_id)?;
+    let entries = cell.lock().ok()?;
+    entries.get(&(object_id, None))?.6.clone()
 }
 
 pub(super) fn register_shared_hash_record(
@@ -804,7 +833,7 @@ pub(super) fn register_shared_hash_record(
         && bindings.len() == staged_blocks.len();
     if eligible { physical::enable_fold_tracking(block_store, shard_id); }
     let mut retired_logical = Vec::new();
-    let mut folded = register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, Some(projection), eligible, Some(&mut retired_logical), eligible.then_some(bindings));
+    let mut folded = register_record_locations(block_store, shard_id, staged_blocks, outcomes, log_id, sequence, store, Some(projection), eligible, Some(&mut retired_logical), eligible.then_some(bindings), None);
     if eligible {
         physical::retire_logical_hints(block_store, shard_id, shard, &retired_logical);
         let retired = physical::prune_hash_frames(block_store, shard_id, store, shard, outcomes);
@@ -857,6 +886,7 @@ fn register_record_locations(
     shared_hash_frames: bool,
     mut retired_logical: Option<&mut Vec<(u64, Registration)>>,
     prepared_bindings: Option<Vec<(physical::PhysicalKey, usize)>>,
+    original: Option<&Arc<crate::wal::AcceptedStringAppend>>,
 ) -> Vec<u64> {
     if staged_blocks.is_empty() {
         return Vec::new();
@@ -885,7 +915,7 @@ fn register_record_locations(
         .map(|(_, names)| names.len()).sum::<usize>()) + physical_blocks.len();
     let mut folded = physical::install_many(block_store, shard_id, physical_blocks.into_iter().map(|(key, index)| {
         let bytes = staged_blocks.get(index).map_or(0, |block| block.bytes.len() as u64);
-        let location = Arc::new((store.clone(), log_id, sequence, expected, Some(index), bytes));
+        let location = Arc::new((store.clone(), log_id, sequence, expected, Some(index), bytes, original.cloned()));
         (key, location)
     }));
     folded.reserve(expected - folded.len());
@@ -926,7 +956,7 @@ fn register_record_locations(
                 continue;
             }
             let location = std::sync::Arc::new((
-                store.clone(), log_id, sequence, expected, Some(index), block.bytes.len() as u64,
+                store.clone(), log_id, sequence, expected, Some(index), block.bytes.len() as u64, original.cloned(),
             ));
             let mut install = |name: Option<std::sync::Arc<str>>| {
                 folded.push(wal_resident_key(block.object_id, name.as_deref()));
@@ -968,7 +998,7 @@ pub(super) fn register_at(
     if let Ok(mut entries) = cell.lock() {
         entries.insert(
             block_key(object_id, element_name),
-            std::sync::Arc::new((store.clone(), log_id, sequence, 0, None, 0)),
+            std::sync::Arc::new((store.clone(), log_id, sequence, 0, None, 0, None)),
         );
     };
 }
@@ -1019,7 +1049,7 @@ pub(super) fn register_from_record(
     let mut found = std::collections::BTreeSet::new();
     for (index, (block, names)) in record.staged_blocks.iter().zip(names).enumerate() {
         let location = std::sync::Arc::new((
-            store.clone(), log_id, record.sequence, expected, Some(index), block.bytes.len() as u64,
+            store.clone(), log_id, record.sequence, expected, Some(index), block.bytes.len() as u64, None,
         ));
         for name in names {
             let folded = wal_resident_key(block.object_id, name.as_deref());
@@ -1490,7 +1520,7 @@ fn read_logical_registration_at(
     element_name: Option<&str>,
     address: &crate::block_store::ElementEntry,
 ) -> Option<Vec<u8>> {
-    let (store, log_id, sequence, _, selected, _) = &**location;
+    let (store, log_id, sequence, _, selected, _, _) = &**location;
     read_block_from_checkpoint_record(store, shard_id, *log_id, *sequence, *selected, object_id, element_name, address)
 }
 
@@ -1521,7 +1551,7 @@ fn read_registration(
     object_id: u64,
     element_name: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let (store, log_id, sequence, _, index, _) = &**location;
+    let (store, log_id, sequence, _, index, _, _) = &**location;
     // One batch record carries many blocks, and an ingest reads several of the fields its own
     // batch just wrote -- so the same record used to be pread and re-parsed once per block. WAL
     // records are immutable once written (append-only), so a small decoded-record LRU cannot go

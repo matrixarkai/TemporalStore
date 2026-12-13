@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use async_trait::async_trait;
+use temporalstore_snapshot::object_store::{AppendBlobReceipt, FileObjectStore};
+
+type HookFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type Hook = Arc<Mutex<Option<Box<dyn FnOnce() -> HookFuture + Send>>>>;
+
+struct ObservingStore {
+    inner: Arc<FileObjectStore>,
+    hook: Hook,
+}
+
+struct OriginalRange {
+    inner: Arc<FileObjectStore>,
+    key: String,
+    start: u64,
+    length: u64,
+    checksum: u32,
+    hook: Hook,
+}
+
+#[async_trait]
+impl AppendRangeProof for OriginalRange {
+    async fn verify(&self, key: &str, offset: u64, length: u64) -> Result<bool, ObjectStoreError> {
+        assert_eq!(key, self.key);
+        assert!(length > 0 && offset >= self.start && offset + length <= self.start + self.length);
+        let current = self.inner.get_range(key, self.start, self.length).await?;
+        if crate::checksum::crc32c(&current) != self.checksum {
+            return Err(ObjectStoreError::Io(io::Error::other("original bytes changed")));
+        }
+        let hook = { self.hook.lock().unwrap().take() };
+        if let Some(hook) = hook { hook().await; }
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for ObservingStore {
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+        self.inner.put(key, bytes).await
+    }
+    async fn append_blob(&self, key: &str, bytes: Bytes) -> Result<AppendBlobReceipt, ObjectStoreError> {
+        self.inner.append_blob(key, bytes).await
+    }
+    async fn append_blob_with_proof(&self, key: &str, bytes: Bytes) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        let checksum = crate::checksum::crc32c(&bytes);
+        let receipt = self.inner.append_blob(key, bytes).await?;
+        let proof = Arc::new(OriginalRange {
+            inner: self.inner.clone(), key: key.to_owned(), start: receipt.start_offset,
+            length: receipt.bytes_written, checksum, hook: self.hook.clone(),
+        });
+        Ok(ObservedAppendBlob { receipt, proof: Some(proof) })
+    }
+    async fn compare_and_swap(&self, key: &str, expected: Option<Bytes>, new: Bytes) -> Result<(), ObjectStoreError> {
+        self.inner.compare_and_swap(key, expected, new).await
+    }
+    async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> { self.inner.get(key).await }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> { self.inner.list(prefix).await }
+    async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> { self.inner.delete(key).await }
+    fn uri(&self, key: &str) -> String { self.inner.uri(key) }
+}
+
+struct Fixture {
+    root: PathBuf,
+    store: Arc<ObservingStore>,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(batched: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("stream");
+        let store = Arc::new(ObservingStore {
+            inner: Arc::new(FileObjectStore::new(dir.path().join("objects"))),
+            hook: Arc::new(Mutex::new(None)),
+        });
+        let backend: Arc<dyn ObjectStore> = store.clone();
+        if batched {
+            serve_root_from_object_store_batched(&root, backend, "files/").unwrap();
+        } else {
+            serve_root_from_object_store(&root, backend, "files/").unwrap();
+        }
+        Self { root, store, _dir: dir }
+    }
+
+    fn append(&self) -> (StorageFile, StreamAppendProof) {
+        let file = open_append(self.root.join("wal")).unwrap();
+        let proof = file.write_all_at_with_proof(b"accepted-record", 0).unwrap().unwrap();
+        (file, proof)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) { stop_serving_root(&self.root); }
+}
+
+#[test]
+fn original_range_survives_later_append_and_rename_but_not_foreign_handles() {
+    let f = Fixture::new(false);
+    let (file, proof) = f.append();
+    assert!(proof.verify(&file, 0, 15).unwrap());
+    file.write_all_at(b"-tail", 15).unwrap();
+    assert!(proof.verify(&file, 2, 5).unwrap());
+    rename(f.root.join("wal"), f.root.join("sealed")).unwrap();
+    let sealed = open_read(f.root.join("sealed")).unwrap();
+    assert!(proof.verify(&sealed, 0, 15).unwrap());
+    assert!(!proof.verify(&sealed, 0, 0).unwrap());
+    assert!(!proof.verify(&sealed, 14, 2).unwrap());
+    assert!(!proof.verify(&sealed, u64::MAX, 2).unwrap());
+    let foreign = open_append(f.root.join("other")).unwrap();
+    foreign.write_all_at(b"accepted-record", 0).unwrap();
+    assert!(!proof.verify(&foreign, 0, 15).unwrap());
+    assert_eq!(read(f.root.join("sealed")).unwrap(), b"accepted-record-tail");
+}
+
+#[test]
+fn fresh_verification_refuses_changed_original_bytes() {
+    let f = Fixture::new(false);
+    let (file, proof) = f.append();
+    let path = f.store.inner.object_path(&proof.stream.object_key(proof.evidence.object)).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    let original = bytes.clone();
+    bytes[7] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    assert!(proof.verify(&file, 0, 15).is_err());
+    fs::write(&path, original).unwrap();
+    assert!(proof.verify(&file, 0, 15).unwrap());
+}
+
+#[test]
+fn producer_read_is_off_directory_lock_and_rechecks_mapping_afterward() {
+    let f = Fixture::new(false);
+    let (file, proof) = f.append();
+    let source = file.try_clone().unwrap();
+    let root = proof.stream.clone();
+    let (entered, begin) = std::sync::mpsc::sync_channel(1);
+    let (finished, completion) = tokio::sync::oneshot::channel();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            begin.recv_timeout(Duration::from_secs(3)).unwrap();
+            source.set_len(5).unwrap();
+            finished.send(()).unwrap();
+        });
+        *f.store.hook.lock().unwrap() = Some(Box::new(move || Box::pin(async move {
+            assert!(root.directory.try_lock().is_ok());
+            entered.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), completion).await.unwrap().unwrap();
+        }) as HookFuture));
+        assert!(!proof.verify(&file, 0, 15).unwrap());
+        peer.join().unwrap();
+    });
+    assert_eq!(read(f.root.join("wal")).unwrap(), b"accep");
+}
+
+#[test]
+fn known_fence_before_or_during_verification_is_not_accepted() {
+    let f = Fixture::new(false);
+    let (file, proof) = f.append();
+    let root = proof.stream.clone();
+    *f.store.hook.lock().unwrap() = Some(Box::new(move || Box::pin(async move {
+        root.fenced.store(true, Ordering::Release);
+    }) as HookFuture));
+    assert_eq!(proof.verify(&file, 0, 15).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(proof.verify(&file, 0, 15).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn local_and_batched_writes_keep_fallback_without_claiming_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = open_append(dir.path().join("local")).unwrap();
+    assert!(local.write_all_at_with_proof(b"local", 0).unwrap().is_none());
+    assert_eq!(fs::read(dir.path().join("local")).unwrap(), b"local");
+    let f = Fixture::new(true);
+    let file = open_append(f.root.join("wal")).unwrap();
+    assert!(file.write_all_at_with_proof(b"buffered", 0).unwrap().is_none());
+    file.sync_data().unwrap();
+    assert_eq!(read(f.root.join("wal")).unwrap(), b"buffered");
+}
