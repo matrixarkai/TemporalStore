@@ -38,7 +38,9 @@ fn engine_with_manifests(dir: &std::path::Path, count: usize) -> (TemporalEngine
         assert!(response.status.ok, "{:?}", response.status);
         let manifest = engine
             .create_bucket_dump_manifest(SHARD, Vec::new())
-            .expect("a manifest persists");
+            .expect("a whole manifest is captured");
+        engine.persist_bucket_dump_manifest(&manifest)
+            .expect("the whole manifest is durably persisted for retention");
         manifests.push(manifest);
     }
     (engine, manifests)

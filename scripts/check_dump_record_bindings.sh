@@ -6,6 +6,13 @@ unset RUST_TEST_NOCAPTURE
 out="${RUNNER_TEMP:-/tmp}/dump-record-bindings"
 mkdir -p "$out"
 tests=(
+  wal::packed_frames::dump_projection_tests::projection_reuses_the_payload_allocation_and_restores_every_transport_byte
+  wal::packed_frames::dump_projection_tests::an_unpacked_projection_borrows_its_original_bytes
+  wal::packed_frames::dump_projection_tests::projection_refuses_changed_transport_headers_and_footers
+  wal::packed_frames::dump_projection_tests::projection_refuses_truncated_and_extra_transport_bytes
+  wal::packed_frames::dump_projection_tests::binding_decode_keeps_staged_bytes_in_the_projected_frame
+  wal::packed_frames::dump_projection_tests::binding_projection_still_rejects_an_inner_checksum_failure
+  wal::packed_frames::dump_projection_tests::projection_refuses_a_second_transport_envelope
   wal::frame_visit_tests::adjacent_frame_reads_reuse_one_block_buffer_for_actual_file_reads
   wal::frame_visit_tests::sparse_frame_reads_seek_without_scanning_the_gaps
   wal::frame_visit_tests::buffered_prefetch_stays_inside_the_captured_extent_while_the_writer_grows_it
@@ -76,6 +83,7 @@ tests=(
   engine::bucket_dump_manifest_methods::wal_inventory_tests::a_completing_dump_reuses_its_verified_whole_image_floor
   engine::bucket_dump_manifest_methods::wal_inventory_tests::an_unproved_physical_dump_keeps_its_image_floor_scan
 )
+[[ ${#tests[@]} -eq 76 ]]
 cargo test --locked -r -p temporalstore-rust --features alloc-probe --lib \
   -- --list --color never 2>&1 | tee "$out/list.log"
 for test in "${tests[@]}"; do
