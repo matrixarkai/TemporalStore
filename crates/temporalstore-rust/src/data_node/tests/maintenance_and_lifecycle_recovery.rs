@@ -6196,6 +6196,7 @@ fn can_the_block_gc_garbage_floor_bind() {
 /// space for recoverability, it does not leak.
 #[test]
 fn the_periodic_reclaim_quarantines_what_it_collects() {
+    let _physical = crate::engine::value_once_in_test(false);
     const BATCH: usize = 400;
     const ROUNDS: usize = 6;
     // Smaller than BATCH so later rounds overwrite earlier keys and whole slabs fall out of use.
@@ -6219,16 +6220,21 @@ fn the_periodic_reclaim_quarantines_what_it_collects() {
     for _ in 0..ROUNDS {
         let engine = runtime.engine();
         for index in 0..BATCH {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("quarantine-{:06}", (written + index) % KEYSPACE),
                     value: vec![b'v'; 96],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
         written += BATCH;
+        let roll = engine.block_store().roll_slab_for_shard(1)
+            .expect("seal the physical overwrite batch");
+        assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
         let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(report.status.ok, "{:?}", report.status);
         if let Some(gc) = report.gc_report.as_ref() {
             removed = removed.saturating_add(gc.block_slabs_removed);
         }
@@ -6264,6 +6270,7 @@ fn the_periodic_reclaim_quarantines_what_it_collects() {
 /// grace of twenty-five.
 #[test]
 fn the_periodic_loop_holds_a_quarantined_slab_for_a_day() {
+    let _physical = crate::engine::value_once_in_test(false);
     const KEYSPACE: usize = 100;
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -6280,16 +6287,21 @@ fn the_periodic_loop_holds_a_quarantined_slab_for_a_day() {
     for _ in 0..6 {
         let engine = runtime.engine();
         for index in 0..400usize {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("grace-{:06}", (written + index) % KEYSPACE),
                     value: vec![b'v'; 96],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
         written += 400;
-        runtime.run_storage_manager_once(1, options.clone());
+        let roll = engine.block_store().roll_slab_for_shard(1)
+            .expect("seal the physical overwrite batch");
+        assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+        let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(report.status.ok, "{:?}", report.status);
     }
     let quarantined = |runtime: &DataNodeRuntime| {
         runtime
@@ -6366,6 +6378,7 @@ fn retention_owner_options(owner: &str) -> StorageManagerOptions {
 /// purged.
 #[test]
 fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
+    let _physical = crate::engine::value_once_in_test(false);
     fn quarantined(runtime: &DataNodeRuntime) -> std::collections::BTreeSet<u64> {
         runtime
             .engine()
@@ -6390,16 +6403,21 @@ fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
         for _ in 0..6 {
             let engine = runtime.engine();
             for index in 0..400usize {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("owner-{:06}", (written + index) % 100),
                         value: vec![b'v'; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += 400;
-            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the physical overwrite batch");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+            let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            assert!(report.status.ok, "{:?}", report.status);
         }
         let before = quarantined(&runtime);
         assert!(!before.is_empty(), "arm {owner}: nothing was quarantined");
@@ -6440,6 +6458,7 @@ fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
 /// passing because no slab ever goes stale.
 #[test]
 fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
+    let _physical = crate::engine::value_once_in_test(false);
     let run_arm = |owner: &str| {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -6455,16 +6474,21 @@ fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
         for _ in 0..6 {
             let engine = runtime.engine();
             for index in 0..400usize {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("owner-{:06}", (written + index) % 100),
                         value: vec![b'v'; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += 400;
-            runtime.run_storage_manager_once(1, retention_owner_options(owner));
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the physical overwrite batch");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+            let report = runtime.run_storage_manager_once(1, retention_owner_options(owner));
+            assert!(report.status.ok, "{:?}", report.status);
         }
         runtime
             .engine()
@@ -6494,6 +6518,7 @@ fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
 /// which keeps the first half from passing because the purge restores everything.
 #[test]
 fn the_periodic_loop_restores_a_quarantined_slab_an_owner_comes_to_name() {
+    let _physical = crate::engine::value_once_in_test(false);
     let run_arm = |owner: &str| {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -6509,16 +6534,21 @@ fn the_periodic_loop_restores_a_quarantined_slab_an_owner_comes_to_name() {
         for _ in 0..6 {
             let engine = runtime.engine();
             for index in 0..400usize {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("late-{:06}", (written + index) % 100),
                         value: vec![b'v'; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += 400;
-            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the physical overwrite batch");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+            let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            assert!(report.status.ok, "{:?}", report.status);
         }
         let quarantined = |runtime: &DataNodeRuntime| {
             runtime
