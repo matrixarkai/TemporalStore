@@ -49,6 +49,19 @@ pub struct AppendBlobReceipt {
     pub first_physical_offset: Option<u64>,
 }
 
+/// Original append evidence, validated with fresh producer reads. This does not
+/// retain the source or authorize namespace changes, Index adoption, or removal.
+#[async_trait]
+pub trait AppendRangeProof: Send + Sync {
+    /// `false` means unsupported, never verified. A failed check returns an error.
+    async fn verify(&self, key: &str, offset: u64, length: u64) -> Result<bool, ObjectStoreError>;
+}
+
+pub struct ObservedAppendBlob {
+    pub receipt: AppendBlobReceipt,
+    pub proof: Option<Arc<dyn AppendRangeProof>>,
+}
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError>;
@@ -62,6 +75,16 @@ pub trait ObjectStore: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "this object store does not implement append_blob; replacing an object is not an append",
         )))
+    }
+
+    /// Append once through the existing path when this backend supplies no
+    /// original-publication evidence. A later read cannot manufacture it.
+    async fn append_blob_with_proof(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        self.append_blob(key, bytes).await.map(|receipt| ObservedAppendBlob { receipt, proof: None })
     }
 
     async fn put_many(&self, objects: &[(String, Bytes)]) -> Result<(), ObjectStoreError> {
@@ -187,6 +210,32 @@ pub struct MatrixObjectHttpStore {
     append_locks: Arc<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
+struct HttpAppendRangeProof {
+    client: S3Client<Arc<dyn Transport>>,
+    key: String,
+    start: u64,
+    end: u64,
+    observation: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[async_trait]
+impl AppendRangeProof for HttpAppendRangeProof {
+    async fn verify(&self, key: &str, offset: u64, length: u64) -> Result<bool, ObjectStoreError> {
+        if key != self.key || length == 0 || offset < self.start
+            || offset.checked_add(length).is_none_or(|end| end > self.end)
+        {
+            return Err(ObjectStoreError::InvalidKey("range is outside the original append".into()));
+        }
+        let client = self.client.clone();
+        let key = self.key.clone();
+        let observation = self.observation.clone();
+        tokio::task::spawn_blocking(move || {
+            client.verify_append_observation(observation.as_ref(), &key, offset, length)
+                .map_err(ObjectStoreError::from)
+        }).await.map_err(|error| ObjectStoreError::Io(std::io::Error::other(error)))?
+    }
+}
+
 /// Bucket a URI that names none will use.
 ///
 /// `matrixobject://host:port` carries no bucket and every caller so far runs one store per
@@ -306,6 +355,38 @@ impl MatrixObjectHttpStore {
         self.client.append_resolutions()
     }
 
+    async fn append_once(&self, key: &str, bytes: Bytes, observe: bool) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        let lock = self.append_lock(key);
+        let _serialised = lock.lock().await;
+        let client = self.client.clone();
+        let owned_key = key.to_string();
+        let (receipt, observation) = tokio::task::spawn_blocking(move || {
+            if observe {
+                client.append_with_observation(&owned_key, bytes.as_ref())
+            } else {
+                client.append(&owned_key, bytes.as_ref()).map(|receipt| (receipt, None))
+            }
+        }).await.map_err(|error| {
+            ObjectStoreError::Http(format!("{key}: the append task did not finish: {error}"))
+        })??;
+        let proof = observation.filter(|_| receipt.bytes_written != 0
+            && receipt.start_offset.checked_add(receipt.bytes_written) == Some(receipt.end_offset)
+            && receipt.end_offset <= receipt.object_length).map(|observation| {
+            Arc::new(HttpAppendRangeProof {
+                client: self.client.clone(), key: key.to_string(), start: receipt.start_offset,
+                end: receipt.end_offset, observation: Arc::from(observation),
+            }) as Arc<dyn AppendRangeProof>
+        });
+        Ok(ObservedAppendBlob {
+            receipt: AppendBlobReceipt {
+                key: key.to_string(), start_offset: receipt.start_offset, end_offset: receipt.end_offset,
+                bytes_written: receipt.bytes_written, object_length: receipt.object_length,
+                physical_slab_count: 0, first_physical_offset: None,
+            },
+            proof,
+        })
+    }
+
     /// The lock that serialises appends to `key` among the tasks of this process.
     fn append_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.append_locks.lock().expect("matrixobject append locks poisoned");
@@ -364,29 +445,11 @@ impl ObjectStore for MatrixObjectHttpStore {
         key: &str,
         bytes: Bytes,
     ) -> Result<AppendBlobReceipt, ObjectStoreError> {
-        // ONE APPEND PER OBJECT AT A TIME WITHIN THIS PROCESS: see `append_locks`.
-        let lock = self.append_lock(key);
-        let _serialised = lock.lock().await;
-        // The client's append is blocking (it may settle an unknown outcome with further
-        // requests), so it runs on a blocking thread and never stalls the executor.
-        let client = self.client.clone();
-        let owned_key = key.to_string();
-        let receipt = tokio::task::spawn_blocking(move || client.append(&owned_key, bytes.as_ref()))
-            .await
-            .map_err(|error| {
-                ObjectStoreError::Http(format!("{key}: the append task did not finish: {error}"))
-            })??;
-        Ok(AppendBlobReceipt {
-            key: key.to_string(),
-            start_offset: receipt.start_offset,
-            end_offset: receipt.end_offset,
-            bytes_written: receipt.bytes_written,
-            object_length: receipt.object_length,
-            // NOT KNOWABLE OVER THE WIRE, and reported as absent rather than guessed --
-            // exactly as `FileObjectStore` reports them.
-            physical_slab_count: 0,
-            first_physical_offset: None,
-        })
+        self.append_once(key, bytes, false).await.map(|append| append.receipt)
+    }
+
+    async fn append_blob_with_proof(&self, key: &str, bytes: Bytes) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        self.append_once(key, bytes, true).await
     }
 
     async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
@@ -923,6 +986,13 @@ impl BlockingObjectRead for NetworkedMatrixObject {
 
 #[async_trait]
 impl ObjectStore for NetworkedMatrixObject {
+    async fn append_blob_with_proof(&self, key: &str, bytes: Bytes) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        match self {
+            Self::Gateway(store) => store.append_blob_with_proof(key, bytes).await,
+            Self::Direct(store) => store.append_blob_with_proof(key, bytes).await,
+        }
+    }
+
     async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
         match self {
             Self::Gateway(store) => store.object_length(key).await,
@@ -1548,6 +1618,121 @@ mod tests {
     /// The scripted door, reached in process: the same answers, no socket.
     #[derive(Debug)]
     struct ScriptedDoor(Arc<Mutex<ScriptedState>>);
+
+    #[derive(Debug)]
+    struct EvidenceDoor {
+        inner: ScriptedDoor,
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct OriginalAppend {
+        start: u64,
+        end: u64,
+        digest: [u8; 32],
+    }
+
+    impl Transport for EvidenceDoor {
+        fn send(&self, method: &str, target: &str, headers: &[(&str, String)], body: &[u8])
+            -> Result<matrixobject_client::Reply, matrixobject_client::TransportError>
+        {
+            self.inner.send(method, target, headers, body)
+        }
+
+        fn send_with_append_observation(&self, method: &str, target: &str,
+            headers: &[(&str, String)], body: &[u8])
+            -> Result<(matrixobject_client::Reply, Option<matrixobject_client::AppendObservation>), matrixobject_client::TransportError>
+        {
+            use sha2::{Digest, Sha256};
+            let reply = self.inner.send(method, target, headers, body)?;
+            let start = headers.iter().find(|(name, _)| *name == matrixobject_client::wire::WRITE_OFFSET_HEADER)
+                .unwrap().1.parse::<u64>().unwrap();
+            Ok((reply, Some(Box::new(OriginalAppend {
+                start, end: start + body.len() as u64, digest: Sha256::digest(body).into(),
+            }))))
+        }
+
+        fn verify_append_observation(&self, observation: &(dyn std::any::Any + Send + Sync),
+            bucket: &str, key: &str, offset: u64, length: u64)
+            -> Result<bool, matrixobject_client::TransportError>
+        {
+            use sha2::{Digest, Sha256};
+            let original = observation.downcast_ref::<OriginalAppend>().unwrap();
+            assert_eq!((bucket, key), ("temporalstore", "wal"));
+            assert!(length > 0 && offset >= original.start && offset + length <= original.end);
+            self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let state = self.inner.0.lock().unwrap();
+            let current = state.data.get(original.start as usize..original.end as usize).unwrap();
+            let digest: [u8; 32] = Sha256::digest(current).into();
+            if digest != original.digest {
+                return Err(matrixobject_client::TransportError("original append bytes changed".into()));
+            }
+            Ok(true)
+        }
+    }
+
+    fn evidence_store(fault: Fault) -> (NetworkedMatrixObject, Arc<Mutex<ScriptedState>>, Arc<std::sync::atomic::AtomicUsize>) {
+        let (_, state) = scripted_direct(fault, false);
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let door = EvidenceDoor { inner: ScriptedDoor(state.clone()), checks: checks.clone() };
+        (NetworkedMatrixObject::direct(Arc::new(door), "temporalstore"), state, checks)
+    }
+
+    #[tokio::test]
+    async fn append_proof_checks_original_scope_and_fresh_bytes_after_later_appends() {
+        let (store, state, checks) = evidence_store(Fault::None);
+        let append = store.append_blob_with_proof("wal", Bytes::from_static(b"record-one")).await.unwrap();
+        assert_eq!((append.receipt.start_offset, append.receipt.end_offset), (0, 10));
+        let proof = append.proof.expect("same-call original evidence must survive both adapters");
+        assert!(proof.verify("wal", 0, 10).await.unwrap());
+        for (key, offset, length) in [("other", 0, 10), ("wal", 0, 0), ("wal", 10, 1), ("wal", u64::MAX, 2)] {
+            assert!(proof.verify(key, offset, length).await.is_err());
+        }
+        assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 1);
+        store.append_blob("wal", Bytes::from_static(b"tail")).await.unwrap();
+        assert!(proof.verify("wal", 0, 10).await.unwrap());
+        state.lock().unwrap().data[5] ^= 1;
+        assert!(proof.verify("wal", 0, 10).await.is_err());
+        state.lock().unwrap().data[5] ^= 1;
+        assert!(proof.verify("wal", 0, 10).await.unwrap());
+        assert_eq!(store.get("wal").await.unwrap(), Bytes::from_static(b"record-onetail"));
+        assert_eq!(state.lock().unwrap().puts, 2);
+    }
+
+    #[tokio::test]
+    async fn append_proof_lost_or_failed_reply_does_not_acquire_later_evidence() {
+        for fault in [Fault::CommitThenDrop, Fault::CommitThen503] {
+            let (store, state, checks) = evidence_store(fault);
+            let append = store.append_blob_with_proof("wal", Bytes::from_static(b"record-one")).await.unwrap();
+            assert_eq!(append.receipt.bytes_written, 10);
+            assert!(append.proof.is_none());
+            assert_eq!(state.lock().unwrap().puts, 1);
+            assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn append_proof_retry_keeps_only_the_successful_attempt() {
+        let (store, state, _) = evidence_store(Fault::Refuse503);
+        let append = store.append_blob_with_proof("wal", Bytes::from_static(b"record-one")).await.unwrap();
+        assert_eq!(state.lock().unwrap().puts, 2);
+        assert_eq!(append.receipt.end_offset, 10);
+        assert!(append.proof.unwrap().verify("wal", 0, 10).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn append_proof_unsupported_backends_append_once_without_claiming_evidence() {
+        let (store, state) = scripted_direct(Fault::None, false);
+        let append = store.append_blob_with_proof("wal", Bytes::from_static(b"record-one")).await.unwrap();
+        assert!(append.proof.is_none());
+        assert_eq!(append.receipt.bytes_written, 10);
+        assert_eq!(state.lock().unwrap().puts, 1);
+        let directory = tempfile::tempdir().unwrap();
+        let file = FileObjectStore::new(directory.path());
+        let append = file.append_blob_with_proof("wal", Bytes::from_static(b"record-one")).await.unwrap();
+        assert!(append.proof.is_none());
+        assert_eq!(append.receipt.bytes_written, 10);
+        assert_eq!(file.get("wal").await.unwrap(), Bytes::from_static(b"record-one"));
+    }
 
     impl Transport for ScriptedDoor {
         fn send(
