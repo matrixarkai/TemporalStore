@@ -101,14 +101,20 @@ type Row = (&'static str, &'static str, usize, Class, &'static str);
 /// zero is deleted rather than kept, because a roster that keeps its zeroes is a list nobody can
 /// tell is finished.
 const ROSTER: &[Row] = &[
+    ("crates/temporalstore-rust/src/durable_log.rs", "Component", 4, Class::OtherSense, "std::path::Component variants reject absolute paths and parent traversal"),
+    ("crates/temporalstore-rust/src/durable_log.rs", "components", 2, Class::OtherSense, "std::path::Path::components iterates the stream directory path"),
     ("crates/temporalstore-rust/src/engine/engine_regression_test_modules.rs", "<strings>", 1, Class::OtherSense, "the #[path] of this guard own file, which is named for the word it counts down"),
     ("crates/temporalstore-rust/src/engine/engine_regression_test_modules.rs", "component_is_retired", 1, Class::OtherSense, "this guard, registered under the name of the word it counts down"),
     ("crates/temporalstore-rust/src/engine/tests/index_write_amplification.rs", "components", 1, Class::OtherSense, "std::path::Path::components(), the standard library iterator over a path"),
     ("crates/temporalstore-rust/src/engine/tests/no_signature_names_the_series.rs", "components", 1, Class::OtherSense, "std::path::Path::components(), the standard library iterator over a path"),
     ("crates/temporalstore-rust/src/engine/tests/what_an_element_name_writes_to_disk_and_the_wire.rs", "//", 1, Class::OtherSense, "names the guard this file is read beside"),
-    ("crates/temporalstore-rust/src/foreign_type_name_guard.rs", "<strings>", 1, Class::OtherSense, "the guard table of FOREIGN type names, which quotes foreign words on purpose"),
+    ("crates/temporalstore-rust/src/foreign_type_name_guard.rs", "//", 1, Class::OtherSense, "a comment explains why a contained internal type name is absent from the public needle table"),
     ("crates/temporalstore-rust/src/foreign_type_name_guard.rs", "components", 2, Class::OtherSense, "std::path::Path::components(), the standard library iterator over a path"),
     ("crates/temporalstore-rust/src/matrixark_rust_proxy_impl.rs", "sanitize_path_component", 3, Class::OtherSense, "a filesystem path component: the directory name a namespace or table is stored under"),
+    ("crates/temporalstore-rust/src/meta/topology_helpers.rs", "//", 1, Class::OtherSense, "a comment names the host part of a registered endpoint"),
+    ("crates/temporalstore-rust/src/served_storage.rs", "Component", 3, Class::OtherSense, "std::path::Component classifies an admitted relative path segment"),
+    ("crates/temporalstore-rust/src/served_storage.rs", "component", 2, Class::OtherSense, "an immutable local path segment from the standard library iterator"),
+    ("crates/temporalstore-rust/src/served_storage.rs", "components", 2, Class::OtherSense, "std::path::Path::components walks the root and its relative suffix"),
 ];
 
 /// Files whose NAME contains the word. The module a file declares is counted as an identifier in
