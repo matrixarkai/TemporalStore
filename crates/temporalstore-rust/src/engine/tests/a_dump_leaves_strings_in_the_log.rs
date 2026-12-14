@@ -93,6 +93,15 @@ fn dump_and_reclaim(engine: &TemporalEngine) -> usize {
     if plant {
         // The fault discards every covering root. Keep the real tail-continuity rule,
         // but bypass the planner and durable-image clamp for this counterfactual only.
+        struct RestoreHeldFloors;
+        impl Drop for RestoreHeldFloors {
+            fn drop(&mut self) {
+                crate::wal::IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(|cell| cell.set(false));
+            }
+        }
+        let _restore = RestoreHeldFloors;
+        assert!(!crate::wal::IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(|cell| cell.replace(true)),
+            "the floor-loss plant must not nest");
         return engine.wal_store.gc_before_sequence_unchecked(1, u64::MAX)
             .expect("the planted primitive must run").records_removed;
     }

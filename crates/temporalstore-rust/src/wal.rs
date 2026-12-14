@@ -1473,13 +1473,19 @@ fn trim_floor(
     // The isolated loss oracle must forget durable-image and reader floors too;
     // forgetting live registrations alone leaves an independent protection intact.
     #[cfg(test)]
-    if crate::engine::block_in_wal::FLOOR_IGNORES_REGISTRATIONS.with(std::cell::Cell::get) {
+    if IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(std::cell::Cell::get) {
         return None;
     }
     if block_retention_floor_is_unknown(inner, shard) {
         return Some(0);
     }
     retained_block_floor(inner, readers, shard)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IGNORE_HELD_SOURCE_FLOORS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -5342,7 +5348,7 @@ impl LocalWriteAheadLogStore {
         }
         #[cfg(test)]
         let readers = PlantedReaderFloor {
-            reported: if crate::engine::block_in_wal::FLOOR_IGNORES_REGISTRATIONS.with(std::cell::Cell::get) {
+            reported: if IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(std::cell::Cell::get) {
                 None
             } else {
                 readers.floor()
