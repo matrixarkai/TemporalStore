@@ -92,6 +92,7 @@ fn durable_fold_and_reconcile_invalidate_prior_summaries() {
         Some(&serde_json::to_value(&rows).unwrap()),
         &live,
         &mut skipped,
+        false,
     );
     assert_eq!(map.highest_block_id("history"), Some(12));
     let mut derived = HashMap::new();

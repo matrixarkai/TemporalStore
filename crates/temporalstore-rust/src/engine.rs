@@ -6832,16 +6832,23 @@ fn merge_container_elements<M>(
     value: Option<&serde_json::Value>,
     live: &std::collections::HashSet<LiveBlockKey>,
     skipped: &mut usize,
+    replace_existing: bool,
 ) where
     M: ElementMap,
     M::Value: CarriedValue,
 {
-    let Some(value) = value else {
-        return;
+    let elements = match value {
+        Some(value) => match serde_json::from_value::<Vec<(M::Element, M::Value)>>(value.clone()) {
+            Ok(elements) => elements,
+            Err(_) => return,
+        },
+        None => Vec::new(),
     };
-    let Ok(elements) = serde_json::from_value::<Vec<(M::Element, M::Value)>>(value.clone()) else {
-        return;
-    };
+    // A completing key image replaces membership, including an empty image.
+    // Ordinary delta carries still merge; malformed data never clears the prior row.
+    if replace_existing {
+        outer.remove(key);
+    }
     if elements.is_empty() {
         return;
     }
@@ -6896,6 +6903,14 @@ fn merge_container_elements<M>(
 /// replacing its predecessor at a new address (in which case the stale carry is skipped and the
 /// fresh one applied, with no reliance on record order).
 fn fold_carried_container_elements(shard: &mut ShardState, carried: &[serde_json::Value]) {
+    fold_carried_container_elements_with_mode(shard, carried, false);
+}
+
+fn fold_carried_container_elements_with_mode(
+    shard: &mut ShardState,
+    carried: &[serde_json::Value],
+    replace_existing: bool,
+) {
     if carried.is_empty() {
         return;
     }
@@ -6919,24 +6934,28 @@ fn fold_carried_container_elements(shard: &mut ShardState, carried: &[serde_json
             blob.get(CARRIED_CONTAINER_FIELDS[0]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         shard.bucket_index.zsets.fold_carried_elements(
             key,
             blob.get(CARRIED_CONTAINER_FIELDS[1]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         shard.bucket_index.lists.fold_carried_elements(
             key,
             blob.get(CARRIED_CONTAINER_FIELDS[2]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         shard.bucket_index.hashes.fold_carried_elements(
             key,
             blob.get(CARRIED_CONTAINER_FIELDS[3]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         if skipped == before {
             applied += 1;

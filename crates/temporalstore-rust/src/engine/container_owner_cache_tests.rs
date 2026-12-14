@@ -123,7 +123,7 @@ fn durable_fold_and_reconcile_rebuild_ownership_from_current_members() {
         super::super::live_block_key(&address(64, 2)),
     ]);
     let carried = serde_json::to_value(vec![(b.clone(), address(64, 2))]).unwrap();
-    map.fold_carried_elements("object", Some(&carried), &live, &mut 0);
+    map.fold_carried_elements("object", Some(&carried), &live, &mut 0, false);
     assert!(vacated(&map, &a));
     assert!(vacated(&map, &b));
     let mut derived = super::super::hash_field_map::HashFieldMap::default();
@@ -136,6 +136,34 @@ fn durable_fold_and_reconcile_rebuild_ownership_from_current_members() {
     );
     assert!(!vacated(&map, &a));
     assert!(!vacated(&map, &b));
+}
+
+#[test]
+fn completing_membership_replaces_a_shared_page_without_detaching_its_refs() {
+    let mut map = hash();
+    let live = HashSet::from([super::super::live_block_key(&address(0, 1))]);
+    let carried = serde_json::to_value(vec![(ModelKey::from("b"), address(0, 2))]).unwrap();
+    let reference = crate::engine::state::BlockLookupRef { routing_bucket: 7, block_ref_key: 99 };
+    assert_eq!(map.file_ref("object", reference), Some(true));
+
+    map.fold_carried_elements("object", Some(&carried), &live, &mut 0, false);
+    assert_eq!(map.get("object").unwrap().len(), 2, "ordinary delta membership must still merge");
+    map.fold_carried_elements("object", Some(&carried), &live, &mut 0, true);
+    let elements = map.get("object").unwrap();
+    assert_eq!(elements.len(), 1);
+    assert!(!elements.contains_key("a"));
+    assert!(elements.contains_key("b"));
+    assert!(map.refs("object").unwrap().iter().any(|item| item.block_ref_key == 99));
+    assert_eq!(map.highest_block_id("object"), Some(2));
+
+    let malformed = serde_json::json!({"not": "an element array"});
+    map.fold_carried_elements("object", Some(&malformed), &live, &mut 0, true);
+    assert_eq!(map.get("object").unwrap().len(), 1, "invalid input cannot clear a prior row");
+    map.fold_carried_elements("object", Some(&serde_json::json!([])), &live, &mut 0, true);
+    assert!(!map.contains_key("object"));
+    assert!(map.has_row("object"), "the independently filed refs keep their row");
+    assert!(map.refs("object").unwrap().iter().any(|item| item.block_ref_key == 99));
+    assert_eq!(map.highest_block_id("object"), None);
 }
 
 #[test]

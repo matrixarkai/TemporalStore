@@ -93,7 +93,15 @@ fn a_synchronous_hash_write_writes_no_block_and_reopens_from_the_log() {
         assert!(engine.wal_resident_block_count(1) > 0, "no hash element is log-resident");
         let expected = read_all(&engine);
         // NON-VACUITY: the latest state holds the overwrite, the increment, and no deleted field.
-        assert!(expected[3].contains("a3-latest") && !expected[3].contains("soon"), "{}", expected[3]);
+        let response = engine.execute(ExecuteRequest { shard_id: 1,
+            command: Command::HashGetAll { key: key(3) } });
+        assert!(response.status.ok);
+        let CommandResponse::HashEntries { entries } = response.response else {
+            panic!("expected typed hash entries");
+        };
+        assert!(entries.iter().any(|(field, value)| field == "a" && value == b"a3-latest"));
+        assert!(entries.iter().any(|(field, value)| field == "n" && value == b"4"));
+        assert!(!entries.iter().any(|(field, _)| field == "soon"));
         expected
     };
     let _value_once = value_once_in_test(true);

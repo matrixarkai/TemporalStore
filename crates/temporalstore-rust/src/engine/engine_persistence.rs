@@ -917,10 +917,16 @@ impl TemporalEngine {
                     blob.get("key").and_then(|value| value.as_str()).map_or(true, |key| !covered.contains(key))
                 });
             }
+            let mut carried_keys = std::collections::BTreeSet::new();
             for blob in &record.key_states {
-                if CARRIED_CONTAINER_FIELDS.iter().any(|field| blob.get(field).is_some()) {
+                if let Some(key) = blob.get("key").and_then(|value| value.as_str()) {
+                    carried_keys.insert(key.to_string());
                     carried_container_elements.push(blob.clone());
                 }
+            }
+            // An item-only or blockless key still replaces any base container membership.
+            for key in covered.difference(&carried_keys) {
+                carried_container_elements.push(serde_json::json!({"key": key}));
             }
             dumped.note(&covered, record.routing_bucket, record.dumped_wal_sequence);
         });
@@ -937,7 +943,7 @@ impl TemporalEngine {
         }
         // The same finish the delta fold runs, once over the whole fold: the carried elements
         // against the settled block index, the row refs adopted then pruned, the layouts redrawn.
-        fold_carried_container_elements(shard, &carried_container_elements);
+        fold_carried_container_elements_with_mode(shard, &carried_container_elements, true);
         let _ = crate::engine::recorded_map::adopt_every_lookup_ref_into_its_row(shard);
         let _ = crate::engine::recorded_map::prune_row_refs_to_the_blocks_the_index_holds(shard);
         let index = &mut shard.bucket_index;

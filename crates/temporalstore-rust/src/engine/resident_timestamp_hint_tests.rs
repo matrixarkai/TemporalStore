@@ -83,7 +83,7 @@ fn compaction_fold_and_reconcile_cannot_reuse_a_different_source() {
     map.remember_timestamp("row", "ts", Some((20, 0)));
     let rows = vec![(std::sync::Arc::<str>::from("ts"), address(3))];
     let live = std::collections::HashSet::from([super::super::live_block_key(&address(3))]);
-    map.fold_carried_elements("row", Some(&serde_json::to_value(&rows).unwrap()), &live, &mut 0);
+    map.fold_carried_elements("row", Some(&serde_json::to_value(&rows).unwrap()), &live, &mut 0, false);
     assert!(map.timestamp_hints.is_empty());
     map.remember_timestamp("row", "ts", Some((30, 0)));
     map.reconcile_from_durable(HashMap::new(), &live, &mut 0);

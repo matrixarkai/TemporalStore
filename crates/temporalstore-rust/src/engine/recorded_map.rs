@@ -1858,6 +1858,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         carried: Option<&serde_json::Value>,
         live: &HashSet<LiveBlockKey>,
         skipped: &mut usize,
+        replace_existing: bool,
     ) where
         <K::Elements as ElementMap>::Value: super::CarriedValue,
     {
@@ -1880,7 +1881,7 @@ impl<K: RecordedKind> RecordedMap<K> {
             held_key = Some(std::sync::Arc::clone(&key));
             lent.insert(key, row.elements);
         }
-        super::merge_container_elements(&mut lent, object_key, carried, live, skipped);
+        super::merge_container_elements(&mut lent, object_key, carried, live, skipped, replace_existing);
         for (key, elements) in lent {
             Self::update_live_rows(&mut self.live_rows, false, !elements.is_empty_map());
             self.entries.insert(

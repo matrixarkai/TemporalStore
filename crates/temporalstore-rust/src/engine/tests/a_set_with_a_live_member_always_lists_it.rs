@@ -185,6 +185,7 @@ fn every_door(async_storage: bool) {
     let engine = open(dir.path(), async_storage);
     first_writes(&engine, &mut model);
     check(&engine, &model, &format!("{label}: as written"));
+    engine.write_ahead_log_store().flush(1).unwrap();
     drop(engine);
 
     // A reopen that replays the whole log.
@@ -196,6 +197,7 @@ fn every_door(async_storage: bool) {
     // A dump of what the plan selects, then a reopen from the dump and the log behind it.
     dump(&engine);
     check(&engine, &model, &format!("{label}: dumped"));
+    engine.write_ahead_log_store().flush(1).unwrap();
     drop(engine);
     let engine = open(dir.path(), async_storage);
     check(&engine, &model, &format!("{label}: reopened from a dump"));
@@ -204,6 +206,7 @@ fn every_door(async_storage: bool) {
     // A compaction that relocates every block, then a reopen.
     compact(&engine);
     check(&engine, &model, &format!("{label}: compacted"));
+    engine.write_ahead_log_store().flush(1).unwrap();
     drop(engine);
     let engine = open(dir.path(), async_storage);
     check(&engine, &model, &format!("{label}: reopened after a compaction"));
@@ -213,6 +216,7 @@ fn every_door(async_storage: bool) {
     dump(&engine);
     reclaimed += reclaim(&engine);
     check(&engine, &model, &format!("{label}: dumped and the log reclaimed"));
+    engine.write_ahead_log_store().flush(1).unwrap();
     drop(engine);
     let engine = open(dir.path(), async_storage);
     check(&engine, &model, &format!("{label}: reopened after a log reclaim"));
@@ -224,6 +228,7 @@ fn every_door(async_storage: bool) {
     reclaimed += reclaim(&engine);
     later_writes(&engine, &mut model, 5);
     check(&engine, &model, &format!("{label}: written over a compacted, dumped, reclaimed store"));
+    engine.write_ahead_log_store().flush(1).unwrap();
     drop(engine);
     let engine = open(dir.path(), async_storage);
     check(&engine, &model, &format!("{label}: final reopen"));

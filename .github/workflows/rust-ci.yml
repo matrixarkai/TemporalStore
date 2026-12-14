@@ -419,7 +419,7 @@ jobs:
             lib:engine::storage_bucket_internals::rebuilt_ref_filing_tests:::3 \
             lib:engine::feature_wal_pin_tests:::3 \
             lib:engine::recorded_map::owners::tests:::9 \
-            lib:engine::recorded_map::container_owner_cache_tests:::7 \
+            lib:engine::recorded_map::container_owner_cache_tests:::8 \
             lib:engine::recorded_map::ordinals::tests:::3 \
             lib:engine::series_state_identity_tests:::3 \
             lib:engine::index_delta_plan::tests:::3 \
@@ -465,7 +465,7 @@ jobs:
               passed_tests=$((passed_tests + 1))
             done < "/tmp/serving-buffer-checks/names-$group"
           done
-          [ "$passed_tests" = 81 ]
+          [ "$passed_tests" = 82 ]
 
       - name: Retain serving buffer execution evidence
         if: always()
