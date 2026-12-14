@@ -943,6 +943,17 @@ impl TemporalEngine {
         }
         // The same finish the delta fold runs, once over the whole fold: the carried elements
         // against the settled block index, the row refs adopted then pruned, the layouts redrawn.
+        // The old-row plant must also bypass the completing-key replacement boundary;
+        // retaining obsolete input alone is now caught by that independent boundary.
+        #[cfg(test)]
+        let fold_carried_container_elements_with_mode =
+            |state: &mut ShardState, rows: &[serde_json::Value], replace: bool| {
+                crate::engine::fold_carried_container_elements_with_mode(
+                    state,
+                    rows,
+                    replace && !KEEP_SUPERSEDED_ELEMENT_ROWS.with(std::cell::Cell::get),
+                );
+            };
         fold_carried_container_elements_with_mode(shard, &carried_container_elements, true);
         let _ = crate::engine::recorded_map::adopt_every_lookup_ref_into_its_row(shard);
         let _ = crate::engine::recorded_map::prune_row_refs_to_the_blocks_the_index_holds(shard);
