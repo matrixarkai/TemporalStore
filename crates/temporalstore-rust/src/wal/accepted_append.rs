@@ -105,6 +105,15 @@ impl AcceptedStringAppend {
         self.written.get().and_then(Option::as_ref).is_some_and(|written| written.proof.is_available())
     }
 
+    /// Avoid one remote content check per tiny frame in a large capture. The
+    /// checked frame reader remains authoritative for every excluded range.
+    pub(crate) fn prefers_written_proof(&self, candidates: usize) -> bool {
+        const SHORT_CAPTURE: usize = 32;
+        const LARGE_FRAME_BYTES: u64 = 64 * 1024;
+        (candidates <= SHORT_CAPTURE || self.length >= LARGE_FRAME_BYTES)
+            && self.has_written_proof()
+    }
+
     pub(crate) fn verify_source(&self, file: &StorageFile, offset: u64, available: u64) -> std::io::Result<bool> {
         if offset != self.offset || self.length > available { return Ok(false); }
         let Some(Some(written)) = self.written.get() else { return Ok(false); };

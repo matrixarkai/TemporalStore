@@ -235,3 +235,82 @@ fn missing_evidence_and_reopened_owners_use_the_checked_frame_reader() {
         assert!(take_outcomes_examined() > 0);
     }
 }
+
+#[test]
+fn many_small_original_ranges_use_the_checked_frame_reader() {
+    let f = Fixture::new(true);
+    for index in 0..65 { f.write(&format!("small-{index}"), index as u8); }
+    let plan = f.prepare();
+    match &plan.state {
+        PreparedDumpWalState::Frames { originals: Some(originals), .. } => {
+            assert_eq!(originals.len(), 65);
+            assert!(originals.iter().all(|(_, original)| original.has_written_proof()));
+            assert!(originals.iter().all(|(_, original)| !original.prefers_written_proof(originals.len())));
+        }
+        _ => panic!("real small appends must retain their original evidence"),
+    }
+    take_outcomes_examined();
+    assert_eq!(plan.verify_record_bindings().unwrap().unwrap().verified_frames(), 65);
+    assert_eq!(f.store.verified.load(Ordering::SeqCst), 0);
+    assert!(take_outcomes_examined() > 0);
+    for index in 0..65 { f.read(&format!("small-{index}"), index as u8); }
+}
+
+#[test]
+fn the_bulk_small_range_reader_still_refuses_actual_frame_tampering() {
+    let f = Fixture::new(true);
+    for index in 0..65 { f.write(&format!("small-{index}"), index as u8); }
+    let plan = f.prepare();
+    let (key, start, length) = f.store.written.lock().unwrap().last().unwrap().clone();
+    assert!(length > 16);
+    let path = f.store.inner.object_path(&key).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut changed = original.clone();
+    changed[(start + length / 2) as usize] ^= 1;
+    std::fs::write(&path, changed).unwrap();
+    let before = f.engine().index_log_store.dumped_wal_sequence(1).unwrap();
+    let error = plan.verify_record_bindings().err().expect("changed small frame was trusted");
+    assert_eq!(error.code, "slot_dump_invalid_wal_binding");
+    assert_eq!(f.store.verified.load(Ordering::SeqCst), 0);
+    assert_eq!(f.engine().index_log_store.dumped_wal_sequence(1).unwrap(), before);
+    assert_eq!(f.engine().wal_resident_block_count(1), 65);
+    std::fs::write(path, original).unwrap();
+    assert_eq!(f.prepare().verify_record_bindings().unwrap().unwrap().verified_frames(), 65);
+    for index in 0..65 { f.read(&format!("small-{index}"), index as u8); }
+}
+
+#[test]
+fn mixed_bulk_capture_keeps_large_original_evidence_and_checks_small_frames() {
+    let f = Fixture::new(true);
+    for index in 0..65 { f.write(&format!("small-{index}"), index as u8); }
+    let mut value = Vec::with_capacity(1 << 20);
+    let mut state = 0x4f1bbcdc12345679u64;
+    while value.len() < 1 << 20 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        value.extend_from_slice(&state.to_le_bytes());
+    }
+    assert!(f.engine().execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringSet { key: "large".into(), value: value.clone() },
+    }).status.ok);
+    let plan = f.prepare();
+    match &plan.state {
+        PreparedDumpWalState::Frames { originals: Some(originals), .. } => {
+            assert_eq!(originals.len(), 66);
+            assert!(originals.iter().all(|(_, original)| original.has_written_proof()));
+            assert_eq!(originals.iter().filter(|(_, original)| original.prefers_written_proof(originals.len())).count(), 1);
+        }
+        _ => panic!("mixed accepted frames are missing"),
+    }
+    take_outcomes_examined();
+    assert_eq!(plan.verify_record_bindings().unwrap().unwrap().verified_frames(), 66);
+    assert_eq!(f.store.verified.load(Ordering::SeqCst), 1);
+    assert!(take_outcomes_examined() > 0);
+    for index in 0..65 { f.read(&format!("small-{index}"), index as u8); }
+    let response = f.engine().execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringGet { key: "large".into() },
+    });
+    assert!(response.status.ok);
+    assert_eq!(response.response, CommandResponse::Bytes { value: Some(value) });
+}

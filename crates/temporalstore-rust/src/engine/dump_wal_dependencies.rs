@@ -725,7 +725,8 @@ impl PreparedDumpWal<'_> {
         let mut original_verified = BTreeSet::new();
         if !hash_frames {
             if let Some(mut originals) = originals {
-                originals.retain(|(_, original)| original.has_written_proof());
+                let candidates = originals.len();
+                originals.retain(|(_, original)| original.prefers_written_proof(candidates));
                 let source = leases.last().ok_or_else(|| bad("resident source lease is missing"))?;
                 if !originals.is_empty() && store.verify_original_string_appends(shard_id, &originals, source)
                     .map_err(|error| Status::error("slot_dump_invalid_wal_binding", error.to_string()))?
