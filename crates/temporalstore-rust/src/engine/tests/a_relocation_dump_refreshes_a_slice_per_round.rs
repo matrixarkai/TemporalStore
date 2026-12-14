@@ -67,15 +67,20 @@ fn round(engine: &TemporalEngine) -> crate::engine::reports::StorageLifecycleRep
 
 #[test]
 fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
+    let _physical = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let mut engine = engine_at(dir.path());
     for item in 0..KEYS {
-        assert!(engine.execute(ExecuteRequest {
+        assert!(engine.execute_durable(ExecuteRequest {
             shard_id: SHARD,
             command: Command::StringSet { key: key_at(item), value: value_for(item) },
         }).status.ok);
     }
-    let old = engine.create_bucket_dump_manifest(SHARD, Vec::<u32>::new()).expect("the dump failed");
+    let old = engine.create_bucket_dump_manifest_and_clear(SHARD, Vec::<u32>::new(), true)
+        .expect("the clearing dump failed");
+    assert!(!old.block_slab_ids.is_empty()
+        && old.block_slab_ids.iter().all(|slab| !crate::wal_record::is_wal_resident(*slab)),
+        "the relocation fixture needs real physical source slabs");
     let covered: BTreeSet<u32> = old.bucket_ids.iter().copied().collect();
     assert!(covered.len() > CAP * 2, "the dump covers {} buckets, too few for several rounds", covered.len());
     // One bucket loses its last key before the compaction: a dump must still cover it.
@@ -84,6 +89,7 @@ fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
     for item in &deleted {
         assert!(engine.execute(ExecuteRequest { shard_id: SHARD, command: Command::StringDelete { key: key_at(*item) } }).status.ok);
     }
+    engine.write_ahead_log_store().flush(SHARD).expect("commit the deleted bucket before relocation");
     // A second bucket has its block list released: still routable, and a dump must still cover it.
     let released_bucket = (0..KEYS)
         .map(|item| engine.routing_bucket_for_key(SHARD, &key_at(item)))
