@@ -10,15 +10,16 @@
 //! the values are still in the log, then again after the relocation has moved them out and a
 //! second dump and reclaim have freed the log behind them.
 //!
-//! The plant `FLOOR_IGNORES_REGISTRATIONS` makes the reclaim floor forget the registrations, so the
-//! reclaim may truncate the only copy of a value the dump left in the log; the reopen must then lose
-//! keys, or this test cannot see the floor at all.
+//! The floor plant drives the unchecked reclaim primitive without registration, durable-image or
+//! reader floors. Forgetting only registrations leaves the independent image protection intact.
+//! This deliberately unsafe arm must lose keys or refuse reload; the normal planner must preserve
+//! every key, or the oracle cannot distinguish protected reclamation from loss.
 #![allow(clippy::all)]
 use super::*;
 
 const KEYS: usize = 48;
 
-fn open(dir: &std::path::Path) -> TemporalEngine {
+fn try_open(dir: &std::path::Path) -> Option<TemporalEngine> {
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
         dir.join("cache"),
@@ -35,8 +36,11 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         load_version: 1,
         local_node_id: Some(1),
     });
-    assert!(response.status.ok, "load shard 1: {:?}", response.status);
-    engine
+    response.status.ok.then_some(engine)
+}
+
+fn open(dir: &std::path::Path) -> TemporalEngine {
+    try_open(dir).expect("load shard 1")
 }
 
 fn key(item: usize) -> String {
@@ -83,9 +87,24 @@ fn lost(engine: &TemporalEngine) -> Vec<String> {
 }
 
 fn dump_and_reclaim(engine: &TemporalEngine) -> usize {
+    let plant = crate::engine::block_in_wal::FLOOR_IGNORES_REGISTRATIONS.with(|cell| cell.replace(false));
     engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+    crate::engine::block_in_wal::FLOOR_IGNORES_REGISTRATIONS.with(|cell| cell.set(plant));
+    if plant {
+        // The fault discards every covering root. Keep the real tail-continuity rule,
+        // but bypass the planner and durable-image clamp for this counterfactual only.
+        return engine.wal_store.gc_before_sequence_unchecked(1, u64::MAX)
+            .expect("the planted primitive must run").records_removed;
+    }
     let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
     engine.apply_storage_wal_reclaim(plan).wal_records_removed
+}
+
+fn lost_after_reopen(dir: &std::path::Path) -> Vec<String> {
+    match try_open(dir) {
+        Some(engine) => lost(&engine),
+        None => (0..KEYS).map(key).collect(),
+    }
 }
 
 /// Writes, dumps and reclaims with the floor as built or planted, then reopens. Returns the keys the
@@ -110,8 +129,7 @@ fn run(plant: bool) -> Vec<String> {
             assert!(removed > 0, "the planted reclaim removed nothing, so the floor was never tested");
         }
     }
-    let reopened = open(dir.path());
-    lost(&reopened)
+    lost_after_reopen(dir.path())
 }
 
 #[test]
@@ -151,15 +169,24 @@ fn a_piece_holding_a_string_the_dump_left_is_not_dropped_as_dead() {
             write_all(&engine);
             // NON-VACUITY: the log really is in several sealed pieces.
             assert!(engine.wal_store.sealed_wal_pieces(1).len() >= 2, "the log did not roll into sealed pieces");
-            crate::wal::DEAD_PIECE_DROP_IGNORES_LIVE.with(|cell| cell.set(plant));
             dump_and_reclaim(&engine);
+            assert!(engine.wal_store.sealed_wal_piece_live_values(1).iter().any(|(_, live)| *live > 0),
+                "the isolated sealed-piece pass needs a piece with a live value");
+            crate::wal::DEAD_PIECE_DROP_IGNORES_LIVE.with(|cell| cell.set(plant));
+            // Isolate the sealed-piece live guard from the planner's independent
+            // durable-image floor. Both arms use the same supplied frontier.
+            let (dropped, _) = engine.wal_store
+                .drop_sealed_pieces_with_no_live_value(1, u64::MAX)
+                .expect("sealed-piece liveness pass must run");
+            if plant {
+                assert!(dropped > 0, "the planted sealed-piece pass removed nothing");
+            }
             crate::wal::DEAD_PIECE_DROP_IGNORES_LIVE.with(|cell| cell.set(false));
             if !plant {
                 assert_eq!(engine.wal_resident_block_count(1), KEYS, "the dump moved strings out of the log");
             }
         }
-        let reopened = open(dir.path());
-        lost(&reopened)
+        lost_after_reopen(dir.path())
     };
     let planted = run(true);
     assert!(!planted.is_empty(), "the plant lost no key, so this test cannot see the dead-piece drop");

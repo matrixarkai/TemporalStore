@@ -1470,6 +1470,12 @@ fn trim_floor(
     readers: Option<&GroupCommitCoordinator>,
     shard: ShardId,
 ) -> Option<u64> {
+    // The isolated loss oracle must forget durable-image and reader floors too;
+    // forgetting live registrations alone leaves an independent protection intact.
+    #[cfg(test)]
+    if crate::engine::block_in_wal::FLOOR_IGNORES_REGISTRATIONS.with(std::cell::Cell::get) {
+        return None;
+    }
     if block_retention_floor_is_unknown(inner, shard) {
         return Some(0);
     }
@@ -5328,6 +5334,21 @@ impl LocalWriteAheadLogStore {
         // The final check also covers leases that changed while that I/O ran.
         // Hold the selected retention lock through the namespace transition.
         let readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+        #[cfg(test)]
+        struct PlantedReaderFloor<G> { _guard: G, reported: Option<u64> }
+        #[cfg(test)]
+        impl<G> PlantedReaderFloor<G> {
+            fn floor(&self) -> Option<u64> { self.reported }
+        }
+        #[cfg(test)]
+        let readers = PlantedReaderFloor {
+            reported: if crate::engine::block_in_wal::FLOOR_IGNORES_REGISTRATIONS.with(std::cell::Cell::get) {
+                None
+            } else {
+                readers.floor()
+            },
+            _guard: readers,
+        };
         if readers.floor().is_some_and(|floor| plan.effective_retain > floor) {
             drop(readers);
             let _ = crate::served_storage::remove(&temp_path);
