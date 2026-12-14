@@ -13022,7 +13022,7 @@ fn the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image() {
         assert!(!item.deleted);
         assert!(item.entry.as_ref().is_some_and(|entry| entry.length() > 0));
         assert_eq!(record.key_states, vec![serde_json::json!({"key":key})]);
-        payload_bytes += crate::index_log::encode_index_payload(record).unwrap().len();
+        payload_bytes += crate::index_log::encode_index_payload(&record).unwrap().len();
     }).expect("read the actual completing bucket records");
     assert_eq!(actual, expected);
     assert!(payload_bytes > 0);
