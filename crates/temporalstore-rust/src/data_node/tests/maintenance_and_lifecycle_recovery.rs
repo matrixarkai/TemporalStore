@@ -13218,6 +13218,16 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
         },
     });
     assert!(response.status.ok, "{:?}", response.status);
+    // Recovery reads committed records, not this engine's pending append buffer.
+    let wal = engine.write_ahead_log_store();
+    let flushed = wal.flush(1).expect("commit the TTL seed before recovery");
+    let (records, truncated) = wal.scan_bounded(1, 0, u64::MAX, u64::MAX)
+        .expect("read the committed TTL seed");
+    assert!(!truncated);
+    assert_eq!(records.len(), 1, "the recovery fixture needs one persisted TTL write");
+    let record = crate::wal::decode_wal_line(&records[0].1).expect("decode the TTL seed");
+    assert_eq!(record.sequence, flushed.last_sequence);
+    assert_eq!(record.shard_id, 1);
     let watermark = engine.test_publish_recovering_shard(1);
     assert!(engine.shard_is_recovering(1), "the fixture must park the shard mid-recovery");
     let runtime = DataNodeRuntime::new_without_workers_with_options(
