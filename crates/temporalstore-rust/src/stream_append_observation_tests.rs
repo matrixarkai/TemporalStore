@@ -10,6 +10,8 @@ type Hook = Arc<Mutex<Option<Box<dyn FnOnce() -> HookFuture + Send>>>>;
 struct ObservingStore {
     inner: Arc<FileObjectStore>,
     hook: Hook,
+    provide_proof: bool,
+    fail_after_append: AtomicBool,
 }
 
 struct OriginalRange {
@@ -45,8 +47,15 @@ impl ObjectStore for ObservingStore {
         self.inner.append_blob(key, bytes).await
     }
     async fn append_blob_with_proof(&self, key: &str, bytes: Bytes) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        if !self.provide_proof {
+            let receipt = self.inner.append_blob(key, bytes).await?;
+            return Ok(ObservedAppendBlob { receipt, proof: None });
+        }
         let checksum = crate::checksum::crc32c(&bytes);
         let receipt = self.inner.append_blob(key, bytes).await?;
+        if self.fail_after_append.swap(false, Ordering::AcqRel) {
+            return Err(ObjectStoreError::Io(io::Error::other("injected lost append reply")));
+        }
         let proof = Arc::new(OriginalRange {
             inner: self.inner.clone(), key: key.to_owned(), start: receipt.start_offset,
             length: receipt.bytes_written, checksum, hook: self.hook.clone(),
@@ -70,11 +79,17 @@ struct Fixture {
 
 impl Fixture {
     fn new(batched: bool) -> Self {
+        Self::with_proof(batched, true)
+    }
+
+    fn with_proof(batched: bool, provide_proof: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("stream");
         let store = Arc::new(ObservingStore {
             inner: Arc::new(FileObjectStore::new(dir.path().join("objects"))),
             hook: Arc::new(Mutex::new(None)),
+            provide_proof,
+            fail_after_append: AtomicBool::new(false),
         });
         let backend: Arc<dyn ObjectStore> = store.clone();
         if batched {
@@ -119,7 +134,7 @@ fn original_range_survives_later_append_and_rename_but_not_foreign_handles() {
 fn fresh_verification_refuses_changed_original_bytes() {
     let f = Fixture::new(false);
     let (file, proof) = f.append();
-    let path = f.store.inner.object_path(&proof.stream.object_key(proof.evidence.object)).unwrap();
+    let path = f.store.inner.object_path(&proof.stream.object_key(proof.evidence().unwrap().object)).unwrap();
     let mut bytes = fs::read(&path).unwrap();
     let original = bytes.clone();
     bytes[7] ^= 1;
@@ -172,9 +187,84 @@ fn local_and_batched_writes_keep_fallback_without_claiming_proof() {
     let local = open_append(dir.path().join("local")).unwrap();
     assert!(local.write_all_at_with_proof(b"local", 0).unwrap().is_none());
     assert_eq!(fs::read(dir.path().join("local")).unwrap(), b"local");
+    let f = Fixture::with_proof(true, false);
+    let file = open_append(f.root.join("wal")).unwrap();
+    let pending = file.write_all_at_with_proof(b"buffered", 0).unwrap().unwrap();
+    assert!(!pending.is_available());
+    assert!(!pending.verify(&file, 0, 8).unwrap());
+    file.sync_data().unwrap();
+    assert!(!pending.is_available());
+    assert!(!pending.verify(&file, 0, 8).unwrap());
+    assert_eq!(read(f.root.join("wal")).unwrap(), b"buffered");
+}
+
+#[test]
+fn batched_observations_resolve_only_after_the_actual_flush_and_keep_individual_ranges() {
     let f = Fixture::new(true);
     let file = open_append(f.root.join("wal")).unwrap();
-    assert!(file.write_all_at_with_proof(b"buffered", 0).unwrap().is_none());
+    let first = file.write_all_at_with_proof(b"first", 0).unwrap().unwrap();
+    file.write_all_at(b"-gap", 5).unwrap();
+    let second = file.write_all_at_with_proof(b"second", 9).unwrap().unwrap();
+    assert!(!first.is_available() && !second.is_available());
+    assert!(!first.verify(&file, 0, 5).unwrap());
     file.sync_data().unwrap();
-    assert_eq!(read(f.root.join("wal")).unwrap(), b"buffered");
+    assert!(first.is_available() && second.is_available());
+    assert!(first.verify(&file, 0, 5).unwrap());
+    assert!(second.verify(&file, 9, 6).unwrap());
+    assert!(!first.verify(&file, 9, 6).unwrap());
+    assert!(!second.verify(&file, 0, 5).unwrap());
+    assert_eq!(served_storage_root_counters(&f.root).unwrap().append_requests, 1);
+    assert_eq!(read(f.root.join("wal")).unwrap(), b"first-gapsecond");
+}
+
+#[test]
+fn batched_observation_rechecks_real_bytes_after_each_verification() {
+    let f = Fixture::new(true);
+    let (file, proof) = f.append();
+    assert!(!proof.is_available());
+    file.sync_data().unwrap();
+    assert!(proof.verify(&file, 0, 15).unwrap());
+    let path = f.store.inner.object_path(&proof.stream.object_key(proof.evidence().unwrap().object)).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut changed = original.clone();
+    changed[7] ^= 1;
+    fs::write(&path, changed).unwrap();
+    assert!(proof.verify(&file, 0, 15).is_err());
+    fs::write(&path, original).unwrap();
+    assert!(proof.verify(&file, 0, 15).unwrap());
+    file.set_len(5).unwrap();
+    assert!(!proof.verify(&file, 0, 15).unwrap());
+}
+
+#[test]
+fn batched_threshold_flush_certifies_the_original_operation_without_an_extra_append() {
+    let f = Fixture::new(true);
+    let file = open_append(f.root.join("wal")).unwrap();
+    let payload = vec![7u8; COMMIT_BATCH_BYTES];
+    let proof = file.write_all_at_with_proof(&payload, 0).unwrap().unwrap();
+    assert!(proof.is_available());
+    assert!(proof.verify(&file, 0, payload.len() as u64).unwrap());
+    let before = served_storage_root_counters(&f.root).unwrap();
+    assert_eq!(before.append_requests, 1);
+    file.sync_data().unwrap();
+    assert_eq!(served_storage_root_counters(&f.root).unwrap(), before);
+    assert_eq!(read(f.root.join("wal")).unwrap(), payload);
+}
+
+#[test]
+fn failed_batch_reply_does_not_certify_bytes_even_when_the_backend_received_them() {
+    let f = Fixture::new(true);
+    let (file, proof) = f.append();
+    f.store.fail_after_append.store(true, Ordering::Release);
+    let error = file.sync_data().unwrap_err();
+    assert!(error.to_string().contains("injected lost append reply"), "{error}");
+    let object = {
+        let directory = proof.stream.lock();
+        directory.files.get(&proof.file).unwrap().extents.last().unwrap().object
+    };
+    let path = f.store.inner.object_path(&proof.stream.object_key(object)).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"accepted-record");
+    assert!(!proof.is_available());
+    assert!(proof.evidence().is_none());
+    assert!(!matches!(proof.verify(&file, 0, 15), Ok(true)));
 }

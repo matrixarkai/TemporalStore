@@ -102,7 +102,7 @@ impl AcceptedStringAppend {
     /// The caller must keep its original same-shard WAL lease and join the
     /// normal commit barrier. This only checks original content and mapping.
     pub(crate) fn has_written_proof(&self) -> bool {
-        matches!(self.written.get(), Some(Some(_)))
+        self.written.get().and_then(Option::as_ref).is_some_and(|written| written.proof.is_available())
     }
 
     pub(crate) fn verify_source(&self, file: &StorageFile, offset: u64, available: u64) -> std::io::Result<bool> {

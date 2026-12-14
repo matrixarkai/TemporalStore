@@ -285,7 +285,7 @@ impl StorageFile {
             self.write_all_at(bytes, offset)?;
             return Ok(None);
         };
-        if handle.served.batched || bytes.is_empty() {
+        if bytes.is_empty() {
             self.write_all_at(bytes, offset)?;
             return Ok(None);
         }
@@ -294,10 +294,24 @@ impl StorageFile {
         if offset != handle.served.len_of(handle.file) {
             return Err(invalid("an object is written only at its end"));
         }
+        if handle.served.batched {
+            handle.served.check_fence()?;
+            let end = offset.checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid("an append range overflowed"))?;
+            let pending = Arc::new(std::sync::OnceLock::new());
+            handle.served.append_under_gate(handle.file, bytes, Some(Arc::downgrade(&pending)))?;
+            return Ok(Some(StreamAppendProof {
+                stream: handle.served.clone(), file: handle.file,
+                start: offset, end,
+                evidence: StreamAppendEvidence::Pending(pending),
+            }));
+        }
         let (_, evidence) = handle.served.append_now_receipt(
             handle.file, Bytes::copy_from_slice(bytes), false, true)?;
         Ok(evidence.map(|evidence| StreamAppendProof {
-            stream: handle.served.clone(), file: handle.file, evidence,
+            stream: handle.served.clone(), file: handle.file,
+            start: evidence.start, end: evidence.end,
+            evidence: StreamAppendEvidence::Published(Arc::new(evidence)),
         }))
     }
 
@@ -946,48 +960,69 @@ struct AppendEvidence {
     proof: Arc<dyn AppendRangeProof>,
 }
 
+type PendingAppendEvidence = std::sync::OnceLock<Option<Arc<AppendEvidence>>>;
+
+enum StreamAppendEvidence {
+    Published(Arc<AppendEvidence>),
+    Pending(Arc<PendingAppendEvidence>),
+}
+
 /// Same-operation content evidence bound to the actual file and extent. It is
 /// not a replacement for the WAL reader lease or conditional Index completion.
 pub(crate) struct StreamAppendProof {
     stream: Arc<ServedRoot>,
     file: u64,
-    evidence: AppendEvidence,
+    start: u64,
+    end: u64,
+    evidence: StreamAppendEvidence,
 }
 
 impl StreamAppendProof {
+    fn evidence(&self) -> Option<&AppendEvidence> {
+        match &self.evidence {
+            StreamAppendEvidence::Published(evidence) => Some(evidence.as_ref()),
+            StreamAppendEvidence::Pending(pending) => pending.get()?.as_deref(),
+        }
+    }
+
+    pub(crate) fn is_available(&self) -> bool {
+        self.evidence().is_some()
+    }
+
     pub(crate) fn verify(&self, source: &StorageFile, offset: u64, length: u64) -> io::Result<bool> {
         self.stream.check_fence()?;
         let Handle::Object(handle) = &source.0 else { return Ok(false); };
+        let Some(evidence) = self.evidence() else { return Ok(false); };
         if !Arc::ptr_eq(&handle.served, &self.stream) || handle.file != self.file
-            || length == 0 || offset < self.evidence.start
+            || length == 0 || offset < self.start || offset < evidence.start
         {
             return Ok(false);
         }
-        let Some(end) = offset.checked_add(length).filter(|end| *end <= self.evidence.end) else {
+        let Some(end) = offset.checked_add(length).filter(|end| *end <= self.end && *end <= evidence.end) else {
             return Ok(false);
         };
-        if !self.maps(offset, end) { return Ok(false); }
-        let Some(object_offset) = self.evidence.object_start.checked_add(offset - self.evidence.start) else {
+        if !self.maps(evidence, offset, end) { return Ok(false); }
+        let Some(object_offset) = evidence.object_start.checked_add(offset - evidence.start) else {
             return Ok(false);
         };
-        let proof = self.evidence.proof.clone();
-        let key = self.stream.object_key(self.evidence.object);
+        let proof = evidence.proof.clone();
+        let key = self.stream.object_key(evidence.object);
         let verified = self.stream.call(move |_store| async move {
             proof.verify(&key, object_offset, length).await
         })?;
         self.stream.check_fence()?;
-        Ok(verified && self.maps(offset, end))
+        Ok(verified && self.maps(evidence, offset, end))
     }
 
-    fn maps(&self, offset: u64, end: u64) -> bool {
+    fn maps(&self, evidence: &AppendEvidence, offset: u64, end: u64) -> bool {
         let directory = self.stream.lock();
         let Some(state) = directory.files.get(&self.file) else { return false; };
         let mut start = 0u64;
         for extent in &state.extents {
             let Some(stop) = start.checked_add(extent.len) else { return false; };
             if offset >= start && end <= stop {
-                return extent.object == self.evidence.object
-                    && self.evidence.object_start.checked_add(offset - self.evidence.start) == Some(offset - start);
+                return extent.object == evidence.object
+                    && evidence.object_start.checked_add(offset - evidence.start) == Some(offset - start);
             }
             start = stop;
         }
@@ -995,15 +1030,21 @@ impl StreamAppendProof {
     }
 }
 
+#[derive(Default)]
+struct HeldBuffer {
+    bytes: BytesMut,
+    observations: Vec<std::sync::Weak<PendingAppendEvidence>>,
+}
+
 enum HeldAppend {
-    Buffered(BytesMut),
+    Buffered(HeldBuffer),
     InFlight(Bytes),
 }
 
 impl HeldAppend {
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Buffered(bytes) => bytes,
+            Self::Buffered(held) => &held.bytes,
             Self::InFlight(bytes) => bytes,
         }
     }
@@ -1827,7 +1868,18 @@ impl ServedRoot {
         self.check_fence()?;
         let gate = self.append_gate(file);
         let _turn = gate.lock().expect("served append gate");
+        self.append_under_gate(file, bytes, None)
+    }
+
+    /// The caller owns this file's existing append gate. No callback runs under unwritten.
+    fn append_under_gate(
+        &self,
+        file: u64,
+        bytes: &[u8],
+        observation: Option<std::sync::Weak<PendingAppendEvidence>>,
+    ) -> io::Result<u64> {
         if !self.batched {
+            debug_assert!(observation.is_none());
             return self.append_now(file, Bytes::copy_from_slice(bytes), false);
         }
         if !self.lock().files.contains_key(&file) {
@@ -1836,12 +1888,15 @@ impl ServedRoot {
         let full = {
             let mut unwritten = self.unwritten();
             let HeldAppend::Buffered(held) = unwritten.entry(file)
-                .or_insert_with(|| HeldAppend::Buffered(BytesMut::new()))
+                .or_insert_with(|| HeldAppend::Buffered(HeldBuffer::default()))
             else {
                 unreachable!("the append gate serializes buffering and flushing");
             };
-            held.extend_from_slice(bytes);
-            held.len() >= COMMIT_BATCH_BYTES
+            held.bytes.extend_from_slice(bytes);
+            if let Some(observation) = observation {
+                held.observations.push(observation);
+            }
+            held.bytes.len() >= COMMIT_BATCH_BYTES
         };
         #[cfg(test)]
         let full = full || plants::armed(&plants::PLANT_WRITE_EVERY_APPEND);
@@ -1880,18 +1935,25 @@ impl ServedRoot {
     }
 
     fn flush_under_gate(&self, file: u64) -> io::Result<()> {
-        let payload = {
+        let (payload, observations) = {
             let mut unwritten = self.unwritten();
             let Some(HeldAppend::Buffered(held)) = unwritten.get_mut(&file) else {
                 return Ok(());
             };
-            let payload = std::mem::take(held).freeze();
+            let payload = std::mem::take(&mut held.bytes).freeze();
+            let observations = std::mem::take(&mut held.observations);
             // Readers can still see the buffered tail until the durable extent advances.
             unwritten.insert(file, HeldAppend::InFlight(payload.clone()));
-            payload
+            (payload, observations)
         };
-        match self.append_now(file, payload, true) {
-            Ok(_) => {
+        match self.append_now_receipt(file, payload, true, !observations.is_empty()) {
+            Ok((_, evidence)) => {
+                let evidence = evidence.map(Arc::new);
+                for observation in observations {
+                    if let Some(pending) = observation.upgrade() {
+                        let _ = pending.set(evidence.clone());
+                    }
+                }
                 self.count(|c| &c.sync_writes, 1);
                 Ok(())
             }

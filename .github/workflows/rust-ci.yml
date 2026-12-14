@@ -579,6 +579,10 @@ jobs:
             served_storage::stream_append_observation_tests::producer_read_is_off_directory_lock_and_rechecks_mapping_afterward \
             served_storage::stream_append_observation_tests::known_fence_before_or_during_verification_is_not_accepted \
             served_storage::stream_append_observation_tests::local_and_batched_writes_keep_fallback_without_claiming_proof \
+            served_storage::stream_append_observation_tests::batched_observations_resolve_only_after_the_actual_flush_and_keep_individual_ranges \
+            served_storage::stream_append_observation_tests::batched_observation_rechecks_real_bytes_after_each_verification \
+            served_storage::stream_append_observation_tests::batched_threshold_flush_certifies_the_original_operation_without_an_extra_append \
+            served_storage::stream_append_observation_tests::failed_batch_reply_does_not_certify_bytes_even_when_the_backend_received_them \
             engine::dump_wal_dependencies::accepted_append_tests::accepted_string_binding_uses_fresh_original_evidence_after_a_later_write \
             engine::dump_wal_dependencies::accepted_append_tests::accepted_string_binding_refuses_changed_original_bytes_without_publication \
             engine::dump_wal_dependencies::accepted_append_tests::unavailable_first_append_does_not_decode_later_original_frames \
@@ -595,7 +599,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 9 ]
+          [ "$passed_tests" = 13 ]
 
       - name: Retain stream and accepted append execution evidence
         if: always()
