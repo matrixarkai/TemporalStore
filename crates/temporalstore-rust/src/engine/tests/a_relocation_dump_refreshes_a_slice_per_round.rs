@@ -70,12 +70,37 @@ fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
     let _physical = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let mut engine = engine_at(dir.path());
-    for item in 0..KEYS {
-        assert!(engine.execute_durable(ExecuteRequest {
-            shard_id: SHARD,
-            command: Command::StringSet { key: key_at(item), value: value_for(item) },
-        }).status.ok);
+    let emptied = engine.routing_bucket_for_key(SHARD, &key_at(0));
+    let released_bucket = (0..KEYS)
+        .map(|item| engine.routing_bucket_for_key(SHARD, &key_at(item)))
+        .find(|bucket| *bucket != emptied)
+        .expect("a second bucket");
+    // A released bucket retains its original page. Give it its own slab so it cannot
+    // keep every other key's source slab live after those keys have been relocated.
+    for released_phase in [false, true] {
+        if released_phase {
+            engine.block_store.roll_slab_for_shard(SHARD).unwrap();
+        }
+        for item in (0..KEYS).filter(|item|
+            (engine.routing_bucket_for_key(SHARD, &key_at(*item)) == released_bucket) == released_phase)
+        {
+            assert!(engine.execute_durable(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::StringSet { key: key_at(item), value: value_for(item) },
+            }).status.ok);
+        }
     }
+    let released_source_slabs: BTreeSet<u64> = (0..KEYS)
+        .filter(|item| engine.routing_bucket_for_key(SHARD, &key_at(*item)) == released_bucket)
+        .map(|item| engine.string_block_address(SHARD, &key_at(item))
+            .expect("a seeded released-bucket page").block_slab_id())
+        .collect();
+    assert!(!released_source_slabs.is_empty());
+    assert!((0..KEYS)
+        .filter(|item| engine.routing_bucket_for_key(SHARD, &key_at(*item)) != released_bucket)
+        .all(|item| !released_source_slabs.contains(&engine.string_block_address(SHARD, &key_at(item))
+            .expect("a seeded drainable page").block_slab_id())),
+        "the released bucket must not share a source slab with the drainable keys");
     let old = engine.create_bucket_dump_manifest_and_clear(SHARD, Vec::<u32>::new(), true)
         .expect("the clearing dump failed");
     assert!(!old.block_slab_ids.is_empty()
@@ -84,25 +109,30 @@ fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
     let covered: BTreeSet<u32> = old.bucket_ids.iter().copied().collect();
     assert!(covered.len() > CAP * 2, "the dump covers {} buckets, too few for several rounds", covered.len());
     // One bucket loses its last key before the compaction: a dump must still cover it.
-    let emptied = engine.routing_bucket_for_key(SHARD, &key_at(0));
     let deleted: BTreeSet<usize> = (0..KEYS).filter(|item| engine.routing_bucket_for_key(SHARD, &key_at(*item)) == emptied).collect();
     for item in &deleted {
         assert!(engine.execute(ExecuteRequest { shard_id: SHARD, command: Command::StringDelete { key: key_at(*item) } }).status.ok);
     }
     engine.write_ahead_log_store().flush(SHARD).expect("commit the deleted bucket before relocation");
     // A second bucket has its block list released: still routable, and a dump must still cover it.
-    let released_bucket = (0..KEYS)
-        .map(|item| engine.routing_bucket_for_key(SHARD, &key_at(item)))
-        .find(|bucket| *bucket != emptied)
-        .expect("a second bucket");
     let (released, _blocks, refused) = engine.release_bucket_index_blocks(SHARD, vec![released_bucket]);
     assert!(released > 0 && refused == 0,
         "bucket {released_bucket} was not released (released {released}, refused {refused}), so that case did not happen");
-    let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter().collect();
+    let drain: BTreeSet<u64> = engine.block_store.slab_ids().unwrap().into_iter()
+        .filter(|slab| !released_source_slabs.contains(slab)).collect();
     engine.block_store.roll_slab_for_shard(SHARD).unwrap();
     engine.compact_shard_blocks_draining_sliced(SHARD, drain.clone(), 200).expect("the compaction failed");
     let vacated: BTreeSet<u64> = drain.iter().copied().filter(|slab| old.block_slab_ids.contains(slab)).collect();
     assert!(!vacated.is_empty(), "no vacated slab is named by the dump, so this measures nothing");
+    let after_compaction = engine.storage_lifecycle_plan(crate::engine::reports::StorageLifecycleRequest {
+        shard_id: SHARD,
+        max_dump_buckets_per_round: CAP,
+        ..crate::engine::reports::StorageLifecycleRequest::default()
+    });
+    assert!(vacated.iter().all(|slab| after_compaction.stale_block_slab_ids.contains(slab)),
+        "the source slabs must actually be vacated before the refresh starts: {after_compaction:?}");
+    assert!(after_compaction.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"),
+        "the real planner must request a relocation refresh: {after_compaction:?}");
 
     let no_progress_before = crate::engine::relocation_dump_rounds_without_progress();
     let limit = covered.len().div_ceil(CAP) + 1;
