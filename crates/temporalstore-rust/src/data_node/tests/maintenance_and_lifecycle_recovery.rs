@@ -13255,7 +13255,7 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
         command: Command::StringSetEx {
             key: "due-after-recovery".to_string(),
             value: vec![b'v'; 32],
-            ttl_ms: 200,
+            ttl_ms: 2000,
         },
     });
     assert!(response.status.ok, "{:?}", response.status);
@@ -13269,6 +13269,9 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
     let record = crate::wal::decode_wal_line(&records[0].1).expect("decode the TTL seed");
     assert_eq!(record.sequence, flushed.last_sequence);
     assert_eq!(record.shard_id, 1);
+    assert!(record.outcomes.iter().any(|item| {
+        item.object_key == "due-after-recovery" && item.ttl.is_some()
+    }), "the persisted seed must carry its TTL");
     let watermark = engine.test_publish_recovering_shard(1);
     assert!(engine.shard_is_recovering(1), "the fixture must park the shard mid-recovery");
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -13284,7 +13287,14 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
     assert_eq!(declined.expired_records_removed, 0);
 
     runtime.inner.engine.test_finish_recovery(1, watermark);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let recovered = runtime.inner.engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "due-after-recovery".to_string() },
+    });
+    assert!(recovered.status.ok, "{:?}", recovered.status);
+    assert_eq!(recovered.response, CommandResponse::Bytes { value: Some(vec![b'v'; 32]) },
+        "recovery must restore the TTL seed before expiry is exercised");
+    std::thread::sleep(std::time::Duration::from_millis(2200));
     let own = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
     assert_eq!(
         own.expired_records_removed, 1,

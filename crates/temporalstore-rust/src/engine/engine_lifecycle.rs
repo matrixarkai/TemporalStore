@@ -4463,20 +4463,33 @@ impl TemporalEngine {
     pub(crate) fn test_publish_recovering_shard(&self, shard_id: ShardId) -> u64 {
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
-        // As `load_shard_with`: no dump manifest is installed on load.
-        let installed_manifest_watermark: Option<u64> = None;
-        let loaded = self.load_index(shard_id, self.eager_cache_warm());
-        let replay_watermark = match installed_manifest_watermark {
-            Some(manifest_watermark) => manifest_watermark,
-            None => match &loaded {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+            let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
+            self.block_store.adopt_shard_slabs(shard_id, slabs).map(|_| ()).map_err(|error| {
+                Status::error("slab_catalog_refused", format!(
+                    "shard {shard_id} cannot adopt the slabs its meta lists: {error}",
+                ))
+            })
+        };
+        let (loaded, replay_watermark, _catalog, _wal_proof) = if wal_single_barrier() {
+            self.load_durable_index_with_prepared_catalog(
+                shard_id, self.eager_cache_warm(), prepare_catalog,
+            ).expect("durable recovery base should load in test")
+        } else {
+            let (loaded, catalog) = self.load_index_with_prepared_catalog(
+                shard_id, self.eager_cache_warm(), prepare_catalog,
+            ).expect("recovery base should load in test");
+            let watermark = match &loaded {
                 None => 0,
                 Some(state) => state
                     .applied_wal_sequence
                     .unwrap_or_else(|| self.wal_store.stats(shard_id).last_sequence),
-            },
+            };
+            (loaded, watermark, catalog, None)
         };
         let mut state = loaded.unwrap_or_default();
         promote_model_maps_to_bucket_index_authority(shard_id, &mut state, 0, u32::MAX);
+        crate::engine::storage_bucket_internals::seed_block_slab_live(&mut state);
         self.infos.write().expect("info lock poisoned").insert(
             shard_id,
             ShardInfo {
@@ -4512,8 +4525,11 @@ impl TemporalEngine {
     /// `load_shard_with`'s tail does.
     #[cfg(test)]
     pub(crate) fn test_finish_recovery(&self, shard_id: ShardId, watermark: u64) {
+        self.rehydrate_wal_resident_blocks(shard_id)
+            .expect("resident recovery bindings should load in test");
         self.replay_wal_into_shard(shard_id, watermark)
             .expect("wal replay should succeed in test");
+        self.wal_store.seed_undumped_from_sequence(shard_id, watermark);
         if let Some(info) = self
             .infos
             .write()
