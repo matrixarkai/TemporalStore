@@ -603,6 +603,47 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Local read capture checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            wal::dump_cold_capture_tests::a_same_stream_append_completes_before_a_cold_open_continues \
+            wal::dump_cold_capture_tests::a_roll_during_cold_open_rechecks_the_generation_and_reads_the_old_records \
+            wal::dump_cold_capture_tests::an_active_rewrite_during_cold_open_preserves_the_leased_suffix \
+            wal::dump_cold_capture_tests::a_cold_capture_never_extends_to_a_concurrent_append \
+            wal::dump_cold_capture_tests::a_corrupt_frame_is_still_refused_after_a_cold_open \
+            wal::dump_cold_capture_tests::a_warm_descriptor_cache_keeps_the_existing_guarded_path
+          do
+            log="/tmp/local-read-capture-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload local read capture check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-read-capture-checks
+          path: /tmp/local-read-capture-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Bounded frame buffer reuse checks
         timeout-minutes: 30
         run: |

@@ -4771,6 +4771,66 @@ impl LocalWriteAheadLogStore {
         })
     }
 
+    fn capture_dump_frames_without_open_hold(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        _lease: &WriteAheadLogReadLease,
+        flush_pending: bool,
+    ) -> Result<(Vec<LogFrameSpan>, usize, floor::WalFloor), WriteAheadLogError> {
+        // Both callers validate and keep borrowing the actual same-stream source lease.
+        // Only a warm local writer with no idle descriptors takes the detached path.
+        let replacement = point_readers::Cache::with_budget(self.inner.reader_budget.clone());
+        let snapshot = {
+            let mut inner = if flush_pending { writer.lock_inner() } else { writer.lock_inner_raw() };
+            let known = inner.base_by_shard.get(&shard_id).copied()
+                .zip(inner.verified_len_by_shard.get(&shard_id).copied())
+                .filter(|((_, header), end)| end >= header)
+                .filter(|_| inner.append_lock_by_shard.contains_key(&shard_id));
+            if writer.served_at_open || crate::served_storage::is_served(&inner.root)
+                || !inner.point_readers.readers_empty() || known.is_none()
+            {
+                let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, log_ids)?;
+                return Ok((spans, captured, inner.floor));
+            }
+            let (base, end) = known.unwrap();
+            let Some(limit) = base.0.checked_add(end - base.1) else {
+                let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, log_ids)?;
+                return Ok((spans, captured, inner.floor));
+            };
+            let epoch = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0);
+            let root = inner.root.clone();
+            let cache = std::mem::replace(&mut inner.point_readers, replacement);
+            (root, cache, base, end, limit, epoch)
+        };
+        let (root, mut cache, base, end, limit, epoch) = snapshot;
+        let mut prepared = open_dump_frames_cached(&root, &mut cache, shard_id, log_ids, base.0, Some(limit));
+        let mut cache = Some(cache);
+        let (accepted, displaced) = {
+            let mut inner = writer.lock_inner_raw();
+            let unchanged = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0) == epoch
+                && inner.base_by_shard.get(&shard_id).copied() == Some(base)
+                && inner.verified_len_by_shard.get(&shard_id).is_some_and(|now| *now >= end)
+                && inner.append_lock_by_shard.contains_key(&shard_id)
+                && !crate::served_storage::is_served(&inner.root);
+            // Never displace a cache that a concurrent reader has populated.
+            let displaced = if unchanged && inner.point_readers.is_empty() {
+                Some(std::mem::replace(&mut inner.point_readers, cache.take().unwrap()))
+            } else { None };
+            (unchanged.then(|| prepared.take()).flatten()
+                .map(|(spans, captured)| (spans, captured, inner.floor)), displaced)
+        };
+        // Directory storage and any rejected descriptors die outside the writer.
+        drop(cache);
+        drop(displaced);
+        if let Some(accepted) = accepted { return Ok(accepted); }
+        drop(prepared);
+        let mut inner = writer.lock_inner_raw();
+        let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, log_ids)?;
+        Ok((spans, hits.len(), inner.floor))
+    }
+
     /// Check original same-call evidence against captured file extents. A missing
     /// capability keeps the ordinary reader; failed verification remains an error.
     pub(crate) fn verify_original_string_appends(
@@ -4792,13 +4852,8 @@ impl LocalWriteAheadLogStore {
         while at < originals.len() {
             let chunk = &originals[at..at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(originals.len())];
             let ids: Vec<_> = chunk.iter().map(|(id, _)| *id).collect();
-            let (mut spans, captured, floor) = {
-                // Every selected token already has a written range. Later buffered
-                // appends need not be written merely to inspect this captured prefix.
-                let mut inner = writer.lock_inner_raw();
-                let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, &ids)?;
-                (spans, captured, inner.floor)
-            };
+            let (mut spans, captured, floor) = self.capture_dump_frames_without_open_hold(
+                &writer, shard_id, &ids, lease, false)?;
             if captured == 0 || captured > chunk.len() { return Ok(false); }
             for (log_id, original) in &chunk[..captured] {
                 if floor.hides_log_id(*log_id) || !original.covered_by(self, shard_id, *log_id, lease) {
@@ -4823,7 +4878,7 @@ impl LocalWriteAheadLogStore {
 
     /// Visit ordered captured frames with one payload resident at a time. An existing
     /// same-shard source lease remains borrowed throughout. Reuse only descriptors
-    /// already opened under the writer, and never extend their captured extents.
+    /// qualified against the selected writer, and never extend their captured extents.
     pub(crate) fn visit_frames_with_ends<E>(
         &self,
         shard_id: ShardId,
@@ -4865,12 +4920,9 @@ impl LocalWriteAheadLogStore {
             while at < log_ids.len() {
                 let admitted = at;
                 let end = at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(log_ids.len());
-                let (mut spans, captured, floor) = {
-                    let mut inner = writer.lock_inner();
-                    let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, &log_ids[at..end])
-                        .map_err(FrameVisitError::Read)?;
-                    (spans, captured, inner.floor)
-                };
+                let (mut spans, captured, floor) = self.capture_dump_frames_without_open_hold(
+                    &writer, shard_id, &log_ids[at..end], lease, true)
+                    .map_err(FrameVisitError::Read)?;
                 #[cfg(test)]
                 after_log_frames_opened();
                 while at < log_ids.len() {
@@ -5908,6 +5960,8 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         frontier: u64,
     ) -> Result<(usize, u64), WriteAheadLogError> {
+        let Some(writer) = self.existing_shard_writer(shard_id) else { return Ok((0, 0)); };
+        let Some(_collection) = GcRunning::begin(writer.coordinator.clone()) else { return Ok((0, 0)); };
         let root = self.inner.root.clone();
         let paths = wal_segment_pieces(&root, shard_id)
             .into_iter()
@@ -5940,11 +5994,17 @@ impl LocalWriteAheadLogStore {
             // The piece's own name from the listing; a piece gone since the listing stops the walk,
             // so nothing after it can go out of order.
             let Some(path) = paths.get(&piece.base) else { break };
+            // A captured source may outlive its last registered value. Recheck
+            // its actual same-stream lease at the unlink, not a prior plan's cut.
+            // Only this namespace change holds retention; scans and parent sync do not.
+            let retention = writer.coordinator.read_retention.lock().expect("read retention lock poisoned");
+            if retention.floor().is_some_and(|floor| piece.last_sequence >= floor) { break; }
             match crate::served_storage::remove(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(error.into()),
             }
+            drop(retention);
             dropped += 1;
             freed = freed.saturating_add(piece.bytes);
         }
@@ -7263,14 +7323,26 @@ fn open_dump_frames_locked(
     shard_id: ShardId,
     log_ids: &[u64],
 ) -> Result<(Vec<LogFrameSpan>, usize), WriteAheadLogError> {
-    let active_base = match inner.base_by_shard.get(&shard_id) {
-        Some((base, _)) if inner.append_lock_by_shard.contains_key(&shard_id) => *base,
-        _ => {
-            let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, log_ids)?;
-            return Ok((spans, hits.len()));
-        }
-    };
+    let active = inner.base_by_shard.get(&shard_id)
+        .filter(|_| inner.append_lock_by_shard.contains_key(&shard_id)).map(|base| base.0);
     let WriteAheadLogInner { root, point_readers, .. } = inner;
+    if let Some(active_base) = active {
+        if let Some(prepared) = open_dump_frames_cached(root, point_readers, shard_id, log_ids, active_base, None) {
+            return Ok(prepared);
+        }
+    }
+    let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
+    Ok((spans, hits.len()))
+}
+
+fn open_dump_frames_cached(
+    root: &Path,
+    point_readers: &mut point_readers::Cache,
+    shard_id: ShardId,
+    log_ids: &[u64],
+    active_base: u64,
+    captured_limit: Option<u64>,
+) -> Option<(Vec<LogFrameSpan>, usize)> {
     let mut spans: Vec<LogFrameSpan> = Vec::new();
     let mut captured = 0;
     for &log_id in log_ids {
@@ -7283,20 +7355,22 @@ fn open_dump_frames_locked(
             Ok(Some(bounds)) => bounds,
             Ok(None) | Err(_) => {
                 drop(spans);
-                let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
-                return Ok((spans, hits.len()));
+                return None;
             }
         };
-        let source = match point_readers.take(root, shard_id, log_id) {
+        let mut source = match point_readers.take(root, shard_id, log_id) {
             Ok(Some(source)) => source.into_frame_span(),
             // Retain the established layout reader for missing, legacy, or otherwise
             // unqualified lookup shapes. Release partial captures before reopening.
             Ok(None) | Err(_) => {
                 drop(spans);
-                let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
-                return Ok((spans, hits.len()));
+                return None;
             }
         };
+        if let Some(limit) = captured_limit {
+            source.holds = source.holds.min(limit.saturating_sub(source.base));
+            if log_id < source.base || log_id - source.base >= source.holds { return None; }
+        }
         let extent = source.base.checked_add(source.holds);
         let limit = bounds.1.into_iter().chain((source.base < active_base).then_some(active_base)).min();
         if source.base < bounds.0.unwrap_or(0) || source.base > active_base
@@ -7305,15 +7379,14 @@ fn open_dump_frames_locked(
         {
             drop(source);
             drop(spans);
-            let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
-            return Ok((spans, hits.len()));
+            return None;
         }
         spans.push(source);
         captured += 1;
     }
     #[cfg(test)]
     LOG_FRAME_LAYOUTS_FOR_TEST.with(|count| count.set(count.get() + 1));
-    Ok((spans, captured))
+    Some((spans, captured))
 }
 
 /// Lists the pieces and opens each one a requested id lands in, up to `LOG_FRAME_OPENS_PER_HOLD`,
@@ -18950,3 +19023,11 @@ pub(crate) mod dump_commit_request_tests;
 #[cfg(test)]
 #[path = "wal/header_prefix_tests.rs"]
 mod header_prefix_tests;
+
+#[cfg(test)]
+#[path = "wal/dead_piece_source_lease_tests.rs"]
+mod dead_piece_source_lease_tests;
+
+#[cfg(test)]
+#[path = "wal/dump_cold_capture_tests.rs"]
+mod dump_cold_capture_tests;
