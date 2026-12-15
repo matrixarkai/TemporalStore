@@ -5708,6 +5708,8 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         frontier: u64,
     ) -> Result<(usize, u64), WriteAheadLogError> {
+        let Some(writer) = self.existing_shard_writer(shard_id) else { return Ok((0, 0)); };
+        let Some(_collection) = GcRunning::begin(writer.coordinator.clone()) else { return Ok((0, 0)); };
         let root = self.inner.root.clone();
         let paths = wal_segment_pieces(&root, shard_id)
             .into_iter()
@@ -5740,11 +5742,17 @@ impl LocalWriteAheadLogStore {
             // The piece's own name from the listing; a piece gone since the listing stops the walk,
             // so nothing after it can go out of order.
             let Some(path) = paths.get(&piece.base) else { break };
+            // A captured source may outlive its last registered value. Recheck
+            // its actual same-stream lease at the unlink, not a prior plan's cut.
+            // Only this namespace change holds retention; scans and parent sync do not.
+            let retention = writer.coordinator.read_retention.lock().expect("read retention lock poisoned");
+            if retention.floor().is_some_and(|floor| piece.last_sequence >= floor) { break; }
             match crate::served_storage::remove(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(error.into()),
             }
+            drop(retention);
             dropped += 1;
             freed = freed.saturating_add(piece.bytes);
         }
@@ -18717,3 +18725,7 @@ pub(crate) mod dump_commit_request_tests;
 #[cfg(test)]
 #[path = "wal/header_prefix_tests.rs"]
 mod header_prefix_tests;
+
+#[cfg(test)]
+#[path = "wal/dead_piece_source_lease_tests.rs"]
+mod dead_piece_source_lease_tests;
