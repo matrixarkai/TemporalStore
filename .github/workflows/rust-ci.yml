@@ -565,6 +565,44 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Captured Dump row retention checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            engine::bucket_dump_manifest_methods::selected_dump_wal_rows::retained_row_tests::restriction_preserves_filed_and_flat_rows_for_every_nonempty_subset \
+            engine::bucket_dump_manifest_methods::selected_dump_wal_rows::retained_row_tests::restriction_keeps_existing_slot_storage_when_every_row_remains \
+            engine::bucket_dump_manifest_methods::selected_dump_wal_rows::retained_row_tests::empty_record_projection_refuses_without_changing_owned_rows
+          do
+            log="/tmp/captured-dump-row-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload captured Dump row check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: captured-dump-row-checks
+          path: /tmp/captured-dump-row-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Stream and accepted append execution checks
         timeout-minutes: 30
         run: |
