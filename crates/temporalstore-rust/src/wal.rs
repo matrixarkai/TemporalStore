@@ -271,6 +271,15 @@ enum DumpFrameBytes {
 }
 
 impl OwnedDumpWalFrame {
+    pub(crate) fn into_reusable_buffer(self) -> Vec<u8> {
+        let Self { record, bytes } = self;
+        drop(record);
+        match bytes {
+            DumpFrameBytes::Original(bytes) => packed_frames::recycle_bytes(bytes),
+            DumpFrameBytes::Projected(frame) => frame.into_reusable_buffer(),
+        }
+    }
+
     pub(crate) fn original_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
         match &self.bytes {
             DumpFrameBytes::Original(bytes) => std::borrow::Cow::Borrowed(bytes),
@@ -4822,6 +4831,19 @@ impl LocalWriteAheadLogStore {
         lease: &WriteAheadLogReadLease,
         mut visit: impl FnMut(u64, Vec<u8>, ReplayPosition) -> Result<(), E>,
     ) -> Result<bool, FrameVisitError<E>> {
+        self.visit_frames_reusing_with_ends(shard_id, log_ids, lease, |id, bytes, end| {
+            visit(id, bytes, end)?;
+            Ok(Vec::new())
+        })
+    }
+
+    pub(crate) fn visit_frames_reusing_with_ends<E>(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        lease: &WriteAheadLogReadLease,
+        mut visit: impl FnMut(u64, Vec<u8>, ReplayPosition) -> Result<Vec<u8>, E>,
+    ) -> Result<bool, FrameVisitError<E>> {
         let invalid = |message| FrameVisitError::Read(WriteAheadLogError::Io(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, message),
         ));
@@ -4837,6 +4859,7 @@ impl LocalWriteAheadLogStore {
         }
         let read_error = |error: std::io::Error| FrameVisitError::Read(error.into());
         let (mut reads, mut bytes_read) = (0, 0);
+        let mut buffer = Vec::new();
         let result = (|| {
             let mut at = 0;
             while at < log_ids.len() {
@@ -4875,7 +4898,7 @@ impl LocalWriteAheadLogStore {
                     loop {
                         let log_id = log_ids[at];
                         if floor.hides_log_id(log_id) { return Ok(false); }
-                        let Some(record) = read_raw_record(&mut reader).map_err(&read_error)? else { return Ok(false); };
+                        let Some(record) = packed_frames::read_reusing(&mut reader, std::mem::take(&mut buffer)).map_err(&read_error)? else { return Ok(false); };
                         reads += 1;
                         bytes_read += record.physical_bytes;
                         if record.physical_bytes > holds - (log_id - base) {
@@ -4883,8 +4906,11 @@ impl LocalWriteAheadLogStore {
                         }
                         let record_end = log_id.checked_add(record.physical_bytes)
                             .ok_or_else(|| invalid("WAL frame end overflows log coordinates"))?;
-                        visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
+                        buffer = visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
                             .map_err(FrameVisitError::Visitor)?;
+                        if buffer.capacity() > packed_frames::MAX_REUSABLE_RECORD_BYTES {
+                            buffer = Vec::new();
+                        }
                         at += 1;
                         let Some(&next) = log_ids.get(at) else { break; };
                         if next - base >= holds

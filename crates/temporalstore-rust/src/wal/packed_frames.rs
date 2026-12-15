@@ -411,7 +411,32 @@ fn reserve_chunk(bytes: &mut Vec<u8>, incoming: usize, total: u64) -> io::Result
     Ok(())
 }
 
+pub(super) const MAX_REUSABLE_RECORD_BYTES: usize = 2 * crate::log_framing::MAX_RESERVED_RECORD_BYTES;
+
+pub(super) fn recycle_bytes(bytes: bytes::Bytes) -> Vec<u8> {
+    let Ok(bytes) = bytes.try_into_mut() else { return Vec::new(); };
+    let mut buffer: Vec<u8> = bytes.into();
+    if buffer.capacity() > MAX_REUSABLE_RECORD_BYTES { return Vec::new(); }
+    buffer.clear();
+    buffer
+}
+
+impl OwnedProjection {
+    pub(super) fn into_reusable_buffer(self) -> Vec<u8> {
+        recycle_bytes(self.logical)
+    }
+}
+
+pub(super) fn read_reusing(reader: &mut impl BufRead, buffer: Vec<u8>) -> io::Result<Option<ReadRecord>> {
+    read_inner_reusing(reader, true, buffer)
+}
+
 fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Option<ReadRecord>> {
+    read_inner_reusing(reader, keep_transport, Vec::new())
+}
+
+fn read_inner_reusing(reader: &mut impl BufRead, keep_transport: bool, mut bytes: Vec<u8>) -> io::Result<Option<ReadRecord>> {
+    bytes.clear();
     if reader.fill_buf()?.first() != Some(&MAGIC) {
         return crate::log_framing::read_raw_record(reader).map(|record| {
             record.map(|bytes| ReadRecord {
@@ -426,7 +451,7 @@ fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Opt
     }
     let (length, first) = decode_header(&header)?;
     let total = output_length(length, first, keep_transport);
-    let mut bytes = Vec::with_capacity(initial_capacity(length, first, keep_transport));
+    bytes.reserve_exact(initial_capacity(length, first, keep_transport));
     if keep_transport {
         bytes.extend_from_slice(&header);
     }
@@ -476,3 +501,7 @@ mod reservation_tests;
 #[cfg(test)]
 #[path = "dump_projection_tests.rs"]
 mod dump_projection_tests;
+
+#[cfg(test)]
+#[path = "owned_frame_reuse_tests.rs"]
+mod owned_frame_reuse_tests;

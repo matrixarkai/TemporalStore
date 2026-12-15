@@ -603,6 +603,53 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Bounded frame buffer reuse checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            wal::packed_frames::owned_frame_reuse_tests::decoded_owned_frame_reclaims_its_allocation_after_staged_views_are_dropped \
+            wal::packed_frames::owned_frame_reuse_tests::a_live_staged_alias_prevents_mutating_the_old_frame_allocation \
+            wal::packed_frames::owned_frame_reuse_tests::consecutive_packed_frames_reuse_one_bounded_buffer_without_reusing_content \
+            wal::packed_frames::owned_frame_reuse_tests::a_corrupt_second_frame_is_refused_after_the_first_allocation_is_recycled \
+            wal::packed_frames::owned_frame_reuse_tests::recycled_reader_keeps_torn_tail_and_unpacked_fallback_semantics \
+            wal::packed_frames::owned_frame_reuse_tests::frame_recycling_drops_oversized_capacity_and_never_clears_a_shared_slice \
+            wal::packed_frames::reservation_tests::transport_reader_reserves_headers_and_footers \
+            wal::packed_frames::reservation_tests::logical_reader_keeps_the_logical_reservation \
+            wal::packed_frames::reservation_tests::initial_reservation_keeps_the_existing_untrusted_length_bound \
+            wal::packed_frames::reservation_tests::reserved_transport_still_refuses_corrupt_and_incomplete_frames \
+            wal::packed_frames::reservation_tests::growth_stops_at_the_complete_large_frame_size \
+            wal::packed_frames::reservation_tests::growth_requires_observed_chunks_and_refuses_invalid_layouts
+          do
+            log="/tmp/bounded-frame-buffer-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload bounded frame buffer check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bounded-frame-buffer-checks
+          path: /tmp/bounded-frame-buffer-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Stream and accepted append execution checks
         timeout-minutes: 30
         run: |
