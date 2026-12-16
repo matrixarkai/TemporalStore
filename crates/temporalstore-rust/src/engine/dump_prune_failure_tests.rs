@@ -97,6 +97,9 @@ fn chain(root: &Path) -> (TemporalEngine, Vec<BucketDumpManifest>) {
         assert!(response.status.ok, "{response:?}");
         let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
         engine
+            .persist_bucket_dump_manifest(&manifest)
+            .expect("persist the captured export before building its lineage");
+        engine
             .persist_bucket_dump_install_marker(&manifest, "commit")
             .unwrap();
         manifests.push(manifest);
