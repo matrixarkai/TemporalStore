@@ -267,6 +267,12 @@ enum Handle {
     Object(ObjectHandle),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_BOUND_PEER_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl std::fmt::Debug for StorageFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
@@ -278,6 +284,52 @@ impl std::fmt::Debug for StorageFile {
 }
 
 impl StorageFile {
+    pub(crate) fn check_current_served_root(&self, path: &Path) -> io::Result<()> {
+        if matches!(&self.0, Handle::Object(_)) && !self.belongs_to_current_root(path) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the serving owner was replaced"));
+        }
+        Ok(())
+    }
+
+    /// A served peer is opened through the original root, never a newly routed
+    /// root between qualification and open. Local callers keep their own flags.
+    pub(crate) fn open_peer_in_served_root(&self, path: &Path, create: bool) -> io::Result<Option<Self>> {
+        let Handle::Object(handle) = &self.0 else { return Ok(None); };
+        let Some((current, name)) = served(path).filter(|(current, _)| Arc::ptr_eq(current, &handle.served)) else {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "the serving owner was replaced"));
+        };
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_BOUND_PEER_OPEN.with(|slot| slot.borrow_mut().take()) { hook(); }
+        let mode = if create { OpenAs::AppendCreating } else { OpenAs::Existing };
+        current.open(&name, mode).map(Some)
+    }
+
+    pub(crate) fn roll_peer_wal(&self, active: &Path, sealed: &Path, header: &[u8]) -> io::Result<bool> {
+        let Handle::Object(handle) = &self.0 else {
+            if !self.belongs_to_current_root(active) {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "the serving owner was replaced"));
+            }
+            return Ok(false);
+        };
+        match (served(active), served(sealed)) {
+            (Some((root, active)), Some((same, sealed)))
+                if Arc::ptr_eq(&root, &handle.served) && Arc::ptr_eq(&same, &handle.served) => {
+                    handle.served.roll_wal_with_header(&active, &sealed, header)?;
+                    Ok(true)
+                }
+            _ => Err(io::Error::new(io::ErrorKind::WouldBlock, "the serving owner was replaced")),
+        }
+    }
+
+    /// Compare the actual open namespace, not just the reused root pathname.
+    pub(crate) fn belongs_to_current_root(&self, path: &Path) -> bool {
+        match (&self.0, served(path)) {
+            (Handle::Object(handle), Some((current, _))) => Arc::ptr_eq(&handle.served, &current),
+            (Handle::Local(_), None) => true,
+            _ => false,
+        }
+    }
+
     /// Return only evidence from this write. The caller still retains its real
     /// source lease; neither this result nor a successful check authorizes GC.
     pub(crate) fn write_all_at_with_proof(&self, bytes: &[u8], offset: u64) -> io::Result<Option<StreamAppendProof>> {

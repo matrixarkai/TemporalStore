@@ -378,6 +378,10 @@ impl Cache {
                 };
                 #[cfg(test)]
                 FILE_OPENS.with(|count| count.set(count.get() + 1));
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_COLD_HEADER_READ.with(|slot| slot.borrow_mut().take()) {
+                    hook();
+                }
                 let (base, header) = read_wal_base_from_file(&mut file)?;
                 let metadata = file.metadata()?;
                 if log_id < base {
@@ -609,5 +613,9 @@ mod budget_tests;
 #[cfg(test)]
 thread_local! {
     pub(super) static BEFORE_COLD_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_COLD_HEADER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_FALLBACK_ROOT_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
