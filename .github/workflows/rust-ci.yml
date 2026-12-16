@@ -611,6 +611,14 @@ jobs:
           export CARGO_TERM_COLOR=never
           n=0
           for t in \
+            wal::dump_cold_capture_tests::a_shared_header_read_does_not_block_a_same_stream_append \
+            wal::dump_cold_capture_tests::a_shared_roll_during_header_read_rechecks_the_captured_generation \
+            wal::dump_cold_capture_tests::a_shared_header_capture_refuses_a_new_owner_at_the_same_root \
+            wal::dump_cold_capture_tests::a_shared_rewrite_during_header_read_preserves_the_leased_suffix \
+            wal::dump_cold_capture_tests::a_shared_header_capture_does_not_extend_to_a_concurrent_append \
+            wal::dump_cold_capture_tests::a_corrupt_shared_frame_is_refused_after_detached_header_capture \
+            wal::dump_cold_capture_tests::a_shared_fallback_rechecks_the_root_after_opening \
+            wal::dump_cold_capture_tests::a_shared_write_cannot_follow_a_remounted_peer_open \
             wal::dump_cold_capture_tests::a_same_stream_append_completes_before_a_cold_open_continues \
             wal::dump_cold_capture_tests::a_roll_during_cold_open_rechecks_the_generation_and_reads_the_old_records \
             wal::dump_cold_capture_tests::an_active_rewrite_during_cold_open_preserves_the_leased_suffix \

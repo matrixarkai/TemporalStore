@@ -2642,6 +2642,12 @@ impl LocalWriteAheadLogStore {
             }
         }
         let seq = rec.sequence;
+        if let Some(namespace) = inner.append_lock_by_shard.get(&shard_id) {
+            if let Err(error) = namespace.check_current_served_root(&inner.root) {
+                recycle_encode_scratch(&mut inner, frame);
+                return Err(error.into());
+            }
+        }
         // Roll BEFORE buffering this record if what is already in the piece (written and
         // buffered) has filled it; the roll writes the buffered bytes first, so the sealed piece
         // is whole, and this record starts the next one.
@@ -2979,9 +2985,9 @@ impl LocalWriteAheadLogStore {
             WAL_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
             let mut batch_physical: u64 = 0;
             let mut batch_file = if prealloc {
-                crate::served_storage::open_write_creating(batch_path.as_path())?
+                open_owned_wal_file(&inner, shard_id, batch_path.as_path(), WalWriteOpen::WriteCreating)?
             } else {
-                crate::served_storage::open_append(batch_path.as_path())?
+                open_owned_wal_file(&inner, shard_id, batch_path.as_path(), WalWriteOpen::AppendCreating)?
             };
             // A partial batch must not pair its new record end with an old sequence.
             inner.last_sequence_by_shard.remove(&shard_id);
@@ -3291,7 +3297,7 @@ impl LocalWriteAheadLogStore {
                 None => {
                     #[cfg(test)]
                     WAL_BARRIER_REOPENS.with(|opens| opens.set(opens.get() + 1));
-                    match crate::served_storage::open_read_write(path.as_path()) {
+                    match open_owned_wal_file(&inner, shard_id, path.as_path(), WalWriteOpen::ReadWriteExisting) {
                         Ok(file) => file,
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound && snapshot == 0 => {
                             return Ok(0);
@@ -3687,7 +3693,7 @@ impl LocalWriteAheadLogStore {
                 .copied()
                 .unwrap_or(0);
             let generation = inner.gc_epoch_by_shard.get(&shard_id).copied();
-            let file = match crate::served_storage::open_read_write(path.as_path()) {
+            let file = match open_owned_wal_file(&inner, shard_id, path.as_path(), WalWriteOpen::ReadWriteExisting) {
                 Ok(file) => file,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound && snapshot == 0 => {
                     return Ok(());
@@ -4285,7 +4291,7 @@ impl LocalWriteAheadLogStore {
                 synced: false,
             });
         }
-        let file = crate::served_storage::open_read_write(path.as_path())?;
+        let file = open_owned_wal_file(&inner, shard_id, path.as_path(), WalWriteOpen::ReadWriteExisting)?;
         crate::durability_metrics::record_barrier("engine_wal_flush");
         file.sync_all()?;
         sync_parent_dir(&path)?;
@@ -4360,7 +4366,7 @@ impl LocalWriteAheadLogStore {
                 // Pin this file descriptor before leaving the namespace lock.
                 let file = match pending_file {
                     Some(file) => file,
-                    None => match crate::served_storage::open_read_write(path.as_path()) {
+                    None => match open_owned_wal_file(&inner, shard_id, path.as_path(), WalWriteOpen::ReadWriteExisting) {
                         Ok(file) => file,
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                             return Ok(WriteAheadLogFlushReport {
@@ -4780,7 +4786,7 @@ impl LocalWriteAheadLogStore {
         flush_pending: bool,
     ) -> Result<(Vec<LogFrameSpan>, usize, floor::WalFloor), WriteAheadLogError> {
         // Both callers validate and keep borrowing the actual same-stream source lease.
-        // Only a warm local writer with no idle descriptors takes the detached path.
+        // A warm writer without idle descriptors can open readers independently.
         let replacement = point_readers::Cache::with_budget(self.inner.reader_budget.clone());
         let snapshot = {
             let mut inner = if flush_pending { writer.lock_inner() } else { writer.lock_inner_raw() };
@@ -4788,13 +4794,17 @@ impl LocalWriteAheadLogStore {
                 .zip(inner.verified_len_by_shard.get(&shard_id).copied())
                 .filter(|((_, header), end)| end >= header)
                 .filter(|_| inner.append_lock_by_shard.contains_key(&shard_id));
-            if writer.served_at_open || crate::served_storage::is_served(&inner.root)
-                || !inner.point_readers.readers_empty() || known.is_none()
+            if !inner.point_readers.readers_empty() || known.is_none()
             {
                 let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, log_ids)?;
                 return Ok((spans, captured, inner.floor));
             }
             let (base, end) = known.unwrap();
+            let namespace = inner.append_lock_by_shard.get(&shard_id).unwrap().clone();
+            if !namespace.belongs_to_current_root(&inner.root) {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                    "WAL reader namespace was replaced").into());
+            }
             let Some(limit) = base.0.checked_add(end - base.1) else {
                 let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, log_ids)?;
                 return Ok((spans, captured, inner.floor));
@@ -4802,33 +4812,60 @@ impl LocalWriteAheadLogStore {
             let epoch = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0);
             let root = inner.root.clone();
             let cache = std::mem::replace(&mut inner.point_readers, replacement);
-            (root, cache, base, end, limit, epoch)
+            (root, cache, base, end, limit, epoch, namespace)
         };
-        let (root, mut cache, base, end, limit, epoch) = snapshot;
+        let (root, mut cache, base, end, limit, epoch, namespace) = snapshot;
         let mut prepared = open_dump_frames_cached(&root, &mut cache, shard_id, log_ids, base.0, Some(limit));
         let mut cache = Some(cache);
-        let (accepted, displaced) = {
+        let (accepted, displaced, same_namespace) = {
             let mut inner = writer.lock_inner_raw();
+            let same_namespace = inner.append_lock_by_shard.get(&shard_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &namespace))
+                && namespace.belongs_to_current_root(&inner.root);
             let unchanged = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0) == epoch
                 && inner.base_by_shard.get(&shard_id).copied() == Some(base)
                 && inner.verified_len_by_shard.get(&shard_id).is_some_and(|now| *now >= end)
-                && inner.append_lock_by_shard.contains_key(&shard_id)
-                && !crate::served_storage::is_served(&inner.root);
+                && same_namespace;
             // Never displace a cache that a concurrent reader has populated.
             let displaced = if unchanged && inner.point_readers.is_empty() {
                 Some(std::mem::replace(&mut inner.point_readers, cache.take().unwrap()))
             } else { None };
             (unchanged.then(|| prepared.take()).flatten()
-                .map(|(spans, captured)| (spans, captured, inner.floor)), displaced)
+                .map(|(spans, captured)| (spans, captured, inner.floor)), displaced, same_namespace)
         };
         // Directory storage and any rejected descriptors die outside the writer.
         drop(cache);
         drop(displaced);
         if let Some(accepted) = accepted { return Ok(accepted); }
         drop(prepared);
-        let mut inner = writer.lock_inner_raw();
-        let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, log_ids)?;
-        Ok((spans, hits.len(), inner.floor))
+        if !same_namespace {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "WAL reader namespace changed while opening").into());
+        }
+        let (opened, current_namespace, floor) = {
+            let inner = writer.lock_inner_raw();
+            if !namespace.belongs_to_current_root(&inner.root) {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                    "WAL reader namespace changed before retry").into());
+            }
+            let opened = open_log_frames_locked(&inner.root, shard_id, log_ids);
+            #[cfg(test)]
+            if let Some(hook) = point_readers::BEFORE_FALLBACK_ROOT_RECHECK.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+            // Mount replacement does not take this writer. Qualify the result
+            // after opening too, and release rejected descriptors off-writer.
+            let current_namespace = inner.append_lock_by_shard.get(&shard_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &namespace))
+                && namespace.belongs_to_current_root(&inner.root);
+            (opened, current_namespace, inner.floor)
+        };
+        if !current_namespace {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "WAL reader namespace changed during retry").into());
+        }
+        let (spans, hits) = opened?;
+        Ok((spans, hits.len(), floor))
     }
 
     /// Check original same-call evidence against captured file extents. A missing
@@ -6872,7 +6909,7 @@ fn roll_wal_segment_if_due(
     // this deliberately ("the outgoing slab may hold relaxed (un-fsynced) bulk appends; make them
     // durable before we seal"); this one now does too.
     {
-        let file = crate::served_storage::open_write(path.as_path())?;
+        let file = open_owned_wal_file(inner, shard_id, path.as_path(), WalWriteOpen::WriteExisting)?;
         if record_end < length {
             file.set_len(record_end)?;
         }
@@ -6883,7 +6920,11 @@ fn roll_wal_segment_if_due(
     let last_sequence = inner.last_sequence_by_shard.get(&shard_id).copied();
     let next_base = base.saturating_add(holds);
     let header = crate::log_framing::encode_base_header(next_base);
-    if crate::served_storage::roll_wal_with_header(path.as_path(), &sealed, &header)? {
+    let served_roll = match inner.append_lock_by_shard.get(&shard_id) {
+        Some(namespace) => namespace.roll_peer_wal(path.as_path(), &sealed, &header)?,
+        None => crate::served_storage::roll_wal_with_header(path.as_path(), &sealed, &header)?,
+    };
+    if served_roll {
         invalidate_active_wal_piece(inner, shard_id);
         crate::fault::point("wal/roll/after_rename");
     } else {
@@ -7503,7 +7544,8 @@ impl WalAppendLock {
         shard_id: ShardId,
     ) -> Result<Self, WriteAheadLogError> {
         debug_assert_eq!(inner.shard_id, shard_id);
-        if inner.append_lock_by_shard.contains_key(&shard_id) {
+        if let Some(namespace) = inner.append_lock_by_shard.get(&shard_id) {
+            namespace.check_current_served_root(&inner.root)?;
             return Ok(Self);
         }
         #[cfg(test)]
@@ -7516,6 +7558,24 @@ impl WalAppendLock {
         try_lock_file_exclusive(&file)?;
         inner.append_lock_by_shard.insert(shard_id, std::sync::Arc::new(file));
         Ok(Self)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WalWriteOpen { WriteCreating, AppendCreating, ReadWriteExisting, WriteExisting }
+
+fn open_owned_wal_file(
+    inner: &WriteAheadLogInner, shard: ShardId, path: &Path, mode: WalWriteOpen,
+) -> std::io::Result<StorageFile> {
+    if let Some(namespace) = inner.append_lock_by_shard.get(&shard) {
+        let create = matches!(mode, WalWriteOpen::WriteCreating | WalWriteOpen::AppendCreating);
+        if let Some(file) = namespace.open_peer_in_served_root(path, create)? { return Ok(file); }
+    }
+    match mode {
+        WalWriteOpen::WriteCreating => crate::served_storage::open_write_creating(path),
+        WalWriteOpen::AppendCreating => crate::served_storage::open_append(path),
+        WalWriteOpen::ReadWriteExisting => crate::served_storage::open_read_write(path),
+        WalWriteOpen::WriteExisting => crate::served_storage::open_write(path),
     }
 }
 
@@ -8419,7 +8479,7 @@ fn write_batch_bytes(
     let _append_lock = WalAppendLock::acquire(inner, shard_id)?;
     #[cfg(test)]
     WAL_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
-    let file = crate::served_storage::open_write_creating(path)?;
+    let file = open_owned_wal_file(inner, shard_id, path, WalWriteOpen::WriteCreating)?;
     if wal_preallocates(&inner.root) {
         let needed = start.saturating_add(bytes.len() as u64);
         let physical = file.metadata()?.len();
@@ -8618,9 +8678,9 @@ fn append_record_locked_observed_on(
             opened = if prealloc {
                 // Positioned write, not O_APPEND: with a reservation, the physical end of the
                 // file is zeros, and O_APPEND would put this record after them.
-                crate::served_storage::open_write_creating(path.as_path())?
+                open_owned_wal_file(inner, record.shard_id, path.as_path(), WalWriteOpen::WriteCreating)?
             } else {
-                crate::served_storage::open_append(path.as_path())?
+                open_owned_wal_file(inner, record.shard_id, path.as_path(), WalWriteOpen::AppendCreating)?
             };
             &mut opened
         }
@@ -8672,7 +8732,7 @@ fn append_record_locked_observed_on(
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.
-            let mut positioned = crate::served_storage::open_write(path.as_path())?;
+            let mut positioned = open_owned_wal_file(inner, record.shard_id, path.as_path(), WalWriteOpen::WriteExisting)?;
             append_block_tail_footer(&mut positioned, *at, slot)?;
             positioned.flush()?;
         }
