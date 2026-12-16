@@ -2,6 +2,8 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 /// A single-use capture of an open physical file under its shared namespace guard.
 /// It cannot survive replacement or be recreated from a detached numeric ID.
