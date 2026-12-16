@@ -2728,7 +2728,15 @@ impl TemporalEngine {
             if wal_proof.is_some() && crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
                 continue;
             }
-            if self.block_store.read(&entry.address).is_err() {
+            if let Err(_error) = self.block_store.read(&entry.address) {
+                #[cfg(test)]
+                if relocation && unreadable_block_refs == 0 {
+                    eprintln!(
+                        "managed export validation read failed: manifest={} slab={} offset={} length={}: {_error:?}",
+                        manifest.manifest_id, entry.address.block_slab_id(),
+                        entry.address.offset(), entry.address.length(),
+                    );
+                }
                 unreadable_block_refs = unreadable_block_refs.saturating_add(1);
                 unreadable_block_bytes = unreadable_block_bytes.saturating_add(entry.address.length());
             }
