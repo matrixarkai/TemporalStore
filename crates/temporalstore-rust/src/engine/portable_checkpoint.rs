@@ -51,7 +51,7 @@ struct CapturedPortableSource {
     anchor: Option<u64>,
 }
 
-fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeSet<(u64, u64, u64)>), std::io::Error> {
+pub(super) fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeSet<(u64, u64, u64)>), std::io::Error> {
     let mut ids = BTreeSet::new();
     let mut pending = BTreeSet::new();
     let mut observe = |slab, offset, length| {
@@ -87,6 +87,42 @@ fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u64>, BTreeS
     }
     snapshot.object_block_layouts.visit_stored_block_locations(observe);
     Ok((ids, pending))
+}
+
+/// Called while the serving Index owner still protects all addresses in this capture.
+pub(super) fn retain_physical_dependencies(
+    store: &crate::block_store::BlockStore, ids: &BTreeSet<u64>,
+) -> Result<crate::block_store::BlockStoreReadSnapshot, std::io::Error> {
+    let mut retained = crate::block_store::BlockStoreReadSnapshot::new(store);
+    for id in ids.iter().copied().filter(|id| !crate::wal_record::is_wal_resident(*id)) {
+        let authority = store.capture_slab_read(id)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+        retained.pin(authority)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+    }
+    Ok(retained)
+}
+
+/// A managed local relocation export has a physical pin ledger, not a durable WAL root.
+fn local_relocation_dependency_ids(snapshot: &ShardState) -> Result<BTreeSet<u64>, std::io::Error> {
+    let (ids, wal_blocks) = portable_dependencies(snapshot)?;
+    if !wal_blocks.is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+            "managed relocation export has WAL-backed block dependencies"));
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_LOCAL_EXPORT_SLAB_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn retain_local_relocation_dependencies(
+    store: &crate::block_store::BlockStore, snapshot: &ShardState,
+) -> Result<crate::block_store::BlockStoreReadSnapshot, std::io::Error> {
+    retain_physical_dependencies(store, &local_relocation_dependency_ids(snapshot)?)
 }
 
 /// Rewrite the physical locations of a decoded, detached checkpoint image.
@@ -179,6 +215,48 @@ pub(crate) fn translate_portable_checkpoint_index(
 }
 
 impl TemporalEngine {
+    pub(super) fn capture_relocation_export_source(
+        &self, owner: &shard_guard::ShardHandle,
+    ) -> Result<(ShardState, checkpoint_publication::CheckpointPublication,
+        crate::block_store::BlockStoreReadSnapshot), std::io::Error> {
+        let shard_id = owner.shard_id();
+        let (snapshot, publication, reserved) = self.shards.with_handle_state(owner, |shard| {
+            let shard = shard.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "relocation export requires a loaded serving owner"))?;
+            let anchor = shard.checkpoint_wal_sequence().ok_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::WouldBlock, "relocation export has an unapplied WAL prefix"))?;
+            let publication = self.checkpoint_publications.capture(shard_id);
+            let mut snapshot = shard.clone();
+            snapshot.applied_wal_sequence = Some(anchor);
+            storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
+            let mut reserved = Vec::new();
+            for id in local_relocation_dependency_ids(&snapshot)? {
+                let generation = self.block_store.reserve_export_slab_read(id);
+                let refused = generation.is_err();
+                reserved.push(generation);
+                if refused { break; }
+            }
+            Ok::<_, std::io::Error>((snapshot, publication, reserved))
+        })?;
+
+        // The detached image keeps its exact slab generations reserved until their physical
+        // checks become catalog pins. No file open or inode lookup holds the serving owner.
+        #[cfg(test)]
+        BEFORE_LOCAL_EXPORT_SLAB_OPEN.with(|hook| {
+            let callback = hook.take();
+            if let Some(callback) = callback { callback(reserved.len()); }
+        });
+        let mut retained = crate::block_store::BlockStoreReadSnapshot::new(&self.block_store);
+        for generation in reserved {
+            let generation = generation.map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+            let authority = self.block_store.certify_export_slab_read(generation)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+            retained.pin(authority)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+        }
+        Ok((snapshot, publication, retained))
+    }
+
     fn capture_portable_source(
         &self, shard_id: ShardId, stamp_local_frontier: bool,
     ) -> Result<CapturedPortableSource, std::io::Error> {
@@ -198,13 +276,7 @@ impl TemporalEngine {
             };
             storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
             let (block_slab_ids, pending) = portable_dependencies(&snapshot)?;
-            let mut retained = crate::block_store::BlockStoreReadSnapshot::new(&self.block_store);
-            for id in block_slab_ids.iter().copied().filter(|id| !crate::wal_record::is_wal_resident(*id)) {
-                let authority = self.block_store.capture_slab_read(id)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
-                retained.pin(authority)
-                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
-            }
+            let retained = retain_physical_dependencies(&self.block_store, &block_slab_ids)?;
             Ok(CapturedPortableSource { snapshot, retained_slabs: retained, block_slab_ids, pending, anchor: anchor_sequence })
         })
     }
@@ -367,6 +439,49 @@ impl TemporalEngine {
 mod restore_translation_tests {
     use super::*;
     use crate::block_store::slab_restore_bindings::SourceSlab;
+
+    #[test]
+    fn local_relocation_certifies_reserved_physical_slabs_without_the_owner_read_lock() {
+        let _placement = super::super::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "relocation-slab".into(), value: vec![7; 96] },
+        }).status.ok);
+        let slab = engine.string_block_address(1, "relocation-slab").unwrap().block_slab_id();
+        assert!(!crate::wal_record::is_wal_resident(slab));
+        let owner = engine.shards.handle(1).expect("serving owner");
+        std::thread::scope(|threads| {
+            let (reserved_tx, reserved_rx) = std::sync::mpsc::channel();
+            let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+            let owner = &owner;
+            let engine = &engine;
+            threads.spawn(move || {
+                reserved_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+                engine.shards.with_handle_state_mut(owner, |state| {
+                    assert!(state.is_some(), "the same owner remained installed");
+                    let _ = wrote_tx.send(());
+                });
+            });
+            BEFORE_LOCAL_EXPORT_SLAB_OPEN.with(|hook| hook.replace(Some(Box::new(move |count| {
+                assert!(count > 0, "reserve real slab generations before measuring the lock boundary");
+                reserved_tx.send(()).unwrap();
+                wrote_rx.recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("the same owner writer must acquire before any slab file opens");
+            }))));
+            struct ClearHook;
+            impl Drop for ClearHook {
+                fn drop(&mut self) { BEFORE_LOCAL_EXPORT_SLAB_OPEN.with(|hook| { hook.take(); }); }
+            }
+            let _clear = ClearHook;
+            let (_, _, retained) = engine.capture_relocation_export_source(owner).unwrap();
+            assert!(retained.covers(slab), "a successful certification retains the exact slab");
+        });
+    }
 
     #[test]
     fn translates_the_persisted_model_and_bucket_addresses_together() {

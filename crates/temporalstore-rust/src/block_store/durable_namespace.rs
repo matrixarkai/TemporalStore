@@ -1150,6 +1150,7 @@ pub(super) fn open(
     root: &Path,
     tally: &mut BlockStoreReadTally,
     stats: &mut BlockStoreStats,
+    awaiting_export_census: bool,
 ) -> Result<(BTreeMap<u64, BlockStoreSlabDescriptor>, Catalog, bool), BlockStoreError> {
     #[cfg(not(unix))]
     return Err(std::io::Error::new(
@@ -1159,6 +1160,9 @@ pub(super) fn open(
     .into());
     let enabled = marker_enabled(root, tally)?;
     if !enabled {
+        if awaiting_export_census {
+            return Err(invalid("managed export store has no durable slab identity marker"));
+        }
         migrate_legacy_owned_slab_paths(root)?;
     }
     let raw = match read_block_store_file(&slab_manifest_path(root), tally) {
@@ -1197,6 +1201,9 @@ pub(super) fn open(
         // The manifest of an identity-enabled store is gone or unreadable. Losing that one file
         // must not lose the store: every incarnation it bound is still provable from its anchor.
         // A manifest that decodes but carries no identity catalog is still refused below.
+        Ok(None) | Err(_) if awaiting_export_census => {
+            return Err(invalid("managed export store has no readable authoritative slab catalog"));
+        }
         Ok(None) | Err(_) => {
             let (slabs, catalog) = rebuild_from_anchors(root, tally)?;
             (slabs, catalog, true)
@@ -1239,7 +1246,11 @@ pub(super) fn open(
     if !enabled {
         enable_marker(root)?;
     }
-    cleanup_objects(root, &catalog, orphan_objects(root)?)?;
+    // The slab catalog does not describe stored Index exports. Do not sweep unclassified
+    // anchors on a raw managed open, before the separate export census can examine them.
+    if !awaiting_export_census {
+        cleanup_objects(root, &catalog, orphan_objects(root)?)?;
+    }
     Ok((slabs, catalog, legacy || !plans.is_empty()))
 }
 

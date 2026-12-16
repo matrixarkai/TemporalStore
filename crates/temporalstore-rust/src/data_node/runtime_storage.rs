@@ -1843,19 +1843,18 @@ fn record_pressure_phases(
         // THE STALE SLAB FIRST, THEN THE PLAN. The plan gives the relocation-refresh reason only when
         // a slab no live block names exists (`relocation_dump_selection` reads the stale set), so
         // the counter is an exact gate and a round with no stale slab builds no plan to learn that.
-        let relocation_selection = (options.enable_block_gc
+        let relocation_plan = (options.enable_block_gc
             && scan_page_slabs
             && pressure.stale_block_slab_count > 0)
             .then(|| lifecycle_plan.get(&self.inner.engine))
-            .filter(|plan| plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"))
-            .map(|plan| plan.selected_dump_buckets.clone());
-        if let Some(relocation_selection) = relocation_selection {
+            .filter(|plan| plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"));
+        if let Some(relocation_plan) = relocation_plan {
             // Publish relocated addresses before deciding which old segments can be retired.
             let relocation_dump_started = std::time::Instant::now();
-            let response = self.apply_storage_lifecycle_with_report_details(
+            let report = self.inner.engine.apply_planned_page_relocation_lifecycle(
                 StorageLifecycleRequest {
                     shard_id,
-                    selected_dump_buckets: relocation_selection,
+                    selected_dump_buckets: relocation_plan.selected_dump_buckets.clone(),
                     // BOUNDED BY THE PLAN: the selection is the dirty buckets plus a capped slice of
                     // the buckets the relocation still needs refreshed (`relocation_dump_selection`),
                     // and the next round takes the rest. The history below is why it was not.
@@ -1899,8 +1898,9 @@ fn record_pressure_phases(
                     block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
                     block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
                     ..StorageLifecycleRequest::default()
-                }, detailed_report,
+                }, detailed_report, relocation_plan,
             );
+            let response = self.finish_storage_lifecycle_response(report, true);
             if !response.status.ok {
                 status = response.status.clone();
             }
@@ -3587,11 +3587,36 @@ fn record_pressure_phases(
         detailed_report: bool,
     ) -> StorageLifecycleResponse {
         let report = self.inner.engine.apply_storage_lifecycle_with_report_details(request, detailed_report);
-        self.inner
-            .stats
-            .lock()
-            .expect("runtime stats lock poisoned")
-            .storage_lifecycle_runs += 1;
+        self.finish_storage_lifecycle_response(report, false)
+    }
+
+    fn finish_storage_lifecycle_response(
+        &self, report: StorageLifecycleReport, page_relocation: bool,
+    ) -> StorageLifecycleResponse {
+        let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        stats.storage_lifecycle_runs += 1;
+        if page_relocation {
+            let metrics = &report.storage_lifecycle_metrics;
+            if let Some(export_us) = metrics.get("timing_relocation_export_us").copied() {
+                let mut note = |name: String, us: u64| {
+                    let phase = stats.storage_manager_stage_timing.entry(name).or_default();
+                    phase.rounds_executed += 1;
+                    phase.total_us = phase.total_us.saturating_add(us);
+                    phase.max_us = phase.max_us.max(us);
+                };
+                if let Some(dump_us) = metrics.get("timing_dump_us").copied() {
+                    note("reclaim_page.relocation_dump_capture".into(), dump_us);
+                }
+                note("reclaim_page.relocation_export".into(), export_us);
+                for (key, us) in metrics {
+                    if let Some(phase) = key.strip_prefix("timing_relocation_export_phase_")
+                        .and_then(|rest| rest.strip_suffix("_us")) {
+                        note(format!("reclaim_page.relocation_export.{phase}"), *us);
+                    }
+                }
+            }
+        }
+        drop(stats);
         StorageLifecycleResponse {
             status: Status::ok(),
             report,

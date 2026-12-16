@@ -16,6 +16,20 @@ enum CapturedDumpWalProof {
     Records(super::dump_wal_dependencies::VerifiedDumpRecordBindings),
 }
 
+fn require_physical_relocation_export(manifest: &BucketDumpManifest) -> std::io::Result<()> {
+    if manifest.version != 3 || !manifest.wal_frames.is_empty()
+        || manifest.block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+            "managed relocation export requires a physical v3 image"));
+    }
+    Ok(())
+}
+
+fn relocation_source_range(state: &ShardState) -> Result<(u32, u32), Status> {
+    state.source_owner_range.filter(|&(start, end)| start <= end).ok_or_else(||
+        Status::error("relocation_export_scope_changed", "the image has no qualified source routing range"))
+}
+
 impl CapturedDumpWalProof {
     fn floor(&self) -> Option<u64> {
         match self { Self::Image(proof) => proof.floor(), Self::Records(proof) => proof.floor() }
@@ -770,7 +784,7 @@ impl TemporalEngine {
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
     ) -> Result<BucketDumpManifest, Status> {
-        self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None)
+        self.create_bucket_dump_manifest_with_completion(shard_id, selected_buckets, None, false)
     }
 
     pub(crate) fn create_bucket_dump_manifest_and_clear(
@@ -785,8 +799,91 @@ impl TemporalEngine {
             return Err(Status::error("slot_dump_failed", "injected dump IO failure"));
         }
         self.create_bucket_dump_manifest_with_completion(
-            shard_id, selected_buckets, Some(mark_items_dumped),
+            shard_id, selected_buckets, Some(mark_items_dumped), false,
         )
+    }
+
+    /// Publish successor coverage for an already stored export, not for ordinary Dump.
+    pub(super) fn refresh_stored_relocation_export(
+        &self, shard_id: ShardId, selected_buckets: &[u32],
+    ) -> Result<BucketDumpManifest, Status> {
+        if selected_buckets.is_empty() || bulk_ingest_mode() {
+            return Err(Status::error("relocation_export_unavailable",
+                "stored export refresh requires selected buckets and a live capture"));
+        }
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = try_pass_lock(&*slot).ok_or_else(|| Status::error(
+            "relocation_export_unavailable", "the shard lifecycle pass is busy"))?;
+        self.create_bucket_dump_manifest_with_completion(
+            shard_id, selected_buckets.iter().copied(), None, true,
+        )
+    }
+
+    /// Explicit provisioning or recovery, before this engine or its physical store is cloned.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn initialize_local_stored_export_roots(&mut self, issue_local_binding: bool) -> std::io::Result<()> {
+        let namespace = self.block_store.begin_stored_export_census(&self.index_dir, issue_local_binding)?;
+        let roots = self.stage_cold_stored_export_pins(&namespace)?;
+        self.block_store.install_cold_export_pin_set(&namespace, &self.index_dir, roots)
+    }
+
+    /// Before installing served storage routes, refuse to hide a local relocation binding.
+    /// Either half of a pair is enough to require resolution by the local owner.
+    #[doc(hidden)]
+    pub fn has_local_relocation_binding(blocks: &std::path::Path, index: &std::path::Path) -> bool {
+        use crate::block_store::stored_export_namespace::local_binding_may_exist;
+        local_binding_may_exist(blocks) || local_binding_may_exist(index)
+    }
+
+    /// Reopen an existing local relocation binding during startup, before cloning the store or
+    /// loading a shard. Unbound stores stay on their ordinary path. This never issues a binding.
+    #[doc(hidden)]
+    pub fn reopen_local_relocation_exports_if_present(&mut self) -> std::io::Result<()> {
+        if !self.block_store.has_managed_stored_exports()
+            && !crate::block_store::stored_export_namespace::local_binding_may_exist(&self.index_dir) {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        { self.initialize_local_stored_export_roots(false) }
+        #[cfg(not(target_os = "linux"))]
+        { Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+            "managed local relocation exports require Linux file identity")) }
+    }
+
+    /// Stage every cold root before changing catalog ownership.
+    #[cfg(target_os = "linux")]
+    pub(super) fn stage_cold_stored_export_pins(
+        &self, namespace: &crate::block_store::stored_export_namespace::LocalStoredExportNamespace,
+    ) -> Result<Vec<(
+        crate::block_store::StoredExportPinKey, (u32, u32), crate::block_store::BlockStoreReadSnapshot,
+    )>, std::io::Error> {
+        let mut roots = Vec::new();
+        namespace.visit_manifests(|shard_id, id, bytes| {
+            let manifest = decode_bucket_dump_manifest(bytes).map_err(|err|
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+            if manifest.shard_id != shard_id || manifest.manifest_id != id || manifest.checksum.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "stored export bytes do not match the captured file identity"));
+            }
+            require_physical_relocation_export(&manifest)?;
+            self.validate_bucket_dump_manifest_in(&manifest, true).map_err(|status|
+                std::io::Error::new(std::io::ErrorKind::InvalidData, status.message))?;
+            let image = installable_image(&manifest).map_err(|err|
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+            let mut snapshot = decode_index_bytes(image).map_err(|err|
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+            rebuild_unserialized_model_maps_from_bucket_index(&mut snapshot);
+            let range = relocation_source_range(&snapshot).map_err(|status|
+                std::io::Error::new(std::io::ErrorKind::InvalidData, status.message))?;
+            let retained = super::portable_checkpoint::retain_local_relocation_dependencies(&self.block_store, &snapshot)?;
+            roots.push((crate::block_store::StoredExportPinKey {
+                shard_id: manifest.shard_id,
+                manifest_id: manifest.manifest_id.clone(),
+                manifest_checksum: manifest.checksum.clone(),
+            }, range, retained));
+            Ok(())
+        })?;
+        Ok(roots)
     }
 
     fn create_bucket_dump_manifest_with_completion(
@@ -794,8 +891,19 @@ impl TemporalEngine {
         shard_id: ShardId,
         selected_buckets: impl IntoIterator<Item = u32>,
         completion: Option<bool>,
+        store_relocation_export: bool,
     ) -> Result<BucketDumpManifest, Status> {
         let selected_buckets = selected_buckets.into_iter().collect::<BTreeSet<_>>();
+        #[cfg(target_os = "linux")]
+        let export_namespace = if store_relocation_export {
+            Some(self.block_store.ready_local_stored_export_namespace(&self.index_dir)
+                .map_err(|err| Status::error("relocation_export_unavailable", err.to_string()))?
+                .ok_or_else(|| Status::error("relocation_export_unavailable", "stored export roots have not been admitted"))?)
+        } else { None };
+        #[cfg(not(target_os = "linux"))]
+        if store_relocation_export {
+            return Err(Status::error("relocation_export_unavailable", "no supported stored export namespace"));
+        }
         // Where this dump's time goes, by the same phases the stall probe names; recorded on every
         // exit, so a failed dump reports what it spent too.
         let mut dump_phases = DumpPhases::start();
@@ -886,7 +994,13 @@ impl TemporalEngine {
                 }
             }
         }
-        let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if bulk_capture {
+        let mut retained_export_slabs = None;
+        let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if store_relocation_export {
+            let (snapshot, publication, retained) = self.capture_relocation_export_source(&owner)
+                .map_err(|err| Status::error("relocation_export_unavailable", err.to_string()))?;
+            retained_export_slabs = Some(retained);
+            (snapshot, None, publication, None)
+        } else if bulk_capture {
             let publication = self.shards.with_handle_state(&owner, |state| {
                 state.map(|_| self.checkpoint_publications.capture(shard_id))
             }).ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
@@ -904,6 +1018,26 @@ impl TemporalEngine {
         };
         #[cfg(test)]
         super::dump_growth_tests::after_capture()?;
+        let relocation_range = if store_relocation_export {
+            let range = relocation_source_range(&dump_index_state)?;
+            if range != dump_index_state.routing_range() {
+                return Err(Status::error("relocation_export_scope_changed",
+                    "the current routing range differs from the qualified source image"));
+            }
+            #[cfg(target_os = "linux")]
+            if !self.block_store.stored_export_range_matches(shard_id, range) {
+                return Err(Status::error("relocation_export_scope_changed",
+                    "the managed namespace retains an earlier source ownership range"));
+            }
+            // This working ledger is not serialized. Export only the persisted report facts;
+            // retained physical tombstone entries still contribute to the v3 report below.
+            dump_index_state.dirty_objects = Default::default();
+            Some(range)
+        } else { None };
+        let capture_bucket = |key: &str| match relocation_range {
+            Some((start, end)) => super::hashing::block_routing_bucket(key, start, end),
+            None => self.routing_bucket_for_key(shard_id, key),
+        };
         let image_wal_anchor = dump_index_state.applied_wal_sequence;
         // Exports use their captured image's prefix. Completing Dumps already requested
         // progress before page preparation; the final barrier still joins this image's cut.
@@ -957,7 +1091,7 @@ impl TemporalEngine {
                     described_wal_blocks += 1;
                 }
             }
-            let bucket = entry.filed_bucket().unwrap_or_else(|| self.routing_bucket_for_key(shard_id, &entry.object_key));
+            let bucket = entry.filed_bucket().unwrap_or_else(|| capture_bucket(&entry.object_key));
             if selected_buckets.is_empty() || selected_buckets.contains(&bucket) {
                 if entry.deleted {
                     legacy_deleted.observe(shard_id, entry);
@@ -967,13 +1101,13 @@ impl TemporalEngine {
                 coverage_digests.observe(shard_id, entry);
             }
         };
-        let (start, end) = self
+        let (start, end) = relocation_range.unwrap_or_else(|| self
             .infos
             .read()
             .expect("info lock poisoned")
             .get(&shard_id)
             .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
-            .unwrap_or((0, u32::MAX));
+            .unwrap_or((0, u32::MAX)));
         let summaries = super::storage_reporting::selected_bucket_storage_summaries_from_visit(
             &dump_index_state, start, end, &selected_buckets, |consume| {
             visit_live_block_entries(&dump_index_state, |entry| {
@@ -989,14 +1123,31 @@ impl TemporalEngine {
             })
             .collect::<Vec<_>>();
         empty_owners.append_empty_coverage(&mut bucket_summaries);
+        if store_relocation_export {
+            // The completed full-image traversal also proves absence from a selected bucket.
+            // Record that coverage even when no live bucket node survived the deletion.
+            if !selected_buckets.iter().all(|bucket| (start..=end).contains(bucket)) {
+                return Err(Status::error("relocation_export_scope_changed",
+                    "selected buckets are outside the current export owner range"));
+            }
+            let described: BTreeSet<_> = bucket_summaries.iter()
+                .map(|summary| summary.routing_bucket).collect();
+            bucket_summaries.extend(selected_buckets.difference(&described).map(|&routing_bucket| {
+                crate::engine::reports::BucketStorageSummary { routing_bucket, ..Default::default() }
+            }));
+        }
         bucket_summaries.sort_by_key(|summary| summary.routing_bucket);
         dump_phases.enter("dump: WAL-resident retirements");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: WAL-resident retirements");
-        let retirements = self.prepare_checkpoint_wal_retirements_scoped(
-            shard_id, &mut dump_index_state, retained_objects, described_wal_blocks,
-            retirement_objects.as_ref(),
-        );
+        let retirements = if store_relocation_export {
+            Vec::new()
+        } else {
+            self.prepare_checkpoint_wal_retirements_scoped(
+                shard_id, &mut dump_index_state, retained_objects, described_wal_blocks,
+                retirement_objects.as_ref(),
+            )
+        };
         if !retirements.is_empty() {
             captured_bytes = None;
             wal_inventory.invalidate();
@@ -1068,7 +1219,10 @@ impl TemporalEngine {
             now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
         ).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
         let manifest_id = format!("{shard_id}-{index_log_sequence}-{created_unix_ms}");
-        let parent_manifest_id = parent.map(|manifest| manifest.manifest_id);
+        // Managed relocation successors carry whole independent images, not parent deltas.
+        let parent_manifest_id = if store_relocation_export { None } else {
+            parent.map(|manifest| manifest.manifest_id)
+        };
         // EVERY SLAB THE EMBEDDED INDEX WILL INSTALL, not only the dumped buckets'.
         //
         // `index_bytes` above is the WHOLE-SHARD index, and #1642 proved it has to stay whole:
@@ -1155,7 +1309,7 @@ impl TemporalEngine {
         let object_lifecycle = lifecycle.finish(
             &dump_index_state,
             &selected_buckets,
-            |key| self.routing_bucket_for_key(shard_id, key),
+            capture_bucket,
         );
 
         let mut manifest = BucketDumpManifest {
@@ -1204,12 +1358,41 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: persist manifest + mark_dumped");
         // A successful physical manifest can carry forward validated scan progress.
         // Its own periodic planner must still authorize a cut before adoption.
+        if let Some(retained) = &retained_export_slabs {
+            if manifest.block_slab_ids.iter().any(|&id|
+                !crate::wal_record::is_wal_resident(id) && !retained.covers(id)) {
+                return Err(Status::error("relocation_export_unavailable",
+                    "the captured export contains an unprotected physical slab"));
+            }
+        }
+        if store_relocation_export {
+            require_physical_relocation_export(&manifest)
+                .map_err(|err| Status::error("relocation_export_unavailable", err.to_string()))?;
+            self.validate_bucket_dump_manifest_in(&manifest, true)?;
+        }
         let publish_capture = || {
             if let Some(proof) = &mut wal_proof {
                 proof.arm_adoption();
             }
-            // NO MANIFEST FILE. No load installs one and no collector reads one; what a dump leaves
-            // durable is its bucket records and its recorded frontier in the index log.
+            #[cfg(target_os = "linux")]
+            if let Some(namespace) = &export_namespace {
+                let key = crate::block_store::StoredExportPinKey {
+                    shard_id, manifest_id: manifest.manifest_id.clone(), manifest_checksum: manifest.checksum.clone(),
+                };
+                let retained = retained_export_slabs.take().ok_or_else(||
+                    std::io::Error::other("stored export has no captured slab pins"))?;
+                let range = relocation_range.ok_or_else(|| std::io::Error::other("missing captured export range"))?;
+                if !retained.transfer_to_stored_export(namespace, key, range) {
+                    return Err(std::io::Error::other("stored export pins were not admitted"));
+                }
+                // Keep the root on any failure: a rename may have reached disk before
+                // its final barrier failed. The next admitted census classifies it.
+                namespace.publish_new_manifest(shard_id, &manifest.manifest_id, &encode_bucket_dump_manifest(&manifest))?;
+                self.block_store.ready_local_stored_export_namespace(&self.index_dir)?
+                    .ok_or_else(|| std::io::Error::other("stored export namespace lost admission"))?;
+                return Ok(None);
+            }
+            // Ordinary Dump only publishes bucket records and an Index frontier.
             let metadata: Option<std::fs::Metadata> = None;
             #[cfg(test)]
             if !empty_owners.ids.is_empty()
@@ -1232,9 +1415,12 @@ impl TemporalEngine {
         let Some(metadata) = published else {
             return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
         };
-        bucket_dump_io::remember_published_capture(
-            &self.index_dir, &manifest, metadata.as_ref(), coverage_digests.finish(), captured_wal_floor,
-        );
+        if !store_relocation_export {
+            bucket_dump_io::remember_published_capture(
+                &self.index_dir, &manifest, metadata.as_ref(), coverage_digests.finish(), captured_wal_floor,
+            );
+        }
+        drop(retained_export_slabs);
         dump_phases.enter("dump: retirement under the shard write lock");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
@@ -1976,6 +2162,84 @@ impl TemporalEngine {
         Some(self.apply_bucket_dump_manifest_prune_locked(shard_id, follower_cursors, raft_snapshot_refs))
     }
 
+    #[cfg(target_os = "linux")]
+    fn prune_managed_local_exports(
+        &self,
+        namespace: &Arc<crate::block_store::stored_export_namespace::LocalStoredExportNamespace>,
+        shard_id: ShardId,
+        follower_cursors: &[BucketDumpFollowerReplayCursor],
+        raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    ) -> BucketDumpManifestPruneReport {
+        let mut report = BucketDumpManifestPruneReport { shard_id, ..Default::default() };
+        let outcome = (|| -> std::io::Result<()> {
+            let settle = || namespace.settle_removed_manifest(shard_id, |id, checksum| {
+                let key = crate::block_store::StoredExportPinKey {
+                    shard_id, manifest_id: id.to_owned(), manifest_checksum: checksum.to_owned(),
+                };
+                if !self.block_store.release_removed_stored_export(namespace, &key) {
+                    return Err(std::io::Error::other("removed export's physical root no longer matches"));
+                }
+                Ok(())
+            });
+            // A failed post-unlink barrier left one exact predecessor pinned. It may no longer
+            // appear in a fresh listing, so finish its own barrier before planning another unlink.
+            report.removed_manifest_ids.extend(settle()?);
+            let mut entries = BTreeMap::new();
+            namespace.visit_prunable_manifests(shard_id, |owner, id, bytes| {
+                let mut manifest = decode_bucket_dump_manifest(bytes).map_err(|error|
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+                if manifest.shard_id != owner || manifest.manifest_id != id || manifest.checksum.is_empty()
+                    || bucket_dump_manifest_checksum_in_place(&mut manifest).ok().as_ref() != Some(&manifest.checksum) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        "stored manifest changed before prune"));
+                }
+                require_physical_relocation_export(&manifest)?;
+                let key = crate::block_store::StoredExportPinKey {
+                    shard_id, manifest_id: id.to_owned(), manifest_checksum: manifest.checksum.clone(),
+                };
+                if entries.insert(id.to_owned(), (Arc::new(manifest), bytes.to_vec(), key)).is_some() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        "duplicate stored manifest identity"));
+                }
+                Ok(())
+            })?;
+            // A successor must also own a qualified pin before its coverage can retire an older
+            // root. The pin census admits only one authenticated source range per shard.
+            if !self.block_store.holds_all_stored_exports(namespace, entries.values().map(|(_, _, key)| key)) {
+                return Err(std::io::Error::other("managed prune census includes an unqualified export root"));
+            }
+            let mut manifests: Vec<_> = entries.values().map(|(manifest, _, _)| Arc::clone(manifest)).collect();
+            manifests.sort_by_key(|manifest| (manifest.index_log_sequence, manifest.created_unix_ms));
+            report.plan = bucket_dump_io::bucket_dump_manifest_prune_plan_for_listing(
+                shard_id, &manifests, follower_cursors, raft_snapshot_refs,
+                || Ok(Vec::new()), || Ok(Vec::new()),
+            )?;
+            let planned: BTreeSet<_> = report.plan.prunable_manifest_ids.iter().map(String::as_str).collect();
+            // Managed exports are independent. A rescued legacy child needing its parent
+            // detached does not grant a destructive decision through this narrower route.
+            if manifests.iter().any(|manifest| manifest.parent_manifest_id.as_ref()
+                .is_some_and(|parent| planned.contains(parent.as_str()))) {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                    "managed prune cannot detach legacy manifest ancestry"));
+            }
+            let removals = report.plan.prunable_manifest_ids.iter().map(|id| {
+                let (_, bytes, key) = entries.get(id).ok_or_else(||
+                    std::io::Error::other("planned export has no captured file"))?;
+                Ok((id, bytes, key))
+            }).collect::<std::io::Result<Vec<_>>>()?;
+            for (id, bytes, key) in removals {
+                namespace.unlink_confirmed_manifest(shard_id, id, &key.manifest_checksum, bytes)?;
+                report.removed_manifest_ids.push(settle()?.ok_or_else(||
+                    std::io::Error::other("unlinked export has no retained directory barrier"))?);
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            report.error = Some(Status::error("slot_dump_prune_failed", error.to_string()));
+        }
+        report
+    }
+
     /// The prune itself; the caller holds the shard's compaction pass lock.
     fn apply_bucket_dump_manifest_prune_locked(
         &self,
@@ -1983,6 +2247,23 @@ impl TemporalEngine {
         follower_cursors: &[BucketDumpFollowerReplayCursor],
         raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
     ) -> BucketDumpManifestPruneReport {
+        #[cfg(target_os = "linux")]
+        match self.block_store.ready_local_stored_export_namespace(&self.index_dir) {
+            Ok(Some(namespace)) => return self.prune_managed_local_exports(
+                &namespace, shard_id, follower_cursors, raft_snapshot_refs,
+            ),
+            Ok(None) => {},
+            Err(error) => return BucketDumpManifestPruneReport {
+                shard_id, error: Some(Status::error("slot_dump_prune_plan_failed", error.to_string())),
+                ..BucketDumpManifestPruneReport::default()
+            },
+        }
+        if let Err(error) = self.block_store.check_standalone_export_mutation() {
+            return BucketDumpManifestPruneReport {
+                shard_id, error: Some(Status::error("slot_dump_prune_plan_failed", error.to_string())),
+                ..BucketDumpManifestPruneReport::default()
+            };
+        }
         let mut plan = match bucket_dump_manifest_prune_plan_at(
             &self.index_dir,
             shard_id,
@@ -2165,6 +2446,10 @@ impl TemporalEngine {
     }
 
     pub fn validate_bucket_dump_manifest(&self, manifest: &BucketDumpManifest) -> Result<(), Status> {
+        self.validate_bucket_dump_manifest_in(manifest, false)
+    }
+
+    fn validate_bucket_dump_manifest_in(&self, manifest: &BucketDumpManifest, relocation: bool) -> Result<(), Status> {
         let expected = bucket_dump_manifest_checksum(manifest)
             .map_err(|_| Status::error("slot_dump_corrupt", "slot dump manifest is corrupt"))?;
         if manifest.checksum != expected {
@@ -2224,7 +2509,17 @@ impl TemporalEngine {
         // longer unserialized.
         rebuild_unserialized_model_maps_from_bucket_index(&mut restored);
         let restored = restored;
+        let relocation_range = relocation.then(|| relocation_source_range(&restored)).transpose()?;
+        let routing_bucket_for_key = |key: &str| match relocation_range {
+            Some((start, end)) => super::hashing::block_routing_bucket(key, start, end),
+            None => self.routing_bucket_for_key(manifest.shard_id, key),
+        };
         let manifest_buckets = manifest.bucket_ids.iter().copied().collect::<BTreeSet<_>>();
+        if relocation_range.is_some_and(|(start, end)|
+            manifest_buckets.iter().any(|bucket| !(start..=end).contains(bucket))) {
+            return Err(Status::error("relocation_export_scope_changed",
+                "selected buckets are outside the qualified source image range"));
+        }
         if manifest_buckets.len() != manifest.bucket_ids.len()
             || manifest.bucket_ids != manifest_buckets.iter().copied().collect::<Vec<_>>()
         {
@@ -2288,7 +2583,7 @@ impl TemporalEngine {
             .into_iter()
             .filter(|entry| {
                 let routing_bucket = entry.filed_bucket().unwrap_or_else(|| {
-                    self.routing_bucket_for_key(manifest.shard_id, &entry.object_key)
+                    routing_bucket_for_key(&entry.object_key)
                 });
                 manifest_buckets.is_empty() || manifest_buckets.contains(&routing_bucket)
             })
@@ -2343,7 +2638,7 @@ impl TemporalEngine {
                     lifecycle.observe(manifest.shard_id, entry);
                 }
                 lifecycle.finish(&restored, &manifest_buckets,
-                    |key| self.routing_bucket_for_key(manifest.shard_id, key))
+                    routing_bucket_for_key)
             };
             // Also derive the lifecycle from the serialized model maps. For a
             // consistent index the two agree; a manifest whose model maps disagree
@@ -2353,7 +2648,7 @@ impl TemporalEngine {
                 manifest.shard_id,
                 &restored,
                 &manifest_buckets,
-                |key| self.routing_bucket_for_key(manifest.shard_id, key),
+                routing_bucket_for_key,
             );
             let matches_legacy_lifecycle = manifest.version == 3
                 && expected_object_lifecycle == model_object_lifecycle
@@ -2367,7 +2662,7 @@ impl TemporalEngine {
                         legacy.observe_including_tombstones(manifest.shard_id, entry);
                     }
                     legacy.finish(&restored, &manifest_buckets,
-                        |key| self.routing_bucket_for_key(manifest.shard_id, key))
+                        routing_bucket_for_key)
                         == manifest.object_lifecycle
                 };
             if expected_object_lifecycle != model_object_lifecycle
@@ -3007,6 +3302,8 @@ impl TemporalEngine {
         &self,
         manifest: &BucketDumpManifest,
     ) -> Result<(), Status> {
+        self.block_store.check_standalone_export_mutation()
+            .map_err(|error| Status::error("slot_dump_install_unavailable", error.to_string()))?;
         self.validate_bucket_dump_manifest(manifest)?;
         let preflight = self.bucket_dump_install_preflight_report(manifest);
         if !preflight.install_safe {

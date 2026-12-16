@@ -454,7 +454,20 @@ pub(super) fn bucket_dump_manifest_prune_plan_at(
     raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
 ) -> Result<BucketDumpManifestPrunePlan, std::io::Error> {
     let manifests = list_bucket_dump_manifests_shared_at(index_dir, shard_id)?;
-    let mut retained = retained_bucket_dump_manifest_ids_memoised(&manifests);
+    bucket_dump_manifest_prune_plan_for_listing(shard_id, &manifests, follower_cursors, raft_snapshot_refs,
+        || interrupted_bucket_dump_installs_at(index_dir, shard_id),
+        || list_bucket_dump_install_markers_at(index_dir, shard_id))
+}
+
+pub(super) fn bucket_dump_manifest_prune_plan_for_listing(
+    shard_id: ShardId,
+    manifests: &[std::sync::Arc<BucketDumpManifest>],
+    follower_cursors: &[BucketDumpFollowerReplayCursor],
+    raft_snapshot_refs: &[BucketDumpRaftSnapshotRef],
+    interrupted_markers: impl FnOnce() -> std::io::Result<Vec<BucketDumpInstallMarker>>,
+    all_markers: impl FnOnce() -> std::io::Result<Vec<BucketDumpInstallMarker>>,
+) -> Result<BucketDumpManifestPrunePlan, std::io::Error> {
+    let mut retained = retained_bucket_dump_manifest_ids_memoised(manifests);
     let mut follower_blocks = Vec::new();
     let mut raft_snapshot_blocks = Vec::new();
     for cursor in follower_cursors
@@ -566,7 +579,7 @@ pub(super) fn bucket_dump_manifest_prune_plan_at(
             }
         }
     }
-    let interrupted = interrupted_bucket_dump_installs_at(index_dir, shard_id)?
+    let interrupted = interrupted_markers()?
         .into_iter()
         .map(|marker| marker.manifest_id)
         .collect::<BTreeSet<_>>();
@@ -576,7 +589,7 @@ pub(super) fn bucket_dump_manifest_prune_plan_at(
         .collect::<BTreeSet<_>>();
     let mut prunable_manifest_ids = Vec::new();
     let mut blocked_manifest_ids = Vec::new();
-    for manifest in &manifests {
+    for manifest in manifests {
         if retained.contains(&manifest.manifest_id) {
             continue;
         }
@@ -586,7 +599,7 @@ pub(super) fn bucket_dump_manifest_prune_plan_at(
             prunable_manifest_ids.push(manifest.manifest_id.clone());
         }
     }
-    let prunable_marker_manifest_ids = list_bucket_dump_install_markers_at(index_dir, shard_id)?
+    let prunable_marker_manifest_ids = all_markers()?
         .into_iter()
         .map(|marker| marker.manifest_id)
         .filter(|manifest_id| {
@@ -1106,6 +1119,10 @@ pub(super) fn list_reclaim_manifests_at(
         let shard_id = name
             .parse::<ShardId>()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if name != shard_id.to_string() || !entry.file_type()?.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "noncanonical shard directory in the stored export census"));
+        }
         manifests.extend(list_bucket_dump_manifests_with_policy_at(
             index_dir, shard_id, true,
         )?);
@@ -1148,6 +1165,10 @@ fn list_bucket_dump_manifests_with_policy_at(
         {
             continue;
         }
+        if strict && !entry.file_type()?.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "a stored export must be a regular manifest file"));
+        }
         present.insert(path.clone());
         // STAT BEFORE READ, and not the other way round. Stat-after would key bytes read at T
         // under an identity taken at T+1, so a file rewritten in between would be served from the
@@ -1158,7 +1179,7 @@ fn list_bucket_dump_manifests_with_policy_at(
             .ok()
             .as_ref()
             .and_then(manifest_file_identity);
-        if let Some(identity) = identity {
+        if let Some(identity) = identity.filter(|_| !strict) {
             if let Some(manifest) = memoised_manifest(&dir, &path, identity) {
                 adopt_published_capture(&dir, &path, identity, &manifest);
                 MANIFEST_PARSE_HITS.with(|cell| cell.set(cell.get().saturating_add(1)));
@@ -1190,6 +1211,13 @@ fn list_bucket_dump_manifests_with_policy_at(
             }
             Err(_) => continue,
         };
+        if strict && (manifest.shard_id != shard_id || manifest.manifest_id.is_empty()
+            || manifest.checksum.is_empty()
+            || path.file_name().and_then(|name| name.to_str()) != Some(format!("{}.manifest", manifest.manifest_id).as_str()))
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                "stored export does not match its named shard and file identity"));
+        }
         if !manifest.checksum.is_empty() {
             // IN PLACE. The value is owned here, so the checksum payload can be produced by
             // borrowing it with the field emptied and putting the field back -- byte-identical

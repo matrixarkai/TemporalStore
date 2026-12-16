@@ -492,6 +492,7 @@ impl TemporalEngine {
         manifest: &BucketDumpManifest,
         capture_metadata: bool,
     ) -> Result<Option<fs::Metadata>, std::io::Error> {
+        self.block_store.check_standalone_export_mutation()?;
         let path =
             bucket_dump_manifest_path(&self.index_dir, manifest.shard_id, &manifest.manifest_id);
         // A bare protobuf body. This document carries one summary per bucket -- thousands of
@@ -532,6 +533,7 @@ impl TemporalEngine {
         wal_sequence: u64,
         index_log_sequence: u64,
     ) -> Result<(), std::io::Error> {
+        self.block_store.check_standalone_export_mutation()?;
         write_bucket_dump_install_marker(
             &self.index_dir,
             &BucketDumpInstallMarker {

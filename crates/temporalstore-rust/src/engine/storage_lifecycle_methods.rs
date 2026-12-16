@@ -1755,16 +1755,56 @@ impl TemporalEngine {
         request: StorageLifecycleRequest,
         detailed_report: bool,
     ) -> StorageLifecycleReport {
+        self.apply_storage_lifecycle_in(request, detailed_report, false)
+    }
+
+    pub(crate) fn apply_planned_page_relocation_lifecycle(
+        &self,
+        request: StorageLifecycleRequest,
+        detailed_report: bool,
+        relocation_plan: &StorageLifecyclePlan,
+    ) -> StorageLifecycleReport {
+        // Page reclaim has already selected real relocation work. Its explicit apply request
+        // cannot rediscover that reason, because explicit selection suppresses that planner arm.
+        let planned_relocation = relocation_plan.shard_id == request.shard_id
+            && !request.selected_dump_buckets.is_empty()
+            && request.selected_dump_buckets == relocation_plan.selected_dump_buckets
+            && relocation_plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation");
+        self.apply_storage_lifecycle_in(request, detailed_report, planned_relocation)
+    }
+
+    fn apply_storage_lifecycle_in(
+        &self,
+        request: StorageLifecycleRequest,
+        detailed_report: bool,
+        planned_page_relocation: bool,
+    ) -> StorageLifecycleReport {
         let plan_started = std::time::Instant::now();
-        let plan = self.storage_lifecycle_plan_with_report_details(request.clone(), detailed_report);
+        let mut plan = self.storage_lifecycle_plan_with_report_details(request.clone(), detailed_report);
+        let has_relocation_reason = plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation");
+        let refresh_stored_export = request.prune_bucket_dump_manifests && (planned_page_relocation || has_relocation_reason)
+            && self.block_store.has_managed_stored_exports();
+        if refresh_stored_export && !has_relocation_reason {
+            plan.reasons.push("slot_dump_refresh_after_relocation".to_owned());
+        }
         let plan_us = plan_started.elapsed().as_micros() as u64;
         let capture_started = std::time::Instant::now();
-        let dump_manifest = if plan.selected_dump_buckets.is_empty() {
-            None
-        } else {
-            match self
-                .create_bucket_dump_manifest_and_clear(request.shard_id, plan.selected_dump_buckets.clone(), true)
-            {
+        let dump_result = (!plan.selected_dump_buckets.is_empty()).then(|| self
+            .create_bucket_dump_manifest_and_clear(request.shard_id, plan.selected_dump_buckets.clone(), true));
+        let capture_us = capture_started.elapsed().as_micros() as u64;
+        let dump_phases = super::bucket_dump_manifest_methods::take_last_dump_phases();
+        let mut relocation_export_timing = None;
+        let dump_manifest = dump_result.and_then(|result| {
+            match result.and_then(|manifest| {
+                if refresh_stored_export {
+                    let started = std::time::Instant::now();
+                    let export = self.refresh_stored_relocation_export(request.shard_id, &plan.selected_dump_buckets);
+                    relocation_export_timing = Some((started.elapsed().as_micros() as u64,
+                        super::bucket_dump_manifest_methods::take_last_dump_phases()));
+                    export?;
+                }
+                Ok(manifest)
+            }) {
                 Ok(manifest) => Some(manifest),
                 // A DUMP THAT FAILED IN ITS IO ENDS THE PROCESS. `slot_dump_failed` is the code every
                 // IO step of a dump returns -- the block and log durability barriers, the image and
@@ -1789,20 +1829,19 @@ impl TemporalEngine {
                     std::process::abort();
                 }
                 Err(status) => {
-                    // A refusal: the buckets stay dirty and the next round retries. Counted and
-                    // said, so it is not silent.
+                    // The next round replans from dirty buckets or still-uncovered exports.
                     self.dump_failures
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::warn!(
                         shard_id = request.shard_id,
                         error = %status.message,
-                        "storage dump failed; buckets stay dirty and the next round retries",
+                        relocation_export_attempted = relocation_export_timing.is_some(),
+                        "storage dump or stored export refused; the next round replans",
                     );
                     None
                 }
             }
-        };
-        let capture_us = capture_started.elapsed().as_micros() as u64;
+        });
         let after_started = std::time::Instant::now();
         // A LIFECYCLE STEP DROPS NO RESIDENT VALUE. Resident values leave the engine cache when the
         // dump writes their blocks, never by a whole-shard drop.
@@ -1831,7 +1870,8 @@ impl TemporalEngine {
         } else {
             self.bucket_dump_install_roll_forward_reports(request.shard_id)
         };
-        let manifest_prune_report = request.prune_bucket_dump_manifests.then(|| {
+        // Replan from durable successor coverage next round before pruning any predecessor.
+        let manifest_prune_report = (request.prune_bucket_dump_manifests && !refresh_stored_export).then(|| {
             self.apply_bucket_dump_manifest_prune_with_retention_refs(
                 request.shard_id,
                 request.follower_replay_cursors.clone(),
@@ -1943,8 +1983,14 @@ impl TemporalEngine {
         let after_us = after_started.elapsed().as_micros() as u64;
         report.storage_lifecycle_metrics.insert("timing_plan_us".to_string(), plan_us);
         report.storage_lifecycle_metrics.insert("timing_dump_us".to_string(), capture_us);
-        for (phase, us) in super::bucket_dump_manifest_methods::take_last_dump_phases() {
+        for (phase, us) in dump_phases {
             *report.storage_lifecycle_metrics.entry(format!("timing_dump_phase_{phase}_us")).or_default() += us;
+        }
+        if let Some((export_us, phases)) = relocation_export_timing {
+            report.storage_lifecycle_metrics.insert("timing_relocation_export_us".to_string(), export_us);
+            for (phase, us) in phases {
+                *report.storage_lifecycle_metrics.entry(format!("timing_relocation_export_phase_{phase}_us")).or_default() += us;
+            }
         }
         report.storage_lifecycle_metrics.insert("timing_after_dump_us".to_string(), after_us);
         report

@@ -777,6 +777,7 @@ impl BlockStore {
         delayed_destroy: bool,
         selected_block_slab_ids: Option<BTreeSet<u64>>,
     ) -> Result<BlockStoreGcReport, BlockStoreError> {
+        self.catalog().check_stored_export_reclaim()?;
         if self.read_view.slab_log.is_some() {
             return self.gc_slabs_in_logs(
                 retain_from_block_slab_id,

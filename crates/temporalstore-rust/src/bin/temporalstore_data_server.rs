@@ -247,6 +247,12 @@ fn main() {
         eprintln!("refusing to start: TS_SERVED_ROOTS=1 on a shared backend requires TS_SERVER_RAFT=false");
         std::process::exit(2);
     }
+    if serve_roots && TemporalEngine::has_local_relocation_binding(
+        std::path::Path::new(&block_store_dir), std::path::Path::new(&index_dir),
+    ) {
+        eprintln!("refusing to start: a local relocation export binding cannot be moved into served roots");
+        std::process::exit(2);
+    }
     let mut shared_blob_store = None;
     if serve_roots {
         let roots = temporalstore_rust::served_roots::SharedRoots::under(
@@ -295,7 +301,7 @@ fn main() {
     // memory only, with `TS_CACHE_MEMORY_BYTES` as its own ceiling (nothing is divided among the
     // shards); blocks read from slabs are cached by the block cache attached below, not here.
     let recovery_root = navy_recovery_requested.then(|| std::path::PathBuf::from(&block_store_dir));
-    let engine = match cache_tiers::engine_cache_options(
+    let mut engine = match cache_tiers::engine_cache_options(
         std::path::Path::new(&cache_dir),
         cache_memory_bytes,
         disk_cache_tier,
@@ -313,6 +319,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(error) = engine.reopen_local_relocation_exports_if_present() {
+        error!(%error, "refusing to start: could not recover local relocation exports");
+        std::process::exit(2);
+    }
     // ONE BLOCK CACHE FOR THE PROCESS, OFF UNLESS `TS_BLOCK_CACHE_ENABLED` TURNS IT ON. It caches
     // the blocks client reads fetch from slabs and nothing else; the raft replica's store is
     // handed the same cache below.

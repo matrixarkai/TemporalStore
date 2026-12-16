@@ -611,6 +611,7 @@ impl BlockStore {
             }
         }
         let mut inner = self.catalog();
+        inner.check_stored_export_reclaim()?;
         inner.check_owned_recovery()?;
         if reserved_destination || retained.is_some() {
             if inner.slabs.get(&block_slab_id).is_some_and(|slab| {
