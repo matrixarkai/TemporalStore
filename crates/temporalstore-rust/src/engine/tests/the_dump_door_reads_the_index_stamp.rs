@@ -19,9 +19,9 @@
 //! Measured before this change: a stamp-13 image installed through
 //! `install_bucket_dump_manifest` reached a live shard with all four `index_load_path_counts`
 //! counters at ZERO. It did not skip the refusal -- it never entered the code the refusal lived
-//! in. And the worst door was not an endpoint: the ordinary recovery load reads a durable dump
-//! manifest's embedded index as its recovery base, so an old store with an old manifest met no
-//! gate on a plain restart.
+//! in. Ordinary recovery now selects its local durable Index and WAL, not stored exports.
+//! The recovery arm below verifies that neither a stale nor a current uninstalled export can
+//! replace that local base or hide its acknowledged WAL suffix.
 //!
 //! # HOW A STALE IMAGE IS SPELLED NOW
 //!
@@ -44,7 +44,7 @@
 //!   3, 4  the dump-manifest install REFUSES, and refuses BEFORE it can write anything;
 //!   5     the same manifest at the current stamp installs and round-trips its payload, so arm 3
 //!         is the stamp and not a broken fixture;
-//!   6     the ORDINARY recovery load refuses and falls back rather than failing;
+//!   6     ordinary recovery keeps its local base and WAL, ignoring uninstalled exports;
 //!   7     a manifest this binary actually writes still installs -- the arm that would catch this
 //!         change refusing legitimate traffic;
 //!   8     the preflight report names the blocker, so an operator sees it before trying.
@@ -463,84 +463,82 @@ fn the_same_manifest_at_the_current_stamp_installs_and_round_trips_its_series() 
 // ARM 6: the door nobody has to call. An ordinary restart.
 // ---------------------------------------------------------------------------------------------
 
-/// THE ORDINARY RECOVERY LOAD REFUSES A STALE MANIFEST AND FALLS BACK RATHER THAN FAILING.
-///
-/// This is the door that made the defect serious: `load_shard_with`'s single-barrier arm -- the
-/// DEFAULT, since `wal_single_barrier()` is `!wal_legacy_recovery()` -- reads a durable dump
-/// manifest's embedded index as its recovery base, decoding it directly. No endpoint is involved;
-/// a store with an old manifest on disk met this on a plain restart.
-///
-/// The refusal here is a FALLBACK, not a failure: the arm answers with the base file and the log
-/// instead, which is the same trade `load_index_inner` makes. So the load must still succeed.
+// Ordinary recovery uses the durable local base and its WAL suffix. An export is
+// not an installed image, even when its advertised frontier is newer.
 #[test]
-fn the_ordinary_recovery_load_refuses_a_stale_dump_manifest_and_falls_back() {
-    let stale = 31u32;
-    let mut fixture = a_real_dump_manifest();
-    re_stamp(&mut fixture.manifest, stale);
-    assert!(
-        fixture.manifest.wal_sequence > 0,
-        "DENOMINATOR: the manifest anchors at 0, so it is not newer than an absent base index and \
-         the recovery arm this drives is never entered"
-    );
+fn ordinary_recovery_keeps_local_base_and_log_ahead_of_uninstalled_exports() {
+    let _placement = crate::engine::value_once_in_test(false);
+    for stamp in [31u32, SHARD_INDEX_FORMAT_VERSION] {
+        let mut fixture = a_real_dump_manifest();
+        re_stamp(&mut fixture.manifest, stamp);
+        let (target, index_dir) = a_restore_target(&fixture);
+        target.load_shard(SHARD);
+        let base_key = "recipient-base-only";
+        let suffix_key = "recipient-wal-only";
+        let base_value: &[u8] = b"acknowledged before the durable base";
+        let suffix_value: &[u8] = b"acknowledged after the durable base";
+        let response = target.execute_durable(crate::types::ExecuteRequest {
+            shard_id: SHARD,
+            command: crate::types::Command::StringSet {
+                key: base_key.into(), value: base_value.to_vec(),
+            },
+        });
+        assert!(response.status.ok, "local base write: {response:?}");
+        let (base_anchor, _) = target.dump_index_catalog_anchored(SHARD)
+            .expect("the recipient must publish a real durable base");
+        assert!(base_anchor > 0);
+        let base_path = index_dir.join(format!("shard-{SHARD}.index.json"));
+        let base_bytes = std::fs::read(&base_path).expect("read the actual durable base");
+        let base_state = crate::engine::decode_index_bytes(&base_bytes)
+            .expect("the recipient base must decode");
+        assert_eq!(base_state.applied_wal_sequence, Some(base_anchor));
+        assert!(!base_state.features().contains_key(SERIES_KEY));
+        let response = target.execute_durable(crate::types::ExecuteRequest {
+            shard_id: SHARD,
+            command: crate::types::Command::StringSet {
+                key: suffix_key.into(), value: suffix_value.to_vec(),
+            },
+        });
+        assert!(response.status.ok, "local suffix write: {response:?}");
+        let local_tail = target.write_ahead_log_store().stats(SHARD).last_sequence;
+        assert!(local_tail > base_anchor, "the recovery must need an actual WAL suffix");
+        assert!(fixture.manifest.wal_sequence > local_tail,
+            "the uninstalled export must advertise a strictly newer competing frontier");
+        target.persist_bucket_dump_manifest(&fixture.manifest)
+            .expect("persist the uninstalled export beside the local recovery state");
+        drop(target);
 
-    let (target, index_dir) = a_restore_target(&fixture);
-    // A real pre-change store has both of these beside each other, and the routing-range stamp is
-    // what keeps `decide_routing_range` from refusing before the index is read at all -- a
-    // refusal for THAT reason leaves every index-load counter at zero and would read exactly like
-    // the one under test.
-    target
-        .persist_bucket_dump_manifest(&fixture.manifest)
-        .expect("plant the durable manifest the load will find");
-    crate::engine::routing_range_stamp::write_routing_range_stamp(
-        &index_dir,
-        SHARD,
-        crate::engine::routing_range_stamp::RoutingRangeStamp {
-            start_routing_bucket: 0,
-            end_routing_bucket: u32::MAX,
-        },
-    )
-    .expect("plant the routing-range stamp");
-
-    crate::engine::persistence::reset_index_load_path_counts();
-    // `load_shard_with`, not `load_shard`: the plain one discards the status, and whether this
-    // load SUCCEEDS is half of what this arm asserts.
-    let response = target.load_shard_with(crate::control::LoadShardRequest {
-        shard_id: SHARD,
-        load_version: 0,
-        local_node_id: None,
-        shard_uri: String::new(),
-        start_routing_bucket: 0,
-        end_routing_bucket: u32::MAX,
-        readonly: false,
-        table_name: String::new(),
-    });
-    let (accepted, absent, undecodable) = crate::engine::persistence::index_load_path_counts();
-    let served = serves_a_seeded_string(&target);
-    println!(
-        "\n=== ordinary load over a stamp-{stale} durable manifest ===\n  load status ok: {}\n  \
-         accepted {accepted}, absent {absent}, undecodable {undecodable}\n  serves a seeded \
-         string from the manifest: {served}",
-        response.status.ok
-    );
-    assert!(
-        response.status.ok,
-        "the load FAILED rather than falling back: {:?}. A stale manifest should take the same \
-         route an undecodable one already took -- the base file and the log -- because refusing \
-         the whole load makes a recoverable store unopenable",
-        response.status
-    );
-    assert!(
-        undecodable > 0,
-        "nothing was counted as a refused index image, so this load did not reach the manifest \
-         arm at all and the arm proves nothing: accepted {accepted}, absent {absent}, \
-         undecodable {undecodable}"
-    );
-    assert!(
-        !served,
-        "the shard served a seeded string, so the refused manifest's image was used as the \
-         recovery base after all -- there is no write-ahead log in this target, so anything \
-         served here came out of the image the load was supposed to refuse"
-    );
+        let reopened = TemporalEngine::with_local_dirs(
+            1 << 20,
+            fixture.dir.path().join("restore-cache"),
+            fixture.dir.path().join("restore-blocks"),
+            &index_dir,
+        );
+        let response = reopened.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: SHARD, load_version: 0, local_node_id: None,
+            shard_uri: String::new(), start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+            readonly: false, table_name: String::new(),
+        });
+        assert!(response.status.ok, "ordinary recovery at export stamp {stamp}: {:?}", response.status);
+        for (key, expected) in [(base_key, base_value), (suffix_key, suffix_value)] {
+            let response = reopened.execute(crate::types::ExecuteRequest {
+                shard_id: SHARD,
+                command: crate::types::Command::StringGet { key: key.into() },
+            });
+            assert!(response.status.ok, "local recovered key {key}: {response:?}");
+            let crate::types::CommandResponse::Bytes { value: Some(value) } = response.response else {
+                panic!("the local recovery lost {key} with export stamp {stamp}");
+            };
+            assert_eq!(value.as_slice(), expected);
+        }
+        assert!(!serves_a_seeded_string(&reopened), "an uninstalled export supplied a String");
+        reopened.shards.with_state(SHARD, |state| {
+            let state = state.expect("ordinary recovery must serve the local owner");
+            assert!(!state.features().contains_key(SERIES_KEY), "an uninstalled export supplied its series");
+        });
+        assert_eq!(reopened.write_ahead_log_store().stats(SHARD).last_sequence, local_tail,
+            "an export must not replace the local WAL frontier");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
