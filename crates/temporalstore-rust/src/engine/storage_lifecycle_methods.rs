@@ -1801,6 +1801,14 @@ impl TemporalEngine {
                     let export = self.refresh_stored_relocation_export(request.shard_id, &plan.selected_dump_buckets);
                     relocation_export_timing = Some((started.elapsed().as_micros() as u64,
                         super::bucket_dump_manifest_methods::take_last_dump_phases()));
+                    #[cfg(test)]
+                    if let Err(status) = &export {
+                        eprintln!(
+                            "relocation export refused: shard={} selected={} code={} detail={} phases={:?}",
+                            request.shard_id, plan.selected_dump_buckets.len(), status.code, status.message,
+                            relocation_export_timing.as_ref().map(|(_, phases)| phases),
+                        );
+                    }
                     export?;
                 }
                 Ok(manifest)
