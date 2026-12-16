@@ -4675,7 +4675,7 @@ jobs:
             ${{ runner.temp }}/owned-slab-locking/receipt.json
             ${{ runner.temp }}/owned-slab-locking/*.log
 
-      - name: cargo test (shared slab read capture, sixteen tests, hard gate)
+      - name: cargo test (shared slab read capture, nineteen tests, hard gate)
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -4685,11 +4685,14 @@ jobs:
           log=/tmp/shared-slab-read-capture/tests.log
           cargo test --locked --release -p temporalstore-rust --lib block_store::read_retention::tests:: \
             -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-          [ "$(grep -Fxc 'running 16 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 16 ]
+          [ "$(grep -Fxc 'running 19 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 19 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::a_read_capture_shares_the_incarnation_with_an_active_reader ... ok' "$log" || true)" = 1 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::two_read_captures_pin_the_same_incarnation_independently ... ok' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 16 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::a_foreign_cold_export_pin_cannot_install_a_partial_census ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::cold_census_wait_blocks_collection_until_the_complete_set_is_admitted ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::stored_export_pin_transfer_protects_a_slab_from_an_older_empty_gc_set ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 19 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
       - name: Archive shared slab read capture execution
         if: always()
