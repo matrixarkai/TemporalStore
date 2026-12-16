@@ -76,10 +76,12 @@ const ROW_TIMESTAMP_MS: u64 = 1_700_000_000_123;
 struct DumpFixture {
     dir: tempfile::TempDir,
     manifest: crate::engine::reports::BucketDumpManifest,
+    slabs: Vec<(u64, Vec<u8>, Option<u64>)>,
 }
 
 /// Seed a shard, give it a `features` series, and take a real manifest over the result.
 fn a_real_dump_manifest() -> DumpFixture {
+    let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = TemporalEngine::with_local_dirs(
         1 << 20,
@@ -89,7 +91,7 @@ fn a_real_dump_manifest() -> DumpFixture {
     );
     engine.load_shard(SHARD);
     for i in 0..6 {
-        let response = engine.execute(crate::types::ExecuteRequest {
+        let response = engine.execute_durable(crate::types::ExecuteRequest {
             shard_id: SHARD,
             command: crate::types::Command::StringSet {
                 key: format!("seed-{i}"),
@@ -98,17 +100,17 @@ fn a_real_dump_manifest() -> DumpFixture {
         });
         assert!(response.status.ok, "seeding write {i}: {response:?}");
     }
-    // The payload every arm tracks, written into the live shard so the manifest carries it the
-    // way a real dump would rather than being edited in afterwards.
-    engine.shards.with_state_mut(SHARD, |shard_state| {
-        let shard = shard_state.expect("the shard is loaded");
-        let mut series = BTreeMap::new();
-        series.insert(
-            ROW_TIMESTAMP_MS,
-            ElementEntry::from_parts(1, 4_096, 128, Some(3), Some(7)),
-        );
-        shard.features_mut().insert(SERIES_KEY.into(), series.into());
+    let response = engine.execute_durable(crate::types::ExecuteRequest {
+        shard_id: SHARD,
+        command: crate::types::Command::FeatureAppend {
+            key: SERIES_KEY.into(),
+            points: vec![crate::types::FeaturePoint {
+                timestamp_ms: ROW_TIMESTAMP_MS,
+                value: b"accepted-feature-payload".to_vec(),
+            }],
+        },
     });
+    assert!(response.status.ok, "seeding series: {response:?}");
     let manifest = engine
         .create_bucket_dump_manifest(SHARD, Vec::new())
         .expect("a dump manifest over a seeded shard");
@@ -125,7 +127,15 @@ fn a_real_dump_manifest() -> DumpFixture {
             .contains_key(SERIES_KEY),
         "the manifest's image does not carry the series, so the payload arms are about nothing"
     );
-    DumpFixture { dir, manifest }
+    let slabs = manifest.block_slab_ids.iter().map(|&id| {
+        assert!(!crate::wal_record::is_wal_resident(id), "this fixture transfers physical slabs");
+        let (bytes, owner) = engine.block_store.read_slab_for_transfer(id)
+            .expect("capture physical bytes through the original source lease");
+        assert_eq!(owner, Some(SHARD));
+        (id, bytes, owner)
+    }).collect::<Vec<_>>();
+    assert!(!slabs.is_empty(), "the physical transfer must not be empty");
+    DumpFixture { dir, manifest, slabs }
 }
 
 /// Re-stamp a real manifest's embedded index, leaving everything else about it real.
@@ -167,19 +177,28 @@ fn re_stamp(manifest: &mut crate::engine::reports::BucketDumpManifest, stamp: u3
     }
 }
 
-/// A restore target over the SAME blocks, with its own index dir and its shard not loaded.
+/// A restore target with checked physical transfers and its shard not loaded.
 ///
 /// Not loaded on purpose: that is the install-then-load order the install path's own comment
 /// calls "the production order, reached over `POST /server/storage/dumps/install`".
-fn a_restore_target(dir: &std::path::Path) -> (TemporalEngine, std::path::PathBuf) {
+fn a_restore_target(fixture: &DumpFixture) -> (TemporalEngine, std::path::PathBuf) {
+    let dir = fixture.dir.path();
     let index_dir = dir.join("restore-indexes");
     std::fs::create_dir_all(&index_dir).expect("mkdir restore-indexes");
     let engine = TemporalEngine::with_local_dirs(
         1 << 20,
         dir.join("restore-cache"),
-        dir.join("blocks"),
+        dir.join("restore-blocks"),
         &index_dir,
     );
+    engine.block_store.reserve_lazy_checkpoint_range(
+        fixture.slabs.iter().map(|(id, _, _)| *id).max().unwrap(), 0,
+    ).expect("reserve the transferred range before allocating local writer slabs");
+    for (id, bytes, owner) in &fixture.slabs {
+        engine.block_store.install_transferred_slab(*id, bytes, *owner)
+            .expect("install the source bytes with their checked physical owner");
+    }
+    assert!(!engine.shards.with_state(SHARD, |state| state.is_some()));
     (engine, index_dir)
 }
 
@@ -229,6 +248,32 @@ fn serves_a_seeded_string(engine: &TemporalEngine) -> bool {
             .response,
         crate::types::CommandResponse::Bytes { value: Some(_) }
     )
+}
+
+fn assert_transferred_payloads(engine: &TemporalEngine) {
+    for i in 0..6 {
+        let response = engine.execute(crate::types::ExecuteRequest {
+            shard_id: SHARD,
+            command: crate::types::Command::StringGet { key: format!("seed-{i}") },
+        });
+        assert!(response.status.ok, "restored string {i}: {response:?}");
+        let crate::types::CommandResponse::Bytes { value: Some(value) } = response.response else {
+            panic!("restored string {i} is absent");
+        };
+        assert_eq!(value, format!("seed-value-{i}").into_bytes());
+    }
+    let address = engine.shards.with_state(SHARD, |state| {
+        let state = state.unwrap();
+        let series = &state.features()[SERIES_KEY];
+        series.get(ROW_TIMESTAMP_MS).expect("the accepted timestamp must survive").clone()
+    });
+    let bytes = engine.block_store.read(&address).expect("read the transferred Feature block");
+    let crate::engine::state::PackedFeatureBlockDecode::Packed(points) =
+        crate::engine::packed_blocks::decode_feature_block_strict(&bytes)
+    else { panic!("the accepted Feature block is not packed"); };
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].timestamp_ms, ROW_TIMESTAMP_MS);
+    assert_eq!(points[0].value, b"accepted-feature-payload");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -311,7 +356,7 @@ fn the_dump_manifest_install_refuses_a_stale_stamped_image() {
     let mut fixture = a_real_dump_manifest();
     re_stamp(&mut fixture.manifest, stale);
 
-    let (target, _index_dir) = a_restore_target(fixture.dir.path());
+    let (target, _index_dir) = a_restore_target(&fixture);
     let installed = target.install_bucket_dump_manifest(&fixture.manifest);
     println!(
         "\n=== install of a stamp-{stale} manifest ===\n  install -> {installed:?}"
@@ -349,7 +394,7 @@ fn the_refused_install_writes_no_index_and_installs_no_shard() {
     let mut fixture = a_real_dump_manifest();
     re_stamp(&mut fixture.manifest, stale);
 
-    let (target, index_dir) = a_restore_target(fixture.dir.path());
+    let (target, index_dir) = a_restore_target(&fixture);
     target
         .install_bucket_dump_manifest(&fixture.manifest)
         .expect_err("arm 3 is what establishes that this refuses");
@@ -387,13 +432,14 @@ fn the_same_manifest_at_the_current_stamp_installs_and_round_trips_its_series() 
     // this arm and arm 3 is the number.
     re_stamp(&mut fixture.manifest, SHARD_INDEX_FORMAT_VERSION);
 
-    let (target, index_dir) = a_restore_target(fixture.dir.path());
+    let (target, index_dir) = a_restore_target(&fixture);
     target
         .install_bucket_dump_manifest(&fixture.manifest)
         .expect("a current-stamped manifest must still install");
 
     let on_disk = persisted_index_has_series(&index_dir, SHARD);
     target.load_shard(SHARD);
+    assert_transferred_payloads(&target);
     let loaded = target.shards.with_state(SHARD, |shard_state| {
         shard_state
             .expect("the shard is loaded")
@@ -437,7 +483,7 @@ fn the_ordinary_recovery_load_refuses_a_stale_dump_manifest_and_falls_back() {
          the recovery arm this drives is never entered"
     );
 
-    let (target, index_dir) = a_restore_target(fixture.dir.path());
+    let (target, index_dir) = a_restore_target(&fixture);
     // A real pre-change store has both of these beside each other, and the routing-range stamp is
     // what keeps `decide_routing_range` from refusing before the index is read at all -- a
     // refusal for THAT reason leaves every index-load counter at zero and would read exactly like
@@ -523,7 +569,7 @@ fn a_manifest_this_binary_writes_is_stamped_current_and_still_installs() {
          change refuses the store's OWN dumps and every restore is broken"
     );
 
-    let (target, index_dir) = a_restore_target(fixture.dir.path());
+    let (target, index_dir) = a_restore_target(&fixture);
     target
         .install_bucket_dump_manifest(&fixture.manifest)
         .expect("an unedited manifest must install");
@@ -532,6 +578,7 @@ fn a_manifest_this_binary_writes_is_stamped_current_and_still_installs() {
         "the install reported success and wrote no base index"
     );
     target.load_shard(SHARD);
+    assert_transferred_payloads(&target);
     assert!(
         serves_a_seeded_string(&target),
         "the restore target does not serve what the dump held, so this compatibility arm passed \
@@ -556,7 +603,7 @@ fn the_preflight_report_names_the_stale_stamp_as_a_blocker() {
     let mut fixture = a_real_dump_manifest();
     re_stamp(&mut fixture.manifest, stale);
 
-    let (target, _index_dir) = a_restore_target(fixture.dir.path());
+    let (target, _index_dir) = a_restore_target(&fixture);
     let report = target.bucket_dump_install_preflight_report(&fixture.manifest);
     println!(
         "\n=== preflight over a stamp-{stale} manifest ===\n  install_safe: {}\n  blockers: {:?}",
@@ -579,7 +626,7 @@ fn the_preflight_report_names_the_stale_stamp_as_a_blocker() {
     // THE CONTROL: the same manifest re-stamped at the CURRENT stamp is not blocked on its image.
     let mut current = a_real_dump_manifest();
     re_stamp(&mut current.manifest, SHARD_INDEX_FORMAT_VERSION);
-    let (control_target, _control_dir) = a_restore_target(current.dir.path());
+    let (control_target, _control_dir) = a_restore_target(&current);
     let control = control_target.bucket_dump_install_preflight_report(&current.manifest);
     assert!(
         !control

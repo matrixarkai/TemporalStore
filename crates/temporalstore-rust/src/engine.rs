@@ -1797,11 +1797,11 @@ impl TemporalEngine {
                 // by the append below, which is the first moment the log id exists.
                 let mut wal_resident_updates: Vec<(u64, crate::engine::state::WalResidentBlock)> =
                     Vec::new();
-                let mut register_appended = |record: &crate::wal::WriteAheadLogRecord, log_id| {
+                let mut register_appended = |record: &crate::wal::WriteAheadLogRecord, log_id,
+                    original: Option<&Arc<crate::wal::AcceptedStringAppend>>| {
                     appended_sequence = Some(record.sequence);
-                    let locations = block_in_wal::register_record_with_outcomes(
-                        &self.block_store, request.shard_id, &record.staged_blocks,
-                        &record.outcomes, log_id, record.sequence, &self.wal_store,
+                    let locations = block_in_wal::register_record_with_original(
+                        &self.block_store, request.shard_id, record, log_id, &self.wal_store, original,
                     );
                     wal_resident_updates.extend(locations.into_iter().map(|folded| (
                         folded, crate::engine::state::WalResidentBlock { log_id, sequence: record.sequence },
@@ -1811,7 +1811,7 @@ impl TemporalEngine {
                 // caller receives a barrier to await before returning its response.
                 let append_result = if concurrent_commit || (!sync && !bulk_ingest_mode()) {
                     self.wal_store
-                        .append_for_group_commit_with_location(
+                        .append_for_group_commit_with_original(
                             request.shard_id,
                             command,
                             std::mem::take(&mut staged_outcomes),
@@ -1822,8 +1822,8 @@ impl TemporalEngine {
                                 std::mem::take(&mut carried_blocks)
                             },
                         )
-                        .map(|(record, log_id)| {
-                            register_appended(&record, log_id);
+                        .map(|(record, log_id, original)| {
+                            register_appended(&record, log_id, original.as_ref());
                             concurrent_commit.then_some(record.sequence)
                         })
                 } else {
@@ -1844,7 +1844,7 @@ impl TemporalEngine {
                             std::mem::take(&mut staged_outcomes),
                         )
                         .map(|(record, log_id)| {
-                            register_appended(&record, log_id);
+                            register_appended(&record, log_id, None);
                             None
                         })
                 };
@@ -6832,16 +6832,23 @@ fn merge_container_elements<M>(
     value: Option<&serde_json::Value>,
     live: &std::collections::HashSet<LiveBlockKey>,
     skipped: &mut usize,
+    replace_existing: bool,
 ) where
     M: ElementMap,
     M::Value: CarriedValue,
 {
-    let Some(value) = value else {
-        return;
+    let elements = match value {
+        Some(value) => match serde_json::from_value::<Vec<(M::Element, M::Value)>>(value.clone()) {
+            Ok(elements) => elements,
+            Err(_) => return,
+        },
+        None => Vec::new(),
     };
-    let Ok(elements) = serde_json::from_value::<Vec<(M::Element, M::Value)>>(value.clone()) else {
-        return;
-    };
+    // A completing key image replaces membership, including an empty image.
+    // Ordinary delta carries still merge; malformed data never clears the prior row.
+    if replace_existing {
+        outer.remove(key);
+    }
     if elements.is_empty() {
         return;
     }
@@ -6896,6 +6903,14 @@ fn merge_container_elements<M>(
 /// replacing its predecessor at a new address (in which case the stale carry is skipped and the
 /// fresh one applied, with no reliance on record order).
 fn fold_carried_container_elements(shard: &mut ShardState, carried: &[serde_json::Value]) {
+    fold_carried_container_elements_with_mode(shard, carried, false);
+}
+
+fn fold_carried_container_elements_with_mode(
+    shard: &mut ShardState,
+    carried: &[serde_json::Value],
+    replace_existing: bool,
+) {
     if carried.is_empty() {
         return;
     }
@@ -6919,24 +6934,28 @@ fn fold_carried_container_elements(shard: &mut ShardState, carried: &[serde_json
             blob.get(CARRIED_CONTAINER_FIELDS[0]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         shard.bucket_index.zsets.fold_carried_elements(
             key,
             blob.get(CARRIED_CONTAINER_FIELDS[1]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         shard.bucket_index.lists.fold_carried_elements(
             key,
             blob.get(CARRIED_CONTAINER_FIELDS[2]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         shard.bucket_index.hashes.fold_carried_elements(
             key,
             blob.get(CARRIED_CONTAINER_FIELDS[3]),
             &live,
             &mut skipped,
+            replace_existing,
         );
         if skipped == before {
             applied += 1;

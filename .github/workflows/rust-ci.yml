@@ -419,7 +419,7 @@ jobs:
             lib:engine::storage_bucket_internals::rebuilt_ref_filing_tests:::3 \
             lib:engine::feature_wal_pin_tests:::3 \
             lib:engine::recorded_map::owners::tests:::9 \
-            lib:engine::recorded_map::container_owner_cache_tests:::7 \
+            lib:engine::recorded_map::container_owner_cache_tests:::8 \
             lib:engine::recorded_map::ordinals::tests:::3 \
             lib:engine::series_state_identity_tests:::3 \
             lib:engine::index_delta_plan::tests:::3 \
@@ -465,7 +465,7 @@ jobs:
               passed_tests=$((passed_tests + 1))
             done < "/tmp/serving-buffer-checks/names-$group"
           done
-          [ "$passed_tests" = 81 ]
+          [ "$passed_tests" = 82 ]
 
       - name: Retain serving buffer execution evidence
         if: always()
@@ -564,6 +564,178 @@ jobs:
         # Keep cold-cache compilation outside the stream controls' runtime budget.
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
+      - name: Captured Dump row retention checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            engine::bucket_dump_manifest_methods::selected_dump_wal_rows::retained_row_tests::restriction_preserves_filed_and_flat_rows_for_every_nonempty_subset \
+            engine::bucket_dump_manifest_methods::selected_dump_wal_rows::retained_row_tests::restriction_keeps_existing_slot_storage_when_every_row_remains \
+            engine::bucket_dump_manifest_methods::selected_dump_wal_rows::retained_row_tests::empty_record_projection_refuses_without_changing_owned_rows
+          do
+            log="/tmp/captured-dump-row-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload captured Dump row check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: captured-dump-row-checks
+          path: /tmp/captured-dump-row-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Local read capture checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            wal::dump_cold_capture_tests::a_same_stream_append_completes_before_a_cold_open_continues \
+            wal::dump_cold_capture_tests::a_roll_during_cold_open_rechecks_the_generation_and_reads_the_old_records \
+            wal::dump_cold_capture_tests::an_active_rewrite_during_cold_open_preserves_the_leased_suffix \
+            wal::dump_cold_capture_tests::a_cold_capture_never_extends_to_a_concurrent_append \
+            wal::dump_cold_capture_tests::a_corrupt_frame_is_still_refused_after_a_cold_open \
+            wal::dump_cold_capture_tests::a_warm_descriptor_cache_keeps_the_existing_guarded_path
+          do
+            log="/tmp/local-read-capture-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload local read capture check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-read-capture-checks
+          path: /tmp/local-read-capture-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Bounded frame buffer reuse checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            wal::packed_frames::owned_frame_reuse_tests::decoded_owned_frame_reclaims_its_allocation_after_staged_views_are_dropped \
+            wal::packed_frames::owned_frame_reuse_tests::a_live_staged_alias_prevents_mutating_the_old_frame_allocation \
+            wal::packed_frames::owned_frame_reuse_tests::consecutive_packed_frames_reuse_one_bounded_buffer_without_reusing_content \
+            wal::packed_frames::owned_frame_reuse_tests::a_corrupt_second_frame_is_refused_after_the_first_allocation_is_recycled \
+            wal::packed_frames::owned_frame_reuse_tests::recycled_reader_keeps_torn_tail_and_unpacked_fallback_semantics \
+            wal::packed_frames::owned_frame_reuse_tests::frame_recycling_drops_oversized_capacity_and_never_clears_a_shared_slice \
+            wal::packed_frames::reservation_tests::transport_reader_reserves_headers_and_footers \
+            wal::packed_frames::reservation_tests::logical_reader_keeps_the_logical_reservation \
+            wal::packed_frames::reservation_tests::initial_reservation_keeps_the_existing_untrusted_length_bound \
+            wal::packed_frames::reservation_tests::reserved_transport_still_refuses_corrupt_and_incomplete_frames \
+            wal::packed_frames::reservation_tests::growth_stops_at_the_complete_large_frame_size \
+            wal::packed_frames::reservation_tests::growth_requires_observed_chunks_and_refuses_invalid_layouts
+          do
+            log="/tmp/bounded-frame-buffer-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload bounded frame buffer check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bounded-frame-buffer-checks
+          path: /tmp/bounded-frame-buffer-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stream and accepted append execution checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST
+          mkdir -p /tmp/accepted-append-checks
+          passed_tests=0
+          for t in \
+            served_storage::stream_append_observation_tests::original_range_survives_later_append_and_rename_but_not_foreign_handles \
+            served_storage::stream_append_observation_tests::fresh_verification_refuses_changed_original_bytes \
+            served_storage::stream_append_observation_tests::producer_read_is_off_directory_lock_and_rechecks_mapping_afterward \
+            served_storage::stream_append_observation_tests::known_fence_before_or_during_verification_is_not_accepted \
+            served_storage::stream_append_observation_tests::local_and_batched_writes_keep_fallback_without_claiming_proof \
+            served_storage::stream_append_observation_tests::batched_observations_resolve_only_after_the_actual_flush_and_keep_individual_ranges \
+            served_storage::stream_append_observation_tests::batched_observation_rechecks_real_bytes_after_each_verification \
+            served_storage::stream_append_observation_tests::batched_threshold_flush_certifies_the_original_operation_without_an_extra_append \
+            served_storage::stream_append_observation_tests::failed_batch_reply_does_not_certify_bytes_even_when_the_backend_received_them \
+            engine::dump_wal_dependencies::accepted_append_tests::accepted_string_binding_uses_fresh_original_evidence_after_a_later_write \
+            engine::dump_wal_dependencies::accepted_append_tests::accepted_string_binding_refuses_changed_original_bytes_without_publication \
+            engine::dump_wal_dependencies::accepted_append_tests::unavailable_first_append_does_not_decode_later_original_frames \
+            engine::dump_wal_dependencies::accepted_append_tests::missing_evidence_and_reopened_owners_use_the_checked_frame_reader \
+            engine::dump_wal_dependencies::accepted_append_tests::many_small_original_ranges_use_the_checked_frame_reader \
+            engine::dump_wal_dependencies::accepted_append_tests::the_bulk_small_range_reader_still_refuses_actual_frame_tampering \
+            engine::dump_wal_dependencies::accepted_append_tests::mixed_bulk_capture_keeps_large_original_evidence_and_checks_small_frames
+          do
+            log="/tmp/accepted-append-checks/test-$passed_tests.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            passed_tests=$((passed_tests + 1))
+          done
+          [ "$passed_tests" = 16 ]
+
+      - name: Retain stream and accepted append execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accepted-append-checks
+          path: /tmp/accepted-append-checks/
 
       - name: Compile allocation harness before generation controls (required)
         timeout-minutes: 45
@@ -4503,7 +4675,7 @@ jobs:
             ${{ runner.temp }}/owned-slab-locking/receipt.json
             ${{ runner.temp }}/owned-slab-locking/*.log
 
-      - name: cargo test (shared slab read capture, sixteen tests, hard gate)
+      - name: cargo test (shared slab read capture, nineteen tests, hard gate)
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -4513,11 +4685,14 @@ jobs:
           log=/tmp/shared-slab-read-capture/tests.log
           cargo test --locked --release -p temporalstore-rust --lib block_store::read_retention::tests:: \
             -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-          [ "$(grep -Fxc 'running 16 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 16 ]
+          [ "$(grep -Fxc 'running 19 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 19 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::a_read_capture_shares_the_incarnation_with_an_active_reader ... ok' "$log" || true)" = 1 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::two_read_captures_pin_the_same_incarnation_independently ... ok' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 16 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::a_foreign_cold_export_pin_cannot_install_a_partial_census ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::cold_census_wait_blocks_collection_until_the_complete_set_is_admitted ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::stored_export_pin_transfer_protects_a_slab_from_an_older_empty_gc_set ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 19 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
       - name: Archive shared slab read capture execution
         if: always()
@@ -5174,20 +5349,43 @@ jobs:
       - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
         timeout-minutes: 20
         run: |
-          set -o pipefail
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          mkdir -p /tmp/capped-relocation-dump
+          n=0
           # The buckets a relocation dump must refresh are those no newer manifest covers, taken a capped
           # slice per round, and no vacated slab is released before the set is empty. Pinned by exact name.
           for t in engine::tests::a_relocation_dump_refreshes_a_slice_per_round::a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early engine::relocation_dump_selection::tests::the_set_is_the_buckets_no_newer_manifest_covers engine::relocation_dump_selection::tests::a_manifest_naming_no_vacated_slab_asks_for_nothing engine::relocation_dump_selection::tests::a_full_round_of_dirty_buckets_still_gives_relocation_one_slot engine::relocation_dump_selection::tests::relocation_fills_the_room_left_after_the_dirty_buckets engine::relocation_dump_selection::tests::a_dirty_bucket_that_is_also_a_relocation_bucket_counts_and_takes_no_slot engine::relocation_dump_selection::tests::a_protected_slot_is_never_taken_for_relocation engine::relocation_dump_selection::tests::only_a_new_newest_manifest_that_did_not_shrink_the_set_counts
           do
-            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-reloc-slice.log
-            # `cargo test` exits 0 when a filter matches NOTHING, so assert the count as well as the result.
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-reloc-slice.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
+            log="/tmp/capped-relocation-dump/$n.log"
+            printf '%s\n' "$t" > "/tmp/capped-relocation-dump/$n.selector"
+            if ! cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log"; then
+              echo "::error::$t: cargo or log capture failed (log $n)"
               exit 1
             fi
-            grep -q 'test result: ok. 1 passed' /tmp/pin-reloc-slice.log               || { echo "::error::$t did not pass"; exit 1; }
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != 1 ] || [ "$one" != 1 ] || [ "$rows" != 1 ] || [ "$exact_ok" != 1 ] \
+              || [ "$summaries" != 1 ] || [ "$passed" != 1 ]; then
+              echo "::error::$t: expected exactly one named passing test (log $n)"
+              exit 1
+            fi
+            n=$((n + 1))
           done
+          test "$n" -eq 8
+      - name: Upload capped relocation Dump logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capped-relocation-dump-logs
+          path: /tmp/capped-relocation-dump/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: cargo test (shared WAL sink read without a lock, hard gate)
         timeout-minutes: 20
         run: |

@@ -2,6 +2,8 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 /// A single-use capture of an open physical file under its shared namespace guard.
 /// It cannot survive replacement or be recreated from a detached numeric ID.
@@ -11,7 +13,13 @@ pub(crate) struct SlabReadAuthority {
     _file: crate::served_storage::StorageFile,
 }
 
-#[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+/// A namespace generation reserved under the shard owner; it is not yet a physical pin.
+pub(crate) struct PendingExportSlabRead {
+    slab: u64,
+    guard: slab_operations::ReadGuard,
+}
+
+#[cfg(any(test, target_os = "linux"))]
 impl SlabReadAuthority {
     pub(super) fn read_durable_range(
         &self,
@@ -58,12 +66,46 @@ impl BlockStore {
         slab: u64,
     ) -> Result<(SlabReadAuthority, String, crate::served_storage::StorageMetadata), BlockStoreError> {
         let guard = self.slab_read_guard(slab)?;
+        self.open_guarded_slab_read(slab, guard)
+    }
+
+    /// Reserve the existing published slab generation without opening files under the owner.
+    pub(crate) fn reserve_export_slab_read(&self, slab: u64) -> Result<PendingExportSlabRead, BlockStoreError> {
+        Ok(PendingExportSlabRead { slab, guard: self.slab_read_guard(slab)? })
+    }
+
+    pub(crate) fn certify_export_slab_read(&self, pending: PendingExportSlabRead) -> Result<SlabReadAuthority, BlockStoreError> {
+        self.open_guarded_slab_read(pending.slab, pending.guard).map(|(authority, _, _)| authority)
+    }
+
+    /// Resolve the durable owner before a loaded shard has rebuilt the routing index.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_cold_export_slab_read(
+        &self, slab: u64,
+    ) -> Result<SlabReadAuthority, BlockStoreError> {
+        let guard = self.slab_read_guard(slab)?;
+        let root = &self.read_view.root;
+        let owner = owned_writer::stored_slab_owner(root, slab)?;
+        let path = slab_path_of(root, owner, slab);
+        self.open_guarded_slab_read_at(slab, guard, &path)
+            .map(|(authority, _, _)| authority)
+    }
+
+    fn open_guarded_slab_read(
+        &self, slab: u64, guard: slab_operations::ReadGuard,
+    ) -> Result<(SlabReadAuthority, String, crate::served_storage::StorageMetadata), BlockStoreError> {
+        self.open_guarded_slab_read_at(slab, guard, &self.slab_file(slab))
+    }
+
+    fn open_guarded_slab_read_at(
+        &self, slab: u64, guard: slab_operations::ReadGuard, path: &std::path::Path,
+    ) -> Result<(SlabReadAuthority, String, crate::served_storage::StorageMetadata), BlockStoreError> {
         if !guard.read_authorizes(self, slab) {
             return Err(BlockStoreError::SlabReadUnavailable {
                 block_slab_id: slab, reason: "physical mutation has an uncertain outcome",
             });
         }
-        let file = crate::served_storage::open_read(self.slab_file(slab)).map_err(|error| {
+        let file = crate::served_storage::open_read(path).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
             } else { error.into() }
@@ -78,6 +120,31 @@ pub(crate) struct BlockStoreReadSnapshot {
     store: BlockStore,
     first: Option<u64>,
     remaining: BTreeSet<u64>,
+}
+
+/// Exact managed manifest identity, including the coverage that authorizes retirement.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct StoredExportPinKey {
+    pub(crate) shard_id: u64,
+    pub(crate) manifest_id: String,
+    pub(crate) manifest_checksum: String,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum StoredExportAdmission {
+    Standalone,
+    AwaitingCensus,
+    Ready,
+}
+
+impl BlockStoreInner {
+    pub(super) fn check_stored_export_reclaim(&self) -> Result<(), BlockStoreError> {
+        if self.stored_export_admission == StoredExportAdmission::AwaitingCensus {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "stored export census has not been admitted").into());
+        }
+        Ok(())
+    }
 }
 
 impl BlockStoreReadSnapshot {
@@ -107,6 +174,27 @@ impl BlockStoreReadSnapshot {
 
     pub(crate) fn covers(&self, slab: u64) -> bool {
         self.first == Some(slab) || self.remaining.contains(&slab)
+    }
+
+    /// Relabel a live capture without a gap in the final collector's reference counts.
+    /// The caller owns the matching export namespace; this does not write its manifest.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn transfer_to_stored_export(
+        mut self, namespace: &Arc<stored_export_namespace::LocalStoredExportNamespace>, key: StoredExportPinKey,
+        range: (u32, u32),
+    ) -> bool {
+        let mut inner = self.store.inner.lock().expect("block store lock poisoned");
+        if inner.stored_export_admission != StoredExportAdmission::Ready
+            || !inner.stored_export_namespace.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, namespace))
+            || inner.stored_export_pins.contains_key(&key)
+            || !export_range_matches(&inner.stored_export_ranges, key.shard_id, range) {
+            return false;
+        }
+        let mut ids = std::mem::take(&mut self.remaining);
+        ids.extend(self.first.take());
+        inner.stored_export_ranges.insert(key.shard_id, range);
+        inner.stored_export_pins.insert(key, ids);
+        true
     }
 
     /// Called under the lock that makes an imported slab visible to collection.
@@ -155,20 +243,172 @@ impl BlockStoreReadSnapshot {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn export_range_matches(ranges: &BTreeMap<u64, (u32, u32)>, shard: u64, range: (u32, u32)) -> bool {
+    range.0 <= range.1 && ranges.get(&shard).is_none_or(|&previous| previous == range)
+}
+
+fn unpin_read_slabs(inner: &mut BlockStoreInner, slabs: impl IntoIterator<Item = u64>) {
+    for slab in slabs {
+        if let Some(readers) = inner.read_pins.get_mut(&slab) {
+            *readers -= 1;
+            if *readers == 0 {
+                inner.read_pins.remove(&slab);
+            }
+        }
+    }
+}
+
+impl BlockStore {
+    /// Bind the one Index namespace before exposing clones of this physical store.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn begin_stored_export_census(
+        &mut self, index: &Path, issue_local_binding: bool,
+    ) -> Result<Arc<stored_export_namespace::LocalStoredExportNamespace>, std::io::Error> {
+        use stored_export_namespace::LocalStoredExportNamespace;
+        let catalog = Arc::get_mut(&mut self.inner).ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::WouldBlock, "stored export census requires an exclusive store"))?;
+        {
+            let mut inner = catalog.lock().expect("block store lock poisoned");
+            if inner.stored_export_namespace.is_some() || inner.stored_export_admission == StoredExportAdmission::Ready {
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                    "stored export census is already bound"));
+            }
+            inner.stored_export_admission = StoredExportAdmission::AwaitingCensus;
+            inner.check_owned_recovery().map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+        if self.read_view.slab_log.is_some() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
+                "managed relocation exports require local slab files"));
+        }
+        let blocks = &self.read_view.root;
+        let namespace = if issue_local_binding && !stored_export_namespace::needs_census(blocks) {
+            LocalStoredExportNamespace::issue(blocks, index)?
+        } else {
+            LocalStoredExportNamespace::reopen(blocks, index)?
+        };
+        let namespace = Arc::new(namespace);
+        catalog.lock().expect("block store lock poisoned").stored_export_namespace = Some(Arc::clone(&namespace));
+        Ok(namespace)
+    }
+
+    /// Commit a qualified cold census as one catalog update. The caller must still hold
+    /// exclusive startup admission and the Index namespace used for discovery.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_cold_export_pin_set(
+        &self,
+        namespace: &Arc<stored_export_namespace::LocalStoredExportNamespace>,
+        index: &Path,
+        captured: Vec<(StoredExportPinKey, (u32, u32), BlockStoreReadSnapshot)>,
+    ) -> Result<(), std::io::Error> {
+        let mut distinct = BTreeSet::new();
+        let mut ranges = BTreeMap::new();
+        for (key, range, snapshot) in &captured {
+            if !snapshot.belongs_to(self) || !distinct.insert(key)
+                || !export_range_matches(&ranges, key.shard_id, *range) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "cold export census has a foreign store, repeated root, or mixed source ranges"));
+            }
+            ranges.insert(key.shard_id, *range);
+        }
+        drop(distinct);
+        namespace.require_current(&self.read_view.root, index)?;
+        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        if inner.stored_export_admission != StoredExportAdmission::AwaitingCensus
+            || !inner.stored_export_namespace.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, namespace))
+            || !inner.stored_export_pins.is_empty() || !inner.stored_export_ranges.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,
+                "cold export census cannot replace existing roots"));
+        }
+        for (key, _, mut snapshot) in captured {
+            let mut ids = std::mem::take(&mut snapshot.remaining);
+            ids.extend(snapshot.first.take());
+            inner.stored_export_pins.insert(key, ids);
+        }
+        inner.stored_export_ranges = ranges;
+        inner.stored_export_admission = StoredExportAdmission::Ready;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ready_local_stored_export_namespace(
+        &self, index: &Path,
+    ) -> Result<Option<Arc<stored_export_namespace::LocalStoredExportNamespace>>, std::io::Error> {
+        let namespace = {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            match inner.stored_export_admission {
+                StoredExportAdmission::Standalone => return Ok(None),
+                StoredExportAdmission::AwaitingCensus => return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock, "stored export census has not been admitted")),
+                StoredExportAdmission::Ready => {},
+            }
+            inner.stored_export_namespace.clone().expect("ready census owns a namespace")
+        };
+        namespace.require_current(&self.read_view.root, index)?;
+        Ok(Some(namespace))
+    }
+
+    pub(crate) fn check_standalone_export_mutation(&self) -> Result<(), std::io::Error> {
+        if self.has_managed_stored_exports() {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                "a managed export namespace requires a bound writer"));
+        }
+        Ok(())
+    }
+
+    /// Pending cold admission is managed too: legacy mutation must not resume on refusal.
+    pub(crate) fn has_managed_stored_exports(&self) -> bool {
+        self.inner.lock().expect("block store lock poisoned").stored_export_admission
+            != StoredExportAdmission::Standalone
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn holds_stored_export(
+        &self, namespace: &Arc<stored_export_namespace::LocalStoredExportNamespace>, key: &StoredExportPinKey,
+    ) -> bool {
+        self.holds_all_stored_exports(namespace, std::iter::once(key))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn holds_all_stored_exports<'a>(
+        &self, namespace: &Arc<stored_export_namespace::LocalStoredExportNamespace>,
+        keys: impl IntoIterator<Item = &'a StoredExportPinKey>,
+    ) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner.stored_export_namespace.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, namespace))
+            && keys.into_iter().all(|key| inner.stored_export_pins.contains_key(key))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stored_export_range_matches(&self, shard: u64, range: (u32, u32)) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        export_range_matches(&inner.stored_export_ranges, shard, range)
+    }
+
+    /// Only after namespace-qualified unlink and its successful durability boundary.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn release_removed_stored_export(
+        &self, namespace: &Arc<stored_export_namespace::LocalStoredExportNamespace>, key: &StoredExportPinKey,
+    ) -> bool {
+        let mut inner = self.inner.lock().expect("block store lock poisoned");
+        if !inner.stored_export_namespace.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, namespace)) {
+            return false;
+        }
+        let Some(slabs) = inner.stored_export_pins.remove(key) else {
+            return false;
+        };
+        unpin_read_slabs(&mut inner, slabs);
+        true
+    }
+}
+
 impl Drop for BlockStoreReadSnapshot {
     fn drop(&mut self) {
         let Some(first) = self.first else {
             return;
         };
         if let Ok(mut inner) = self.store.inner.lock() {
-            for slab in std::iter::once(&first).chain(self.remaining.iter()) {
-                if let Some(readers) = inner.read_pins.get_mut(slab) {
-                    *readers -= 1;
-                    if *readers == 0 {
-                        inner.read_pins.remove(slab);
-                    }
-                }
-            }
+            unpin_read_slabs(&mut inner, std::iter::once(first).chain(self.remaining.iter().copied()));
         }
     }
 }
@@ -424,6 +664,102 @@ mod tests {
                 .removed_block_slab_ids,
             [first.block_slab_id()]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_census_wait_blocks_collection_until_the_complete_set_is_admitted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = BlockStore::new(root.path());
+        let held = store.append(b"cold export data").unwrap();
+        store.roll_slab().unwrap();
+        let index = root.path().join("index");
+        std::fs::create_dir(&index).unwrap();
+        let alias = store.clone();
+        assert!(matches!(store.begin_stored_export_census(&index, true),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        drop(alias);
+        let namespace = store.begin_stored_export_census(&index, true).unwrap();
+        let error = store.gc_slabs_before(u64::MAX).unwrap_err();
+        assert!(error.to_string().contains("stored export census has not been admitted"));
+        assert_eq!(store.read(&held).unwrap(), b"cold export data");
+        let key = StoredExportPinKey {
+            shard_id: 1, manifest_id: "reopened-export".into(), manifest_checksum: "reopened-manifest".into(),
+        };
+        let mut capture = BlockStoreReadSnapshot::new(&store);
+        capture.pin(store.capture_slab_read(held.block_slab_id()).unwrap()).unwrap();
+        store.install_cold_export_pin_set(&namespace, &index, vec![(key, (0, 63), capture)]).unwrap();
+        assert!(store.gc_slabs_before(u64::MAX).unwrap().removed_block_slab_ids.is_empty());
+        assert_eq!(store.read(&held).unwrap(), b"cold export data");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_foreign_cold_export_pin_cannot_install_a_partial_census() {
+        let root = tempfile::tempdir().unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        let mut store = BlockStore::new(root.path());
+        let other = BlockStore::new(other_root.path());
+        let first = store.append(b"local placement").unwrap();
+        let foreign = other.append(b"foreign placement").unwrap();
+        let index = root.path().join("index");
+        std::fs::create_dir(&index).unwrap();
+        let namespace = store.begin_stored_export_census(&index, true).unwrap();
+        let mut local = BlockStoreReadSnapshot::new(&store);
+        local.pin(store.capture_slab_read(first.block_slab_id()).unwrap()).unwrap();
+        let mut misplaced = BlockStoreReadSnapshot::new(&other);
+        misplaced.pin(other.capture_slab_read(foreign.block_slab_id()).unwrap()).unwrap();
+        let key = StoredExportPinKey {
+            shard_id: 1, manifest_id: "local".into(), manifest_checksum: "local-manifest".into(),
+        };
+        let bad = StoredExportPinKey { manifest_id: "foreign".into(), ..key.clone() };
+        let error = store.install_cold_export_pin_set(&namespace, &index, vec![
+            (key, (0, 63), local), (bad, (0, 63), misplaced),
+        ]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(store.inner.lock().unwrap().stored_export_pins.is_empty());
+        assert!(store.inner.lock().unwrap().read_pins.is_empty());
+        assert!(other.inner.lock().unwrap().read_pins.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stored_export_pin_transfer_protects_a_slab_from_an_older_empty_gc_set() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = BlockStore::new(root.path());
+        let held = store.append(b"held by exported image").unwrap();
+        store.roll_slab().unwrap();
+        let orphan = store.append(b"no owner").unwrap();
+        store.roll_slab().unwrap();
+        let key = StoredExportPinKey {
+            shard_id: 1, manifest_id: "frozen-export".into(), manifest_checksum: "bound-manifest".into(),
+        };
+        let index = root.path().join("index");
+        std::fs::create_dir(&index).unwrap();
+        let namespace = store.begin_stored_export_census(&index, true).unwrap();
+        store.install_cold_export_pin_set(&namespace, &index, Vec::new()).unwrap();
+        let stale_live = BTreeSet::new();
+        let mut capture = BlockStoreReadSnapshot::new(&store);
+        capture.pin(store.capture_slab_read(held.block_slab_id()).unwrap()).unwrap();
+        assert!(capture.transfer_to_stored_export(&namespace, key.clone(), (0, 63)));
+        let mut duplicate = BlockStoreReadSnapshot::new(&store);
+        duplicate.pin(store.capture_slab_read(held.block_slab_id()).unwrap()).unwrap();
+        assert!(!duplicate.transfer_to_stored_export(&namespace, key.clone(), (0, 63)));
+        let new_image = StoredExportPinKey { manifest_id: "other-range".into(), ..key.clone() };
+        let mut wrong_range = BlockStoreReadSnapshot::new(&store);
+        wrong_range.pin(store.capture_slab_read(held.block_slab_id()).unwrap()).unwrap();
+        assert!(!wrong_range.transfer_to_stored_export(&namespace, new_image.clone(), (1, 64)));
+        assert!(!store.holds_all_stored_exports(&namespace, [&key, &new_image]));
+        let wrong = StoredExportPinKey { manifest_checksum: "changed-coverage".into(), ..key.clone() };
+        assert!(!store.holds_all_stored_exports(&namespace, [&key, &wrong]));
+        assert!(!store.release_removed_stored_export(&namespace, &wrong));
+        assert_eq!(store.gc_slabs_before_with_live_refs(u64::MAX, stale_live).unwrap()
+            .removed_block_slab_ids, [orphan.block_slab_id()]);
+        assert_eq!(store.read(&held).unwrap(), b"held by exported image");
+        assert!(store.release_removed_stored_export(&namespace, &key));
+        assert!(!store.release_removed_stored_export(&namespace, &key));
+        assert_eq!(store.gc_slabs_before(u64::MAX).unwrap().removed_block_slab_ids,
+            [held.block_slab_id()]);
     }
 
     #[test]

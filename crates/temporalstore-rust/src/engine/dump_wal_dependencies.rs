@@ -359,6 +359,7 @@ enum PreparedDumpWalState<'a> {
         zset_scores: BTreeMap<(u64, LiveBlockKey, String), [u8; 8]>,
         expected_placements: BTreeSet<u64>,
         committed_frames: Option<&'a BTreeMap<u64, String>>,
+        originals: Option<Vec<(u64, Arc<crate::wal::AcceptedStringAppend>)>>,
     },
 }
 
@@ -659,9 +660,20 @@ impl TemporalEngine {
                 needed.contains(&(*object, *locator, name.as_str()))
             });
         }
+        let originals: Vec<_> = requirements.iter().filter_map(|(log_id, wants)| {
+            let [(sequence, owner, object, kind, key, field, locator, deleted)] = wants.as_slice()
+                else { return None; };
+            if *kind != "string" || field.is_some() || *deleted { return None; }
+            let (_, index) = filed.get(&(*kind, key.as_ref(), *locator))?;
+            let original = block_in_wal::original_string_append(
+                &self.block_store, shard_id, *object, &entries[*index].address)?;
+            original.matches(&self.wal_store, shard_id, *log_id, *sequence, *owner, *object,
+                key.as_ref(), &entries[*index].address).then_some((*log_id, original))
+        }).collect();
+        let originals = (!originals.is_empty()).then_some(originals);
         Ok(PreparedDumpWal { state: PreparedDumpWalState::Frames {
             store: self.wal_store.clone(), shard_id, anchor, floor, leases: vec![lease],
-            requirements, zset_scores, expected_placements, committed_frames,
+            requirements, zset_scores, expected_placements, committed_frames, originals,
         } })
     }
 }
@@ -696,40 +708,63 @@ impl PreparedDumpWal<'_> {
 
     fn verify_dependencies(self, hash_frames: bool) -> Result<Option<VerifiedDumpDependencies>, Status> {
         let (store, shard_id, anchor, mut floor, mut leases, requirements, zset_scores,
-            expected_placements, committed_frames) = match self.state {
+            expected_placements, committed_frames, originals) = match self.state {
             PreparedDumpWalState::Ready(proof) => return Ok(proof.map(|proof| {
                 let verified_frames = proof.commitments.len();
                 VerifiedDumpDependencies { verified_frames, proof }
             })),
             PreparedDumpWalState::Frames { store, shard_id, anchor, floor, leases,
-                requirements, zset_scores, expected_placements, committed_frames,
+                requirements, zset_scores, expected_placements, committed_frames, originals,
             } => (store, shard_id, anchor, floor, leases, requirements, zset_scores,
-                expected_placements, committed_frames),
+                expected_placements, committed_frames, originals),
         };
         let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
         if !hash_frames && committed_frames.is_some() {
             return Err(bad("committed image verification requires every frame digest"));
         }
+        let mut original_verified = BTreeSet::new();
+        if !hash_frames {
+            if let Some(mut originals) = originals {
+                let candidates = originals.len();
+                originals.retain(|(_, original)| original.prefers_written_proof(candidates));
+                let source = leases.last().ok_or_else(|| bad("resident source lease is missing"))?;
+                if !originals.is_empty() && store.verify_original_string_appends(shard_id, &originals, source)
+                    .map_err(|error| Status::error("slot_dump_invalid_wal_binding", error.to_string()))?
+                {
+                    if originals.len() == requirements.len() {
+                        return Ok(Some(VerifiedDumpDependencies {
+                            verified_frames: originals.len(),
+                            proof: VerifiedDumpWal {
+                                commitments: Vec::new(), floor, store, shard: shard_id,
+                                _leases: leases, placements: expected_placements, adopt: false, depends: true,
+                            },
+                        }));
+                    }
+                    original_verified.extend(originals.into_iter().map(|(id, _)| id));
+                }
+            }
+        }
         // Requirements are ordered by log id. A proved group leaves a verified
         // physical cursor, so later groups do not rescan the same WAL prefix.
         let mut after_previous_group = None;
-        let mut commitments = std::collections::BTreeMap::<u64, Option<String>>::new();
+        let mut commitments: std::collections::BTreeMap<u64, Option<String>> =
+            original_verified.iter().map(|&id| (id, None)).collect();
         let original_source = leases.pop().ok_or_else(|| bad("resident source lease is missing"))?;
-        let ids: Vec<_> = requirements.keys().copied().collect();
-        let mut requested = requirements.iter();
-        let complete = store.visit_frames_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
+        let ids: Vec<_> = requirements.keys().filter(|id| !original_verified.contains(*id)).copied().collect();
+        let mut requested = requirements.iter().filter(|(id, _)| !original_verified.contains(*id));
+        let complete = store.visit_frames_reusing_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
                 let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
                 if *id != log_id { return Err(bad("resident frame is missing")); }
-                let bytes = bytes::Bytes::from(bytes);
-                let record = crate::wal::decode_dump_wal_record(bytes.clone())
+                let frame = crate::wal::decode_owned_dump_wal_frame(bytes, !hash_frames)
                     .map_err(|_| bad("resident frame does not decode"))?;
+                let record = &frame.record;
                 if record.shard_id != shard_id {
                     return Err(bad("resident frame belongs to another shard"));
                 }
                 let batch = record.metadata.as_ref()
                     .map(|metadata| (metadata.batch_id, metadata.batch_size, metadata.batch_index));
                 if matches!(batch, None | Some((None, None, None))) {
-                    commitments.insert(*id, hash_frames.then(|| frame_sha256(&bytes)));
+                    commitments.insert(*id, hash_frames.then(|| frame_sha256(&frame.original_bytes())));
                 } else {
                     let Some((Some(_), Some(size), Some(index))) = batch else {
                         return Err(bad("resident frame has incomplete atomic metadata"));
@@ -745,8 +780,9 @@ impl PreparedDumpWal<'_> {
                             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
                         leases.push(lease);
                     }
+                    let original = frame.original_bytes();
                     let (start, group) = verify_dump_atomic_group_with_mode(
-                        &store, shard_id, anchor, *id, frame_end, &bytes, &record,
+                        &store, shard_id, anchor, *id, frame_end, &original, record,
                         after_previous_group, hash_frames,
                     )?;
                     after_previous_group = Some(frame_end);
@@ -872,7 +908,8 @@ impl PreparedDumpWal<'_> {
                         )));
                     }
                 }
-                Ok(())
+                drop((outcomes, bindings, packed_hashes, feature_points));
+                Ok(frame.into_reusable_buffer())
         }).map_err(|error| match error {
             crate::wal::FrameVisitError::Read(_) => bad("dump contains an unsupported or inconsistent resident binding"),
             crate::wal::FrameVisitError::Visitor(status) => status,
@@ -2479,3 +2516,7 @@ mod tests {
 #[cfg(test)]
 #[path = "dump_record_binding_tests.rs"]
 mod record_binding_tests;
+
+#[cfg(test)]
+#[path = "accepted_append_dump_tests.rs"]
+mod accepted_append_tests;

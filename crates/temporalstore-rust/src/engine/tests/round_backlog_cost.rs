@@ -431,8 +431,8 @@ fn measure(records: usize, backlog: usize) -> RoundCost {
 /// is never reached.
 ///
 /// THE CONTROL ARM IS THE SAME STORE WITH ONE THRESHOLD LOWERED. Nothing else differs: same seed,
-/// same rounds, same stages. It drains to nothing, which is what says the tracking was never
-/// broken and the fixture was never dumping.
+/// same rounds, same stages. Dump drains the seeded work to nothing. The later expiry stage
+/// creates new deletion debt, which must remain dirty for a subsequent Dump.
 #[test]
 fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dirty() {
     const RECORDS: usize = SMALL;
@@ -531,13 +531,30 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
     // ARM B, THE CONTROL: the same store, one threshold lowered, nothing else changed.
     let control_dir = tempfile::tempdir().expect("tempdir");
     let control = round_engine(control_dir.path());
-    seed(&control, 0, RECORDS);
+    let control_keys = seed(&control, 0, RECORDS);
     std::thread::sleep(std::time::Duration::from_millis(30));
     let control_drained_before = drained_total();
+    let boundaries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = std::rc::Rc::clone(&boundaries);
+    let observed_keys = control_keys.clone();
     let ((control_report, _), captures) =
-        crate::engine::storage_lifecycle_methods::with_dirty_plan_captures(|| {
-            one_round(&control, DUMPING_MIN_UNDUMPED_WAL_RECORDS)
-        });
+        crate::engine::storage_manager_cycle::with_owner_stage_observer(
+            move |engine, shard_id, boundary| {
+                if !matches!(boundary, "after_reclaim_wal" | "after_expire") { return; }
+                assert_eq!(shard_id, 1);
+                let (objects, buckets) = dirty_state(engine);
+                let keys = engine.shards.with_state(1, |state| {
+                    let state = state.expect("control shard remains loaded");
+                    observed_keys.iter().filter(|key| state.dirty_objects.contains(key))
+                        .cloned().collect::<Vec<_>>()
+                });
+                assert_eq!(objects, keys.len(), "unaccounted control owner at {boundary}");
+                observed.borrow_mut().push((boundary, objects, buckets, keys));
+            },
+            || crate::engine::storage_lifecycle_methods::with_dirty_plan_captures(|| {
+                one_round(&control, DUMPING_MIN_UNDUMPED_WAL_RECORDS)
+            }),
+        );
     emit_dirty_plan_captures("dumping-control", &captures, &control_report);
     assert!(
         control_report.completed && control_report.errors.is_empty(),
@@ -558,11 +575,26 @@ fn the_measured_fixture_never_dumps_so_the_buckets_it_calls_dirty_really_are_dir
          the control does not retire the whole store, it is not a control for an arm that \
          retires none of it"
     );
-    assert_eq!(
-        control_objects, 0,
-        "the control arm left {control_objects} dirty objects behind. The point of the arm is \
-         that the SAME store, with only the dump threshold moved, retires everything"
-    );
+    let boundaries = boundaries.borrow();
+    assert_eq!(boundaries.len(), 2, "both actual stage boundaries must execute");
+    let (dump, expiry) = (&boundaries[0], &boundaries[1]);
+    assert_eq!(dump.0, "after_reclaim_wal");
+    assert_eq!((dump.1, dump.2), (0, 0), "Dump must retire every seeded owner");
+    assert!(dump.3.is_empty());
+    assert_eq!(expiry.0, "after_expire");
+    let removed = control_report.expiry_report.as_ref().expect("expiry stage ran")
+        .expired_records_removed;
+    assert!(removed > 0, "the control must exercise post-Dump expiry");
+    assert_eq!(expiry.1, removed, "only the new expiry deletions may be dirty");
+    assert!(expiry.3.iter().all(|key| key.starts_with("t-")));
+    assert_eq!((control_objects, control_buckets), (expiry.1, expiry.2),
+        "later stages must preserve the newly accepted deletion debt");
+    let final_keys = control.shards.with_state(1, |state| {
+        let state = state.expect("control shard remains loaded");
+        control_keys.iter().filter(|key| state.dirty_objects.contains(key))
+            .cloned().collect::<Vec<_>>()
+    });
+    assert_eq!(final_keys, expiry.3, "the exact post-expiry owners must remain dirty");
 }
 
 // Full ID vectors are captured under one owner read; comparisons and bounded output happen here.

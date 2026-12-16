@@ -232,15 +232,22 @@ fn door_one_control_the_same_image_at_the_current_stamp_is_accepted() {
 // =============================================================================================
 
 /// A real dump manifest, re-stamped, with the series under `field`.
+struct DumpFixture {
+    dir: tempfile::TempDir,
+    manifest: crate::engine::reports::BucketDumpManifest,
+    slabs: Vec<(u64, Vec<u8>, Option<u64>)>,
+}
+
 fn a_manifest_carrying(
     field: &str,
     stamp: u32,
-) -> (tempfile::TempDir, crate::engine::reports::BucketDumpManifest) {
+) -> DumpFixture {
+    let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, _index_dir) = engine_over_dirs(dir.path(), "indexes");
     engine.load_shard(SHARD);
     for i in 0..4 {
-        let response = engine.execute(crate::types::ExecuteRequest {
+        let response = engine.execute_durable(crate::types::ExecuteRequest {
             shard_id: SHARD,
             command: crate::types::Command::StringSet {
                 key: format!("seed-{i}"),
@@ -297,7 +304,33 @@ fn a_manifest_carrying(
             "the stale image was refused, but not on its header's struct version: {refusal}"
         );
     }
-    (dir, manifest)
+    let slabs = manifest.block_slab_ids.iter().map(|&id| {
+        assert!(!crate::wal_record::is_wal_resident(id));
+        let (bytes, owner) = engine.block_store.read_slab_for_transfer(id)
+            .expect("capture the source bytes through the checked reader");
+        assert_eq!(owner, Some(SHARD));
+        (id, bytes, owner)
+    }).collect::<Vec<_>>();
+    assert!(!slabs.is_empty(), "the install control must transfer real physical data");
+    DumpFixture { dir, manifest, slabs }
+}
+
+fn restore_target(fixture: &DumpFixture) -> (TemporalEngine, std::path::PathBuf) {
+    let dir = fixture.dir.path();
+    let index_dir = dir.join("restore-indexes");
+    std::fs::create_dir_all(&index_dir).expect("mkdir restore indexes");
+    let target = TemporalEngine::with_local_dirs(
+        1 << 20, dir.join("restore-cache"), dir.join("restore-blocks"), &index_dir,
+    );
+    target.block_store.reserve_lazy_checkpoint_range(
+        fixture.slabs.iter().map(|(id, _, _)| *id).max().unwrap(), 0,
+    ).expect("reserve incoming IDs before local allocation");
+    for (id, bytes, owner) in &fixture.slabs {
+        target.block_store.install_transferred_slab(*id, bytes, *owner)
+            .expect("install checked source bytes and their physical owner");
+    }
+    assert!(!target.shards.with_state(SHARD, |state| state.is_some()));
+    (target, index_dir)
 }
 
 /// THE DUMP DOOR REFUSES IT, AND REFUSES BEFORE IT CAN WRITE THE ROWS AWAY.
@@ -309,10 +342,10 @@ fn a_manifest_carrying(
 #[test]
 fn door_two_the_dump_manifest_refuses_a_stale_stamp_carrying_the_retired_map() {
     let stale = 31u32;
-    let (dir, manifest) = a_manifest_carrying("sequences", stale);
-    let (target, index_dir) = engine_over_dirs(dir.path(), "restore-indexes");
+    let fixture = a_manifest_carrying("sequences", stale);
+    let (target, index_dir) = restore_target(&fixture);
 
-    let installed = target.install_bucket_dump_manifest(&manifest);
+    let installed = target.install_bucket_dump_manifest(&fixture.manifest);
     println!(
         "\n=== DOOR 2, stamp {stale} through install_bucket_dump_manifest ===\n  install -> \
          {installed:?}"
@@ -344,10 +377,10 @@ fn door_two_the_dump_manifest_refuses_a_stale_stamp_carrying_the_retired_map() {
 /// The control: the same manifest at the current stamp installs and its series survives.
 #[test]
 fn door_two_control_the_same_manifest_at_the_current_stamp_installs() {
-    let (dir, manifest) = a_manifest_carrying("sequences", SHARD_INDEX_FORMAT_VERSION);
-    let (target, _index_dir) = engine_over_dirs(dir.path(), "restore-indexes");
+    let fixture = a_manifest_carrying("sequences", SHARD_INDEX_FORMAT_VERSION);
+    let (target, _index_dir) = restore_target(&fixture);
     target
-        .install_bucket_dump_manifest(&manifest)
+        .install_bucket_dump_manifest(&fixture.manifest)
         .expect("a current-stamped manifest must still install, or the refusal arm beside this \
                  one is about a manifest that could never have installed at all");
     target.load_shard(SHARD);
@@ -364,6 +397,16 @@ fn door_two_control_the_same_manifest_at_the_current_stamp_installs() {
         "the current-stamped manifest installed and its series did not survive, so door 2's \
          refusal is not attributable to the stamp"
     );
+    for i in 0..4 {
+        let response = target.execute(crate::types::ExecuteRequest {
+            shard_id: SHARD,
+            command: crate::types::Command::StringGet { key: format!("seed-{i}") },
+        });
+        assert!(response.status.ok);
+        assert_eq!(response.response, crate::types::CommandResponse::Bytes {
+            value: Some(format!("seed-value-{i}").into_bytes()),
+        });
+    }
 }
 
 // =============================================================================================

@@ -2235,6 +2235,10 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
     let mut expected_slabs = blocks.slab_ids().unwrap();
     assert!(expected_slabs.contains(&stale.block_slab_id()));
     expected_slabs.retain(|id| *id != stale.block_slab_id());
+    let index_sequence_before_gc = engine.index_log_store().stats(1).last_sequence;
+    let index_records_before_gc = engine.index_log_store()
+        .scan(1, 0, u64::MAX, u64::MAX).expect("read the pre-GC Index prefix");
+    assert!(index_sequence_before_gc >= 3);
 
     let runtime = DataNodeRuntime::new(
         engine.clone(),
@@ -2292,7 +2296,9 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
     assert_eq!(output.block_slabs_retained_live, 1);
     assert!(output.block_slabs_retained_live_physical_bytes > 0);
     assert_eq!(engine.write_ahead_log_store().stats(1).last_sequence, 3);
-    assert_eq!(engine.index_log_store().stats(1).last_sequence, 3);
+    assert_eq!(engine.index_log_store().stats(1).last_sequence, index_sequence_before_gc);
+    assert_eq!(engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX)
+        .expect("read the retained Index prefix"), index_records_before_gc);
     assert_eq!(blocks.slab_ids().unwrap(), expected_slabs);
     assert_eq!(blocks.read(&retained).unwrap(), b"new");
     assert_eq!(engine.live_block_slab_ids(1), serving_slabs);
@@ -6196,6 +6202,7 @@ fn can_the_block_gc_garbage_floor_bind() {
 /// space for recoverability, it does not leak.
 #[test]
 fn the_periodic_reclaim_quarantines_what_it_collects() {
+    let _physical = crate::engine::value_once_in_test(false);
     const BATCH: usize = 400;
     const ROUNDS: usize = 6;
     // Smaller than BATCH so later rounds overwrite earlier keys and whole slabs fall out of use.
@@ -6219,16 +6226,21 @@ fn the_periodic_reclaim_quarantines_what_it_collects() {
     for _ in 0..ROUNDS {
         let engine = runtime.engine();
         for index in 0..BATCH {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("quarantine-{:06}", (written + index) % KEYSPACE),
                     value: vec![b'v'; 96],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
         written += BATCH;
+        let roll = engine.block_store().roll_slab_for_shard(1)
+            .expect("seal the physical overwrite batch");
+        assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
         let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(report.status.ok, "{:?}", report.status);
         if let Some(gc) = report.gc_report.as_ref() {
             removed = removed.saturating_add(gc.block_slabs_removed);
         }
@@ -6264,6 +6276,7 @@ fn the_periodic_reclaim_quarantines_what_it_collects() {
 /// grace of twenty-five.
 #[test]
 fn the_periodic_loop_holds_a_quarantined_slab_for_a_day() {
+    let _physical = crate::engine::value_once_in_test(false);
     const KEYSPACE: usize = 100;
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -6280,16 +6293,21 @@ fn the_periodic_loop_holds_a_quarantined_slab_for_a_day() {
     for _ in 0..6 {
         let engine = runtime.engine();
         for index in 0..400usize {
-            engine.execute(ExecuteRequest {
+            let response = engine.execute_durable(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("grace-{:06}", (written + index) % KEYSPACE),
                     value: vec![b'v'; 96],
                 },
             });
+            assert!(response.status.ok, "{:?}", response.status);
         }
         written += 400;
-        runtime.run_storage_manager_once(1, options.clone());
+        let roll = engine.block_store().roll_slab_for_shard(1)
+            .expect("seal the physical overwrite batch");
+        assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+        let report = runtime.run_storage_manager_once(1, options.clone());
+        assert!(report.status.ok, "{:?}", report.status);
     }
     let quarantined = |runtime: &DataNodeRuntime| {
         runtime
@@ -6366,6 +6384,7 @@ fn retention_owner_options(owner: &str) -> StorageManagerOptions {
 /// purged.
 #[test]
 fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
+    let _physical = crate::engine::value_once_in_test(false);
     fn quarantined(runtime: &DataNodeRuntime) -> std::collections::BTreeSet<u64> {
         runtime
             .engine()
@@ -6390,16 +6409,21 @@ fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
         for _ in 0..6 {
             let engine = runtime.engine();
             for index in 0..400usize {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("owner-{:06}", (written + index) % 100),
                         value: vec![b'v'; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += 400;
-            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the physical overwrite batch");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+            let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            assert!(report.status.ok, "{:?}", report.status);
         }
         let before = quarantined(&runtime);
         assert!(!before.is_empty(), "arm {owner}: nothing was quarantined");
@@ -6440,6 +6464,7 @@ fn the_periodic_loop_keeps_a_slab_a_retention_owner_names() {
 /// passing because no slab ever goes stale.
 #[test]
 fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
+    let _physical = crate::engine::value_once_in_test(false);
     let run_arm = |owner: &str| {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -6455,16 +6480,21 @@ fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
         for _ in 0..6 {
             let engine = runtime.engine();
             for index in 0..400usize {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("owner-{:06}", (written + index) % 100),
                         value: vec![b'v'; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += 400;
-            runtime.run_storage_manager_once(1, retention_owner_options(owner));
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the physical overwrite batch");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+            let report = runtime.run_storage_manager_once(1, retention_owner_options(owner));
+            assert!(report.status.ok, "{:?}", report.status);
         }
         runtime
             .engine()
@@ -6494,6 +6524,7 @@ fn the_periodic_loop_does_not_quarantine_a_slab_a_retention_owner_names() {
 /// which keeps the first half from passing because the purge restores everything.
 #[test]
 fn the_periodic_loop_restores_a_quarantined_slab_an_owner_comes_to_name() {
+    let _physical = crate::engine::value_once_in_test(false);
     let run_arm = |owner: &str| {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -6509,16 +6540,21 @@ fn the_periodic_loop_restores_a_quarantined_slab_an_owner_comes_to_name() {
         for _ in 0..6 {
             let engine = runtime.engine();
             for index in 0..400usize {
-                engine.execute(ExecuteRequest {
+                let response = engine.execute_durable(ExecuteRequest {
                     shard_id: 1,
                     command: Command::StringSet {
                         key: format!("late-{:06}", (written + index) % 100),
                         value: vec![b'v'; 96],
                     },
                 });
+                assert!(response.status.ok, "{:?}", response.status);
             }
             written += 400;
-            runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            let roll = engine.block_store().roll_slab_for_shard(1)
+                .expect("seal the physical overwrite batch");
+            assert_ne!(roll.previous_block_slab_id, roll.new_block_slab_id);
+            let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+            assert!(report.status.ok, "{:?}", report.status);
         }
         let quarantined = |runtime: &DataNodeRuntime| {
             runtime
@@ -12932,8 +12968,7 @@ fn the_index_stage_below_the_gate_and_the_floor_writes_no_manifest() {
     assert_eq!(runtime.engine().latest_bucket_dump_image_bytes(1), 0);
 }
 
-/// The gate is not a way to never dump: once the gate is met the stage dumps, and the accessor
-/// the scaled floor reads reports the image that dump embedded.
+/// A met byte gate emits capped bucket images in the Index, not a whole-shard manifest.
 #[test]
 fn the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image() {
     let engine = TemporalEngine::default();
@@ -12947,27 +12982,52 @@ fn the_index_stage_dumps_once_the_byte_gate_is_met_and_reports_the_image() {
         },
     );
     for index in 0..300usize {
-        runtime.engine().execute(ExecuteRequest {
+        let response = runtime.engine().execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
                 key: format!("gate-met-{index:04}"),
                 value: vec![b'v'; 64],
             },
         });
+        assert!(response.status.ok, "{:?}", response.status);
     }
     let options = StorageManagerOptions {
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
-    runtime.run_storage_manager_once(1, options);
-    let manifests = runtime.engine().list_bucket_dump_manifests(1);
-    assert!(!manifests.is_empty(), "a met byte gate produced no manifest");
-    let newest = manifests.last().expect("one manifest");
-    assert_eq!(
-        runtime.engine().latest_bucket_dump_image_bytes(1),
-        newest.index_bytes.len() as u64
-    );
-    assert!(newest.index_bytes.len() > 0);
+    let before = runtime.engine().index_log_store().last_sequence_unflushed(1);
+    let report = runtime.run_storage_manager_once(1, options.clone());
+    assert!(report.status.ok, "{:?}", report.status);
+    assert!(report.wal_reclaim_round.dumped, "the met gate did not complete a Dump");
+    let expected: std::collections::BTreeSet<_> = report.lifecycle_report.as_ref()
+        .expect("the completed Dump has a lifecycle report").plan.selected_dump_buckets
+        .iter().copied().collect();
+    assert_eq!(expected.len(), options.max_dump_buckets_per_round);
+    let mut actual = std::collections::BTreeSet::new();
+    let mut payload_bytes = 0usize;
+    runtime.engine().index_log_store().for_each_bucket_dump_record(1, |record| {
+        if record.sequence <= before { return; }
+        assert_eq!(record.shard_id, 1);
+        assert!(record.applied_wal_sequence.is_none());
+        assert!(actual.insert(record.routing_bucket), "a selected bucket was emitted twice");
+        assert_eq!(record.items.len(), 1);
+        let item = &record.items[0];
+        let key: &str = item.object_key.as_ref();
+        let ordinal: usize = key.strip_prefix("gate-met-").expect("the seeded key").parse().unwrap();
+        assert!(ordinal < 300);
+        assert_eq!(key, format!("gate-met-{ordinal:04}"));
+        assert_eq!(item.model_id, "string");
+        assert_eq!(item.routing_bucket, record.routing_bucket);
+        assert_eq!(record.routing_bucket, runtime.engine().routing_bucket_for_key(1, key));
+        assert!(!item.deleted);
+        assert!(item.entry.as_ref().is_some_and(|entry| entry.length() > 0));
+        assert_eq!(record.key_states, vec![serde_json::json!({"key":key})]);
+        payload_bytes += crate::index_log::encode_index_payload(&record).unwrap().len();
+    }).expect("read the actual completing bucket records");
+    assert_eq!(actual, expected);
+    assert!(payload_bytes > 0);
+    assert!(runtime.engine().list_bucket_dump_manifests(1).is_empty());
+    assert_eq!(runtime.engine().latest_bucket_dump_image_bytes(1), 0);
 }
 
 /// A reopen after gated rounds replays only what the gate allowed to stay undumped, and loses
@@ -13012,7 +13072,7 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
         };
         let wal_records;
         let index_records;
-        let manifests;
+        let dump_records;
         let sealed_pieces;
         {
             let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -13038,7 +13098,14 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                     });
                     assert!(response.status.ok, "write: {:?}", response.status);
                 }
-                runtime.run_storage_manager_once(1, options.clone());
+                let before_index = runtime.engine().index_log_store()
+                    .scan(1, 0, u64::MAX, u64::MAX).expect("read the small Index prefix");
+                let report = runtime.run_storage_manager_once(1, options.clone());
+                assert!(report.status.ok, "{:?}", report.status);
+                let after_index = runtime.engine().index_log_store()
+                    .scan(1, 0, u64::MAX, u64::MAX).expect("read the Index after the round");
+                assert!(after_index.starts_with(&before_index),
+                    "a round changed existing Index bytes below the independent GC gate");
             }
             // A TAIL WRITTEN AFTER THE LAST ROUND, so pieces seal ABOVE the last dump: no round may
             // drop them, and the reopen has to replay across them. Without it every sealed piece
@@ -13066,7 +13133,11 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                 .scan(1, 0, u64::MAX, u64::MAX)
                 .map(|records| records.len())
                 .unwrap_or(0);
-            manifests = runtime.engine().list_bucket_dump_manifests(1).len();
+            let mut count = 0usize;
+            runtime.engine().index_log_store().for_each_bucket_dump_record(1, |_| count += 1)
+                .expect("count the retained completing records");
+            dump_records = count;
+            assert!(runtime.engine().list_bucket_dump_manifests(1).is_empty());
             sealed_pieces = runtime
                 .engine()
                 .write_ahead_log_store()
@@ -13087,15 +13158,15 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
                 "cold read {index} returned the wrong value");
             readable += 1;
         }
-        (wal_records, readable, index_records, manifests, sealed_pieces)
+        (wal_records, readable, index_records, dump_records, sealed_pieces)
     }
 
     // SMALL PIECES, so the gated rounds have sealed pieces to drop. The periodic pass drops only
     // whole sealed pieces and never rewrites the active one; at the shipped 256 KiB roll these 600
     // records sit in the active piece alone and no round may take any of them.
     crate::wal::set_wal_segment_bytes_for_test(Some(4 * 1024));
-    let (ungated_wal, ungated_readable, ungated_index, ungated_manifests, _) = run(u64::MAX);
-    let (gated_wal, gated_readable, gated_index, gated_manifests, gated_sealed) = run(1);
+    let (ungated_wal, ungated_readable, ungated_index, ungated_dumps, _) = run(u64::MAX);
+    let (gated_wal, gated_readable, gated_index, gated_dumps, gated_sealed) = run(1);
     crate::wal::set_wal_segment_bytes_for_test(None);
     // The tail sealed pieces above the last dump, which the rounds may not drop: with one kept
     // beside the active piece, the reopen replays across more than one piece.
@@ -13103,7 +13174,7 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
         gated_sealed >= 1,
         "no sealed piece is left above the last dump, so the reopen replayed the active piece alone"
     );
-    eprintln!("ungated wal={ungated_wal} index={ungated_index} manifests={ungated_manifests}; gated wal={gated_wal} index={gated_index} manifests={gated_manifests}");
+    eprintln!("ungated wal={ungated_wal} index={ungated_index} dumps={ungated_dumps}; gated wal={gated_wal} index={gated_index} dumps={gated_dumps}");
     assert_eq!(ungated_readable, SPACE, "a reopen lost keys under a gate no round crossed");
     assert_eq!(gated_readable, SPACE, "a reopen lost keys under a gate every round crossed");
     assert!(
@@ -13115,10 +13186,10 @@ fn a_reopen_after_gated_rounds_replays_only_the_gated_bytes_and_loses_nothing() 
         "a dump covered the log and it was not reclaimed ({gated_wal} against {ungated_wal})"
     );
     // Publishing a dump does not bypass the independent 1 MiB index-GC gate.
-    assert_eq!(ungated_manifests, 0, "a manifest was written below the gate");
-    assert!(gated_manifests >= 1, "the gate was crossed and no manifest was written");
-    assert_eq!(gated_index, ungated_index,
-        "the small index log was truncated outside its owning stage's byte gate");
+    assert_eq!(ungated_dumps, 0, "a completing record was written below the gate");
+    assert!(gated_dumps >= 1, "the gate was crossed and no completing record was written");
+    assert!(gated_index >= ungated_index + gated_dumps,
+        "the completing records did not add to the retained original Index prefix");
 }
 
 /// A shard that is still replaying its log gets no round from the periodic loop: the plan, the
@@ -13184,10 +13255,23 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
         command: Command::StringSetEx {
             key: "due-after-recovery".to_string(),
             value: vec![b'v'; 32],
-            ttl_ms: 200,
+            ttl_ms: 2000,
         },
     });
     assert!(response.status.ok, "{:?}", response.status);
+    // Recovery reads committed records, not this engine's pending append buffer.
+    let wal = engine.write_ahead_log_store();
+    let flushed = wal.flush(1).expect("commit the TTL seed before recovery");
+    let (records, truncated) = wal.scan_bounded(1, 0, u64::MAX, u64::MAX)
+        .expect("read the committed TTL seed");
+    assert!(!truncated);
+    assert_eq!(records.len(), 1, "the recovery fixture needs one persisted TTL write");
+    let record = crate::wal::decode_wal_line(&records[0].1).expect("decode the TTL seed");
+    assert_eq!(record.sequence, flushed.last_sequence);
+    assert_eq!(record.shard_id, 1);
+    assert!(record.outcomes.iter().any(|item| {
+        item.object_key == "due-after-recovery" && item.ttl.is_some()
+    }), "the persisted seed must carry its TTL");
     let watermark = engine.test_publish_recovering_shard(1);
     assert!(engine.shard_is_recovering(1), "the fixture must park the shard mid-recovery");
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -13203,7 +13287,14 @@ fn a_shard_that_finishes_recovery_has_its_due_keys_removed_by_its_own_next_round
     assert_eq!(declined.expired_records_removed, 0);
 
     runtime.inner.engine.test_finish_recovery(1, watermark);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let recovered = runtime.inner.engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "due-after-recovery".to_string() },
+    });
+    assert!(recovered.status.ok, "{:?}", recovered.status);
+    assert_eq!(recovered.response, CommandResponse::Bytes { value: Some(vec![b'v'; 32]) },
+        "recovery must restore the TTL seed before expiry is exercised");
+    std::thread::sleep(std::time::Duration::from_millis(2200));
     let own = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
     assert_eq!(
         own.expired_records_removed, 1,

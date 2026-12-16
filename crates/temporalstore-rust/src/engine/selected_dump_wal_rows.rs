@@ -79,10 +79,12 @@ impl SelectedWalRows {
             // Keep the original object-slot ordinals. This fragment omits clean
             // blocks, not the filing coordinates its retained blocks still use.
         }
-        index.objects = index.objects.iter().filter_map(|(kind, table)| {
-            let kept = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
-            (!kept.is_empty()).then_some((*kind, kept))
-        }).collect();
+        // This fragment already owns its captured rows. Discard excluded rows
+        // without copying the surviving slots into a second table.
+        index.objects.retain(|_, table| {
+            table.retain(|key, _| keys.contains(key));
+            !table.is_empty()
+        });
         index.object_block_lookup = index.object_block_lookup.capture_for_keys(&keys);
         self.rows.wal_resident_blocks.retain(|key, _| placements.contains(key));
         self.rows.seen = named_rows(&self.rows.seen, &keys);
@@ -313,5 +315,108 @@ impl VerifiedSelectedDumpRecordBindings {
 
     pub(super) fn arm_adoption(&mut self) {
         if let Some(proof) = &mut self.proof { proof.arm_adoption(); }
+    }
+}
+
+#[cfg(test)]
+mod retained_row_tests {
+    use super::*;
+    use crate::engine::object_record::ObjectSlot;
+    use crate::engine::object_rows::ObjectRows;
+    use crate::engine::storage_bucket_internals::StoredModelKind;
+    use crate::index_log::{BucketDump, IndexItem, IndexItemKind};
+
+    fn address(index: usize) -> ElementEntry {
+        ElementEntry::from_parts(super::super::super::HOT_BLOCK_SLAB_ID,
+            128 * (index as u64 + 1), 64, Some(index as u64 + 1), Some(19))
+    }
+
+    fn fragment(filed: bool) -> (SelectedWalRows, Vec<Arc<str>>) {
+        let keys: Vec<Arc<str>> = (0..6).map(|i| Arc::from(format!("retained-row-{i}"))).collect();
+        let mut table = if filed { ObjectRows::string((0, 63)) } else { ObjectRows::default() };
+        for (i, key) in keys.iter().enumerate() {
+            let mut slot = ObjectSlot::default();
+            slot.set_address(&address(i));
+            slot.set_logical_size(100 + i as u64);
+            table.insert(Arc::clone(key), slot);
+            if filed && i != 5 {
+                assert!(table.file_string(key, 7));
+            }
+        }
+        // Exercise the same already-owned input shape as the production caller.
+        let table = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+        let mut rows = ShardState::default();
+        rows.bucket_index.objects.insert(StoredModelKind::String, table);
+        rows.bucket_index.objects.insert(StoredModelKind::Feature, ObjectRows::default());
+        let entries = keys.iter().enumerate().map(|(i, key)| LiveBlockEntry {
+            object_key: Arc::clone(key), kind: StoredModelKind::String, element_name: None,
+            address: address(i), dirty: true, deleted: false, log_backed: true,
+            filed_routing_bucket: 7, filing_is_known: true,
+        }).collect();
+        (SelectedWalRows { shard: 1, anchor: 19, rows, entries }, keys)
+    }
+
+    fn record(keys: &[Arc<str>]) -> BucketDump {
+        BucketDump { routing_bucket: 7, dumped_wal_sequence: 19,
+            items: keys.iter().enumerate().map(|(i, key)| IndexItem {
+                kind: IndexItemKind::Block, routing_bucket: 7,
+                block_ref_key: i.to_string(), object_key: Arc::clone(key),
+                model_id: "string".into(), object_id: 1, entry: Some(address(i)), deleted: false,
+            }).collect(), key_states: Vec::new() }
+    }
+
+    #[test]
+    fn restriction_preserves_filed_and_flat_rows_for_every_nonempty_subset() {
+        for filed in [false, true] {
+            for mask in 1..64 {
+                let (mut fragment, keys) = fragment(filed);
+                let kept: Vec<_> = keys.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, key)| Arc::clone(key)).collect();
+                let original = &fragment.rows.bucket_index.objects[&StoredModelKind::String];
+                let expected = original.capture_for_keys(kept.iter().map(|key| key.as_ref()));
+                let expected_bytes = rmp_serde::to_vec_named(&expected).unwrap();
+                fragment.restrict_to_recorded_strings(&[record(&kept)]).unwrap();
+                let actual = &fragment.rows.bucket_index.objects[&StoredModelKind::String];
+                assert_eq!(rmp_serde::to_vec_named(actual).unwrap(), expected_bytes);
+                assert_eq!(actual.len(), kept.len());
+                assert_eq!(fragment.entries.len(), kept.len());
+                assert_eq!(fragment.rows.bucket_index.objects.len(), 1);
+                for key in &kept {
+                    assert!(Arc::ptr_eq(actual.get_key_value(key).unwrap().0, key));
+                }
+                if let (ObjectRows::String { unverified: actual_debt, .. },
+                        ObjectRows::String { unverified: expected_debt, .. }) = (actual, &expected) {
+                    assert_eq!(actual_debt, expected_debt);
+                    for bucket in 0..64 {
+                        let selected = |table: &ObjectRows| table.selected_strings(bucket)
+                            .map(|rows| rows.map(|(key, slot)| (Arc::clone(key),
+                                rmp_serde::to_vec_named(slot).unwrap())).collect::<Vec<_>>());
+                        assert_eq!(selected(actual), selected(&expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restriction_keeps_existing_slot_storage_when_every_row_remains() {
+        for filed in [false, true] {
+            let (mut fragment, keys) = fragment(filed);
+            let before: Vec<_> = keys.iter().map(|key| fragment.rows.bucket_index.objects
+                [&StoredModelKind::String].get(key).unwrap() as *const ObjectSlot as usize).collect();
+            fragment.restrict_to_recorded_strings(&[record(&keys)]).unwrap();
+            let after: Vec<_> = keys.iter().map(|key| fragment.rows.bucket_index.objects
+                [&StoredModelKind::String].get(key).unwrap() as *const ObjectSlot as usize).collect();
+            assert_eq!(after, before, "surviving slots must not move into a second table");
+        }
+    }
+
+    #[test]
+    fn empty_record_projection_refuses_without_changing_owned_rows() {
+        let (mut fragment, _) = fragment(true);
+        let before = rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap();
+        assert_eq!(fragment.restrict_to_recorded_strings(&[]),
+            Err(SelectedWalRowsUnavailable::RecordedStringProjection));
+        assert_eq!(rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap(), before);
     }
 }

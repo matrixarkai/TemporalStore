@@ -1389,7 +1389,7 @@ fn record_pressure_phases(
         options: StorageManagerOptions,
         detailed_report: bool,
     ) -> StorageManagerLoopReport {
-        self.run_storage_manager_round(shard_id, options, detailed_report, true).0
+        self.run_storage_manager_round(shard_id, options, detailed_report, true, true).0
     }
 
     fn run_storage_manager_round(
@@ -1398,6 +1398,7 @@ fn record_pressure_phases(
         options: StorageManagerOptions,
         detailed_report: bool,
         scan_page_slabs: bool,
+        record_whole_round: bool,
     ) -> (StorageManagerLoopReport, StageProgress) {
         // A SHARD STILL REPLAYING ITS LOG GETS NO ROUND. The all-shards scheduler visits every
         // key of `shards`, and a shard is inserted there BEFORE its replay and flagged
@@ -1842,19 +1843,18 @@ fn record_pressure_phases(
         // THE STALE SLAB FIRST, THEN THE PLAN. The plan gives the relocation-refresh reason only when
         // a slab no live block names exists (`relocation_dump_selection` reads the stale set), so
         // the counter is an exact gate and a round with no stale slab builds no plan to learn that.
-        let relocation_selection = (options.enable_block_gc
+        let relocation_plan = (options.enable_block_gc
             && scan_page_slabs
             && pressure.stale_block_slab_count > 0)
             .then(|| lifecycle_plan.get(&self.inner.engine))
-            .filter(|plan| plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"))
-            .map(|plan| plan.selected_dump_buckets.clone());
-        if let Some(relocation_selection) = relocation_selection {
+            .filter(|plan| plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation"));
+        if let Some(relocation_plan) = relocation_plan {
             // Publish relocated addresses before deciding which old segments can be retired.
             let relocation_dump_started = std::time::Instant::now();
-            let response = self.apply_storage_lifecycle_with_report_details(
+            let report = self.inner.engine.apply_planned_page_relocation_lifecycle(
                 StorageLifecycleRequest {
                     shard_id,
-                    selected_dump_buckets: relocation_selection,
+                    selected_dump_buckets: relocation_plan.selected_dump_buckets.clone(),
                     // BOUNDED BY THE PLAN: the selection is the dirty buckets plus a capped slice of
                     // the buckets the relocation still needs refreshed (`relocation_dump_selection`),
                     // and the next round takes the rest. The history below is why it was not.
@@ -1898,8 +1898,9 @@ fn record_pressure_phases(
                     block_gc_checkpoint_floor_slab_id: options.block_gc_checkpoint_floor_slab_id,
                     block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
                     ..StorageLifecycleRequest::default()
-                }, detailed_report,
+                }, detailed_report, relocation_plan,
             );
+            let response = self.finish_storage_lifecycle_response(report, true);
             if !response.status.ok {
                 status = response.status.clone();
             }
@@ -2590,16 +2591,23 @@ fn record_pressure_phases(
             if !status.ok {
                 stats.storage_manager_failed_rounds += 1;
             }
-            let round_us = spans.started.elapsed().as_micros() as u64;
-            stats.storage_manager_round_us_total =
-                stats.storage_manager_round_us_total.saturating_add(round_us);
-            stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
-            stats.storage_manager_round_runs += 1;
+            if record_whole_round {
+                let round_us = spans.started.elapsed().as_micros() as u64;
+                stats.storage_manager_round_us_total =
+                    stats.storage_manager_round_us_total.saturating_add(round_us);
+                stats.storage_manager_round_us_max = stats.storage_manager_round_us_max.max(round_us);
+                stats.storage_manager_round_runs += 1;
+            }
             Self::record_pressure_phases(&mut stats, &pressure_phases);
             for row in spans.rows.iter().filter(|row| row.executed) {
+                let stage = if record_whole_round {
+                    row.stage.clone()
+                } else {
+                    format!("reclaim_page.round.{}", row.stage)
+                };
                 let timing = stats
                     .storage_manager_stage_timing
-                    .entry(row.stage.clone())
+                    .entry(stage)
                     .or_default();
                 timing.rounds_executed += 1;
                 timing.total_us = timing.total_us.saturating_add(row.duration_us);
@@ -3045,6 +3053,9 @@ fn record_pressure_phases(
             stats.storage_manager_slowest_tick_unattributed_us = tick_us.saturating_sub(timed_us);
         }
         for (stage, us) in timed {
+            // Page collection publishes its inclusive timer from the stage itself.
+            // Keep it in `timed` for whole-tick attribution, not a second publication.
+            if stage == "reclaim_page" { continue; }
             let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
             timing.rounds_executed += 1;
             timing.total_us = timing.total_us.saturating_add(us);
@@ -3134,13 +3145,7 @@ fn record_pressure_phases(
             let context = StageContext { options, plan: None };
             let (_, report) = stage.run(shard_id, &mut state.cursors.page, &mut budget, &context);
             self.note_round_overrun(started.elapsed(), period);
-            let round_timed_itself = report
-                .stage_spans
-                .iter()
-                .any(|span| span.stage == "reclaim_page" && span.executed);
-            if !round_timed_itself {
-                timed.push(("reclaim_page", started.elapsed().as_micros() as u64));
-            }
+            timed.push(("reclaim_page", started.elapsed().as_micros() as u64));
             return slot_made_progress(slot, &report).then_some(report);
         }
         // INDEX-LOG COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
@@ -3582,11 +3587,36 @@ fn record_pressure_phases(
         detailed_report: bool,
     ) -> StorageLifecycleResponse {
         let report = self.inner.engine.apply_storage_lifecycle_with_report_details(request, detailed_report);
-        self.inner
-            .stats
-            .lock()
-            .expect("runtime stats lock poisoned")
-            .storage_lifecycle_runs += 1;
+        self.finish_storage_lifecycle_response(report, false)
+    }
+
+    fn finish_storage_lifecycle_response(
+        &self, report: StorageLifecycleReport, page_relocation: bool,
+    ) -> StorageLifecycleResponse {
+        let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+        stats.storage_lifecycle_runs += 1;
+        if page_relocation {
+            let metrics = &report.storage_lifecycle_metrics;
+            if let Some(export_us) = metrics.get("timing_relocation_export_us").copied() {
+                let mut note = |name: String, us: u64| {
+                    let phase = stats.storage_manager_stage_timing.entry(name).or_default();
+                    phase.rounds_executed += 1;
+                    phase.total_us = phase.total_us.saturating_add(us);
+                    phase.max_us = phase.max_us.max(us);
+                };
+                if let Some(dump_us) = metrics.get("timing_dump_us").copied() {
+                    note("reclaim_page.relocation_dump_capture".into(), dump_us);
+                }
+                note("reclaim_page.relocation_export".into(), export_us);
+                for (key, us) in metrics {
+                    if let Some(phase) = key.strip_prefix("timing_relocation_export_phase_")
+                        .and_then(|rest| rest.strip_suffix("_us")) {
+                        note(format!("reclaim_page.relocation_export.{phase}"), *us);
+                    }
+                }
+            }
+        }
+        drop(stats);
         StorageLifecycleResponse {
             status: Status::ok(),
             report,
@@ -4703,6 +4733,26 @@ impl BlockGcStage<'_> {
         context: &StageContext<'_>,
     ) -> (StageStep, StorageManagerLoopReport) {
         let started = std::time::Instant::now();
+        let result = self.run_inner(shard, cursor, budget, context);
+        let us = started.elapsed().as_micros() as u64;
+        {
+            let mut stats = self.runtime.inner.stats.lock().expect("runtime stats lock poisoned");
+            let timing = stats.storage_manager_stage_timing.entry("reclaim_page".to_string()).or_default();
+            timing.rounds_executed = timing.rounds_executed.saturating_add(1);
+            timing.total_us = timing.total_us.saturating_add(us);
+            timing.max_us = timing.max_us.max(us);
+        }
+        result
+    }
+
+    fn run_inner(
+        &self,
+        shard: ShardId,
+        cursor: &mut BlockGcCursor,
+        budget: &mut StageBudget,
+        context: &StageContext<'_>,
+    ) -> (StageStep, StorageManagerLoopReport) {
+        let started = std::time::Instant::now();
         let engine = &self.runtime.inner.engine;
         // SLABS ARE EMPTIED HERE, ONE AT A TIME. A slab being emptied takes one bounded step of its
         // move per call, and nothing else runs until the move completes; with none in progress the
@@ -4872,8 +4922,9 @@ impl BlockGcStage<'_> {
         }
         // The picker gate applies only to new slab collection. Eligible log
         // retirement and delayed destruction keep their own retention checks.
+        // This step owns its stage rows; the enclosing tick owns the whole-round series.
         let (report, cleanup_progress) = self.runtime
-            .run_storage_manager_round(shard, options, false, scan_page_slabs);
+            .run_storage_manager_round(shard, options, false, scan_page_slabs, false);
         // The round runs with every other stage masked off for this slot; those maskings are not
         // skips of the stages they name, so take them back out of the skip counts.
         self.runtime.uncount_slot_masked_skips(context.options, HeavySlot::PageGc, &report);

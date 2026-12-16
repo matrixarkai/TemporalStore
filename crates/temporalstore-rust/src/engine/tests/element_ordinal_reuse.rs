@@ -2914,7 +2914,7 @@ fn an_ordinal_loses_the_member_the_fold_delivers_without_a_durable_entry() {
     // the delta record carries, so a folded element's identity no longer arrives by decoding the
     // element name its block was filed under. Inverted rather than deleted, because what has to keep
     // holding is that the fold DOES carry them.
-    let carried = window("fn fold_carried_container_elements(");
+    let carried = window("fn fold_carried_container_elements_with_mode(");
     for container in ["shard.bucket_index.sets", "shard.bucket_index.zsets", "shard.bucket_index.lists", "shard.bucket_index.hashes"] {
         assert!(
             carried.contains(container),

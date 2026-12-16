@@ -296,6 +296,10 @@ impl Default for Cache {
 }
 
 impl Cache {
+    pub(super) fn readers_empty(&self) -> bool { self.readers.is_empty() }
+
+    pub(super) fn is_empty(&self) -> bool { self.readers.is_empty() && self.directories.is_empty() }
+
     pub(super) fn with_budget(budget: Arc<Budget>) -> Self {
         Self { readers: VecDeque::new(), reader_bytes: 0, open_file_bytes: 0,
             directories: VecDeque::new(), directory_bytes: 0,
@@ -493,6 +497,12 @@ impl Cache {
     }
 
     fn open(&mut self, path: &Path) -> std::io::Result<StorageFile> {
+        // COLD_CAPTURE_OPEN_HOOK
+        #[cfg(test)]
+        {
+            let hook=BEFORE_COLD_OPEN.with(|slot| slot.borrow_mut().take());
+            if let Some(hook)=hook { hook(); }
+        }
         #[cfg(test)]
         if let Some(code) = FAIL_NEXT_OPEN.with(|slot| slot.take()) {
             return Err(std::io::Error::from_raw_os_error(code));
@@ -594,3 +604,10 @@ mod tests;
 #[cfg(test)]
 #[path = "reader_budget_tests.rs"]
 mod budget_tests;
+
+// COLD_CAPTURE_OPEN_STORAGE
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_COLD_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}

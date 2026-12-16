@@ -251,6 +251,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "drop_object",
         // What a level-2 container must supply, declared beside the operation that needs it.
         "RemovableElementMap",
+        // An immutable selected-row capture: it clones into a new map, not into the source.
+        "capture_for_keys",
         // RE-KEYS AND CANNOT RECORD ANYTHING, which is why it is allowed to exist. It
         // replaces one entry's key handle with an EQUAL one -- the text is equal by
         // definition, or the lookup that found it would not have -- and leaves the value
@@ -288,6 +290,8 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "keys",
         "values",
         "iter",
+        // Borrows the canonical key and immutable elements; vacant rows remain absent.
+        "get_key_value",
         // `entries` IS GONE FROM THIS LIST, AND ITS REMOVAL IS NOT A LOOSENING. It handed out
         // `&HashMap<ModelKey, K::Elements>` so a serde adapter could pass the inner shape to a
         // codec. The map's value is a per-object ROW now and the row is private to this module, so

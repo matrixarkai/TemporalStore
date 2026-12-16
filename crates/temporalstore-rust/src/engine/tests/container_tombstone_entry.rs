@@ -1067,15 +1067,18 @@ fn a_re_add_clears_the_tombstone_entry_so_churn_on_one_element_does_not_accumula
         }
         let is_established = engine.shards.with_state(1, |shard| {
             let shard = shard.expect("shard is loaded");
-            !shard.bucket_index.object_block_lookup.is_empty()
+            // Ask the upsert's actual predicate: recorded rows also own refs now.
+            !shard.bucket_index.names_no_object_blocks()
         });
         println!("=== lookup established = {is_established} (wanted {established}) ===");
         if established {
             assert!(
                 is_established,
-                "the rebuild did not establish the lookup, so the arm this half exists to cover was \
+                "the decoy did not establish the ref-home predicate, so this half's arm was \
                  not taken and the other arm was tested twice"
             );
+        } else {
+            assert!(!is_established, "the initial arm already had an indexed ref home");
         }
         run_cycles(&engine, key, &member, CYCLES, is_established);
     }

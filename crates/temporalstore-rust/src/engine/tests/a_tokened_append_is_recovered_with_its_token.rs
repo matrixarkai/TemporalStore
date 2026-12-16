@@ -171,6 +171,11 @@ fn recovered_after_a_crash(async_storage: bool) {
     let (series, ring, summed) = (raw_series(&live, &key), ring_bytes(&live, &key), lanes(&live, &key));
     assert_eq!(vec![7, 2], summed, "DENOMINATOR: both appends landed");
     assert_eq!(Some(vec![1, 2]), ring_tokens(&live, &key));
+    // Keep the second token outside the Index image, but commit its actual WAL suffix.
+    let flushed = live.write_ahead_log_store().flush(1).expect("commit retry-bearing WAL suffix");
+    let (_, tail) = last_record(&live);
+    assert_eq!(tail.sequence, flushed.last_sequence);
+    assert!(tail.outcomes.iter().any(|item| item.kind == "cell_retry"));
     drop(live);
 
     let restarted = engine_in(dir.path(), "cache-b", async_storage);
@@ -210,6 +215,9 @@ fn a_key_deleted_after_its_token_was_filed_is_not_given_the_ring_back_by_replay(
     assert_eq!(Some(vec![9]), ring_tokens(&live, &key));
     assert!(live.execute(ExecuteRequest { shard_id: 1, command: Command::FeatureDelete { key: key.clone() } }).status.ok);
     assert_eq!(None, ring_tokens(&live, &key));
+    let flushed = live.write_ahead_log_store().flush(1).expect("commit tokened append and deletion");
+    assert!(flushed.last_sequence >= 2);
+    assert_eq!(last_record(&live).1.sequence, flushed.last_sequence);
     drop(live);
 
     let restarted = engine_in(dir.path(), "cache-b", true);
@@ -228,6 +236,9 @@ fn a_key_deleted_after_a_tokenless_append_reloads() {
     live.flush_shard_index(1);
     assert!(!receipt(&send(&live, &key, vec![adds(3)], None)).3);
     assert!(live.execute(ExecuteRequest { shard_id: 1, command: Command::FeatureDelete { key: key.clone() } }).status.ok);
+    let flushed = live.write_ahead_log_store().flush(1).expect("commit tokenless append and deletion");
+    assert!(flushed.last_sequence >= 2);
+    assert_eq!(last_record(&live).1.sequence, flushed.last_sequence);
     drop(live);
     let restarted = engine_in(dir.path(), "cache-b", true);
     assert_eq!(None, ring_tokens(&restarted, &key));

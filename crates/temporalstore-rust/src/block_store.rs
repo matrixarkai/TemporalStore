@@ -40,12 +40,13 @@ mod block_cache_slru;
 #[path = "block_store/block_store_gc.rs"]
 mod gc;
 mod read_retention;
+pub(crate) mod stored_export_namespace;
 mod quarantine_scan;
 #[cfg(test)]
 mod quarantine_scan_tests;
 #[cfg(test)]
 mod quarantine_probe_tests;
-pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority};
+pub(crate) use read_retention::{BlockStoreReadSnapshot, SlabReadAuthority, StoredExportPinKey};
 mod slab_ids;
 mod slab_log_fence;
 mod catalog_rows;
@@ -2183,6 +2184,14 @@ struct BlockStoreInner {
     manifest_committed: u64,
     quarantine_epoch: u64,
     read_pins: BTreeMap<u64, usize>,
+    // Persistent export authority of this open store, represented in the same final GC pin check.
+    // No BlockStore handle lives here: the catalog must not keep itself alive.
+    stored_export_pins: BTreeMap<StoredExportPinKey, BTreeSet<u64>>,
+    #[cfg(target_os = "linux")]
+    stored_export_ranges: BTreeMap<u64, (u32, u32)>,
+    stored_export_admission: read_retention::StoredExportAdmission,
+    #[cfg(target_os = "linux")]
+    stored_export_namespace: Option<Arc<stored_export_namespace::LocalStoredExportNamespace>>,
     root: PathBuf,
     root_created: bool,
     active_append_file: Option<crate::served_storage::StorageFile>,
@@ -2549,6 +2558,12 @@ impl BlockStore {
     pub fn with_options(root: impl Into<PathBuf>, options: BlockStoreOptions) -> Self {
         let root = root.into();
         let root_created = std::fs::create_dir_all(&root).is_ok();
+        let stored_export_admission = if stored_export_namespace::needs_census(&root) {
+            read_retention::StoredExportAdmission::AwaitingCensus
+        } else {
+            read_retention::StoredExportAdmission::Standalone
+        };
+        let awaiting_export_census = stored_export_admission == read_retention::StoredExportAdmission::AwaitingCensus;
         // WHAT THE OPEN READS, TAKEN ON THE OPEN'S OWN TALLY. Every byte below also lands on the
         // process counter when these tallies drop; this is the per-store figure beside it, and
         // the store keeps it because the process counter cannot answer "what did THIS open read"
@@ -2560,7 +2575,7 @@ impl BlockStore {
         // error that refuses every later write after the path is fixed.
         let root_is_dir = root.is_dir();
         let (mut slabs, namespace, mut manifest_rebuilt, namespace_error) = match root_is_dir
-            .then(|| durable_namespace::open(&root, &mut open_tally, &mut stats))
+            .then(|| durable_namespace::open(&root, &mut open_tally, &mut stats, awaiting_export_census))
         {
             None => (BTreeMap::new(), durable_namespace::Catalog::default(), false, None),
             Some(Ok((slabs, namespace, rebuilt))) => (slabs, namespace, rebuilt, None),
@@ -2710,7 +2725,9 @@ impl BlockStore {
             active_readable_prefix.filter(|_| owned_recovery_error.is_none())
         {
             if readable_prefix < write_offset {
-                if let Ok(file) = OpenOptions::new()
+                if awaiting_export_census {
+                    owned_recovery_error = Some("managed export store cannot truncate an uncertain active slab tail before census".into());
+                } else if let Ok(file) = OpenOptions::new()
                     .write(true)
                     .open(slab_path_of(&root, None, block_slab_id))
                 {
@@ -2803,6 +2820,12 @@ impl BlockStore {
                 namespace_garbage: BTreeSet::new(),
                 quarantine_epoch: 0,
                 read_pins: BTreeMap::new(),
+                stored_export_pins: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                stored_export_ranges: BTreeMap::new(),
+                stored_export_admission,
+                #[cfg(target_os = "linux")]
+                stored_export_namespace: None,
                 root,
                 root_created,
                 active_append_file: None,
@@ -3578,6 +3601,9 @@ impl BlockStore {
         max_slabs_per_round: usize,
         allow_destroy: bool,
     ) -> Result<BlockStorePurgeDelayedDestroyReport, BlockStoreError> {
+        if allow_destroy {
+            self.catalog().check_stored_export_reclaim()?;
+        }
         let mut live_block_slab_ids = live_block_slab_ids.into_iter().collect::<BTreeSet<_>>();
         if self.read_view.slab_log.is_some() {
             return self.run_delayed_destroy_round_in_logs(
@@ -6130,6 +6156,41 @@ const RETIRED_NAMES: &[&str] = &[
         assert_ne!(a3.offset(), a1.offset());
         assert_ne!(a3.offset(), a2.offset());
         assert_eq!(reopened.read(&a3).unwrap(), b"record-three");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_raw_open_preserves_orphan_anchors_and_refuses_uncertain_tail_repair() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let blocks = root.path().join("blocks");
+        let index = root.path().join("indexes");
+        std::fs::create_dir(&index).unwrap();
+        let store = BlockStore::new(&blocks);
+        let addr = store.append(b"committed record").unwrap();
+        let slab = slab_path(&blocks, addr.block_slab_id());
+        drop(store);
+        {
+            let mut active = std::fs::OpenOptions::new().append(true).open(&slab).unwrap();
+            active.write_all(b"\x01\x02 torn partial record without a valid envelope").unwrap();
+            active.sync_all().unwrap();
+        }
+        let retained_bytes = std::fs::read(&slab).unwrap();
+        let orphan = durable_namespace::object(&blocks, addr.block_slab_id() + 1, &durable_namespace::token());
+        std::fs::write(&orphan, b"unclassified anchor bytes").unwrap();
+        drop(stored_export_namespace::LocalStoredExportNamespace::issue(&blocks, &index).unwrap());
+
+        let mut reopened = BlockStore::new(&blocks);
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"unclassified anchor bytes");
+        assert_eq!(std::fs::read(&slab).unwrap(), retained_bytes);
+        assert_eq!(reopened.read(&addr).unwrap(), b"committed record");
+        assert!(reopened.begin_stored_export_census(&index, false).unwrap_err().to_string()
+            .contains("cannot truncate an uncertain active slab tail"));
+        assert!(reopened.append(b"do not overwrite or extend the uncertain prefix").is_err());
+        assert!(reopened.gc_slabs_before(u64::MAX).unwrap_err().to_string()
+            .contains("stored export census has not been admitted"));
+        assert_eq!(std::fs::read(&slab).unwrap(), retained_bytes);
     }
 
     #[test]

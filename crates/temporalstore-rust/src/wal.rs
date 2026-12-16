@@ -260,6 +260,52 @@ pub(crate) fn decode_dump_wal_record(
     })
 }
 
+pub(crate) struct OwnedDumpWalFrame {
+    pub(crate) record: crate::wal_proto::DumpWalRecord,
+    bytes: DumpFrameBytes,
+}
+
+enum DumpFrameBytes {
+    Original(bytes::Bytes),
+    Projected(packed_frames::OwnedProjection),
+}
+
+impl OwnedDumpWalFrame {
+    pub(crate) fn into_reusable_buffer(self) -> Vec<u8> {
+        let Self { record, bytes } = self;
+        drop(record);
+        match bytes {
+            DumpFrameBytes::Original(bytes) => packed_frames::recycle_bytes(bytes),
+            DumpFrameBytes::Projected(frame) => frame.into_reusable_buffer(),
+        }
+    }
+
+    pub(crate) fn original_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.bytes {
+            DumpFrameBytes::Original(bytes) => std::borrow::Cow::Borrowed(bytes),
+            DumpFrameBytes::Projected(frame) => frame.original_bytes(),
+        }
+    }
+}
+
+pub(crate) fn decode_owned_dump_wal_frame(
+    bytes: Vec<u8>,
+    project: bool,
+) -> Result<OwnedDumpWalFrame, WriteAheadLogError> {
+    let (logical, bytes) = if project {
+        let frame = packed_frames::project_owned(bytes)?;
+        (frame.logical(), DumpFrameBytes::Projected(frame))
+    } else {
+        let bytes = bytes::Bytes::from(bytes);
+        (bytes.clone(), DumpFrameBytes::Original(bytes))
+    };
+    if project && logical.first() == Some(&packed_frames::MAGIC) {
+        return Err(WriteAheadLogError::Corruption("nested packed WAL frame".to_string()));
+    }
+    let record = decode_dump_wal_record(logical)?;
+    Ok(OwnedDumpWalFrame { record, bytes })
+}
+
 fn known_wal_payload(payload: &[u8]) -> bool {
     matches!(payload.first(), Some(&crate::wal_proto::BINARY_PAYLOAD_MARKER)
         | Some(&crate::wal_proto::RAW_PAYLOAD_MARKER)
@@ -1337,6 +1383,10 @@ pub(crate) struct WriteAheadLogIdentity {
     inner: std::sync::Weak<WriterDirectory>,
 }
 
+#[path = "wal/accepted_append.rs"]
+mod accepted_append;
+pub(crate) use accepted_append::AcceptedStringAppend;
+
 /// Keeps an in-flight snapshot's records readable without retaining the log owner.
 #[derive(Debug)]
 pub(crate) struct WriteAheadLogReadLease {
@@ -1429,10 +1479,22 @@ fn trim_floor(
     readers: Option<&GroupCommitCoordinator>,
     shard: ShardId,
 ) -> Option<u64> {
+    // The isolated loss oracle must forget durable-image and reader floors too;
+    // forgetting live registrations alone leaves an independent protection intact.
+    #[cfg(test)]
+    if IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(std::cell::Cell::get) {
+        return None;
+    }
     if block_retention_floor_is_unknown(inner, shard) {
         return Some(0);
     }
     retained_block_floor(inner, readers, shard)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IGNORE_HELD_SOURCE_FLOORS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1665,6 +1727,7 @@ struct ShardWriter {
     inner: crate::engine::shard_guard::DiagnosticMutex<WriteAheadLogInner>,
     ready: ReadyEnrollment,
     coordinator: Arc<GroupCommitCoordinator>,
+    served_at_open: bool,
 }
 
 impl ShardWriter {
@@ -1679,6 +1742,7 @@ impl ShardWriter {
         let ready = ReadyEnrollment { shard_id, enrolled: Arc::default(), queue: ready_queue };
         Self {
             ready: ready.clone(),
+            served_at_open: crate::served_storage::is_served(root),
             inner: crate::engine::shard_guard::DiagnosticMutex::new(WriteAheadLogInner {
                 shard_id,
                 ready,
@@ -2002,6 +2066,7 @@ struct WriteAheadLogInner {
 struct PendingWrite {
     start: u64,
     bytes: Vec<u8>,
+    observations: Vec<std::sync::Weak<AcceptedStringAppend>>,
 }
 
 /// TS_WAL_GROUP_WRITE (default ON): buffer the records of concurrent synchronous writers and
@@ -2425,8 +2490,33 @@ impl LocalWriteAheadLogStore {
         outcomes: Vec<WalOutcomeItem>,
         staged_blocks: Vec<StagedBlock>,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        self.append_for_group_commit_observed(shard_id, command, outcomes, staged_blocks, false)
+            .map(|(record, log_id, _)| (record, log_id))
+    }
+
+    /// Original accepted metadata, completed only by the write that carries it.
+    /// The ordinary commit barrier is still required before acknowledging durability.
+    pub(crate) fn append_for_group_commit_with_original(
+        &self,
+        shard_id: ShardId,
+        command: Command,
+        outcomes: Vec<WalOutcomeItem>,
+        staged_blocks: Vec<StagedBlock>,
+    ) -> Result<(WriteAheadLogRecord, u64, Option<Arc<AcceptedStringAppend>>), WriteAheadLogError> {
+        self.append_for_group_commit_observed(shard_id, command, outcomes, staged_blocks, true)
+    }
+
+    fn append_for_group_commit_observed(
+        &self,
+        shard_id: ShardId,
+        command: Command,
+        outcomes: Vec<WalOutcomeItem>,
+        staged_blocks: Vec<StagedBlock>,
+        observe: bool,
+    ) -> Result<(WriteAheadLogRecord, u64, Option<Arc<AcceptedStringAppend>>), WriteAheadLogError> {
         if !wal_group_write_enabled() {
-            return self.append_for_group_commit_unbuffered(shard_id, command, outcomes, staged_blocks);
+            return self.append_for_group_commit_unbuffered(shard_id, command, outcomes, staged_blocks)
+                .map(|(record, id)| (record, id, None));
         }
         let rec = WriteAheadLogRecord {
             shard_id,
@@ -2436,7 +2526,7 @@ impl LocalWriteAheadLogStore {
             staged_blocks,
             outcomes,
         };
-        self.append_buffered_record_with_location(rec)
+        self.append_buffered_record_observed(rec, observe)
     }
 
     /// Retains one exact outcome batch before returning its logical receipt.
@@ -2455,10 +2545,20 @@ impl LocalWriteAheadLogStore {
 
     fn append_buffered_record_with_location(
         &self,
-        mut rec: WriteAheadLogRecord,
+        rec: WriteAheadLogRecord,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        self.append_buffered_record_observed(rec, false)
+            .map(|(record, id, _)| (record, id))
+    }
+
+    fn append_buffered_record_observed(
+        &self,
+        mut rec: WriteAheadLogRecord,
+        observe: bool,
+    ) -> Result<(WriteAheadLogRecord, u64, Option<Arc<AcceptedStringAppend>>), WriteAheadLogError> {
         let shard_id = rec.shard_id;
         let writer = self.shard_writer(shard_id);
+        let observe = observe && writer.served_at_open;
         let coordinator = writer.coordinator.clone();
         let append = coordinator.buffered_append.lock().expect("WAL buffered append poisoned");
         let mut priority = EncodingPriority { writer: &writer, ticket: None };
@@ -2568,18 +2668,23 @@ impl LocalWriteAheadLogStore {
                 return Err(error);
             }
         };
+        let observe_record = observe && accepted_append::eligible(&rec);
+        let frame_size = frame.len() as u64;
         let buffered = buffer_record_locked(&mut inner, &rec, &frame);
         recycle_encode_scratch(&mut inner, frame);
-        let (offset, admitted) = match buffered? {
-            Some(offset) => (offset, true),
+        let (offset, admitted, frame_size, written_proof) = match buffered? {
+            Some(offset) => (offset, true, frame_size, None),
             None => {
                 // The record crosses a block boundary, where a footer has to be written at a
                 // computed offset: rare (once per block), so it takes the unbuffered path
                 // after what is already buffered has been written.
                 flush_pending_locked(&mut inner, shard_id)?;
-                let report = append_record_locked(&mut inner, &rec, false, None)?;
+                let mut proof = None;
+                let report = append_record_locked_observed_on(
+                    &mut inner, &rec, false, None, None, observe_record.then_some(&mut proof),
+                )?;
                 inner.verified_len_by_shard.insert(shard_id, report.persistent_bytes);
-                (report.offset, false)
+                (report.offset, false, report.size, proof)
             }
         };
         inner.stats.last_sequence = seq;
@@ -2587,6 +2692,19 @@ impl LocalWriteAheadLogStore {
         let (base, header_len) = if admitted { buffered_base }
             else { cached_wal_base(&mut inner, shard_id)? };
         let log_id = base.saturating_add(offset.saturating_sub(header_len));
+        let original = observe_record.then(|| Arc::new(AcceptedStringAppend::capture(
+            self.weak_identity(), &rec, log_id, offset, frame_size,
+        )));
+        if let Some(original) = &original {
+            if admitted {
+                inner.pending_by_shard.get_mut(&shard_id).expect("admitted buffer")
+                    .observations.push(Arc::downgrade(original));
+            } else {
+                original.note_written(written_proof.map(|proof| {
+                    Arc::new(accepted_append::WrittenRange::new(proof, offset, frame_size))
+                }));
+            }
+        }
         // Size trigger: a batch that has grown past the threshold is written by the appender that
         // grew it. It writes only; the fdatasync stays with the barrier. A full piece is rolled by
         // the NEXT append, before its record.
@@ -2614,7 +2732,7 @@ impl LocalWriteAheadLogStore {
             tracing::warn!(shard_id, sequence = seq, error = %error,
                 "admitted WAL record retained after threshold flush failed; durability still pending");
         }
-        Ok((rec, log_id))
+        Ok((rec, log_id, original))
     }
 
     fn append_for_group_commit_unbuffered(
@@ -4653,15 +4771,133 @@ impl LocalWriteAheadLogStore {
         })
     }
 
+    fn capture_dump_frames_without_open_hold(
+        &self,
+        writer: &ShardWriter,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        _lease: &WriteAheadLogReadLease,
+        flush_pending: bool,
+    ) -> Result<(Vec<LogFrameSpan>, usize, floor::WalFloor), WriteAheadLogError> {
+        // Both callers validate and keep borrowing the actual same-stream source lease.
+        // Only a warm local writer with no idle descriptors takes the detached path.
+        let replacement = point_readers::Cache::with_budget(self.inner.reader_budget.clone());
+        let snapshot = {
+            let mut inner = if flush_pending { writer.lock_inner() } else { writer.lock_inner_raw() };
+            let known = inner.base_by_shard.get(&shard_id).copied()
+                .zip(inner.verified_len_by_shard.get(&shard_id).copied())
+                .filter(|((_, header), end)| end >= header)
+                .filter(|_| inner.append_lock_by_shard.contains_key(&shard_id));
+            if writer.served_at_open || crate::served_storage::is_served(&inner.root)
+                || !inner.point_readers.readers_empty() || known.is_none()
+            {
+                let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, log_ids)?;
+                return Ok((spans, captured, inner.floor));
+            }
+            let (base, end) = known.unwrap();
+            let Some(limit) = base.0.checked_add(end - base.1) else {
+                let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, log_ids)?;
+                return Ok((spans, captured, inner.floor));
+            };
+            let epoch = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0);
+            let root = inner.root.clone();
+            let cache = std::mem::replace(&mut inner.point_readers, replacement);
+            (root, cache, base, end, limit, epoch)
+        };
+        let (root, mut cache, base, end, limit, epoch) = snapshot;
+        let mut prepared = open_dump_frames_cached(&root, &mut cache, shard_id, log_ids, base.0, Some(limit));
+        let mut cache = Some(cache);
+        let (accepted, displaced) = {
+            let mut inner = writer.lock_inner_raw();
+            let unchanged = inner.gc_epoch_by_shard.get(&shard_id).copied().unwrap_or(0) == epoch
+                && inner.base_by_shard.get(&shard_id).copied() == Some(base)
+                && inner.verified_len_by_shard.get(&shard_id).is_some_and(|now| *now >= end)
+                && inner.append_lock_by_shard.contains_key(&shard_id)
+                && !crate::served_storage::is_served(&inner.root);
+            // Never displace a cache that a concurrent reader has populated.
+            let displaced = if unchanged && inner.point_readers.is_empty() {
+                Some(std::mem::replace(&mut inner.point_readers, cache.take().unwrap()))
+            } else { None };
+            (unchanged.then(|| prepared.take()).flatten()
+                .map(|(spans, captured)| (spans, captured, inner.floor)), displaced)
+        };
+        // Directory storage and any rejected descriptors die outside the writer.
+        drop(cache);
+        drop(displaced);
+        if let Some(accepted) = accepted { return Ok(accepted); }
+        drop(prepared);
+        let mut inner = writer.lock_inner_raw();
+        let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, log_ids)?;
+        Ok((spans, hits.len(), inner.floor))
+    }
+
+    /// Check original same-call evidence against captured file extents. A missing
+    /// capability keeps the ordinary reader; failed verification remains an error.
+    pub(crate) fn verify_original_string_appends(
+        &self,
+        shard_id: ShardId,
+        originals: &[(u64, Arc<AcceptedStringAppend>)],
+        lease: &WriteAheadLogReadLease,
+    ) -> Result<bool, WriteAheadLogError> {
+        if originals.is_empty() || !originals.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            || !lease.same_log(self)
+        {
+            return Ok(false);
+        }
+        let writer = self.shard_writer(shard_id);
+        if !std::sync::Weak::ptr_eq(&lease.coordinator, &Arc::downgrade(&writer.coordinator)) {
+            return Ok(false);
+        }
+        let mut at = 0;
+        while at < originals.len() {
+            let chunk = &originals[at..at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(originals.len())];
+            let ids: Vec<_> = chunk.iter().map(|(id, _)| *id).collect();
+            let (mut spans, captured, floor) = self.capture_dump_frames_without_open_hold(
+                &writer, shard_id, &ids, lease, false)?;
+            if captured == 0 || captured > chunk.len() { return Ok(false); }
+            for (log_id, original) in &chunk[..captured] {
+                if floor.hides_log_id(*log_id) || !original.covered_by(self, shard_id, *log_id, lease) {
+                    return Ok(false);
+                }
+                let after = spans.partition_point(|span| span.base <= *log_id);
+                let Some(index) = after.checked_sub(1)
+                    .filter(|&index| *log_id - spans[index].base < spans[index].holds)
+                else { return Ok(false); };
+                let span = &mut spans[index];
+                let within = *log_id - span.base;
+                let physical = span.header_len + within;
+                let available = span.holds - within;
+                let Some(file) = span.file.as_mut() else { return Ok(false); };
+                // Producer reads and the second extent-map check run without the WAL writer.
+                if !original.verify_source(file, physical, available)? { return Ok(false); }
+            }
+            at += captured;
+        }
+        Ok(true)
+    }
+
     /// Visit ordered captured frames with one payload resident at a time. An existing
     /// same-shard source lease remains borrowed throughout. Reuse only descriptors
-    /// already opened under the writer, and never extend their captured extents.
+    /// qualified against the selected writer, and never extend their captured extents.
     pub(crate) fn visit_frames_with_ends<E>(
         &self,
         shard_id: ShardId,
         log_ids: &[u64],
         lease: &WriteAheadLogReadLease,
         mut visit: impl FnMut(u64, Vec<u8>, ReplayPosition) -> Result<(), E>,
+    ) -> Result<bool, FrameVisitError<E>> {
+        self.visit_frames_reusing_with_ends(shard_id, log_ids, lease, |id, bytes, end| {
+            visit(id, bytes, end)?;
+            Ok(Vec::new())
+        })
+    }
+
+    pub(crate) fn visit_frames_reusing_with_ends<E>(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        lease: &WriteAheadLogReadLease,
+        mut visit: impl FnMut(u64, Vec<u8>, ReplayPosition) -> Result<Vec<u8>, E>,
     ) -> Result<bool, FrameVisitError<E>> {
         let invalid = |message| FrameVisitError::Read(WriteAheadLogError::Io(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, message),
@@ -4678,17 +4914,15 @@ impl LocalWriteAheadLogStore {
         }
         let read_error = |error: std::io::Error| FrameVisitError::Read(error.into());
         let (mut reads, mut bytes_read) = (0, 0);
+        let mut buffer = Vec::new();
         let result = (|| {
             let mut at = 0;
             while at < log_ids.len() {
                 let admitted = at;
                 let end = at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(log_ids.len());
-                let (mut spans, captured, floor) = {
-                    let mut inner = writer.lock_inner();
-                    let (spans, captured) = open_dump_frames_locked(&mut inner, shard_id, &log_ids[at..end])
-                        .map_err(FrameVisitError::Read)?;
-                    (spans, captured, inner.floor)
-                };
+                let (mut spans, captured, floor) = self.capture_dump_frames_without_open_hold(
+                    &writer, shard_id, &log_ids[at..end], lease, true)
+                    .map_err(FrameVisitError::Read)?;
                 #[cfg(test)]
                 after_log_frames_opened();
                 while at < log_ids.len() {
@@ -4716,7 +4950,7 @@ impl LocalWriteAheadLogStore {
                     loop {
                         let log_id = log_ids[at];
                         if floor.hides_log_id(log_id) { return Ok(false); }
-                        let Some(record) = read_raw_record(&mut reader).map_err(&read_error)? else { return Ok(false); };
+                        let Some(record) = packed_frames::read_reusing(&mut reader, std::mem::take(&mut buffer)).map_err(&read_error)? else { return Ok(false); };
                         reads += 1;
                         bytes_read += record.physical_bytes;
                         if record.physical_bytes > holds - (log_id - base) {
@@ -4724,8 +4958,11 @@ impl LocalWriteAheadLogStore {
                         }
                         let record_end = log_id.checked_add(record.physical_bytes)
                             .ok_or_else(|| invalid("WAL frame end overflows log coordinates"))?;
-                        visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
+                        buffer = visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
                             .map_err(FrameVisitError::Visitor)?;
+                        if buffer.capacity() > packed_frames::MAX_REUSABLE_RECORD_BYTES {
+                            buffer = Vec::new();
+                        }
                         at += 1;
                         let Some(&next) = log_ids.get(at) else { break; };
                         if next - base >= holds
@@ -5181,6 +5418,21 @@ impl LocalWriteAheadLogStore {
         // The final check also covers leases that changed while that I/O ran.
         // Hold the selected retention lock through the namespace transition.
         let readers = coordinator.read_retention.lock().expect("read retention lock poisoned");
+        #[cfg(test)]
+        struct PlantedReaderFloor<G> { _guard: G, reported: Option<u64> }
+        #[cfg(test)]
+        impl<G> PlantedReaderFloor<G> {
+            fn floor(&self) -> Option<u64> { self.reported }
+        }
+        #[cfg(test)]
+        let readers = PlantedReaderFloor {
+            reported: if IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(std::cell::Cell::get) {
+                None
+            } else {
+                readers.floor()
+            },
+            _guard: readers,
+        };
         if readers.floor().is_some_and(|floor| plan.effective_retain > floor) {
             drop(readers);
             let _ = crate::served_storage::remove(&temp_path);
@@ -7071,14 +7323,26 @@ fn open_dump_frames_locked(
     shard_id: ShardId,
     log_ids: &[u64],
 ) -> Result<(Vec<LogFrameSpan>, usize), WriteAheadLogError> {
-    let active_base = match inner.base_by_shard.get(&shard_id) {
-        Some((base, _)) if inner.append_lock_by_shard.contains_key(&shard_id) => *base,
-        _ => {
-            let (spans, hits) = open_log_frames_locked(&inner.root, shard_id, log_ids)?;
-            return Ok((spans, hits.len()));
-        }
-    };
+    let active = inner.base_by_shard.get(&shard_id)
+        .filter(|_| inner.append_lock_by_shard.contains_key(&shard_id)).map(|base| base.0);
     let WriteAheadLogInner { root, point_readers, .. } = inner;
+    if let Some(active_base) = active {
+        if let Some(prepared) = open_dump_frames_cached(root, point_readers, shard_id, log_ids, active_base, None) {
+            return Ok(prepared);
+        }
+    }
+    let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
+    Ok((spans, hits.len()))
+}
+
+fn open_dump_frames_cached(
+    root: &Path,
+    point_readers: &mut point_readers::Cache,
+    shard_id: ShardId,
+    log_ids: &[u64],
+    active_base: u64,
+    captured_limit: Option<u64>,
+) -> Option<(Vec<LogFrameSpan>, usize)> {
     let mut spans: Vec<LogFrameSpan> = Vec::new();
     let mut captured = 0;
     for &log_id in log_ids {
@@ -7091,20 +7355,22 @@ fn open_dump_frames_locked(
             Ok(Some(bounds)) => bounds,
             Ok(None) | Err(_) => {
                 drop(spans);
-                let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
-                return Ok((spans, hits.len()));
+                return None;
             }
         };
-        let source = match point_readers.take(root, shard_id, log_id) {
+        let mut source = match point_readers.take(root, shard_id, log_id) {
             Ok(Some(source)) => source.into_frame_span(),
             // Retain the established layout reader for missing, legacy, or otherwise
             // unqualified lookup shapes. Release partial captures before reopening.
             Ok(None) | Err(_) => {
                 drop(spans);
-                let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
-                return Ok((spans, hits.len()));
+                return None;
             }
         };
+        if let Some(limit) = captured_limit {
+            source.holds = source.holds.min(limit.saturating_sub(source.base));
+            if log_id < source.base || log_id - source.base >= source.holds { return None; }
+        }
         let extent = source.base.checked_add(source.holds);
         let limit = bounds.1.into_iter().chain((source.base < active_base).then_some(active_base)).min();
         if source.base < bounds.0.unwrap_or(0) || source.base > active_base
@@ -7113,15 +7379,14 @@ fn open_dump_frames_locked(
         {
             drop(source);
             drop(spans);
-            let (spans, hits) = open_log_frames_locked(root, shard_id, log_ids)?;
-            return Ok((spans, hits.len()));
+            return None;
         }
         spans.push(source);
         captured += 1;
     }
     #[cfg(test)]
     LOG_FRAME_LAYOUTS_FOR_TEST.with(|count| count.set(count.get() + 1));
-    Ok((spans, captured))
+    Some((spans, captured))
 }
 
 /// Lists the pieces and opens each one a requested id lands in, up to `LOG_FRAME_OPENS_PER_HOLD`,
@@ -8107,10 +8372,14 @@ fn flush_pending_locked_file(
         return Ok(None);
     }
     let start = pending.start;
+    let observe = pending.observations.iter().any(|pending| pending.strong_count() != 0);
     let bytes = std::mem::take(&mut pending.bytes);
     let path = active_wal_path(inner, shard_id);
-    match write_batch_bytes(inner, shard_id, path.as_path(), start, &bytes) {
-        Ok(file) => {
+    match write_batch_bytes(inner, shard_id, path.as_path(), start, &bytes, observe) {
+        Ok((file, proof)) => {
+            let written = proof.map(|proof| {
+                Arc::new(accepted_append::WrittenRange::new(proof, start, bytes.len() as u64))
+            });
             let end = start.saturating_add(bytes.len() as u64);
             inner.pending_total = inner.pending_total.saturating_sub(bytes.len());
             inner.verified_len_by_shard.insert(shard_id, end);
@@ -8124,6 +8393,9 @@ fn flush_pending_locked_file(
             if let Some(pending) = inner.pending_by_shard.get_mut(&shard_id) {
                 pending.start = end;
                 pending.bytes = recycled;
+                for original in pending.observations.drain(..).filter_map(|original| original.upgrade()) {
+                    original.note_written(written.clone());
+                }
             }
             Ok(Some(file))
         }
@@ -8142,7 +8414,8 @@ fn write_batch_bytes(
     path: &Path,
     start: u64,
     bytes: &[u8],
-) -> Result<StorageFile, WriteAheadLogError> {
+    observe: bool,
+) -> Result<(StorageFile, Option<crate::served_storage::StreamAppendProof>), WriteAheadLogError> {
     let _append_lock = WalAppendLock::acquire(inner, shard_id)?;
     #[cfg(test)]
     WAL_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
@@ -8182,8 +8455,13 @@ fn write_batch_bytes(
             )));
         }
     }
-    write_all_at_offset(&file, bytes, start)?;
-    Ok(file)
+    let proof = if observe {
+        file.write_all_at_with_proof(bytes, start)?
+    } else {
+        write_all_at_offset(&file, bytes, start)?;
+        None
+    };
+    Ok((file, proof))
 }
 
 fn write_all_at_offset(file: &StorageFile, bytes: &[u8], offset: u64) -> std::io::Result<()> {
@@ -8212,6 +8490,17 @@ fn append_record_locked_on(
     sync: bool,
     known_offset: Option<u64>,
     reuse: Option<(&mut StorageFile, &mut u64)>,
+) -> Result<WriteAheadLogAppendReport, WriteAheadLogError> {
+    append_record_locked_observed_on(inner, record, sync, known_offset, reuse, None)
+}
+
+fn append_record_locked_observed_on(
+    inner: &mut WriteAheadLogInner,
+    record: &WriteAheadLogRecord,
+    sync: bool,
+    known_offset: Option<u64>,
+    reuse: Option<(&mut StorageFile, &mut u64)>,
+    observation: Option<&mut Option<crate::served_storage::StreamAppendProof>>,
 ) -> Result<WriteAheadLogAppendReport, WriteAheadLogError> {
     // This primitive places a record at the end of the records ON DISK. Buffered group-commit
     // records that are not on disk yet would be overwritten by it, so they are written first -- and
@@ -8336,6 +8625,7 @@ fn append_record_locked_on(
             &mut opened
         }
     };
+    let mut original_proof = None;
     if prealloc {
         let needed = offset.saturating_add(bytes.len() as u64);
         // The batch carries the length it already knows. Nothing else can change it while the
@@ -8386,7 +8676,12 @@ fn append_record_locked_on(
             append_block_tail_footer(&mut positioned, *at, slot)?;
             positioned.flush()?;
         }
-        file.write_all(&bytes)?;
+        if observation.is_some() {
+            original_proof = file.write_all_at_with_proof(&bytes, offset)?;
+            file.seek(SeekFrom::Start(offset + bytes.len() as u64))?;
+        } else {
+            file.write_all(&bytes)?;
+        }
     }
     if inner
         .block_mode_by_shard
@@ -8449,6 +8744,9 @@ fn append_record_locked_on(
         *durable_sequence = (*durable_sequence).max(record.sequence);
     }
     let size = bytes.len() as u64;
+    if let Some(observation) = observation {
+        *observation = original_proof;
+    }
     // The unbuffered primitive's own accounting; the buffered group-commit path calls the same
     // helper when it buffers a record.
     note_appended_bytes(inner, record.shard_id, record.sequence, size);
@@ -18729,3 +19027,7 @@ mod header_prefix_tests;
 #[cfg(test)]
 #[path = "wal/dead_piece_source_lease_tests.rs"]
 mod dead_piece_source_lease_tests;
+
+#[cfg(test)]
+#[path = "wal/dump_cold_capture_tests.rs"]
+mod dump_cold_capture_tests;

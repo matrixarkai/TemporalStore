@@ -346,8 +346,23 @@ fn replaying_the_log_reaches_the_bytes_the_live_engine_reached() {
     assert!(landed[3] > 0);
     let live = series(&engine, &key);
     assert_eq!(live.len() as u64, landed[1]);
-    // Async storage defers the blocks: the log is what holds the write when the process ends.
-    assert!(engine.write_ahead_log_store().stats(1).writes >= 2);
+    // Buffered writes can share one physical write; replay needs both durable logical records.
+    let wal = engine.write_ahead_log_store();
+    let flushed = wal.flush(1).expect("flush accepted seed and removal");
+    let (records, truncated) = wal
+        .scan_bounded(1, 0, u64::MAX, u64::MAX)
+        .expect("read accepted WAL records");
+    assert!(!truncated);
+    assert!(records.len() >= 2, "seed and removal must both reach the log");
+    let mut previous = 0;
+    for (_, bytes) in records {
+        let record = crate::wal::decode_wal_line(&bytes).expect("valid accepted WAL record");
+        assert_eq!(record.shard_id, 1);
+        assert!(record.sequence > previous);
+        assert!(record.sequence <= flushed.last_sequence);
+        previous = record.sequence;
+    }
+    assert_eq!(previous, flushed.last_sequence);
     drop(engine);
 
     let restarted = engine_with_cache(dir.path(), "cache-b", None);
