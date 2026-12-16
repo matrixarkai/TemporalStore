@@ -119,10 +119,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn retain_local_relocation_dependencies(
+#[cfg(target_os = "linux")]
+pub(super) fn complete_cold_local_relocation_pins(
     store: &crate::block_store::BlockStore, snapshot: &ShardState,
-) -> Result<crate::block_store::BlockStoreReadSnapshot, std::io::Error> {
-    retain_physical_dependencies(store, &local_relocation_dependency_ids(snapshot)?)
+    retained: &mut crate::block_store::BlockStoreReadSnapshot,
+) -> Result<(), std::io::Error> {
+    for id in local_relocation_dependency_ids(snapshot)? {
+        if !retained.covers(id) {
+            let authority = store.capture_cold_export_slab_read(id)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            retained.pin(authority)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite the physical locations of a decoded, detached checkpoint image.

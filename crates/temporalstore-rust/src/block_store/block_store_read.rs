@@ -15,6 +15,19 @@ impl BlockStore {
         self.decode_read_record(&record, address)
     }
 
+    /// Check the exact file before converting its read authority to a staged census pin.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn validate_cold_export_entry(
+        &self,
+        address: &ElementEntry,
+        retained: &mut BlockStoreReadSnapshot,
+    ) -> Result<(), BlockStoreError> {
+        let authority = self.capture_cold_export_slab_read(address.block_slab_id())?;
+        let record = authority.read_durable_range(self, address.offset(), address.length())?;
+        self.decode_read_record(&record, address)?;
+        retained.pin(authority)
+    }
+
     /// One block, for a client read of `shard_id`: the block cache first, when one is attached.
     ///
     /// THE ONLY READ THAT GOES THROUGH THE BLOCK CACHE. A hit is the raw record, decoded and

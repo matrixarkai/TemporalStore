@@ -19,7 +19,7 @@ pub(crate) struct PendingExportSlabRead {
     guard: slab_operations::ReadGuard,
 }
 
-#[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+#[cfg(any(test, target_os = "linux"))]
 impl SlabReadAuthority {
     pub(super) fn read_durable_range(
         &self,
@@ -78,15 +78,34 @@ impl BlockStore {
         self.open_guarded_slab_read(pending.slab, pending.guard).map(|(authority, _, _)| authority)
     }
 
+    /// Resolve the durable owner before a loaded shard has rebuilt the routing index.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_cold_export_slab_read(
+        &self, slab: u64,
+    ) -> Result<SlabReadAuthority, BlockStoreError> {
+        let guard = self.slab_read_guard(slab)?;
+        let root = &self.read_view.root;
+        let owner = owned_writer::stored_slab_owner(root, slab)?;
+        let path = slab_path_of(root, owner, slab);
+        self.open_guarded_slab_read_at(slab, guard, &path)
+            .map(|(authority, _, _)| authority)
+    }
+
     fn open_guarded_slab_read(
         &self, slab: u64, guard: slab_operations::ReadGuard,
+    ) -> Result<(SlabReadAuthority, String, crate::served_storage::StorageMetadata), BlockStoreError> {
+        self.open_guarded_slab_read_at(slab, guard, &self.slab_file(slab))
+    }
+
+    fn open_guarded_slab_read_at(
+        &self, slab: u64, guard: slab_operations::ReadGuard, path: &std::path::Path,
     ) -> Result<(SlabReadAuthority, String, crate::served_storage::StorageMetadata), BlockStoreError> {
         if !guard.read_authorizes(self, slab) {
             return Err(BlockStoreError::SlabReadUnavailable {
                 block_slab_id: slab, reason: "physical mutation has an uncertain outcome",
             });
         }
-        let file = crate::served_storage::open_read(self.slab_file(slab)).map_err(|error| {
+        let file = crate::served_storage::open_read(path).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
             } else { error.into() }

@@ -866,8 +866,10 @@ impl TemporalEngine {
                     "stored export bytes do not match the captured file identity"));
             }
             require_physical_relocation_export(&manifest)?;
-            self.validate_bucket_dump_manifest_in(&manifest, true).map_err(|status|
-                std::io::Error::new(std::io::ErrorKind::InvalidData, status.message))?;
+            let mut retained = crate::block_store::BlockStoreReadSnapshot::new(&self.block_store);
+            self.validate_bucket_dump_manifest_with(&manifest, true, |address| {
+                self.block_store.validate_cold_export_entry(address, &mut retained)
+            }).map_err(|status| std::io::Error::new(std::io::ErrorKind::InvalidData, status.message))?;
             let image = installable_image(&manifest).map_err(|err|
                 std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
             let mut snapshot = decode_index_bytes(image).map_err(|err|
@@ -875,7 +877,9 @@ impl TemporalEngine {
             rebuild_unserialized_model_maps_from_bucket_index(&mut snapshot);
             let range = relocation_source_range(&snapshot).map_err(|status|
                 std::io::Error::new(std::io::ErrorKind::InvalidData, status.message))?;
-            let retained = super::portable_checkpoint::retain_local_relocation_dependencies(&self.block_store, &snapshot)?;
+            super::portable_checkpoint::complete_cold_local_relocation_pins(
+                &self.block_store, &snapshot, &mut retained,
+            )?;
             roots.push((crate::block_store::StoredExportPinKey {
                 shard_id: manifest.shard_id,
                 manifest_id: manifest.manifest_id.clone(),
@@ -2450,6 +2454,15 @@ impl TemporalEngine {
     }
 
     fn validate_bucket_dump_manifest_in(&self, manifest: &BucketDumpManifest, relocation: bool) -> Result<(), Status> {
+        self.validate_bucket_dump_manifest_with(manifest, relocation, |address| {
+            self.block_store.read(address).map(|_| ())
+        })
+    }
+
+    fn validate_bucket_dump_manifest_with(
+        &self, manifest: &BucketDumpManifest, relocation: bool,
+        mut read_entry: impl FnMut(&ElementEntry) -> Result<(), crate::block_store::BlockStoreError>,
+    ) -> Result<(), Status> {
         let expected = bucket_dump_manifest_checksum(manifest)
             .map_err(|_| Status::error("slot_dump_corrupt", "slot dump manifest is corrupt"))?;
         if manifest.checksum != expected {
@@ -2728,7 +2741,7 @@ impl TemporalEngine {
             if wal_proof.is_some() && crate::wal_record::is_wal_resident(entry.address.block_slab_id()) {
                 continue;
             }
-            if let Err(_error) = self.block_store.read(&entry.address) {
+            if let Err(_error) = read_entry(&entry.address) {
                 #[cfg(test)]
                 if relocation && unreadable_block_refs == 0 {
                     eprintln!(
