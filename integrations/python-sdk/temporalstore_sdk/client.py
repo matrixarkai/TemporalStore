@@ -8,7 +8,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, HashRead, HashWrite, encode_cache_batch
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, encode_cache_batch
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -106,9 +106,9 @@ class CommandClient:
             return call, request
         if not isinstance(commands, list):
             commands = list(commands)
-        if any(isinstance(command, (HashRead, HashWrite)) for command in commands):
+        if any(isinstance(command, (DeleteCommand, HashRead, HashWrite)) for command in commands):
             commands = [
-                command.legacy_command() if isinstance(command, (HashRead, HashWrite)) else command
+                command.legacy_command() if isinstance(command, (DeleteCommand, HashRead, HashWrite)) else command
                 for command in commands
             ]
         if any(isinstance(command, CacheInsert) for command in commands):
@@ -175,9 +175,13 @@ class CommandClient:
 
     def _prepare_compact_delete(self, shard_id, commands, load_version, acknowledge_only=False):
         call = self._compact_delete
-        if call is None or len(commands) < 8 or not isinstance(commands[0], pb.Command):
+        if call is None or len(commands) < 8:
             return None, None
-        if commands[0].WhichOneof("kind") not in ("hash_delete", "feature_delete"):
+        first = commands[0]
+        if not isinstance(first, DeleteCommand) and (
+            not isinstance(first, pb.Command)
+            or first.WhichOneof("kind") not in ("hash_delete", "feature_delete")
+        ):
             return None, None
         parts = {}
         request = pb.CompactDeleteBatchRequest(shard_id=shard_id, load_version=load_version)
@@ -185,24 +189,30 @@ class CommandClient:
             request.acknowledge_only = True
         legacy_lower_bound = 0
         for command in commands:
-            if not isinstance(command, pb.Command):
-                return None, None
-            kind = command.WhichOneof("kind")
-            if kind == "feature_delete":
-                key = command.feature_delete.key
-                key_parts = key.rsplit(":", 2)
-                legacy_lower_bound += len(key)
-                field = None
-            elif kind == "hash_delete":
-                delete = command.hash_delete
-                key_parts = (delete.key,)
-                legacy_lower_bound += len(delete.key) + len(delete.field)
-                field = parts.setdefault(delete.field, len(parts))
+            if isinstance(command, DeleteCommand):
+                key, field = command.key, command.field
+            elif isinstance(command, pb.Command):
+                kind = command.WhichOneof("kind")
+                if kind == "feature_delete":
+                    key, field = command.feature_delete.key, None
+                elif kind == "hash_delete":
+                    delete = command.hash_delete
+                    key, field = delete.key, delete.field
+                else:
+                    return None, None
             else:
                 return None, None
+            legacy_lower_bound += len(key)
+            if field is None:
+                key_parts = key.rsplit(":", 2)
+                field_index = None
+            else:
+                key_parts = (key,)
+                legacy_lower_bound += len(field)
+                field_index = parts.setdefault(field, len(parts))
             request.rows.add(
                 key_parts=[parts.setdefault(part, len(parts)) for part in key_parts],
-                hash_field=field,
+                hash_field=field_index,
             )
         request.parts.extend(parts)
         # UTF-8 payloads and protobuf framing can only add to this bound.

@@ -116,13 +116,37 @@ class TableFeastClient(TemporalStoreClient):
 
     def batch_write(self, commands):
         # Validate all commands before sending the first mutating batch.
-        self._write_commands([_command(document) for document in commands])
+        delete_command = getattr(temporalstore_sdk, "DeleteCommand", None)
+        if delete_command is None or not commands or (
+            isinstance(commands, list)
+            and commands[0].get("kind") not in ("hash_delete", "feature_delete")
+        ):
+            self._write_commands([_command(document) for document in commands])
+            return
+        prepared = []
+        for document in commands:
+            key = document.get("key")
+            kind = document.get("kind")
+            field = document.get("field")
+            if type(key) is str and (
+                (kind == "feature_delete" and len(document) == 2)
+                or (kind == "hash_delete" and len(document) == 3 and type(field) is str)
+            ):
+                key_bytes = len(key) if key.isascii() else len(key.encode("utf-8"))
+                field_bytes = 0 if field is None else (
+                    len(field) if field.isascii() else len(field.encode("utf-8"))
+                )
+                prepared.append(delete_command(key, field, key_bytes + field_bytes + 20))
+            else:
+                prepared.append(_command(document))
+        self._write_commands(prepared)
 
     def _write_commands(self, commands, size_of=None, *, acknowledge_only=False):
         write_failures = getattr(type(self._table), "batch_write_failures", None)
         for group in self._groups(commands, self.max_write_batch_commands, size_of):
             first = group[0]
-            if write_failures is not None and (acknowledge_only or (
+            if write_failures is not None and (acknowledge_only
+                    or type(first) is getattr(temporalstore_sdk, "DeleteCommand", None) or (
                 isinstance(first, pb.Command)
                 and first.WhichOneof("kind") in ("hash_delete", "feature_delete")
             )):

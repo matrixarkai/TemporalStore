@@ -13,7 +13,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadReply
-from .cache_wire import BatchCommand, CacheInsert, HashRead, HashWrite
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
 
@@ -140,7 +140,7 @@ class TableClient:
 
     @staticmethod
     def _shard_for_command(topology: TableTopology, command: BatchCommand) -> Shard:
-        if isinstance(command, (CacheInsert, HashRead)):
+        if isinstance(command, (CacheInsert, DeleteCommand, HashRead)):
             return topology.shard_for_key(command.key)
         if isinstance(command, HashWrite):
             return topology.shard_for_key(command.row.key)

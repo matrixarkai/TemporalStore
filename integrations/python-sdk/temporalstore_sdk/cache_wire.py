@@ -56,7 +56,24 @@ class HashRead:
         return pb.Command(hash_multi_get=pb.HashMultiGet(key=self.key, fields=self.fields))
 
 
-BatchCommand = pb.Command | CacheInsert | HashRead | HashWrite
+@dataclass(frozen=True, slots=True)
+class DeleteCommand:
+    """Delete one feature history or hash field using a routed key."""
+
+    key: str
+    field: str | None
+    expanded_size: int
+
+    def ByteSize(self) -> int:
+        return self.expanded_size
+
+    def legacy_command(self) -> pb.Command:
+        if self.field is None:
+            return pb.Command(feature_delete=pb.FeatureDelete(key=self.key))
+        return pb.Command(hash_delete=pb.HashDelete(key=self.key, field=self.field))
+
+
+BatchCommand = pb.Command | CacheInsert | DeleteCommand | HashRead | HashWrite
 
 _batch = pb.BatchExecuteRequest.DESCRIPTOR.fields_by_name
 _insert = pb.StringSetConditional.DESCRIPTOR.fields_by_name
