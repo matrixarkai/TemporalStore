@@ -604,18 +604,19 @@ class ClientProtocolTest(unittest.TestCase):
             {"kind": "hash_multi_set", "key": str(i), "entries": [["f", "eA=="]]}
             for i in range(4)
         ]
-        real_dumps = json.dumps
+        real_encode = json.JSONEncoder.encode
         encoded_commands = 0
 
-        def counted_dumps(value, *args, **kwargs):
+        def counted_encode(encoder, value):
             nonlocal encoded_commands
             if isinstance(value, dict) and "kind" in value:
                 encoded_commands += 1
-            return real_dumps(value, *args, **kwargs)
+            return real_encode(encoder, value)
 
         with patch(
-            "feast_temporalstore_command.client.json.dumps",
-            side_effect=counted_dumps,
+            "feast_temporalstore_command.client.json.JSONEncoder.encode",
+            autospec=True,
+            side_effect=counted_encode,
         ):
             client.batch_execute(commands)
 
