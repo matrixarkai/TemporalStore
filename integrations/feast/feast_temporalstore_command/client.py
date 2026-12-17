@@ -22,6 +22,7 @@ so they are stated here rather than discovered later:
 from __future__ import annotations
 
 import base64
+import binascii
 import http.client
 import json
 import threading
@@ -82,7 +83,7 @@ def decode_bytes(value: Union[None, str, Sequence[int]]) -> Optional[bytes]:
     if value is None:
         return None
     if isinstance(value, str):
-        return base64.b64decode(value)
+        return binascii.a2b_base64(value) if type(value) is str else base64.b64decode(value)
     return bytes(value)
 
 
