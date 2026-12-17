@@ -469,6 +469,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         skipped = 0
         previous_timestamp: Optional[datetime] = None
         previous_proto_ts: Optional[Timestamp] = None
+        event_nanos = 0
+        timestamp_ms = 0
+        write_history = online_config.write_feature_history
 
         for index, ((_entity_key, values, timestamp, _created), hash_key) in enumerate(
             zip(data, hash_keys)
@@ -480,7 +483,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 proto_ts.FromDatetime(utils.make_tzaware(timestamp))
                 previous_timestamp = timestamp
                 previous_proto_ts = proto_ts
-            event_nanos = proto_ts.seconds * 1_000_000_000 + proto_ts.nanos
+                seconds, nanos = proto_ts.seconds, proto_ts.nanos
+                event_nanos = seconds * 1_000_000_000 + nanos
+                if write_history:
+                    timestamp_ms = seconds * 1000 + nanos // 1_000_000
 
             # The latest-row map also fences earlier rows for this key in the batch.
             queued_timestamp = latest_timestamps.get(hash_key)
@@ -505,11 +511,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # below retains every accepted timestamp.
             latest_timestamps[hash_key] = proto_ts
 
-            if online_config.write_feature_history:
+            if write_history:
                 entity_key_hex = entity_key_hexes[index]
                 serialized_values = []
                 latest_serialized_values[hash_key] = (tuple(values), serialized_values)
-                timestamp_ms = proto_ts.seconds * 1000 + proto_ts.nanos // 1_000_000
                 for feature_name, value in values.items():
                     serialized_value = value.SerializeToString()
                     serialized_values.append(serialized_value)
@@ -554,6 +559,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         layouts: Dict[Tuple[str, ...], Tuple[str, ...]] = {}
         encoded_timestamp: Optional[Timestamp] = None
         timestamp_bytes = b""
+        encoded_seconds = 0
+        encoded_nanos = 0
         commands: List[Dict[str, Any]] = []
         generic_write = bool(history_points) or online_config.track_keys_for_teardown
         hash_kind = "hash_multi_set" if ttl_ms is None else "hash_multi_set_with_ttl"
@@ -569,6 +576,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if proto_ts is not encoded_timestamp:
                 timestamp_bytes = proto_ts.SerializeToString()
                 encoded_timestamp = proto_ts
+                if not generic_write:
+                    encoded_seconds, encoded_nanos = proto_ts.seconds, proto_ts.nanos
             if serialized_values is None:
                 row_values = latest_values[hash_key]
                 feature_names = tuple(row_values)
@@ -587,7 +596,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 commands.append(hash_command(hash_key, row_fields, values))
                 continue
             prepared_rows.append(
-                (hash_key, proto_ts.seconds, proto_ts.nanos, values)
+                (hash_key, encoded_seconds, encoded_nanos, values)
             )
             prepared_row_shape_bytes.append(
                 4 * len(hash_key)
