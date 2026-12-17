@@ -2298,6 +2298,18 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(specs[0][3], 3)
         self.assertEqual(len(specs[0]), 4)
 
+    def test_direct_read_plan_reuses_adjacent_keys_and_coalesces_equivalent_keys(self):
+        one, two, equivalent = self._entity_key(1), self._entity_key(2), self._entity_key(1)
+        with mock.patch.object(self.store, "_entity_hash_key", wraps=self.store._entity_hash_key) as encode:
+            keys, fields, names, indexes = self.store._prepare_online_read(
+                self.config, self.view, [one, one, two, equivalent, equivalent], ["trips"]
+            )
+        self.assertEqual(encode.call_count, 3)
+        self.assertEqual(keys, [self.store._entity_hash_key(self.config, key) for key in (one, two)])
+        self.assertEqual(fields, ["stats:trips", "_ts:stats"])
+        self.assertEqual(names, ["trips"])
+        self.assertEqual(indexes, [0, 0, 1, 0, 0])
+
     def test_int64_read_plan_matches_feast_keys_and_duplicate_order(self):
         from types import SimpleNamespace
         from feast import utils

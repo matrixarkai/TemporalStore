@@ -1091,26 +1091,39 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             fields = [_feature_field(view_name, name) for name in feature_names] + [_ts_field(view_name)]
         if len(entity_keys) == 1:
             return [self._entity_hash_key(config, entity_keys[0])], fields, feature_names, range(1)
+        keys, indices = self._plan_hash_reads(entity_keys, self._entity_hash_key, config)
+        return keys, fields, feature_names, indices if indices is not None else range(len(entity_keys))
 
-        unique_hash_keys: List[str] = []
-        response_index_by_hash_key: Dict[str, int] = {}
-        response_indices: Optional[List[int]] = None
-        for position, entity_key in enumerate(entity_keys):
-            hash_key = self._entity_hash_key(config, entity_key)
-            response_index = response_index_by_hash_key.get(hash_key)
-            if response_index is None:
-                response_index = len(unique_hash_keys)
-                response_index_by_hash_key[hash_key] = response_index
-                unique_hash_keys.append(hash_key)
-            elif response_indices is None:
-                response_indices = list(range(position))
-            if response_indices is not None:
-                response_indices.append(response_index)
+    @staticmethod
+    def _plan_hash_reads(entity_keys, encode, config, project=None):
+        if not entity_keys:
+            return [], None
+        entities = iter(entity_keys)
+        previous = next(entities)
+        first_key = encode(config, previous) if project is None else encode(config, project, previous)
+        unique_keys = [first_key]
+        response_indexes = None
+        if len(entity_keys) > 1:
+            index_by_key = {first_key: 0}
+            index = 0
+            for position, entity_key in enumerate(entities, start=1):
+                if entity_key is not previous:
+                    previous = entity_key
+                    key = encode(config, entity_key) if project is None else encode(config, project, entity_key)
+                    index = index_by_key.get(key)
+                    if index is None:
+                        index = len(unique_keys)
+                        index_by_key[key] = index
+                        unique_keys.append(key)
+                        if response_indexes is not None:
+                            response_indexes.append(index)
+                        continue
+                if response_indexes is None:
+                    response_indexes = list(range(position))
+                response_indexes.append(index)
+            index_by_key.clear()
 
-        return (
-            unique_hash_keys, fields, feature_names,
-            response_indices if response_indices is not None else range(len(entity_keys)),
-        )
+        return unique_keys, response_indexes
 
     def _decode_online_rows(self, responses, fields, feature_names, response_indices):
         # Storage commands are already coalesced by entity key. Decode on that same
@@ -1671,31 +1684,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         """Read aligned precomputed rows through one compact shared projection."""
         if not entity_keys:
             return []
-        entities = iter(entity_keys)
-        previous = next(entities)
-        first_key = self._precomputed_hash_key(config, project, previous)
-        unique_keys = [first_key]
-        response_indexes = None
-        if len(entity_keys) > 1:
-            index_by_key = {first_key: 0}
-            index = 0
-            for position, entity_key in enumerate(entities, start=1):
-                if entity_key is not previous:
-                    previous = entity_key
-                    key = self._precomputed_hash_key(config, project, entity_key)
-                    index = index_by_key.get(key)
-                    if index is None:
-                        index = len(unique_keys)
-                        index_by_key[key] = index
-                        unique_keys.append(key)
-                        if response_indexes is not None:
-                            response_indexes.append(index)
-                        continue
-                if response_indexes is None:
-                    response_indexes = list(range(position))
-                response_indexes.append(index)
-            index_by_key.clear()
-
+        if len(entity_keys) == 1:
+            unique_keys = [self._precomputed_hash_key(config, project, entity_keys[0])]
+            response_indexes = None
+        else:
+            unique_keys, response_indexes = self._plan_hash_reads(
+                entity_keys, self._precomputed_hash_key, config, project
+            )
         field = self._precomputed_field(feature_service_name)
         client = self._get_client(config)
         iter_rows = getattr(client, "iter_hash_multi_get", client.batch_hash_multi_get)
