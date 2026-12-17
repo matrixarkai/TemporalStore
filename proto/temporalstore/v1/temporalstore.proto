@@ -240,6 +240,8 @@ message BatchExecuteResponse {
   Status status = 1;
   repeated CommandResponse responses = 2;
   uint64 topology_version = 3;
+  // Present instead of per-command responses for an explicitly requested all-success acknowledgement.
+  optional uint64 acknowledged_count = 4;
 }
 
 // The data node's shared-field hash lanes. A batch names its fields ONCE and every row carries
@@ -310,6 +312,7 @@ message CompactDeleteBatchRequest {
   repeated string parts = 2;
   repeated CompactDelete rows = 3;
   optional uint64 load_version = 4;
+  bool acknowledge_only = 5;
 }
 
 message CompactDelete {

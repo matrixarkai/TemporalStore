@@ -255,9 +255,17 @@ class TableClient:
             ordered.append(result)
         return ordered
 
+    def batch_write_failures(self, commands: Iterable[BatchCommand]) -> list[pb.CommandResponse]:
+        """Complete the batch and return refusals in input order."""
+        failures = sorted(
+            self.iter_batch_responses(commands, acknowledge_only=True), key=itemgetter(0),
+        )
+        return [response for _, response in failures]
+
     def iter_batch_responses(
         self, commands: Iterable[BatchCommand], *, timeout_seconds: float | None = None,
         allow_partial_reads: bool = False, borrowed_load: bool = False,
+        acknowledge_only: bool = False,
     ) -> Iterator[tuple[int, pb.CommandResponse | LoadReply]]:
         """Yield indexed shard results, including opted-in read or insert failures."""
         commands = list(commands)
@@ -335,6 +343,8 @@ class TableClient:
         parallel = len(groups) > 1 and self._parallel_reads and read_only
         try:
             response_options = {"borrowed_load": True} if borrowed_load else {}
+            if acknowledge_only:
+                response_options["acknowledge_only"] = True
             responses = self._batch_responses(
                 groups, channels, parallel, timeout_seconds, allow_partial_reads or recoverable_inserts or bool(raft_reads),
                 deadline, recoverable_inserts=recoverable_inserts, retry_raft_reads=bool(raft_reads),
@@ -366,6 +376,11 @@ class TableClient:
                                 else "write_durability_unconfirmed"
                             )
                         status = pb.Status(code=code, message=response.details() or "")
+                    elif acknowledge_only and getattr(response, "acknowledged_count", 0):
+                        if (not response.status.ok or response.responses
+                                or response.acknowledged_count != len(group)):
+                            raise MetadataError("invalid_batch", "invalid write acknowledgement")
+                        continue
                     elif len(response.responses) != len(group):
                         status = (response.status if not response.status.ok else pb.Status(
                             code="invalid_batch", message="datanode returned the wrong response count",
@@ -386,7 +401,8 @@ class TableClient:
                     for (position, _), result in zip(group, results):
                         if result.status.code in _ROUTE_ERROR_CODES:
                             self._invalidate_route(topology)
-                        yield position, result
+                        if not acknowledge_only or not result.status.ok:
+                            yield position, result
         except grpc.RpcError as error:
             if error.code() == grpc.StatusCode.UNAVAILABLE:
                 self._invalidate_route(topology)
@@ -394,11 +410,14 @@ class TableClient:
 
     @staticmethod
     def _batch_responses(groups, channels, parallel, timeout_seconds, preserve_rpc_error, deadline,
-                         *, borrowed_load=False, recoverable_inserts=False, retry_raft_reads=False):
+                         *, borrowed_load=False, recoverable_inserts=False, retry_raft_reads=False,
+                         acknowledge_only=False):
         options = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
         if borrowed_load:
             options["borrowed_load"] = True
         if not parallel:
+            if acknowledge_only:
+                options["acknowledge_only"] = True
             for shard, group in groups.items():
                 if deadline is not None:
                     try:

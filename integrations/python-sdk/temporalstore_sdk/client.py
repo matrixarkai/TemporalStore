@@ -173,7 +173,7 @@ class CommandClient:
               or error.details() != "expanded hash projection is too large"):
             raise error
 
-    def _prepare_compact_delete(self, shard_id, commands, load_version):
+    def _prepare_compact_delete(self, shard_id, commands, load_version, acknowledge_only=False):
         call = self._compact_delete
         if call is None or len(commands) < 8 or not isinstance(commands[0], pb.Command):
             return None, None
@@ -181,6 +181,8 @@ class CommandClient:
             return None, None
         parts = {}
         request = pb.CompactDeleteBatchRequest(shard_id=shard_id, load_version=load_version)
+        if acknowledge_only and "acknowledge_only" in request.DESCRIPTOR.fields_by_name:
+            request.acknowledge_only = True
         legacy_lower_bound = 0
         for command in commands:
             if not isinstance(command, pb.Command):
@@ -208,12 +210,12 @@ class CommandClient:
             return None, None
         return ("_compact_delete", call, "expanded delete batch is too large"), request
 
-    def _prepare_shared_write(self, shard_id, commands, load_version):
+    def _prepare_shared_write(self, shard_id, commands, load_version, acknowledge_only):
         if len(commands) < 2:
             return None, None
         first = commands[0]
         if not isinstance(first, HashWrite):
-            return self._prepare_compact_delete(shard_id, commands, load_version)
+            return self._prepare_compact_delete(shard_id, commands, load_version, acknowledge_only)
         timestamp_field = first.timestamp_field
         if timestamp_field is None:
             method = "_shared_hash_write"
@@ -239,7 +241,7 @@ class CommandClient:
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
         load_version: Optional[int] = None, timeout_seconds: Optional[float] = None,
-        borrowed_load: bool = False,
+        borrowed_load: bool = False, acknowledge_only: bool = False,
     ) -> pb.BatchExecuteResponse | LoadBatch:
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
         commands, compact, request = self._prepare_projection(shard_id, commands, load_version, borrowed_load)
@@ -256,7 +258,9 @@ class CommandClient:
         ):
             if not isinstance(commands, list):
                 commands = list(commands)
-            write_rpc, request = self._prepare_shared_write(shard_id, commands, load_version)
+            write_rpc, request = self._prepare_shared_write(
+                shard_id, commands, load_version, acknowledge_only,
+            )
             if write_rpc is not None:
                 method, shared_write, size_error = write_rpc
                 deadline = monotonic() + timeout

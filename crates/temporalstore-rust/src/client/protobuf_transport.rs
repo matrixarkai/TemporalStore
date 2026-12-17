@@ -307,6 +307,7 @@ impl TemporalStoreTable {
             status: reply.status,
             responses,
             topology_version: reply.topology_version,
+            acknowledged_count: None,
         })
     }
 

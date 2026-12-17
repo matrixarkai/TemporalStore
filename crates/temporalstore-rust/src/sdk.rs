@@ -284,13 +284,14 @@ impl TemporalStoreTonicAdapter {
         request: types::BatchExecuteRequest,
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
-        self.execute_batch_with(move || request, load_version).await
+        self.execute_batch_with(move || request, load_version, None).await
     }
 
     async fn execute_batch_with(
         &self,
         build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
         load_version: Option<u64>,
+        acknowledge_count: Option<usize>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let executor = Arc::clone(&self.executor);
         let response = tokio::task::spawn_blocking(move || match load_version {
@@ -299,6 +300,17 @@ impl TemporalStoreTonicAdapter {
         })
         .await
         .map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        if let Some(count) = acknowledge_count {
+            if response.status.ok && response.responses.len() == count
+                && response.responses.iter().all(|entry| entry.status.ok)
+            {
+                return Ok(Response::new(v1::BatchExecuteResponse {
+                    status: Some(types_status_to_sdk(response.status)),
+                    acknowledged_count: Some(count as u64),
+                    ..Default::default()
+                }));
+            }
+        }
         Ok(Response::new(types_batch_response_to_sdk(response)))
     }
 
@@ -445,7 +457,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version).await
+        }, version, None).await
     }
 
     async fn batch_hash_timestamp_set(
@@ -472,7 +484,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version).await
+        }, version, None).await
     }
 
     async fn batch_delete(
@@ -498,6 +510,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             return Err(TonicStatus::resource_exhausted("expanded delete batch is too large"));
         }
         let version = request.load_version;
+        let acknowledge_count = request.acknowledge_only.then_some(request.rows.len());
         self.execute_batch_with(move || {
             let commands = request.rows.into_iter().map(|row| {
                 let mut key = String::new();
@@ -515,7 +528,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version).await
+        }, version, acknowledge_count).await
     }
 
     async fn open_table(
@@ -1999,6 +2012,7 @@ pub fn types_batch_response_to_sdk(
             })
             .collect(),
         topology_version: 0,
+        acknowledged_count: None,
     }
 }
 
