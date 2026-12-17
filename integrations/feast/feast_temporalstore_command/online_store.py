@@ -552,7 +552,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             client.observe_timestamp_dedup(prefetch_total, prefetch_skipped)
 
         prepared_rows: List[Tuple[str, int, int, List[bytes]]] = []
-        prepared_row_shape_bytes: List[int] = []
+        prepared_shape_bytes = 0
         row_layouts: List[Tuple[str, ...]] = []
         shared_fields: Optional[Tuple[str, ...]] = None
         shared_layout = True
@@ -598,16 +598,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             prepared_rows.append(
                 (hash_key, encoded_seconds, encoded_nanos, values)
             )
-            prepared_row_shape_bytes.append(
-                4 * len(hash_key)
-                + 5 * len(values)
-                + sum(map(len, values))
-            )
             row_layouts.append(row_fields)
             if shared_fields is None:
                 shared_fields = row_fields
             elif row_fields != shared_fields:
                 shared_layout = False
+            if shared_layout:
+                prepared_shape_bytes += 4 * len(hash_key) + 5 * len(values) + sum(map(len, values))
         latest_serialized_values.clear()
         latest_values.clear()
         for series in (history_points, numeric_points):
@@ -642,7 +639,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 + 5
                 + 4 * sum(map(len, shared_fields))
                 + 5 * len(shared_fields)
-                + sum(prepared_row_shape_bytes)
+                + prepared_shape_bytes
                 + 33 * len(prepared_rows)
             )
             conditional_write = client.batch_hash_timestamp_set
@@ -684,12 +681,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 self._read_stored_timestamps(client, unique_hash_keys, ts_field, stored_nanos)
                 retained_rows: List[Tuple[str, int, int, List[bytes]]] = []
                 retained_layouts: List[Tuple[str, ...]] = []
-                retained_row_shape_bytes: List[int] = []
-                for row, layout, row_shape_bytes in zip(
-                    prepared_rows,
-                    row_layouts,
-                    prepared_row_shape_bytes,
-                ):
+                for row, layout in zip(prepared_rows, row_layouts):
                     hash_key, seconds, nanos, _values = row
                     event_nanos = seconds * 1_000_000_000 + nanos
                     stored_event_nanos = stored_nanos.get(hash_key)
@@ -701,10 +693,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     else:
                         retained_rows.append(row)
                         retained_layouts.append(layout)
-                        retained_row_shape_bytes.append(row_shape_bytes)
+                if shared_layout and len(retained_rows) != len(prepared_rows):
+                    prepared_shape_bytes = sum(
+                        4 * len(key) + 5 * len(values) + sum(map(len, values))
+                        for key, _seconds, _nanos, values in retained_rows
+                    )
                 prepared_rows = retained_rows
                 row_layouts = retained_layouts
-                prepared_row_shape_bytes = retained_row_shape_bytes
 
             if shared_fields is not None and shared_layout and not commands:
                 shared_rows = [
@@ -715,7 +710,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     128
                     + 4 * sum(map(len, shared_fields))
                     + 5 * len(shared_fields)
-                    + sum(prepared_row_shape_bytes)
+                    + prepared_shape_bytes
                     + 15 * len(prepared_rows)
                 )
                 if ttl_ms is None:
