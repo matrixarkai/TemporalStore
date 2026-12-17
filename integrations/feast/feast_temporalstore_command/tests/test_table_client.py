@@ -134,6 +134,10 @@ class TableFeastClientTest(unittest.TestCase):
             }),
             {"kind": "aggregate", "value": -4},
         )
+        self.assertEqual(self.client.batch_feature_aggregates([{
+            "kind": "feature_proto_agg_query", "key": "series",
+            "start_ms": 1000, "end_ms": 2000, "aggregator": "sum", "count": None,
+        }]), [-4])
         command = self.table.batch_execute.call_args.args[0][0].feature_proto_agg_query
         self.assertEqual(command.key, "series")
         self.assertFalse(command.HasField("count"))
