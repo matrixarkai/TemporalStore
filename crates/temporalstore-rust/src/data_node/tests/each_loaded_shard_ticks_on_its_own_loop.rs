@@ -388,3 +388,55 @@ fn the_slab_tally_refresh_is_timed_as_a_row_of_the_tick() {
     let row = &stats.storage_manager_stage_timing["slab_tally_refresh"];
     assert_eq!((row.rounds_executed, row.max_us >= 150_000), (1, true));
 }
+
+#[test]
+fn cursor_publication_failure_stops_ticks_but_whole_rounds_count_it_and_continue() {
+    use crate::data_node::round_budget::ShardRoundState;
+    use crate::engine::reports::StorageManagerCycleRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.path().join("cache"),
+        blocks.clone(),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
+    let options = StorageManagerOptions::default();
+    let period = Duration::from_secs(30);
+    let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+
+    // A directory at the temporary cursor path prevents the first writer from publishing.
+    let blocked = blocks.join(format!("slab_writer_{:020}.tmp", 1));
+    std::fs::create_dir_all(&blocked).unwrap();
+    runtime.run_storage_manager_tick(1, &options, &mut state, period);
+    assert_eq!(runtime.stats().storage_manager_prepare_failures, 1);
+    assert_eq!(stage_rounds(&runtime).len(), 1);
+
+    let round = runtime.run_storage_manager_once(1, options.clone());
+    assert!(round.metrics_reap.is_some());
+    let stats = runtime.stats();
+    assert_eq!((stats.storage_manager_prepare_runs, stats.storage_manager_prepare_failures), (2, 2));
+
+    let cycle = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+        shard_id: 1,
+        enable_prepare: true,
+        dry_run: false,
+        ..Default::default()
+    });
+    let prepare = cycle.stages.iter().find(|stage| stage.stage == "prepare").unwrap();
+    assert!(prepare.applied && !prepare.skipped);
+    assert!(prepare.prepared_block_slab_id.is_none());
+    assert!(prepare.reason.contains("failed"));
+    assert!(cycle.errors.iter().any(|error| error.starts_with("prepare: ")));
+    assert!(cycle.stages.iter().any(|stage| stage.stage == "reap_metrics"));
+
+    std::fs::remove_dir(blocked).unwrap();
+    let retry = runtime.run_storage_manager_once(1, options);
+    assert!(retry.metrics_reap.is_some());
+    assert!(blocks.join(format!("slab_writer_{:020}", 1)).is_file());
+    let stats = runtime.stats();
+    assert_eq!((stats.storage_manager_prepare_runs, stats.storage_manager_prepare_failures), (3, 2));
+}
