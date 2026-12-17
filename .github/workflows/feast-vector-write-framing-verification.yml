@@ -1,0 +1,36 @@
+name: Feast vector write framing verification
+on:
+  push:
+    branches: [codex/verify-feast-vector-write-framing]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' pytest-subtests 'aiohttp>=3.9,<4' 'redis>=4.6'
+      - name: Test and benchmark
+        run: |
+          set -euo pipefail
+          generated=$(mktemp -d)
+          python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
+          export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
+          python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
+          git show 375c2db7283a8fa464a69ce3a1357e625ba02b99:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py" || {
+            git fetch https://github.com/matrixarkai/TemporalStore.git 375c2db7283a8fa464a69ce3a1357e625ba02b99
+            git show FETCH_HEAD:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py"
+          }
+          python .github/feast-vector-write-framing-bench.py "$generated/baseline.py" | tee feast-vector-write-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feast-vector-write-results
+          path: feast-vector-write-results.json
