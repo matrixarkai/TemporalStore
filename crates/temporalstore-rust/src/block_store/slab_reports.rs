@@ -31,6 +31,39 @@ fn owned_slab_entry(slab: &BlockStoreSlabDescriptor) -> crate::index_log::SlabCa
     }
 }
 
+#[cfg(test)]
+mod indexed_roll_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn roll_meta_snapshot_visits_only_the_selected_shards_slabs() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let first = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        for peer in 8..24 {
+            store.roll_slab_for_shard(peer).unwrap();
+        }
+        let last = store.roll_slab_for_shard(7).unwrap().new_block_slab_id;
+        let (expected, walks, visits) = {
+            let inner = store.catalog();
+            let expected: Vec<_> = inner.slabs.values()
+                .filter(|slab| slab.owner_shard_id == Some(7))
+                .map(|slab| owned_slab_entry(&slab)).collect();
+            assert!(inner.slabs.len() > expected.len());
+            (expected, inner.slabs.enumeration_counters(), inner.slabs.owner_index_visits())
+        };
+        let actual = store.shard_slab_catalog(7);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.iter().map(|slab| slab.block_slab_id).collect::<Vec<_>>(), [first, last]);
+        assert_eq!(actual[0].state, crate::index_log::SlabCatalogState::Sealed);
+        assert_eq!(actual[1].state, crate::index_log::SlabCatalogState::Active);
+        assert!(store.shard_slab_catalog(99).is_empty());
+        let inner = store.catalog();
+        assert_eq!(inner.slabs.enumeration_counters(), walks);
+        assert_eq!(inner.slabs.owner_index_visits() - visits, 2);
+    }
+}
+
 fn catalog_state_to_slab_state(state: crate::index_log::SlabCatalogState) -> BlockStoreSlabState {
     match state {
         crate::index_log::SlabCatalogState::Active => BlockStoreSlabState::Active,
@@ -155,11 +188,16 @@ impl BlockStore {
 
     /// The slabs one shard owns, as the durable entries its index-log meta records.
     pub(super) fn shard_slab_catalog(&self, shard_id: u64) -> Vec<crate::index_log::SlabCatalogEntry> {
-        self.catalog()
-            .slabs
-            .values()
-            .filter(|slab| slab.owner_shard_id == Some(shard_id))
-            .map(|slab| owned_slab_entry(&slab))
+        let inner = self.catalog();
+        // The owner index copies only this shard's IDs and releases its lock before
+        // any descriptor guard is acquired. The catalog guard keeps membership fixed.
+        inner.slabs.owned_slab_ids(shard_id)
+            .into_iter()
+            .map(|id| {
+                let slab = inner.slabs.get(&id).expect("indexed owned slab exists");
+                assert_eq!(slab.owner_shard_id, Some(shard_id), "indexed slab changed owner");
+                owned_slab_entry(&slab)
+            })
             .collect()
     }
 
