@@ -44,7 +44,10 @@ fn read_bucket_gauges(
             routing_bucket: *routing_bucket,
             object_count: node.object_index.object_count() as u64,
             block_count: node.block_index.len() as u64,
-            block_bytes: node.block_index.values().map(|block| block.address.length()).sum::<u64>(),
+            block_bytes: node.block_index.values()
+                .filter(|block| !block.deleted())
+                .map(|block| block.address.length())
+                .sum(),
         });
     }
     sweep.next_after = if remaining.next().is_some() {
@@ -61,8 +64,8 @@ mod owner_metrics_cursor_tests;
 
 impl TemporalEngine {
     /// A BOUNDED, RESUMABLE SWEEP OF PER-BUCKET GAUGES: at most `max` buckets after `after`, in
-    /// routing order, each with how many objects and blocks it holds and how many bytes those
-    /// blocks are.
+    /// routing order. Each gauge counts all indexed blocks and sums the bytes occupied by
+    /// non-deleted blocks.
     ///
     /// Cost is the buckets read, not the shard: the sweep stops after `max` and says where to
     /// resume, so a loop that calls it every round pays a fixed amount however large the shard is.

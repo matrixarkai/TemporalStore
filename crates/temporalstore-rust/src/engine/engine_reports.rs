@@ -3024,12 +3024,14 @@ pub struct StorageWalReclaimPlan {
     pub blocker_reasons: Vec<String>,
 }
 
-/// One bucket's gauges: how many objects and blocks it holds and how many bytes those blocks are.
+/// One bucket's object count, indexed block count and non-deleted block bytes.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketGauge {
     pub routing_bucket: u32,
     pub object_count: u64,
+    /// Includes retained tombstone entries.
     pub block_count: u64,
+    /// Sum of address lengths for entries without the deletion flag.
     pub block_bytes: u64,
 }
 

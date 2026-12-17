@@ -1124,3 +1124,44 @@ fn past_the_ceiling_the_ordinal_is_left_unassigned_rather_than_panicking() {
          names nothing, and past the ceiling the fresh-element answer is 0"
     );
 }
+
+#[test]
+fn bucket_gauges_count_tombstone_entries_without_charging_their_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_on(dir.path());
+    load_on(&engine, OPERATOR_END);
+    let key = "gauge-set";
+    for i in 0..4 {
+        write(&engine, Command::SetAdd {
+            key: key.into(),
+            member: format!("member-{i}").into_bytes(),
+        });
+    }
+    write(&engine, Command::SetRemove {
+        key: key.into(),
+        member: b"member-2".to_vec(),
+    });
+
+    let (count, total, deleted) = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        let mut count = 0u64;
+        let mut total = 0u64;
+        let mut deleted = 0u64;
+        for bucket in shard.bucket_index.bucket_map.values() {
+            for block in bucket.block_index.values() {
+                count += 1;
+                total += block.address.length();
+                if block.deleted() {
+                    deleted += block.address.length();
+                }
+            }
+        }
+        (count, total, deleted)
+    });
+    assert!(total > deleted && deleted > 0, "expected live and deleted bytes");
+    let sweep = engine.bucket_gauge_sweep(1, None, 1);
+    assert_eq!(sweep.gauges.len(), 1);
+    assert_eq!(sweep.gauges[0].block_count, count);
+    assert_eq!(sweep.gauges[0].block_bytes, total - deleted);
+    assert_eq!(engine.bucket_gauge_sweep_for_maintenance(1, 1), sweep);
+}
