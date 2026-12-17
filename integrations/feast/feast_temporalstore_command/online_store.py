@@ -80,6 +80,11 @@ from .projected_response import populate_projected_response
 
 logger = logging.getLogger(__name__)
 
+_AggregateEntityKeyCacheEntry = Union[
+    Tuple[EntityKeyProto, str],
+    Tuple[EntityKeyProto, str, str, bool, str],
+]
+
 __all__ = ["TemporalStoreCommandOnlineStoreConfig", "TemporalStoreCommandOnlineStore"]
 
 _FULL_CLASS_PATH = "feast_temporalstore_command.TemporalStoreCommandOnlineStore"
@@ -830,7 +835,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         command_indexes = {}
         response_indexes = None
         feature_types: Dict[str, Any] = {}
-        entity_hex_by_id: Dict[int, Tuple[EntityKeyProto, str]] = {}
+        entity_hex_by_id: Dict[int, _AggregateEntityKeyCacheEntry] = {}
         for feature in table.features:
             feature_types.setdefault(feature.name, feature.dtype)
         view_name = self._view_name(table, config)
@@ -886,7 +891,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         aggregator: str,
         count: Optional[int],
         *,
-        entity_hex_by_id: Optional[Dict[int, Tuple[EntityKeyProto, str]]] = None,
+        entity_hex_by_id: Optional[Dict[int, _AggregateEntityKeyCacheEntry]] = None,
     ) -> Tuple[str, str, int, int, str, Optional[int]]:
         online_config = config.online_store
         assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
@@ -910,6 +915,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         compact_numeric = (
             online_config.compact_numeric_history and name != "count"
         )
+        use_history_key = compact_numeric or name == "count"
+        kind = "feature_proto_agg_query" if compact_numeric else "feature_agg_query"
         cached_entity = entity_hex_by_id.get(id(entity_key)) if entity_hex_by_id is not None else None
         if cached_entity is None:
             entity_hex = self._entity_key_hex(config, entity_key)
@@ -917,13 +924,21 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 # Keep the key alive so a lazily produced query cannot reuse its id.
                 entity_hex_by_id[id(entity_key)] = (entity_key, entity_hex)
         else:
-            _, entity_hex = cached_entity
+            entity_hex = cached_entity[1]
+            if (
+                len(cached_entity) == 5
+                and cached_entity[2] == feature_name
+                and cached_entity[3] == use_history_key
+            ):
+                return cached_entity[4], kind, start_ms, end_ms, name, count
         key = (
             self._history_key_from_hex(config, view_name, entity_hex, feature_name)
-            if compact_numeric or name == "count"
+            if use_history_key
             else self._aggregate_key_from_hex(config, view_name, entity_hex, feature_name)
         )
-        kind = "feature_proto_agg_query" if compact_numeric else "feature_agg_query"
+        if cached_entity is not None and entity_hex_by_id is not None:
+            # Keep one storage key per reused entity, without growing with its windows.
+            entity_hex_by_id[id(entity_key)] = (entity_key, entity_hex, feature_name, use_history_key, key)
         return key, kind, start_ms, end_ms, name, count
 
     @staticmethod
