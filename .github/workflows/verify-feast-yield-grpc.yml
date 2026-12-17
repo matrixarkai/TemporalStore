@@ -1,0 +1,26 @@
+name: Feast streamed gRPC projection verification
+on:
+  push:
+    branches: [codex/verify-feast-yield-grpc-projection-rows]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@v4
+      with: {fetch-depth: 3, persist-credentials: false}
+    - uses: actions/setup-python@v5
+      with: {python-version: '3.12'}
+    - run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' pytest-subtests 'aiohttp>=3.9,<4' 'redis>=4.6'
+    - run: |
+        set -euo pipefail
+        generated=$(mktemp -d)
+        python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
+        export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
+        python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
+        git show 584b5fb2fcb1d753a2a9ed30386cd38828e34309:integrations/feast/feast_temporalstore_command/table_client.py > "$generated/baseline.py"
+        python .github/feast-yield-grpc-bench.py "$generated/baseline.py" | tee results.json
+    - uses: actions/upload-artifact@v4
+      with: {name: feast-yield-grpc-results, path: results.json}
