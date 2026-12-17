@@ -916,13 +916,12 @@ class TemporalStoreClient:
             + b',"commands":['
         )
         body = bytearray(prefix)
+        encode = json.JSONEncoder(separators=(",", ":")).encode
         for command in commands:
             # Keep the exact encoding used for the request. Long feature values
             # dominate the body; encoding them again while building the envelope
             # doubles client CPU and temporary memory for no change on the wire.
-            encoded = json.dumps(
-                _json_command(command, self._history_base64_json), separators=(",", ":")
-            ).encode("utf-8")
+            encoded = encode(_json_command(command, self._history_base64_json)).encode("utf-8")
             if chunk and (
                 len(chunk) >= max_commands
                 or len(body) + 1 + len(encoded) + 2
