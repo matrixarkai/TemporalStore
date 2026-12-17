@@ -214,6 +214,55 @@ class TableClientTest(unittest.TestCase):
                         self.assertEqual([failure.status.code for failure in failures],
                                          ["refused"] if shard_id == 77 else [])
 
+    def test_mixed_writes_request_count_ack_and_only_retry_unimplemented(self):
+        attempted, fallback = [], []
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchExecuteForWrite(self, request, context):
+                attempted.append(request)
+                if request.shard_id == 74:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                if request.shard_id == 75:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "unknown write outcome")
+                return commands.BatchExecuteResponse(
+                    status=commands.Status(ok=True), acknowledged_count=len(request.commands),
+                )
+
+            def BatchExecuteChecked(self, request, context):
+                fallback.append(request)
+                return commands.BatchExecuteResponse(
+                    status=commands.Status(ok=True),
+                    responses=[commands.CommandResponse(status=commands.Status(ok=True))
+                               for _ in request.commands],
+                )
+
+        writes = [
+            commands.Command(feature_append=commands.FeatureAppend(key="history")),
+            commands.Command(set_add_many=commands.SetAddMany(key="tracked", members=[b"entity"])),
+        ]
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+            ack = client.batch_execute(73, writes, load_version=0, acknowledge_only=True)
+            self.assertEqual(ack.acknowledged_count, 2)
+            self.assertTrue(attempted[0].HasField("load_version"))
+            self.assertEqual(attempted[0].load_version, 0)
+            self.assertEqual(list(attempted[0].commands), writes)
+            with self.assertRaises(grpc.RpcError) as error:
+                client.batch_execute(75, writes, load_version=0, acknowledge_only=True)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+            self.assertEqual(fallback, [])
+            for _ in range(2):
+                response = client.batch_execute(74, writes, load_version=0, acknowledge_only=True)
+                self.assertEqual(len(response.responses), 2)
+            self.assertEqual([request.shard_id for request in attempted], [73, 75, 74])
+            self.assertEqual([list(request.commands) for request in fallback], [writes, writes])
+
     def test_parallel_shared_projections_keep_shard_versions_and_fall_back_independently(self):
         both_started = Barrier(2, timeout=5)
 

@@ -418,6 +418,17 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         self.execute_batch(request, Some(version)).await
     }
 
+    async fn batch_execute_for_write(
+        &self,
+        request: Request<v1::BatchExecuteRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        let version = request.load_version;
+        let request = sdk_batch_request_to_types(request)?;
+        let count = request.commands.len();
+        self.execute_batch_with(move || request, version, Some(count)).await
+    }
+
     async fn batch_hash_multi_get(
         &self,
         request: Request<v1::HashBatchGetRequest>,
