@@ -75,6 +75,7 @@ class CommandClient:
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
         self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
         self._compact_delete = getattr(self._service, "BatchDelete", None)
+        self._acknowledged_write = getattr(self._service, "BatchExecuteForWrite", None)
 
     def execute(
         self, shard_id: int, command: pb.Command, *, load_version: Optional[int] = None,
@@ -287,6 +288,18 @@ class CommandClient:
                         raise
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
+        acknowledged_write = self._acknowledged_write
+        if acknowledge_only and not borrowed_load and acknowledged_write is not None and isinstance(
+            request, pb.BatchExecuteRequest,
+        ):
+            deadline = monotonic() + timeout
+            try:
+                return acknowledged_write(request, timeout=timeout)
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                self._acknowledged_write = None
+            timeout = max(0.0, deadline - monotonic())
         return call(request, timeout=timeout)
 
     def _start_batch(self, shard_id, commands, *, load_version, timeout_seconds=None, borrowed_load=False):

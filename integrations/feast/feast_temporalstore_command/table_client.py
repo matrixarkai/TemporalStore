@@ -125,7 +125,7 @@ class TableFeastClient(TemporalStoreClient):
             isinstance(commands, list)
             and commands[0].get("kind") not in ("hash_delete", "feature_delete")
         ):
-            self._write_commands([_command(document) for document in commands])
+            self._write_commands([_command(document) for document in commands], acknowledge_only=True)
             return
         prepared = []
         for document in commands:
@@ -143,7 +143,7 @@ class TableFeastClient(TemporalStoreClient):
                 prepared.append(delete_command(key, field, key_bytes + field_bytes + 20))
             else:
                 prepared.append(_command(document))
-        self._write_commands(prepared)
+        self._write_commands(prepared, acknowledge_only=True)
 
     def _write_commands(self, commands, size_of=None, *, acknowledge_only=False):
         write_failures = getattr(type(self._table), "batch_write_failures", None)

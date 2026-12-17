@@ -10,6 +10,8 @@ service TemporalStoreService {
   rpc BatchExecute(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc ExecuteChecked(ExecuteRequest) returns (ExecuteResponse);
   rpc BatchExecuteChecked(BatchExecuteRequest) returns (BatchExecuteResponse);
+  // May return only the acknowledged count when every command succeeded.
+  rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
