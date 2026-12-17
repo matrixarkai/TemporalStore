@@ -55,13 +55,21 @@ def populate_projected_response(
     binary_rows = type(rows) is _BinaryProjectionRows
     projection_width = len(positions)
     in_wire_order = all(position == index for index, position in enumerate(positions))
+    use_wire_positions = False
+    if binary_rows and rows and (not in_wire_order or len(rows[0]) != projection_width):
+        # One shared reply can contain fields for several feature views.
+        # Reuse its rows when every requested wire position is available.
+        use_wire_positions = min(map(len, rows)) > max(positions)
+    stamp_position = positions[-1] if use_wire_positions else -1
+    value_positions = positions if use_wire_positions else range(projection_width)
     for row in rows:
-        row_length = len(row)
-        if in_wire_order and row_length == projection_width and (
-            binary_rows or all(value is None or isinstance(value, bytes) for value in row)
+        if use_wire_positions or (
+            in_wire_order and len(row) == projection_width
+            and (binary_rows or all(value is None or isinstance(value, bytes) for value in row))
         ):
             values = row
         else:
+            row_length = len(row)
             values = [None] * projection_width
             for index, position in enumerate(positions):
                 if position < row_length:
@@ -71,7 +79,7 @@ def populate_projected_response(
                     values[index] = value
         timestamp = null_timestamp
         status = present_status
-        stamp = values[-1]
+        stamp = values[stamp_position]
         if stamp:
             if stamp != previous_stamp:
                 timestamp = Timestamp.FromString(stamp)
@@ -87,7 +95,9 @@ def populate_projected_response(
             else:
                 timestamp = previous_timestamp
             status = previous_status
-        exists = stamp or any(values)
+        exists = stamp or (
+            any(values[position] for position in positions) if use_wire_positions else any(values)
+        )
         for destination in next(destinations_by_row, ()):
             timestamp_slots[destination] = timestamp
             if exists:
@@ -128,9 +138,10 @@ def populate_projected_response(
                     vector.CopyFrom(missing_template)
             if active and has_values:
                 append_value = vector.values.add
+                value_position = value_positions[feature_index]
                 for values in value_slots:
                     value = append_value()
-                    if values is not None and (encoded := values[feature_index]):
+                    if values is not None and (encoded := values[value_position]):
                         value.ParseFromString(encoded)
             else:
                 vector.values.extend(null_values)
