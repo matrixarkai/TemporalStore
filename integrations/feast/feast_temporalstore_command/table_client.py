@@ -118,12 +118,14 @@ class TableFeastClient(TemporalStoreClient):
         # Validate all commands before sending the first mutating batch.
         self._write_commands([_command(document) for document in commands])
 
-    def _write_commands(self, commands, size_of=None):
+    def _write_commands(self, commands, size_of=None, *, acknowledge_only=False):
         write_failures = getattr(type(self._table), "batch_write_failures", None)
         for group in self._groups(commands, self.max_write_batch_commands, size_of):
             first = group[0]
-            if (write_failures is not None and isinstance(first, pb.Command)
-                    and first.WhichOneof("kind") in ("hash_delete", "feature_delete")):
+            if write_failures is not None and (acknowledge_only or (
+                isinstance(first, pb.Command)
+                and first.WhichOneof("kind") in ("hash_delete", "feature_delete")
+            )):
                 responses = write_failures(self._table, group)
             else:
                 responses = self._table.batch_execute(group)
@@ -220,7 +222,10 @@ class TableFeastClient(TemporalStoreClient):
             commands = (hash_write(shared_fields, row, ttl_ms) for row in packed_rows)
             # Keep the same limit when a server requires the expanded encoding.
             legacy_overhead = template.ByteSize() + 6 * len(shared_fields) + 5
-            self._write_commands(commands, lambda command: command.row.ByteSize() + legacy_overhead)
+            self._write_commands(
+                commands, lambda command: command.row.ByteSize() + legacy_overhead,
+                acknowledge_only=True,
+            )
             return
         commands = []
         for key, values in rows:

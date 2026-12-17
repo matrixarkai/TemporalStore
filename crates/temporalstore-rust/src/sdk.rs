@@ -448,6 +448,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             0,
         )?;
         let version = request.load_version;
+        let acknowledge_count = request.acknowledge_only.then_some(request.rows.len());
         self.execute_batch_with(move || {
             let commands = request.rows.into_iter().map(|row| {
                 let entries = request.fields.iter().cloned().zip(row.values).collect();
@@ -457,7 +458,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version, None).await
+        }, version, acknowledge_count).await
     }
 
     async fn batch_hash_timestamp_set(
