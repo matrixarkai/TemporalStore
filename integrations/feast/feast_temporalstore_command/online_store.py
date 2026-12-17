@@ -391,6 +391,21 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     # -- writes --------------------------------------------------------------
 
+    @staticmethod
+    def _read_stored_timestamps(client, keys, field, timestamps):
+        read_rows = getattr(client, "iter_hash_multi_get", client.batch_hash_multi_get)
+        previous = None
+        event_nanos = 0
+        for values, key in zip(read_rows(keys, [field]), keys):
+            raw = decode_bytes(values[0]) if values else None
+            if raw is None:
+                continue
+            if raw != previous:
+                stamp = Timestamp.FromString(raw)
+                event_nanos = stamp.seconds * 1_000_000_000 + stamp.nanos
+                previous = raw
+            timestamps[key] = event_nanos
+
     def online_write_batch(
         self,
         config: RepoConfig,
@@ -442,13 +457,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             unique_hash_keys = list(dict.fromkeys(hash_keys))
             if prefetch_timestamps:
                 prefetch_total = len(unique_hash_keys)
-            reads = client.batch_hash_multi_get(unique_hash_keys, [ts_field])
-            for key, values in zip(unique_hash_keys, reads):
-                raw = decode_bytes(values[0]) if values else None
-                if raw is not None:
-                    stored = Timestamp()
-                    stored.ParseFromString(raw)
-                    stored_nanos[key] = stored.seconds * 1_000_000_000 + stored.nanos
+            self._read_stored_timestamps(client, unique_hash_keys, ts_field, stored_nanos)
 
         latest_timestamps: Dict[str, Timestamp] = {}
         latest_values: Dict[str, Dict[str, ValueProto]] = {}
@@ -662,15 +671,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not conditional_handled:
             if defer_stored_dedup and prepared_rows:
                 unique_hash_keys = [row[0] for row in prepared_rows]
-                reads = client.batch_hash_multi_get(unique_hash_keys, [ts_field])
-                for key, values in zip(unique_hash_keys, reads):
-                    raw = decode_bytes(values[0]) if values else None
-                    if raw is not None:
-                        stored = Timestamp()
-                        stored.ParseFromString(raw)
-                        stored_nanos[key] = (
-                            stored.seconds * 1_000_000_000 + stored.nanos
-                        )
+                self._read_stored_timestamps(client, unique_hash_keys, ts_field, stored_nanos)
                 retained_rows: List[Tuple[str, int, int, List[bytes]]] = []
                 retained_layouts: List[Tuple[str, ...]] = []
                 retained_row_shape_bytes: List[int] = []
