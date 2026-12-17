@@ -190,6 +190,32 @@ async def run(store, shard):
         baseline = report[f"materialized_vector_read_{size}"]
         for counter in ("rpcs_per_call", "request_protobuf_bytes", "response_protobuf_bytes"):
             assert current[counter] == baseline[counter]
+    client = store._get_client(config)
+    vector_keys = [store._precomputed_hash_key(config, "bench", key) for key in keys[:64]]
+    projection = [store._precomputed_field("service")]
+    expected_first = Value(bytes_val=payload).SerializeToString()
+
+    def verify_first(row):
+        assert row == [expected_first]
+
+    def first_row():
+        rows = client.iter_hash_multi_get(vector_keys, projection)
+        try:
+            return next(rows)
+        finally:
+            rows.close()
+
+    await measure("first_row_streamed", first_row, verify_first)
+    client._iter_shared_hash_reads = MethodType(old["_iter_shared_hash_reads"], client)
+    client._read_projection = MethodType(old["_read_projection"], client)
+    try:
+        await measure("first_row_materialized", first_row, verify_first)
+    finally:
+        del client._iter_shared_hash_reads
+        del client._read_projection
+    current, baseline = report["first_row_streamed"], report["first_row_materialized"]
+    for counter in ("rpcs_per_call", "request_protobuf_bytes", "response_protobuf_bytes"):
+        assert current[counter] == baseline[counter]
     return report
 
 
