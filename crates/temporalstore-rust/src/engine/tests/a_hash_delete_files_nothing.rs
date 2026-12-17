@@ -399,6 +399,40 @@ fn batch_hash_delete_files_no_live_blocks_and_keeps_surviving_fields() {
     }
 }
 
+#[test]
+fn absent_and_repeated_hash_deletes_do_not_write_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_on(dir.path());
+    hset(&engine, "row", 0, 24);
+    hset(&engine, "row", 1, 24);
+    hdel(&engine, "row", 0);
+    let before = engine.get_stats(1).stats.unwrap();
+    let response = engine.batch_execute(crate::types::BatchExecuteRequest {
+        shard_id: 1,
+        commands: [("row", "f000"), ("row", "unknown"), ("absent", "f000")]
+            .into_iter()
+            .map(|(key, field)| Command::HashDelete {
+                key: key.into(),
+                field: field.into(),
+            })
+            .collect(),
+    });
+    assert!(response.status.ok);
+    assert_eq!(response.responses.len(), 3);
+    assert!(response.responses.iter().all(|item| {
+        item.status.ok && matches!(item.response, CommandResponse::Integer { value: 0 })
+    }));
+    let after = engine.get_stats(1).stats.unwrap();
+    assert_eq!(after.storage.bytes_written, before.storage.bytes_written);
+    assert_eq!(after.write_ahead_log.bytes_written, before.write_ahead_log.bytes_written);
+    let CommandResponse::HashEntries { entries } =
+        run(&engine, Command::HashGetAll { key: "row".into() })
+    else {
+        panic!("expected the surviving field");
+    };
+    assert_eq!(entries, vec![("f001".into(), vec![b'b'; 24])]);
+}
+
 /// Allocation and profiler driver, not a gate: `HASH_E=<fields> HASH_K=<deletes> HASH_WHOLE=1`
 /// forces the whole-object sync. Run under `valgrind --tool=callgrind
 /// --toggle-collect='*hash_delete_span*'` for instructions.
