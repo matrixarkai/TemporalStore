@@ -74,7 +74,7 @@ from feast.repo_config import FeastConfigBaseModel
 from feast.types import Int32, Int64
 
 from ._wire import WireError, _Reader, _bytes_field
-from .client import TemporalStoreClient, decode_bytes
+from .client import TemporalStoreClient, _BinaryProjectionRows, decode_bytes
 from .projected_response import populate_projected_response
 
 logger = logging.getLogger(__name__)
@@ -961,6 +961,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         raw_values: Sequence[Any],
         fields: Sequence[str],
         feature_names: Sequence[str],
+        binary: bool = False,
     ) -> Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]:
         if not raw_values or (
             raw_values[-1] is None and raw_values.count(None) == len(raw_values)
@@ -973,7 +974,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if len(raw_values) < len(fields):
             raw_values = list(raw_values) + [None] * (len(fields) - len(raw_values))
 
-        decoded = [
+        decoded = raw_values if binary else [
             value if value is None or type(value) is bytes else decode_bytes(value)
             for value in raw_values
         ]
@@ -1058,8 +1059,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         # Storage commands are already coalesced by entity key. Decode on that same
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
+        binary = type(responses) is _BinaryProjectionRows
         decoded_rows = [
-            self._decode_online_response(response, fields, feature_names)
+            self._decode_online_response(response, fields, feature_names, binary)
             for response in responses
         ]
         if isinstance(response_indices, range) and len(response_indices) == len(decoded_rows):
