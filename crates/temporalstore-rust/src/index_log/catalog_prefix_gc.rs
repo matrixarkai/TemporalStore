@@ -399,8 +399,7 @@ pub(crate) struct CatalogPrefixRound {
     saved: Option<PrefixCursor>,
     scanned: PrefixCursor,
     source: StorageFile,
-    #[cfg(test)]
-    pub(super) frames_read: usize,
+    pub(crate) frames_read: usize,
 }
 
 pub(crate) enum PreparedCatalogPrefix {
@@ -708,7 +707,6 @@ impl LocalIndexLogStore {
             saved,
             scanned,
             source,
-            #[cfg(test)]
             frames_read,
         }))
     }
