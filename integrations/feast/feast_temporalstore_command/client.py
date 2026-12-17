@@ -367,9 +367,30 @@ class TemporalStoreClient:
         if not commands:
             return []
         results: List[Dict[str, Any]] = []
-        for chunk, body in self._encoded_batches(commands, self.max_batch_commands):
-            results.extend(self._batch_once_json(chunk, body))
+        for responses in self._iter_batch_responses(commands):
+            results.extend(responses)
         return results
+
+    def _iter_batch_responses(self, commands: List[Dict[str, Any]]) -> Iterator[List[Dict[str, Any]]]:
+        for chunk, body in self._encoded_batches(commands, self.max_batch_commands):
+            yield self._batch_once_json(chunk, body)
+
+    def batch_feature_aggregates(self, commands: List[Dict[str, Any]]) -> List[int]:
+        """Decode aggregate values without retaining prior response batches."""
+        execute = self.batch_execute
+        batches = (
+            self._iter_batch_responses(commands)
+            if getattr(execute, "__func__", None) is TemporalStoreClient.batch_execute
+            else (execute(commands),)
+        )
+        values = []
+        for responses in batches:
+            for response in responses:
+                if response.get("kind") != "aggregate":
+                    raise ValueError("unexpected feature aggregate response")
+                values.append(int(response["value"]))
+            del responses
+        return values
 
     _projection_rows_type = list
 

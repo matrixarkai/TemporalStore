@@ -278,6 +278,32 @@ class ClientProtocolTest(unittest.TestCase):
         self.assertEqual(connection.requests, 1)
         self.assertTrue(connection.closed)
 
+    def test_aggregate_results_stay_aligned_across_json_batches(self):
+        commands = [
+            {"kind": "feature_agg_query", "key": "series", "start_ms": i, "end_ms": i + 1,
+             "aggregator": "count", "count": None}
+            for i in range(5)
+        ]
+
+        class AggregateClient(RecordingClient):
+            def _answer(self, path, document):
+                self.sent.append((path, document))
+                return {
+                    "status": {"ok": True},
+                    "responses": [ok({"kind": "aggregate", "value": str(cmd["start_ms"])})
+                                  for cmd in document["commands"]],
+                }
+
+        client = AggregateClient()
+        client.max_batch_commands = 2
+        self.assertEqual(client.batch_feature_aggregates(commands), list(range(5)))
+        self.assertEqual([len(doc["commands"]) for _, doc in client.sent], [2, 2, 1])
+        self.assertTrue(all(path == "/batch_execute" for path, _ in client.sent))
+        with mock.patch.object(client, "batch_execute", return_value=[{"kind": "other"}]) as override:
+            with self.assertRaisesRegex(ValueError, "unexpected feature aggregate response"):
+                client.batch_feature_aggregates(commands)
+        override.assert_called_once_with(commands)
+
     def test_large_batch_is_split_without_reordering_commands(self):
         client = RecordingClient(
             [
