@@ -2509,20 +2509,19 @@ pub(crate) fn execute_on_shard(
             // `shard.bucket_index.hashes.contains_key(key)` on, so a set left holding an empty member map is
             // the same phantom by the same reader. `SetRemove` does the cleanup now too.
             // The durable field map also drives HashGet, including packed hashes.
-            // A field it does not contain has no live element to tombstone.
-            if !shard.bucket_index.hashes.get(&key)
-                .is_some_and(|fields| fields.contains_key(&field))
-            {
+            // Reuse the stored name when the field exists.
+            let Some(field_handle) = shard
+                .bucket_index
+                .hashes
+                .get(&key)
+                .and_then(|fields| fields.named_entry(&field))
+                .map(|(name, _)| name.clone())
+            else {
                 return ExecuteOutcome {
                     response: CommandResponse::Integer { value: 0 },
                     mutated,
                 };
-            }
-            // FROM THE POOL RATHER THAN MINTED, even though this name is about to be
-            // dropped: the write already interned it, so this is a lookup, and minting
-            // here would allocate a copy whose only use is to be compared and discarded.
-            let field_handle =
-                super::state::intern_shared(&mut shard.bucket_index.kind_pool, &field);
+            };
             mutated |= super::recorded_map::remove_element::<super::recorded_map::HashKind>(
                 cache,
                 block_store,

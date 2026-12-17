@@ -362,7 +362,8 @@ fn packed_hash_sync_sweeps_each_readded_field_tombstone_only() {
 
 #[test]
 fn batch_hash_delete_files_no_live_blocks_and_keeps_surviving_fields() {
-    for whole in [false, true] {
+    // The first arm deletes names beyond the shared field intern pool.
+    for (whole, deleted, surviving) in [(false, 64..128, 0..64), (true, 0..64, 64..128)] {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_on(dir.path());
         for index in 0..128 {
@@ -372,7 +373,7 @@ fn batch_hash_delete_files_no_live_blocks_and_keeps_surviving_fields() {
         let response = with_whole_object_sync(whole, || {
             engine.batch_execute(crate::types::BatchExecuteRequest {
                 shard_id: 1,
-                commands: (0..64).map(|index| Command::HashDelete {
+                commands: deleted.map(|index| Command::HashDelete {
                     key: "h".into(),
                     field: format!("f{index:03}"),
                 }).collect(),
@@ -393,7 +394,7 @@ fn batch_hash_delete_files_no_live_blocks_and_keeps_surviving_fields() {
         assert_eq!(entries.len(), 64);
         for (field, value) in entries {
             let index = field[1..].parse::<usize>().unwrap();
-            assert!((64..128).contains(&index));
+            assert!(surviving.contains(&index));
             assert_eq!(value, vec![b'a' + (index % 26) as u8; 24]);
         }
     }
