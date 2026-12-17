@@ -321,23 +321,29 @@ def _decode_row_error(raw: bytes) -> Dict[str, Any]:
 
 
 def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
-    reader = _Reader(buf, start, stop)
+    reader = None
     cells: List[Optional[bytes]] = []
-    while not reader.done():
-        offset = reader.pos
-        if offset + 1 < stop and buf[offset] == 10 and buf[offset + 1] < 128:
+    offset = start
+    while offset < stop:
+        if offset + 1 < stop and buf[offset] == 10 and (length := buf[offset + 1]) < 128:
             cell_start = offset + 2
-            cell_stop = cell_start + buf[offset + 1]
+            cell_stop = cell_start + length
             if cell_stop > stop:
                 raise WireError("field runs past the end")
-            reader.pos = cell_stop
+            offset = cell_stop
         else:
+            if reader is None:
+                reader = _Reader(buf, offset, stop)
+            else:
+                reader.pos = offset
             number, wire_type = reader.tag()
             if number != 1:
                 reader.skip(wire_type)
+                offset = reader.pos
                 continue
             _expect(wire_type, 2, number)
             cell_start, cell_stop = reader.span()
+            offset = cell_stop
         size = cell_stop - cell_start
         if size == 0:
             cells.append(None)
