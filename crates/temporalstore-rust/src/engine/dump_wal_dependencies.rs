@@ -797,6 +797,7 @@ impl PreparedDumpWal<'_> {
                     &record.outcomes, &record.staged_blocks, |block| (block.object_id, block.bytes.len()),
                 );
                 let outcomes = OutcomesByAddress::of(&record.outcomes);
+                let names = block_in_wal::ManifestElementNames::new(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
                 for (sequence, owner, object, kind, key, field, locator, deleted) in wants {
@@ -854,8 +855,8 @@ impl PreparedDumpWal<'_> {
                             && field.as_deref().is_some_and(|field| timestamps.contains(field))
                     } else { match packed {
                         Some((_, names)) => field.as_deref().is_some_and(|field| names.contains(field)),
-                        None => block_in_wal::block_has_exact_manifest_element_from_parts(
-                            &record.outcomes, block.object_id, &block.element_name, &block.bytes,
+                        None => names.matches(
+                            block.object_id, &block.element_name, &block.bytes,
                             kind, field.as_deref(),
                         ),
                     }};
@@ -1411,14 +1412,19 @@ mod tests {
         let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
         let widest = records.iter().map(|(_, record)| record.outcomes.len()).max().unwrap();
         assert!(widest >= N, "the batch must land as one wide record, widest was {widest}");
+        let total_outcomes: usize = records.iter().map(|(_, record)| record.outcomes.len()).sum();
 
         take_outcomes_examined();
+        block_in_wal::take_manifest_naming_outcomes();
         let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
         let examined = take_outcomes_examined();
+        let naming = block_in_wal::take_manifest_naming_outcomes();
         assert!(!manifest.wal_frames.is_empty(), "the values are WAL-resident, so the dump binds them");
         // At least each block's own outcome; far below the N x N of a per-block scan.
         assert!(examined >= N, "examined {examined}: some resident block was never bound");
         assert!(examined <= 2 * N, "examined {examined} outcomes for {N} blocks: not linear");
+        assert!((N..=total_outcomes).contains(&naming),
+            "manifest naming scanned {naming} outcomes for {total_outcomes} available outcomes");
     }
 
     /// A context event's index entry carries no element name, while its WAL outcome names the event.
