@@ -58,7 +58,7 @@ import struct
 import zlib
 from datetime import datetime
 from functools import lru_cache
-from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
 from pydantic import StrictStr
@@ -913,25 +913,33 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     def _tracking_commands(self, config, view_name, tracked_keys):
         unique_keys = tracked_keys if type(tracked_keys) is dict else dict.fromkeys(tracked_keys)
-        prefix = self._teardown_set_key(config, view_name)
+        shard_key = self._teardown_shard_key
+        use_default_sharding = (
+            getattr(shard_key, "__func__", None)
+            is getattr(TemporalStoreCommandOnlineStore._teardown_shard_key, "__func__", None)
+            and getattr(shard_key, "__func__", None) is not None
+        )
+        prefix = self._teardown_set_key(config, view_name) if use_default_sharding else ""
         if not config.online_store.batch_teardown_tracking:
             for key in unique_keys:
                 member = key.encode("utf-8")
-                shard = self._teardown_shard(member)
-                yield {"kind": "set_add", "key": f"{prefix}:{shard:03x}", "member": member}
+                set_key = (f"{prefix}:{self._teardown_shard(member):03x}" if use_default_sharding
+                           else shard_key(config, view_name, key))
+                yield {"kind": "set_add", "key": set_key, "member": member}
             return
 
-        members_by_shard: Dict[int, List[bytes]] = {}
+        members_by_shard: Dict[Union[int, str], List[bytes]] = {}
         for key in unique_keys:
             member = key.encode("utf-8")
-            shard = self._teardown_shard(member)
+            shard = (self._teardown_shard(member) if use_default_sharding
+                     else shard_key(config, view_name, key))
             members = members_by_shard.get(shard)
             if members is None:
                 members_by_shard[shard] = [member]
             else:
                 members.append(member)
         for shard, members in members_by_shard.items():
-            key = f"{prefix}:{shard:03x}"
+            key = f"{prefix}:{shard:03x}" if use_default_sharding else shard
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
             member_budget = 2 * max(map(len, members)) + 8
