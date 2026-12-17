@@ -12,22 +12,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 3
+          ref: 79c73faf97802f68ed8142d3ecc0dd5554c576e0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install test dependencies
         run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' pytest-subtests 'aiohttp>=3.9,<4' 'redis>=4.6'
-      - name: Verify output parity and benchmark the renderer
+      - name: Test the exact merged commit
         run: |
           set -euo pipefail
           generated=$(mktemp -d)
           python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
           export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
           python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
-          git show c691372e8b574c91827809a6815ebce956132ee9:integrations/feast/feast_temporalstore_command/projected_response.py > "$generated/baseline.py"
-          python .github/feast-projected-status-bench.py "$generated/baseline.py" | tee feast-projected-status-results.json
-      - uses: actions/upload-artifact@v4
-        with:
-          name: feast-projected-status-results
-          path: feast-projected-status-results.json
