@@ -20,7 +20,8 @@ jobs:
         python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
         export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
         python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
-        git show 152160337c265aa6679f9c24515eb60a337612df:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py"
+        git fetch --depth=1 origin 152160337c265aa6679f9c24515eb60a337612df
+        git show FETCH_HEAD:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py"
         python .github/feast-point-timestamps-bench.py "$generated/baseline.py" | tee results.json
     - uses: actions/upload-artifact@v4
       with: {name: feast-point-timestamps-results, path: results.json}
