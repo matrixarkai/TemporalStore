@@ -23,6 +23,27 @@ def write_outcome_is_unknown(error: grpc.RpcError) -> bool:
     }
 
 
+class _ProjectionFuture:
+    """Retry a rejected compact read when the shard pipeline consumes it."""
+
+    def __init__(self, future, fallback):
+        self._future = future
+        self._fallback = fallback
+
+    def result(self):
+        try:
+            return self._future.result()
+        except grpc.RpcError as error:
+            fallback, self._fallback = self._fallback, None
+            if fallback is None:
+                raise
+            self._future = fallback(error)
+        return self._future.result()
+
+    def cancel(self):
+        return self._future.cancel()
+
+
 def command_channel(target: str, credentials: Optional[grpc.ChannelCredentials]) -> grpc.Channel:
     limit = 40 * 1024 * 1024
     options = (
@@ -100,51 +121,70 @@ class CommandClient:
             return self._service.BatchExecuteChecked, request
         return self._service.BatchExecute, request
 
+    def _prepare_projection(self, shard_id, commands, load_version, borrowed_load):
+        checked = load_version is not None
+        compact = self._checked_hash_projection if checked else self._hash_projection
+        if compact is None or borrowed_load:
+            return commands, None, None
+        if not isinstance(commands, list):
+            commands = list(commands)
+        if len(commands) < 2 or not isinstance(commands[0], pb.Command) or not commands[0].HasField("hash_multi_get"):
+            return commands, None, None
+        fields = commands[0].hash_multi_get.fields
+        keys = []
+        for command in commands:
+            if (not isinstance(command, pb.Command) or not command.HasField("hash_multi_get")
+                    or command.hash_multi_get.fields != fields):
+                return commands, None, None
+            keys.append(command.hash_multi_get.key)
+        if checked:
+            request = pb.CheckedHashBatchGetRequest(
+                shard_id=shard_id, load_version=load_version, keys=keys, fields=fields,
+            )
+        else:
+            request = pb.HashBatchGetRequest(shard_id=shard_id, keys=keys, fields=fields)
+        return commands, compact, request
+
+    def _projection_fallback(self, error, load_version):
+        if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+            if load_version is None:
+                self._hash_projection = None
+            else:
+                self._checked_hash_projection = None
+        elif (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+              or error.details() != "expanded hash projection is too large"):
+            raise error
+
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
         load_version: Optional[int] = None, timeout_seconds: Optional[float] = None,
         borrowed_load: bool = False,
     ) -> pb.BatchExecuteResponse | LoadBatch:
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
-        checked = load_version is not None
-        compact = self._checked_hash_projection if checked else self._hash_projection
-        if compact is not None and not borrowed_load:
-            if not isinstance(commands, list):
-                commands = list(commands)
-            if len(commands) > 1 and isinstance(commands[0], pb.Command) and commands[0].HasField("hash_multi_get"):
-                fields = commands[0].hash_multi_get.fields
-                keys = []
-                for command in commands:
-                    if (not isinstance(command, pb.Command) or not command.HasField("hash_multi_get")
-                            or command.hash_multi_get.fields != fields):
-                        break
-                    keys.append(command.hash_multi_get.key)
-                else:
-                    if checked:
-                        request = pb.CheckedHashBatchGetRequest(
-                            shard_id=shard_id, load_version=load_version, keys=keys, fields=fields,
-                        )
-                    else:
-                        request = pb.HashBatchGetRequest(shard_id=shard_id, keys=keys, fields=fields)
-                    deadline = monotonic() + timeout
-                    try:
-                        return compact(request, timeout=timeout)
-                    except grpc.RpcError as error:
-                        if error.code() == grpc.StatusCode.UNIMPLEMENTED:
-                            if checked:
-                                self._checked_hash_projection = None
-                            else:
-                                self._hash_projection = None
-                        elif (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
-                              or error.details() != "expanded hash projection is too large"):
-                            raise
-                    timeout = max(0.0, deadline - monotonic())
+        commands, compact, request = self._prepare_projection(shard_id, commands, load_version, borrowed_load)
+        if compact is not None:
+            deadline = monotonic() + timeout
+            try:
+                return compact(request, timeout=timeout)
+            except grpc.RpcError as error:
+                self._projection_fallback(error, load_version)
+            timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         return call(request, timeout=timeout)
 
     def _start_batch(self, shard_id, commands, *, load_version, timeout_seconds=None, borrowed_load=False):
-        call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        commands, compact, request = self._prepare_projection(shard_id, commands, load_version, borrowed_load)
+        if compact is not None:
+            deadline = monotonic() + timeout
+
+            def fallback(error):
+                self._projection_fallback(error, load_version)
+                call, standard = self._batch_call(shard_id, commands, load_version)
+                return call.future(standard, timeout=max(0.0, deadline - monotonic()))
+
+            return _ProjectionFuture(compact.future(request, timeout=timeout), fallback)
+        call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         return call.future(request, timeout=timeout)
 
     def open_table(self, namespace: str, table: str, location: str = "") -> pb.OpenTableResponse:

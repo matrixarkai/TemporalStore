@@ -70,7 +70,7 @@ class TableFeastClient(TemporalStoreClient):
             timeout_seconds=self.timeout_seconds,
         )
         self._table = TableClient(
-            self._metadata, namespace, table_name, timeout_seconds=self.timeout_seconds,
+            self._metadata, namespace, table_name, timeout_seconds=self.timeout_seconds, parallel_reads=True,
         )
         self._interleaved_conditional_write_supported = False
 
