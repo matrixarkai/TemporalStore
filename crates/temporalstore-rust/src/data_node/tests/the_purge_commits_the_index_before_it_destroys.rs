@@ -25,7 +25,17 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         dir.join("blocks"),
         dir.join("indexes"),
     );
-    engine.load_shard(1);
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: u32::MAX,
+        readonly: false,
+        table_name: String::new(),
+    });
+    assert!(loaded.status.ok, "load purge fixture: {:?}", loaded.status);
     set_async_storage(&engine, false);
     engine
 }
@@ -109,11 +119,23 @@ fn scenario() -> Seen {
         );
         assert!(engine.block_store().backdate_delayed_destroy_stamps_for_test(48 * 60 * 60 * 1000).unwrap() > 0);
 
-        // Index records left queued: the same keys once more, under asynchronous storage, nothing
-        // flushed.
+        // Queue Index records with async writes. Base-only recovery reads values from WAL, so
+        // make those bytes durable without doing the Index commit that the purge must perform.
         set_async_storage(&engine, true);
+        let wal = engine.write_ahead_log_store();
+        let before_wal = wal.stats_without_rescan(1).last_sequence;
         write(&engine, 2);
+        let accepted_wal = wal.stats_without_rescan(1).last_sequence;
+        assert_eq!(accepted_wal, before_wal + KEYS as u64, "final generation's WAL cut");
         let written_before = engine.index_log_store().log_len_bytes_unflushed(1);
+        let durable = wal.flush(1).expect("flush the final generation's WAL");
+        assert!(durable.synced);
+        assert_eq!(durable.last_sequence, accepted_wal);
+        assert_eq!(
+            engine.index_log_store().log_len_bytes_unflushed(1),
+            written_before,
+            "the independent WAL barrier must leave the Index queue for the purge",
+        );
 
         let commits_before = crate::snapshot_probe::purge_index_commits();
         let _ = crate::snapshot_probe::take_commits_at_first_destroy();
