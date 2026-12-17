@@ -5527,7 +5527,7 @@ jobs:
             fi
             n=$((n + 1))
           done
-          test "$n" -eq 8
+          test "$n" -eq 9
       - name: Upload capped relocation Dump logs
         if: always()
         uses: actions/upload-artifact@v4
