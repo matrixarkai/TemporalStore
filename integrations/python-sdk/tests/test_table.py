@@ -13,11 +13,94 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 from temporalstore_sdk import MetadataError, Shard, TableClient, TableTopology, commands
 
 
+from temporalstore_sdk.client import CommandClient
+
+
 def get(key):
     return commands.Command(string_get=commands.StringGet(key=key))
 
 
 class TableClientTest(unittest.TestCase):
+    def test_checked_shared_projection_and_unimplemented_fallback(self):
+        compact_calls = []
+        normal_calls = []
+        unchecked_calls = []
+        unchecked_legacy_calls = []
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchHashMultiGetChecked(self, request, context):
+                compact_calls.append(request)
+                if request.shard_id == 74:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                if request.shard_id == 75:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "temporary transport failure")
+                return commands.BatchExecuteResponse(responses=[
+                    commands.CommandResponse(values=[key.encode(), b""], values_present=b"\x01")
+                    for key in request.keys
+                ])
+
+            def BatchExecuteChecked(self, request, context):
+                normal_calls.append(request)
+                return commands.BatchExecuteResponse(responses=[
+                    commands.CommandResponse(values=[command.hash_multi_get.key.encode(), b""],
+                                             values_present=b"\x01")
+                    for command in request.commands
+                ])
+
+            def BatchHashMultiGet(self, request, context):
+                unchecked_calls.append(request)
+                if request.shard_id == 74:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                return commands.BatchExecuteResponse(responses=[
+                    commands.CommandResponse(values=[key.encode(), b""], values_present=b"\x01")
+                    for key in request.keys
+                ])
+
+            def BatchExecute(self, request, context):
+                unchecked_legacy_calls.append(request)
+                return commands.BatchExecuteResponse(responses=[
+                    commands.CommandResponse(values=[command.hash_multi_get.key.encode(), b""],
+                                             values_present=b"\x01")
+                    for command in request.commands
+                ])
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+            fields = ["present", "missing"]
+            projection = [
+                commands.Command(hash_multi_get=commands.HashMultiGet(key=key, fields=fields))
+                for key in ("b", "a")
+            ]
+            result = client.batch_execute(73, projection, load_version=9)
+            self.assertEqual([list(row.values) for row in result.responses], [[b"b", b""], [b"a", b""]])
+            self.assertEqual((compact_calls[0].shard_id, compact_calls[0].load_version), (73, 9))
+            self.assertEqual(list(compact_calls[0].keys), ["b", "a"])
+            self.assertEqual(list(compact_calls[0].fields), fields)
+            with self.assertRaises(grpc.RpcError) as error:
+                client.batch_execute(75, projection, load_version=10)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+            self.assertEqual(normal_calls, [])
+            for _ in range(2):
+                self.assertEqual(client.batch_execute(74, projection, load_version=10), result)
+            self.assertEqual(len(compact_calls), 3)
+            self.assertEqual(len(normal_calls), 2)
+            self.assertEqual(list(normal_calls[0].commands), projection)
+            self.assertEqual(client.batch_execute(73, projection), result)
+            self.assertEqual(list(unchecked_calls[0].keys), ["b", "a"])
+            self.assertEqual(list(unchecked_calls[0].fields), fields)
+            self.assertEqual(len(compact_calls), 3)
+            self.assertEqual(len(normal_calls), 2)
+            for _ in range(2):
+                self.assertEqual(client.batch_execute(74, projection), result)
+            self.assertEqual(len(unchecked_calls), 2)
+            self.assertEqual(len(unchecked_legacy_calls), 2)
+
     def test_single_shard_insert_keeps_batch_error_for_opted_in_caller(self):
         received = []
         command = commands.Command(string_set_conditional=commands.StringSetConditional(

@@ -276,6 +276,14 @@ impl TemporalStoreTonicAdapter {
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let request = sdk_batch_request_to_types(request)?;
+        self.execute_typed_batch(request, load_version).await
+    }
+
+    async fn execute_typed_batch(
+        &self,
+        request: types::BatchExecuteRequest,
+        load_version: Option<u64>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let executor = Arc::clone(&self.executor);
         let response = tokio::task::spawn_blocking(move || match load_version {
             Some(version) => executor.batch_execute_checked_sdk(request, version),
@@ -283,6 +291,42 @@ impl TemporalStoreTonicAdapter {
         })
         .await
         .map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        Ok(Response::new(types_batch_response_to_sdk(response)))
+    }
+
+    async fn execute_hash_projection(
+        &self,
+        shard_id: u64,
+        keys: Vec<String>,
+        fields: Vec<String>,
+        load_version: Option<u64>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        // Bound the allocation from cloning the shared fields per key.
+        const MAX_EXPANDED_PROJECTION_BYTES: usize = 32 * 1024 * 1024;
+        let projection_bytes = fields.iter().fold(
+            std::mem::size_of::<types::Command>(),
+            |size, field| {
+                size.saturating_add(field.len())
+                    .saturating_add(std::mem::size_of::<String>())
+            },
+        );
+        if projection_bytes.saturating_mul(keys.len()) > MAX_EXPANDED_PROJECTION_BYTES {
+            return Err(TonicStatus::resource_exhausted("expanded hash projection is too large"));
+        }
+        let executor = Arc::clone(&self.executor);
+        let response = tokio::task::spawn_blocking(move || {
+            let commands = keys.into_iter().map(|key| types::Command::HashMultiGet {
+                key,
+                fields: fields.clone(),
+            }).collect();
+            let request = types::BatchExecuteRequest { shard_id, commands };
+            match load_version {
+                Some(version) => executor.batch_execute_checked_sdk(request, version),
+                None => executor.batch_execute_sdk(request),
+            }
+        })
+        .await
+        .map_err(|_| TonicStatus::internal("hash projection failed"))?;
         Ok(Response::new(types_batch_response_to_sdk(response)))
     }
 }
@@ -329,6 +373,24 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version
             .ok_or_else(|| TonicStatus::invalid_argument("load_version is required"))?;
         self.execute_batch(request, Some(version)).await
+    }
+
+    async fn batch_hash_multi_get(
+        &self,
+        request: Request<v1::HashBatchGetRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        self.execute_hash_projection(request.shard_id, request.keys, request.fields, None).await
+    }
+
+    async fn batch_hash_multi_get_checked(
+        &self,
+        request: Request<v1::CheckedHashBatchGetRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        let version = request.load_version
+            .ok_or_else(|| TonicStatus::invalid_argument("load_version is required"))?;
+        self.execute_hash_projection(request.shard_id, request.keys, request.fields, Some(version)).await
     }
 
     async fn open_table(
