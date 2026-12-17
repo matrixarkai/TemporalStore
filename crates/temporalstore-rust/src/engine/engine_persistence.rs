@@ -1496,9 +1496,10 @@ impl TemporalEngine {
         let index_bytes = serialize_index(&snapshot);
         drop(snapshot);
         // The log barrier covers the image's anchor, not the tail: see `flush_shard_index`.
-        if self.block_store.sync_durable().is_err()
-            || self.wal_store.commit_barrier(shard_id, anchor).is_err()
-        {
+        self.wal_store.request_commit_barrier(shard_id, anchor);
+        let pages = self.block_store.sync_durable();
+        let wal = self.wal_store.commit_barrier(shard_id, anchor);
+        if pages.is_err() || wal.is_err() {
             return None;
         }
         // 3. Fold the slab catalog into a MetaItem anchor and append it durably to the
