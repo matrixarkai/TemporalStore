@@ -31,6 +31,10 @@ class TableClientTest(unittest.TestCase):
                     context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
                 if request.shard_id == 75:
                     context.abort(grpc.StatusCode.UNAVAILABLE, "write outcome unknown")
+                if request.acknowledge_only:
+                    return commands.BatchExecuteResponse(
+                        status=commands.Status(ok=True), acknowledged_count=len(request.rows),
+                    )
                 return commands.BatchExecuteResponse(status=commands.Status(ok=True))
 
             def BatchHashTimestampSet(self, request, context):
@@ -74,6 +78,11 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual(list(request.fields), [entry.field for entry in entries])
             self.assertEqual([row.key for row in request.rows], ["b", "a"])
             self.assertEqual(list(request.rows[0].values), [entry.value for entry in entries])
+            self.assertFalse(request.acknowledge_only)
+            ack = client.batch_execute(73, positional, load_version=0, acknowledge_only=True)
+            self.assertTrue(compact_calls[-1].acknowledge_only)
+            self.assertEqual(ack.acknowledged_count, len(positional))
+            self.assertEqual(list(ack.responses), [])
 
             with self.assertRaises(grpc.RpcError) as error:
                 client.batch_execute(75, positional, load_version=0)
@@ -82,7 +91,7 @@ class TableClientTest(unittest.TestCase):
 
             for _ in range(2):
                 self.assertTrue(client.batch_execute(74, positional, load_version=0).status.ok)
-            self.assertEqual(len(compact_calls), 3)
+            self.assertEqual(len(compact_calls), 4)
             self.assertEqual(len(legacy_calls), 2)
             self.assertEqual(list(legacy_calls[0].commands), writes)
 

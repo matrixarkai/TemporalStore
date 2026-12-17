@@ -221,6 +221,8 @@ class CommandClient:
             method = "_shared_hash_write"
             request_type = pb.SharedHashBatchSetRequest
             options = {}
+            if acknowledge_only and "acknowledge_only" in request_type.DESCRIPTOR.fields_by_name:
+                options["acknowledge_only"] = True
         else:
             method = "_shared_timestamp_write"
             request_type = pb.HashBatchTimestampRequest

@@ -304,6 +304,7 @@ message SharedHashBatchSetRequest {
   repeated HashBatchSetRow rows = 3;
   optional uint64 ttl_ms = 4;
   optional uint64 load_version = 5;
+  bool acknowledge_only = 6;
 }
 
 // Dictionary entries are shared by all deletes in a shard request.
