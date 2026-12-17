@@ -1237,6 +1237,16 @@ class AdapterTest(unittest.TestCase):
         self.assertTrue(all(isinstance(batch[0], CacheInsert) and batch[0].value.nbytes == tensor_bytes
                             for batch in sent))
 
+    def test_direct_grpc_load_batches_bound_reply_bytes(self):
+        from lmcache_temporalstore.kv import ValueBackend
+
+        chunk = memoryview(bytearray(1024 * 1024))
+        items = [(Key(str(index)), chunk) for index in range(5)]
+        for direct, expected in ((True, [2, 2, 1]), (False, [4, 1])):
+            with self.subTest(direct=direct):
+                batches = ValueBackend._load_batches(items, direct_grpc=direct)
+                self.assertEqual([len(batch) for batch, _ in batches], expected)
+
     def test_grpc_load_budgets_and_fills_shaped_tensor_views(self):
         from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
         from temporalstore_sdk.cache_load_wire import LoadReply

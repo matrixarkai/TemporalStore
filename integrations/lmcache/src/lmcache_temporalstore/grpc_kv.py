@@ -301,12 +301,10 @@ class TableValueBackend(ValueBackend):
         return ordered
 
     def load_into(self, items: list[tuple[ObjectKey, memoryview]]) -> Iterator[bool]:
-        for batch, entries in self._load_batches(items, pair_large=self._proxy is None):
+        direct_grpc = self._proxy is None
+        options = {"borrowed_load": True} if direct_grpc else {}
+        for batch, entries in self._load_batches(items, direct_grpc=direct_grpc):
             responses = [None] * len(batch)
-            borrowed_load = self._proxy is None and any(
-                destination.nbytes >= _BORROWED_LOAD_MIN_BYTES for _, destination in batch
-            )
-            options = {"borrowed_load": True} if borrowed_load else {}
             for index, _, response in self._iter_responses(entries, lookup=False, **options):
                 if not response.status.ok:
                     raise MetadataError(response.status.code, response.status.message)

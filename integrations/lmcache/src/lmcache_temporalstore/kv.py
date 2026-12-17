@@ -7,6 +7,9 @@ from feast_temporalstore_command.client import TemporalStoreClient, decode_bytes
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import encode_storage_key
 
+_LOAD_BATCH_BYTES = 4 * 1024 * 1024
+_DIRECT_LOAD_BATCH_BYTES = 2 * 1024 * 1024
+
 
 class ValueBackend:
     """Ordinary KV storage over an explicitly provisioned data shard."""
@@ -59,17 +62,17 @@ class ValueBackend:
         ]
 
     @staticmethod
-    def _load_batches(items, *, pair_large=False):
+    def _load_batches(items, *, direct_grpc=False):
         offset = 0
         while offset < len(items):
             end, size = offset, 0
-            # GET keys are small. Bound batches by expected response bytes too.
-            byte_limit = 4 * 1024 * 1024
+            # Bound the transient gRPC reply buffer by expected response bytes.
+            byte_limit = _DIRECT_LOAD_BATCH_BYTES if direct_grpc else _LOAD_BATCH_BYTES
             count_limit = 128
             first_length = items[offset][1].nbytes
-            if pair_large and offset + 1 < len(items) and first_length > byte_limit:
+            if direct_grpc and offset + 1 < len(items) and first_length > _LOAD_BATCH_BYTES:
                 second_length = items[offset + 1][1].nbytes
-                if second_length > byte_limit and first_length + second_length <= 18 * 1024 * 1024:
+                if second_length > _LOAD_BATCH_BYTES and first_length + second_length <= 18 * 1024 * 1024:
                     byte_limit = 18 * 1024 * 1024
                     count_limit = 2
             while end < min(len(items), offset + count_limit):
