@@ -1087,12 +1087,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             entity_values, row_indexes, output_len = utils._get_unique_entities(
                 table, join_key_values, entity_name_to_join_key_map
             )
-            entity_keys = utils._get_entity_key_protos(entity_values)
-            hash_keys = [self._entity_hash_key(config, key) for key in entity_keys]
+            hash_keys = [
+                self._entity_hash_key(config, key)
+                for key in utils._get_entity_key_protos(entity_values)
+            ]
+            del entity_values
             projection, positions = _view_projection(
                 self._view_name(table, config), tuple(feature_names)
             )
-            specs = [(table, feature_names, row_indexes, output_len, entity_keys)]
+            specs = [(table, feature_names, row_indexes, output_len)]
             yield hash_keys, list(projection), specs, [(feature_names, list(positions))]
             return
         groups: Dict[Tuple[str, ...], List[Tuple[Any, ...]]] = {}
@@ -1108,28 +1111,30 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 entity_values, row_indexes, output_len = utils._get_unique_entities(
                     table, join_key_values, entity_name_to_join_key_map
                 )
-                entity_keys = utils._get_entity_key_protos(entity_values)
-                identity = tuple(self._entity_hash_key(config, key) for key in entity_keys)
+                identity = tuple(
+                    self._entity_hash_key(config, key)
+                    for key in utils._get_entity_key_protos(entity_values)
+                )
+                del entity_values
                 # A shared key set can arrive in a different order for another
                 # view. Align its output positions to the first wire order.
                 key_set = frozenset(identity)
                 if len(key_set) == len(identity):
                     canonical = canonical_orders.setdefault(key_set, identity)
                     if canonical != identity:
-                        positions = {key: index for index, key in enumerate(identity)}
-                        row_indexes = [row_indexes[positions[key]] for key in canonical]
-                        entity_keys = [entity_keys[positions[key]] for key in canonical]
+                        indexes_by_key = dict(zip(identity, row_indexes))
+                        row_indexes = [indexes_by_key[key] for key in canonical]
+                        del indexes_by_key
                         identity = canonical
-                plan = (entity_keys, row_indexes, output_len, identity)
+                plan = (row_indexes, output_len, identity)
                 entity_plans[entity_layout] = plan
-            entity_keys, row_indexes, output_len, identity = plan
+            row_indexes, output_len, identity = plan
             groups.setdefault(identity, []).append(
                 (
                     table,
                     list(requested_features),
                     row_indexes,
                     output_len,
-                    entity_keys,
                 )
             )
 
@@ -1158,7 +1163,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     @staticmethod
     def _populate_grouped_response(rows, specs, layouts, response, full_names, include_versions):
         for spec, layout in zip(specs, layouts):
-            table, _requested_features, row_indexes, output_len, _keys = spec
+            table, _requested_features, row_indexes, output_len = spec
             feature_names, positions = layout
             populate_projected_response(rows, positions, feature_names, row_indexes, response,
                 full_names, table, output_len, include_versions)
