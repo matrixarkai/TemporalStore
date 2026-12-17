@@ -285,9 +285,13 @@ def _cached_view_projection(view_name: str, features: Tuple[str, ...]):
     return tuple(projection), tuple(positions)
 
 
-def _view_projection(view_name: str, features: Tuple[str, ...]):
+def _cacheable_view_projection(view_name: str, features: Sequence[str]) -> bool:
     field_chars = len(view_name) + 4 + len(features) * (len(view_name) + 1)
-    if len(features) <= 128 and field_chars + sum(map(len, features)) <= 4096:
+    return len(features) <= 128 and field_chars + sum(map(len, features)) <= 4096
+
+
+def _view_projection(view_name: str, features: Tuple[str, ...]):
+    if _cacheable_view_projection(view_name, features):
         return _cached_view_projection(view_name, features)
     return _cached_view_projection.__wrapped__(view_name, features)
 
@@ -1058,17 +1062,20 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                              entity_keys: List[EntityKeyProto], requested_features: Optional[List[str]]):
         view_name = self._view_name(table, config)
 
-        requested_feature_names = list(
-            requested_features
-            if requested_features
-            else [feature.name for feature in table.features]
-        )
+        requested = requested_features or (feature.name for feature in table.features)
         # The result is a dictionary, so repeated names cannot add another
-        # value. Collapse them before they enlarge the projection and trigger
-        # another protobuf parse for every entity in the batch.
-        feature_names = list(dict.fromkeys(requested_feature_names))
-        ts_field = _ts_field(view_name)
-        fields = [_feature_field(view_name, name) for name in feature_names] + [ts_field]
+        # value. Collapse them before issuing the projection.
+        feature_names = list(dict.fromkeys(requested))
+        projection = ()
+        if _cacheable_view_projection(view_name, feature_names):
+            projection, _ = _cached_view_projection(view_name, tuple(feature_names))
+        if len(projection) == len(feature_names) + 1:
+            fields = list(projection)
+        else:
+            # Retain both positions if a feature collides with the timestamp field.
+            fields = [_feature_field(view_name, name) for name in feature_names] + [_ts_field(view_name)]
+        if len(entity_keys) == 1:
+            return [self._entity_hash_key(config, entity_keys[0])], fields, feature_names, range(1)
 
         unique_hash_keys: List[str] = []
         response_index_by_hash_key: Dict[str, int] = {}
