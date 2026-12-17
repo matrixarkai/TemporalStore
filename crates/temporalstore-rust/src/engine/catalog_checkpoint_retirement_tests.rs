@@ -381,6 +381,16 @@ fn a_zero_prefix_budget_does_not_escalate_to_the_reflected_sweep() {
     let surviving: std::collections::BTreeSet<_> = engine.index_log_store
         .read_delta_records(1, 0).unwrap().into_iter().map(|record| record.sequence).collect();
     assert!(original.is_subset(&surviving));
+    // Spending the entire budget on one frame must not start another piece or
+    // fall through to the reflected sweep, even when that frame ends a piece.
+    CATALOG_PREFIX_BUDGET_FOR_TEST.with(|budget| budget.set(Some(1)));
+    crate::index_log::take_prefix_work_for_test();
+    let bounded = engine.dump_and_reclaim_catalog_inner(1, 0, true).unwrap();
+    let work = crate::index_log::take_prefix_work_for_test();
+    assert_eq!(work.frames, 1);
+    assert!(bounded.index_log_records_removed <= 1);
+    assert!(!bounded.index_log_sweep_failed);
+    assert_eq!(crate::index_log::probe::sweep_entries_post_dump(), sweeps);
     check(&engine, false);
     check_extra(&engine, "zero-budget-late", b"kept");
     drop(engine);

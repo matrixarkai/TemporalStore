@@ -1596,6 +1596,41 @@ impl TemporalEngine {
         )
     }
 
+    fn run_published_catalog_prefix(
+        &self,
+        shard: ShardId,
+        pending: &checkpoint_publication::PublishedCatalogPrefix,
+    ) -> (Option<crate::index_log::IndexLogGcReport>, Result<CatalogPrefixStep, crate::index_log::IndexLogError>) {
+        let remaining = super::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND;
+        #[cfg(test)]
+        let remaining = CATALOG_PREFIX_BUDGET_FOR_TEST.with(|budget| budget.get()).unwrap_or(remaining);
+        let mut remaining = remaining;
+        let mut progress = None::<crate::index_log::IndexLogGcReport>;
+        loop {
+            let mut frames_read = 0;
+            let step = self.run_index_prefix_step_metered(
+                shard, pending, pending.authority.cut(), remaining, &mut frames_read,
+            );
+            let Ok(CatalogPrefixStep::Removed(piece)) = step else {
+                return (progress, step);
+            };
+            if let Some(total) = progress.as_mut() {
+                total.records_removed = total.records_removed.saturating_add(piece.records_removed);
+                total.bytes_after = piece.bytes_after;
+                total.dropped_segments = total.dropped_segments.saturating_add(piece.dropped_segments);
+                total.dropped_segment_bytes =
+                    total.dropped_segment_bytes.saturating_add(piece.dropped_segment_bytes);
+            } else {
+                progress = Some(piece);
+            }
+            // Charge every scanned frame, including non-record frames, across piece boundaries.
+            remaining = remaining.saturating_sub(frames_read.max(1));
+            if remaining == 0 {
+                return (progress, Ok(CatalogPrefixStep::Pending));
+            }
+        }
+    }
+
     pub(super) fn start_periodic_index_prefix(
         &self,
         plan: &super::reports::StorageWalReclaimPlan,
@@ -1664,6 +1699,18 @@ impl TemporalEngine {
         limit: IndexPrefixCut,
         max_entries: usize,
     ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
+        let mut frames_read = 0;
+        self.run_index_prefix_step_metered(shard_id, pending, limit, max_entries, &mut frames_read)
+    }
+
+    fn run_index_prefix_step_metered(
+        &self,
+        shard_id: ShardId,
+        pending: &checkpoint_publication::PublishedCatalogPrefix,
+        limit: IndexPrefixCut,
+        max_entries: usize,
+        frames_read: &mut usize,
+    ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
         // Periodic roots need per-record survivor classification, including a
         // partially retained first sealed piece. Do not scan it once in the
         // all-or-nothing prefix walker and again in the survivor continuation.
@@ -1695,6 +1742,7 @@ impl TemporalEngine {
                 return Err(error);
             }
         };
+        *frames_read = round.frames_read;
         let slot = self.pass_slot(shard_id);
         // Installation owns the same reservation from prepare through publication.
         let Ok(_install) = slot.try_lock() else { return Ok(CatalogPrefixStep::Pending) };
@@ -1842,26 +1890,34 @@ impl TemporalEngine {
     ) -> Option<super::reports::CatalogDumpReclaimReport> {
         let (wal_anchor, meta_sequence, relocations, publication, catalog_gc) =
             self.dump_index_catalog_with_relocations(shard_id, prepare_bounded_gc)?;
-        let bounded = catalog_gc.map(|authority| {
+        let (prefix_progress, bounded) = if let Some(authority) = catalog_gc {
             match self.checkpoint_publications.remember_catalog_prefix(&publication, authority) {
-                Some(pending) => self.run_catalog_prefix_step(shard_id, &pending),
-                None => Ok(CatalogPrefixStep::Stale),
+                Some(pending) => {
+                    let (progress, step) = self.run_published_catalog_prefix(shard_id, &pending);
+                    (progress, Some(step))
+                }
+                None => (None, Some(Ok(CatalogPrefixStep::Stale))),
             }
-        });
+        } else {
+            (None, None)
+        };
         // Only canonical relocations request the captured-piece sweep. A general
         // refusal (including a zero budget or stale origin) must not escalate work.
         let legacy_sweep = matches!(
             &bounded,
-            None | Some(Ok(CatalogPrefixStep::Ineligible | CatalogPrefixStep::NeedsRelocationProof))
-        );
+            None | Some(Ok(CatalogPrefixStep::NeedsRelocationProof))
+        ) || (prefix_progress.is_none() && matches!(&bounded, Some(Ok(CatalogPrefixStep::Ineligible))));
         let index_gc = match bounded {
+            Some(Ok(CatalogPrefixStep::Ineligible)) if prefix_progress.is_some() => prefix_progress,
             Some(Ok(CatalogPrefixStep::Removed(report))) => Some(report),
             Some(Ok(CatalogPrefixStep::Pending | CatalogPrefixStep::Stale
                 | CatalogPrefixStep::Pinned | CatalogPrefixStep::Blocked)) => {
-                let bytes = self.index_log_store.log_len_bytes(shard_id);
-                Some(crate::index_log::IndexLogGcReport {
-                    shard_id, bytes_before: bytes, bytes_after: bytes, rewrite_skipped: true,
-                    ..Default::default()
+                prefix_progress.or_else(|| {
+                    let bytes = self.index_log_store.log_len_bytes(shard_id);
+                    Some(crate::index_log::IndexLogGcReport {
+                        shard_id, bytes_before: bytes, bytes_after: bytes, rewrite_skipped: true,
+                        ..Default::default()
+                    })
                 })
             }
             Some(Ok(CatalogPrefixStep::Active(_))) => None,
@@ -1870,7 +1926,17 @@ impl TemporalEngine {
                 // Keep the existing certificate for relocation and active-piece work.
                 self.index_log_store.gc_reflected_after_relocations(
                     shard_id, wal_anchor, meta_sequence, min_reclaimable_bytes, &relocations,
-                ).ok()
+                ).ok().map(|mut report| {
+                    if let Some(prefix) = prefix_progress {
+                        report.records_removed = report.records_removed.saturating_add(prefix.records_removed);
+                        report.dropped_segments = report.dropped_segments.saturating_add(prefix.dropped_segments);
+                        report.dropped_segment_bytes =
+                            report.dropped_segment_bytes.saturating_add(prefix.dropped_segment_bytes);
+                        report.bytes_before = prefix.bytes_before;
+                        report.rewrite_skipped &= prefix.rewrite_skipped;
+                    }
+                    report
+                })
             }
         };
         // The sweep rewrote (shrank) the log file; re-mark the dumped watermark so the next
