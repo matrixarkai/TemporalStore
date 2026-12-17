@@ -1671,22 +1671,29 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         """Read aligned precomputed rows through one compact shared projection."""
         if not entity_keys:
             return []
-        unique_keys: List[str] = []
-        index_by_key: Dict[str, int] = {}
+        entities = iter(entity_keys)
+        previous = next(entities)
+        first_key = self._precomputed_hash_key(config, project, previous)
+        unique_keys = [first_key]
         response_indexes = None
-        for position, entity_key in enumerate(entity_keys):
-            key = self._precomputed_hash_key(config, project, entity_key)
-            index = index_by_key.get(key)
-            if index is None:
-                index = len(unique_keys)
-                index_by_key[key] = index
-                unique_keys.append(key)
-            elif response_indexes is None:
-                response_indexes = list(range(position))
-            if response_indexes is not None:
-                response_indexes.append(index)
+        if len(entity_keys) > 1:
+            index_by_key = {first_key: 0}
+            index = 0
+            for position, entity_key in enumerate(entities, start=1):
+                if entity_key is not previous:
+                    key = self._precomputed_hash_key(config, project, entity_key)
+                    index = index_by_key.get(key)
+                    if index is None:
+                        index = len(unique_keys)
+                        index_by_key[key] = index
+                        unique_keys.append(key)
+                    previous = entity_key
+                if response_indexes is None and index != position:
+                    response_indexes = list(range(position))
+                if response_indexes is not None:
+                    response_indexes.append(index)
+            index_by_key.clear()
 
-        index_by_key.clear()
         field = self._precomputed_field(feature_service_name)
         client = self._get_client(config)
         iter_rows = getattr(client, "iter_hash_multi_get", client.batch_hash_multi_get)

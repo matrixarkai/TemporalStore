@@ -1927,11 +1927,14 @@ class OnlineStoreTest(unittest.TestCase):
         client = self._install(client=PrecomputedReadClient())
         one = self._entity_key(1)
         two = self._entity_key(2)
-        values = self.store.read_precomputed_vectors(
-            self.config, "ranking", "serving", [one, two, one]
-        )
-
-        self.assertEqual(values, [b"first", None, b"first"])
+        equivalent_one = self._entity_key(1)
+        with mock.patch.object(self.store, "_precomputed_hash_key",
+                               wraps=self.store._precomputed_hash_key) as encode:
+            values = self.store.read_precomputed_vectors(
+                self.config, "ranking", "serving", [one, one, two, equivalent_one, one, one]
+            )
+        self.assertEqual(encode.call_count, 4)
+        self.assertEqual(values, [b"first", b"first", None, b"first", b"first", b"first"])
         self.assertEqual(len(client.shared_reads), 1)
         keys, fields = client.shared_reads[0]
         self.assertEqual(len(keys), 2)
