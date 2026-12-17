@@ -37,9 +37,13 @@ def _command(document):
             if field is not None and field.type == field.TYPE_BYTES:
                 fields[name] = _required_binary(fields[name])
     if "points" in fields:
-        fields["points"] = [{**point, "value": _required_binary(point["value"])} for point in fields["points"]]
+        points = fields["points"]
+        if not isinstance(points, (list, tuple)) or not all(type(point["value"]) is bytes for point in points):
+            fields["points"] = [{**point, "value": _required_binary(point["value"])} for point in points]
     if kind == "set_add_many":
-        fields["members"] = [_required_binary(member) for member in fields["members"]]
+        members = fields["members"]
+        if not isinstance(members, (list, tuple)) or not all(type(member) is bytes for member in members):
+            fields["members"] = [_required_binary(member) for member in members]
     return pb.Command(**{kind: fields})
 
 
