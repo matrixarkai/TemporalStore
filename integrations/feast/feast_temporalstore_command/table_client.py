@@ -3,7 +3,7 @@
 
 import asyncio
 import os
-from itertools import islice
+from itertools import chain, islice
 
 import temporalstore_sdk
 from temporalstore_sdk import (
@@ -218,27 +218,15 @@ class TableFeastClient(TemporalStoreClient):
                 results.extend(await asyncio.to_thread(self._read_projection, group))
             return results
 
-        remaining = enumerate(groups, len(initial))
-        results = _BinaryProjectionRows()
-        out_of_order = {}
-        next_index = 0
+        batches = [None] * len(initial)
 
         async def read_batches(index, group):
-            nonlocal next_index
-            while True:
-                rows = await asyncio.to_thread(self._read_projection, group)
-                if index == next_index:
-                    results.extend(rows)
-                    next_index += 1
-                    while next_index in out_of_order:
-                        results.extend(out_of_order.pop(next_index))
-                        next_index += 1
-                else:
-                    out_of_order[index] = rows
-                upcoming = next(remaining, None)
-                if upcoming is None:
-                    return
-                index, group = upcoming
+            while group is not None:
+                batches[index] = await asyncio.to_thread(self._read_projection, group)
+                group = next(groups, None)
+                if group is not None:
+                    index = len(batches)
+                    batches.append(None)
 
         workers = [asyncio.create_task(read_batches(index, group)) for index, group in enumerate(initial)]
         try:
@@ -248,7 +236,7 @@ class TableFeastClient(TemporalStoreClient):
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
             raise
-        return results
+        return _BinaryProjectionRows(chain.from_iterable(batches))
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
