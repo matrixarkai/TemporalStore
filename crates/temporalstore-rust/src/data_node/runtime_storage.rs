@@ -6932,7 +6932,7 @@ mod page_gate_is_timed {
         assert!(report.status.ok, "{report:?}");
         let stats = runtime.stats();
         assert!(
-            stats.storage_manager_stage_timing.get("pressure_snapshot").map_or(0, |row| row.rounds_executed) >= 1,
+            stats.storage_manager_stage_timing.get("reclaim_page.round.pressure_snapshot").map_or(0, |row| row.rounds_executed) >= 1,
             "CONTROL: the call built no round, so no masked round ran and this proves nothing"
         );
         assert!(
@@ -6959,7 +6959,7 @@ mod page_gate_is_timed {
             runtime
                 .stats()
                 .storage_manager_stage_timing
-                .get("pressure_snapshot")
+                .get("reclaim_page.round.pressure_snapshot")
                 .map_or(0, |row| row.rounds_executed)
         };
         let options = StorageManagerOptions::default();
@@ -7008,7 +7008,7 @@ mod page_gate_is_timed {
 
         assert!(report.status.ok, "{report:?}");
         assert_eq!(step.progress, StageProgress::Idle);
-        assert!(!runtime.stats().storage_manager_stage_timing.contains_key("pressure_snapshot"));
+        assert!(!runtime.stats().storage_manager_stage_timing.contains_key("reclaim_page.round.pressure_snapshot"));
     }
 
     /// A FULLY LIVE COMPRESSED SLAB READS FULLY LIVE. The live tally counts each live block at the
@@ -7127,7 +7127,7 @@ mod page_gate_is_timed {
             runtime
                 .stats()
                 .storage_manager_stage_timing
-                .get("pressure_snapshot")
+                .get("reclaim_page.round.pressure_snapshot")
                 .map_or(0, |row| row.rounds_executed)
         };
         let options = StorageManagerOptions { enable_block_gc: true, ..StorageManagerOptions::default() };
@@ -7221,7 +7221,7 @@ mod page_gate_is_timed {
             runtime
                 .stats()
                 .storage_manager_stage_timing
-                .get("pressure_snapshot")
+                .get("reclaim_page.round.pressure_snapshot")
                 .map_or(0, |row| row.rounds_executed)
         };
         let context = StageContext { options: &options, plan: None };

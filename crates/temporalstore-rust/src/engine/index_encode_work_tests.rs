@@ -130,10 +130,13 @@ fn check_values(engine: &TemporalEngine, count: usize) {
 
 #[test]
 fn existing_level_three_checkpoint_reopens_and_new_compaction_stays_durable() {
+    let _physical = crate::engine::value_once_in_test(false);
     for async_storage in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let engine = open(dir.path(), async_storage);
         seed(&engine, 32);
+        // Seal the source before each pass so both checkpoints follow real relocation.
+        engine.block_store().roll_slab_for_shard(1).unwrap();
         let report = engine.compact_shard_blocks(1).unwrap();
         assert!(report.rewritten_block_refs > 0);
         let path = engine.index_path(1);
@@ -149,6 +152,7 @@ fn existing_level_three_checkpoint_reopens_and_new_compaction_stays_durable() {
         drop(engine);
         let reopened = open(dir.path(), async_storage);
         check_values(&reopened, 32);
+        reopened.block_store().roll_slab_for_shard(1).unwrap();
         assert!(
             reopened
                 .compact_shard_blocks(1)

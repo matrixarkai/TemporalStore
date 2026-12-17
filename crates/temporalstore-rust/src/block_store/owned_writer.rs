@@ -1430,6 +1430,8 @@ impl BlockStore {
         let (writer, _) = self.owned_writer(shard_id)?;
         let mut writer = self.owned_directory.lock_writer(&writer);
         if writer.id().is_some() && !slab_is_at_target(writer.offset(), slab_target_bytes) {
+            // A failed directory sync can leave a new cursor installed but unconfirmed.
+            self.confirm_owned_cursor_if_pending(&mut writer)?;
             return Ok(None);
         }
         self.roll_owned_writer(shard_id, &mut writer).map(Some)
@@ -3680,6 +3682,30 @@ mod tests {
             assert_eq!(reopened.read(&owned).unwrap(), b"owned");
             assert_eq!(reopened.read(&legacy).unwrap(), b"legacy");
         }
+    }
+
+    #[test]
+    fn prepare_retries_the_cursor_barrier_before_reporting_room() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let first = store.append_block_of_object_for_shard(7, b"before", None, None, 0).unwrap();
+        store.sync_durable().unwrap();
+        let before = store.active_block_slab_ids();
+
+        FAIL_CURSOR_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        assert!(store.roll_slab_for_shard(7).is_err());
+        let active = store.active_block_slab_ids();
+        let pending = *active.difference(&before).next().unwrap();
+        FAIL_CURSOR_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        assert!(store.prepare_next_slab_for_shard(7, u64::MAX).is_err());
+        assert!(matches!(store.capture_slab_read(pending), Err(BlockStoreError::SlabReadUnavailable { .. })));
+
+        assert!(store.prepare_next_slab_for_shard(7, u64::MAX).unwrap().is_none());
+        store.capture_slab_read(pending).unwrap();
+        assert!(!store.active_block_slab_ids().contains(&first.block_slab_id()));
+        let reopened = store.reopen_adopting_for_test();
+        assert_eq!(reopened.read(&first).unwrap(), b"before");
+        assert!(reopened.active_block_slab_ids().contains(&pending));
     }
 
     #[test]
