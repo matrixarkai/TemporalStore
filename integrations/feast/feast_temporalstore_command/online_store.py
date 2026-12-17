@@ -92,6 +92,15 @@ _VECTOR_BYTES_TAG = (_VECTOR_BYTES_FIELD << 3) | 2
 def _decode_precomputed_vector(raw: bytes) -> Optional[bytes]:
     # Vectors written here contain one bytes field. Copy its payload directly.
     if raw and raw[0] == _VECTOR_BYTES_TAG:
+        length = len(raw)
+        if length >= 2:
+            first = raw[1]
+            if first < 0x80:
+                if first == length - 2:
+                    return raw[2:]
+            elif length >= 3 and raw[2] < 0x80:
+                if ((raw[2] << 7) | (first & 0x7f)) == length - 3:
+                    return raw[3:]
         reader = _Reader(raw, 1)
         try:
             start, end = reader.span()
