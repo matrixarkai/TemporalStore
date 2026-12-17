@@ -14,6 +14,7 @@ service TemporalStoreService {
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
   rpc BatchHashTimestampSet(HashBatchTimestampRequest) returns (BatchExecuteResponse);
+  rpc BatchDelete(CompactDeleteBatchRequest) returns (BatchExecuteResponse);
   rpc OpenTable(OpenTableRequest) returns (OpenTableResponse);
   rpc SyncTopology(SyncTopologyRequest) returns (SyncTopologyResponse);
   rpc GetClientPreflight(ClientPreflightRequest) returns (ClientPreflightResponse);
@@ -301,6 +302,21 @@ message SharedHashBatchSetRequest {
   repeated HashBatchSetRow rows = 3;
   optional uint64 ttl_ms = 4;
   optional uint64 load_version = 5;
+}
+
+// Dictionary entries are shared by all deletes in a shard request.
+message CompactDeleteBatchRequest {
+  uint64 shard_id = 1;
+  repeated string parts = 2;
+  repeated CompactDelete rows = 3;
+  optional uint64 load_version = 4;
+}
+
+message CompactDelete {
+  // Join these parts with a literal colon to recover the exact key.
+  repeated uint32 key_parts = 1;
+  // Presence selects HashDelete. Otherwise this row is a FeatureDelete.
+  optional uint32 hash_field = 2;
 }
 
 // The outcome of a write batch: how many rows landed and which ones were refused.

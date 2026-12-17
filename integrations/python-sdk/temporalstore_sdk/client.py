@@ -74,6 +74,7 @@ class CommandClient:
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
         self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
+        self._compact_delete = getattr(self._service, "BatchDelete", None)
 
     def execute(
         self, shard_id: int, command: pb.Command, *, load_version: Optional[int] = None,
@@ -172,10 +173,47 @@ class CommandClient:
               or error.details() != "expanded hash projection is too large"):
             raise error
 
+    def _prepare_compact_delete(self, shard_id, commands, load_version):
+        call = self._compact_delete
+        if call is None or len(commands) < 8 or not isinstance(commands[0], pb.Command):
+            return None, None
+        if commands[0].WhichOneof("kind") not in ("hash_delete", "feature_delete"):
+            return None, None
+        parts = {}
+        request = pb.CompactDeleteBatchRequest(shard_id=shard_id, load_version=load_version)
+        legacy_lower_bound = 0
+        for command in commands:
+            if not isinstance(command, pb.Command):
+                return None, None
+            kind = command.WhichOneof("kind")
+            if kind == "feature_delete":
+                key = command.feature_delete.key
+                key_parts = key.rsplit(":", 2)
+                legacy_lower_bound += len(key)
+                field = None
+            elif kind == "hash_delete":
+                delete = command.hash_delete
+                key_parts = (delete.key,)
+                legacy_lower_bound += len(delete.key) + len(delete.field)
+                field = parts.setdefault(delete.field, len(parts))
+            else:
+                return None, None
+            request.rows.add(
+                key_parts=[parts.setdefault(part, len(parts)) for part in key_parts],
+                hash_field=field,
+            )
+        request.parts.extend(parts)
+        # UTF-8 payloads and protobuf framing can only add to this bound.
+        if request.ByteSize() >= legacy_lower_bound:
+            return None, None
+        return ("_compact_delete", call, "expanded delete batch is too large"), request
+
     def _prepare_shared_write(self, shard_id, commands, load_version):
-        if len(commands) < 2 or not isinstance(commands[0], HashWrite):
+        if len(commands) < 2:
             return None, None
         first = commands[0]
+        if not isinstance(first, HashWrite):
+            return self._prepare_compact_delete(shard_id, commands, load_version)
         timestamp_field = first.timestamp_field
         if timestamp_field is None:
             method = "_shared_hash_write"
@@ -196,7 +234,7 @@ class CommandClient:
             shard_id=shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
             load_version=load_version, rows=[command.row for command in commands], **options,
         )
-        return (method, call), request
+        return (method, call, "expanded hash write metadata is too large"), request
 
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
@@ -212,12 +250,15 @@ class CommandClient:
             except grpc.RpcError as error:
                 self._projection_fallback(error, load_version)
             timeout = max(0.0, deadline - monotonic())
-        elif (self._shared_hash_write is not None or self._shared_timestamp_write is not None) and not borrowed_load:
+        elif not borrowed_load and (
+            self._shared_hash_write is not None or self._shared_timestamp_write is not None
+            or self._compact_delete is not None
+        ):
             if not isinstance(commands, list):
                 commands = list(commands)
             write_rpc, request = self._prepare_shared_write(shard_id, commands, load_version)
             if write_rpc is not None:
-                method, shared_write = write_rpc
+                method, shared_write, size_error = write_rpc
                 deadline = monotonic() + timeout
                 try:
                     return shared_write(request, timeout=timeout)
@@ -226,7 +267,7 @@ class CommandClient:
                     if error.code() == grpc.StatusCode.UNIMPLEMENTED:
                         setattr(self, method, None)
                     elif (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
-                          or error.details() != "expanded hash write metadata is too large"):
+                          or error.details() != size_error):
                         raise
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
