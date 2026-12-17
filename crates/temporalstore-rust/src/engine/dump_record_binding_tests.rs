@@ -24,6 +24,36 @@ fn source(root: &std::path::Path) -> TemporalEngine {
 }
 
 #[test]
+fn a_single_outcome_does_not_build_address_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = source(dir.path());
+    let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+    let mut item = records.iter().find_map(|(_, record)| match record.outcomes.as_slice() {
+        [item] if item.kind == "string" && item.object_key == "record-a" => Some(item.clone()),
+        _ => None,
+    }).expect("the String write must emit one outcome");
+    let locator = live_block_key(&item.resolved_address().unwrap());
+    let elsewhere = (locator.0, locator.1, locator.2.saturating_add(1));
+    {
+        let index = OutcomesByAddress::of(std::slice::from_ref(&item));
+        assert_eq!(index.at(&locator).collect::<Vec<_>>(), vec![&item]);
+        assert_eq!(index.at(&elsewhere).count(), 0);
+        assert!(index.locators.capacity() == 0 && index.by_locator.capacity() == 0
+            && index.list_by_name.capacity() == 0);
+        assert_eq!(index.list_named("record-a", None).count(), 0);
+    }
+    item.kind = "list".into();
+    item.element_name = Some("7".into());
+    let index = OutcomesByAddress::of(std::slice::from_ref(&item));
+    assert_eq!(index.list_named("record-a", Some("7")).collect::<Vec<_>>(), vec![(&item, Some(locator))]);
+    assert_eq!(index.list_named("record-a", Some("8")).count(), 0);
+    let duplicated = [item.clone(), item];
+    let index = OutcomesByAddress::of(&duplicated);
+    assert_eq!(index.at(&locator).count(), 2);
+    assert_eq!(index.list_named("record-a", Some("7")).count(), 2);
+}
+
+#[test]
 fn record_bindings_verify_real_frames_without_export_digests() {
     let dir = tempfile::tempdir().unwrap();
     let engine = source(dir.path());
