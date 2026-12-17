@@ -1,0 +1,25 @@
+name: Feast projected TTL renderer benchmark
+on:
+  push:
+    branches: [codex/benchmark-feast-projected-ttl]
+permissions:
+  contents: read
+jobs:
+  renderer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Feast
+        run: python -m pip install 'feast==0.69.0'
+      - name: Run paired renderer benchmark
+        run: PYTHONPATH=integrations/feast python .github/feast-projected-ttl-benchmark.py | tee feast-projected-ttl-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feast-projected-ttl-results
+          path: feast-projected-ttl-results.json
