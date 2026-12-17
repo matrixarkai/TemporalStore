@@ -2968,6 +2968,7 @@ class OnlineStoreTest(unittest.TestCase):
         ])
 
     def test_projected_response_matches_feast_columns_and_status_counts(self):
+        from feast_temporalstore_command.client import _BinaryProjectionRows
         from types import SimpleNamespace
         from google.protobuf.timestamp_pb2 import Timestamp
         from feast import utils
@@ -2981,7 +2982,8 @@ class OnlineStoreTest(unittest.TestCase):
         values = [Value(int64_val=-3), Value(bytes_val=b"\x00payload"), Value(string_val=""),
                   Value(bool_val=False), Value(double_val=float("nan")), Value(int64_list_val={"val": [1, -2, 0]})]
         encoded = [value.SerializeToString() + b"\xa0\x06\x01" for value in values]
-        for feature_names, positions in (([f"f{i}" for i in range(6)], [2, 0, 5, 1, 4, 3, 6]),
+        for feature_names, positions in (([f"f{i}" for i in range(6)], list(range(7))),
+                                         ([f"f{i}" for i in range(6)], [2, 0, 5, 1, 4, 3, 6]),
                                          (["f", "other", "f"], [1, 0, 1, 6]),
                                          (["f", "other", "f", "other", "f"], [1, 0, 1, 0, 1, 6]), ([], [6])):
             fields = feature_names + ["timestamp"]
@@ -2989,6 +2991,8 @@ class OnlineStoreTest(unittest.TestCase):
                 rows = [encoded + [stamp], [None] * 7, [b""] * 7, encoded + [b""]]
                 if legacy:
                     rows = [[encode_bytes(value) if value is not None else None for value in row] for row in rows]
+                else:
+                    rows = _BinaryProjectionRows(rows)
                 for indexes in ([[2, 0], [1], [], [4]], [[0, 1], [1], [2], [2, 4]]):
                     for full_names in (False, True):
                         for version_metadata in (False, True):

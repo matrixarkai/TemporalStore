@@ -123,6 +123,12 @@ def _json_command(command: Dict[str, Any], history_base64_json: bool = False) ->
     return encoded
 
 
+class _BinaryProjectionRows(list):
+    """Projection rows decoded to bytes or None by the transport."""
+
+    __slots__ = ()
+
+
 class TemporalStoreClient:
     """A keep-alive HTTP client for one TemporalStore data node.
 
@@ -364,6 +370,8 @@ class TemporalStoreClient:
             results.extend(self._batch_once_json(chunk, body))
         return results
 
+    _projection_rows_type = list
+
     def batch_hash_multi_get(
         self, keys: List[str], fields: List[str]
     ) -> List[List[Any]]:
@@ -374,7 +382,7 @@ class TemporalStoreClient:
         command. A node without the shared-field route falls back once to
         established command batches.
         """
-        return list(self._iter_shared_hash_reads(keys, fields))
+        return self._projection_rows_type(self._iter_shared_hash_reads(keys, fields))
 
     def iter_hash_multi_get(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
         """Yield validated rows in request order, retaining one decoded batch."""
