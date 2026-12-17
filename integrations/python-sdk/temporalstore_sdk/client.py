@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blocking gRPC transport for one TemporalStore endpoint."""
 
+from time import monotonic
 from typing import Iterable, Optional
 
 import grpc
@@ -48,6 +49,8 @@ class CommandClient:
         self._timeout = timeout_seconds
         self._raw_batch = {}
         self._borrowed_load = {}
+        self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
+        self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
 
     def execute(
         self, shard_id: int, command: pb.Command, *, load_version: Optional[int] = None,
@@ -77,7 +80,8 @@ class CommandClient:
             if checked:
                 request.load_version = load_version
             return call, request
-        commands = list(commands)
+        if not isinstance(commands, list):
+            commands = list(commands)
         if any(isinstance(command, CacheInsert) for command in commands):
             checked = load_version is not None
             call = self._raw_batch.get(checked)
@@ -101,8 +105,41 @@ class CommandClient:
         load_version: Optional[int] = None, timeout_seconds: Optional[float] = None,
         borrowed_load: bool = False,
     ) -> pb.BatchExecuteResponse | LoadBatch:
-        call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        checked = load_version is not None
+        compact = self._checked_hash_projection if checked else self._hash_projection
+        if compact is not None and not borrowed_load:
+            if not isinstance(commands, list):
+                commands = list(commands)
+            if len(commands) > 1 and isinstance(commands[0], pb.Command) and commands[0].HasField("hash_multi_get"):
+                fields = commands[0].hash_multi_get.fields
+                keys = []
+                for command in commands:
+                    if (not isinstance(command, pb.Command) or not command.HasField("hash_multi_get")
+                            or command.hash_multi_get.fields != fields):
+                        break
+                    keys.append(command.hash_multi_get.key)
+                else:
+                    if checked:
+                        request = pb.CheckedHashBatchGetRequest(
+                            shard_id=shard_id, load_version=load_version, keys=keys, fields=fields,
+                        )
+                    else:
+                        request = pb.HashBatchGetRequest(shard_id=shard_id, keys=keys, fields=fields)
+                    deadline = monotonic() + timeout
+                    try:
+                        return compact(request, timeout=timeout)
+                    except grpc.RpcError as error:
+                        if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                            if checked:
+                                self._checked_hash_projection = None
+                            else:
+                                self._hash_projection = None
+                        elif (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                              or error.details() != "expanded hash projection is too large"):
+                            raise
+                    timeout = max(0.0, deadline - monotonic())
+        call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         return call(request, timeout=timeout)
 
     def _start_batch(self, shard_id, commands, *, load_version, timeout_seconds=None, borrowed_load=False):
