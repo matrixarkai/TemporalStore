@@ -13,6 +13,7 @@ service TemporalStoreService {
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
+  rpc BatchHashTimestampSet(HashBatchTimestampRequest) returns (BatchExecuteResponse);
   rpc OpenTable(OpenTableRequest) returns (OpenTableResponse);
   rpc SyncTopology(SyncTopologyRequest) returns (SyncTopologyResponse);
   rpc GetClientPreflight(ClientPreflightRequest) returns (ClientPreflightResponse);
@@ -323,6 +324,7 @@ message HashBatchTimestampRequest {
   string timestamp_field = 3;
   optional uint64 ttl_ms = 4;
   repeated HashBatchTimestampRow rows = 5;
+  optional uint64 load_version = 6;
 }
 
 // A conditional write batch also counts the rows it left alone because the stored timestamp

@@ -21,6 +21,7 @@ def get(key):
 class TableClientTest(unittest.TestCase):
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
         compact_calls = []
+        timestamp_calls = []
         legacy_calls = []
 
         class DataShard(TemporalStoreServiceServicer):
@@ -30,6 +31,12 @@ class TableClientTest(unittest.TestCase):
                     context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
                 if request.shard_id == 75:
                     context.abort(grpc.StatusCode.UNAVAILABLE, "write outcome unknown")
+                return commands.BatchExecuteResponse(status=commands.Status(ok=True))
+
+            def BatchHashTimestampSet(self, request, context):
+                timestamp_calls.append(request)
+                if request.shard_id == 74:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old timestamp RPC")
                 return commands.BatchExecuteResponse(status=commands.Status(ok=True))
 
             def BatchExecuteChecked(self, request, context):
@@ -78,6 +85,31 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual(len(compact_calls), 3)
             self.assertEqual(len(legacy_calls), 2)
             self.assertEqual(list(legacy_calls[0].commands), writes)
+
+            guarded = [
+                HashWrite(fields, commands.HashBatchTimestampRow(
+                    key=write.hash_multi_set_with_ttl.key,
+                    timestamp_seconds=-1, timestamp_nanos=50,
+                    values=[entry.value for entry in entries],
+                ), 0, "_ts") for write in writes
+            ]
+            self.assertTrue(client.batch_execute(73, guarded, load_version=0).status.ok)
+            guarded_request, = timestamp_calls
+            self.assertTrue(guarded_request.HasField("load_version"))
+            self.assertTrue(guarded_request.HasField("ttl_ms"))
+            self.assertEqual((guarded_request.load_version, guarded_request.ttl_ms), (0, 0))
+            self.assertEqual(guarded_request.timestamp_field, "_ts")
+            self.assertEqual(
+                [(row.key, row.timestamp_seconds, row.timestamp_nanos) for row in guarded_request.rows],
+                [("b", -1, 50), ("a", -1, 50)],
+            )
+            for _ in range(2):
+                self.assertTrue(client.batch_execute(74, guarded, load_version=0).status.ok)
+            self.assertEqual(len(timestamp_calls), 2)
+            fallback = legacy_calls[-1].commands[0].hash_multi_set_if_timestamp_older
+            self.assertTrue(fallback.HasField("ttl_ms"))
+            self.assertEqual((fallback.timestamp_field, fallback.timestamp_seconds, fallback.ttl_ms),
+                             ("_ts", -1, 0))
 
     def test_parallel_shared_projections_keep_shard_versions_and_fall_back_independently(self):
         both_started = Barrier(2, timeout=5)

@@ -339,6 +339,29 @@ impl TemporalStoreTonicAdapter {
     }
 }
 
+fn check_shared_hash_write_shape(
+    fields: &[String],
+    row_count: usize,
+    mut value_counts: impl Iterator<Item = usize>,
+    extra_row_bytes: usize,
+) -> Result<(), TonicStatus> {
+    if value_counts.any(|count| count != fields.len()) {
+        return Err(TonicStatus::invalid_argument("hash write rows must match the shared fields"));
+    }
+    const MAX_EXPANDED_HASH_WRITE_METADATA: usize = 32 * 1024 * 1024;
+    let row_overhead = fields.iter().fold(
+        std::mem::size_of::<types::Command>().saturating_add(extra_row_bytes),
+        |size, field| {
+            size.saturating_add(field.len())
+                .saturating_add(std::mem::size_of::<(String, Vec<u8>)>())
+        },
+    );
+    if row_overhead.saturating_mul(row_count) > MAX_EXPANDED_HASH_WRITE_METADATA {
+        return Err(TonicStatus::resource_exhausted("expanded hash write metadata is too large"));
+    }
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTonicAdapter {
     async fn execute(
@@ -406,20 +429,12 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         request: Request<v1::SharedHashBatchSetRequest>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let request = request.into_inner();
-        if request.rows.iter().any(|row| row.values.len() != request.fields.len()) {
-            return Err(TonicStatus::invalid_argument("hash write rows must match the shared fields"));
-        }
-        const MAX_EXPANDED_HASH_WRITE_METADATA: usize = 32 * 1024 * 1024;
-        let row_overhead = request.fields.iter().fold(
-            std::mem::size_of::<types::Command>(),
-            |size, field| {
-                size.saturating_add(field.len())
-                    .saturating_add(std::mem::size_of::<(String, Vec<u8>)>())
-            },
-        );
-        if row_overhead.saturating_mul(request.rows.len()) > MAX_EXPANDED_HASH_WRITE_METADATA {
-            return Err(TonicStatus::resource_exhausted("expanded hash write metadata is too large"));
-        }
+        check_shared_hash_write_shape(
+            &request.fields,
+            request.rows.len(),
+            request.rows.iter().map(|row| row.values.len()),
+            0,
+        )?;
         let version = request.load_version;
         self.execute_batch_with(move || {
             let commands = request.rows.into_iter().map(|row| {
@@ -427,6 +442,33 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 match request.ttl_ms {
                     Some(ttl_ms) => types::Command::HashMultiSetWithTtl { key: row.key, entries, ttl_ms },
                     None => types::Command::HashMultiSet { key: row.key, entries },
+                }
+            }).collect();
+            types::BatchExecuteRequest { shard_id: request.shard_id, commands }
+        }, version).await
+    }
+
+    async fn batch_hash_timestamp_set(
+        &self,
+        request: Request<v1::HashBatchTimestampRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        check_shared_hash_write_shape(
+            &request.fields,
+            request.rows.len(),
+            request.rows.iter().map(|row| row.values.len()),
+            request.timestamp_field.len(),
+        )?;
+        let version = request.load_version;
+        self.execute_batch_with(move || {
+            let commands = request.rows.into_iter().map(|row| {
+                types::Command::HashMultiSetIfTimestampOlder {
+                    key: row.key,
+                    timestamp_field: request.timestamp_field.clone(),
+                    timestamp_seconds: row.timestamp_seconds,
+                    timestamp_nanos: row.timestamp_nanos,
+                    ttl_ms: request.ttl_ms,
+                    entries: request.fields.iter().cloned().zip(row.values).collect(),
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
