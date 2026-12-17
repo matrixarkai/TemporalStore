@@ -480,6 +480,27 @@ class ClientProtocolTest(unittest.TestCase):
         self.assertIsNone(client._bounded_body(build, 1))
         self.assertEqual(len(built), 2)
 
+    def test_wide_rows_keep_chunk_limits_and_wire_bytes(self):
+        client = TemporalStoreClient(max_batch_request_bytes=2200)
+        rows = [(f"entity-{i}", [b"x" * 1024]) for i in range(5)]
+        timestamp_rows = [(key, -1, 7, values) for key, values in rows]
+        fields = ["value"]
+        for batches, encode in (
+            (client._shared_field_write_batches(fields, rows, 6000, 300),
+             lambda chunk: _wire.encode_set_request(
+                 client.shard_id, fields, (_wire.encode_set_row(*row) for row in chunk), 300,
+             )),
+            (client._shared_timestamp_write_batches(fields, "_ts", timestamp_rows, 6000, 300),
+             lambda chunk: _wire.encode_timestamp_request(
+                 client.shard_id, fields, "_ts", (_wire.encode_timestamp_row(*row) for row in chunk), 300,
+             )),
+        ):
+            batches = list(batches)
+            self.assertEqual([len(chunk) for chunk, _ in batches], [2, 2, 1])
+            for chunk, body in batches:
+                self.assertLessEqual(len(body), 2200)
+                self.assertEqual(body, encode(chunk))
+
     def test_shared_batch_fast_path_keeps_the_encoded_byte_limit(self):
         client = TemporalStoreClient(
             max_batch_commands=4,
@@ -798,6 +819,23 @@ class ClientProtocolTest(unittest.TestCase):
             [document["commands"][0]["key"] for _path, document in client.sent],
             ["a", "b"],
         )
+
+    def test_write_fallback_reuses_a_compatible_request_body(self):
+        client = TemporalStoreClient(max_batch_commands=2, max_write_batch_commands=3)
+        client._post_encoded = mock.Mock(side_effect=TemporalStoreCommandError("http_404", "not found"))
+        client._batch_once_json = mock.Mock()
+        commands = [{"kind": "common_delete", "key": key} for key in ("one", "two")]
+        with mock.patch.object(client, "_encoded_batches", wraps=client._encoded_batches) as encode:
+            client.batch_write(commands)
+            self.assertEqual(encode.call_count, 1)
+        self.assertIs(client._post_encoded.call_args.args[1], client._batch_once_json.call_args.args[1])
+
+        client._batch_once_json.reset_mock()
+        with mock.patch.object(client, "_encoded_batches", wraps=client._encoded_batches) as encode:
+            client.batch_write([*commands, {"kind": "common_delete", "key": "three"}])
+            self.assertEqual(encode.call_count, 1)
+        self.assertEqual([len(call.args[0]) for call in client._batch_once_json.call_args_list], [2, 1])
+        self.assertEqual(client._post_encoded.call_count, 1)
 
     def test_compact_write_surfaces_an_indexed_command_error(self):
         client = RecordingClient(
@@ -1896,6 +1934,20 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertTrue(all(key.endswith(":serving") for key in keys))
         self.assertEqual(fields, ["__precomputed__ranking:vector"])
 
+    def test_precomputed_vector_decode_preserves_protobuf_oneof_semantics(self):
+        from google.protobuf.message import DecodeError
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+        from feast_temporalstore_command.online_store import _decode_precomputed_vector
+
+        encoded = ValueProto(bytes_val=b"vector").SerializeToString()
+        other = ValueProto(int64_val=5).SerializeToString()
+        self.assertEqual(_decode_precomputed_vector(ValueProto(bytes_val=b"").SerializeToString()), b"")
+        self.assertEqual(_decode_precomputed_vector(other + encoded), b"vector")
+        self.assertIsNone(_decode_precomputed_vector(encoded + other))
+        self.assertIsNone(_decode_precomputed_vector(b""))
+        with self.assertRaises(DecodeError):
+            _decode_precomputed_vector(encoded[:-1])
+
     def test_repeated_entity_writes_share_one_timestamp_read(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
@@ -2236,6 +2288,32 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(specs[0][3], 3)
         self.assertIs(specs[0][4], entity_keys)
 
+    def test_grouped_views_share_reordered_entity_keys(self):
+        from types import SimpleNamespace
+
+        other = SimpleNamespace(name="other", entities=["other_entity"],
+                                projection=SimpleNamespace(join_key_map={}))
+        one, two = self._entity_key(1), self._entity_key(2)
+        with mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_unique_entities",
+            side_effect=[([], [[0, 2], [1]], 3), ([], [[0], [1, 2]], 3)],
+        ), mock.patch(
+            "feast_temporalstore_command.online_store.utils._get_entity_key_protos",
+            side_effect=[[one, two], [two, one]],
+        ), mock.patch.object(self.store, "_view_name", side_effect=["stats", "other"]):
+            plans = list(self.store._grouped_read_plans(
+                self.config, [(self.view, ["trips"]), (other, ["rating"])], {}, {},
+            ))
+        self.assertEqual(len(plans), 1)
+        keys, fields, specs, layouts = plans[0]
+        self.assertEqual(keys, [self.store._entity_hash_key(self.config, key) for key in (one, two)])
+        self.assertEqual(fields, ["stats:trips", "_ts:stats", "other:rating", "_ts:other"])
+        self.assertEqual(specs[1][2], [[1, 2], [0]])
+        self.assertEqual(layouts, [(["trips"], [0, 1]), (["rating"], [2, 3])])
+        separate = (_wire.encode_get_request(1, keys, fields[:2]),
+                    _wire.encode_get_request(1, keys[::-1], fields[2:]))
+        self.assertLess(len(_wire.encode_get_request(1, keys, fields)), sum(map(len, separate)))
+
     def test_projection_cache_preserves_order_and_bounds_admission(self):
         from feast_temporalstore_command.online_store import _cached_view_projection, _view_projection
 
@@ -2393,12 +2471,35 @@ class OnlineStoreTest(unittest.TestCase):
         kinds = [c["kind"] for c in client.sent[0][1]["commands"]]
         self.assertEqual(kinds, ["hash_multi_set", "feature_append", "feature_append"])
         append = client.sent[0][1]["commands"][1]
-        # FeaturePoint.value has no base64 annotation; it must go out as a list
-        # of integers or the node refuses it.
+        # The default still supports nodes requiring legacy decimal arrays.
         self.assertIsInstance(append["points"][0]["value"], list)
         numeric = client.sent[0][1]["commands"][2]
         self.assertTrue(numeric["key"].startswith("fa:"))
         self.assertEqual(bytes(numeric["points"][0]["value"]), b"1")
+
+    def test_history_base64_encoding_preserves_small_and_large_points(self):
+        from feast_temporalstore_command.client import _json_command, decode_bytes
+
+        binary = bytes(range(128))
+        command = {"kind": "feature_append", "key": "history", "points": [
+            {"timestamp_ms": 1, "value": b"9"},
+            {"timestamp_ms": 2, "value": binary},
+        ]}
+        points = _json_command(command, history_base64_json=True)["points"]
+        self.assertEqual(points[0]["value"], [57])
+        self.assertIsInstance(points[1]["value"], str)
+        self.assertEqual(decode_bytes(points[1]["value"]), binary)
+        self.assertEqual(command["points"][1]["value"], binary)
+
+    def test_batched_tracking_deduplicates_and_bounds_members_per_command(self):
+        self.config.online_store.batch_teardown_tracking = True
+        keys = [f"entity:{index}" for index in range(1025)]
+        with mock.patch.object(self.store, "_teardown_shard_key", return_value="tracking"):
+            commands = list(self.store._tracking_commands(self.config, "view", [*keys, keys[0]]))
+        self.assertEqual(commands, [
+            {"kind": "set_add_many", "key": "tracking", "members": [key.encode() for key in keys[:-1]]},
+            {"kind": "set_add", "key": "tracking", "member": keys[-1].encode()},
+        ])
 
     def test_history_ttl_is_carried_by_each_append_without_extra_commands(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
@@ -2577,22 +2678,31 @@ class OnlineStoreTest(unittest.TestCase):
             [
                 {
                     "status": {"ok": True, "code": "ok", "message": ""},
-                    "responses": [ok({"kind": "aggregate", "value": 13})],
+                    "responses": [
+                        ok({"kind": "aggregate", "value": 13}),
+                        ok({"kind": "aggregate", "value": 7}),
+                        ok({"kind": "aggregate", "value": 3}),
+                    ],
                 }
             ]
         )
         key = self._entity_key(1)
         query = (key, "trips", 1, 100, "sum", None)
 
-        values = self.store.query_feature_aggregates(
-            self.config,
-            self.view,
-            [query, query, query],
-        )
+        with mock.patch.object(self.store, "_entity_key_hex", wraps=self.store._entity_key_hex) as encode_key:
+            values = self.store.query_feature_aggregates(
+                self.config,
+                self.view,
+                [query, query, (key, "trips", 1, 100, "avg", None),
+                 (key, "trips", 1, 100, "AVERAGE", None),
+                 (key, "trips", 1, 100, "events", None), (key, "trips", 1, 100, "count", None)],
+            )
 
-        self.assertEqual(values, [13, 13, 13])
+        self.assertEqual(encode_key.call_count, 1)
+        self.assertEqual(values, [13, 13, 7, 7, 3, 3])
         self.assertEqual(len(client.sent), 1)
-        self.assertEqual(len(client.sent[0][1]["commands"]), 1)
+        self.assertEqual([cmd["aggregator"] for cmd in client.sent[0][1]["commands"]],
+                         ["sum", "avg", "count"])
 
     def test_list_history_keeps_original_value_without_numeric_projection(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
@@ -2658,8 +2768,8 @@ class OnlineStoreTest(unittest.TestCase):
         )
         field_deletes, history_deletes, key_deletes = [], [], []
         for path, document in client.sent:
-            self.assertEqual(path, "/batch_execute")
             for command in document["commands"]:
+                self.assertEqual(path, "/batch_execute" if command["kind"] == "set_scan" else "/batch_write")
                 if command["kind"] == "hash_delete":
                     field_deletes.append((command["key"], command["field"]))
                 elif command["kind"] == "feature_delete":

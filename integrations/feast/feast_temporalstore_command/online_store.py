@@ -69,9 +69,11 @@ from feast.infra.online_stores.online_store import OnlineStore
 from feast.infra.supported_async_methods import SupportedAsyncMethods
 from feast.protos.feast.types.EntityKey_pb2 import EntityKey as EntityKeyProto
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto, ValueType
+
 from feast.repo_config import FeastConfigBaseModel
 from feast.types import Int32, Int64
 
+from ._wire import WireError, _Reader
 from .client import TemporalStoreClient, decode_bytes
 from .projected_response import populate_projected_response
 
@@ -81,6 +83,24 @@ __all__ = ["TemporalStoreCommandOnlineStoreConfig", "TemporalStoreCommandOnlineS
 
 _FULL_CLASS_PATH = "feast_temporalstore_command.TemporalStoreCommandOnlineStore"
 _TEARDOWN_TRACKING_SHARDS = 1024
+_MAX_TRACKING_MEMBERS = 1024  # TemporalStore SetAddMany limit.
+_VECTOR_BYTES_TAG = (ValueProto.DESCRIPTOR.fields_by_name["bytes_val"].number << 3) | 2
+
+
+def _decode_precomputed_vector(raw: bytes) -> Optional[bytes]:
+    # Vectors written here contain one bytes field. Copy its payload directly.
+    if raw and raw[0] == _VECTOR_BYTES_TAG:
+        reader = _Reader(raw, 1)
+        try:
+            start, end = reader.span()
+        except WireError:
+            pass
+        else:
+            if start <= 5 and end == len(raw):
+                return raw[start:end]
+    # Preserve protobuf oneof and error semantics for other stored shapes.
+    value = ValueProto.FromString(raw)
+    return value.bytes_val if value.HasField("bytes_val") else None
 
 _NO_VECTOR_SEARCH = (
     "TemporalStore's online store does not serve vector or document retrieval. It "
@@ -187,6 +207,12 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
     series, reducing write and storage cost for write-heavy history workloads.
     """
 
+    history_base64_json: bool = False
+    """Encode larger HTTP history points as base64 on nodes that accept it."""
+
+    batch_teardown_tracking: bool = False
+    """Group tracked entity keys when the node supports SetAddMany."""
+
     track_keys_for_teardown: bool = False
     """Record each written entity key in a per-view set so teardown can find it.
 
@@ -290,6 +316,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         )
         routing = (online_config.meta_url, online_config.namespace, online_config.table_name)
         connection_signature = signature + routing if online_config.meta_url else signature
+        if not online_config.meta_url and online_config.history_base64_json:
+            connection_signature += (online_config.history_base64_json,)
         # Rebuild on a config change rather than handing back a client pointed
         # at the previous node: a cached client that outlives its config reads
         # the wrong store and still answers.
@@ -301,7 +329,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
                 client = TableFeastClient(*routing, *signature)
             else:
-                client = TemporalStoreClient(*signature)
+                client = TemporalStoreClient(*signature, history_base64_json=online_config.history_base64_json)
             if self._client is not None:
                 self._client.close()
             self._client = client
@@ -346,6 +374,18 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     def _entity_hash_key(cls, config: RepoConfig, entity_key: EntityKeyProto) -> str:
         return f"{cls._entity_key_hex(config, entity_key)}:{config.project}"
 
+    @staticmethod
+    def _write_entity_keys(config, data, encode):
+        keys = []
+        previous = None
+        for row in data:
+            entity = row[0]
+            if not keys or entity is not previous:
+                key = encode(config, entity)
+                previous = entity
+            keys.append(key)
+        return keys
+
     # -- writes --------------------------------------------------------------
 
     def online_write_batch(
@@ -372,12 +412,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         entity_key_hexes: List[str] = []
         if online_config.write_feature_history:
-            entity_key_hexes = [self._entity_key_hex(config, row[0]) for row in data]
+            entity_key_hexes = self._write_entity_keys(config, data, self._entity_key_hex)
             hash_keys = [
                 f"{entity_key_hex}:{config.project}" for entity_key_hex in entity_key_hexes
             ]
         else:
-            hash_keys = [self._entity_hash_key(config, row[0]) for row in data]
+            hash_keys = self._write_entity_keys(config, data, self._entity_hash_key)
 
         defer_stored_dedup = (
             not online_config.skip_dedup
@@ -409,14 +449,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         latest_timestamps: Dict[str, Timestamp] = {}
         latest_values: Dict[str, Dict[str, ValueProto]] = {}
-        latest_serialized_values: Dict[
-            str, List[Tuple[str, ValueProto, bytes]]
-        ] = {}
+        latest_serialized_values: Dict[str, Tuple[Tuple[str, ...], List[bytes]]] = {}
         history_points: Dict[str, List[Dict[str, Any]]] = {}
         numeric_points: Dict[str, List[Dict[str, Any]]] = {}
         written = 0
         skipped = 0
-        tracked_keys: List[str] = []
         previous_timestamp: Optional[datetime] = None
         previous_proto_ts: Optional[Timestamp] = None
 
@@ -457,13 +494,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
             if online_config.write_feature_history:
                 entity_key_hex = entity_key_hexes[index]
-                serialized_values = [
-                    (feature_name, value, value.SerializeToString())
-                    for feature_name, value in values.items()
-                ]
-                latest_serialized_values[hash_key] = serialized_values
+                serialized_values = []
+                latest_serialized_values[hash_key] = (tuple(values), serialized_values)
                 timestamp_ms = proto_ts.seconds * 1000 + proto_ts.nanos // 1_000_000
-                for feature_name, value, serialized_value in serialized_values:
+                for feature_name, value in values.items():
+                    serialized_value = value.SerializeToString()
+                    serialized_values.append(serialized_value)
                     history_key = self._history_key_from_hex(
                         config, view_name, entity_key_hex, feature_name
                     )
@@ -473,11 +509,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             "value": serialized_value,
                         }
                     )
+                    if online_config.compact_numeric_history:
+                        continue
                     numeric_field = value.WhichOneof("val")
-                    if (
-                        numeric_field in ("int32_val", "int64_val")
-                        and not online_config.compact_numeric_history
-                    ):
+                    if numeric_field in ("int32_val", "int64_val"):
                         aggregate_key = self._aggregate_key_from_hex(
                             config, view_name, entity_key_hex, feature_name
                         )
@@ -490,8 +525,6 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             else:
                 latest_values[hash_key] = values
 
-            if online_config.track_keys_for_teardown:
-                tracked_keys.append(hash_key)
             written += 1
 
         prefetch_skipped = (
@@ -508,6 +541,16 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         layouts: Dict[Tuple[str, ...], Tuple[str, ...]] = {}
         encoded_timestamp: Optional[Timestamp] = None
         timestamp_bytes = b""
+        commands: List[Dict[str, Any]] = []
+        generic_write = bool(history_points) or online_config.track_keys_for_teardown
+        hash_kind = "hash_multi_set" if ttl_ms is None else "hash_multi_set_with_ttl"
+
+        def hash_command(key, fields, values):
+            command = {"kind": hash_kind, "key": key, "entries": list(zip(fields, values))}
+            if ttl_ms is not None:
+                command["ttl_ms"] = ttl_ms
+            return command
+
         for hash_key, proto_ts in latest_timestamps.items():
             serialized_values = latest_serialized_values.get(hash_key)
             if proto_ts is not encoded_timestamp:
@@ -518,8 +561,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 feature_names = tuple(row_values)
                 values = [value.SerializeToString() for value in row_values.values()]
             else:
-                feature_names = tuple(item[0] for item in serialized_values)
-                values = [item[2] for item in serialized_values]
+                feature_names, values = serialized_values
             values.insert(0, timestamp_bytes)
             row_fields = layouts.get(feature_names)
             if row_fields is None:
@@ -528,6 +570,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     for feature_name in feature_names
                 )
                 layouts[feature_names] = row_fields
+            if generic_write:
+                commands.append(hash_command(hash_key, row_fields, values))
+                continue
             prepared_rows.append(
                 (hash_key, proto_ts.seconds, proto_ts.nanos, values)
             )
@@ -541,7 +586,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 shared_fields = row_fields
             elif row_fields != shared_fields:
                 shared_layout = False
-        commands: List[Dict[str, Any]] = []
+        latest_serialized_values.clear()
+        latest_values.clear()
         for series in (history_points, numeric_points):
             for key, points in series.items():
                 command: Dict[str, Any] = {
@@ -556,16 +602,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 if ttl_ms is not None:
                     command["ttl_ms"] = ttl_ms
                 commands.append(command)
-        for key in dict.fromkeys(tracked_keys):
-            commands.append(
-                {
-                    "kind": "set_add",
-                    "key": self._teardown_shard_key(config, view_name, key),
-                    "member": key.encode("utf-8"),
-                }
-            )
+        if online_config.track_keys_for_teardown and latest_timestamps:
+            commands.extend(self._tracking_commands(config, view_name, latest_timestamps))
 
-        conditional_handled = False
+        if generic_write and commands:
+            client.batch_write(commands)
+        conditional_handled = generic_write
         if (
             defer_stored_dedup
             and shared_fields is not None
@@ -675,16 +717,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             ):
                 client.batch_write(
                     [
-                        {
-                            "kind": (
-                                "hash_multi_set_with_ttl"
-                                if ttl_ms is not None
-                                else "hash_multi_set"
-                            ),
-                            "key": row[0],
-                            "entries": list(zip(layout, row[3])),
-                            **({"ttl_ms": ttl_ms} if ttl_ms is not None else {}),
-                        }
+                        hash_command(row[0], layout, row[3])
                         for row, layout in zip(prepared_rows, row_layouts)
                     ]
                     + commands
@@ -768,18 +801,23 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ],
     ) -> List[int]:
         """Query many history windows through bounded ordered batches."""
+        if not queries:
+            return []
         commands = []
         command_indexes = {}
-        response_indexes = []
+        response_indexes = None
         feature_types: Dict[str, Any] = {}
-        if queries:
-            for feature in table.features:
-                feature_types.setdefault(feature.name, feature.dtype)
-        view_name = self._view_name(table, config) if queries else ""
-        for query in queries:
-            command = self._feature_aggregate_command(config, feature_types, view_name, *query)
+        entity_hex_by_id: Dict[int, Tuple[EntityKeyProto, str]] = {}
+        for feature in table.features:
+            feature_types.setdefault(feature.name, feature.dtype)
+        view_name = self._view_name(table, config)
+        for position, query in enumerate(queries):
+            command = self._feature_aggregate_command(
+                config, feature_types, view_name, *query, entity_hex_by_id=entity_hex_by_id,
+            )
             identity = (
                 command["key"],
+                command["kind"],
                 command["start_ms"],
                 command["end_ms"],
                 command["aggregator"],
@@ -790,14 +828,23 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 command_index = len(commands)
                 command_indexes[identity] = command_index
                 commands.append(command)
-            response_indexes.append(command_index)
+            elif response_indexes is None:
+                response_indexes = list(range(position))
+            if response_indexes is not None:
+                response_indexes.append(command_index)
 
+        command_indexes.clear()
+        entity_hex_by_id.clear()
         answers = self._get_client(config).batch_execute(commands)
         unique_values = []
         for answer in answers:
             if answer.get("kind") != "aggregate":
                 raise ValueError("unexpected feature aggregate response")
             unique_values.append(int(answer["value"]))
+        if response_indexes is None:
+            if len(unique_values) == len(commands):
+                return unique_values
+            response_indexes = range(len(commands))
         return [unique_values[index] for index in response_indexes]
 
     def _feature_aggregate_command(
@@ -811,6 +858,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         end_ms: int,
         aggregator: str,
         count: Optional[int],
+        *,
+        entity_hex_by_id: Optional[Dict[int, Tuple[EntityKeyProto, str]]] = None,
     ) -> Dict[str, Any]:
         online_config = config.online_store
         assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
@@ -827,13 +876,25 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             raise ValueError(f"unsupported aggregator: {aggregator}")
         if name not in ("count", "events") and feature_types[feature_name] not in (Int32, Int64):
             raise ValueError("numeric aggregates require an Int32 or Int64 feature")
+        if name == "average":
+            name = "avg"
+        elif name == "events":
+            name = "count"
         compact_numeric = (
-            online_config.compact_numeric_history and name not in ("count", "events")
+            online_config.compact_numeric_history and name != "count"
         )
+        cached_entity = entity_hex_by_id.get(id(entity_key)) if entity_hex_by_id is not None else None
+        if cached_entity is None:
+            entity_hex = self._entity_key_hex(config, entity_key)
+            if entity_hex_by_id is not None:
+                # Keep the key alive so a lazily produced query cannot reuse its id.
+                entity_hex_by_id[id(entity_key)] = (entity_key, entity_hex)
+        else:
+            _, entity_hex = cached_entity
         key = (
-            self._history_key(config, view_name, entity_key, feature_name)
-            if compact_numeric or name in ("count", "events")
-            else self._aggregate_key(config, view_name, entity_key, feature_name)
+            self._history_key_from_hex(config, view_name, entity_hex, feature_name)
+            if compact_numeric or name == "count"
+            else self._aggregate_key_from_hex(config, view_name, entity_hex, feature_name)
         )
         return {
             "kind": "feature_proto_agg_query" if compact_numeric else "feature_agg_query",
@@ -847,6 +908,30 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     @staticmethod
     def _teardown_set_key(config: RepoConfig, view_name: str) -> str:
         return f"fkeys:{config.project}:{view_name}"
+
+    def _tracking_commands(self, config, view_name, tracked_keys):
+        unique_keys = dict.fromkeys(tracked_keys)
+        if not config.online_store.batch_teardown_tracking:
+            for key in unique_keys:
+                yield {"kind": "set_add", "key": self._teardown_shard_key(config, view_name, key),
+                       "member": key.encode("utf-8")}
+            return
+
+        members_by_set: Dict[str, List[bytes]] = {}
+        for key in unique_keys:
+            set_key = self._teardown_shard_key(config, view_name, key)
+            members_by_set.setdefault(set_key, []).append(key.encode("utf-8"))
+        for key, members in members_by_set.items():
+            # Bound the combined command even when entity or view names are large.
+            available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
+            member_budget = 2 * max(map(len, members)) + 8
+            limit = max(1, min(_MAX_TRACKING_MEMBERS, available // member_budget))
+            for start in range(0, len(members), limit):
+                group = members[start : start + limit]
+                if len(group) == 1:
+                    yield {"kind": "set_add", "key": key, "member": group[0]}
+                else:
+                    yield {"kind": "set_add_many", "key": key, "members": group}
 
     @classmethod
     def _teardown_shard_key(
@@ -870,6 +955,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         fields: Sequence[str],
         feature_names: Sequence[str],
     ) -> Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]:
+        if not raw_values or (
+            raw_values[-1] is None and raw_values.count(None) == len(raw_values)
+        ):
+            return None, None
         # HashMultiGet answers positionally, one slot per requested field,
         # with null for a field the hash does not hold. A short answer would
         # shift every value onto the wrong feature, so pad rather than zip
@@ -877,7 +966,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if len(raw_values) < len(fields):
             raw_values = list(raw_values) + [None] * (len(fields) - len(raw_values))
 
-        decoded = [decode_bytes(value) for value in raw_values]
+        decoded = [
+            value if value is None or type(value) is bytes else decode_bytes(value)
+            for value in raw_values
+        ]
         ts_bytes = decoded[-1]
         event_timestamp: Optional[datetime] = None
         if ts_bytes:
@@ -885,11 +977,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             proto_ts.ParseFromString(ts_bytes)
             event_timestamp = proto_ts.ToDatetime()
 
-        if event_timestamp is None and not any(decoded[:-1]):
+        if event_timestamp is None and not any(decoded):
             return None, None
 
         row: Dict[str, ValueProto] = {}
-        for feature_name, value_bytes in zip(feature_names, decoded[:-1]):
+        for feature_name, value_bytes in zip(feature_names, decoded):
             value = ValueProto()
             if value_bytes:
                 value.ParseFromString(value_bytes)
@@ -937,17 +1029,23 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         unique_hash_keys: List[str] = []
         response_index_by_hash_key: Dict[str, int] = {}
-        response_indices: List[int] = []
-        for entity_key in entity_keys:
+        response_indices: Optional[List[int]] = None
+        for position, entity_key in enumerate(entity_keys):
             hash_key = self._entity_hash_key(config, entity_key)
             response_index = response_index_by_hash_key.get(hash_key)
             if response_index is None:
                 response_index = len(unique_hash_keys)
                 response_index_by_hash_key[hash_key] = response_index
                 unique_hash_keys.append(hash_key)
-            response_indices.append(response_index)
+            elif response_indices is None:
+                response_indices = list(range(position))
+            if response_indices is not None:
+                response_indices.append(response_index)
 
-        return unique_hash_keys, fields, feature_names, response_indices
+        return (
+            unique_hash_keys, fields, feature_names,
+            response_indices if response_indices is not None else range(len(entity_keys)),
+        )
 
     def _decode_online_rows(self, responses, fields, feature_names, response_indices):
         # Storage commands are already coalesced by entity key. Decode on that same
@@ -957,6 +1055,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             self._decode_online_response(response, fields, feature_names)
             for response in responses
         ]
+        if isinstance(response_indices, range) and len(response_indices) == len(decoded_rows):
+            return decoded_rows
         returned = [False] * len(decoded_rows)
         results: List[Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]] = []
         for response_index in response_indices:
@@ -995,7 +1095,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             specs = [(table, feature_names, row_indexes, output_len, entity_keys)]
             yield hash_keys, list(projection), specs, [(feature_names, list(positions))]
             return
-        groups: Dict[Tuple[bytes, ...], List[Tuple[Any, ...]]] = {}
+        groups: Dict[Tuple[str, ...], List[Tuple[Any, ...]]] = {}
+        canonical_orders: Dict[frozenset, Tuple[str, ...]] = {}
         entity_plans: Dict[Any, Tuple[Any, ...]] = {}
         for table, requested_features in grouped_refs:
             entity_layout = (
@@ -1008,9 +1109,17 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     table, join_key_values, entity_name_to_join_key_map
                 )
                 entity_keys = utils._get_entity_key_protos(entity_values)
-                identity = tuple(
-                    key.SerializeToString(deterministic=True) for key in entity_keys
-                )
+                identity = tuple(self._entity_hash_key(config, key) for key in entity_keys)
+                # A shared key set can arrive in a different order for another
+                # view. Align its output positions to the first wire order.
+                key_set = frozenset(identity)
+                if len(key_set) == len(identity):
+                    canonical = canonical_orders.setdefault(key_set, identity)
+                    if canonical != identity:
+                        positions = {key: index for index, key in enumerate(identity)}
+                        row_indexes = [row_indexes[positions[key]] for key in canonical]
+                        entity_keys = [entity_keys[positions[key]] for key in canonical]
+                        identity = canonical
                 plan = (entity_keys, row_indexes, output_len, identity)
                 entity_plans[entity_layout] = plan
             entity_keys, row_indexes, output_len, identity = plan
@@ -1024,9 +1133,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 )
             )
 
-        for specs in groups.values():
-            entity_keys = specs[0][4]
-            hash_keys = [self._entity_hash_key(config, key) for key in entity_keys]
+        for identity, specs in groups.items():
+            hash_keys = list(identity)
             projection: List[str] = []
             projection_index: Dict[str, int] = {}
             layouts: List[Tuple[List[str], List[int]]] = []
@@ -1218,7 +1326,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 nonlocal deleted, field_delete_round_trips
                 pending_deletes.append(command)
                 if len(pending_deletes) == batch_size:
-                    client.batch_execute(pending_deletes)
+                    client.batch_write(pending_deletes)
                     deleted += len(pending_deletes)
                     field_delete_round_trips += 1
                     pending_deletes.clear()
@@ -1297,7 +1405,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 scan_limit = page_size
 
             if pending_deletes:
-                client.batch_execute(pending_deletes)
+                client.batch_write(pending_deletes)
                 deleted += len(pending_deletes)
                 field_delete_round_trips += 1
                 pending_deletes.clear()
@@ -1311,7 +1419,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             ]
             tracking_delete_round_trips = 0
             for start in range(0, len(tracking_deletes), batch_size):
-                client.batch_execute(tracking_deletes[start : start + batch_size])
+                client.batch_write(tracking_deletes[start : start + batch_size])
                 tracking_delete_round_trips += 1
             logger.info(
                 "temporalstore: tore down view=%s row_entries=%d fields=%d in %d round "
@@ -1393,9 +1501,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     ) -> None:
         import asyncio
 
-        return await asyncio.to_thread(
-            self.online_write_batch, config, table, data, progress
-        )
+        method = self.online_write_batch
+        if not data and getattr(method, "__func__", None) is TemporalStoreCommandOnlineStore.online_write_batch:
+            return
+        return await asyncio.to_thread(method, config, table, data, progress)
 
     # -- precomputed feature-service rows ------------------------------------
 
@@ -1452,27 +1561,34 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         unique_keys: List[str] = []
         index_by_key: Dict[str, int] = {}
-        response_indexes: List[int] = []
-        for entity_key in entity_keys:
+        response_indexes = None
+        for position, entity_key in enumerate(entity_keys):
             key = self._precomputed_hash_key(config, project, entity_key)
             index = index_by_key.get(key)
             if index is None:
                 index = len(unique_keys)
                 index_by_key[key] = index
                 unique_keys.append(key)
-            response_indexes.append(index)
+            elif response_indexes is None:
+                response_indexes = list(range(position))
+            if response_indexes is not None:
+                response_indexes.append(index)
 
+        index_by_key.clear()
         field = self._precomputed_field(feature_service_name)
-        rows = self._get_client(config).batch_hash_multi_get(unique_keys, [field])
+        client = self._get_client(config)
+        iter_rows = getattr(client, "iter_hash_multi_get", client.batch_hash_multi_get)
+        rows = iter_rows(unique_keys, [field])
         decoded: List[Optional[bytes]] = []
         for row in rows:
-            raw = decode_bytes(row[0]) if row else None
-            if raw is None:
-                decoded.append(None)
-                continue
-            value = ValueProto()
-            value.ParseFromString(raw)
-            decoded.append(value.bytes_val if value.HasField("bytes_val") else None)
+            raw = row[0] if row else None
+            if raw is not None and type(raw) is not bytes:
+                raw = decode_bytes(raw)
+            decoded.append(None if raw is None else _decode_precomputed_vector(raw))
+        if response_indexes is None:
+            if len(decoded) == len(unique_keys):
+                return decoded
+            response_indexes = range(len(unique_keys))
         return [decoded[index] for index in response_indexes]
 
     # -- vector retrieval, refused by name -------------------------------------

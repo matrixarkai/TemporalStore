@@ -69,6 +69,46 @@ class TableFeastClientTest(unittest.TestCase):
                          ("first", 5, 2, 30000))
         self.assertEqual((first.entries[0].value, second.entries[0].value), (b"", b"abc"))
 
+    def test_async_projection_refills_an_available_worker_before_the_first_batch_returns(self):
+        from threading import Event
+
+        release_first = Event()
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            third_started = asyncio.Event()
+
+            def read(batch):
+                key = batch[0].hash_multi_get.key
+                if key == "first":
+                    release_first.wait(timeout=5)
+                if key == "third":
+                    loop.call_soon_threadsafe(third_started.set)
+                return [[key.encode()]]
+
+            with patch.object(self.client, "_read_projection", side_effect=read):
+                task = asyncio.create_task(self.client.batch_hash_multi_get_async(
+                    ["first", "second", "third"], ["feature"],
+                ))
+                try:
+                    await asyncio.wait_for(third_started.wait(), timeout=2)
+                finally:
+                    release_first.set()
+                    result = await task
+            self.assertEqual(result, [[b"first"], [b"second"], [b"third"]])
+
+        asyncio.run(run())
+
+    def test_projected_writes_validate_later_rows_before_sending(self):
+        rows = [("first", [b"valid"])] * 16 + [("last", [])]
+        with self.assertRaisesRegex(ValueError, "matching lengths"):
+            self.client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+        with self.assertRaisesRegex(ValueError, "matching lengths"):
+            self.client.batch_hash_timestamp_set(
+                ["value"], "_ts", [(key, 5, 0, values) for key, values in rows],
+            )
+        self.table.batch_execute.assert_not_called()
+
     def test_aggregate_preserves_negative_values_and_response_kind(self):
         pb = temporalstore_sdk.commands
         self.table.batch_execute.return_value = [

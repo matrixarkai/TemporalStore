@@ -22,6 +22,7 @@ element is always written, and an ``optional`` field is written whenever it is s
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -49,6 +50,8 @@ def _varint(value: int) -> bytes:
         value &= _MASK64
     if value < 0x80:
         return bytes((value,))
+    if value < 0x4000:
+        return bytes(((value & 0x7F) | 0x80, value >> 7))
     out = bytearray()
     while value >= 0x80:
         out.append((value & 0x7F) | 0x80)
@@ -62,7 +65,11 @@ def _varint_field(number: int, value: int) -> bytes:
 
 
 def _bytes_field(number: int, value: bytes) -> bytes:
-    return _varint((number << 3) | 2) + _varint(len(value)) + value
+    tag = (number << 3) | 2
+    length = len(value)
+    if 0 <= tag < 128 and length < 128:
+        return bytes((tag, length)) + value
+    return _varint(tag) + _varint(length) + value
 
 
 def _text_field(number: int, value: str) -> bytes:
@@ -86,8 +93,22 @@ def _fields(numbers: int, values: Iterable[str]) -> bytes:
 
 def encode_get_request(shard_id: int, keys: Sequence[str], fields: Sequence[str]) -> bytes:
     return (
-        _optional_varint(1, shard_id) + _fields(2, keys) + _fields(3, fields)
+        _optional_varint(1, shard_id)
+        + b"".join(map(encode_get_key, keys))
+        + b"".join(_get_text_field(26, field) for field in fields)
     )
+
+
+def encode_get_key(key: str) -> bytes:
+    return _get_text_field(18, key)
+
+
+def _get_text_field(tag: int, value: str) -> bytes:
+    encoded = value.encode("utf-8")
+    length = len(encoded)
+    if length < 128:
+        return bytes((tag, length)) + encoded
+    return bytes((tag,)) + _varint(length) + encoded
 
 
 def encode_set_row(key: str, values: Sequence[bytes]) -> bytes:
@@ -96,19 +117,40 @@ def encode_set_row(key: str, values: Sequence[bytes]) -> bytes:
     return _bytes_field(3, body)
 
 
+def _set_row_parts(key: str, values: Sequence[bytes]) -> List[bytes]:
+    return _value_row_parts(3, 2, [_optional_text(1, key)], values)
+
+
+def _value_row_parts(
+    row_number: int, value_number: int, parts: List[bytes], values: Sequence[bytes]
+) -> List[bytes]:
+    # Join the row header and original payloads together, avoiding an
+    # intermediate copy of each value and another copy of the whole row.
+    value_tag = _varint((value_number << 3) | 2)
+    size = sum(map(len, parts))
+    for value in values:
+        value = bytes(value)
+        header = value_tag + _varint(len(value))
+        parts.extend((header, value))
+        size += len(header) + len(value)
+    parts.insert(0, _varint((row_number << 3) | 2) + _varint(size))
+    return parts
+
+
 def encode_set_request(
     shard_id: int,
     fields: Sequence[str],
     encoded_rows: Iterable[bytes],
     ttl_ms: Optional[int] = None,
 ) -> bytes:
-    return b"".join(
-        (
-            _optional_varint(1, shard_id),
-            _fields(2, fields),
-            b"".join(encoded_rows),
-            _varint_field(4, ttl_ms) if ttl_ms is not None else b"",
-        )
+    prefix = (_optional_varint(1, shard_id), _fields(2, fields))
+    suffix = (_varint_field(4, ttl_ms),) if ttl_ms is not None else ()
+    return b"".join(chain(prefix, encoded_rows, suffix))
+
+
+def encode_set_rows_request(shard_id, fields, rows, ttl_ms=None):
+    return encode_set_request(
+        shard_id, fields, chain.from_iterable(_batch_row_parts(_set_row_parts(*row)) for row in rows), ttl_ms,
     )
 
 
@@ -125,6 +167,11 @@ def encode_timestamp_row(
     return _bytes_field(5, body)
 
 
+def _timestamp_row_parts(key: str, seconds: int, nanos: int, values: Sequence[bytes]) -> List[bytes]:
+    parts = [_optional_text(1, key), _optional_varint(2, seconds), _optional_varint(3, nanos)]
+    return _value_row_parts(5, 4, parts, values)
+
+
 def encode_timestamp_request(
     shard_id: int,
     fields: Sequence[str],
@@ -132,15 +179,28 @@ def encode_timestamp_request(
     encoded_rows: Iterable[bytes],
     ttl_ms: Optional[int] = None,
 ) -> bytes:
-    return b"".join(
-        (
-            _optional_varint(1, shard_id),
-            _fields(2, fields),
-            _optional_text(3, timestamp_field),
-            _varint_field(4, ttl_ms) if ttl_ms is not None else b"",
-            b"".join(encoded_rows),
-        )
+    prefix = (
+        _optional_varint(1, shard_id),
+        _fields(2, fields),
+        _optional_text(3, timestamp_field),
+        _varint_field(4, ttl_ms) if ttl_ms is not None else b"",
     )
+    return b"".join(chain(prefix, encoded_rows))
+
+
+def encode_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None):
+    return encode_timestamp_request(
+        shard_id, fields, timestamp_field,
+        chain.from_iterable(_batch_row_parts(_timestamp_row_parts(*row)) for row in rows), ttl_ms,
+    )
+
+
+def _batch_row_parts(parts: List[bytes]) -> Sequence[bytes]:
+    # Small values cost less to copy than retaining a bytes header and join
+    # slot for every field in the request.
+    if sum(map(len, parts)) < 256 * len(parts):
+        return (b"".join(parts),)
+    return parts
 
 
 # -------------------------------------------------------------------------------- responses
@@ -264,22 +324,40 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
     reader = _Reader(buf, start, stop)
     cells: List[Optional[bytes]] = []
     while not reader.done():
-        number, wire_type = reader.tag()
-        if number == 1:
+        offset = reader.pos
+        if offset + 1 < stop and buf[offset] == 10 and buf[offset + 1] < 128:
+            cell_start = offset + 2
+            cell_stop = cell_start + buf[offset + 1]
+            if cell_stop > stop:
+                raise WireError("field runs past the end")
+            reader.pos = cell_stop
+        else:
+            number, wire_type = reader.tag()
+            if number != 1:
+                reader.skip(wire_type)
+                continue
             _expect(wire_type, 2, number)
             cell_start, cell_stop = reader.span()
-            cell = _Reader(buf, cell_start, cell_stop)
-            value: Optional[bytes] = None
-            while not cell.done():
-                inner, inner_type = cell.tag()
-                if inner == 1:
-                    _expect(inner_type, 2, inner)
-                    value = cell.bytes_()
-                else:
-                    cell.skip(inner_type)
-            cells.append(value)
-        else:
-            reader.skip(wire_type)
+        size = cell_stop - cell_start
+        if size == 0:
+            cells.append(None)
+            continue
+        if 2 <= size <= 129 and buf[cell_start] == 10 and buf[cell_start + 1] == size - 2:
+            cells.append(buf[cell_start + 2:cell_stop])
+            continue
+        cell = _Reader(buf, cell_start, cell_stop)
+        value: Optional[bytes] = None
+        if buf[cell_start] == 10:
+            cell.pos += 1
+            value = cell.bytes_()
+        while not cell.done():
+            inner, inner_type = cell.tag()
+            if inner == 1:
+                _expect(inner_type, 2, inner)
+                value = cell.bytes_()
+            else:
+                cell.skip(inner_type)
+        cells.append(value)
     return cells
 
 

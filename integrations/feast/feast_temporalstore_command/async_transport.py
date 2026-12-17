@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import errno
 import importlib.util
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 
 class AsyncReadLimitError(RuntimeError):
@@ -125,7 +125,7 @@ class AsyncReadTransport:
             and error.errno in {errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED}
         )
 
-    async def read(self, path: str, body: bytes) -> bytes:
+    async def read(self, path: str, body: Union[bytes, bytearray]) -> bytes:
         if path not in self.ROUTES:
             raise ValueError("async transport accepts only shared-field read routes")
         size = len(body)
@@ -144,10 +144,15 @@ class AsyncReadTransport:
                     async with entry.session.post(path, data=body,
                         headers={"Content-Type": "application/x-protobuf", "Accept-Encoding": "identity"},
                         allow_redirects=False) as response:
-                        payload = await response.read()
                         if response.status != 200:
-                            raise AsyncReadHttpError(response.status, payload.decode("utf-8", "replace")[:512])
-                        return payload
+                            # Four UTF-8 bytes per character are sufficient for
+                            # the diagnostic limit, even if the peer sends more.
+                            try:
+                                detail = await response.content.readexactly(2048)
+                            except asyncio.IncompleteReadError as error:
+                                detail = error.partial
+                            raise AsyncReadHttpError(response.status, detail.decode("utf-8", "replace")[:512])
+                        return await response.read()
                 except Exception as error:
                     with self._lock:
                         unchanged = generation == self._generation

@@ -83,6 +83,20 @@ class RequestEncodingTest(unittest.TestCase):
         self.assertEqual(decoded["timestamp_field"], "event_ts")
         self.assertEqual(decoded["ttl_ms"], 1234)
 
+    def test_wide_batch_parts_match_the_row_encoders(self):
+        values = [bytearray(b"x" * 4096), b""]
+        set_rows = [("", []), ("entity", values)]
+        timestamp_rows = [("", 0, 0, []), ("entity", -1, 2, values)]
+        for ttl in (None, 0, 1000):
+            self.assertEqual(
+                _wire.encode_set_rows_request(3, ["f1", "f2"], iter(set_rows), ttl),
+                _wire.encode_set_request(3, ["f1", "f2"], encode_set_rows(set_rows), ttl),
+            )
+            self.assertEqual(
+                _wire.encode_timestamp_rows_request(3, ["f1", "f2"], "ts", iter(timestamp_rows), ttl),
+                _wire.encode_timestamp_request(3, ["f1", "f2"], "ts", encode_timestamp_rows(timestamp_rows), ttl),
+            )
+
     def test_the_default_shard_and_empty_text_are_left_off_the_wire(self):
         self.assertEqual(_wire.encode_get_request(0, [], []), b"")
         self.assertEqual(_wire.encode_set_row("", []), b"\x1a\x00")
@@ -160,6 +174,20 @@ class ResponseDecodingTest(unittest.TestCase):
             with self.subTest(body=body.hex()):
                 with self.assertRaises(_wire.WireError):
                     _wire.decode_get_response(body)
+
+    def test_get_request_lengths_count_utf8_bytes(self):
+        names = ["", "x" * 127, "é" * 64]
+        expected = b"".join(_wire._text_field(number, name) for number in (2, 3) for name in names)
+        self.assertEqual(_wire.encode_get_request(0, names, names), expected)
+
+    def test_cell_framing_preserves_missing_empty_and_last_value(self):
+        field = _wire._bytes_field
+        large = b"x" * 4096
+        repeated = field(1, b"first") + b"\x10\x01" + field(1, large)
+        row = field(1, b"") + field(1, field(1, b"")) + field(1, repeated)
+        self.assertEqual(_wire.decode_get_response(field(2, row))["rows"], [[None, b"", large]])
+        with self.assertRaises(_wire.WireError):
+            _wire.decode_get_response(field(2, b"\x0a\x05x"))
 
 
 if __name__ == "__main__":
