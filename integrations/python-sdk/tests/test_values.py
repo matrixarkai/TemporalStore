@@ -4,6 +4,14 @@ import unittest
 from temporalstore_sdk import commands, decode_hash_entries, decode_integer, decode_value, decode_values
 
 
+def test_projection_bitmap_ignores_padding_bits():
+    values = [b"", b"middle", b"last"]
+    dense = commands.CommandResponse(values=values, values_present=b"\xff")
+    missing = commands.CommandResponse(values=values, values_present=b"\xf8")
+    assert decode_values(dense) == values
+    assert decode_values(missing) == [None, None, None]
+
+
 class BinaryResponseTest(unittest.TestCase):
     def test_missing_and_empty_scalar_values_remain_distinct(self):
         self.assertIsNone(decode_value(commands.CommandResponse(value_present=False)))

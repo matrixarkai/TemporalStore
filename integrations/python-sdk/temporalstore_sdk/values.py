@@ -16,11 +16,19 @@ def decode_values(response: pb.CommandResponse) -> list[Optional[bytes]]:
     if not response.HasField("values_present"):
         raise ValueError("response does not carry projection presence")
     bitmap = response.values_present
-    if len(bitmap) != (len(response.values) + 7) // 8:
+    values = response.values
+    count = len(values)
+    if len(bitmap) != (count + 7) // 8:
         raise ValueError("response has an invalid projection presence bitmap")
+    mask = (1 << count) - 1
+    present = int.from_bytes(bitmap, "little") & mask
+    if present == mask:
+        return values[:]
+    if not present:
+        return [None] * count
     return [
-        value if bitmap[index // 8] & (1 << (index % 8)) else None
-        for index, value in enumerate(response.values)
+        values[index] if bitmap[index // 8] & (1 << (index % 8)) else None
+        for index in range(count)
     ]
 
 

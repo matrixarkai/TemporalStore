@@ -3,30 +3,42 @@
 
 import asyncio
 import os
+from itertools import islice
 
 from temporalstore_sdk import (
     MetadataClient, TableClient, commands as pb, decode_hash_entries, decode_integer,
     decode_value, decode_values,
 )
 
-from .client import TemporalStoreClient, TemporalStoreCommandError, _binary_command
+from .client import TemporalStoreClient, TemporalStoreCommandError, _required_binary
 
 
-def _entries(fields, values):
+def _append_entries(entries, fields, values):
     if len(fields) != len(values):
         raise ValueError("feature fields and values must have matching lengths")
-    return list(zip(fields, values))
+    for field, value in zip(fields, values):
+        entries.add(field=field, value=_required_binary(value))
 
 
 def _command(document):
-    fields = _binary_command(document)
+    fields = dict(document)
     kind = fields.pop("kind")
+    descriptor = pb.Command.DESCRIPTOR.fields_by_name.get(kind)
+    if descriptor is None:
+        raise ValueError(f"command {kind} is unavailable over gRPC")
     if "entries" in fields:
         fields["entries"] = [
-            {"field": name, "value": value} for name, value in fields["entries"]
+            {"field": name, "value": _required_binary(value)} for name, value in fields["entries"]
         ]
-    if kind not in pb.Command.DESCRIPTOR.fields_by_name:
-        raise ValueError(f"command {kind} is unavailable over gRPC")
+    for name in ("value", "member", "after"):
+        if name in fields:
+            field = descriptor.message_type.fields_by_name.get(name)
+            if field is not None and field.type == field.TYPE_BYTES:
+                fields[name] = _required_binary(fields[name])
+    if "points" in fields:
+        fields["points"] = [{**point, "value": _required_binary(point["value"])} for point in fields["points"]]
+    if kind == "set_add_many":
+        fields["members"] = [_required_binary(member) for member in fields["members"]]
     return pb.Command(**{kind: fields})
 
 
@@ -90,12 +102,24 @@ class TableFeastClient(TemporalStoreClient):
         return self.batch_execute([command])[0]
 
     def batch_write(self, commands):
-        self._batch(commands, self.max_write_batch_commands)
+        # Validate all commands before sending the first mutating batch.
+        self._write_commands([_command(document) for document in commands])
+
+    def _write_commands(self, commands):
+        for group in self._groups(commands, self.max_write_batch_commands):
+            for response in self._table.batch_execute(group):
+                if not response.status.ok:
+                    raise TemporalStoreCommandError(response.status.code, response.status.message)
 
     def _projection(self, keys, fields):
-        return [
-            pb.Command(hash_multi_get=pb.HashMultiGet(key=key, fields=fields)) for key in keys
-        ]
+        if not keys:
+            return
+        template = pb.Command(hash_multi_get=pb.HashMultiGet(fields=fields))
+        for key in keys:
+            command = pb.Command()
+            command.CopyFrom(template)
+            command.hash_multi_get.key = key
+            yield command
 
     def _read_projection(self, commands):
         rows = []
@@ -105,48 +129,76 @@ class TableFeastClient(TemporalStoreClient):
             rows.append(decode_values(response))
         return rows
 
-    def batch_hash_multi_get(self, keys, fields):
-        return [
-            row
-            for group in self._groups(self._projection(keys, fields), self.max_batch_commands)
-            for row in self._read_projection(group)
-        ]
+    def _iter_shared_hash_reads(self, keys, fields):
+        for group in self._groups(self._projection(keys, fields), self.max_batch_commands):
+            yield from self._read_projection(group)
 
     async def batch_hash_multi_get_async(self, keys, fields):
-        groups = list(self._groups(self._projection(keys, fields), self.max_batch_commands))
-        results = []
-        for start in range(0, len(groups), self.max_async_read_batches):
-            window = groups[start:start + self.max_async_read_batches]
-            for rows in await asyncio.gather(
-                *(asyncio.to_thread(self._read_projection, group) for group in window)
-            ):
-                results.extend(rows)
-        return results
+        groups = self._groups(self._projection(keys, fields), self.max_batch_commands)
+        initial = list(islice(groups, self.max_async_read_batches))
+        if not initial:
+            return []
+        if len(initial) == 1:
+            results = await asyncio.to_thread(self._read_projection, initial[0])
+            for group in groups:
+                results.extend(await asyncio.to_thread(self._read_projection, group))
+            return results
+
+        batches = [None] * len(initial)
+
+        async def read_batches(index, group):
+            while group is not None:
+                batches[index] = await asyncio.to_thread(self._read_projection, group)
+                group = next(groups, None)
+                if group is not None:
+                    index = len(batches)
+                    batches.append(None)
+
+        workers = [asyncio.create_task(read_batches(index, group)) for index, group in enumerate(initial)]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+        return [row for batch in batches for row in batch]
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
-        kind = "hash_multi_set_with_ttl" if ttl_ms is not None else "hash_multi_set"
-        self.batch_write([
-            {
-                "kind": kind, "key": key, "entries": _entries(fields, values),
-                **({"ttl_ms": ttl_ms} if ttl_ms is not None else {}),
-            }
-            for key, values in rows
-        ])
+        commands = []
+        for key, values in rows:
+            command = pb.Command()
+            if ttl_ms is None:
+                write = command.hash_multi_set
+            else:
+                write = command.hash_multi_set_with_ttl
+                write.ttl_ms = ttl_ms
+            write.key = key
+            _append_entries(write.entries, fields, values)
+            commands.append(command)
+        self._write_commands(commands)
 
     def batch_hash_timestamp_set(
         self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
     ):
-        responses = self._batch([
-            {
-                "kind": "hash_multi_set_if_timestamp_older", "key": key,
-                "timestamp_field": timestamp_field, "timestamp_seconds": seconds,
-                "timestamp_nanos": nanos, "entries": _entries(fields, values),
-                **({"ttl_ms": ttl_ms} if ttl_ms is not None else {}),
-            }
-            for key, seconds, nanos, values in rows
-        ], self.max_write_batch_commands)
-        applied = sum(response["value"] == 1 for response in responses)
-        return applied, len(responses) - applied
+        commands = []
+        for key, seconds, nanos, values in rows:
+            command = pb.Command()
+            write = command.hash_multi_set_if_timestamp_older
+            write.key = key
+            write.timestamp_field = timestamp_field
+            write.timestamp_seconds = seconds
+            write.timestamp_nanos = nanos
+            if ttl_ms is not None:
+                write.ttl_ms = ttl_ms
+            _append_entries(write.entries, fields, values)
+            commands.append(command)
+        applied = total = 0
+        for group in self._groups(commands, self.max_write_batch_commands):
+            for command, response in zip(group, self._table.batch_execute(group)):
+                applied += _response(command, response)["value"] == 1
+                total += 1
+        return applied, total - applied
 
     def close(self):
         self._table.close()

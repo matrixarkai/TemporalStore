@@ -93,7 +93,7 @@ def _required_binary(value: Any) -> bytes:
     return decoded
 
 
-def _json_command(command: Dict[str, Any]) -> Dict[str, Any]:
+def _json_command(command: Dict[str, Any], history_base64_json: bool = False) -> Dict[str, Any]:
     """Return one command in the established JSON byte encoding."""
     encoded = dict(command)
     kind = encoded.get("kind")
@@ -106,13 +106,20 @@ def _json_command(command: Dict[str, Any]) -> Dict[str, Any]:
         encoded["value"] = encode_bytes(_required_binary(encoded["value"]))
     elif kind in {"set_add", "set_remove", "zset_add", "zset_score", "zset_remove"}:
         encoded["member"] = encode_bytes(_required_binary(encoded["member"]))
+    elif kind == "set_add_many":
+        encoded["members"] = [encode_bytes(_required_binary(member)) for member in encoded["members"]]
     elif kind == "set_scan":
         encoded["after"] = encode_bytes(_required_binary(encoded["after"]))
     elif kind in {"feature_append", "feature_append_with_ttl", "feature_append_with_policy", "feature_replace"}:
-        encoded["points"] = [
-            {**point, "value": list(_required_binary(point["value"]))}
-            for point in encoded.get("points", [])
-        ]
+        points = []
+        for point in encoded.get("points", []):
+            value = _required_binary(point["value"])
+            # At five bytes or more, base64 is smaller even when every decimal
+            # byte would take just one digit.
+            points.append({
+                **point, "value": encode_bytes(value) if history_base64_json and len(value) >= 5 else list(value),
+            })
+        encoded["points"] = points
     return encoded
 
 
@@ -135,6 +142,8 @@ class TemporalStoreClient:
         max_batch_request_bytes: int = 4 * 1024 * 1024,
         max_write_batch_commands: Optional[int] = None,
         max_async_read_batches: int = 1,
+        *,
+        history_base64_json: bool = False,
     ) -> None:
         write_batch_commands = (
             max_batch_commands
@@ -159,6 +168,7 @@ class TemporalStoreClient:
         self.max_write_batch_commands = write_batch_commands
         self.max_batch_request_bytes = max_batch_request_bytes
         self.max_async_read_batches = max_async_read_batches
+        self._history_base64_json = history_base64_json
         self._local = threading.local()
         # EVERY connection this client ever opened, not just this thread's.
         # `threading.local` is the right place to KEEP a connection and the
@@ -276,7 +286,7 @@ class TemporalStoreClient:
             return self._async_read_transport
 
     def _request_encoded(
-        self, path: str, body: bytes, content_type: str = "application/json"
+        self, path: str, body: Union[bytes, bytearray], content_type: str = "application/json"
     ) -> bytes:
         headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
         # A timeout can happen after the server applied a write but before its
@@ -286,7 +296,7 @@ class TemporalStoreClient:
         try:
             conn.request("POST", path, body=body, headers=headers)
             response = conn.getresponse()
-            raw = response.read()
+            raw = response.read() if response.status == 200 else response.read(2048)
         except (http.client.HTTPException, OSError):
             self._drop_connection()
             raise
@@ -298,7 +308,7 @@ class TemporalStoreClient:
         return raw
 
     def _request_read_encoded(
-        self, path: str, body: bytes, content_type: str = "application/json"
+        self, path: str, body: Union[bytes, bytearray], content_type: str = "application/json"
     ) -> bytes:
         try:
             return self._request_encoded(path, body, content_type)
@@ -307,10 +317,10 @@ class TemporalStoreClient:
         # Leave the handler before retrying so IncompleteRead releases its partial body.
         return self._request_encoded(path, body, content_type)
 
-    def _post_encoded(self, path: str, body: bytes) -> Dict[str, Any]:
+    def _post_encoded(self, path: str, body: Union[bytes, bytearray]) -> Dict[str, Any]:
         return json.loads(self._request_encoded(path, body))
 
-    def _post_read_encoded(self, path: str, body: bytes) -> Dict[str, Any]:
+    def _post_read_encoded(self, path: str, body: Union[bytes, bytearray]) -> Dict[str, Any]:
         try:
             return self._post_encoded(path, body)
         except _CLOSED_CONNECTION_ERRORS:
@@ -364,16 +374,30 @@ class TemporalStoreClient:
         command. A node without the shared-field route falls back once to
         established command batches.
         """
+        return list(self._iter_shared_hash_reads(keys, fields))
+
+    def iter_hash_multi_get(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
+        """Yield validated rows in request order, retaining one decoded batch."""
+        if getattr(self.batch_hash_multi_get, "__func__", None) is not TemporalStoreClient.batch_hash_multi_get:
+            yield from self.batch_hash_multi_get(keys, fields)
+        else:
+            yield from self._iter_shared_hash_reads(keys, fields)
+
+    def _iter_shared_hash_reads(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
         if not keys:
-            return []
+            return
         if self._shared_field_read_supported is not False:
-            results: List[List[Any]] = []
+            yielded = False
             try:
                 for chunk, body in self._shared_field_read_batches(keys, fields):
                     raw = self._request_read_encoded(_HASH_GET_ROUTE, body, _PROTOBUF)
-                    results.extend(self._decode_hash_read_response(raw, len(chunk)))
+                    rows = self._decode_hash_read_response(raw, len(chunk))
+                    del raw
+                    yielded = True
+                    yield from rows
+                    del rows
             except TemporalStoreCommandError as error:
-                if error.code != "http_404" or results:
+                if error.code != "http_404" or yielded:
                     raise
                 self._shared_field_read_supported = False
             except _wire.WireError as error:
@@ -382,9 +406,9 @@ class TemporalStoreClient:
                 ) from error
             else:
                 self._shared_field_read_supported = True
-                return results
+                return
 
-        return [
+        yield from (
             response.get("values") or []
             for response in self.batch_execute(
                 [
@@ -392,7 +416,7 @@ class TemporalStoreClient:
                     for key in keys
                 ]
             )
-        ]
+        )
 
     async def batch_hash_multi_get_async(self, keys: List[str], fields: List[str]) -> List[List[Any]]:
         """Read shared projections without occupying one worker per socket."""
@@ -401,51 +425,32 @@ class TemporalStoreClient:
 
         if not keys:
             return []
+        if self._shared_field_read_supported is False:
+            return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
         transport = self._get_async_read_transport()
         if transport is None:
             return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
-        routes = ((_HASH_GET_ROUTE, "_shared_field_read_supported"),)
-        for path, supported in routes:
-            if getattr(self, supported) is False:
-                continue
-            results: List[List[Any]] = []
-            progress = None
-            try:
-                batches = iter(self._shared_field_read_batches(keys, fields))
-                first = next(batches, None)
-                if first is None:
-                    return []
-                second = next(batches, None)
-                if second is None:
-                    chunk, body = first
-                    raw = await transport.read(path, body)
-                    if len(raw) > 1024 * 1024:
-                        results = await asyncio.to_thread(self._decode_hash_read_response, raw, len(chunk))
-                    else:
-                        results = self._decode_hash_read_response(raw, len(chunk))
-                else:
-                    from itertools import chain
-                    progress = [False]
-                    batches = chain((first, second), batches)
-                    first = second = None
-                    async for decoded in self._read_hash_batches_async(
-                        transport, path, batches,
-                        getattr(self, supported) is True, progress,
-                    ):
-                        results.extend(decoded)
-            except AsyncReadHttpError as error:
-                if error.status != 404 or results or progress is not None and progress[0]:
-                    raise TemporalStoreCommandError(f"http_{error.status}", str(error)) from error
-                setattr(self, supported, False)
-            except AsyncReadLimitError as error:
-                raise TemporalStoreCommandError("async_read_overloaded", str(error)) from error
-            except AsyncReadClosedError as error:
-                raise TemporalStoreCommandError("client_closed", str(error)) from error
-            except _wire.WireError as error:
-                raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
-            else:
-                setattr(self, supported, True)
-                return results
+        results: List[List[Any]] = []
+        progress = [False]
+        try:
+            async for decoded in self._read_hash_batches_async(
+                transport, _HASH_GET_ROUTE, self._shared_field_read_batches(keys, fields),
+                self._shared_field_read_supported is True, progress,
+            ):
+                results.extend(decoded)
+        except AsyncReadHttpError as error:
+            if error.status != 404 or progress[0]:
+                raise TemporalStoreCommandError(f"http_{error.status}", str(error)) from error
+            self._shared_field_read_supported = False
+        except AsyncReadLimitError as error:
+            raise TemporalStoreCommandError("async_read_overloaded", str(error)) from error
+        except AsyncReadClosedError as error:
+            raise TemporalStoreCommandError("client_closed", str(error)) from error
+        except _wire.WireError as error:
+            raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
+        else:
+            self._shared_field_read_supported = True
+            return results
         return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
 
     async def _read_hash_batches_async(self, transport, path, batches,
@@ -549,33 +554,35 @@ class TemporalStoreClient:
     def _chunked_bodies(self, items, prefix: bytes, suffix: bytes, encode_item, max_items: int):
         """Split rows into bodies that respect the row and request-size limits.
 
-        A body is ``prefix`` + the encoded rows + ``suffix``. A row is encoded once, here, and its
-        bytes are joined into the body, so a boundary row is never encoded twice.
+        A body owns one buffer. Add the suffix before yielding it, then begin
+        the next body with a new buffer so callers can retain completed batches.
         """
         chunk: List[Any] = []
-        encoded: List[bytes] = []
-        fixed = len(prefix) + len(suffix)
-        size = fixed
+        body = bytearray(prefix)
         for item in items:
-            blob = encode_item(item)
+            encoded = encode_item(item)
+            contiguous = isinstance(encoded, bytes)
+            length = len(encoded) if contiguous else sum(map(len, encoded))
             if chunk and (
-                len(chunk) >= max_items or size + len(blob) > self.max_batch_request_bytes
+                len(chunk) >= max_items or len(body) + length + len(suffix) > self.max_batch_request_bytes
             ):
-                yield chunk, b"".join((prefix, *encoded, suffix))
+                body.extend(suffix)
+                yield chunk, body
                 chunk = []
-                encoded = []
-                size = fixed
+                body = bytearray(prefix)
             chunk.append(item)
-            encoded.append(blob)
-            size += len(blob)
+            if contiguous:
+                body.extend(encoded)
+            else:
+                for part in encoded:
+                    body.extend(part)
         if chunk:
-            yield chunk, b"".join((prefix, *encoded, suffix))
+            body.extend(suffix)
+            yield chunk, body
 
     def _shared_field_read_batches(
         self, keys: List[str], fields: List[str]
-    ) -> Iterator[Tuple[List[str], bytes]]:
-        prefix = _wire.encode_get_request(self.shard_id, (), ())
-        suffix = _wire.encode_get_request(0, (), fields)
+    ) -> Iterator[Tuple[List[str], Union[bytes, bytearray]]]:
         if len(keys) <= self.max_batch_commands:
             encoded_upper_bound = (
                 128
@@ -592,8 +599,8 @@ class TemporalStoreClient:
                 yield keys, body
                 return
         yield from self._chunked_bodies(
-            keys, prefix, suffix,
-            lambda key: _wire.encode_get_request(0, (key,), ()),
+            keys, _wire.encode_get_request(self.shard_id, (), ()), _wire.encode_get_request(0, (), fields),
+            _wire.encode_get_key,
             self.max_batch_commands,
         )
 
@@ -794,27 +801,30 @@ class TemporalStoreClient:
         rows: List[Tuple[str, int, int, List[bytes]]],
         request_upper_bound: Optional[int] = None,
         ttl_ms: Optional[int] = None,
-    ) -> Iterator[Tuple[List[Tuple[str, int, int, List[bytes]]], bytes]]:
+    ) -> Iterator[Tuple[List[Tuple[str, int, int, List[bytes]]], Union[bytes, bytearray]]]:
+        wide_rows = request_upper_bound is not None and request_upper_bound > 512 * len(rows) * max(1, len(fields))
         if (
             request_upper_bound is not None
             and len(rows) <= self.max_write_batch_commands
         ):
             body = self._bounded_body(
-                lambda: _wire.encode_timestamp_request(
+                lambda: _wire.encode_timestamp_rows_request(self.shard_id, fields, timestamp_field, rows, ttl_ms)
+                if wide_rows
+                else _wire.encode_timestamp_request(
                     self.shard_id, fields, timestamp_field,
-                    (_wire.encode_timestamp_row(*row) for row in rows),
-                    ttl_ms,
+                    (_wire.encode_timestamp_row(*row) for row in rows), ttl_ms,
                 ),
                 request_upper_bound,
             )
             if body is not None:
                 yield rows, body
                 return
+        encode_row = _wire._timestamp_row_parts if wide_rows else _wire.encode_timestamp_row
         yield from self._chunked_bodies(
             rows,
             _wire.encode_timestamp_request(self.shard_id, fields, timestamp_field, (), ttl_ms),
             b"",
-            lambda row: _wire.encode_timestamp_row(*row),
+            lambda row: encode_row(*row),
             self.max_write_batch_commands,
         )
 
@@ -824,70 +834,70 @@ class TemporalStoreClient:
         rows: List[Tuple[str, List[bytes]]],
         request_upper_bound: Optional[int] = None,
         ttl_ms: Optional[int] = None,
-    ) -> Iterator[Tuple[List[Tuple[str, List[bytes]]], bytes]]:
+    ) -> Iterator[Tuple[List[Tuple[str, List[bytes]]], Union[bytes, bytearray]]]:
+        wide_rows = request_upper_bound is not None and request_upper_bound > 512 * len(rows) * max(1, len(fields))
         if (
             request_upper_bound is not None
             and len(rows) <= self.max_write_batch_commands
         ):
             body = self._bounded_body(
-                lambda: _wire.encode_set_request(
-                    self.shard_id, fields,
-                    (_wire.encode_set_row(key, values) for key, values in rows),
-                    ttl_ms,
+                lambda: _wire.encode_set_rows_request(self.shard_id, fields, rows, ttl_ms)
+                if wide_rows
+                else _wire.encode_set_request(
+                    self.shard_id, fields, (_wire.encode_set_row(*row) for row in rows), ttl_ms,
                 ),
                 request_upper_bound,
             )
             if body is not None:
                 yield rows, body
                 return
+        encode_row = _wire._set_row_parts if wide_rows else _wire.encode_set_row
         yield from self._chunked_bodies(
             rows,
             _wire.encode_set_request(self.shard_id, fields, ()),
             _wire.encode_set_request(0, (), (), ttl_ms) if ttl_ms is not None else b"",
-            lambda row: _wire.encode_set_row(row[0], row[1]),
+            lambda row: encode_row(*row),
             self.max_write_batch_commands,
         )
 
     def _encoded_batches(
         self, commands: List[Dict[str, Any]], max_commands: int
-    ) -> Iterator[Tuple[List[Dict[str, Any]], bytes]]:
+    ) -> Iterator[Tuple[List[Dict[str, Any]], bytearray]]:
         chunk: List[Dict[str, Any]] = []
-        encoded_chunk: List[bytes] = []
         prefix = (
             b'{"shard_id":'
             + str(self.shard_id).encode("ascii")
             + b',"commands":['
         )
-        envelope_bytes = len(prefix) + len(b"]}")
-        chunk_bytes = envelope_bytes
+        body = bytearray(prefix)
         for command in commands:
             # Keep the exact encoding used for the request. Long feature values
             # dominate the body; encoding them again while building the envelope
             # doubles client CPU and temporary memory for no change on the wire.
             encoded = json.dumps(
-                _json_command(command), separators=(",", ":")
+                _json_command(command, self._history_base64_json), separators=(",", ":")
             ).encode("utf-8")
-            separator_bytes = 1 if chunk else 0
             if chunk and (
                 len(chunk) >= max_commands
-                or chunk_bytes + separator_bytes + len(encoded)
+                or len(body) + 1 + len(encoded) + 2
                 > self.max_batch_request_bytes
             ):
-                yield chunk, prefix + b",".join(encoded_chunk) + b"]}"
+                body.extend(b"]}")
+                yield chunk, body
                 chunk = []
-                encoded_chunk = []
-                chunk_bytes = envelope_bytes
-                separator_bytes = 0
+                body = bytearray(prefix)
+            if chunk:
+                body.extend(b",")
             chunk.append(command)
-            encoded_chunk.append(encoded)
-            chunk_bytes += separator_bytes + len(encoded)
+            body.extend(encoded)
         if chunk:
-            yield chunk, prefix + b",".join(encoded_chunk) + b"]}"
+            body.extend(b"]}")
+            yield chunk, body
 
     def _batch_once_json(
         self,
         commands: List[Dict[str, Any]],
-        body: bytes,
+        body: Union[bytes, bytearray],
     ) -> List[Dict[str, Any]]:
         post = self._post_read_encoded if commands and all(
             command.get("kind") in _READ_ONLY_COMMAND_KINDS for command in commands
@@ -923,29 +933,32 @@ class TemporalStoreClient:
         """
         if not commands:
             return
+        max_commands = self.max_write_batch_commands
+        if self._batch_write_supported is False:
+            max_commands = min(max_commands, self.max_batch_commands)
         for chunk, body in self._encoded_batches(
-            commands, self.max_write_batch_commands
+            commands, max_commands
         ):
-            if self._batch_write_supported is False:
-                for fallback_chunk, fallback_body in self._encoded_batches(
-                    chunk, self.max_batch_commands
-                ):
-                    self._batch_once_json(fallback_chunk, fallback_body)
-                continue
-            try:
-                envelope = self._post_encoded("/batch_write", body)
-            except TemporalStoreCommandError as error:
-                if error.code != "http_404":
-                    raise
-                self._batch_write_supported = False
-                for fallback_chunk, fallback_body in self._encoded_batches(
-                    chunk, self.max_batch_commands
-                ):
-                    self._batch_once_json(fallback_chunk, fallback_body)
-                continue
+            if self._batch_write_supported is not False:
+                try:
+                    envelope = self._post_encoded("/batch_write", body)
+                except TemporalStoreCommandError as error:
+                    if error.code != "http_404":
+                        raise
+                    self._batch_write_supported = False
+                else:
+                    self._batch_write_supported = True
+                    self._check_write_envelope(envelope, chunk)
+                    continue
 
-            self._batch_write_supported = True
-            self._check_write_envelope(envelope, chunk)
+            # Both endpoints accept the same JSON and use the same byte limit.
+            if len(chunk) <= self.max_batch_commands:
+                self._batch_once_json(chunk, body)
+            else:
+                for fallback_chunk, fallback_body in self._encoded_batches(
+                    chunk, self.max_batch_commands
+                ):
+                    self._batch_once_json(fallback_chunk, fallback_body)
 
     def _check_write_envelope(
         self, envelope: Dict[str, Any], commands: List[Dict[str, Any]]

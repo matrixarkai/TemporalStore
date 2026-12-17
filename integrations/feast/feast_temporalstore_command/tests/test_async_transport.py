@@ -50,14 +50,18 @@ class _Handler(BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
             return
         status = int(action) if action in {"404", "500"} else 200
+        if action == "long_error":
+            status = 500
         rows = [[None if field == "missing" else key.encode() + b"/" + field.encode()
                  for field in document["fields"]] for key in document["keys"]]
         payload = wire_fixtures.get_response(rows)
         if action == "invalid":
             payload = b"\x0a\x7f"
+        if action == "long_error":
+            payload = ("🌾" * 512).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", wire_fixtures.CONTENT_TYPE)
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Length", str(len(payload) + (65536 if action == "long_error" else 0)))
         self.end_headers()
         try:
             if action == "partial":
@@ -65,6 +69,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
+            elif action == "long_error":
+                self.wfile.write(payload)
+                self.wfile.flush()
+                self.server.release.wait(timeout=5)
+                self.close_connection = True
             else:
                 self.wfile.write(payload)
         except OSError:
@@ -178,6 +187,21 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_read_route_is_the_protobuf_route(self):
         await self.client.batch_hash_multi_get_async(["a"], ["f"])
         self.assertEqual([row[0] for row in self.server.requests], [wire_fixtures.GET_ROUTE])
+
+    async def test_sync_and_async_errors_do_not_wait_for_the_tail(self):
+        self.server.actions = ["long_error", "long_error", "ok"]
+        try:
+            for method in (
+                lambda: self.client.batch_hash_multi_get_async(["a"], ["f"]),
+                lambda: asyncio.to_thread(self.client.batch_hash_multi_get, ["a"], ["f"]),
+            ):
+                with self.assertRaises(TemporalStoreCommandError) as caught:
+                    await asyncio.wait_for(method(), timeout=2)
+                self.assertEqual(caught.exception.code, "http_500")
+                self.assertEqual(str(caught.exception), "http_500: " + "🌾" * 512)
+            self.assertEqual(await self.client.batch_hash_multi_get_async(["a"], ["f"]), [[b"a/f"]])
+        finally:
+            self.server.release.set()
 
     async def test_a_missing_shared_route_falls_back_to_the_blocking_client_once(self):
         self.server.actions = ["404"]

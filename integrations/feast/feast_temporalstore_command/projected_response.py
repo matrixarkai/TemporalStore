@@ -25,37 +25,53 @@ def populate_projected_response(
     add_version = versions is not None and all(item.name != clean_name for item in versions)
     version = (getattr(table, "current_version_number", 0) or 0) if add_version else 0
 
-    prepared = []
-    for row in rows:
-        values = tuple(
-            value if value is None or isinstance(value, bytes) else decode_bytes(value)
-            for value in (row[position] if position < len(row) else None for position in positions)
-        )
-        timestamp = Timestamp()
-        if values[-1]:
-            stored = Timestamp()
-            stored.ParseFromString(values[-1])
-            # Keep the existing datetime validation and microsecond normalization.
-            timestamp.FromDatetime(stored.ToDatetime())
-        prepared.append((values, timestamp, bool(values[-1]) or any(values[:-1])))
-
     null_timestamp = Timestamp()
     timestamp_slots = [null_timestamp] * output_len
     value_slots = [None] * output_len
     present_rows = 0
-    for row_index, destinations in enumerate(tuple(indexes)):
-        values, timestamp, exists = prepared[row_index]
-        for destination in destinations:
+    destinations_by_row = iter(indexes)
+    previous_stamp = None
+    previous_timestamp = null_timestamp
+    projection_width = len(positions)
+    in_wire_order = all(position == index for index, position in enumerate(positions))
+    for row in rows:
+        row_length = len(row)
+        if in_wire_order and row_length == projection_width and all(
+            value is None or isinstance(value, bytes) for value in row
+        ):
+            values = row
+        else:
+            values = [None] * projection_width
+            for index, position in enumerate(positions):
+                if position < row_length:
+                    value = row[position]
+                    values[index] = value if value is None or isinstance(value, bytes) else decode_bytes(value)
+        timestamp = null_timestamp
+        stamp = values[-1]
+        if stamp:
+            if stamp != previous_stamp:
+                timestamp = Timestamp.FromString(stamp)
+                # Keep datetime validation and microsecond normalization.
+                timestamp.ToDatetime()
+                timestamp.DiscardUnknownFields()
+                timestamp.nanos -= timestamp.nanos % 1000
+                previous_stamp, previous_timestamp = stamp, timestamp
+            else:
+                timestamp = previous_timestamp
+        exists = any(values)
+        for destination in next(destinations_by_row, ()):
             timestamp_slots[destination] = timestamp
             if exists:
                 value_slots[destination] = values
                 present_rows += 1
+    if next(destinations_by_row, None) is not None:
+        raise IndexError("more destination groups than response rows")
 
     statuses = [FieldStatus.PRESENT if values is not None else FieldStatus.NOT_FOUND for values in value_slots]
     last_feature = {name: index for index, name in enumerate(feature_names)}
-    null_values = [ValueProto()] * output_len
-    missing_statuses = [FieldStatus.NOT_FOUND] * output_len
-    has_values = any(values is not None for values in value_slots)
+    has_values = present_rows != 0
+    null_values = [ValueProto()] * output_len if not has_values or len(last_feature) != len(feature_names) else None
+    missing_statuses = [FieldStatus.NOT_FOUND] * output_len if len(last_feature) != len(feature_names) else None
     start_vectors = len(response.results)
     start_names = len(metadata.feature_names.val)
     start_versions = len(versions) if versions is not None else 0

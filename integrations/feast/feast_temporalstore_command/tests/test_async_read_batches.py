@@ -87,6 +87,27 @@ class AsyncReadBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await task, [[str(n).encode()] for n in range(7)])
         self.assertEqual((peak, active), (3, 0))
 
+    async def test_missing_route_does_not_prepare_a_second_batch_or_open_another_pool(self):
+        self.client._shared_field_read_supported = None
+        prepared = []
+
+        def batches(keys, fields):
+            for key in keys:
+                prepared.append(key)
+                yield [key], key.encode()
+
+        async def missing(path, body):
+            raise AsyncReadHttpError(404, "missing route")
+
+        self.transport(missing)
+        with mock.patch.object(self.client, "_shared_field_read_batches", side_effect=batches), \
+             mock.patch.object(self.client, "batch_hash_multi_get", return_value=[[b"legacy"]]):
+            self.assertEqual(await self.client.batch_hash_multi_get_async(["a", "b"], ["f"]), [[b"legacy"]])
+            self.assertEqual(prepared, ["a"])
+            self.client._get_async_read_transport.reset_mock()
+            self.assertEqual(await self.client.batch_hash_multi_get_async(["a", "b"], ["f"]), [[b"legacy"]])
+            self.client._get_async_read_transport.assert_not_called()
+
     async def test_unknown_route_probes_one_batch_before_overlap(self):
         self.client._shared_field_read_supported = None
         first, window = asyncio.Event(), asyncio.Event()
@@ -199,9 +220,7 @@ class AsyncReadBatchTests(unittest.IsolatedAsyncioTestCase):
             return self.payload(self.key(body))
 
         self.transport(read)
-        with mock.patch("asyncio.create_task", side_effect=AssertionError), mock.patch.object(
-            self.client, "_read_hash_batches_async", side_effect=AssertionError
-        ):
+        with mock.patch("asyncio.create_task", side_effect=AssertionError):
             self.assertEqual(await self.client.batch_hash_multi_get_async(["0"], ["f"]), [[b"0"]])
 
     async def test_invalid_concurrency_is_rejected(self):
