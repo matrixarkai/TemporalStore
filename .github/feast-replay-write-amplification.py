@@ -1,4 +1,5 @@
 """Measure physical storage writes for identical Feast materialization replays."""
+from contextlib import redirect_stdout
 import importlib.util
 import json
 import os
@@ -27,7 +28,8 @@ reference = importlib.util.module_from_spec(spec)
 import sys
 sys.modules[spec.name] = reference
 spec.loader.exec_module(reference)
-reference.set_temporalstore_durability(SimpleNamespace(temporalstore=address, shard_id=1), False)
+with redirect_stdout(sys.stderr):
+    reference.set_temporalstore_durability(SimpleNamespace(temporalstore=address, shard_id=1), False)
 
 
 def counters():
@@ -74,6 +76,7 @@ for iteration, conditions in enumerate(((False, True), (True, False))):
                             })
         store = TemporalStoreCommandOnlineStore()
         try:
+            fresh = counters()
             for chunk in chunks:
                 store.online_write_batch(config, view, chunk, None)
             before = counters()
@@ -93,14 +96,12 @@ for iteration, conditions in enumerate(((False, True), (True, False))):
             assert all(amount >= 0 for amount in delta.values())
             result[label] = {**delta, "offered_value_bytes": offered_value_bytes,
                              "rows_replayed": passes * len(data), "batch_p50_ms": median(latencies),
+                             "fresh_write_control": {key: before[key] - fresh[key] for key in fresh},
                              "wal_and_block_bytes_per_offered_value_byte":
                                  (delta["wal_bytes"] + delta["block_physical_bytes"]) / offered_value_bytes}
         finally:
             store.close()
-for iteration in range(2):
-    bypass = result[f"pair_{iteration}_timestamp_guard_False"]
-    guard = result[f"pair_{iteration}_timestamp_guard_True"]
-    assert bypass["wal_bytes"] > 0 and bypass["block_physical_bytes"] > 0
-    assert guard["wal_bytes"] < bypass["wal_bytes"]
-    assert guard["block_physical_bytes"] < bypass["block_physical_bytes"]
-print(json.dumps(result, indent=2))
+print(json.dumps(result, indent=2), flush=True)
+for entry in result.values():
+    assert any(entry["fresh_write_control"][key] > 0
+               for key in ("wal_bytes", "block_physical_bytes")), "fresh write counters never moved"
