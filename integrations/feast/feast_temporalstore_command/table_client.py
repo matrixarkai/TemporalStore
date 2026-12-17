@@ -170,12 +170,14 @@ class TableFeastClient(TemporalStoreClient):
         if hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest") and len(fields) >= 4:
             template = pb.SharedHashBatchSetRequest(fields=fields, ttl_ms=ttl_ms)
             shared_fields = tuple(template.fields)
-            commands = []
+            packed_rows = []
             for key, values in rows:
                 if len(values) != len(shared_fields):
                     raise ValueError("feature fields and values must have matching lengths")
                 row = pb.HashBatchSetRow(key=key, values=map(_required_binary, values))
-                commands.append(hash_write(shared_fields, row, ttl_ms))
+                packed_rows.append(row)
+            # Validate every row up front but keep wrappers only for the active batch.
+            commands = (hash_write(shared_fields, row, ttl_ms) for row in packed_rows)
             # Keep the same limit when a server requires the expanded encoding.
             legacy_overhead = template.ByteSize() + 6 * len(shared_fields) + 5
             self._write_commands(commands, lambda command: command.row.ByteSize() + legacy_overhead)
@@ -203,7 +205,7 @@ class TableFeastClient(TemporalStoreClient):
                 fields=fields, timestamp_field=timestamp_field, ttl_ms=ttl_ms,
             )
             shared_fields = tuple(template.fields)
-            commands = []
+            packed_rows = []
             for key, seconds, nanos, values in rows:
                 if len(values) != len(shared_fields):
                     raise ValueError("feature fields and values must have matching lengths")
@@ -211,7 +213,10 @@ class TableFeastClient(TemporalStoreClient):
                     key=key, timestamp_seconds=seconds, timestamp_nanos=nanos,
                     values=map(_required_binary, values),
                 )
-                commands.append(hash_write(shared_fields, row, ttl_ms, timestamp_field))
+                packed_rows.append(row)
+            commands = (
+                hash_write(shared_fields, row, ttl_ms, timestamp_field) for row in packed_rows
+            )
             legacy_overhead = template.ByteSize() + 6 * len(shared_fields) + 5
             applied = total = 0
             for group in self._groups(
