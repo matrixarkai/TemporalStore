@@ -206,7 +206,7 @@ pub struct DataNodeRuntimeStats {
     pub storage_manager_last_shard_id: Option<ShardId>,
     #[serde(default)]
     pub storage_manager_prepare_runs: u64,
-    /// Prepares that failed. A failed prepare ends its tick: no later stage runs on that tick.
+    /// Failed attempts across ticks and whole rounds. A tick stops on failure. A whole round continues.
     #[serde(default)]
     pub storage_manager_prepare_failures: u64,
     #[serde(rename = "storage_manager_reclaim_wal_runs", default)]

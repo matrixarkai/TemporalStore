@@ -1487,10 +1487,12 @@ fn record_pressure_phases(
             // on the overwhelming majority of cycles. A failure is recorded and does not stop
             // the cycle: the inline roll in `append` remains the fallback, so the only
             // consequence is that the next append pays for the roll, exactly as it does today.
-            match self.inner.engine.block_store().prepare_next_slab_for_shard(
+            let prepared = self.inner.engine.block_store().prepare_next_slab_for_shard(
                 shard_id,
                 crate::storage_config::effective_block_slab_target_bytes(),
-            ) {
+            );
+            let failed = prepared.is_err();
+            match prepared {
                 Ok(Some(roll)) => {
                     tracing::debug!(
                         previous_block_slab_id = roll.previous_block_slab_id,
@@ -1506,11 +1508,9 @@ fn record_pressure_phases(
                     );
                 }
             }
-            self.inner
-                .stats
-                .lock()
-                .expect("runtime stats lock poisoned")
-                .storage_manager_prepare_runs += 1;
+            let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+            stats.storage_manager_prepare_runs += 1;
+            stats.storage_manager_prepare_failures += u64::from(failed);
         } else {
             skipped_stages.push("prepare_disabled".to_string());
         }

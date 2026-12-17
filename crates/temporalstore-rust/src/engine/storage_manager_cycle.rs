@@ -438,6 +438,7 @@ impl TemporalEngine {
         // A no-op while the active slab is under target, so the ordinary round pays one lock
         // and one comparison.
         let mut prepared_block_slab_id = None;
+        let mut prepare_failed = false;
         if request.enable_prepare && !request.dry_run {
             let slab_target_bytes = if request.prepare_slab_target_bytes == 0 {
                 crate::storage_config::effective_block_slab_target_bytes()
@@ -450,7 +451,10 @@ impl TemporalEngine {
             {
                 Ok(Some(roll)) => prepared_block_slab_id = Some(roll.new_block_slab_id),
                 Ok(None) => {}
-                Err(error) => errors.push(format!("prepare: {error}")),
+                Err(error) => {
+                    prepare_failed = true;
+                    errors.push(format!("prepare: {error}"));
+                }
             }
         }
         let prepare_span = StageSpan::close(&mut stage_clock);
@@ -465,7 +469,9 @@ impl TemporalEngine {
             enabled: request.enable_prepare,
             applied: request.enable_prepare && !request.dry_run,
             skipped: !request.enable_prepare,
-            reason: if request.enable_prepare {
+            reason: if prepare_failed {
+                "slab preparation failed, continuing with inline roll fallback".to_string()
+            } else if request.enable_prepare {
                 "prepared storage lifecycle pressure view and index/block-store metadata".to_string()
             } else {
                 "prepare disabled".to_string()
