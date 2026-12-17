@@ -34,12 +34,12 @@ fn set_shared_frames_survive_removal_and_same_ordinal_relocation() {
     map.install_into("object", second.clone(), address(0, 99));
     assert!(!vacated(&map, &first));
     assert!(map.remove_element(RecordedElementRemoval::<SetKind> {
-        object_key: "object".into(),
+        object_key: "object",
         element: second,
     }));
     assert!(vacated(&map, &first));
     assert!(map.remove_element(RecordedElementRemoval::<SetKind> {
-        object_key: "object".into(),
+        object_key: "object",
         element: first.clone(),
     }));
     assert!(!map.contains_key("object"));
@@ -225,7 +225,7 @@ fn oversized_container_keeps_cached_counts_and_exact_fallback_for_omitted_frames
     assert!(!vacated(&map, &last));
     assert!(!vacated(&map, &alias));
     assert!(map.remove_element(RecordedElementRemoval::<HashKind> {
-        object_key: "object".into(),
+        object_key: "object",
         element: alias,
     }));
     assert!(vacated(&map, &last));
@@ -238,7 +238,7 @@ fn deletion_walk_recaptures_current_members_after_exhausting_the_bounded_subset(
         let member = field(index);
         assert!(vacated(&map, &member));
         assert!(map.remove_element(RecordedElementRemoval::<HashKind> {
-            object_key: "object".into(),
+            object_key: "object",
             element: member,
         }));
     }

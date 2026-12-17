@@ -41,7 +41,7 @@ fn replacing_the_highest_member_does_not_repeat_the_resident_scan() {
     let mut previous = std::sync::Arc::from("field-7");
     for index in 0..1000 {
         assert!(map.remove_element(RecordedElementRemoval::<HashKind> {
-            object_key: "history".into(),
+            object_key: "history",
             element: previous,
         }));
         assert_eq!(map.highest_block_id("history"), Some(6));
