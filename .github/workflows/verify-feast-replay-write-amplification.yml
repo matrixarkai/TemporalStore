@@ -1,0 +1,55 @@
+name: Feast replay write amplification
+on:
+  push:
+    branches: [codex/verify-feast-replay-write-amplification]
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'aiohttp>=3.9,<4' 'redis>=4.6'
+      - name: Build the datanode
+        run: cargo +1.89.0 build --locked --release -j 2 --bin matrixark_rust_datanode
+      - name: Measure durable identical-write replays
+        run: |
+          set -euo pipefail
+          generated=$(mktemp -d)
+          state=$(mktemp -d /dev/shm/feast-mixed-ack.XXXXXX)
+          python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
+          export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
+          export TS_STANDALONE=1 TS_STORAGE_BACKEND=raft TS_META_ADDR=local TS_SHARD_ID=1
+          export TS_SERVER_BIND_ADDR=127.0.0.1:17102 TS_SERVER_GRPC_BIND_ADDR=127.0.0.1:17202
+          export TS_WAL_SEGMENT_BYTES=16777216 TS_BLOCK_CACHE_ENABLED=1 TS_BLOCK_CACHE_MEMORY_BYTES=536870912 TS_BLOCK_CACHE_SSD_BYTES=0
+          export TS_CACHE_DIR="$state/cache" TS_BLOCK_STORE_DIR="$state/blocks" TS_INDEX_DIR="$state/indexes"
+          export TS_REPLICA_REPLAY_CURSOR_DIR="$state/replay"
+          mkdir -p "$TS_CACHE_DIR" "$TS_BLOCK_STORE_DIR" "$TS_INDEX_DIR" "$TS_REPLICA_REPLAY_CURSOR_DIR"
+          target/release/matrixark_rust_datanode > "$state/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://$TS_SERVER_BIND_ADDR/health" >/dev/null 2>&1; then ready=1; break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if [[ $ready != 1 ]]; then tail -100 "$state/server.log"; exit 1; fi
+          mkdir -p reports
+          python .github/feast-replay-write-amplification.py | tee reports/replay.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: feast-replay-write-amplification
+          path: reports/
