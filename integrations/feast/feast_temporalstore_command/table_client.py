@@ -122,6 +122,27 @@ class TableFeastClient(TemporalStoreClient):
             command.hash_multi_get.key = key
             yield command
 
+    def _projection_groups(self, keys, fields):
+        if not keys:
+            return iter(())
+        hash_read = getattr(temporalstore_sdk, "HashRead", None)
+        if hash_read is None or self.max_batch_commands == 1:
+            return self._groups(self._projection(keys, fields), self.max_batch_commands)
+        template = pb.HashMultiGet(fields=fields)
+        shared_fields = tuple(template.fields)
+        # Bound the expanded request as well, for fallback to older peers.
+        row_overhead = template.ByteSize() + 11
+
+        def size_of(command):
+            key = command.key
+            return row_overhead + (len(key) if key.isascii() else len(key.encode("utf-8")))
+
+        commands = (
+            hash_read(key if type(key) is str else pb.HashMultiGet(key=key).key, shared_fields)
+            for key in keys
+        )
+        return self._groups(commands, self.max_batch_commands, size_of)
+
     def _read_projection(self, commands):
         rows = []
         for response in self._table.batch_execute(commands):
@@ -131,11 +152,11 @@ class TableFeastClient(TemporalStoreClient):
         return rows
 
     def _iter_shared_hash_reads(self, keys, fields):
-        for group in self._groups(self._projection(keys, fields), self.max_batch_commands):
+        for group in self._projection_groups(keys, fields):
             yield from self._read_projection(group)
 
     async def batch_hash_multi_get_async(self, keys, fields):
-        groups = self._groups(self._projection(keys, fields), self.max_batch_commands)
+        groups = self._projection_groups(keys, fields)
         initial = list(islice(groups, self.max_async_read_batches))
         if not initial:
             return []

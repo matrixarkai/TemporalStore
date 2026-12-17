@@ -10,7 +10,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
     TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
 )
 
-from temporalstore_sdk import MetadataError, Shard, TableClient, TableTopology, commands, decode_values
+from temporalstore_sdk import HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
 from temporalstore_sdk.client import CommandClient
 
 
@@ -163,10 +163,7 @@ class TableClientTest(unittest.TestCase):
                 key = f"key-{i}"
                 routed_keys[topology.shard_for_key(key).shard_id].append(key)
             keys = [key for pair in zip(routed_keys[73][:2], routed_keys[74][:2]) for key in pair]
-            projection = [
-                commands.Command(hash_multi_get=commands.HashMultiGet(key=key, fields=["value"]))
-                for key in keys
-            ]
+            projection = [HashRead(key, ("value",)) for key in keys]
             self.assertEqual(len(projection), 4)
             for _ in range(2):
                 rows = [decode_values(reply) for reply in table.batch_execute(projection)]

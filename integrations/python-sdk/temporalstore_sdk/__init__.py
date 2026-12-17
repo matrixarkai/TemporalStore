@@ -3,7 +3,7 @@
 
 from temporalstore.v1 import temporalstore_pb2 as commands
 
-from .cache_wire import HashWrite
+from .cache_wire import HashRead, HashWrite
 from .client import CommandClient
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
 from .proxy import ProxyCommandClient, ProxyTableClient
@@ -11,7 +11,7 @@ from .table import TableClient
 from .values import decode_hash_entries, decode_integer, decode_value, decode_values
 
 __all__ = [
-    "CommandClient", "HashWrite", "MetadataClient", "MetadataError", "RaftPrimaryUnavailable",
+    "CommandClient", "HashRead", "HashWrite", "MetadataClient", "MetadataError", "RaftPrimaryUnavailable",
     "ProxyCommandClient", "ProxyTableClient", "Shard", "TableClient", "TableTopology", "commands", "decode_hash_entries",
     "decode_integer", "decode_value", "decode_values",
 ]
