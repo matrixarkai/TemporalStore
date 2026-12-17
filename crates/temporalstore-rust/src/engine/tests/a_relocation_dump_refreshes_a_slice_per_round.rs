@@ -220,6 +220,43 @@ fn a_managed_physical_export_never_adopts_wal_backed_image_coverage() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn first_managed_relocation_keeps_the_qualified_range_after_reopen() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = managed_engine_at(dir.path(), true);
+    let key = key_at(0);
+    let value = value_for(0);
+    assert!(engine.execute_durable(ExecuteRequest {
+        shard_id: SHARD,
+        command: Command::StringSet { key: key.clone(), value: value.clone() },
+    }).status.ok);
+    let bucket = engine.routing_bucket_for_key(SHARD, &key);
+    let original = engine.refresh_stored_relocation_export(SHARD, &[bucket]).unwrap();
+    let base_path = engine.index_path(SHARD);
+    assert!(!base_path.try_exists().unwrap(), "the source must start without a base");
+    let old = engine.string_block_address(SHARD, &key).unwrap();
+    assert!(original.block_slab_ids.contains(&old.block_slab_id()));
+    engine.block_store.roll_slab_for_shard(SHARD).unwrap();
+    engine.compact_shard_blocks_draining_sliced(
+        SHARD, BTreeSet::from([old.block_slab_id()]), CAP,
+    ).unwrap();
+    assert_ne!(engine.string_block_address(SHARD, &key).unwrap(), old);
+    let base_bytes = std::fs::read(&base_path).expect("first managed move publishes a base");
+    let base = crate::engine::decode_index_bytes(&base_bytes).unwrap();
+    assert_eq!(base.source_owner_range, Some((0, ROUTING_END)));
+    drop(engine);
+
+    let reopened = managed_engine_at(dir.path(), false);
+    assert_eq!(read(&reopened, &key), Some(value));
+    let successor = reopened.refresh_stored_relocation_export(SHARD, &[bucket]).unwrap();
+    reopened.validate_bucket_dump_manifest(&successor).unwrap();
+    assert!(!successor.block_slab_ids.contains(&old.block_slab_id()));
+    assert!(reopened.list_bucket_dump_manifests(SHARD).iter()
+        .any(|manifest| manifest.manifest_id == original.manifest_id));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
     let _physical = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
@@ -306,12 +343,18 @@ fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
 
     let no_progress_before = crate::engine::relocation_dump_rounds_without_progress();
     let limit = covered.len().div_ceil(CAP) + 1;
+    let read_scope = |engine: &TemporalEngine| {
+        engine.shards.with_state(SHARD, |state| {
+            state.map(|state| (state.source_owner_range, state.routing_range()))
+        })
+    };
     let mut refresh_rounds = 0usize;
     let mut reopened = false;
     let mut settled_unlink = false;
     for _ in 0..limit + 2 {
         let before: BTreeSet<_> = engine.list_bucket_dump_manifests(SHARD).into_iter()
             .map(|manifest| manifest.manifest_id).collect();
+        let scope_before = read_scope(&engine);
         let (report, injected) = crate::block_store::stored_export_namespace::with_remove_barrier_fault(
             SHARD, &old.manifest_id, || round(&engine),
         );
@@ -351,7 +394,15 @@ fn a_relocation_dump_refreshes_a_slice_per_round_and_releases_nothing_early() {
         refresh_rounds += 1;
         for key in ["timing_dump_us", "timing_dump_phase_wal_dependency_proof_us",
             "timing_relocation_export_us", "timing_relocation_export_phase_wal_dependency_proof_us"] {
-            assert!(report.storage_lifecycle_metrics.contains_key(key), "missing separate phase {key}");
+            assert!(report.storage_lifecycle_metrics.contains_key(key), "{}", {
+                let base = std::fs::read(engine.index_path(SHARD))
+                    .map_err(|error| error.to_string())
+                    .and_then(|bytes| crate::engine::decode_index_bytes(&bytes))
+                    .map(|state| state.source_owner_range);
+                format!("missing separate phase {key}: round={refresh_rounds} reopened={reopened} \
+                    before={scope_before:?} after={:?} durable_base_scope={base:?}",
+                    read_scope(&engine))
+            });
         }
         assert!(report.plan.selected_dump_buckets.len() <= CAP,
             "a round selected {} buckets, over the cap of {CAP}", report.plan.selected_dump_buckets.len());

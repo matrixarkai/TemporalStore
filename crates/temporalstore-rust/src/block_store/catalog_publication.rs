@@ -11,9 +11,22 @@ pub(super) struct ManifestPublisher {
     /// Each shard's owned slab list as last recorded in its index-log meta. Changed only under the
     /// publisher lock, so records reach the meta in the order their snapshots were taken.
     recorded: std::collections::BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>>,
+    deferred_snapshot_catalogs: std::collections::BTreeSet<u64>,
 }
 
 impl ManifestPublisher {
+    pub(super) fn defer_snapshot_catalog(&mut self, shard: u64) {
+        self.deferred_snapshot_catalogs.insert(shard);
+    }
+
+    pub(super) fn snapshot_catalog_is_deferred(&self, shard: u64) -> bool {
+        self.deferred_snapshot_catalogs.contains(&shard)
+    }
+
+    pub(super) fn finish_snapshot_catalog(&mut self, shard: u64) {
+        self.deferred_snapshot_catalogs.remove(&shard);
+    }
+
     pub(super) fn recorded_shards(&self) -> Vec<u64> {
         self.recorded.keys().copied().collect()
     }
@@ -140,6 +153,47 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn snapshot_defers_only_its_catalog_until_the_sink_acknowledges_it() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let journal = Arc::clone(&published);
+        let reject = Arc::clone(&refuse);
+        store.set_slab_meta_sink(move |shard, rows| {
+            if shard == 7 && reject.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("injected index publication refusal".into());
+            }
+            journal.lock().unwrap().push((shard, rows.len()));
+            Ok(())
+        });
+        store.defer_snapshot_slab_catalog(7);
+        let selected = store.append_block_of_object_for_shard(7, b"selected", None, None, 0).unwrap();
+        let peer = store.append_block_of_object_for_shard(8, b"peer", None, None, 0).unwrap();
+        store.catalog().persist_slab_manifest_counted().unwrap();
+        store.record_shard_slabs(7).unwrap();
+        {
+            let recorded = published.lock().unwrap();
+            assert!(recorded.iter().any(|&(id, count)| id == 8 && count > 0));
+            assert!(recorded.iter().all(|&(id, _)| id == 8));
+        }
+        let error = store.publish_snapshot_slab_catalog(7).unwrap_err();
+        assert!(error.to_string().contains("injected index publication refusal"));
+        store.catalog().persist_slab_manifest_counted().unwrap();
+        assert!(store.manifest_publisher.lock().unwrap().recorded_for(7).is_none());
+        refuse.store(false, std::sync::atomic::Ordering::Relaxed);
+        store.publish_snapshot_slab_catalog(7).unwrap();
+        store.catalog().persist_slab_manifest_counted().unwrap();
+        {
+            let recorded = published.lock().unwrap();
+            assert_eq!(recorded.iter().filter(|&&(id, _)| id == 7).count(), 1);
+            assert!(recorded.iter().any(|&(id, count)| id == 7 && count > 0));
+        }
+        assert_eq!(store.read(&selected).unwrap(), b"selected");
+        assert_eq!(store.read(&peer).unwrap(), b"peer");
+    }
 
     #[test]
     fn captured_manifest_does_not_block_unrelated_owned_append_and_selected_barrier() {

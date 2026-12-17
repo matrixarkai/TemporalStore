@@ -385,6 +385,12 @@ impl BlockStore {
         export_range_matches(&inner.stored_export_ranges, shard, range)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_stored_export_range(&self, shard: u64) -> bool {
+        let inner = self.inner.lock().expect("block store lock poisoned");
+        inner.stored_export_ranges.contains_key(&shard)
+    }
+
     /// Only after namespace-qualified unlink and its successful durability boundary.
     #[cfg(target_os = "linux")]
     pub(crate) fn release_removed_stored_export(

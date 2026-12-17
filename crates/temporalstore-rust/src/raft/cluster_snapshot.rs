@@ -1643,15 +1643,10 @@ fn build_installed_engine(
         // install the served index base, then load the shard so the index is read in.
         #[cfg(test)]
         crate::snapshot_probe::note_engine_rebuild();
-        let block_store = engine.block_store();
-        for slab in &image.slabs {
+        install_snapshot_image(&engine, shard_id, image, || {
             #[cfg(test)]
             install_probe::note_slab_install();
-            block_store
-                .install_transferred_slab(slab.block_slab_id, &slab.bytes, slab.owner_shard_id)
-                .map_err(|err| RaftError::SnapshotEncoding(err.to_string()))?;
-        }
-        install_snapshot_index(&engine, shard_id, image)?;
+        })?;
     } else {
         engine.load_shard(shard_id);
         for entry in &snapshot.entries {

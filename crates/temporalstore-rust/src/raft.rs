@@ -6645,12 +6645,7 @@ fn rebuild_snapshot_engine_in(snapshot: &RaftSnapshot, engine: TemporalEngine) -
         // must handle this -- an image snapshot fed to an entries-only installer replays nothing
         // and quietly leaves an EMPTY engine, which is exactly what happened to a restart that
         // restored an image-carrying record before this installer learned about images.
-        let block_store = engine.block_store();
-        for slab in &image.slabs {
-            block_store.install_transferred_slab(slab.block_slab_id, &slab.bytes, slab.owner_shard_id)
-                .map_err(|error| RaftError::SnapshotEncoding(error.to_string()))?;
-        }
-        install_snapshot_index(&engine, snapshot.shard_id, image)?;
+        install_snapshot_image(&engine, snapshot.shard_id, image, || {})?;
     } else {
         engine.load_shard(snapshot.shard_id);
         for entry in &snapshot.entries {
@@ -6669,16 +6664,27 @@ fn rebuild_snapshot_engine_in(snapshot: &RaftSnapshot, engine: TemporalEngine) -
     Ok(engine)
 }
 
-fn install_snapshot_index(
+fn install_snapshot_image(
     engine: &TemporalEngine,
     shard_id: ShardId,
     image: &RaftSnapshotStateImage,
+    mut note_slab_install: impl FnMut(),
 ) -> Result<(), RaftError> {
     let routing_range = image.routing_range.ok_or_else(|| {
         RaftError::SnapshotEncoding(format!("snapshot state image for shard {shard_id} has no routing range"))
     })?;
     engine
-        .install_index_bytes_with_log_tail(shard_id, &image.index_bytes, routing_range, &image.log_tail)
+        .with_pristine_snapshot_destination(shard_id, || {
+            let block_store = engine.block_store();
+            for slab in &image.slabs {
+                note_slab_install();
+                block_store.install_transferred_slab(slab.block_slab_id, &slab.bytes, slab.owner_shard_id)
+                    .map_err(std::io::Error::other)?;
+            }
+            engine.install_index_bytes_with_log_tail(
+                shard_id, &image.index_bytes, routing_range, &image.log_tail,
+            )
+        })
         .map_err(|error| RaftError::SnapshotEncoding(error.to_string()))?;
     let response = engine.load_shard_with(crate::control::LoadShardRequest {
         shard_id,

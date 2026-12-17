@@ -223,7 +223,9 @@ impl BlockStore {
             owned.entry(shard).or_default();
         }
         for (shard, slabs) in owned {
-            if publisher.recorded_for(shard) == Some(&slabs) {
+            if publisher.snapshot_catalog_is_deferred(shard)
+                || publisher.recorded_for(shard) == Some(&slabs)
+            {
                 continue;
             }
             self.slab_meta_sink.record(shard, slabs.clone())?;
@@ -242,11 +244,35 @@ impl BlockStore {
         *self.slab_meta_sink.0.write().expect("slab meta sink poisoned") = Some(Arc::new(recorder));
     }
 
+    /// Defer only the target's Index catalog, not the physical manifest or any peer.
+    /// The caller holds the target's lifecycle reservation through image installation.
+    pub(crate) fn defer_snapshot_slab_catalog(&self, shard_id: u64) {
+        self.manifest_publisher.lock().expect("slab manifest publisher poisoned")
+            .defer_snapshot_catalog(shard_id);
+    }
+
+    /// Called after the image is durable. A failed write keeps the target deferred;
+    /// another shard publishing its catalog cannot certify this one.
+    pub(crate) fn publish_snapshot_slab_catalog(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        let mut publisher = self.manifest_publisher.lock().expect("slab manifest publisher poisoned");
+        assert!(publisher.snapshot_catalog_is_deferred(shard_id));
+        let slabs = self.shard_slab_catalog(shard_id);
+        if self.slab_meta_sink.is_set() && (!slabs.is_empty() || publisher.recorded_for(shard_id).is_some()) {
+            self.slab_meta_sink.record(shard_id, slabs.clone())?;
+            publisher.note_recorded(shard_id, slabs);
+        }
+        publisher.finish_snapshot_catalog(shard_id);
+        Ok(())
+    }
+
     pub(super) fn record_shard_slabs(&self, shard_id: u64) -> Result<(), BlockStoreError> {
         // Serialized with the publication records, so a record taken from an older snapshot
         // never lands after this one.
         let owner = self.manifest_publisher.clone();
         let mut publisher = owner.lock().expect("slab manifest publisher poisoned");
+        if publisher.snapshot_catalog_is_deferred(shard_id) {
+            return Ok(());
+        }
         let slabs = self.shard_slab_catalog(shard_id);
         self.slab_meta_sink.record(shard_id, slabs.clone())?;
         if self.slab_meta_sink.is_set() {
