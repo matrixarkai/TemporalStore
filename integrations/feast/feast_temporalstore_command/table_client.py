@@ -22,8 +22,25 @@ def _append_entries(entries, fields, values):
 
 
 def _command(document):
+    kind = document["kind"]
+    if (
+        (kind == "feature_append" and len(document) == 3)
+        or (kind == "feature_append_with_ttl" and len(document) == 4 and "ttl_ms" in document)
+    ):
+        points = document.get("points")
+        # Materialization commonly emits one point per series.
+        if type(points) is list and len(points) == 1 and type(points[0]) is dict and "key" in document:
+            point = points[0]
+            value = point["value"]
+            if type(value) is not bytes:
+                points = [{**point, "value": _required_binary(value)}]
+            if kind == "feature_append":
+                return pb.Command(feature_append={"key": document["key"], "points": points})
+            return pb.Command(feature_append_with_ttl={
+                "key": document["key"], "points": points, "ttl_ms": document["ttl_ms"],
+            })
     fields = dict(document)
-    kind = fields.pop("kind")
+    del fields["kind"]
     descriptor = pb.Command.DESCRIPTOR.fields_by_name.get(kind)
     if descriptor is None:
         raise ValueError(f"command {kind} is unavailable over gRPC")
