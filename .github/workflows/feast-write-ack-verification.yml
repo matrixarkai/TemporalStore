@@ -1,4 +1,4 @@
-name: Feast projected response compatibility
+name: Feast merged mixed write verification
 on:
   push:
     branches: [codex/verify-feast-write-ack]
@@ -11,11 +11,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        feast: ["0.68.0", "0.69.0"]
+        feast: ["0.69.0"]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 070d11a19a9d9b16a82f5055a40a997cf8e8f37f
+          ref: c691372e8b574c91827809a6815ebce956132ee9
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
