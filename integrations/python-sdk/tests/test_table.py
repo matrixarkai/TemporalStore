@@ -122,6 +122,20 @@ class TableClientTest(unittest.TestCase):
                     context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
                 if request.shard_id == 75:
                     context.abort(grpc.StatusCode.UNAVAILABLE, "write outcome unknown")
+                if request.acknowledge_only:
+                    if request.shard_id == 77:
+                        return commands.BatchExecuteResponse(
+                            status=commands.Status(ok=True),
+                            responses=[
+                                commands.CommandResponse(status=commands.Status(
+                                    ok=i != 2, code="refused" if i == 2 else "",
+                                )) for i in range(len(request.rows))
+                            ],
+                        )
+                    return commands.BatchExecuteResponse(
+                        status=commands.Status(ok=True),
+                        acknowledged_count=len(request.rows) + int(request.shard_id == 76),
+                    )
                 return commands.BatchExecuteResponse(status=commands.Status(ok=True))
 
             def BatchExecuteChecked(self, request, context):
@@ -169,6 +183,20 @@ class TableClientTest(unittest.TestCase):
                 self.assertTrue(client.batch_execute(74, deletes, load_version=0).status.ok)
             self.assertEqual(len(compact_calls), 3)
             self.assertEqual([list(request.commands) for request in legacy_calls], [deletes] * 2)
+
+            metadata = Mock()
+            for shard_id in (73, 76, 77):
+                metadata.table_topology.return_value = TableTopology("ns", "table", 1, shard_id, 1, (
+                    Shard(shard_id, None, (), 9, f"127.0.0.1:{port}"),
+                ))
+                with TableClient(metadata, "ns", "table") as table:
+                    if shard_id == 76:
+                        with self.assertRaisesRegex(MetadataError, "invalid write acknowledgement"):
+                            table.batch_write_failures(deletes)
+                    else:
+                        failures = table.batch_write_failures(deletes)
+                        self.assertEqual([failure.status.code for failure in failures],
+                                         ["refused"] if shard_id == 77 else [])
 
     def test_parallel_shared_projections_keep_shard_versions_and_fall_back_independently(self):
         both_started = Barrier(2, timeout=5)
