@@ -58,6 +58,7 @@ import struct
 import zlib
 from datetime import datetime
 from functools import lru_cache
+from itertools import islice
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
@@ -1359,16 +1360,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             row_entries = 0
             field_delete_round_trips = 0
 
-            def queue_delete(command: Dict[str, Any]) -> None:
-                nonlocal deleted, field_delete_round_trips
-                pending_deletes.append(command)
-                if len(pending_deletes) == batch_size:
-                    client.batch_write(pending_deletes)
-                    deleted += len(pending_deletes)
-                    field_delete_round_trips += 1
-                    pending_deletes.clear()
-
-            def delete_members(members: Sequence[Any]) -> None:
+            def iter_member_deletes(members: Sequence[Any]):
                 nonlocal row_entries
                 for member in members:
                     raw = decode_bytes(member)
@@ -1379,28 +1371,22 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                         raise ValueError("tracked entity key has a different project suffix")
                     row_entries += 1
                     for field in fields:
-                        queue_delete(
-                            {"kind": "hash_delete", "key": row_key, "field": field}
-                        )
+                        yield {"kind": "hash_delete", "key": row_key, "field": field}
                     entity_key_hex = row_key[: -len(project_suffix)]
                     for feature_name, numeric in history_features:
-                        queue_delete(
-                            {
+                        yield {
+                            "kind": "feature_delete",
+                            "key": self._history_key_from_hex(
+                                config, view_name, entity_key_hex, feature_name
+                            ),
+                        }
+                        if numeric:
+                            yield {
                                 "kind": "feature_delete",
-                                "key": self._history_key_from_hex(
+                                "key": self._aggregate_key_from_hex(
                                     config, view_name, entity_key_hex, feature_name
                                 ),
                             }
-                        )
-                        if numeric:
-                            queue_delete(
-                                {
-                                    "kind": "feature_delete",
-                                    "key": self._aggregate_key_from_hex(
-                                        config, view_name, entity_key_hex, feature_name
-                                    ),
-                                }
-                            )
 
             # Small first pages keep empty and lightly populated tracking sets
             # cheap to enumerate. Larger continuation pages bound the response
@@ -1435,7 +1421,14 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             raise ValueError("set scan did not advance its cursor")
                         if not after:
                             active_set_keys.append(set_key)
-                        delete_members(members)
+                        page_deletes = iter_member_deletes(members)
+                        pending_deletes.extend(islice(page_deletes, batch_size - len(pending_deletes)))
+                        while len(pending_deletes) == batch_size:
+                            client.batch_write(pending_deletes)
+                            deleted += batch_size
+                            field_delete_round_trips += 1
+                            pending_deletes.clear()
+                            pending_deletes.extend(islice(page_deletes, batch_size))
                         if len(members) == scan_limit:
                             next_queue.append((set_key, last))
                 scan_queue = next_queue
