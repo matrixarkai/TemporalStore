@@ -281,14 +281,17 @@ def _view_projection(view_name: str, features: Tuple[str, ...]):
     return _cached_view_projection.__wrapped__(view_name, features)
 
 
+_INT64_ENTITY_VALUE = struct.Struct("<q")
+
+
 @lru_cache(maxsize=128)
-def _single_entity_prefix(join_key: str) -> Optional[bytes]:
+def _single_entity_prefix(join_key: str) -> Optional[str]:
     prototype = EntityKeyProto(
         join_keys=[join_key], entity_values=[ValueProto(int64_val=0)]
     )
     encoded = serialize_entity_key(prototype, entity_key_serialization_version=3)
     suffix = struct.pack("<IIq", ValueType.INT64, 8, 0)
-    return encoded[: -len(suffix)] if encoded.endswith(suffix) else None
+    return encoded[:-_INT64_ENTITY_VALUE.size].hex() if encoded.endswith(suffix) else None
 
 
 class TemporalStoreCommandOnlineStore(OnlineStore):
@@ -355,19 +358,18 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     @staticmethod
     def _entity_key_hex(config: RepoConfig, entity_key: EntityKeyProto) -> str:
-        if (
-            config.entity_key_serialization_version == 3
-            and len(entity_key.join_keys) == 1
-            and len(entity_key.entity_values) == 1
-            and entity_key.entity_values[0].WhichOneof("val") == "int64_val"
-        ):
-            value = entity_key.entity_values[0].int64_val
-            prefix = _single_entity_prefix(entity_key.join_keys[0])
-            if prefix is not None:
-                return (prefix + struct.pack("<IIq", ValueType.INT64, 8, value)).hex()
+        version = config.entity_key_serialization_version
+        if version == 3:
+            join_keys, values = entity_key.join_keys, entity_key.entity_values
+            if len(join_keys) == len(values) == 1:
+                value = values[0]
+                if value.WhichOneof("val") == "int64_val":
+                    prefix = _single_entity_prefix(join_keys[0])
+                    if prefix is not None:
+                        return prefix + _INT64_ENTITY_VALUE.pack(value.int64_val).hex()
         return serialize_entity_key(
             entity_key,
-            entity_key_serialization_version=config.entity_key_serialization_version,
+            entity_key_serialization_version=version,
         ).hex()
 
     @classmethod
