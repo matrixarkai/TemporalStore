@@ -1,0 +1,28 @@
+name: Feast aggregate tail verification
+on:
+  push:
+    branches: [codex/verify-feast-aggregate-tail]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@v4
+      with: {fetch-depth: 3, persist-credentials: false}
+    - uses: actions/setup-python@v5
+      with: {python-version: '3.12'}
+    - run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' pytest-subtests 'aiohttp>=3.9,<4' 'redis>=4.6'
+    - run: |
+        set -euo pipefail
+        generated=$(mktemp -d)
+        python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
+        export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
+        python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
+        git show 0c88749ba174e7fd1ca5e9c9c4ec26633646628d:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py"
+        for repeat in 1 2 3; do
+          python .github/feast-aggregate-tail-bench.py "$generated/baseline.py" | tee "repeat-$repeat.json"
+        done
+    - uses: actions/upload-artifact@v4
+      with: {name: feast-aggregate-tail-results, path: repeat-*.json}
