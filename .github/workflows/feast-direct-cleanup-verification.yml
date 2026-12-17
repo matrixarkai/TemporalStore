@@ -1,0 +1,31 @@
+name: Feast direct cleanup verification
+on:
+  push:
+    branches: [codex/verify-feast-direct-cleanup]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Feast and test dependencies
+        run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' pytest-subtests 'aiohttp>=3.9,<4' 'redis>=4.6'
+      - name: Run tests and paired client benchmark
+        run: |
+          set -euo pipefail
+          generated=$(mktemp -d)
+          python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
+          export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
+          python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
+          python .github/feast-direct-cleanup-benchmark.py | tee feast-direct-cleanup-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feast-direct-cleanup-results
+          path: feast-direct-cleanup-results.json
