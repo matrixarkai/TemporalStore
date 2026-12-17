@@ -912,18 +912,26 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         return f"fkeys:{config.project}:{view_name}"
 
     def _tracking_commands(self, config, view_name, tracked_keys):
-        unique_keys = dict.fromkeys(tracked_keys)
+        unique_keys = tracked_keys if type(tracked_keys) is dict else dict.fromkeys(tracked_keys)
+        prefix = self._teardown_set_key(config, view_name)
         if not config.online_store.batch_teardown_tracking:
             for key in unique_keys:
-                yield {"kind": "set_add", "key": self._teardown_shard_key(config, view_name, key),
-                       "member": key.encode("utf-8")}
+                member = key.encode("utf-8")
+                shard = self._teardown_shard(member)
+                yield {"kind": "set_add", "key": f"{prefix}:{shard:03x}", "member": member}
             return
 
-        members_by_set: Dict[str, List[bytes]] = {}
+        members_by_shard: Dict[int, List[bytes]] = {}
         for key in unique_keys:
-            set_key = self._teardown_shard_key(config, view_name, key)
-            members_by_set.setdefault(set_key, []).append(key.encode("utf-8"))
-        for key, members in members_by_set.items():
+            member = key.encode("utf-8")
+            shard = self._teardown_shard(member)
+            members = members_by_shard.get(shard)
+            if members is None:
+                members_by_shard[shard] = [member]
+            else:
+                members.append(member)
+        for shard, members in members_by_shard.items():
+            key = f"{prefix}:{shard:03x}"
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
             member_budget = 2 * max(map(len, members)) + 8
@@ -935,11 +943,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 else:
                     yield {"kind": "set_add_many", "key": key, "members": group}
 
+    @staticmethod
+    def _teardown_shard(member: bytes) -> int:
+        return zlib.crc32(member) & (_TEARDOWN_TRACKING_SHARDS - 1)
+
     @classmethod
     def _teardown_shard_key(
         cls, config: RepoConfig, view_name: str, row_key: str
     ) -> str:
-        shard = zlib.crc32(row_key.encode("utf-8")) & (_TEARDOWN_TRACKING_SHARDS - 1)
+        shard = cls._teardown_shard(row_key.encode("utf-8"))
         return f"{cls._teardown_set_key(config, view_name)}:{shard:03x}"
 
     @classmethod
