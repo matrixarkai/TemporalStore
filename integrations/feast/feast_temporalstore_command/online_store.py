@@ -1119,6 +1119,46 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 results.append((event_timestamp, self._copy_online_row(row)))
         return results
 
+    def _read_entity_plan(self, config, table, join_key_values, entity_name_to_join_key_map):
+        if (
+            config.entity_key_serialization_version == 3
+            and len(table.entities) == 1
+            and len(entity_name_to_join_key_map) == 1
+            and not table.projection.join_key_map
+        ):
+            join_key = entity_name_to_join_key_map.get(table.entities[0])
+            values = join_key_values.get(join_key)
+            prefix = _single_entity_prefix(join_key) if join_key and values else None
+            if prefix is not None:
+                indexes = {}
+                for index, value in enumerate(values):
+                    if value.WhichOneof("val") != "int64_val":
+                        break
+                    number = value.int64_val
+                    destinations = indexes.get(number)
+                    if destinations is None:
+                        indexes[number] = [index]
+                    else:
+                        destinations.append(index)
+                else:
+                    # Match Feast's numeric sort and keep duplicate destinations.
+                    ordered = sorted(indexes)
+                    suffix = ":" + config.project
+                    pack = _INT64_ENTITY_VALUE.pack
+                    return (
+                        [prefix + pack(number).hex() + suffix for number in ordered],
+                        tuple(indexes[number] for number in ordered),
+                        len(values),
+                    )
+        entities, row_indexes, output_len = utils._get_unique_entities(
+            table, join_key_values, entity_name_to_join_key_map
+        )
+        return (
+            [self._entity_hash_key(config, key) for key in utils._get_entity_key_protos(entities)],
+            row_indexes,
+            output_len,
+        )
+
     def _grouped_read_plans(
         self,
         config: RepoConfig,
@@ -1131,14 +1171,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if len(grouped_refs) == 1:
             table, requested_features = grouped_refs[0]
             feature_names = list(requested_features)
-            entity_values, row_indexes, output_len = utils._get_unique_entities(
-                table, join_key_values, entity_name_to_join_key_map
+            hash_keys, row_indexes, output_len = self._read_entity_plan(
+                config, table, join_key_values, entity_name_to_join_key_map
             )
-            hash_keys = [
-                self._entity_hash_key(config, key)
-                for key in utils._get_entity_key_protos(entity_values)
-            ]
-            del entity_values
             projection, positions = _view_projection(
                 self._view_name(table, config), tuple(feature_names)
             )
@@ -1156,14 +1191,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             )
             plan = entity_plans.get(entity_layout)
             if plan is None:
-                entity_values, row_indexes, output_len = utils._get_unique_entities(
-                    table, join_key_values, entity_name_to_join_key_map
+                hash_keys, row_indexes, output_len = self._read_entity_plan(
+                    config, table, join_key_values, entity_name_to_join_key_map
                 )
-                identity = tuple(
-                    self._entity_hash_key(config, key)
-                    for key in utils._get_entity_key_protos(entity_values)
-                )
-                del entity_values
+                identity = tuple(hash_keys)
+                del hash_keys
                 # A shared key set can arrive in a different order for another
                 # view. Align its output positions to the first wire order.
                 if first_identity is None:
