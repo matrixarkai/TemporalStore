@@ -977,6 +977,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         fields: Sequence[str],
         feature_names: Sequence[str],
         binary: bool = False,
+        timestamp_cache: Optional[List[Any]] = None,
     ) -> Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]:
         if not raw_values or (
             raw_values[-1] is None and raw_values.count(None) == len(raw_values)
@@ -996,9 +997,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ts_bytes = decoded[-1]
         event_timestamp: Optional[datetime] = None
         if ts_bytes:
-            proto_ts = Timestamp()
-            proto_ts.ParseFromString(ts_bytes)
-            event_timestamp = proto_ts.ToDatetime()
+            if timestamp_cache is not None and ts_bytes == timestamp_cache[0]:
+                event_timestamp = timestamp_cache[1]
+            else:
+                event_timestamp = Timestamp.FromString(ts_bytes).ToDatetime()
+                if timestamp_cache is not None:
+                    timestamp_cache[0] = ts_bytes
+                    timestamp_cache[1] = event_timestamp
 
         if event_timestamp is None and not any(decoded):
             return None, None
@@ -1075,8 +1080,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
         binary = type(responses) is _BinaryProjectionRows
+        # A materialization often gives adjacent rows the same event timestamp.
+        # Each row still parses its own mutable feature messages.
+        timestamp_cache = [None, None]
         decoded_rows = [
-            self._decode_online_response(response, fields, feature_names, binary)
+            self._decode_online_response(response, fields, feature_names, binary, timestamp_cache)
             for response in responses
         ]
         if isinstance(response_indices, range) and len(response_indices) == len(decoded_rows):
