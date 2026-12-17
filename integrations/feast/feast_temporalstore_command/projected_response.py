@@ -44,10 +44,14 @@ def populate_projected_response(
     null_timestamp = Timestamp()
     timestamp_slots = [null_timestamp] * output_len
     value_slots = [None] * output_len
+    present_status = FieldStatus.PRESENT
+    missing_status = FieldStatus.NOT_FOUND
+    statuses = [missing_status] * output_len
     present_rows = 0
     destinations_by_row = iter(indexes)
     previous_stamp = None
     previous_timestamp = null_timestamp
+    previous_status = present_status
     projection_width = len(positions)
     in_wire_order = all(position == index for index, position in enumerate(positions))
     for row in rows:
@@ -63,6 +67,7 @@ def populate_projected_response(
                     value = row[position]
                     values[index] = value if value is None or isinstance(value, bytes) else decode_bytes(value)
         timestamp = null_timestamp
+        status = present_status
         stamp = values[-1]
         if stamp:
             if stamp != previous_stamp:
@@ -72,25 +77,26 @@ def populate_projected_response(
                 timestamp.DiscardUnknownFields()
                 timestamp.nanos -= timestamp.nanos % 1000
                 previous_stamp, previous_timestamp = stamp, timestamp
+                previous_status = (
+                    FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
+                    else present_status
+                )
             else:
                 timestamp = previous_timestamp
+            status = previous_status
         exists = any(values)
         for destination in next(destinations_by_row, ()):
             timestamp_slots[destination] = timestamp
             if exists:
                 value_slots[destination] = values
+                statuses[destination] = status
                 present_rows += 1
+            elif statuses[destination] != missing_status:
+                statuses[destination] = status
     if next(destinations_by_row, None) is not None:
         raise IndexError("more destination groups than response rows")
 
-    statuses = [FieldStatus.PRESENT if values is not None else FieldStatus.NOT_FOUND for values in value_slots]
-    outside_max_age_rows = 0
-    if cutoff is not None:
-        for index, timestamp in enumerate(timestamp_slots):
-            if (statuses[index] == FieldStatus.PRESENT and timestamp is not null_timestamp
-                    and timestamp.seconds < cutoff):
-                statuses[index] = FieldStatus.OUTSIDE_MAX_AGE
-                outside_max_age_rows += 1
+    outside_max_age_rows = statuses.count(FieldStatus.OUTSIDE_MAX_AGE) if cutoff is not None else 0
     last_feature = {name: index for index, name in enumerate(feature_names)}
     has_values = present_rows != 0
     null_values = [ValueProto()] * output_len if not has_values or len(last_feature) != len(feature_names) else None
