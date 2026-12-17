@@ -816,22 +816,22 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             feature_types.setdefault(feature.name, feature.dtype)
         view_name = self._view_name(table, config)
         for position, query in enumerate(queries):
-            command = self._feature_aggregate_command(
+            identity = self._feature_aggregate_identity(
                 config, feature_types, view_name, *query, entity_hex_by_id=entity_hex_by_id,
-            )
-            identity = (
-                command["key"],
-                command["kind"],
-                command["start_ms"],
-                command["end_ms"],
-                command["aggregator"],
-                command["count"],
             )
             command_index = command_indexes.get(identity)
             if command_index is None:
                 command_index = len(commands)
                 command_indexes[identity] = command_index
-                commands.append(command)
+                key, kind, start_ms, end_ms, aggregator, count = identity
+                commands.append({
+                    "kind": kind,
+                    "key": key,
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "aggregator": aggregator,
+                    "count": count,
+                })
             elif response_indexes is None:
                 response_indexes = list(range(position))
             if response_indexes is not None:
@@ -855,7 +855,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             response_indexes = range(len(commands))
         return [unique_values[index] for index in response_indexes]
 
-    def _feature_aggregate_command(
+    def _feature_aggregate_identity(
         self,
         config: RepoConfig,
         feature_types: Dict[str, Any],
@@ -868,7 +868,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         count: Optional[int],
         *,
         entity_hex_by_id: Optional[Dict[int, Tuple[EntityKeyProto, str]]] = None,
-    ) -> Dict[str, Any]:
+    ) -> Tuple[str, str, int, int, str, Optional[int]]:
         online_config = config.online_store
         assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
         if not online_config.write_feature_history:
@@ -904,14 +904,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if compact_numeric or name == "count"
             else self._aggregate_key_from_hex(config, view_name, entity_hex, feature_name)
         )
-        return {
-            "kind": "feature_proto_agg_query" if compact_numeric else "feature_agg_query",
-            "key": key,
-            "start_ms": start_ms,
-            "end_ms": end_ms,
-            "aggregator": name,
-            "count": count,
-        }
+        kind = "feature_proto_agg_query" if compact_numeric else "feature_agg_query"
+        return key, kind, start_ms, end_ms, name, count
 
     @staticmethod
     def _teardown_set_key(config: RepoConfig, view_name: str) -> str:

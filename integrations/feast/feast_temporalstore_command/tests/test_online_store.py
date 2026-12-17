@@ -2566,14 +2566,19 @@ class OnlineStoreTest(unittest.TestCase):
             ValueProto(int64_val=-7).SerializeToString(),
         )
 
-        aggregate = self.store._feature_aggregate_command(
-            self.config, {"trips": self.view.features[0].dtype}, self.view.name,
-            key, "trips", 0, 100, "sum", None
-        )
-        count = self.store._feature_aggregate_command(
-            self.config, {"trips": self.view.features[0].dtype}, self.view.name,
-            key, "trips", 0, 100, "count", None
-        )
+        client = mock.Mock(max_batch_commands=16)
+        client.batch_execute.return_value = [
+            {"kind": "aggregate", "value": -7},
+            {"kind": "aggregate", "value": 1},
+        ]
+        with mock.patch.object(self.store, "_get_client", return_value=client):
+            results = self.store.query_feature_aggregates(self.config, self.view, [
+                (key, "trips", 0, 100, "sum", None),
+                (key, "trips", 0, 100, "events", None),
+                (key, "trips", 0, 100, "COUNT", None),
+            ])
+        self.assertEqual(results, [-7, 1, 1])
+        aggregate, count = client.batch_execute.call_args.args[0]
         self.assertEqual(aggregate["kind"], "feature_proto_agg_query")
         self.assertEqual(count["kind"], "feature_agg_query")
         self.assertEqual(aggregate["key"], count["key"])
