@@ -475,6 +475,49 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         }, version).await
     }
 
+    async fn batch_delete(
+        &self,
+        request: Request<v1::CompactDeleteBatchRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        let mut expanded_bytes = 0usize;
+        for row in &request.rows {
+            if row.key_parts.is_empty() || row.key_parts.len() > 3 {
+                return Err(TonicStatus::invalid_argument("invalid compact delete key shape"));
+            }
+            expanded_bytes = expanded_bytes.saturating_add(
+                std::mem::size_of::<types::Command>() + row.key_parts.len() - 1,
+            );
+            for index in row.key_parts.iter().copied().chain(row.hash_field) {
+                let part = request.parts.get(index as usize)
+                    .ok_or_else(|| TonicStatus::invalid_argument("unknown compact delete part"))?;
+                expanded_bytes = expanded_bytes.saturating_add(part.len());
+            }
+        }
+        if expanded_bytes > 32 * 1024 * 1024 {
+            return Err(TonicStatus::resource_exhausted("expanded delete batch is too large"));
+        }
+        let version = request.load_version;
+        self.execute_batch_with(move || {
+            let commands = request.rows.into_iter().map(|row| {
+                let mut key = String::new();
+                for (position, index) in row.key_parts.into_iter().enumerate() {
+                    if position != 0 {
+                        key.push(':');
+                    }
+                    key.push_str(&request.parts[index as usize]);
+                }
+                match row.hash_field {
+                    Some(index) => types::Command::HashDelete {
+                        key, field: request.parts[index as usize].clone(),
+                    },
+                    None => types::Command::FeatureDelete { key },
+                }
+            }).collect();
+            types::BatchExecuteRequest { shard_id: request.shard_id, commands }
+        }, version).await
+    }
+
     async fn open_table(
         &self,
         request: Request<v1::OpenTableRequest>,

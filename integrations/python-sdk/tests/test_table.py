@@ -111,6 +111,65 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual((fallback.timestamp_field, fallback.timestamp_seconds, fallback.ttl_ms),
                              ("_ts", -1, 0))
 
+    def test_compact_deletes_preserve_order_and_only_fall_back_before_dispatch(self):
+        compact_calls = []
+        legacy_calls = []
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchDelete(self, request, context):
+                compact_calls.append(request)
+                if request.shard_id == 74:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                if request.shard_id == 75:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "write outcome unknown")
+                return commands.BatchExecuteResponse(status=commands.Status(ok=True))
+
+            def BatchExecuteChecked(self, request, context):
+                legacy_calls.append(request)
+                return commands.BatchExecuteResponse(status=commands.Status(ok=True))
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+            deletes = [
+                pb_command
+                for i in range(8)
+                for pb_command in (
+                    commands.Command(hash_delete=commands.HashDelete(
+                        key=f"{i}:project", field="view:feature",
+                    )),
+                    commands.Command(feature_delete=commands.FeatureDelete(
+                        key=f"fh:project:view:{i}:",
+                    )),
+                )
+            ]
+            self.assertTrue(client.batch_execute(73, deletes, load_version=0).status.ok)
+            request, = compact_calls
+            self.assertTrue(request.HasField("load_version"))
+            self.assertEqual(request.load_version, 0)
+            for row, original in zip(request.rows, deletes, strict=True):
+                key = ":".join(request.parts[index] for index in row.key_parts)
+                if original.HasField("hash_delete"):
+                    self.assertTrue(row.HasField("hash_field"))
+                    self.assertEqual(key, original.hash_delete.key)
+                    self.assertEqual(request.parts[row.hash_field], original.hash_delete.field)
+                else:
+                    self.assertFalse(row.HasField("hash_field"))
+                    self.assertEqual(key, original.feature_delete.key)
+            with self.assertRaises(grpc.RpcError) as error:
+                client.batch_execute(75, deletes, load_version=0)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+            self.assertEqual(legacy_calls, [])
+            for _ in range(2):
+                self.assertTrue(client.batch_execute(74, deletes, load_version=0).status.ok)
+            self.assertEqual(len(compact_calls), 3)
+            self.assertEqual([list(request.commands) for request in legacy_calls], [deletes] * 2)
+
     def test_parallel_shared_projections_keep_shard_versions_and_fall_back_independently(self):
         both_started = Barrier(2, timeout=5)
 
