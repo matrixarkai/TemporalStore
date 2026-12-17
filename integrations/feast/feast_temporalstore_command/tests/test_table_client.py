@@ -44,6 +44,24 @@ class TableFeastClientTest(unittest.TestCase):
                 tracking = _command({"kind": "set_add_many", "key": "tracked", "members": values})
                 self.assertEqual(list(tracking.set_add_many.members), [b"", b"\x00\xff"])
 
+    def test_single_history_point_keeps_command_and_timestamp(self):
+        from feast_temporalstore_command.table_client import _command
+
+        point = {"timestamp_ms": 1760000000000, "value": b"\x00\xff"}
+        for kind, extra in (("feature_append", {}), ("feature_append_with_ttl", {"ttl_ms": 60})):
+            expected = temporalstore_sdk.commands.Command(**{
+                kind: {"key": "série", "points": [point], **extra},
+            })
+            for value in (point["value"], "AP8=", [0, 255]):
+                with self.subTest(kind=kind, value=value):
+                    points = [{**point, "value": value}]
+                    document = {"kind": kind, "key": "série", "points": points, **extra}
+                    actual = _command(document)
+                    self.assertEqual(actual.SerializeToString(), expected.SerializeToString())
+                    self.assertEqual(document["points"][0]["value"], value)
+                    with self.assertRaises(ValueError):
+                        _command({**document, "unsupported_field": 1})
+
     def test_distributed_table_requires_grpc_metadata(self):
         from feast_temporalstore_command.table_client import TableFeastClient
 
