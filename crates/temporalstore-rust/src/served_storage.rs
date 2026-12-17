@@ -1331,6 +1331,7 @@ struct ServedRoot {
     /// Set once another writer is known to have reached this root (a refused swap, or an append
     /// that landed somewhere this owner did not expect). Every later append and naming step fails.
     fenced: AtomicBool,
+    ownership_lost: AtomicBool,
     /// One append (or truncation) at a time per file, so the end this owner expects is the end
     /// it last saw.
     appending: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
@@ -1342,8 +1343,19 @@ struct ServedRoot {
     unwritten: Mutex<HashMap<u64, HeldAppend>>,
 }
 
-fn fenced_error() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "another owner has taken this served root over; serve it again to use it")
+#[derive(Clone, Copy)]
+enum FenceReason {
+    LayoutUnknown,
+    OwnershipLost,
+}
+
+/// A rejected directory CAS proved this writer's published root was replaced.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ServedRootOwnershipLost {
+    #[error("another owner has taken this served root over; serve it again to use it")]
+    PreviouslyObserved,
+    #[error("the served directory record: {0}")]
+    DirectoryCas(String),
 }
 
 fn moved_error() -> io::Error {
@@ -1422,14 +1434,23 @@ impl ServedRoot {
     }
 
     fn check_fence(&self) -> io::Result<()> {
-        if self.fenced.load(Ordering::SeqCst) {
-            Err(fenced_error())
-        } else {
-            Ok(())
+        if !self.fenced.load(Ordering::SeqCst) {
+            return Ok(());
         }
+        if self.ownership_lost.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, ServedRootOwnershipLost::PreviouslyObserved));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the served root layout is uncertain; serve it again to use it",
+        ))
     }
 
-    fn fence(&self) {
+    fn fence(&self, reason: FenceReason) {
+        // An uncertain roll reply must not erase a definitive CAS rejection.
+        if matches!(reason, FenceReason::OwnershipLost) {
+            self.ownership_lost.store(true, Ordering::SeqCst);
+        }
         self.fenced.store(true, Ordering::SeqCst);
     }
 
@@ -1450,6 +1471,7 @@ impl ServedRoot {
             directory: Mutex::new(Directory::default()),
             counts: RequestCounts::default(),
             fenced: AtomicBool::new(false),
+            ownership_lost: AtomicBool::new(false),
             appending: Mutex::new(HashMap::new()),
             batched: false,
             unwritten: Mutex::new(HashMap::new()),
@@ -1668,10 +1690,11 @@ impl ServedRoot {
                 next.written = Some(record);
                 Ok(())
             }
+            Err(error @ ObjectStoreError::ConditionFailed { .. }) => {
+                self.fence(FenceReason::OwnershipLost);
+                Err(io::Error::other(ServedRootOwnershipLost::DirectoryCas(error.to_string())))
+            }
             Err(error) => {
-                if matches!(error, ObjectStoreError::ConditionFailed { .. }) {
-                    self.fence();
-                }
                 let error = store_error(error);
                 Err(io::Error::new(error.kind(), format!("the served directory record: {error}")))
             }
@@ -1897,7 +1920,7 @@ impl ServedRoot {
         next.names.insert(active.to_string(), new);
         if let Err(error) = self.publish(&mut next) {
             // A lost reply can leave the new names published. Never append using the old map.
-            self.fence();
+            self.fence(FenceReason::LayoutUnknown);
             return Err(error);
         }
         *directory = next;
@@ -2126,7 +2149,7 @@ impl ServedRoot {
         #[cfg(not(test))]
         let checked = true;
         if checked && receipt.start_offset != expected {
-            self.fence();
+            self.fence(FenceReason::LayoutUnknown);
             return Err(io::Error::other(format!(
                 "{}: an append landed at {} where this owner expected the extent to end at {expected}; another writer reached it",
                 self.object_key(object),
