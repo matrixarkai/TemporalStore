@@ -8,20 +8,25 @@ jobs:
   python-grpc:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [fb708557ff03993d6868ced80ed761dbd42701f5, d2940725fb3edc66b6480b01edb4e40f43d2fac1]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d2940725fb3edc66b6480b01edb4e40f43d2fac1
+          ref: ${{ matrix.revision }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install test dependencies
-        run: python -m pip install 'grpcio-tools>=1.76,<2' 'feast>=0.40' 'pytest>=8' 'pytest-subtests' 'aiohttp>=3.9,<4' 'redis>=4.6'
+        run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' 'pytest-subtests' 'aiohttp>=3.9,<4' 'redis>=4.6'
       - name: Generate stubs and test Feast and the Python SDK
         run: |
           set -euo pipefail
           generated=$(mktemp -d)
           python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
           export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
-          python -m pytest -q integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
+          python -m pytest -q integrations/python-sdk/tests/test_table.py integrations/feast/feast_temporalstore_command/tests/test_table_client.py
+          python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
