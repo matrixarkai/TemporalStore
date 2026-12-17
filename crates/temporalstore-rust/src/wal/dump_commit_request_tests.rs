@@ -341,6 +341,15 @@ fn a_real_log_open_failure_after_page_sync_cannot_publish_the_dump() {
 
 #[test]
 fn a_page_cursor_failure_after_log_completion_cannot_publish_the_dump() {
+    check_page_cursor_failure(false);
+}
+
+#[test]
+fn a_page_cursor_failure_still_waits_for_the_captured_log() {
+    check_page_cursor_failure(true);
+}
+
+fn check_page_cursor_failure(hold_log_pending: bool) {
     use crate::control::{Config, SetConfigRequest};
     use crate::types::ExecuteRequest;
 
@@ -389,7 +398,9 @@ fn a_page_cursor_failure_after_log_completion_cannot_publish_the_dump() {
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
     let before_dump = recorded_dump_state(&engine);
     assert_eq!(before_dump.2, 0);
-    store.inner.background_flush_disabled.store(false, AtomicOrdering::Relaxed);
+    if !hold_log_pending {
+        store.inner.background_flush_disabled.store(false, AtomicOrdering::Relaxed);
+    }
     let waiting = store.clone();
     let pages = engine.block_store().clone();
     let late = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -401,7 +412,11 @@ fn a_page_cursor_failure_after_log_completion_cannot_publish_the_dump() {
         *captured_fault.borrow_mut() = Some(ParkedDirectory::new(block_root));
     }, || {
         with_after_dispatch(move || {
-            wait_for_durable(&waiting, anchor);
+            if hold_log_pending {
+                assert!(waiting.durable_sequence_for_test(1) < anchor);
+            } else {
+                wait_for_durable(&waiting, anchor);
+            }
             let address = pages.append_block_of_object_for_shard(
                 1, b"accepted after capture", None, None, 0).unwrap();
             assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));

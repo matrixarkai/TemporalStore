@@ -947,7 +947,8 @@ jobs:
           for selector in \
             wal::dump_commit_request_tests::a_dump_requests_its_log_before_preparing_container_pages \
             wal::dump_commit_request_tests::a_real_log_open_failure_after_page_sync_cannot_publish_the_dump \
-            wal::dump_commit_request_tests::a_page_cursor_failure_after_log_completion_cannot_publish_the_dump
+            wal::dump_commit_request_tests::a_page_cursor_failure_after_log_completion_cannot_publish_the_dump \
+            wal::dump_commit_request_tests::a_page_cursor_failure_still_waits_for_the_captured_log
           do
             i=$((i + 1))
             cargo test --release -p temporalstore-rust --lib "$selector" -- --exact --test-threads=1 2>&1 | tee "/tmp/dump-prework-$i.log"

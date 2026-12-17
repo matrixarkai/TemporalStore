@@ -1473,9 +1473,9 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
         // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
-        self.block_store.sync_durable_shard(shard_id).map_err(|err| {
+        let pages = self.block_store.sync_durable_shard(shard_id).map_err(|err| {
             Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
-        })?;
+        });
         dump_phases.enter("dump: wal flush");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: wal flush");
@@ -1500,7 +1500,7 @@ impl TemporalEngine {
         );
         #[cfg(not(test))]
         let (skip_barrier, sync_the_tail) = (false, false);
-        if sync_the_tail {
+        let wal = if sync_the_tail {
             self.wal_store.flush(shard_id).map(|_| ())
         } else if skip_barrier {
             Ok(())
@@ -1509,8 +1509,9 @@ impl TemporalEngine {
         }
         .map_err(|err| {
             Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
-        })?;
-        Ok(())
+        });
+        // An error from either recipient refuses publication, but does not skip the join.
+        pages.and(wal)
     }
 
     fn finish_completing_dump_records(&self, capture: CompletingDumpCapture<'_>) -> Result<(), Status> {
