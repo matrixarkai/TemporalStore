@@ -253,11 +253,11 @@ fn a_peer_rebuilt_from_a_snapshot_image_reads_every_value_from_the_shipped_log_t
     );
 }
 
-#[test]
-fn a_snapshot_refuses_old_index_history_before_transferring_any_slab() {
+fn physical_string_snapshot_image() -> RaftSnapshotStateImage {
     let _physical = crate::engine::value_once_in_test(false);
     let leader = TemporalEngine::default();
     leader.load_shard(1);
+    set_async(&leader, false);
     let response = leader.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet { key: "physical".into(), value: b"snapshot value".to_vec() },
@@ -265,7 +265,14 @@ fn a_snapshot_refuses_old_index_history_before_transferring_any_slab() {
     assert!(response.status.ok, "{:?}", response.status);
     let image = super::super::cluster_snapshot::build_state_image(&leader, 1).unwrap();
     assert!(!image.slabs.is_empty(), "the test needs a real physical slab to transfer");
+    assert!(image.log_tail.is_empty(), "this image must not require a carried WAL tail");
+    assert!(image.slabs.iter().any(|slab| slab.owner_shard_id == Some(1)));
+    image
+}
 
+#[test]
+fn a_snapshot_refuses_old_index_history_before_transferring_any_slab() {
+    let image = physical_string_snapshot_image();
     let root = tempfile::tempdir().unwrap();
     let peer = durable_peer_engine(root.path());
     let index = peer.index_log_store();
@@ -277,6 +284,42 @@ fn a_snapshot_refuses_old_index_history_before_transferring_any_slab() {
         if error.contains("still holds an index log")), "{result:?}");
     assert_eq!(attempted, 0);
     assert_eq!(index.stats(1).last_sequence, prior);
+}
+
+#[test]
+fn a_physical_snapshot_can_retry_on_reopen_after_catalog_publication_fails() {
+    let image = physical_string_snapshot_image();
+    let root = tempfile::tempdir().unwrap();
+    let peer = durable_peer_engine(root.path());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recorded = Arc::clone(&calls);
+    peer.block_store().set_slab_meta_sink(move |shard, rows| {
+        assert_eq!(shard, 1);
+        assert!(!rows.is_empty());
+        recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err("injected snapshot catalog publication refusal".into())
+    });
+    let error = install_snapshot_image(&peer, 1, &image, || {}).unwrap_err();
+    assert!(matches!(error, RaftError::SnapshotEncoding(ref text)
+        if text.contains("injected snapshot catalog publication refusal")), "{error:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(peer.loaded_shard_ids().is_empty());
+    assert!(read_string(&peer, "physical").is_none());
+    assert_eq!(peer.index_log_store().stats(1).last_sequence, 0);
+    drop(peer);
+
+    let retry = durable_peer_engine(root.path());
+    assert_eq!(retry.index_log_store().stats(1).last_sequence, 0);
+    install_snapshot_image(&retry, 1, &image, || {}).unwrap();
+    assert_eq!(read_string(&retry, "physical"), Some(b"snapshot value".to_vec()));
+    let catalog = retry.index_log_store().latest_slab_catalog(1).unwrap().unwrap();
+    for slab in image.slabs.iter().filter(|slab| slab.owner_shard_id == Some(1)) {
+        assert!(catalog.slabs.iter().any(|row|
+            row.block_slab_id == slab.block_slab_id && row.owner_shard_id == Some(1)));
+    }
+    drop(retry);
+    let peer = reopen(root.path());
+    assert_eq!(read_string(&peer, "physical"), Some(b"snapshot value".to_vec()));
 }
 
 /// THE PLANT: the same image with its tail emptied. The install must refuse it (the index names log

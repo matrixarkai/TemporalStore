@@ -4778,7 +4778,7 @@ jobs:
           done
           [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
-      - name: cargo test (snapshot slab catalog publication, two exact controls)
+      - name: cargo test (snapshot slab catalog publication, three exact controls)
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -4787,7 +4787,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/snapshot-catalog-controls"
           for t in \
             block_store::catalog_publication::tests::snapshot_defers_only_its_catalog_until_the_sink_acknowledges_it \
-            raft::tests::a_snapshot_image_names_no_block_the_write_log_still_holds::a_snapshot_refuses_old_index_history_before_transferring_any_slab
+            raft::tests::a_snapshot_image_names_no_block_the_write_log_still_holds::a_snapshot_refuses_old_index_history_before_transferring_any_slab \
+            raft::tests::a_snapshot_image_names_no_block_the_write_log_still_holds::a_physical_snapshot_can_retry_on_reopen_after_catalog_publication_fails
           do
             log="$RUNNER_TEMP/snapshot-catalog-controls/${t##*::}.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
