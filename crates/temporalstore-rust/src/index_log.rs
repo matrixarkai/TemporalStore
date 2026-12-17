@@ -8351,6 +8351,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn only_a_retained_whole_catalog_supersedes_unanchored_metadata() {
+        for mixed in [false, true] {
+            let _rolling = roll_at(0);
+            let dir = tempfile::tempdir().unwrap();
+            let log = LocalIndexLogStore::new(dir.path());
+            let items = if mixed { vec![block_item(1, "unreflected", false)] } else { vec![] };
+            let old = log.append_delta(7, items, vec![], None, Some(restore_catalog(1)), false, true).unwrap();
+            set_index_log_segment_bytes_for_test(Some(1));
+            let (catalog_sequence, proof) = log.append_catalog_for_gc(7, restore_catalog(2), old).unwrap();
+            let proof = proof.unwrap();
+            let paths = index_log_segment_paths(dir.path(), 7);
+            assert_eq!(paths.len(), 2);
+            let source = &paths[0];
+            let bytes = fs::read(source).unwrap();
+            let base_path = dir.path().join("base.dat");
+            fs::write(&base_path, b"base without catalog authority").unwrap();
+            let base = CatalogIndexGc::published_base(&log, 7, base_path, 2, old).unwrap();
+            assert!(matches!(log.prepare_catalog_prefix_gc(&base, 200).unwrap(),
+                PreparedCatalogPrefix::Blocked));
+            assert_eq!(fs::read(source).unwrap(), bytes);
+            let prepared = log.prepare_catalog_prefix_gc(&proof, 200).unwrap();
+            if mixed {
+                assert!(matches!(prepared, PreparedCatalogPrefix::Blocked));
+                assert_eq!(fs::read(source).unwrap(), bytes);
+                continue;
+            }
+            let PreparedCatalogPrefix::Scan(round) = prepared else { panic!("superseded metadata should scan"); };
+            let CatalogPrefixStep::Removed(report) = log.adopt_catalog_prefix_gc(&proof, round).unwrap()
+            else { panic!("covered predecessor should retire"); };
+            assert_eq!(report.records_removed, 1);
+            assert!(!source.exists());
+            drop(proof);
+            drop(log);
+            let reopened = LocalIndexLogStore::new(dir.path());
+            assert_eq!(reopened.latest_slab_catalog(7).unwrap(), Some(restore_catalog(2)));
+            assert_eq!(reopened.read_delta_records(7, 0).unwrap()[0].sequence, catalog_sequence);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn relocation_admission_keeps_budget_foreign_store_and_opaque_refusals_distinct() {
         for canonical in [true, false] {
             let _rolling = roll_at(0);

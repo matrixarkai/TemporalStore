@@ -173,6 +173,21 @@ impl CatalogIndexGc {
         self.is_manifest() || matches!(&self.origin, PrefixRoot::BucketFrontier { .. })
     }
 
+    fn supersedes_unanchored_meta(&self, record: &IndexDeltaRecord) -> bool {
+        // Catalog capture is issued only for a durable, nonempty whole catalog.
+        // Recovery selects the newest such record in Index sequence order.
+        matches!(&self.origin, PrefixRoot::Catalog { .. })
+            && record.sequence < self.retain_from
+            && record.sequence < self.origin_sequence
+            && record.applied_wal_sequence.is_none()
+            && record.meta.is_some()
+            && record.items.is_empty()
+            && record.key_states.is_empty()
+            && record.upsert.legacy_upsert() == Some(false)
+            && record.relocated_from.is_empty()
+            && record.relocated_elements.is_empty()
+    }
+
     /// Only the actual whole-state base publisher grants the load fold's full
     /// model/TTL coverage. A bucket frontier does not prove those opaque effects.
     /// Catalog metadata and conditional placements remain in the replacement.
@@ -643,17 +658,18 @@ impl LocalIndexLogStore {
             } else {
                 let record: IndexDeltaRecord = decode_index_payload(&payload)?;
                 let relocation = is_relocation_record(&record);
+                let superseded_meta = authority.supersedes_unanchored_meta(&record);
                 // The base reflects all anchored model and key-state effects at
                 // this cut. A later committed catalog replaces old catalog rows.
                 // A relocation needs its separate exact captured-piece proof.
                 if record.shard_id != shard_id
                     || (!relocation && (!record.relocated_from.is_empty()
-                        || !delta_record_is_reflected_by(&record, authority.wal_anchor)
+                        || (!superseded_meta && !delta_record_is_reflected_by(&record, authority.wal_anchor))
                         || (authority.is_periodic_root() && !covered_manifest_record(&record))))
                 {
                     return Ok(PreparedCatalogPrefix::Blocked);
                 }
-                if !relocation && !delta_record_is_reflected_by(&record, cut.wal_through) {
+                if !relocation && !superseded_meta && !delta_record_is_reflected_by(&record, cut.wal_through) {
                     return Ok(PreparedCatalogPrefix::Pinned);
                 }
                 (record.sequence, relocation)
