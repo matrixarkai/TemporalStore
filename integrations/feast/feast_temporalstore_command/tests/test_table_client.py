@@ -26,6 +26,24 @@ class TableFeastClientTest(unittest.TestCase):
         constructor.assert_called_once()
         self.assertEqual(constructor.call_args.args[1:3], ("feast", "online"))
 
+    def test_history_and_tracking_accept_binary_and_legacy_values(self):
+        from feast_temporalstore_command.table_client import _command
+
+        for values in ([b"", b"\x00\xff"], [b"", "AP8="], [[], [0, 255]]):
+            with self.subTest(values=values):
+                points = [
+                    {"timestamp_ms": index, "value": value}
+                    for index, value in enumerate(values)
+                ]
+                document = {"kind": "feature_append_with_ttl", "key": "history",
+                            "ttl_ms": 100, "points": points}
+                command = _command(document).feature_append_with_ttl
+                self.assertEqual([point.value for point in command.points], [b"", b"\x00\xff"])
+                self.assertEqual([point.timestamp_ms for point in command.points], [0, 1])
+                self.assertEqual([point["value"] for point in points], values)
+                tracking = _command({"kind": "set_add_many", "key": "tracked", "members": values})
+                self.assertEqual(list(tracking.set_add_many.members), [b"", b"\x00\xff"])
+
     def test_distributed_table_requires_grpc_metadata(self):
         from feast_temporalstore_command.table_client import TableFeastClient
 
