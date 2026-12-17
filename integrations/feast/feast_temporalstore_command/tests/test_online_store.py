@@ -2286,7 +2286,7 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(layouts, [(["trips", "trips", "other"], [0, 0, 1, 2])])
         self.assertIs(specs[0][2], indexes)
         self.assertEqual(specs[0][3], 3)
-        self.assertIs(specs[0][4], entity_keys)
+        self.assertEqual(len(specs[0]), 4)
 
     def test_grouped_views_share_reordered_entity_keys(self):
         from types import SimpleNamespace
