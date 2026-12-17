@@ -12,6 +12,7 @@ service TemporalStoreService {
   rpc BatchExecuteChecked(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
+  rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
   rpc OpenTable(OpenTableRequest) returns (OpenTableResponse);
   rpc SyncTopology(SyncTopologyRequest) returns (SyncTopologyResponse);
   rpc GetClientPreflight(ClientPreflightRequest) returns (ClientPreflightResponse);
@@ -290,6 +291,15 @@ message HashBatchSetRequest {
   repeated string fields = 2;
   repeated HashBatchSetRow rows = 3;
   optional uint64 ttl_ms = 4;
+}
+
+// The same ordered writes as BatchExecute, with the field names shared.
+message SharedHashBatchSetRequest {
+  uint64 shard_id = 1;
+  repeated string fields = 2;
+  repeated HashBatchSetRow rows = 3;
+  optional uint64 ttl_ms = 4;
+  optional uint64 load_version = 5;
 }
 
 // The outcome of a write batch: how many rows landed and which ones were refused.

@@ -284,10 +284,18 @@ impl TemporalStoreTonicAdapter {
         request: types::BatchExecuteRequest,
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        self.execute_batch_with(move || request, load_version).await
+    }
+
+    async fn execute_batch_with(
+        &self,
+        build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
+        load_version: Option<u64>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let executor = Arc::clone(&self.executor);
         let response = tokio::task::spawn_blocking(move || match load_version {
-            Some(version) => executor.batch_execute_checked_sdk(request, version),
-            None => executor.batch_execute_sdk(request),
+            Some(version) => executor.batch_execute_checked_sdk(build(), version),
+            None => executor.batch_execute_sdk(build()),
         })
         .await
         .map_err(|_| TonicStatus::internal("batch execution failed"))?;
@@ -391,6 +399,38 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version
             .ok_or_else(|| TonicStatus::invalid_argument("load_version is required"))?;
         self.execute_hash_projection(request.shard_id, request.keys, request.fields, Some(version)).await
+    }
+
+    async fn batch_hash_multi_set(
+        &self,
+        request: Request<v1::SharedHashBatchSetRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        if request.rows.iter().any(|row| row.values.len() != request.fields.len()) {
+            return Err(TonicStatus::invalid_argument("hash write rows must match the shared fields"));
+        }
+        const MAX_EXPANDED_HASH_WRITE_METADATA: usize = 32 * 1024 * 1024;
+        let row_overhead = request.fields.iter().fold(
+            std::mem::size_of::<types::Command>(),
+            |size, field| {
+                size.saturating_add(field.len())
+                    .saturating_add(std::mem::size_of::<(String, Vec<u8>)>())
+            },
+        );
+        if row_overhead.saturating_mul(request.rows.len()) > MAX_EXPANDED_HASH_WRITE_METADATA {
+            return Err(TonicStatus::resource_exhausted("expanded hash write metadata is too large"));
+        }
+        let version = request.load_version;
+        self.execute_batch_with(move || {
+            let commands = request.rows.into_iter().map(|row| {
+                let entries = request.fields.iter().cloned().zip(row.values).collect();
+                match request.ttl_ms {
+                    Some(ttl_ms) => types::Command::HashMultiSetWithTtl { key: row.key, entries, ttl_ms },
+                    None => types::Command::HashMultiSet { key: row.key, entries },
+                }
+            }).collect();
+            types::BatchExecuteRequest { shard_id: request.shard_id, commands }
+        }, version).await
     }
 
     async fn open_table(

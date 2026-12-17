@@ -16,7 +16,28 @@ class CacheInsert:
     ttl_ms: int | None
 
 
-BatchCommand = pb.Command | CacheInsert
+@dataclass(frozen=True, slots=True)
+class HashWrite:
+    """A positional hash write whose field tuple can be shared across rows."""
+
+    fields: tuple[str, ...]
+    row: pb.HashBatchSetRow
+    ttl_ms: int | None
+
+    def legacy_command(self) -> pb.Command:
+        command = pb.Command()
+        if self.ttl_ms is None:
+            write = command.hash_multi_set
+        else:
+            write = command.hash_multi_set_with_ttl
+            write.ttl_ms = self.ttl_ms
+        write.key = self.row.key
+        for field, value in zip(self.fields, self.row.values, strict=True):
+            write.entries.add(field=field, value=value)
+        return command
+
+
+BatchCommand = pb.Command | CacheInsert | HashWrite
 
 _batch = pb.BatchExecuteRequest.DESCRIPTOR.fields_by_name
 _insert = pb.StringSetConditional.DESCRIPTOR.fields_by_name
