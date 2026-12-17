@@ -62,8 +62,19 @@ pub struct ObservedAppendBlob {
     pub proof: Option<Arc<dyn AppendRangeProof>>,
 }
 
+/// Known backend limits for an append-only object. A request can consume one
+/// backend extent per page, even when successive requests are very small.
+#[derive(Clone, Copy, Debug)]
+pub struct AppendObjectLimits {
+    pub page_bytes: std::num::NonZeroUsize,
+    pub max_extents: usize,
+    pub max_bytes: usize,
+}
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
+    fn append_object_limits(&self) -> Option<AppendObjectLimits> { None }
+
     async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError>;
     async fn append_blob(
         &self,
@@ -202,6 +213,7 @@ pub trait ObjectStore: Send + Sync {
 pub struct MatrixObjectHttpStore {
     client: S3Client<Arc<dyn Transport>>,
     uri: String,
+    append_object_limits: Option<AppendObjectLimits>,
     /// One lock per object key, held around an append across its awaits.
     ///
     /// The client serialises appends of one object itself, but it does so by blocking a thread.
@@ -311,6 +323,7 @@ impl MatrixObjectHttpStore {
         Self {
             client: S3Client::new(door, bucket),
             uri,
+            append_object_limits: None,
             append_locks: Arc::default(),
         }
     }
@@ -400,6 +413,8 @@ impl MatrixObjectHttpStore {
 
 #[async_trait]
 impl ObjectStore for MatrixObjectHttpStore {
+    fn append_object_limits(&self) -> Option<AppendObjectLimits> { self.append_object_limits }
+
     async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
         let client = self.client.clone();
         let key = key.to_owned();
@@ -925,6 +940,15 @@ impl NetworkedMatrixObject {
         Self::Direct(MatrixObjectHttpStore::in_process(door, bucket))
     }
 
+    /// Attach the write limits of the gateway built in this process.
+    pub fn direct_with_append_limits(
+        door: Arc<dyn Transport>, bucket: &str, limits: AppendObjectLimits,
+    ) -> Self {
+        let mut store = MatrixObjectHttpStore::in_process(door, bucket);
+        store.append_object_limits = Some(limits);
+        Self::Direct(store)
+    }
+
     pub fn mode(&self) -> MatrixObjectMode {
         match self {
             Self::Gateway(_) => MatrixObjectMode::Gateway,
@@ -986,6 +1010,12 @@ impl BlockingObjectRead for NetworkedMatrixObject {
 
 #[async_trait]
 impl ObjectStore for NetworkedMatrixObject {
+    fn append_object_limits(&self) -> Option<AppendObjectLimits> {
+        match self {
+            Self::Gateway(store) | Self::Direct(store) => store.append_object_limits(),
+        }
+    }
+
     async fn append_blob_with_proof(&self, key: &str, bytes: Bytes) -> Result<ObservedAppendBlob, ObjectStoreError> {
         match self {
             Self::Gateway(store) => store.append_blob_with_proof(key, bytes).await,

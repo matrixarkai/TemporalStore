@@ -65,8 +65,8 @@ fn names(dir: &Path) -> Vec<(String, bool)> {
 fn directory_encoding_matches_the_persisted_protobuf_format() {
     let first = FileState {
         extents: vec![
-            Extent { object: 11, len: 256, sealed: true },
-            Extent { object: 12, len: 0, sealed: false },
+            Extent { object: 11, len: 256, sealed: true, charged_pages: 1 },
+            Extent { object: 12, len: 0, sealed: false, charged_pages: 0 },
         ],
         created: 250,
         modified: 900,
@@ -541,7 +541,7 @@ fn an_old_owner_names_during_a_load() -> SweepRace {
     let mut next = old.lock().clone();
     let object = old.new_object(&mut next, Bytes::from_static(b"orphan")).unwrap();
     let file = next.new_file();
-    next.files.get_mut(&file).unwrap().extents.push(Extent { object, len: 6, sealed: false });
+    next.files.get_mut(&file).unwrap().extents.push(Extent { object, len: 6, sealed: false, charged_pages: 0 });
     next.names.insert("f".to_string(), file);
     let published = Rc::new(Cell::new(None));
     {
