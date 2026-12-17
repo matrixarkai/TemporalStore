@@ -45,7 +45,18 @@ class HashWrite:
         return command
 
 
-BatchCommand = pb.Command | CacheInsert | HashWrite
+@dataclass(frozen=True, slots=True)
+class HashRead:
+    """Project shared fields for one key in a routed batch."""
+
+    key: str
+    fields: tuple[str, ...]
+
+    def legacy_command(self) -> pb.Command:
+        return pb.Command(hash_multi_get=pb.HashMultiGet(key=self.key, fields=self.fields))
+
+
+BatchCommand = pb.Command | CacheInsert | HashRead | HashWrite
 
 _batch = pb.BatchExecuteRequest.DESCRIPTOR.fields_by_name
 _insert = pb.StringSetConditional.DESCRIPTOR.fields_by_name

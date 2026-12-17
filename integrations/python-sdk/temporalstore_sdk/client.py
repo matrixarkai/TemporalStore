@@ -8,7 +8,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, HashWrite, encode_cache_batch
+from .cache_wire import BatchCommand, CacheInsert, HashRead, HashWrite, encode_cache_batch
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -105,9 +105,9 @@ class CommandClient:
             return call, request
         if not isinstance(commands, list):
             commands = list(commands)
-        if any(isinstance(command, HashWrite) for command in commands):
+        if any(isinstance(command, (HashRead, HashWrite)) for command in commands):
             commands = [
-                command.legacy_command() if isinstance(command, HashWrite) else command
+                command.legacy_command() if isinstance(command, (HashRead, HashWrite)) else command
                 for command in commands
             ]
         if any(isinstance(command, CacheInsert) for command in commands):
@@ -135,15 +135,25 @@ class CommandClient:
             return commands, None, None
         if not isinstance(commands, list):
             commands = list(commands)
-        if len(commands) < 2 or not isinstance(commands[0], pb.Command) or not commands[0].HasField("hash_multi_get"):
+        if len(commands) < 2:
             return commands, None, None
-        fields = commands[0].hash_multi_get.fields
+        first = commands[0]
         keys = []
-        for command in commands:
-            if (not isinstance(command, pb.Command) or not command.HasField("hash_multi_get")
-                    or command.hash_multi_get.fields != fields):
+        if isinstance(first, HashRead):
+            fields = first.fields
+            for command in commands:
+                if not isinstance(command, HashRead) or command.fields != fields:
+                    return commands, None, None
+                keys.append(command.key)
+        else:
+            if not isinstance(first, pb.Command) or not first.HasField("hash_multi_get"):
                 return commands, None, None
-            keys.append(command.hash_multi_get.key)
+            fields = first.hash_multi_get.fields
+            for command in commands:
+                if (not isinstance(command, pb.Command) or not command.HasField("hash_multi_get")
+                        or command.hash_multi_get.fields != fields):
+                    return commands, None, None
+                keys.append(command.hash_multi_get.key)
         if checked:
             request = pb.CheckedHashBatchGetRequest(
                 shard_id=shard_id, load_version=load_version, keys=keys, fields=fields,

@@ -13,7 +13,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadReply
-from .cache_wire import BatchCommand, CacheInsert, HashWrite
+from .cache_wire import BatchCommand, CacheInsert, HashRead, HashWrite
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
 
@@ -140,7 +140,7 @@ class TableClient:
 
     @staticmethod
     def _shard_for_command(topology: TableTopology, command: BatchCommand) -> Shard:
-        if isinstance(command, CacheInsert):
+        if isinstance(command, (CacheInsert, HashRead)):
             return topology.shard_for_key(command.key)
         if isinstance(command, HashWrite):
             return topology.shard_for_key(command.row.key)
@@ -264,12 +264,14 @@ class TableClient:
         if not commands:
             return
         read_only = all(
-            isinstance(command, pb.Command)
-            and command.WhichOneof("kind") in _PARALLEL_READ_KINDS for command in commands
+            isinstance(command, HashRead) or (
+                isinstance(command, pb.Command)
+                and command.WhichOneof("kind") in _PARALLEL_READ_KINDS
+            ) for command in commands
         )
         if allow_partial_reads and not read_only:
             raise ValueError("partial results require a read-only batch")
-        if borrowed_load and not (read_only and all(c.HasField("string_get") for c in commands)):
+        if borrowed_load and not (read_only and all(isinstance(c, pb.Command) and c.HasField("string_get") for c in commands)):
             raise ValueError("borrowed load replies require string_get commands")
         recoverable_inserts = self._preserve_insert_outcomes and all(
             isinstance(command, CacheInsert) or (
