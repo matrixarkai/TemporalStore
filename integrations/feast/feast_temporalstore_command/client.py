@@ -94,6 +94,20 @@ def _required_binary(value: Any) -> bytes:
     return decoded
 
 
+def _history_base64_is_smaller(value: bytes) -> bool:
+    size = len(value)
+    if size == 3 or size >= 5:
+        return True
+    if size == 2 or size == 4:
+        # Base64 wins when decimal bytes need at least two extra digits.
+        extra_digits = 0
+        for byte in value:
+            extra_digits += (byte >= 10) + (byte >= 100)
+            if extra_digits >= 2:
+                return True
+    return False
+
+
 def _json_command(command: Dict[str, Any], history_base64_json: bool = False) -> Dict[str, Any]:
     """Return one command in the established JSON byte encoding."""
     encoded = dict(command)
@@ -115,11 +129,11 @@ def _json_command(command: Dict[str, Any], history_base64_json: bool = False) ->
         points = []
         for point in encoded.get("points", []):
             value = _required_binary(point["value"])
-            # At five bytes or more, base64 is smaller even when every decimal
-            # byte would take just one digit.
-            points.append({
-                **point, "value": encode_bytes(value) if history_base64_json and len(value) >= 5 else list(value),
-            })
+            encoded_value = (
+                encode_bytes(value) if history_base64_json and _history_base64_is_smaller(value)
+                else list(value)
+            )
+            points.append({**point, "value": encoded_value})
         encoded["points"] = points
     return encoded
 
