@@ -5,6 +5,7 @@ import asyncio
 import os
 from itertools import islice
 
+import temporalstore_sdk
 from temporalstore_sdk import (
     MetadataClient, TableClient, commands as pb, decode_hash_entries, decode_integer,
     decode_value, decode_values,
@@ -74,10 +75,10 @@ class TableFeastClient(TemporalStoreClient):
         )
         self._interleaved_conditional_write_supported = False
 
-    def _groups(self, commands, max_commands):
+    def _groups(self, commands, max_commands, size_of=None):
         group, size = [], 0
         for command in commands:
-            command_bytes = command.ByteSize() + 8
+            command_bytes = (command.ByteSize() if size_of is None else size_of(command)) + 8
             if group and (len(group) == max_commands or
                           size + command_bytes > self.max_batch_request_bytes):
                 yield group
@@ -105,8 +106,8 @@ class TableFeastClient(TemporalStoreClient):
         # Validate all commands before sending the first mutating batch.
         self._write_commands([_command(document) for document in commands])
 
-    def _write_commands(self, commands):
-        for group in self._groups(commands, self.max_write_batch_commands):
+    def _write_commands(self, commands, size_of=None):
+        for group in self._groups(commands, self.max_write_batch_commands, size_of):
             for response in self._table.batch_execute(group):
                 if not response.status.ok:
                     raise TemporalStoreCommandError(response.status.code, response.status.message)
@@ -165,6 +166,20 @@ class TableFeastClient(TemporalStoreClient):
         return [row for batch in batches for row in batch]
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
+        hash_write = getattr(temporalstore_sdk, "HashWrite", None)
+        if hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest") and len(fields) >= 4:
+            template = pb.SharedHashBatchSetRequest(fields=fields, ttl_ms=ttl_ms)
+            shared_fields = tuple(template.fields)
+            commands = []
+            for key, values in rows:
+                if len(values) != len(shared_fields):
+                    raise ValueError("feature fields and values must have matching lengths")
+                row = pb.HashBatchSetRow(key=key, values=map(_required_binary, values))
+                commands.append(hash_write(shared_fields, row, ttl_ms))
+            # Keep the same limit when a server requires the expanded encoding.
+            legacy_overhead = template.ByteSize() + 6 * len(shared_fields) + 5
+            self._write_commands(commands, lambda command: command.row.ByteSize() + legacy_overhead)
+            return
         commands = []
         for key, values in rows:
             command = pb.Command()

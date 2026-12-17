@@ -19,6 +19,66 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
+    def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
+        compact_calls = []
+        legacy_calls = []
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchHashMultiSet(self, request, context):
+                compact_calls.append(request)
+                if request.shard_id == 74:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                if request.shard_id == 75:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "write outcome unknown")
+                return commands.BatchExecuteResponse(status=commands.Status(ok=True))
+
+            def BatchExecuteChecked(self, request, context):
+                legacy_calls.append(request)
+                return commands.BatchExecuteResponse(status=commands.Status(ok=True))
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+            entries = [commands.HashEntry(field=f"f{i}", value=b"" if i == 0 else bytes([i]))
+                       for i in range(4)]
+            writes = [
+                commands.Command(hash_multi_set_with_ttl=commands.HashMultiSetWithTtl(
+                    key=key, entries=entries, ttl_ms=5000,
+                )) for key in ("b", "a")
+            ]
+            from temporalstore_sdk import HashWrite
+
+            fields = tuple(entry.field for entry in entries)
+            positional = [
+                HashWrite(fields, commands.HashBatchSetRow(
+                    key=write.hash_multi_set_with_ttl.key,
+                    values=[entry.value for entry in entries],
+                ), 5000) for write in writes
+            ]
+            self.assertTrue(client.batch_execute(73, positional, load_version=0).status.ok)
+            request = compact_calls[0]
+            self.assertTrue(request.HasField("load_version"))
+            self.assertEqual((request.shard_id, request.load_version, request.ttl_ms), (73, 0, 5000))
+            self.assertEqual(list(request.fields), [entry.field for entry in entries])
+            self.assertEqual([row.key for row in request.rows], ["b", "a"])
+            self.assertEqual(list(request.rows[0].values), [entry.value for entry in entries])
+
+            with self.assertRaises(grpc.RpcError) as error:
+                client.batch_execute(75, positional, load_version=0)
+            self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+            self.assertEqual(legacy_calls, [])
+
+            for _ in range(2):
+                self.assertTrue(client.batch_execute(74, positional, load_version=0).status.ok)
+            self.assertEqual(len(compact_calls), 3)
+            self.assertEqual(len(legacy_calls), 2)
+            self.assertEqual(list(legacy_calls[0].commands), writes)
+
     def test_parallel_shared_projections_keep_shard_versions_and_fall_back_independently(self):
         both_started = Barrier(2, timeout=5)
 

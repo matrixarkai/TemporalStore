@@ -103,6 +103,9 @@ class TableFeastClientTest(unittest.TestCase):
         rows = [("first", [b"valid"])] * 16 + [("last", [])]
         with self.assertRaisesRegex(ValueError, "matching lengths"):
             self.client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+        wide_rows = [("first", [b"valid"] * 4)] * 16 + [("last", [])]
+        with self.assertRaisesRegex(ValueError, "matching lengths"):
+            self.client.batch_hash_multi_set(["a", "b", "c", "d"], wide_rows, ttl_ms=0)
         with self.assertRaisesRegex(ValueError, "matching lengths"):
             self.client.batch_hash_timestamp_set(
                 ["value"], "_ts", [(key, 5, 0, values) for key, values in rows],

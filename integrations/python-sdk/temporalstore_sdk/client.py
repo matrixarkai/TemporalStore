@@ -8,7 +8,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, encode_cache_batch
+from .cache_wire import BatchCommand, CacheInsert, HashWrite, encode_cache_batch
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -72,6 +72,7 @@ class CommandClient:
         self._borrowed_load = {}
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
+        self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
 
     def execute(
         self, shard_id: int, command: pb.Command, *, load_version: Optional[int] = None,
@@ -103,6 +104,11 @@ class CommandClient:
             return call, request
         if not isinstance(commands, list):
             commands = list(commands)
+        if any(isinstance(command, HashWrite) for command in commands):
+            commands = [
+                command.legacy_command() if isinstance(command, HashWrite) else command
+                for command in commands
+            ]
         if any(isinstance(command, CacheInsert) for command in commands):
             checked = load_version is not None
             call = self._raw_batch.get(checked)
@@ -155,12 +161,27 @@ class CommandClient:
               or error.details() != "expanded hash projection is too large"):
             raise error
 
+    def _prepare_shared_write(self, shard_id, commands, load_version):
+        if len(commands) < 2 or not isinstance(commands[0], HashWrite):
+            return None
+        first = commands[0]
+        if not all(
+            isinstance(command, HashWrite) and command.fields == first.fields
+            and command.ttl_ms == first.ttl_ms for command in commands
+        ):
+            return None
+        return pb.SharedHashBatchSetRequest(
+            shard_id=shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
+            load_version=load_version, rows=[command.row for command in commands],
+        )
+
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
         load_version: Optional[int] = None, timeout_seconds: Optional[float] = None,
         borrowed_load: bool = False,
     ) -> pb.BatchExecuteResponse | LoadBatch:
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        shared_write = self._shared_hash_write
         commands, compact, request = self._prepare_projection(shard_id, commands, load_version, borrowed_load)
         if compact is not None:
             deadline = monotonic() + timeout
@@ -169,6 +190,22 @@ class CommandClient:
             except grpc.RpcError as error:
                 self._projection_fallback(error, load_version)
             timeout = max(0.0, deadline - monotonic())
+        elif shared_write is not None and not borrowed_load:
+            if not isinstance(commands, list):
+                commands = list(commands)
+            request = self._prepare_shared_write(shard_id, commands, load_version)
+            if request is not None:
+                deadline = monotonic() + timeout
+                try:
+                    return shared_write(request, timeout=timeout)
+                except grpc.RpcError as error:
+                    # Only these two refusals precede execution of every row.
+                    if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                        self._shared_hash_write = None
+                    elif (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                          or error.details() != "expanded hash write metadata is too large"):
+                        raise
+                timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         return call(request, timeout=timeout)
 
