@@ -112,6 +112,71 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn joined_proofs_read_independent_objects_concurrently_and_reject_corruption() {
+    let left = Fixture::new(false);
+    let right = Fixture::new(false);
+    let (left_file, left_proof) = left.append();
+    let (right_file, right_proof) = right.append();
+    let both = || vec![
+        left_proof.prepare_verification(&left_file, 0, 15).unwrap().unwrap(),
+        right_proof.prepare_verification(&right_file, 0, 15).unwrap().unwrap(),
+    ];
+    let (left_ready, ready) = tokio::sync::oneshot::channel();
+    let (right_done, done) = tokio::sync::oneshot::channel();
+    *left.store.hook.lock().unwrap() = Some(Box::new(move || Box::pin(async move {
+        left_ready.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), done).await.unwrap().unwrap();
+    }) as HookFuture));
+    *right.store.hook.lock().unwrap() = Some(Box::new(move || Box::pin(async move {
+        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        right_done.send(()).unwrap();
+    }) as HookFuture));
+    assert!(verify_append_ranges(both()).unwrap());
+
+    let object = right_proof.stream.object_key(right_proof.evidence().unwrap().object);
+    let path = right.store.inner.object_path(&object).unwrap();
+    let original = fs::read(&path).unwrap();
+    let mut changed = original.clone();
+    changed[7] ^= 1;
+    fs::write(&path, changed).unwrap();
+    assert!(verify_append_ranges(both()).unwrap_err().to_string().contains("original bytes changed"));
+    fs::write(&path, original).unwrap();
+    assert!(verify_append_ranges(both()).unwrap());
+}
+
+#[test]
+fn joined_proofs_recheck_the_first_mapping_after_all_reads() {
+    let left = Fixture::new(false);
+    let right = Fixture::new(false);
+    let (left_file, left_proof) = left.append();
+    let (right_file, right_proof) = right.append();
+    let source = left_file.try_clone().unwrap();
+    let (left_read, first_read) = std::sync::mpsc::sync_channel(1);
+    let (ready, entered) = std::sync::mpsc::sync_channel(1);
+    let (changed, resumed) = tokio::sync::oneshot::channel();
+    *left.store.hook.lock().unwrap() = Some(Box::new(move || Box::pin(async move {
+        left_read.send(()).unwrap();
+    }) as HookFuture));
+    *right.store.hook.lock().unwrap() = Some(Box::new(move || Box::pin(async move {
+        ready.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), resumed).await.unwrap().unwrap();
+    }) as HookFuture));
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            first_read.recv_timeout(Duration::from_secs(3)).unwrap();
+            entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            source.set_len(5).unwrap();
+            changed.send(()).unwrap();
+        });
+        let first = left_proof.prepare_verification(&left_file, 0, 15).unwrap().unwrap();
+        let second = right_proof.prepare_verification(&right_file, 0, 15).unwrap().unwrap();
+        assert!(!verify_append_ranges(vec![first, second]).unwrap());
+    });
+    assert_eq!(read(left.root.join("wal")).unwrap(), b"accep");
+    assert_eq!(read(right.root.join("wal")).unwrap(), b"accepted-record");
+}
+
+#[test]
 fn original_range_survives_later_append_and_rename_but_not_foreign_handles() {
     let f = Fixture::new(false);
     let (file, proof) = f.append();

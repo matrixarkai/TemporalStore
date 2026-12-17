@@ -1041,29 +1041,35 @@ impl StreamAppendProof {
         self.evidence().is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn verify(&self, source: &StorageFile, offset: u64, length: u64) -> io::Result<bool> {
+        let Some(prepared) = self.prepare_verification(source, offset, length)? else {
+            return Ok(false);
+        };
+        verify_append_ranges(vec![prepared])
+    }
+
+    pub(crate) fn prepare_verification(
+        &self, source: &StorageFile, offset: u64, length: u64,
+    ) -> io::Result<Option<PreparedAppendRangeVerification<'_>>> {
         self.stream.check_fence()?;
-        let Handle::Object(handle) = &source.0 else { return Ok(false); };
-        let Some(evidence) = self.evidence() else { return Ok(false); };
+        let Handle::Object(handle) = &source.0 else { return Ok(None); };
+        let Some(evidence) = self.evidence() else { return Ok(None); };
         if !Arc::ptr_eq(&handle.served, &self.stream) || handle.file != self.file
             || length == 0 || offset < self.start || offset < evidence.start
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(end) = offset.checked_add(length).filter(|end| *end <= self.end && *end <= evidence.end) else {
-            return Ok(false);
+            return Ok(None);
         };
-        if !self.maps(evidence, offset, end) { return Ok(false); }
+        if !self.maps(evidence, offset, end) { return Ok(None); }
         let Some(object_offset) = evidence.object_start.checked_add(offset - evidence.start) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let proof = evidence.proof.clone();
-        let key = self.stream.object_key(evidence.object);
-        let verified = self.stream.call(move |_store| async move {
-            proof.verify(&key, object_offset, length).await
-        })?;
-        self.stream.check_fence()?;
-        Ok(verified && self.maps(evidence, offset, end))
+        Ok(Some(PreparedAppendRangeVerification {
+            stream_proof: self, evidence, offset, end, object_offset,
+        }))
     }
 
     fn maps(&self, evidence: &AppendEvidence, offset: u64, end: u64) -> bool {
@@ -1080,6 +1086,43 @@ impl StreamAppendProof {
         }
         false
     }
+}
+
+pub(crate) struct PreparedAppendRangeVerification<'a> {
+    stream_proof: &'a StreamAppendProof,
+    evidence: &'a AppendEvidence,
+    offset: u64,
+    end: u64,
+    object_offset: u64,
+}
+
+/// Join all original observations before returning authority to the caller.
+/// Each producer keeps its own identity/integrity checks. A false result must
+/// not hide a hard error from another member of the captured window.
+pub(crate) fn verify_append_ranges(ranges: Vec<PreparedAppendRangeVerification<'_>>) -> io::Result<bool> {
+    use futures_util::{stream, StreamExt};
+    const MAX_IN_FLIGHT: usize = 8;
+    if ranges.is_empty() { return Ok(false); }
+    let jobs: Vec<_> = ranges.iter().map(|range| {
+        let key = range.stream_proof.stream.object_key(range.evidence.object);
+        let proof = Arc::clone(&range.evidence.proof);
+        let offset = range.object_offset;
+        let length = range.end - range.offset;
+        async move { proof.verify(&key, offset, length).await }
+    }).collect();
+    let outcomes = crate::durable_log::wait(async move {
+        stream::iter(jobs).buffered(MAX_IN_FLIGHT).collect::<Vec<_>>().await
+    });
+    let mut all = true;
+    for outcome in outcomes {
+        all &= outcome.map_err(store_error)?;
+    }
+    // Check the mappings after the join, not merely after each individual RPC.
+    for range in ranges {
+        range.stream_proof.stream.check_fence()?;
+        all &= range.stream_proof.maps(range.evidence, range.offset, range.end);
+    }
+    Ok(all)
 }
 
 #[derive(Default)]

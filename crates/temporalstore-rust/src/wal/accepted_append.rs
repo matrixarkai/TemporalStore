@@ -114,15 +114,17 @@ impl AcceptedStringAppend {
             && self.has_written_proof()
     }
 
-    pub(crate) fn verify_source(&self, file: &StorageFile, offset: u64, available: u64) -> std::io::Result<bool> {
-        if offset != self.offset || self.length > available { return Ok(false); }
-        let Some(Some(written)) = self.written.get() else { return Ok(false); };
-        let Some(end) = offset.checked_add(self.length) else { return Ok(false); };
+    pub(crate) fn prepare_source_verification(
+        &self, file: &StorageFile, offset: u64, available: u64,
+    ) -> std::io::Result<Option<crate::served_storage::PreparedAppendRangeVerification<'_>>> {
+        if offset != self.offset || self.length > available { return Ok(None); }
+        let Some(Some(written)) = self.written.get() else { return Ok(None); };
+        let Some(end) = offset.checked_add(self.length) else { return Ok(None); };
         if offset < written.start
             || written.start.checked_add(written.length).is_none_or(|limit| end > limit)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        written.proof.verify(file, offset, self.length)
+        written.proof.prepare_verification(file, offset, self.length)
     }
 }

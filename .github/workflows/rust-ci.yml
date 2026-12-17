@@ -717,8 +717,11 @@ jobs:
             served_storage::stream_append_observation_tests::batched_observation_rechecks_real_bytes_after_each_verification \
             served_storage::stream_append_observation_tests::batched_threshold_flush_certifies_the_original_operation_without_an_extra_append \
             served_storage::stream_append_observation_tests::failed_batch_reply_does_not_certify_bytes_even_when_the_backend_received_them \
+            served_storage::stream_append_observation_tests::joined_proofs_read_independent_objects_concurrently_and_reject_corruption \
+            served_storage::stream_append_observation_tests::joined_proofs_recheck_the_first_mapping_after_all_reads \
             engine::dump_wal_dependencies::accepted_append_tests::accepted_string_binding_uses_fresh_original_evidence_after_a_later_write \
             engine::dump_wal_dependencies::accepted_append_tests::accepted_string_binding_refuses_changed_original_bytes_without_publication \
+            engine::dump_wal_dependencies::accepted_append_tests::real_dump_refuses_a_changed_shared_receipt_without_advancing_index \
             engine::dump_wal_dependencies::accepted_append_tests::unavailable_first_append_does_not_decode_later_original_frames \
             engine::dump_wal_dependencies::accepted_append_tests::missing_evidence_and_reopened_owners_use_the_checked_frame_reader \
             engine::dump_wal_dependencies::accepted_append_tests::many_small_original_ranges_use_the_checked_frame_reader \
@@ -736,7 +739,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 16 ]
+          [ "$passed_tests" = 19 ]
 
       - name: Retain stream and accepted append execution evidence
         if: always()
