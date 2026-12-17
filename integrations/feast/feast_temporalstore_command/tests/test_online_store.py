@@ -1942,7 +1942,10 @@ class OnlineStoreTest(unittest.TestCase):
 
         encoded = ValueProto(bytes_val=b"vector").SerializeToString()
         other = ValueProto(int64_val=5).SerializeToString()
-        self.assertEqual(_decode_precomputed_vector(ValueProto(bytes_val=b"").SerializeToString()), b"")
+        for size in (0, 127, 128, 4096, 16383, 16384):
+            with self.subTest(size=size):
+                payload = b"x" * size
+                self.assertEqual(_decode_precomputed_vector(ValueProto(bytes_val=payload).SerializeToString()), payload)
         self.assertEqual(_decode_precomputed_vector(other + encoded), b"vector")
         self.assertIsNone(_decode_precomputed_vector(encoded + other))
         self.assertIsNone(_decode_precomputed_vector(b""))
