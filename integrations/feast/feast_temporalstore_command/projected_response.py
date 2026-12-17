@@ -10,7 +10,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from feast.protos.feast.serving.ServingService_pb2 import FieldStatus, GetOnlineFeaturesResponse
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
-from .client import decode_bytes
+from .client import _BinaryProjectionRows, decode_bytes
 
 
 try:
@@ -52,12 +52,13 @@ def populate_projected_response(
     previous_stamp = None
     previous_timestamp = null_timestamp
     previous_status = present_status
+    binary_rows = type(rows) is _BinaryProjectionRows
     projection_width = len(positions)
     in_wire_order = all(position == index for index, position in enumerate(positions))
     for row in rows:
         row_length = len(row)
-        if in_wire_order and row_length == projection_width and all(
-            value is None or isinstance(value, bytes) for value in row
+        if in_wire_order and row_length == projection_width and (
+            binary_rows or all(value is None or isinstance(value, bytes) for value in row)
         ):
             values = row
         else:
@@ -65,7 +66,9 @@ def populate_projected_response(
             for index, position in enumerate(positions):
                 if position < row_length:
                     value = row[position]
-                    values[index] = value if value is None or isinstance(value, bytes) else decode_bytes(value)
+                    if not binary_rows and value is not None and not isinstance(value, bytes):
+                        value = decode_bytes(value)
+                    values[index] = value
         timestamp = null_timestamp
         status = present_status
         stamp = values[-1]
@@ -84,7 +87,7 @@ def populate_projected_response(
             else:
                 timestamp = previous_timestamp
             status = previous_status
-        exists = any(values)
+        exists = stamp or any(values)
         for destination in next(destinations_by_row, ()):
             timestamp_slots[destination] = timestamp
             if exists:

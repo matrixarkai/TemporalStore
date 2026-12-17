@@ -3,7 +3,7 @@
 
 import asyncio
 import os
-from itertools import islice
+from itertools import chain, islice
 
 import temporalstore_sdk
 from temporalstore_sdk import (
@@ -11,7 +11,7 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
-from .client import TemporalStoreClient, TemporalStoreCommandError, _required_binary
+from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
 
 
 def _append_entries(entries, fields, values):
@@ -192,8 +192,10 @@ class TableFeastClient(TemporalStoreClient):
         )
         return self._groups(commands, self.max_batch_commands, size_of)
 
+    _projection_rows_type = _BinaryProjectionRows
+
     def _read_projection(self, commands):
-        rows = []
+        rows = _BinaryProjectionRows()
         for response in self._table.batch_execute(commands):
             if not response.status.ok:
                 raise TemporalStoreCommandError(response.status.code, response.status.message)
@@ -233,7 +235,7 @@ class TableFeastClient(TemporalStoreClient):
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
             raise
-        return [row for batch in batches for row in batch]
+        return _BinaryProjectionRows(chain.from_iterable(batches))
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
