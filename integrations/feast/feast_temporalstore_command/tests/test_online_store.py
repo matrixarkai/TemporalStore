@@ -2736,7 +2736,8 @@ class OnlineStoreTest(unittest.TestCase):
         key = self._entity_key(1)
         query = (key, "trips", 1, 100, "sum", None)
 
-        with mock.patch.object(self.store, "_entity_key_hex", wraps=self.store._entity_key_hex) as encode_key:
+        with mock.patch.object(self.store, "_entity_key_hex", wraps=self.store._entity_key_hex) as encode_key, \
+             mock.patch.object(self.store, "_aggregate_key_from_hex", wraps=self.store._aggregate_key_from_hex) as numeric_key:
             values = self.store.query_feature_aggregates(
                 self.config,
                 self.view,
@@ -2746,6 +2747,7 @@ class OnlineStoreTest(unittest.TestCase):
             )
 
         self.assertEqual(encode_key.call_count, 1)
+        self.assertEqual(numeric_key.call_count, 2)
         self.assertEqual(values, [13, 13, 7, 7, 3, 3])
         self.assertEqual(len(client.sent), 1)
         self.assertEqual([cmd["aggregator"] for cmd in client.sent[0][1]["commands"]],
