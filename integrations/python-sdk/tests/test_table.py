@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
-from threading import Event
+from threading import Barrier, Event
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -10,9 +10,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
     TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
 )
 
-from temporalstore_sdk import MetadataError, Shard, TableClient, TableTopology, commands
-
-
+from temporalstore_sdk import MetadataError, Shard, TableClient, TableTopology, commands, decode_values
 from temporalstore_sdk.client import CommandClient
 
 
@@ -21,6 +19,75 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
+    def test_parallel_shared_projections_keep_shard_versions_and_fall_back_independently(self):
+        both_started = Barrier(2, timeout=5)
+
+        class DataShard(TemporalStoreServiceServicer):
+            def __init__(self, supports_compact):
+                self.supports_compact = supports_compact
+                self.compact_requests = []
+                self.legacy_requests = []
+
+            def BatchHashMultiGetChecked(self, request, context):
+                self.compact_requests.append(request)
+                if len(self.compact_requests) == 1:
+                    both_started.wait()
+                if not self.supports_compact:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                return self.result(request.keys)
+
+            def BatchExecuteChecked(self, request, context):
+                self.legacy_requests.append(request)
+                return self.result(command.hash_multi_get.key for command in request.commands)
+
+            @staticmethod
+            def result(keys):
+                return commands.BatchExecuteResponse(
+                    status=commands.Status(ok=True),
+                    responses=[commands.CommandResponse(
+                        status=commands.Status(ok=True), values=[key.encode()], values_present=b"\x01",
+                    ) for key in keys],
+                )
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+            endpoints = []
+            services = [DataShard(True), DataShard(False)]
+            for service in services:
+                server = grpc.server(executor)
+                add_TemporalStoreServiceServicer_to_server(service, server)
+                endpoints.append(f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}")
+                server.start()
+                stack.callback(server.stop, 0)
+            topology = TableTopology("ns", "table", 1, 73, 2, (
+                Shard(73, None, (), 9, endpoints[0]),
+                Shard(74, None, (), 10, endpoints[1]),
+            ))
+            metadata = Mock()
+            metadata.table_topology.return_value = topology
+            table = stack.enter_context(TableClient(metadata, "ns", "table", parallel_reads=True))
+            routed_keys = {73: [], 74: []}
+            for i in range(32):
+                key = f"key-{i}"
+                routed_keys[topology.shard_for_key(key).shard_id].append(key)
+            keys = [key for pair in zip(routed_keys[73][:2], routed_keys[74][:2]) for key in pair]
+            projection = [
+                commands.Command(hash_multi_get=commands.HashMultiGet(key=key, fields=["value"]))
+                for key in keys
+            ]
+            self.assertEqual(len(projection), 4)
+            for _ in range(2):
+                rows = [decode_values(reply) for reply in table.batch_execute(projection)]
+                self.assertEqual(rows, [[key.encode()] for key in keys])
+
+        self.assertEqual([len(service.compact_requests) for service in services], [2, 1])
+        self.assertEqual([len(service.legacy_requests) for service in services], [0, 2])
+        for service, shard_id, version in zip(services, (73, 74), (9, 10)):
+            request = service.compact_requests[0]
+            self.assertEqual((request.shard_id, request.load_version), (shard_id, version))
+            self.assertEqual(list(request.keys), routed_keys[shard_id][:2])
+            self.assertEqual(list(request.fields), ["value"])
+
     def test_checked_shared_projection_and_unimplemented_fallback(self):
         compact_calls = []
         normal_calls = []
