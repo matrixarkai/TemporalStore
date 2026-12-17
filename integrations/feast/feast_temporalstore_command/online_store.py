@@ -679,27 +679,28 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if defer_stored_dedup and prepared_rows:
                 unique_hash_keys = [row[0] for row in prepared_rows]
                 self._read_stored_timestamps(client, unique_hash_keys, ts_field, stored_nanos)
-                retained_rows: List[Tuple[str, int, int, List[bytes]]] = []
-                retained_layouts: List[Tuple[str, ...]] = []
-                for row, layout in zip(prepared_rows, row_layouts):
-                    hash_key, seconds, nanos, _values = row
-                    event_nanos = seconds * 1_000_000_000 + nanos
-                    stored_event_nanos = stored_nanos.get(hash_key)
-                    if (
-                        stored_event_nanos is not None
-                        and event_nanos <= stored_event_nanos
-                    ):
-                        skipped += 1
-                    else:
-                        retained_rows.append(row)
-                        retained_layouts.append(layout)
-                if shared_layout and len(retained_rows) != len(prepared_rows):
-                    prepared_shape_bytes = sum(
-                        4 * len(key) + 5 * len(values) + sum(map(len, values))
-                        for key, _seconds, _nanos, values in retained_rows
-                    )
-                prepared_rows = retained_rows
-                row_layouts = retained_layouts
+                if stored_nanos:
+                    retained_rows: List[Tuple[str, int, int, List[bytes]]] = []
+                    retained_layouts: List[Tuple[str, ...]] = []
+                    for row, layout in zip(prepared_rows, row_layouts):
+                        hash_key, seconds, nanos, _values = row
+                        event_nanos = seconds * 1_000_000_000 + nanos
+                        stored_event_nanos = stored_nanos.get(hash_key)
+                        if (
+                            stored_event_nanos is not None
+                            and event_nanos <= stored_event_nanos
+                        ):
+                            skipped += 1
+                        else:
+                            retained_rows.append(row)
+                            retained_layouts.append(layout)
+                    if shared_layout and len(retained_rows) != len(prepared_rows):
+                        prepared_shape_bytes = sum(
+                            4 * len(key) + 5 * len(values) + sum(map(len, values))
+                            for key, _seconds, _nanos, values in retained_rows
+                        )
+                    prepared_rows = retained_rows
+                    row_layouts = retained_layouts
 
             if shared_fields is not None and shared_layout and not commands:
                 shared_rows = [
