@@ -281,41 +281,76 @@ pub(super) fn block_has_exact_manifest_element(
     kind: &str,
     expected: Option<&str>,
 ) -> bool {
-    block_has_exact_manifest_element_from_parts(
-        &record.outcomes, block.object_id, &block.element_name, &block.bytes, kind, expected,
+    ManifestElementNames::new(&record.outcomes).matches(
+        block.object_id, &block.element_name, &block.bytes, kind, expected,
     )
 }
 
-pub(super) fn block_has_exact_manifest_element_from_parts(
-    outcomes: &[crate::wal::WalOutcomeItem],
-    object_id: u64,
-    element_name: &Option<std::sync::Arc<str>>,
-    bytes: &[u8],
-    kind: &str,
-    expected: Option<&str>,
-) -> bool {
-    use super::container_blocks::{
-        decode_container_block, element_name_from_element_key, ContainerBlockDecode, ElementKeySpelling,
-    };
-    let packed = outcomes.iter()
-        .filter(|item| item.kind == "hash" && !item.deleted)
-        .map(|item| item.object_id)
-        .collect();
-    let names = registration_names_from_parts(object_id, element_name, bytes, &packed,
-        &mut std::collections::HashSet::new());
-    if names.iter().filter(|name| name.as_deref() == expected).count() != 1 {
-        return false;
+#[cfg(test)]
+thread_local! {
+    static MANIFEST_NAMING_OUTCOMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_manifest_naming_outcomes() -> usize {
+    MANIFEST_NAMING_OUTCOMES.with(|count| count.replace(0))
+}
+
+/// Reuse the original registration naming rules for all bindings in one frame.
+pub(super) struct ManifestElementNames<'a> {
+    outcomes: &'a [crate::wal::WalOutcomeItem],
+    packed: std::cell::OnceCell<std::collections::HashSet<u64>>,
+}
+
+impl<'a> ManifestElementNames<'a> {
+    pub(super) fn new(outcomes: &'a [crate::wal::WalOutcomeItem]) -> Self {
+        Self { outcomes, packed: std::cell::OnceCell::new() }
     }
-    if let Some(spelling) = ElementKeySpelling::for_kind(kind) {
-        let Some(expected) = expected else { return false; };
-        let ContainerBlockDecode::Framed { spelling: actual, items, .. } =
-            decode_container_block(bytes)
-        else { return false; };
-        return spelling == actual && items.iter().filter(|item| {
-            !item.deleted && element_name_from_element_key(spelling, &item.key).as_deref() == Some(expected)
-        }).count() == 1;
+
+    pub(super) fn matches(
+        &self,
+        object_id: u64,
+        element_name: &Option<std::sync::Arc<str>>,
+        bytes: &[u8],
+        kind: &str,
+        expected: Option<&str>,
+    ) -> bool {
+        use super::container_blocks::{
+            decode_container_block, element_name_from_element_key, ContainerBlockDecode, ElementKeySpelling,
+        };
+        let matches_name = if let Some(name) = element_name {
+            Some(name.as_ref()) == expected
+        } else {
+            let packed = self.packed.get_or_init(|| self.outcomes.iter()
+                .filter(|item| {
+                    #[cfg(test)]
+                    MANIFEST_NAMING_OUTCOMES.with(|count| count.set(count.get() + 1));
+                    item.kind == "hash" && !item.deleted
+                })
+                .map(|item| item.object_id)
+                .collect());
+            if packed.contains(&object_id) {
+                let names = registration_names_from_parts(object_id, element_name, bytes, packed,
+                    &mut std::collections::HashSet::new());
+                names.iter().filter(|name| name.as_deref() == expected).count() == 1
+            } else {
+                expected.is_none()
+            }
+        };
+        if !matches_name {
+            return false;
+        }
+        if let Some(spelling) = ElementKeySpelling::for_kind(kind) {
+            let Some(expected) = expected else { return false; };
+            let ContainerBlockDecode::Framed { spelling: actual, items, .. } =
+                decode_container_block(bytes)
+            else { return false; };
+            return spelling == actual && items.iter().filter(|item| {
+                !item.deleted && element_name_from_element_key(spelling, &item.key).as_deref() == Some(expected)
+            }).count() == 1;
+        }
+        true
     }
-    true
 }
 
 fn registration_names(
