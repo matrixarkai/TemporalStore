@@ -382,7 +382,19 @@ class TemporalStoreClient:
         command. A node without the shared-field route falls back once to
         established command batches.
         """
-        return self._projection_rows_type(self._iter_shared_hash_reads(keys, fields))
+        if self._projection_rows_type is not list:
+            return self._projection_rows_type(self._iter_shared_hash_reads(keys, fields))
+        if not keys or self._shared_field_read_supported is False:
+            return list(self._iter_shared_hash_reads(keys, fields))
+
+        binary = False
+
+        def mark_binary():
+            nonlocal binary
+            binary = True
+
+        rows = _BinaryProjectionRows(self._iter_shared_hash_reads(keys, fields, mark_binary=mark_binary))
+        return rows if binary else list(rows)
 
     def iter_hash_multi_get(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
         """Yield validated rows in request order, retaining one decoded batch."""
@@ -391,7 +403,9 @@ class TemporalStoreClient:
         else:
             yield from self._iter_shared_hash_reads(keys, fields)
 
-    def _iter_shared_hash_reads(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
+    def _iter_shared_hash_reads(
+        self, keys: List[str], fields: List[str], *, mark_binary=None,
+    ) -> Iterator[List[Any]]:
         if not keys:
             return
         if self._shared_field_read_supported is not False:
@@ -414,6 +428,8 @@ class TemporalStoreClient:
                 ) from error
             else:
                 self._shared_field_read_supported = True
+                if mark_binary is not None:
+                    mark_binary()
                 return
 
         yield from (
@@ -458,7 +474,7 @@ class TemporalStoreClient:
             raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
         else:
             self._shared_field_read_supported = True
-            return results
+            return _BinaryProjectionRows(results)
         return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
 
     async def _read_hash_batches_async(self, transport, path, batches,
