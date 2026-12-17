@@ -21,12 +21,20 @@ class HashWrite:
     """A positional hash write whose field tuple can be shared across rows."""
 
     fields: tuple[str, ...]
-    row: pb.HashBatchSetRow
+    row: pb.HashBatchSetRow | pb.HashBatchTimestampRow
     ttl_ms: int | None
+    timestamp_field: str | None = None
 
     def legacy_command(self) -> pb.Command:
         command = pb.Command()
-        if self.ttl_ms is None:
+        if self.timestamp_field is not None:
+            write = command.hash_multi_set_if_timestamp_older
+            write.timestamp_field = self.timestamp_field
+            write.timestamp_seconds = self.row.timestamp_seconds
+            write.timestamp_nanos = self.row.timestamp_nanos
+            if self.ttl_ms is not None:
+                write.ttl_ms = self.ttl_ms
+        elif self.ttl_ms is None:
             write = command.hash_multi_set
         else:
             write = command.hash_multi_set_with_ttl

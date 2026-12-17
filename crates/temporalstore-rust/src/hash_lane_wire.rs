@@ -301,6 +301,7 @@ pub fn decode_conditional_response(body: &[u8]) -> Result<BatchConditionalWriteR
 
 pub fn encode_timestamp_request(request: &BatchHashTimestampSetRequest) -> Vec<u8> {
     v1::HashBatchTimestampRequest {
+        load_version: None,
         shard_id: request.shard_id,
         fields: request.fields.clone(),
         timestamp_field: request.timestamp_field.clone(),

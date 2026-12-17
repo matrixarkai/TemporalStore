@@ -196,6 +196,34 @@ class TableFeastClient(TemporalStoreClient):
     def batch_hash_timestamp_set(
         self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
     ):
+        hash_write = getattr(temporalstore_sdk, "HashWrite", None)
+        if (hash_write is not None and len(fields) >= 4
+                and "load_version" in pb.HashBatchTimestampRequest.DESCRIPTOR.fields_by_name):
+            template = pb.HashBatchTimestampRequest(
+                fields=fields, timestamp_field=timestamp_field, ttl_ms=ttl_ms,
+            )
+            shared_fields = tuple(template.fields)
+            commands = []
+            for key, seconds, nanos, values in rows:
+                if len(values) != len(shared_fields):
+                    raise ValueError("feature fields and values must have matching lengths")
+                row = pb.HashBatchTimestampRow(
+                    key=key, timestamp_seconds=seconds, timestamp_nanos=nanos,
+                    values=map(_required_binary, values),
+                )
+                commands.append(hash_write(shared_fields, row, ttl_ms, timestamp_field))
+            legacy_overhead = template.ByteSize() + 6 * len(shared_fields) + 5
+            applied = total = 0
+            for group in self._groups(
+                commands, self.max_write_batch_commands,
+                lambda command: command.row.ByteSize() + legacy_overhead,
+            ):
+                for response in self._table.batch_execute(group):
+                    if not response.status.ok:
+                        raise TemporalStoreCommandError(response.status.code, response.status.message)
+                    applied += response.HasField("integer") and response.integer == 1
+                    total += 1
+            return applied, total - applied
         commands = []
         for key, seconds, nanos, values in rows:
             command = pb.Command()

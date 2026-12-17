@@ -112,6 +112,16 @@ class TableFeastClientTest(unittest.TestCase):
             )
         self.table.batch_execute.assert_not_called()
 
+    def test_projected_timestamp_writes_count_applied_and_stale_rows(self):
+        pb = temporalstore_sdk.commands
+        self.table.batch_execute.return_value = [
+            pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+            pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+        ]
+        fields = ["a", "b", "c", "d"]
+        rows = [("first", 10, 1, [b"v"] * 4), ("second", 9, 2, [b"x"] * 4)]
+        self.assertEqual(self.client.batch_hash_timestamp_set(fields, "_ts", rows), (1, 1))
+
     def test_aggregate_preserves_negative_values_and_response_kind(self):
         pb = temporalstore_sdk.commands
         self.table.batch_execute.return_value = [

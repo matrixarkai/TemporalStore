@@ -73,6 +73,7 @@ class CommandClient:
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
+        self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
 
     def execute(
         self, shard_id: int, command: pb.Command, *, load_version: Optional[int] = None,
@@ -163,17 +164,29 @@ class CommandClient:
 
     def _prepare_shared_write(self, shard_id, commands, load_version):
         if len(commands) < 2 or not isinstance(commands[0], HashWrite):
-            return None
+            return None, None
         first = commands[0]
-        if not all(
+        timestamp_field = first.timestamp_field
+        if timestamp_field is None:
+            method = "_shared_hash_write"
+            request_type = pb.SharedHashBatchSetRequest
+            options = {}
+        else:
+            method = "_shared_timestamp_write"
+            request_type = pb.HashBatchTimestampRequest
+            options = {"timestamp_field": timestamp_field}
+        call = getattr(self, method)
+        if call is None or not all(
             isinstance(command, HashWrite) and command.fields == first.fields
-            and command.ttl_ms == first.ttl_ms for command in commands
+            and command.ttl_ms == first.ttl_ms and command.timestamp_field == timestamp_field
+            for command in commands
         ):
-            return None
-        return pb.SharedHashBatchSetRequest(
+            return None, None
+        request = request_type(
             shard_id=shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
-            load_version=load_version, rows=[command.row for command in commands],
+            load_version=load_version, rows=[command.row for command in commands], **options,
         )
+        return (method, call), request
 
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
@@ -181,7 +194,6 @@ class CommandClient:
         borrowed_load: bool = False,
     ) -> pb.BatchExecuteResponse | LoadBatch:
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
-        shared_write = self._shared_hash_write
         commands, compact, request = self._prepare_projection(shard_id, commands, load_version, borrowed_load)
         if compact is not None:
             deadline = monotonic() + timeout
@@ -190,18 +202,19 @@ class CommandClient:
             except grpc.RpcError as error:
                 self._projection_fallback(error, load_version)
             timeout = max(0.0, deadline - monotonic())
-        elif shared_write is not None and not borrowed_load:
+        elif (self._shared_hash_write is not None or self._shared_timestamp_write is not None) and not borrowed_load:
             if not isinstance(commands, list):
                 commands = list(commands)
-            request = self._prepare_shared_write(shard_id, commands, load_version)
-            if request is not None:
+            write_rpc, request = self._prepare_shared_write(shard_id, commands, load_version)
+            if write_rpc is not None:
+                method, shared_write = write_rpc
                 deadline = monotonic() + timeout
                 try:
                     return shared_write(request, timeout=timeout)
                 except grpc.RpcError as error:
                     # Only these two refusals precede execution of every row.
                     if error.code() == grpc.StatusCode.UNIMPLEMENTED:
-                        self._shared_hash_write = None
+                        setattr(self, method, None)
                     elif (error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
                           or error.details() != "expanded hash write metadata is too large"):
                         raise
