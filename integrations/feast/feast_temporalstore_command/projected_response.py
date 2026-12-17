@@ -95,10 +95,11 @@ def populate_projected_response(
                         )
                     vector.CopyFrom(missing_template)
             if active and has_values:
+                append_value = vector.values.add
                 for values in value_slots:
-                    value = vector.values.add()
-                    if values is not None and values[feature_index]:
-                        value.ParseFromString(values[feature_index])
+                    value = append_value()
+                    if values is not None and (encoded := values[feature_index]):
+                        value.ParseFromString(encoded)
             else:
                 vector.values.extend(null_values)
             if template is None:
