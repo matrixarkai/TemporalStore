@@ -4,6 +4,7 @@
 from contextlib import closing, contextmanager, ExitStack
 from itertools import chain, count, islice
 from math import isfinite
+from operator import itemgetter
 from threading import Lock
 from time import monotonic, sleep
 from typing import Iterable, Iterator
@@ -240,11 +241,17 @@ class TableClient:
         options = {"allow_partial_reads": True} if allow_partial_reads else {}
         if borrowed_load:
             options["borrowed_load"] = True
-        indexed = sorted(
-            self.iter_batch_responses(commands, timeout_seconds=timeout_seconds, **options),
-            key=lambda item: item[0],
-        )
-        return [result for _, result in indexed]
+        indexed = self.iter_batch_responses(commands, timeout_seconds=timeout_seconds, **options)
+        ordered = []
+        for expected, (position, result) in enumerate(indexed):
+            if position != expected:
+                # A contiguous prefix is already in place. Reorder the
+                # remaining results when shards return interleaved positions.
+                tail = sorted(chain(((position, result),), indexed), key=itemgetter(0))
+                ordered.extend(map(itemgetter(1), tail))
+                break
+            ordered.append(result)
+        return ordered
 
     def iter_batch_responses(
         self, commands: Iterable[BatchCommand], *, timeout_seconds: float | None = None,
