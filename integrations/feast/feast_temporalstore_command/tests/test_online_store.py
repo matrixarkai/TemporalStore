@@ -2988,7 +2988,8 @@ class OnlineStoreTest(unittest.TestCase):
                                          (["f", "other", "f", "other", "f"], [1, 0, 1, 0, 1, 6]), ([], [6])):
             fields = feature_names + ["timestamp"]
             for legacy in (False, True):
-                rows = [encoded + [stamp], [None] * 7, [b""] * 7, encoded + [b""]]
+                rows = [encoded + [stamp], [None, None, None, encoded[3], None, None, None],
+                        [b""] * 7, encoded + [b""]]
                 if legacy:
                     rows = [[encode_bytes(value) if value is not None else None for value in row] for row in rows]
                 else:
