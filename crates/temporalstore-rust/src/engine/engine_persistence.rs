@@ -209,6 +209,29 @@ pub(super) fn fail_closed_install_after_rename_for_test() {
 }
 
 impl TemporalEngine {
+    /// Admit a Raft image transfer before it can change any physical slabs.
+    /// Hold the target's lifecycle reservation through the Index installation;
+    /// the subsequent shard load takes that reservation again.
+    pub(crate) fn with_pristine_snapshot_destination(
+        &self,
+        shard_id: ShardId,
+        install: impl FnOnce() -> Result<(), std::io::Error>,
+    ) -> Result<(), std::io::Error> {
+        let slot = self.pass_slot(shard_id);
+        let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
+        if self.shards.handle(shard_id).is_some()
+            || self.wal_store.stats_without_rescan(shard_id).last_sequence != 0
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "a snapshot requires an unloaded shard and an empty local WAL"));
+        }
+        self.refuse_an_install_over_an_index_log(shard_id)?;
+        // Physical proofs and the original empty-Index check still run during install.
+        self.block_store.defer_snapshot_slab_catalog(shard_id);
+        install()?;
+        self.block_store.publish_snapshot_slab_catalog(shard_id).map_err(std::io::Error::other)
+    }
+
     /// Raft state images move materialized state into a fresh engine-WAL namespace.
     /// The source engine's sequence does not identify any record in that new log.
     pub(crate) fn install_index_bytes_in_empty_wal(

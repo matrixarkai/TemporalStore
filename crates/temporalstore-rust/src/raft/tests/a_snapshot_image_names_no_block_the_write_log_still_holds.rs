@@ -253,6 +253,32 @@ fn a_peer_rebuilt_from_a_snapshot_image_reads_every_value_from_the_shipped_log_t
     );
 }
 
+#[test]
+fn a_snapshot_refuses_old_index_history_before_transferring_any_slab() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let leader = TemporalEngine::default();
+    leader.load_shard(1);
+    let response = leader.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "physical".into(), value: b"snapshot value".to_vec() },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+    let image = super::super::cluster_snapshot::build_state_image(&leader, 1).unwrap();
+    assert!(!image.slabs.is_empty(), "the test needs a real physical slab to transfer");
+
+    let root = tempfile::tempdir().unwrap();
+    let peer = durable_peer_engine(root.path());
+    let index = peer.index_log_store();
+    let prior = index.set_slabs(1, Vec::new()).unwrap();
+    assert!(prior > 0);
+    let mut attempted = 0;
+    let result = install_snapshot_image(&peer, 1, &image, || attempted += 1);
+    assert!(matches!(result, Err(RaftError::SnapshotEncoding(ref error))
+        if error.contains("still holds an index log")), "{result:?}");
+    assert_eq!(attempted, 0);
+    assert_eq!(index.stats(1).last_sequence, prior);
+}
+
 /// THE PLANT: the same image with its tail emptied. The install must refuse it (the index names log
 /// addresses nothing on the peer can resolve), or the peer must read some kind differently.
 #[test]
