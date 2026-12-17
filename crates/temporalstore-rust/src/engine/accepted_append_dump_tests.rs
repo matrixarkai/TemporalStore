@@ -314,3 +314,5 @@ fn mixed_bulk_capture_keeps_large_original_evidence_and_checks_small_frames() {
     assert!(response.status.ok);
     assert_eq!(response.response, CommandResponse::Bytes { value: Some(value) });
 }
+
+include!("dump_shared_receipt_refusal_dec17.rs");

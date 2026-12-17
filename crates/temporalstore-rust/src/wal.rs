@@ -4908,9 +4908,10 @@ impl LocalWriteAheadLogStore {
         while at < originals.len() {
             let chunk = &originals[at..at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(originals.len())];
             let ids: Vec<_> = chunk.iter().map(|(id, _)| *id).collect();
-            let (mut spans, captured, floor) = self.capture_dump_frames_without_open_hold(
+            let (spans, captured, floor) = self.capture_dump_frames_without_open_hold(
                 &writer, shard_id, &ids, lease, false)?;
             if captured == 0 || captured > chunk.len() { return Ok(false); }
+            let mut proofs = Vec::with_capacity(captured);
             for (log_id, original) in &chunk[..captured] {
                 if floor.hides_log_id(*log_id) || !original.covered_by(self, shard_id, *log_id, lease) {
                     return Ok(false);
@@ -4919,13 +4920,20 @@ impl LocalWriteAheadLogStore {
                 let Some(index) = after.checked_sub(1)
                     .filter(|&index| *log_id - spans[index].base < spans[index].holds)
                 else { return Ok(false); };
-                let span = &mut spans[index];
+                let span = &spans[index];
                 let within = *log_id - span.base;
                 let physical = span.header_len + within;
                 let available = span.holds - within;
-                let Some(file) = span.file.as_mut() else { return Ok(false); };
-                // Producer reads and the second extent-map check run without the WAL writer.
-                if !original.verify_source(file, physical, available)? { return Ok(false); }
+                let Some(file) = span.file.as_ref() else { return Ok(false); };
+                let Some(proof) = original.prepare_source_verification(file, physical, available)? else {
+                    return Ok(false);
+                };
+                proofs.push(proof);
+            }
+            // The captured files and the borrowed WAL lease stay alive through
+            // producer reads and extent rechecks, without the writer guard.
+            if !crate::served_storage::verify_append_ranges(proofs)? {
+                return Ok(false);
             }
             at += captured;
         }
