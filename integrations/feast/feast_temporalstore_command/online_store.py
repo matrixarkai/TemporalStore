@@ -396,7 +396,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         read_rows = getattr(client, "iter_hash_multi_get", client.batch_hash_multi_get)
         previous = None
         event_nanos = 0
-        for key, values in zip(keys, read_rows(keys, [field])):
+        for values, key in zip(read_rows(keys, [field]), keys):
             raw = decode_bytes(values[0]) if values else None
             if raw is None:
                 continue
